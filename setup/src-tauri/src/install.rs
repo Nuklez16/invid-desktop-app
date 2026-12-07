@@ -279,7 +279,8 @@ mod imp {
             .set_args(&[HIDDEN_ARG])
             .build()
             .map_err(|error| error.to_string())?;
-        if on { launcher.enable() } else { launcher.disable() }.map_err(|error| error.to_string())
+        let result = if on { launcher.enable() } else { launcher.disable() };
+        result.map_err(|error| error.to_string())
     }
 
     pub fn run(session: &Session, options: &InstallOptions, desktop: Option<PathBuf>) -> Result<(PathBuf, Option<String>), String> {
