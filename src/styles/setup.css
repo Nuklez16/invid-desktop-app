@@ -52,6 +52,7 @@
 .setup__meta {
   color: var(--ui-text-3);
   font-size: 13px;
+  line-height: 1.25;
 }
 
 /* Step bar */
@@ -184,6 +185,7 @@
 .setup__option-text {
   display: grid;
   gap: 2px;
+  line-height: 1.25;
 }
 
 /* Footer */

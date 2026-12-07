@@ -76,8 +76,13 @@ export function Setup() {
     return () => { current = false; };
   }, [dir]);
 
-  // Keyboard users land on the action of each new step.
+  // After the first screen, keyboard users land on the action of each new step.
+  const firstStep = useRef(true);
   useEffect(() => {
+    if (firstStep.current) {
+      firstStep.current = false;
+      return;
+    }
     focusTarget.current?.focus();
   }, [step.kind]);
 
@@ -91,7 +96,7 @@ export function Setup() {
   }
 
   async function startInstall() {
-    if (!info || !dirCheck?.ok) return;
+    if (!info) return;
     // The folder may have changed since it was checked (a full drive, a removed USB stick).
     const fresh = await native.checkDir(dir).catch((error): DirCheck => ({ ok: false, message: errorMessage(error) }));
     setDirCheck(fresh);
@@ -222,7 +227,7 @@ export function Setup() {
                   ref={focusTarget}
                   type="button"
                   class="button button--primary"
-                  disabled={!dirCheck?.ok}
+                  disabled={dirCheck?.ok === false}
                   onClick={() => void startInstall()}
                 >
                   <Icon name="download" />{actionLabel(info)}
