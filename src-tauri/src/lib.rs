@@ -6,7 +6,8 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Manager, WindowEvent};
 
 const TRAY_ID: &str = "main";
-// 32x32 RGBA pixels, generated from icons/128x128.png.
+// 32x32 RGBA pixels on a transparent background, rendered from
+// src/assets/brand/logo.svg.
 const TRAY_ICON: &[u8] = include_bytes!("../icons/tray.rgba");
 const TRAY_ICON_UNREAD: &[u8] = include_bytes!("../icons/tray-unread.rgba");
 // Taskbar badges for 1 to 9 unread messages, then "9+".
