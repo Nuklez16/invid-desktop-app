@@ -1,6 +1,9 @@
+import { isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState } from "preact/hooks";
 import logo from "../assets/brand/logo.svg";
-import { Toasts, toastError } from "../components/toast";
+import { ContextMenuHost } from "../components/contextMenu";
+import { toast, Toasts, toastError } from "../components/toast";
 import { isAbort, Spinner } from "../components/ui";
 import { Login } from "../features/auth/Login";
 import { Messages } from "../features/messages/Messages";
@@ -9,9 +12,9 @@ import { goOffline, heartbeat, unreadSummary, type UnreadSummary } from "../serv
 import { Boot, type BootState } from "./Boot";
 import { setUnreadBadge } from "./native";
 import { announceNewMessage } from "./notify";
-import { loadPrefs, savePrefs, type Prefs } from "./prefs";
+import { loadPrefs, onPrefsChanged, savePrefs, type Prefs } from "./prefs";
 import { TitleBar } from "./TitleBar";
-import { runStartupUpdate, updatesSupported } from "./updater";
+import { runStartupUpdate, updatesSupported, type UpdateState } from "./updater";
 
 const SUMMARY_POLL_MS = 20_000;
 const HEARTBEAT_MS = 60_000;
@@ -29,6 +32,11 @@ export function App() {
   const [boot, setBoot] = useState<BootState | null>({ phase: updatesSupported ? "checking" : "starting" });
   const [session, setSession] = useState<Session | null>(null);
   const [notice, setNotice] = useState("");
+  // An update check asked for from the tray menu, once it finds something.
+  const [manual, setManual] = useState<UpdateState | null>(null);
+  const checking = useRef(false);
+  const booting = useRef(true);
+  booting.current = boot !== null;
 
   const expired = () => {
     setSession(null);
@@ -45,6 +53,26 @@ export function App() {
   }
 
   useEffect(() => void start(updatesSupported), []);
+
+  async function checkForUpdates() {
+    if (!updatesSupported || checking.current || booting.current) return;
+    checking.current = true;
+    toast("Checking for updates");
+    const result = await runStartupUpdate((state) => {
+      if (state.phase !== "checking") setManual(state);
+    });
+    checking.current = false;
+    if (result === "current") {
+      setManual(null);
+      toast("You're up to date", `Invid Desktop v${__APP_VERSION__} is the latest version.`);
+    }
+  }
+
+  useEffect(() => {
+    if (!isTauri()) return undefined;
+    const off = listen("check-updates", () => void checkForUpdates());
+    return () => void off.then((unlisten) => unlisten(), () => undefined);
+  }, []);
 
   function signedIn(auth: SignedIn, remember: boolean) {
     try {
@@ -67,7 +95,13 @@ export function App() {
             : <Login key={notice} notice={notice} onSignedIn={signedIn} />}
         </>
       )}
+      {manual && (
+        <div class="update-overlay">
+          <Boot state={manual} onRetry={() => void checkForUpdates()} onSkip={() => setManual(null)} />
+        </div>
+      )}
       <Toasts />
+      <ContextMenuHost />
     </div>
   );
 }
@@ -80,6 +114,7 @@ function Workspace({ session, onSignedOut }: { session: Session; onSignedOut: ()
   const prefsRef = useRef(prefs);
   prefsRef.current = prefs;
   const seen = useRef<number | null>(null);
+  useEffect(() => onPrefsChanged(setPrefs), []);
   const refresh = useRef<() => void>(() => undefined);
 
   useEffect(() => {

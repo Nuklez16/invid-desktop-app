@@ -1,11 +1,15 @@
 use std::process::Command;
 
 use tauri::image::Image;
+#[cfg(target_os = "linux")]
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WindowEvent};
 
 const TRAY_ID: &str = "main";
+/// The tray icon's right-click menu: a small window drawn in the app's
+/// colours (tray-menu.html), where a native menu would follow the system theme.
+const TRAY_MENU: &str = "tray-menu";
 // 32x32 RGBA pixels on a transparent background, rendered from
 // src/assets/brand/logo.svg.
 const TRAY_ICON: &[u8] = include_bytes!("../icons/tray.rgba");
@@ -36,6 +40,52 @@ fn show_main_window(app: &AppHandle) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+    }
+}
+
+/// Opens the tray menu beside the pointer, as Windows places its own: above
+/// and to the right, flipped to stay inside the screen's work area.
+fn show_tray_menu(app: &AppHandle, cursor: PhysicalPosition<f64>) {
+    let Some(menu) = app.get_webview_window(TRAY_MENU) else {
+        return;
+    };
+    let Ok(size) = menu.outer_size() else {
+        return;
+    };
+    let (width, height) = (f64::from(size.width), f64::from(size.height));
+    let (mut x, mut y) = (cursor.x, cursor.y - height);
+    if let Ok(Some(monitor)) = app.monitor_from_point(cursor.x, cursor.y) {
+        let area = monitor.work_area();
+        let (left, top) = (f64::from(area.position.x), f64::from(area.position.y));
+        let (right, bottom) = (left + f64::from(area.size.width), top + f64::from(area.size.height));
+        if x + width > right {
+            x = cursor.x - width;
+        }
+        if y < top {
+            y = cursor.y;
+        }
+        x = x.clamp(left, (right - width).max(left));
+        y = y.clamp(top, (bottom - height).max(top));
+    }
+    let _ = menu.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32));
+    let _ = menu.show();
+    let _ = menu.set_focus();
+}
+
+/// An item picked in the tray menu window. The menu hides first.
+#[tauri::command]
+fn tray_menu(app: AppHandle, action: String) {
+    if let Some(menu) = app.get_webview_window(TRAY_MENU) {
+        let _ = menu.hide();
+    }
+    match action.as_str() {
+        "open" => show_main_window(&app),
+        "updates" => {
+            show_main_window(&app);
+            let _ = app.emit_to("main", "check-updates", ());
+        }
+        "quit" => app.exit(0),
+        _ => {}
     }
 }
 
@@ -112,33 +162,39 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec![HIDDEN_ARG]),
         ))
-        .invoke_handler(tauri::generate_handler![open_site, set_unread, quit_app])
+        .invoke_handler(tauri::generate_handler![open_site, set_unread, quit_app, tray_menu])
         .setup(|app| {
-            let open = MenuItem::with_id(app, "open", "Open Invid Desktop", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "Quit Invid Desktop", true, None::<&str>)?;
-            let rule = PredefinedMenuItem::separator(app)?;
-            let menu = Menu::with_items(app, &[&open, &rule, &quit])?;
-            TrayIconBuilder::with_id(TRAY_ID)
+            let tray = TrayIconBuilder::with_id(TRAY_ID)
                 .icon(tray_icon(false))
                 .tooltip("Invid Desktop")
-                .menu(&menu)
-                .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "open" => show_main_window(app),
-                    "quit" => app.exit(0),
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
+                .on_tray_icon_event(|tray, event| match event {
+                    TrayIconEvent::Click {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
                         ..
-                    } = event
-                    {
-                        show_main_window(tray.app_handle());
-                    }
-                })
-                .build(app)?;
+                    } => show_main_window(tray.app_handle()),
+                    TrayIconEvent::Click {
+                        button: MouseButton::Right,
+                        button_state: MouseButtonState::Up,
+                        position,
+                        ..
+                    } => show_tray_menu(tray.app_handle(), position),
+                    _ => {}
+                });
+            // Linux tray hosts report no clicks, only open a native menu.
+            #[cfg(target_os = "linux")]
+            let tray = {
+                let open = MenuItem::with_id(app, "open", "Open Invid Desktop", true, None::<&str>)?;
+                let quit = MenuItem::with_id(app, "quit", "Quit Invid Desktop", true, None::<&str>)?;
+                let rule = PredefinedMenuItem::separator(app)?;
+                tray.menu(&Menu::with_items(app, &[&open, &rule, &quit])?)
+                    .on_menu_event(|app, event| match event.id.as_ref() {
+                        "open" => show_main_window(app),
+                        "quit" => app.exit(0),
+                        _ => {}
+                    })
+            };
+            tray.build(app)?;
             // The window is created hidden. A launch at sign-in stays in the
             // tray; every other launch shows it.
             if !std::env::args().any(|arg| arg == HIDDEN_ARG) {
@@ -148,11 +204,16 @@ pub fn run() {
         })
         // Closing the window keeps the app in the tray so messages still
         // arrive. Quit from the tray or the account menu exits.
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
                 let _ = window.hide();
             }
+            // The tray menu closes when a click lands anywhere else.
+            WindowEvent::Focused(false) if window.label() == TRAY_MENU => {
+                let _ = window.hide();
+            }
+            _ => {}
         });
 
     #[cfg(windows)]

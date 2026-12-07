@@ -26,12 +26,12 @@ export async function announceNewMessage(session: Session, prefs: Prefs, signal:
       .filter((row) => row.unreadCount > 0 && row.lastSenderId !== session.user.id)
       .sort((a, b) => (b.lastMessageAt ?? "").localeCompare(a.lastMessageAt ?? ""))[0];
   } catch {
-    if (signal.aborted) return;
+    if (signal.aborted || prefs.muted) return;
     // The count went up but the list did not load: still worth a sound.
     playMessageSound(prefs);
     return;
   }
-  if (!latest || latest.isMuted) return;
+  if (prefs.muted || !latest || latest.isMuted) return;
 
   const key = `${latest.conversationId}:${latest.lastMessageAt}`;
   if (key === announced) return;
