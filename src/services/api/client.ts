@@ -12,8 +12,12 @@ export class ApiError extends Error {
 export interface RequestOptions {
   method?: "GET" | "POST" | "PATCH" | "DELETE";
   body?: object;
+  /** A multipart body (file uploads). The browser sets the boundary header. */
+  form?: FormData;
   token?: string;
   signal?: AbortSignal;
+  /** Milliseconds before the request gives up. Default 15 seconds. */
+  timeout?: number;
 }
 
 // The browser path is same-origin for local frontend tests. Native traffic
@@ -24,14 +28,14 @@ function send(path: string, init: RequestInit, redirects = 0): Promise<Response>
     : fetch(path, init);
 }
 
-function init(headers: Headers, { method, body, token, signal }: RequestOptions): RequestInit {
+function init(headers: Headers, { method, body, form, token, signal, timeout: ms = 15_000 }: RequestOptions): RequestInit {
   if (body) headers.set("Content-Type", "application/json");
   if (token) headers.set("Authorization", `Bearer ${token}`);
-  const timeout = AbortSignal.timeout(15_000);
+  const timeout = AbortSignal.timeout(ms);
   return {
     headers,
-    method: method ?? (body ? "POST" : "GET"),
-    body: body ? JSON.stringify(body) : undefined,
+    method: method ?? (body || form ? "POST" : "GET"),
+    body: form ?? (body ? JSON.stringify(body) : undefined),
     signal: AbortSignal.any(signal ? [signal, timeout] : [timeout]),
     redirect: "error",
     credentials: "omit",

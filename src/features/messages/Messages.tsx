@@ -1,16 +1,22 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { canQuit, openAtSignIn, openSite, profilePath, quitApp } from "../../app/native";
 import type { Prefs } from "../../app/prefs";
+import { ConfirmDialog, type Confirm } from "../../components/confirm";
+import { openMenu } from "../../components/contextMenu";
 import { shortTime } from "../../components/time";
-import { toastError } from "../../components/toast";
+import { toast, toastError } from "../../components/toast";
 import { Avatar, Dialog, EmptyState, errorMessage, Icon, IconButton, isAbort, useDismiss } from "../../components/ui";
 import type { Session } from "../../services/api/auth";
 import {
+  leaveConversation,
   listConversations,
+  markRead,
+  setThreadState,
   type Conversation,
   type Filter,
   type Person,
   type Thread,
+  type ThreadState,
 } from "../../services/api/messages";
 import { listFriendRequests, listFriends, type FriendRequest } from "../../services/api/social";
 import { Friends } from "../friends/Friends";
@@ -64,6 +70,7 @@ export function Messages({ session, hidden, home, prefs, onPrefs, onReady, onUnr
   const [accountMenu, setAccountMenu] = useState(false);
   const [settings, setSettings] = useState(false);
   const [atSignIn, setAtSignIn] = useState(false);
+  const [confirm, setConfirm] = useState<Confirm | null>(null);
   useEffect(() => {
     if (settings && openAtSignIn.available) void openAtSignIn.get().then(setAtSignIn, () => undefined);
   }, [settings]);
@@ -162,6 +169,65 @@ export function Messages({ session, hidden, home, prefs, onPrefs, onReady, onUnr
       row.conversationType !== "group" && row.primaryParticipant?.id === people[0].id);
     if (direct) open(direct.conversationId);
     else setView({ kind: "compose", to: people });
+  }
+
+  const patchRow = (id: string, change: Partial<Conversation>) =>
+    setRows((current) => current && current.map((row) => (row.conversationId === id ? { ...row, ...change } : row)));
+
+  async function rowState(row: Conversation, action: ThreadState, change: Partial<Conversation>, done?: [string, string]) {
+    try {
+      await setThreadState(session, row.conversationId, action);
+      patchRow(row.conversationId, change);
+      changed();
+      if (done) toast(...done);
+    } catch (failure) {
+      toastError("Couldn't update the conversation", failure);
+    }
+  }
+
+  function rowMenu(event: MouseEvent, row: Conversation) {
+    const id = row.conversationId;
+    const group = row.conversationType === "group";
+    const other = row.primaryParticipant;
+    const unread = row.unreadCount > 0 && !(id === activeId && view.kind === "messages");
+    openMenu(event, [
+      { icon: "chat", label: "Open conversation", run: () => open(id) },
+      unread && {
+        icon: "mark_chat_read",
+        label: "Mark as read",
+        run: () => markRead(session, id).then(() => { patchRow(id, { unreadCount: 0, hasMention: false }); changed(); }, (failure) => toastError("Couldn't mark it as read", failure)),
+      },
+      "rule",
+      { icon: "push_pin", label: row.isPinned ? "Unpin" : "Pin", run: () => rowState(row, row.isPinned ? "unpin" : "pin", { isPinned: !row.isPinned }) },
+      {
+        icon: row.isMuted ? "notifications" : "notifications_off",
+        label: row.isMuted ? "Unmute" : "Mute",
+        run: () => rowState(row, row.isMuted ? "unmute" : "mute", { isMuted: !row.isMuted }),
+      },
+      {
+        icon: "inventory_2",
+        label: row.isArchived ? "Move to inbox" : "Archive",
+        run: () => row.isArchived
+          ? rowState(row, "unarchive", { isArchived: false }, ["Moved to inbox", ""])
+          : rowState(row, "archive", { isArchived: true }, ["Conversation archived", "It comes back when someone replies."]),
+      },
+      "rule",
+      !group && other && other.username !== "Deleted User" && { icon: "person", label: "View profile", run: () => openSite(profilePath(other.id)) },
+      group && {
+        icon: "logout",
+        label: "Leave conversation",
+        danger: true,
+        run: () => setConfirm({
+          title: "Leave this conversation?",
+          body: "You will stop receiving messages from this group.",
+          label: "Leave",
+          run: () => leaveConversation(session, id).then(() => {
+            if (activeId === id) setActiveId(null);
+            changed();
+          }),
+        }),
+      },
+    ]);
   }
 
   const sorted = [...(rows ?? [])].sort((a, b) => Number(b.isPinned) - Number(a.isPinned));
@@ -267,6 +333,7 @@ export function Messages({ session, hidden, home, prefs, onPrefs, onReady, onUnr
                   class={`row${selected ? " is-selected" : ""}${unread ? " is-unread" : ""}`}
                   aria-current={selected ? "true" : undefined}
                   onClick={() => open(row.conversationId)}
+                  onContextMenu={(event) => rowMenu(event, row)}
                 >
                   {group ? (
                     <span class="row__pair">
@@ -394,6 +461,15 @@ export function Messages({ session, hidden, home, prefs, onPrefs, onReady, onUnr
           footer={<button type="button" class="button button--primary" onClick={() => setSettings(false)}>Done</button>}
         >
           <section class="settings">
+            <h3><Icon name="notifications_off" size={18} />Notifications</h3>
+            <Switch
+              label="Mute all notifications"
+              hint="Silences sounds, desktop notifications and taskbar flashes. Also in the tray menu."
+              on={prefs.muted}
+              onChange={(muted) => onPrefs({ ...prefs, muted })}
+            />
+          </section>
+          <section class="settings">
             <h3><Icon name="volume_up" size={18} />Sounds</h3>
             <Switch
               label="Message sounds"
@@ -439,6 +515,7 @@ export function Messages({ session, hidden, home, prefs, onPrefs, onReady, onUnr
           )}
         </Dialog>
       )}
+      {confirm && <ConfirmDialog confirm={confirm} onClose={() => setConfirm(null)} />}
     </div>
   );
 }

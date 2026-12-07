@@ -1,15 +1,21 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { openSite, profilePath } from "../../app/native";
+import { ConfirmDialog, type Confirm } from "../../components/confirm";
+import { copyImage, copyText, editEntries, openMenu, saveImage, type MenuEntry } from "../../components/contextMenu";
 import { clockTime, dayLabel, messageTime, sameDay } from "../../components/time";
 import { toast, toastError } from "../../components/toast";
-import { Avatar, Dialog, errorMessage, Icon, IconButton, isAbort, Spinner, useDismiss } from "../../components/ui";
+import { Avatar, errorMessage, Icon, IconButton, isAbort, Spinner, useDismiss } from "../../components/ui";
 import type { Session } from "../../services/api/auth";
 import { ApiError } from "../../services/api/client";
 import {
+  clientMsgId as newClientMsgId,
   deleteMessage,
   editMessage,
+  IMAGE_TYPES,
   leaveConversation,
+  MAX_IMAGE_BYTES,
+  MAX_IMAGES,
   openConversation,
   sendMessage,
   setBlocked,
@@ -21,6 +27,7 @@ import {
   type Participant,
   type Thread,
   type ThreadState,
+  uploadImages,
 } from "../../services/api/messages";
 
 const POLL_MS = 5_000;
@@ -49,16 +56,39 @@ interface Props {
   onAddPeople: (thread: Thread) => void;
 }
 
+/** A photo picked for the next message, with a local preview address. */
+interface PendingPhoto {
+  key: string;
+  file: File;
+  url: string;
+}
+
+const photoName = (src: string, type: string) => `invid-photo-${src.slice(-8).replace(/[^a-z0-9]/gi, "")}.${type.split("/")[1] || "jpg"}`;
+
+async function photoBlob(src: string): Promise<Blob> {
+  return (await fetch(src)).blob();
+}
+
+/** Open, Copy and Save for a photo that has loaded. */
+function photoEntries(src: string, onOpen: (src: string) => void): MenuEntry[] {
+  return [
+    { icon: "open_in_full", label: "Open photo", run: () => onOpen(src) },
+    {
+      icon: "content_copy",
+      label: "Copy photo",
+      run: () => void photoBlob(src).then(copyImage).then(() => toast("Photo copied"), (failure) => toastError("Couldn't copy the photo", failure)),
+    },
+    {
+      icon: "download",
+      label: "Save photo",
+      run: () => void photoBlob(src).then((blob) => saveImage(blob, photoName(src, blob.type)), (failure) => toastError("Couldn't save the photo", failure)),
+    },
+  ];
+}
+
 interface Banner {
   mode: "reply" | "edit";
   message: Message;
-}
-
-interface Confirm {
-  title: string;
-  body: string;
-  label: string;
-  run: () => Promise<unknown>;
 }
 
 function merge(previous: Message[], page: Message[]): Message[] {
@@ -89,6 +119,13 @@ export function ThreadView(props: Props) {
   const [find, setFind] = useState("");
   const [confirm, setConfirm] = useState<Confirm | null>(null);
   const [unreadFrom, setUnreadFrom] = useState<number | null>(null);
+  const [photos, setPhotosState] = useState<PendingPhoto[]>([]);
+  const [dragging, setDragging] = useState(false);
+  const [viewer, setViewer] = useState<string | null>(null);
+  const photosRef = useRef<PendingPhoto[]>([]);
+  const filePicker = useRef<HTMLInputElement>(null);
+  // Previews shown in messages still sending; released when the thread closes.
+  const localUrls = useRef<string[]>([]);
   const scroller = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const view = useRef(new AbortController());
@@ -136,6 +173,21 @@ export function ThreadView(props: Props) {
       view.current.abort();
     };
   }, [id]);
+
+  useEffect(() => () => {
+    for (const photo of photosRef.current) URL.revokeObjectURL(photo.url);
+    for (const url of localUrls.current) URL.revokeObjectURL(url);
+  }, []);
+
+  // Before paint, so an Escape pressed as the photo opens is not missed.
+  useLayoutEffect(() => {
+    if (!viewer) return undefined;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setViewer(null);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [viewer]);
 
   useEffect(() => {
     const field = input.current;
@@ -197,14 +249,40 @@ export function ThreadView(props: Props) {
   const patch = (messageId: number, change: Partial<Message>) =>
     setMessages((rows) => rows.map((row) => (row.id === messageId ? { ...row, ...change } : row)));
 
+  function setPhotos(next: PendingPhoto[]) {
+    photosRef.current = next;
+    setPhotosState(next);
+  }
+
+  /** Adds photos to the next message, within the server's types and limits. */
+  function addPhotos(files: File[]) {
+    if (!files.length || thread?.blockedEither) return;
+    const images = files.filter((file) => IMAGE_TYPES.includes(file.type));
+    const fitting = images.filter((file) => file.size <= MAX_IMAGE_BYTES);
+    const room = MAX_IMAGES - photosRef.current.length;
+    if (images.length < files.length) toast("Only photos can be attached", "Use JPG, PNG, WebP or GIF.", true);
+    else if (fitting.length < images.length) toast("That photo is too large", "Photos can be up to 10 MB each.", true);
+    else if (fitting.length > room) toast(`You can send up to ${MAX_IMAGES} photos at once`, "", true);
+    const added = fitting.slice(0, Math.max(0, room)).map((file) => ({ key: newClientMsgId(), file, url: URL.createObjectURL(file) }));
+    if (!added.length) return;
+    setPhotos([...photosRef.current, ...added]);
+    input.current?.focus();
+  }
+
+  function removePhoto(key: string) {
+    const photo = photosRef.current.find((item) => item.key === key);
+    if (photo) URL.revokeObjectURL(photo.url);
+    setPhotos(photosRef.current.filter((item) => item.key !== key));
+    input.current?.focus();
+  }
+
   async function send() {
     const text = input.current!.value.trim();
-    if (!text) return;
     const current = banner;
-    setBanner(null);
-    setText("");
-
     if (current?.mode === "edit") {
+      if (!text) return;
+      setBanner(null);
+      setText("");
       if (text === current.message.message) return;
       try {
         const result = await editMessage(session, id, current.message.id, text);
@@ -218,13 +296,21 @@ export function ThreadView(props: Props) {
       return;
     }
 
+    const attached = photosRef.current;
+    if (!text && !attached.length) return;
+    setBanner(null);
+    setText("");
+    setPhotos([]);
+
     const reply = current?.message;
-    const { clientMsgId, sent } = sendMessage(session, id, text, reply?.id);
+    const clientMsgId = newClientMsgId();
+    const preview: Media[] = attached.map((photo) => ({ url: photo.url, attachmentId: null, type: "image" }));
     stick.current = true;
     setMessages((rows) => [...rows, {
       id: Number.MAX_SAFE_INTEGER,
       clientMsgId,
       message: text,
+      media: preview,
       senderId: me,
       senderUsername: session.user.username,
       createdAt: new Date().toISOString(),
@@ -233,18 +319,24 @@ export function ThreadView(props: Props) {
       replyTo: reply ? { id: reply.id, senderUsername: reply.senderUsername, preview: reply.message } : null,
     }]);
     try {
-      const saved = await sent;
+      const mediaUrls = attached.length ? await uploadImages(session, attached.map((photo) => photo.file)) : [];
+      const saved = await sendMessage(session, id, text, { replyToMessageId: reply?.id, mediaUrls, id: clientMsgId }).sent;
+      localUrls.current.push(...attached.map((photo) => photo.url));
       setMessages((rows) => rows.some((row) => !row.sending && row.clientMsgId === clientMsgId)
         ? rows.filter((row) => !(row.sending && row.clientMsgId === clientMsgId))
-        : rows.map((row) => (row.clientMsgId === clientMsgId ? { ...saved, clientMsgId, type: "user" } : row)));
+        : rows.map((row) => (row.clientMsgId === clientMsgId
+          ? { ...saved, media: saved.media?.length ? saved.media : preview, clientMsgId, type: "user" }
+          : row)));
       newest.current = Math.max(newest.current, saved.id);
       setUnreadFrom(null);
       onChanged();
     } catch (failure) {
       setMessages((rows) => rows.filter((row) => row.clientMsgId !== clientMsgId));
-      toastError("Message not sent", failure);
+      toastError(attached.length ? "Photos not sent" : "Message not sent", failure);
       if (current) setBanner(current);
       if (!input.current?.value) setText(text);
+      if (!photosRef.current.length) setPhotos(attached);
+      else attached.forEach((photo) => URL.revokeObjectURL(photo.url));
     }
   }
 
@@ -347,6 +439,39 @@ export function ThreadView(props: Props) {
       onChanged();
     }),
   });
+  const reactionSet = thread?.capabilities?.reactionSet ?? DEFAULT_REACTIONS;
+  const startReply = (message: Message) => {
+    setBanner({ mode: "reply", message });
+    input.current?.focus();
+  };
+  const startEdit = (message: Message) => {
+    setBanner({ mode: "edit", message });
+    setText(message.message);
+  };
+
+  /** The message's right-click menu, and the hover toolbar's More button. */
+  function messageMenu(event: MouseEvent, message: Message) {
+    if (message.sending) return event.preventDefault();
+    const photo = (event.target as Element).closest?.("img.photo") as HTMLImageElement | null;
+    const selection = window.getSelection()?.toString().trim() ?? "";
+    const user = message.type !== "system";
+    const live = user && !message.deleted;
+    const canAct = live && !thread?.blockedEither;
+    const mine = message.senderId === me;
+    openMenu(event, [
+      canAct && { reactions: reactionSet, onPick: (emoji) => void react(message, emoji) },
+      ...(photo?.src ? [...photoEntries(photo.src, setViewer), "rule" as const] : []),
+      canAct && { icon: "reply", label: "Reply", run: () => startReply(message) },
+      canAct && mine && Boolean(message.message) && { icon: "edit", label: "Edit message", run: () => startEdit(message) },
+      selection
+        ? { icon: "content_copy", label: "Copy", hint: "Ctrl+C", run: () => void copyText(selection) }
+        : Boolean(message.message) && !message.deleted && { icon: "content_copy", label: "Copy text", run: () => void copyText(message.message) },
+      live && !mine && message.senderId !== null && { icon: "person", label: "View profile", run: () => openSite(profilePath(message.senderId!)) },
+      "rule",
+      canAct && mine && { icon: "delete", label: "Delete message", danger: true, run: () => remove(message) },
+    ]);
+  }
+
   const exit = group
     ? { icon: "logout", label: "Leave conversation", run: leave }
     : { icon: "block", label: thread?.blockedByMe ? `Unblock ${other?.username ?? ""}` : `Block ${other?.username ?? ""}`, run: block };
@@ -422,7 +547,31 @@ export function ThreadView(props: Props) {
       </header>
 
       <div class="thread__main">
-        <div class="thread__column">
+        <div
+          class={`thread__column${dragging ? " is-dropping" : ""}`}
+          onDragOver={(event) => {
+            if (!thread || thread.blockedEither || !event.dataTransfer?.types.includes("Files")) return;
+            event.preventDefault();
+            event.dataTransfer.dropEffect = "copy";
+            setDragging(true);
+          }}
+          onDragLeave={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false);
+          }}
+          onDrop={(event) => {
+            if (!event.dataTransfer?.files.length) return;
+            event.preventDefault();
+            setDragging(false);
+            addPhotos([...event.dataTransfer.files]);
+          }}
+        >
+          {dragging && (
+            <div class="thread__drop" aria-hidden="true">
+              <Icon name="add_photo_alternate" size={40} />
+              <strong>Drop photos to send</strong>
+              <small>Up to {MAX_IMAGES} JPG, PNG, WebP or GIF, 10 MB each</small>
+            </div>
+          )}
           <div class="thread__scroll" ref={scroller} onScroll={onScroll}>
             {error && (
               <div class="thread__state">
@@ -467,9 +616,12 @@ export function ThreadView(props: Props) {
                       {newDay && <div class="divider overline"><span />{dayLabel(message.createdAt)}<span /></div>}
                       {firstUnread && <div class="divider divider--new overline"><span />New messages<span /></div>}
                       {message.type === "system" ? (
-                        <div class="system-message"><Icon name="info" size={15} />{message.message}</div>
+                        <div class="system-message" onContextMenu={(event) => messageMenu(event, message)}><Icon name="info" size={15} />{message.message}</div>
                       ) : (
-                        <div class={`message${head ? " message--head" : ""}${mentionsMe(message) ? " message--mention" : ""}${message.sending ? " is-sending" : ""}`}>
+                        <div
+                          class={`message${head ? " message--head" : ""}${mentionsMe(message) ? " message--mention" : ""}${message.sending ? " is-sending" : ""}`}
+                          onContextMenu={(event) => messageMenu(event, message)}
+                        >
                           {head
                             ? <Avatar name={author} src={message.senderAvatar} size={36} round />
                             : <span class="message__time">{clockTime(message.createdAt)}</span>}
@@ -493,7 +645,7 @@ export function ThreadView(props: Props) {
                                 {message.editedAt && !message.deleted && <small> (edited)</small>}
                               </p>
                             )}
-                            {!message.deleted && <Attachments session={session} message={message} />}
+                            {!message.deleted && <Attachments session={session} message={message} onOpen={setViewer} />}
                             {reactions.length > 0 && (
                               <div class="message__reactions">
                                 {reactions.map(([emoji, reaction]) => (
@@ -511,19 +663,20 @@ export function ThreadView(props: Props) {
                           </div>
                           {usable && !thread.blockedEither && (
                             <div class="message__actions" role="toolbar" aria-label="Message actions">
-                              {(thread.capabilities?.reactionSet ?? DEFAULT_REACTIONS).map((emoji) => (
+                              {reactionSet.map((emoji) => (
                                 <button type="button" key={emoji} class="message__emoji" aria-label={`React ${emoji}`} onClick={() => react(message, emoji)}>
                                   {emoji}
                                 </button>
                               ))}
                               <span class="message__actions-rule" />
-                              <IconButton icon="reply" label="Reply" iconSize={18} onClick={() => { setBanner({ mode: "reply", message }); input.current?.focus(); }} />
+                              <IconButton icon="reply" label="Reply" iconSize={18} onClick={() => startReply(message)} />
                               {mine && (
                                 <>
-                                  <IconButton icon="edit" label="Edit" iconSize={18} onClick={() => { setBanner({ mode: "edit", message }); setText(message.message); }} />
+                                  <IconButton icon="edit" label="Edit" iconSize={18} onClick={() => startEdit(message)} />
                                   <IconButton icon="delete" label="Delete" iconSize={18} onClick={() => remove(message)} />
                                 </>
                               )}
+                              <IconButton icon="more_horiz" label="More" iconSize={18} onClick={(event) => messageMenu(event, message)} />
                             </div>
                           )}
                         </div>
@@ -560,7 +713,38 @@ export function ThreadView(props: Props) {
                         <IconButton icon="close" label="Cancel" iconSize={16} onClick={cancelBanner} />
                       </div>
                     )}
+                    {photos.length > 0 && banner?.mode !== "edit" && (
+                      <div class="composer__files" role="list" aria-label="Photos to send">
+                        {photos.map((photo) => (
+                          <div class="composer__file" role="listitem" key={photo.key}>
+                            <img src={photo.url} alt={photo.file.name} />
+                            <button type="button" class="composer__file-remove" aria-label={`Remove ${photo.file.name}`} title="Remove" onClick={() => removePhoto(photo.key)}>
+                              <Icon name="close" size={14} />
+                            </button>
+                          </div>
+                        ))}
+                        {photos.length < MAX_IMAGES && (
+                          <button type="button" class="composer__file-add" aria-label="Add another photo" title="Add another photo" onClick={() => filePicker.current?.click()}>
+                            <Icon name="add" size={22} />
+                          </button>
+                        )}
+                      </div>
+                    )}
                     <div class="composer__row">
+                      {banner?.mode !== "edit" && (
+                        <IconButton icon="add_photo_alternate" label="Attach photos" onClick={() => filePicker.current?.click()} />
+                      )}
+                      <input
+                        ref={filePicker}
+                        type="file"
+                        accept={IMAGE_TYPES.join(",")}
+                        multiple
+                        hidden
+                        onChange={(event) => {
+                          addPhotos([...(event.currentTarget.files ?? [])]);
+                          event.currentTarget.value = "";
+                        }}
+                      />
                       <textarea
                         ref={input}
                         rows={1}
@@ -569,6 +753,13 @@ export function ThreadView(props: Props) {
                         aria-label="Message"
                         onInput={(event) => { props.onDraft(event.currentTarget.value); resize(); }}
                         onKeyDown={onKey}
+                        onPaste={(event) => {
+                          const files = [...(event.clipboardData?.files ?? [])];
+                          if (!files.some((file) => file.type.startsWith("image/"))) return;
+                          event.preventDefault();
+                          addPhotos(files);
+                        }}
+                        onContextMenu={(event) => openMenu(event, editEntries(event.currentTarget, addPhotos))}
                       />
                       <IconButton icon="mood" label="Emoji" active={picker} onClick={() => setPicker(!picker)} />
                       <button type="button" class="button button--primary button--sm" onClick={send}>
@@ -583,7 +774,7 @@ export function ThreadView(props: Props) {
                       </div>
                     )}
                   </div>
-                  <p class="composer__hint">Enter to send · Shift + Enter for a new line</p>
+                  <p class="composer__hint">Enter to send · Shift + Enter for a new line · Paste or drop photos to attach</p>
                 </>
               )}
             </div>
@@ -594,6 +785,7 @@ export function ThreadView(props: Props) {
           <Details
             session={session}
             thread={thread}
+            onOpen={setViewer}
             photos={messages.flatMap((message) => (message.deleted ? [] : message.media ?? []).filter((media) => media.type === "image"))}
             onClose={props.onToggleDetails}
             actions={[
@@ -608,6 +800,17 @@ export function ThreadView(props: Props) {
       {confirm && (
         <ConfirmDialog confirm={confirm} onClose={() => setConfirm(null)} />
       )}
+      {viewer && (
+        <div class="lightbox" role="dialog" aria-modal="true" aria-label="Photo" onClick={() => setViewer(null)}>
+          <img
+            src={viewer}
+            alt="Shared photo"
+            onClick={(event) => event.stopPropagation()}
+            onContextMenu={(event) => openMenu(event, photoEntries(viewer, setViewer).slice(1))}
+          />
+          <IconButton icon="close" label="Close photo" size="md" onClick={() => setViewer(null)} />
+        </div>
+      )}
     </section>
   );
 }
@@ -620,39 +823,15 @@ function MenuItem({ icon, label, danger, onClick }: { icon: string; label: strin
   );
 }
 
-function ConfirmDialog({ confirm, onClose }: { confirm: Confirm; onClose: () => void }) {
-  const [busy, setBusy] = useState(false);
-  async function run() {
-    setBusy(true);
-    try {
-      await confirm.run();
-    } catch (failure) {
-      toastError(`${confirm.label} failed`, failure);
-    }
-    onClose();
-  }
-  return (
-    <Dialog
-      title={confirm.title}
-      onClose={onClose}
-      footer={
-        <>
-          <button type="button" class="button button--ghost" onClick={onClose}>Cancel</button>
-          <button type="button" class="button button--primary" disabled={busy} onClick={run}>{confirm.label}</button>
-        </>
-      }
-    >
-      <p class="dialog__text">{confirm.body}</p>
-    </Dialog>
-  );
-}
-
-function Photo({ session, media }: { session: Session; media: Media }) {
-  const [src, setSrc] = useState("");
+function Photo({ session, media, onOpen }: { session: Session; media: Media; onOpen: (src: string) => void }) {
+  const local = media.url.startsWith("blob:");
+  const [src, setSrc] = useState(local ? media.url : "");
   const [failed, setFailed] = useState(false);
   // A signed address changes on every load; the attachment behind it does not.
   const identity = media.attachmentId ?? media.url;
   useEffect(() => {
+    // A photo being sent shows its local preview.
+    if (local) return setSrc(media.url);
     const view = new AbortController();
     let address = "";
     session.media(media.url, view.signal).then((blob) => {
@@ -665,10 +844,12 @@ function Photo({ session, media }: { session: Session; media: Media }) {
     };
   }, [identity]);
   if (failed) return <span class="attachment"><Icon name="image" size={18} />Photo unavailable</span>;
-  return src ? <img class="photo" src={src} alt="Shared photo" /> : <span class="photo photo--loading" />;
+  return src
+    ? <img class="photo" src={src} alt="Shared photo" onClick={() => onOpen(src)} />
+    : <span class="photo photo--loading" />;
 }
 
-function Attachments({ session, message }: { session: Session; message: Message }) {
+function Attachments({ session, message, onOpen }: { session: Session; message: Message; onOpen: (src: string) => void }) {
   const media = message.media ?? [];
   const pending = message.pendingAttachments?.length ?? 0;
   if (!media.length && !pending) return null;
@@ -676,7 +857,7 @@ function Attachments({ session, message }: { session: Session; message: Message 
   const files = media.filter((item) => item.type !== "image");
   return (
     <div class="message__media">
-      {photos.map((item) => <Photo key={item.attachmentId ?? item.url} session={session} media={item} />)}
+      {photos.map((item) => <Photo key={item.attachmentId ?? item.url} session={session} media={item} onOpen={onOpen} />)}
       {files.map((item) => (
         <button type="button" key={item.attachmentId ?? item.url} class="attachment" onClick={() => openSite("/inbox")}>
           <Icon name={item.type === "audio" ? "mic" : "perm_media"} size={18} />
@@ -693,11 +874,12 @@ interface DetailsProps {
   session: Session;
   thread: Thread;
   photos: Media[];
+  onOpen: (src: string) => void;
   onClose: () => void;
   actions: { icon: string; label: string; danger?: boolean; run: () => void }[];
 }
 
-function Details({ session, thread, photos, onClose, actions }: DetailsProps) {
+function Details({ session, thread, photos, onOpen, onClose, actions }: DetailsProps) {
   return (
     <aside class="details" aria-label="Conversation details">
       <div class="details__head">
@@ -711,7 +893,14 @@ function Details({ session, thread, photos, onClose, actions }: DetailsProps) {
             <small>{thread.participants.length} members</small>
           </div>
           {thread.participants.map((person) => (
-            <div class="member" key={person.id}>
+            <div
+              class="member"
+              key={person.id}
+              onContextMenu={(event) => openMenu(event, [
+                !person.isCurrentUser && person.username !== "Deleted User" && { icon: "person", label: "View profile", run: () => openSite(profilePath(person.id)) },
+                { icon: "content_copy", label: "Copy username", run: () => void copyText(person.username) },
+              ])}
+            >
               <Avatar name={person.username} src={person.avatar} presence={person.presence ?? "offline"} />
               <span class="member__text">
                 <strong>{person.username}</strong>
@@ -726,8 +915,14 @@ function Details({ session, thread, photos, onClose, actions }: DetailsProps) {
         <section>
           <div class="details__label"><span class="overline">Shared media</span></div>
           {photos.length ? (
-            <div class="details__media">
-              {photos.slice(-9).reverse().map((media) => <Photo key={media.attachmentId ?? media.url} session={session} media={media} />)}
+            <div
+              class="details__media"
+              onContextMenu={(event) => {
+                const photo = (event.target as Element).closest?.("img.photo") as HTMLImageElement | null;
+                if (photo?.src) openMenu(event, photoEntries(photo.src, onOpen));
+              }}
+            >
+              {photos.slice(-9).reverse().map((media) => <Photo key={media.attachmentId ?? media.url} session={session} media={media} onOpen={onOpen} />)}
             </div>
           ) : (
             <p class="details__note">Photos shared in the messages you have loaded appear here.</p>

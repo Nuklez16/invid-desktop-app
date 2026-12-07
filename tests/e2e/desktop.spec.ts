@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { expect, test, type Page, type Route } from "@playwright/test";
 
 // A small in-memory stand-in for the /mobile API on Invid.au. Shapes follow
@@ -35,12 +36,21 @@ interface Api {
   calls: string[];
   messages: Record<string, object>[];
   pinned: boolean;
+  read: boolean;
+  uploads: { contentType: string; size: number }[];
+  sent: Record<string, unknown>[];
 }
+
+// A 1x1 PNG, for profile pictures and shared photos.
+const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==", "base64");
 
 async function mockApi(page: Page): Promise<Api> {
   const api: Api = {
     calls: [],
     pinned: false,
+    read: false,
+    uploads: [],
+    sent: [],
     messages: [
       { id: 10, message: "lockjaw created the group", senderId: null, senderUsername: null, createdAt: minutesAgo(60), type: "system" },
       { id: 11, message: "Bracket is up, we're on Nuke first.", senderId: 2, senderUsername: "lockjaw", createdAt: minutesAgo(40), type: "user", reactions: {} },
@@ -52,17 +62,18 @@ async function mockApi(page: Page): Promise<Api> {
   let attempts = 0;
   const json = (route: Route, body: object, status = 200) => route.fulfill({ status, json: body });
 
-  // A 1x1 PNG standing in for a profile picture on the site.
-  await page.route("**/uploads/avatars/**", (route) => route.fulfill({
-    contentType: "image/png",
-    body: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==", "base64"),
-  }));
+  await page.route("**/uploads/avatars/**", (route) => route.fulfill({ contentType: "image/png", body: PNG }));
 
   await page.route("**/mobile/**", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
     const path = url.pathname.replace("/mobile", "");
-    const body = request.postDataJSON?.() ?? {};
+    let body: Record<string, unknown> = {};
+    try {
+      body = request.postDataJSON?.() ?? {};
+    } catch {
+      // A multipart upload, read below.
+    }
     api.calls.push(`${request.method()} ${path}`);
 
     if (path === "/auth/login") {
@@ -115,8 +126,8 @@ async function mockApi(page: Page): Promise<Api> {
         conversations: [
           conversation("group-1", "ANZ Open — Div 1", [lockjaw, snowman], {
             isPinned: api.pinned,
-            unreadCount: 3,
-            hasMention: true,
+            unreadCount: api.read ? 0 : 3,
+            hasMention: !api.read,
             lastMessage: last.message,
             lastSenderId: last.senderId,
             lastSenderUsername: last.senderUsername,
@@ -126,11 +137,31 @@ async function mockApi(page: Page): Promise<Api> {
         hasMore: false,
       });
     }
+    if (path === "/messages/media/upload") {
+      const contentType = request.headers()["content-type"] ?? "";
+      api.uploads.push({ contentType, size: request.postDataBuffer()?.length ?? 0 });
+      const count = (request.postDataBuffer()?.toString("latin1").match(/name="media"/g) ?? []).length;
+      return json(route, {
+        success: true,
+        files: Array.from({ length: count }, (_, index) => ({ url: `https://invid.au/mobile/messages/media/2026/12/07/up-${index}.png?sig=1`, type: "image" })),
+      });
+    }
+    if (path.startsWith("/messages/media/2026/")) return route.fulfill({ contentType: "image/png", body: PNG });
     if (path === "/messages/send") {
-      expect(body).toMatchObject({ conversationId: "group-1", message: "On my way" });
-      const saved = { id: 15, message: body.message, senderId: 1, senderUsername: "NuKleZ", createdAt: new Date().toISOString(), clientMsgId: body.clientMsgId, type: "user", reactions: {} };
+      expect(body).toMatchObject({ conversationId: "group-1" });
+      api.sent.push(body);
+      const mediaUrls = (body.mediaUrls as string[]) ?? [];
+      const saved = {
+        id: 15 + api.sent.length - 1, message: body.message, senderId: 1, senderUsername: "NuKleZ", createdAt: new Date().toISOString(),
+        clientMsgId: body.clientMsgId, type: "user", reactions: {},
+        media: mediaUrls.map((url, index) => ({ url, attachmentId: 500 + index, type: "image" })),
+      };
       api.messages.push(saved);
       return json(route, saved, 201);
+    }
+    if (path === "/messages/conversations/group-1/mark-read") {
+      api.read = true;
+      return json(route, { success: true });
     }
     if (path === "/messages/conversations/group-1/pin") {
       api.pinned = true;
@@ -182,8 +213,12 @@ async function logIn(page: Page) {
   await expect(page.getByRole("complementary", { name: "Conversations" })).toBeVisible();
 }
 
-const shot = (page: Page, name: string) =>
-  process.env.SCREENSHOT_DIR ? page.screenshot({ path: `${process.env.SCREENSHOT_DIR}/${name}.png` }) : Promise.resolve();
+// Waits out the menus' short fade-in before capturing.
+const shot = async (page: Page, name: string) => {
+  if (!process.env.SCREENSHOT_DIR) return;
+  await page.waitForTimeout(150);
+  await page.screenshot({ path: `${process.env.SCREENSHOT_DIR}/${name}.png` });
+};
 
 test.use({ viewport: { width: 1440, height: 900 } });
 
@@ -270,6 +305,205 @@ test("friends, a new message, notifications and signing out", async ({ page }) =
   await page.getByRole("button", { name: "Sign Out" }).click();
   await expect(page.getByRole("heading", { name: "Log in" })).toBeVisible();
   expect(api.calls).toContain("POST /auth/logout");
+});
+
+test("right-click menus in the inbox, a conversation and the message box", async ({ page }) => {
+  const api = await mockApi(page);
+  await logIn(page);
+  const list = page.getByRole("complementary", { name: "Conversations" });
+  const row = list.getByRole("button", { name: /ANZ Open/ });
+  const menu = page.getByRole("menu");
+
+  await row.click({ button: "right" });
+  await expect(menu.getByRole("menuitem", { name: "Mark as read" })).toBeVisible();
+  await expect(menu.getByRole("menuitem", { name: "Leave conversation" })).toBeVisible();
+  // Drawn with the app's popover surface, border and type, not the WebView's menu.
+  await expect(menu).toHaveCSS("background-color", "rgb(20, 20, 21)");
+  await expect(menu).toHaveCSS("border-top-color", "rgb(46, 46, 49)");
+  await expect(menu.getByRole("menuitem", { name: "Leave conversation" })).toHaveCSS("color", "rgb(255, 138, 158)");
+  await menu.getByRole("menuitem", { name: "Pin" }).hover();
+  await shot(page, "10-menu-conversation");
+  await menu.getByRole("menuitem", { name: "Mark as read" }).click();
+  await expect(menu).toBeHidden();
+  expect(api.calls).toContain("POST /messages/conversations/group-1/mark-read");
+  await expect(row.locator(".count")).toHaveCount(0);
+
+  await row.click();
+  const thread = page.getByRole("region", { name: "Conversation", exact: true });
+  await thread.getByText("Bracket is up").click({ button: "right" });
+  await expect(menu.getByRole("menuitem", { name: "React 👍" })).toBeVisible();
+  await expect(menu.getByRole("menuitem", { name: "Reply" })).toBeVisible();
+  await expect(menu.getByRole("menuitem", { name: /^Copy/ })).toBeVisible();
+  await expect(menu.getByRole("menuitem", { name: "View profile" })).toBeVisible();
+  await expect(menu.getByRole("menuitem", { name: "Delete message" })).toHaveCount(0);
+  await menu.getByRole("menuitem", { name: "Reply" }).hover();
+  await shot(page, "11-menu-message");
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeHidden();
+
+  // The hover toolbar's More button opens the same menu; your own messages can be edited and deleted.
+  await thread.getByText("<img src=x onerror=alert(1)>").hover();
+  await thread.locator(".message", { hasText: "<img src=x" }).getByRole("button", { name: "More" }).click();
+  await expect(menu.getByRole("menuitem", { name: "Edit message" })).toBeVisible();
+  await expect(menu.getByRole("menuitem", { name: "Delete message" })).toBeVisible();
+  await page.keyboard.press("ArrowDown");
+  await expect(menu.getByRole("menuitem").first()).toBeFocused();
+  await menu.getByRole("menuitem", { name: "Reply" }).click();
+  await expect(thread.getByText("Replying to")).toBeVisible();
+
+  const box = thread.getByLabel("Message", { exact: true });
+  await box.fill("hello");
+  await box.click({ button: "right" });
+  await expect(menu.getByRole("menuitem", { name: /^Paste/ })).toBeEnabled();
+  await expect(menu.getByRole("menuitem", { name: /^Select all/ })).toBeEnabled();
+  await expect(menu.getByRole("menuitem", { name: /^Cut/ })).toBeDisabled();
+  await shot(page, "12-menu-text");
+  await menu.getByRole("menuitem", { name: /^Select all/ }).click();
+  expect(await box.evaluate((field: HTMLTextAreaElement) => field.selectionEnd - field.selectionStart)).toBe(5);
+
+  // Anywhere else the WebView's own menu (Back, Reload, Inspect) does not open.
+  const prevented = await thread.locator(".thread__head").evaluate((element) =>
+    !element.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 700, clientY: 100 })));
+  expect(prevented).toBe(true);
+  await expect(menu).toBeHidden();
+});
+
+test("photos attach, preview, upload, send and open", async ({ page }) => {
+  const api = await mockApi(page);
+  await logIn(page);
+  await page.getByRole("complementary", { name: "Conversations" }).getByRole("button", { name: /ANZ Open/ }).click();
+  const thread = page.getByRole("region", { name: "Conversation", exact: true });
+  const box = thread.getByLabel("Message", { exact: true });
+  const picker = thread.locator('input[type="file"]');
+  const strip = thread.getByRole("list", { name: "Photos to send" });
+  const toastText = (text: string) => page.getByRole("status").filter({ hasText: text });
+  const lineup = readFileSync("src-tauri/icons/128x128@2x.png");
+  const bracket = readFileSync("src-tauri/icons/Square310x310Logo.png");
+
+  await expect(thread.getByRole("button", { name: "Attach photos" })).toBeVisible();
+  await picker.setInputFiles([
+    { name: "lineup.png", mimeType: "image/png", buffer: lineup },
+    { name: "bracket.png", mimeType: "image/png", buffer: bracket },
+    { name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("notes") },
+  ]);
+  await expect(toastText("Only photos can be attached")).toBeVisible();
+  await expect(strip.getByRole("listitem")).toHaveCount(2);
+  await box.fill("Lineup and bracket for tonight");
+  await shot(page, "13-attach");
+
+  await strip.getByRole("button", { name: "Remove bracket.png" }).click();
+  await expect(strip.getByRole("listitem")).toHaveCount(1);
+  await picker.setInputFiles({ name: "huge.png", mimeType: "image/png", buffer: Buffer.alloc(10 * 1024 * 1024 + 1) });
+  await expect(toastText("That photo is too large")).toBeVisible();
+  await expect(strip.getByRole("listitem")).toHaveCount(1);
+
+  // Dragging files over the conversation shows where to drop them.
+  const files = await page.evaluateHandle(() => {
+    const transfer = new DataTransfer();
+    transfer.items.add(new File(["x"], "dropped.png", { type: "image/png" }));
+    return transfer;
+  });
+  await thread.locator(".thread__column").dispatchEvent("dragover", { dataTransfer: files });
+  await expect(thread.getByText("Drop photos to send")).toBeVisible();
+  await shot(page, "14-drop");
+  await thread.locator(".thread__column").dispatchEvent("drop", { dataTransfer: files });
+  await expect(thread.getByText("Drop photos to send")).toBeHidden();
+  await expect(strip.getByRole("listitem")).toHaveCount(2);
+  await strip.getByRole("button", { name: "Remove dropped.png" }).click();
+
+  await box.press("Enter");
+  await expect(strip).toBeHidden();
+  await expect.poll(() => api.sent.length).toBe(1);
+  expect(api.uploads).toHaveLength(1);
+  expect(api.uploads[0].contentType).toMatch(/^multipart\/form-data; boundary=/);
+  expect(api.sent[0]).toMatchObject({
+    message: "Lineup and bracket for tonight",
+    mediaUrls: ["https://invid.au/mobile/messages/media/2026/12/07/up-0.png?sig=1"],
+  });
+  const sentPhoto = thread.locator(".message").last().locator("img.photo");
+  await expect(sentPhoto).toBeVisible();
+
+  await sentPhoto.click();
+  const viewer = page.getByRole("dialog", { name: "Photo" });
+  await expect(viewer).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(viewer).toBeHidden();
+
+  await sentPhoto.click({ button: "right" });
+  const menu = page.getByRole("menu");
+  await expect(menu.getByRole("menuitem", { name: "Open photo" })).toBeVisible();
+  await expect(menu.getByRole("menuitem", { name: "Copy photo" })).toBeVisible();
+  await expect(menu.getByRole("menuitem", { name: "Save photo" })).toBeVisible();
+  await menu.getByRole("menuitem", { name: "Open photo" }).hover();
+  await shot(page, "15-menu-photo");
+  await page.keyboard.press("Escape");
+
+  // A message can be photos alone.
+  await picker.setInputFiles({ name: "map.png", mimeType: "image/png", buffer: bracket });
+  await box.press("Enter");
+  await expect.poll(() => api.sent.length).toBe(2);
+  expect(api.sent[1]).toMatchObject({ message: "", mediaUrls: ["https://invid.au/mobile/messages/media/2026/12/07/up-0.png?sig=1"] });
+});
+
+test.describe("tray menu on Windows", () => {
+  test.use({ userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130 Safari/537.36" });
+
+  test("is themed like the app and changes the shared settings", async ({ browser }) => {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const app = await context.newPage();
+    await mockApi(app);
+    await logIn(app);
+
+    const tray = await context.newPage();
+    await tray.addInitScript(() => {
+      const view = window as unknown as Record<string, unknown>;
+      const calls: unknown[] = [];
+      let startup = false;
+      view.trayCalls = calls;
+      view.isTauri = true;
+      view.__TAURI_INTERNALS__ = {
+        metadata: { currentWindow: { label: "tray-menu" }, currentWebview: { label: "tray-menu", windowLabel: "tray-menu" } },
+        transformCallback: () => 0,
+        unregisterCallback: () => undefined,
+        async invoke(command: string, args: Record<string, unknown>) {
+          calls.push([command, args]);
+          if (command === "plugin:autostart|is_enabled") return startup;
+          if (command === "plugin:autostart|enable") startup = true;
+          if (command === "plugin:autostart|disable") startup = false;
+          return null;
+        },
+      };
+    });
+    await tray.setViewportSize({ width: 300, height: 340 });
+    await tray.goto("/tray-menu.html");
+    const menu = tray.getByRole("menu", { name: "Invid Desktop" });
+    await expect(menu.getByRole("menuitem", { name: "Open Invid Desktop" })).toBeVisible();
+    await expect(menu.getByRole("menuitem", { name: "Check for updates…" })).toBeVisible();
+    const startup = menu.getByRole("menuitemcheckbox", { name: "Start with Windows" });
+    await expect(startup).toHaveAttribute("aria-checked", "false");
+    await expect(tray.locator("body")).toHaveCSS("background-color", "rgb(20, 20, 21)");
+    await expect(menu.getByRole("menuitem", { name: "Quit Invid Desktop" })).toHaveCSS("color", "rgb(255, 138, 158)");
+
+    const mute = menu.getByRole("menuitemcheckbox", { name: "Mute notifications" });
+    await expect(mute).toHaveAttribute("aria-checked", "false");
+    await mute.click();
+    await expect(mute).toHaveAttribute("aria-checked", "true");
+    await startup.click();
+    await expect(startup).toHaveAttribute("aria-checked", "true");
+    await menu.getByRole("menuitem", { name: "Check for updates…" }).hover();
+    await menu.screenshot(process.env.SCREENSHOT_DIR ? { path: `${process.env.SCREENSHOT_DIR}/16-tray-menu.png` } : {});
+
+    await menu.getByRole("menuitem", { name: "Check for updates…" }).click();
+    const calls = await tray.evaluate(() => (window as unknown as { trayCalls: [string, Record<string, unknown>][] }).trayCalls);
+    expect(calls).toContainEqual(["tray_menu", { action: "updates" }]);
+    expect(calls).toContainEqual(["plugin:autostart|enable", expect.anything()]);
+    expect(calls.some(([command, args]) => command === "plugin:window|set_size" && JSON.stringify(args).includes("248"))).toBe(true);
+
+    // The main window picks up the tray's change.
+    await app.getByRole("button", { name: "Message settings" }).click();
+    await expect(app.getByRole("switch", { name: /Mute all notifications/ })).toBeChecked();
+    await context.close();
+  });
 });
 
 test("a remembered session resumes without the log-in form", async ({ page }) => {

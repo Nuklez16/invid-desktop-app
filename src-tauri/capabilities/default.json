@@ -12,6 +12,8 @@
     "core:window:allow-close",
     "core:window:allow-start-dragging",
     "core:window:allow-request-user-attention",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
     "notification:default",
     "autostart:allow-enable",
     "autostart:allow-disable",
@@ -93,6 +95,9 @@
         },
         {
           "url": "https://invid.au/mobile/messages/conversations/:conversationId/messages/:messageId/reactions"
+        },
+        {
+          "url": "https://invid.au/mobile/messages/media/upload"
         },
         {
           "url": "https://invid.au/mobile/messages/media/:year/:month/:day/:filename"
