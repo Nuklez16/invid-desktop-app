@@ -22,6 +22,8 @@ export interface Conversation {
   conversationType: "direct" | "group" | null;
   lastMessage: string | null;
   lastMessageAt: string | null;
+  /** The message the row shows (null before servers send it, or with no message). */
+  lastMessageId?: number | null;
   lastMessageType: "user" | "system";
   lastSenderId: number | null;
   lastSenderUsername: string | null;
@@ -133,8 +135,16 @@ export function sendMessage(
   return { clientMsgId: id, sent };
 }
 
-export function markRead(session: Session, id: string) {
-  return session.request(`${thread(id)}/mark-read`, { method: "POST" });
+/**
+ * Marks a conversation read up to `upToMessageId`, the newest message this
+ * window has shown, so one that arrived since stays unread and is still
+ * announced. Without it the server marks the whole thread read.
+ */
+export function markRead(session: Session, id: string, upToMessageId?: number | null) {
+  return session.request(`${thread(id)}/mark-read`, {
+    method: "POST",
+    ...(upToMessageId ? { body: { up_to_message_id: upToMessageId } } : {}),
+  });
 }
 
 export function compose(session: Session, recipients: string[], message: string) {

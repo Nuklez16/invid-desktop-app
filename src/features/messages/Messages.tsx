@@ -201,7 +201,7 @@ export function Messages({ session, hidden, home, prefs, onPrefs, onReady, onUnr
       unread && {
         icon: "mark_chat_read",
         label: "Mark as read",
-        run: () => markRead(session, id).then(() => { patchRow(id, { unreadCount: 0, hasMention: false }); changed(); }, (failure) => toastError("Couldn't mark it as read", failure)),
+        run: () => markRead(session, id, row.lastMessageId).then(() => { patchRow(id, { unreadCount: 0, hasMention: false }); changed(); }, (failure) => toastError("Couldn't mark it as read", failure)),
       },
       "rule",
       { icon: "push_pin", label: row.isPinned ? "Unpin" : "Pin", run: () => rowState(row, row.isPinned ? "unpin" : "pin", { isPinned: !row.isPinned }) },
