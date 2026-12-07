@@ -16,13 +16,14 @@ The visual baseline is Invid.au's public graphite kit in `/srv/invid/app/current
 | Accent, hover and links | `--ui-accent`, `--ui-accent-hover`, `--ui-accent-text` | `#F22043`, `#D01A3A`, `#FF5C78` |
 | Destructive text | `--ui-danger-text` | `#FF8A9E` |
 | Online, idle and mentions | `--ui-online`, `--ui-warn` | `#4ADE80`, `#FBBF24` |
+| Success tint (setup's finished check) | `--ui-online-tint` | `#4ADE80` at 12% |
 | Informational | `--ui-info` | `#7FB0F0` |
 
 Layouts sit on a 4px grid. Controls use a 4px radius, panels and dialogs 6px, counts and presence dots are fully rounded. Controls are 28px (compact), 36px (default) and 44px (auth and recipient fields). The title bar is 64px and pane headers 72px.
 
 ## Typography, icons and brand
 
-Inter Variable is the UI and reading face at 14px, with 13px for secondary controls and 12px for metadata. Saira Condensed 700, uppercase, is used for screen and dialog titles (20px) and the log-in heading (28px). Overlines are 11px, 600 weight, uppercase with 0.1em tracking. The "Invid.au" wordmark in the title bar is Causten Bold.
+Paths, file names and versions use `--ui-font-mono` (the system monospace). Inter Variable is the UI and reading face at 14px, with 13px for secondary controls and 12px for metadata. Saira Condensed 700, uppercase, is used for screen and dialog titles (20px) and the log-in heading (28px). Overlines are 11px, 600 weight, uppercase with 0.1em tracking. The "Invid.au" wordmark in the title bar is Causten Bold.
 
 Icons are Material Symbols Outlined ligatures from the site's subset font (`config/iconFontManifest.json` in the web checkout); an icon name outside that subset renders as text, so add it to the site subset and re-copy the font first. All fonts, the brand mark and the message sound are bundled under `src/assets/` from the web checkout's `static/` folder.
 
@@ -36,9 +37,10 @@ Icons are Material Symbols Outlined ligatures from the site's subset font (`conf
 | Popovers and menus | `.popover`, `.menu`, `.menu__item` | Close on Escape or an outside click (`useDismiss`). |
 | Dialogs | `.scrim`, `.dialog` (`Dialog` component) | Settings and confirmations for block, leave and delete. |
 | Feedback | `.spinner`, `.alert`, `.toast`, `.empty`, `.count` | Toasts appear under the title bar for five seconds. |
-| Title bar | `.titlebar` | Brand, inbox and notification buttons with unread badges, window controls. Also the window drag region. |
+| Title bar | `.titlebar` (`BrandMark`, `WindowControls`) | Brand, inbox and notification buttons with unread badges, window controls. Also the window drag region. The setup window uses the same brand and controls without maximise. |
+| Setup | `.setup`, `.setup__card` | 560px card with the accent top rule, a three-step bar, and the options, progress and outcome bodies. |
 | Conversation list | `.sidebar`, `.row` | 300px. Selected row is raised with an accent edge. |
 | Conversation | `.thread`, `.message`, `.composer`, `.details` | Message actions appear on hover or keyboard focus. Below 1100px the details panel floats over the conversation. |
 | Panes | `.pane`, `.tabs`, `.friend`, `.suggestions` | Friends and New message share the pane header. |
 
-Put reusable components in `src/components/` and their styles in `src/styles/base.css`. Keep layout rules in `shell.css` (title bar, log-in, loading) or `messages.css` (inbox, friends, compose).
+Put reusable components in `src/components/` and their styles in `src/styles/base.css`. Keep layout rules in `shell.css` (title bar, log-in, loading), `messages.css` (inbox, friends, compose) or `setup.css` (the setup window).

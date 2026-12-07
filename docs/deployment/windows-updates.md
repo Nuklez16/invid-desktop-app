@@ -23,13 +23,66 @@ Keep a secure backup of the updater signing key. The public verification key is 
 
 ## Publish
 
-1. Bump the npm, Cargo and Tauri versions together and update both lockfiles. Merge the release to `master`.
+1. Bump the npm, Cargo and Tauri versions together (`package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json` and `setup/src-tauri/Cargo.toml`; the setup's Tauri config reads `package.json`) and update the lockfiles. Merge the release to `master`.
 2. Run **Windows x64 installer** from `master` with **Publish this master build to the Windows update feed** enabled. Builds triggered by a push to `master` also produce a signed artifact for review.
 3. The publishing job verifies the installer checksum, uploads the installer, then publishes the manifest, reading each back through the R2 API. It then requests the public feed and raises a warning, without failing, if the hostname refuses the runner (bot protection can answer 403 to CI addresses). Publication rejects older versions and any different installer for an already published version.
-4. Download the NSIS installer from the workflow’s build artifact for distribution. Verify the first rollout on Windows with an older updater-enabled version installed.
+4. Download `Invid.au-Setup-<version>.exe` from the `invid-desktop-windows-x64-setup` artifact for new users (see [Installers](#installers)). Verify the first rollout on Windows with an older updater-enabled version installed.
 
 The feed publication and the GitHub release are separate. The feed can serve signed updates to installed apps without exposing the private source repository.
 
-## Installer artwork
+## Installers
+
+Each run of the workflow produces two installers. Both are built from the same commit and carry the same app.
+
+| Artifact | File | Use |
+| --- | --- | --- |
+| `invid-desktop-windows-x64-setup` | `Invid.au-Setup-<version>.exe` and its `.sha256` | **Give this to users** for a first install. The branded setup window from the owner's design. |
+| `invid-desktop-windows-x64` | `Invid Desktop_<version>_x64-setup.exe`, `.sha256` and `.sig` | The NSIS installer. It is the update payload the feed serves and the in-app updater runs (`installMode: passive`). It still works as a plain wizard installer if setup cannot run. |
+
+Neither is Authenticode-signed: the workflow signs only the updater signature (`.sig`), so Windows SmartScreen warns about an unknown publisher for both until publisher signing is set up.
+
+### How Invid.au Setup works
+
+Setup is a separate Tauri app in `setup/` (native crate `setup/src-tauri`, frontend `src/setup` with entry `setup/index.html`). It has no bundle; CI ships its release exe. It embeds the NSIS installer built earlier in the same job and only drives it, so the update path is unchanged.
+
+1. `setup/src-tauri/build.rs` embeds the file in `INVID_SETUP_PAYLOAD` and fails the build when it is unset, missing, or not the `_<version>_x64-setup.exe` for `package.json`'s version. It also requires `INVID_SETUP_INSTALLED_BYTES`, and reads the product name, the NSIS manufacturer (the second part of the identifier, `invid`), the main binary name and the sign-in argument from `src-tauri/`.
+2. The workflow step **Check a silent install and measure its size** runs the NSIS installer with `/S /D=<folder with a space>`. It checks the exit code, the installed exe, the uninstall key and the desktop shortcut, then reinstalls and uninstalls silently. The bytes it finds in the folder become `INVID_SETUP_INSTALLED_BYTES`.
+3. On Windows, setup shows the version, the payload size and "Needs N MB of free space" from those values. The default folder is the template's per-user default, `%LOCALAPPDATA%\Invid Desktop`. Browse uses the native folder picker and, like the NSIS directory page, appends `Invid Desktop` to the folder picked. A folder on a drive without enough space, or one the account cannot write to, shows an inline error and blocks Install.
+4. Install writes the payload to `%TEMP%` and runs `<payload> /S /D=<folder>` (raw arguments: `/D=` must be last and unquoted). It waits for the exit code. Progress is the installer process's bytes written (`GetProcessIoCounters`) against the measured installed size, capped at 99%. The file name is the newest file to change in the install folder. Setup finishes at 100% only when the exit code is 0, `<folder>\<MainBinaryName>` exists and the uninstall key's `InstallLocation` is that folder. Anything else shows the error state.
+5. "Create a desktop shortcut" unticked: setup deletes `Desktop\Invid Desktop.lnk` afterwards, but only if the install created it. It does not pass `/NS`, which would also skip the Start menu shortcut.
+6. "Open Invid.au when I sign in": setup builds the same `auto-launch` 0.6.1 entry `tauri-plugin-autostart` makes for the app's own setting, with name `Invid Desktop`, the installed exe and `--hidden`. That writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (or HKLM when elevated) and its `StartupApproved\Run` value, so the setting shows the right state. Unticked removes the entry.
+7. With an existing install (the uninstall key below), the options say which version is installed, lock the folder to the installed one (installing elsewhere would leave a second copy) and label the button Update, or Reinstall for the same or a newer version. Launch starts the installed exe detached. If setup itself was run as administrator, it starts the exe through Explorer so the app does not run elevated.
+
+Setup declares `asInvoker` in its manifest (`setup/src-tauri/setup.manifest`). Without it, Windows' installer detection would elevate an exe named "Setup", and the install could land in another account's profile. Setup's WebView profile lives in `%TEMP%\invid-setup-webview`. Setup needs the WebView2 runtime to open its own window. That is built into Windows 11 and current Windows 10. On a PC without it, use the NSIS installer, which downloads the runtime.
+
+To build setup locally on Windows, build the NSIS installer, then:
+
+```sh
+npm run build:setup
+INVID_SETUP_PAYLOAD="src-tauri/target/release/bundle/nsis/Invid Desktop_<version>_x64-setup.exe" \
+INVID_SETUP_INSTALLED_BYTES=<bytes> \
+cargo build --manifest-path setup/src-tauri/Cargo.toml --release --features tauri/custom-protocol
+```
+
+### What the NSIS template does
+
+Setup relies on the Tauri 2 NSIS template in tauri-bundler 2.11.0, the version `@tauri-apps/cli` 2.13.0 (package-lock) ships (`crates/tauri-bundler/src/bundle/windows/nsis/` at tag `tauri-cli-v2.13.0`). Recheck these facts when the CLI is upgraded:
+
+| Behaviour | Source |
+| --- | --- |
+| `/S` silent is standard NSIS. The template reads `/P` passive, `/NS` no shortcuts and `/UPDATE`. | `installer.nsi` 311-324 |
+| `/D=` sets `$INSTDIR` and takes precedence over the previous install location in the registry. | `installer.nsi` 332-335, 690-700 |
+| The default folder for `currentUser` is `$LOCALAPPDATA\${PRODUCTNAME}`, or the previous install's folder from `HKCU\Software\${MANUFACTURER}\${PRODUCTNAME}`. | `installer.nsi` 350-354, 697-699 |
+| The uninstall key is `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCTNAME}`, with `DisplayVersion`, `InstallLocation` (quoted), `UninstallString`, `MainBinaryName` and `EstimatedSize`. | `installer.nsi` 77-80, 444, 453-475 |
+| The installed exe is `$INSTDIR\${MAINBINARYNAME}.exe`: the Cargo package name (`invid-desktop-app`) unless `mainBinaryName` is set. | `installer.nsi` 410, `mod.rs` 601-603 |
+| A silent install always creates the desktop shortcut and the Start menu shortcut. `/NS` skips both. | `installer.nsi` 484-493, `shortcuts.nsh` 42-46, 71-75 |
+| A running app is closed with the Restart Manager without asking in silent mode. The install aborts if the app can't be closed (for example when it runs elevated). | `installer.nsi` 407, `process.nsh` 41-62 |
+| The reinstall/uninstall page is not shown in silent mode, so a reinstall or update overwrites files in place. Downgrades only abort when `allowDowngrades` is false (the default is true). | `installer.nsi` 241-242, 362-387 |
+| A missing WebView2 runtime is downloaded and installed silently. A failure aborts the install. | `webview2.nsh` 47-67 |
+| The app starts after a silent install only with `/R`. Setup doesn't pass it and launches the app itself. | `installer.nsi` 509-520 |
+| Uninstalling (not updating) deletes the `HKCU\…\Run` value named `${PRODUCTNAME}`, the sign-in entry. | `installer.nsi` 639-645 |
+| Exit codes are NSIS's own: 0 finished, 1 cancelled by the user, 2 aborted by the script (any `Abort` above). | NSIS manual, "Error Levels" |
+
+### Installer artwork
 
 The NSIS installer uses `src-tauri/installer/header.bmp` (150x57) and `sidebar.bmp` (164x314): 24-bit bitmaps drawn from the brand mark on the panel colour with the accent rule. NSIS draws its own wizard, so the pages keep the Windows look; only these images, the icon and the per-user install mode are set in `tauri.conf.json`.

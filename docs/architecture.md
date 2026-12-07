@@ -30,17 +30,21 @@ src/
   main.tsx                   Frontend entry point
   app/                       App shell, title bar, startup update, preferences, native bridges
   assets/                    Brand mark, fonts, icon font and sounds from the web checkout
-  components/                UI shared across features
+  components/                UI shared across features and the setup window
   features/                  Sign-in, messages and friends screens
   services/api/              HTTP transport, session and endpoint contracts
   styles/                    Design tokens, fonts and stylesheets
+  setup/                     Invid.au Setup window (first installs on Windows)
 src-tauri/
   Cargo.toml and Cargo.lock  Rust manifest and locked dependencies
   tauri.conf.json            App identity, window, build and bundle configuration
   capabilities/              Window permissions and the HTTP allow-list
   icons/                     Native app and installer icons
   src/lib.rs                 Tauri setup, tray icon and native commands
-tests/e2e/                   Browser workflows against a mocked Invid API
+setup/
+  index.html, vite.config.ts Second Vite entry for the setup window, built to dist-setup/
+  src-tauri/                 Setup's native crate: embeds and runs the NSIS installer
+tests/e2e/                   Browser workflows against a mocked Invid API, and the setup states
 ```
 
 ## Native boundary
@@ -53,7 +57,9 @@ tests/e2e/                   Browser workflows against a mocked Invid API
 - **Links:** pages that live on the site (profiles, registration, password reset, notification targets) open in the user's browser through the `open_site` command. It accepts a root-relative path and always prefixes `https://invid.au`.
 - **Session:** the access token stays in memory. With "Remember me", the rotating refresh token and the account name are kept in the WebView's local storage and exchanged for a new session on the next launch.
 
-CI builds with `cargo --locked`, so a new Rust dependency needs `Cargo.lock` updated on a machine with Rust installed.
+- **First install:** `Invid.au-Setup-<version>.exe` is a second, small Tauri app (`setup/src-tauri`, UI in `src/setup/`) that embeds the NSIS installer from the same build and runs it silently with the options picked in the designed setup window. The NSIS installer stays the update payload. See [Installers](deployment/windows-updates.md#installers).
+
+CI builds both crates with `cargo --locked`, so a new Rust dependency needs the crate's `Cargo.lock` (`src-tauri/` or `setup/src-tauri/`) updated on a machine with Rust installed.
 
 ## Adding a feature
 

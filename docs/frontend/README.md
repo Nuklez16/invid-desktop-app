@@ -10,6 +10,7 @@ Invid Desktop uses a local Preact and TypeScript UI built by Vite and displayed 
 | Title bar, notifications panel, window controls | `src/app/TitleBar.tsx` |
 | Browser links, window actions, unread badge, quit | `src/app/native.ts` |
 | Start-up update card | `src/app/Boot.tsx`, `src/app/updater.ts` |
+| Invid.au Setup window (first install) and its native commands | `src/setup/Setup.tsx`, `src/setup/native.ts`, `src/styles/setup.css` |
 | Sound, desktop notification and taskbar flash for a new message | `src/app/notify.ts` |
 | Sound preferences | `src/app/prefs.ts` |
 | Log in and two-factor | `src/features/auth/Login.tsx` |
@@ -17,7 +18,7 @@ Invid Desktop uses a local Preact and TypeScript UI built by Vite and displayed 
 | Conversation, composer, details panel | `src/features/messages/Thread.tsx` |
 | New message and "Add people" | `src/features/messages/Compose.tsx` |
 | Friends and friend requests | `src/features/friends/Friends.tsx` |
-| Icons, avatars, dialogs, toasts, time labels | `src/components/` |
+| Icons, avatars, dialogs, toasts, time labels, brand mark and window controls | `src/components/` |
 | HTTP transport, session rotation and endpoint types | `src/services/api/` |
 
 Components render server text as text nodes; nothing from the API is parsed as markup. Each screen aborts its requests when it unmounts.
@@ -30,6 +31,7 @@ Components render server text as text nodes; nothing from the API is parsed as m
 - **Friends** lists friends by presence with Online, All and Pending tabs, accepts or declines requests, and starts a direct or group message from a selection.
 - **New message** picks recipients from friends or a player search and sends the first message. The same screen adds people to a group you own.
 - **Notifications** in the title bar lists recent notifications, marks them read, and opens their target on the site.
+- **Setup** (`setup/`, its own window) installs the app: options (folder, open at sign-in, desktop shortcut), install progress, then finish, closed or error. An existing install is updated in place.
 
 Video and voice-note attachments are shown as a link to the site. Sending attachments, typing indicators and desktop alerts are not part of the app yet.
 
@@ -43,4 +45,4 @@ npx playwright install chromium
 npm run test:e2e
 ```
 
-Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE` to the path to a system Chromium to use it for the browser suite, and `SCREENSHOT_DIR` to a folder to save a screenshot of each screen. The suite builds the production frontend and covers sign-in errors, two-factor, a remembered session, reading and replying, reactions, pinning, search, friends, a new message, notifications, settings and sign-out. Browser tests use fixtures for credentials and messages. Native endpoint access, the frameless window and packaging need a host with the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
+Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE` to the path to a system Chromium to use it for the browser suite, and `SCREENSHOT_DIR` to a folder to save a screenshot of each screen. The suite builds both production frontends (the setup one is served on port 4174) and covers sign-in errors, two-factor, a remembered session, reading and replying, reactions, pinning, search, friends, a new message, notifications, settings and sign-out, plus every setup state with the native commands stubbed at `window.__TAURI_INTERNALS__`. Browser tests use fixtures for credentials and messages. Native endpoint access, the frameless window and packaging need a host with the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).

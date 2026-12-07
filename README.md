@@ -15,4 +15,6 @@ Use `npm run dev` to preview the frontend in a browser, `npm run build` to type-
 
 Run the browser workflow tests with `npm run test:e2e` after installing Chromium as described in the [frontend guide](docs/frontend/README.md#running-and-testing).
 
+Windows users install with **Invid.au Setup** (`Invid.au-Setup-<version>.exe`), a small branded app in `setup/` that wraps the NSIS installer the updater uses. Preview its window with `npm run dev:setup` and build its frontend with `npm run build:setup`. Building the exe needs that NSIS installer; see [Installers](docs/deployment/windows-updates.md#installers).
+
 Windows update hosting and release steps are in the [Windows updates guide](docs/deployment/windows-updates.md).
