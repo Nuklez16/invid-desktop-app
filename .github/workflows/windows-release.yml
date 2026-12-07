@@ -4,6 +4,11 @@ on:
   push:
     branches: [master]
   workflow_dispatch:
+    inputs:
+      publish_update:
+        description: Publish this master build to the Windows update feed
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -26,6 +31,8 @@ jobs:
       - name: Install dependencies
         run: npm ci
       - name: Build NSIS installer
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: npm run tauri build -- --ci --target x86_64-pc-windows-msvc --bundles nsis -- --locked
       - name: Verify build architecture and record checksum
         shell: pwsh
@@ -43,6 +50,9 @@ jobs:
             throw 'Expected one Windows x64 NSIS installer.'
           }
           $installer = $installers[0]
+          if (!(Test-Path -LiteralPath "$($installer.FullName).sig" -PathType Leaf)) {
+            throw 'Expected a Tauri update signature for the installer.'
+          }
           $digest = (Get-FileHash $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           Set-Content -LiteralPath "$($installer.FullName).sha256" -Value "$digest  $($installer.Name)" -Encoding ascii
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -51,4 +61,32 @@ jobs:
           path: |
             src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*_x64-setup.exe
             src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*_x64-setup.exe.sha256
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*_x64-setup.exe.sig
           if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.publish_update
+    needs: windows-x64
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: invid-desktop-windows-update-feed
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: invid-desktop-windows-x64
+          path: update-artifact
+      - name: Publish signed installer and update feed
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.UPDATE_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.UPDATE_R2_SECRET_ACCESS_KEY }}
+          R2_ACCOUNT_ID: ${{ vars.UPDATE_R2_ACCOUNT_ID }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: WHEN_REQUIRED
+          AWS_RESPONSE_CHECKSUM_VALIDATION: WHEN_REQUIRED
+        run: bash scripts/publish-windows-update.sh update-artifact

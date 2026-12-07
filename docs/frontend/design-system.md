@@ -1,36 +1,44 @@
 # Desktop design system
 
-The desktop visual baseline comes from Invid.au's public graphite kit in `/srv/invid/app/current/docs/frontend/`. Use `kit.md` for component specifications, `token-map.md` for web token names, and `typography.md` for font roles. The desktop kit implements the styles needed by the login, navigation, loading and inbox screens.
+The visual baseline is Invid.au's public graphite kit in `/srv/invid/app/current/docs/frontend/` (`kit.md`, `token-map.md`, `typography.md`), as composed in the "Invid Desktop" Claude Design project. Shared values live in `src/styles/tokens.css`.
 
 ## Surface and emphasis
 
-| Web kit role | Desktop token | Value |
+| Role | Token | Value |
 | --- | --- | --- |
-| Canvas and navigation | `--ui-canvas` | `#0B0B0C` |
-| Sunken inputs and wells | `--ui-sunken` | `#0F0F10` |
-| Cards and panels | `--ui-surface` | `#141415` |
-| Hover, selection and secondary actions | `--ui-raised` | `#1B1B1D` |
-| Dividers and control borders | `--ui-border`, `--ui-control-border` | `#232325`, `#2E2E31` |
-| Primary, secondary and metadata text | `--ui-text`, `--ui-text-2`, `--ui-text-3` | `#F4F4F5`, `#D4D4D8`, `#8B8B91` |
+| Canvas, title bar, conversation | `--ui-canvas` | `#0B0B0C` |
+| Sidebar, details panel, inputs | `--ui-sunken` | `#0F0F10` |
+| Cards, dialogs, popovers | `--ui-surface` | `#141415` |
+| Hover, selection, secondary buttons | `--ui-raised` | `#1B1B1D` |
+| Avatar and chip fill | `--ui-muted-fill` | `#26262A` |
+| Dividers and control borders | `--ui-border`, `--ui-control-border`, `--ui-control-hover` | `#232325`, `#2E2E31`, `#45454A` |
+| Primary, secondary, metadata and disabled text | `--ui-text`, `--ui-text-2`, `--ui-text-3`, `--ui-disabled` | `#F4F4F5`, `#D4D4D8`, `#8B8B91`, `#5E5E64` |
 | Accent, hover and links | `--ui-accent`, `--ui-accent-hover`, `--ui-accent-text` | `#F22043`, `#D01A3A`, `#FF5C78` |
-| Error text | `--ui-danger-text` | `#FF8A9E` |
+| Destructive text | `--ui-danger-text` | `#FF8A9E` |
+| Online, idle and mentions | `--ui-online`, `--ui-warn` | `#4ADE80`, `#FBBF24` |
+| Informational | `--ui-info` | `#7FB0F0` |
 
-Change shared values in `src/styles/tokens.css`. Keep feature layouts on the web kit's 4px spacing grid. Controls use a 4px radius, panels 6px, and avatars a fully rounded shape. Default controls are 36px tall and auth controls are 44px.
+Layouts sit on a 4px grid. Controls use a 4px radius, panels and dialogs 6px, counts and presence dots are fully rounded. Controls are 28px (compact), 36px (default) and 44px (auth and recipient fields). The title bar is 64px and pane headers 72px.
 
-## Typography and brand
+## Typography, icons and brand
 
-Inter Variable is the UI and reading face. Saira Condensed 700 is used for uppercase headings. Desktop uses the web kit's 42px, 28px and 20px heading sizes, plus 14px body, 13px small text and 12px metadata. The inset heading bar appears on workspace page titles. The centred login heading follows the auth treatment, with the Invid mark above it and the accent on the panel edge.
+Inter Variable is the UI and reading face at 14px, with 13px for secondary controls and 12px for metadata. Saira Condensed 700, uppercase, is used for screen and dialog titles (20px) and the log-in heading (28px). Overlines are 11px, 600 weight, uppercase with 0.1em tracking. The "Invid.au" wordmark in the title bar is Causten Bold.
 
-Both families are bundled from the web checkout, with licence files under `src/assets/fonts/`. The Invid mark comes from the web checkout's `static/images/brand/logo.svg`. The textual desktop wordmark uses the display face. Font definitions and Unicode subsets live in `src/styles/fonts.css`.
+Icons are Material Symbols Outlined ligatures from the site's subset font (`config/iconFontManifest.json` in the web checkout); an icon name outside that subset renders as text, so add it to the site subset and re-copy the font first. All fonts, the brand mark and the message sound are bundled under `src/assets/` from the web checkout's `static/` folder.
 
 ## Component patterns
 
-| Pattern | Desktop implementation |
-| --- | --- |
-| Navigation | 64px canvas bar, divider, 36px controls and raised active state. |
-| Auth pane | Centred surface panel, visible labels, primary submit action, and errors next to the form. |
-| Loading | A 20px accent spinner and visible status label. Reduced-motion settings stop its rotation. |
-| Inbox | Split list and reader, sunken thread surface, raised active row, accent unread count and segmented filters. At 700px and below the list and thread occupy the panel one at a time. |
-| Focus and empty states | Accent focus outlines, visible status text, retry controls for failed inbox requests, and keyboard focus that follows navigation and thread selection. |
+| Pattern | Class | Notes |
+| --- | --- | --- |
+| Buttons | `.button`, `--primary`, `--ghost`, `--sm`, `--lg`, `.icon-button` | Secondary by default. One primary action per view. |
+| Inputs | `.input`, `.field`, `.search`, `.check`, `.switch`, `.chips` | Accent border and focus ring on focus. Labels are always visible. |
+| Avatars | `.avatar` (`Avatar` component) | Initials on the muted fill, with the account picture over them when it loads. Square in lists, round for message authors and the account. The presence dot takes its ring colour from `--surface`, set by the container it sits on. |
+| Popovers and menus | `.popover`, `.menu`, `.menu__item` | Close on Escape or an outside click (`useDismiss`). |
+| Dialogs | `.scrim`, `.dialog` (`Dialog` component) | Settings and confirmations for block, leave and delete. |
+| Feedback | `.spinner`, `.alert`, `.toast`, `.empty`, `.count` | Toasts appear under the title bar for five seconds. |
+| Title bar | `.titlebar` | Brand, inbox and notification buttons with unread badges, window controls. Also the window drag region. |
+| Conversation list | `.sidebar`, `.row` | 300px. Selected row is raised with an accent edge. |
+| Conversation | `.thread`, `.message`, `.composer`, `.details` | Message actions appear on hover or keyboard focus. Below 1100px the details panel floats over the conversation. |
+| Panes | `.pane`, `.tabs`, `.friend`, `.suggestions` | Friends and New message share the pane header. |
 
-When adding a component, find its public web kit counterpart first. Put reusable DOM behavior in `src/components/` and keep layout rules in the feature stylesheet until another screen needs them.
+Put reusable components in `src/components/` and their styles in `src/styles/base.css`. Keep layout rules in `shell.css` (title bar, log-in, loading) or `messages.css` (inbox, friends, compose).

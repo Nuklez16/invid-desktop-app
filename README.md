@@ -1,6 +1,6 @@
 # Invid Desktop
 
-Desktop client for Invid.au, using Tauri 2, Rust, TypeScript and Vite. The first stage includes sign-in with two-factor authentication, Home, and a direct-message reader. See the [architecture guide](docs/architecture.md) and the [frontend and design system docs](docs/frontend/README.md).
+Desktop messaging client for Invid.au, using Tauri 2, Rust, Preact, TypeScript and Vite. It covers sign-in with two-factor authentication, the direct-message inbox (conversations, replies, reactions, groups), friends and notifications. See the [architecture guide](docs/architecture.md) and the [frontend and design system docs](docs/frontend/README.md).
 
 ## Local development
 
@@ -14,3 +14,5 @@ npm run tauri dev
 Use `npm run dev` to preview the frontend in a browser, `npm run build` to type-check and bundle the frontend, and `npm run tauri build` to build the native app and its installer bundles.
 
 Run the browser workflow tests with `npm run test:e2e` after installing Chromium as described in the [frontend guide](docs/frontend/README.md#running-and-testing).
+
+Windows update hosting and release steps are in the [Windows updates guide](docs/deployment/windows-updates.md).
