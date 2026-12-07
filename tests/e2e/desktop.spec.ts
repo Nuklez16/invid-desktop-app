@@ -506,6 +506,50 @@ test.describe("tray menu on Windows", () => {
   });
 });
 
+test("menu text sits left beside its icon, and the details panel stays as it was left", async ({ page }) => {
+  await mockApi(page);
+  await logIn(page);
+  // The icon keeps its own width; the label starts right after it.
+  const leftAligned = async (item: ReturnType<Page["getByRole"]>) => {
+    const icon = await item.locator(".icon").boundingBox();
+    const box = await item.boundingBox();
+    expect(icon!.width).toBeLessThan(24);
+    expect(icon!.x - box!.x).toBeLessThan(16);
+  };
+
+  await page.getByRole("button", { name: "Account menu" }).click();
+  await leftAligned(page.getByRole("button", { name: "Sign Out" }));
+  await shot(page, "17-account-menu");
+  await page.keyboard.press("Escape");
+
+  await page.getByRole("complementary", { name: "Conversations" }).getByRole("button", { name: /ANZ Open/ }).click();
+  const thread = page.getByRole("region", { name: "Conversation", exact: true });
+  await thread.getByRole("button", { name: "More conversation actions" }).click();
+  await leftAligned(page.getByRole("menuitem", { name: "Pin" }));
+  await leftAligned(page.getByRole("menuitem", { name: "Leave conversation" }));
+  await shot(page, "18-conversation-menu");
+  await page.keyboard.press("Escape");
+
+  const details = page.getByRole("complementary", { name: "Conversation details" });
+  await expect(details).toBeVisible();
+  await thread.getByRole("button", { name: "Conversation details" }).click();
+  await expect(details).toBeHidden();
+
+  // Closed stays closed after the app restarts.
+  await page.evaluate(() => localStorage.setItem("invid.session", JSON.stringify({ refreshToken: "refresh", user: { id: 1, username: "NuKleZ" } })));
+  await page.reload();
+  await page.getByRole("complementary", { name: "Conversations" }).getByRole("button", { name: /ANZ Open/ }).click();
+  await expect(thread.getByText("Bracket is up")).toBeVisible();
+  await expect(details).toBeHidden();
+
+  // And open stays open.
+  await thread.getByRole("button", { name: "Conversation details" }).click();
+  await expect(details).toBeVisible();
+  await page.reload();
+  await page.getByRole("complementary", { name: "Conversations" }).getByRole("button", { name: /ANZ Open/ }).click();
+  await expect(details).toBeVisible();
+});
+
 test("a remembered session resumes without the log-in form", async ({ page }) => {
   await mockApi(page);
   await page.addInitScript(() => {

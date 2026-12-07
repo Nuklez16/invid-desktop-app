@@ -617,8 +617,14 @@ textarea::placeholder {
   text-align: left;
 }
 
-.menu__item > span:first-child {
+/* A leading label fills the row; a leading icon keeps its size so the text
+   sits left beside it. */
+.menu__item > span:first-child:not(.icon) {
   flex: 1;
+}
+
+.menu__item > .icon {
+  flex: none;
 }
 
 .menu__item--sm {

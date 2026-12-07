@@ -24,6 +24,8 @@ import { Compose } from "./Compose";
 import { ThreadView } from "./Thread";
 
 const LIST_POLL_MS = 15_000;
+/** Whether the conversation details panel was last left open or closed. */
+const DETAILS_KEY = "invid.details";
 const FRIENDS_POLL_MS = 60_000;
 
 const FILTERS: [Filter, string][] = [["all", "All"], ["unread", "Unread"], ["groups", "Groups"], ["archived", "Archived"]];
@@ -65,7 +67,11 @@ export function Messages({ session, hidden, home, prefs, onPrefs, onReady, onUnr
   const [activeId, setActiveId] = useState<string | null>(null);
   const [friends, setFriends] = useState<Person[]>([]);
   const [requests, setRequests] = useState<FriendRequest[]>([]);
-  const [detailsOpen, setDetailsOpen] = useState(true);
+  const [detailsOpen, setDetailsOpen] = useState(() => localStorage.getItem(DETAILS_KEY) !== "closed");
+  const toggleDetails = (open: boolean) => {
+    setDetailsOpen(open);
+    localStorage.setItem(DETAILS_KEY, open ? "open" : "closed");
+  };
   const [filterMenu, setFilterMenu] = useState(false);
   const [accountMenu, setAccountMenu] = useState(false);
   const [settings, setSettings] = useState(false);
@@ -443,7 +449,7 @@ export function Messages({ session, hidden, home, prefs, onPrefs, onReady, onUnr
           draft={drafts.current.get(activeId) ?? ""}
           onDraft={(text) => drafts.current.set(activeId, text)}
           detailsOpen={detailsOpen}
-          onToggleDetails={() => setDetailsOpen(!detailsOpen)}
+          onToggleDetails={() => toggleDetails(!detailsOpen)}
           onChanged={changed}
           onGone={() => { setActiveId(null); changed(); }}
           onAddPeople={(thread) => setView({ kind: "compose", to: [], addTo: thread })}
