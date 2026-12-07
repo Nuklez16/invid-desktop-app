@@ -1,23 +1,20 @@
 import { isTauri } from "@tauri-apps/api/core";
 import { check, type Update } from "@tauri-apps/plugin-updater";
-import { loading } from "../components/ui";
 
-export async function applyStartupUpdate(root: HTMLElement): Promise<boolean> {
+/** Resolves true when an update is installing and the app is about to restart. */
+export async function applyStartupUpdate(status: (label: string) => void): Promise<boolean> {
   if (!isTauri() || !navigator.userAgent.includes("Windows")) return false;
 
-  root.className = "app app--signed-out";
-  root.replaceChildren(loading("Checking for updates…"));
+  status("Checking for updates");
   let update: Update | null = null;
 
   try {
     update = await check({ timeout: 4_000 });
     if (!update) return false;
 
-    root.replaceChildren(loading(`Downloading Invid Desktop ${update.version}…`));
+    status(`Downloading Invid Desktop ${update.version}`);
     await update.downloadAndInstall(({ event }) => {
-      if (event === "Finished") {
-        root.replaceChildren(loading("Installing update…"));
-      }
+      if (event === "Finished") status("Installing update");
     }, { timeout: 60_000, restartAfterInstall: true });
     return true;
   } catch {

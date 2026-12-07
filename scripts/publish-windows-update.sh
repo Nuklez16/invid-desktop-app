@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-: "${R2_ACCOUNT_ID:?Set UPDATE_R2_ACCOUNT_ID in GitHub Actions variables}"
+: "${R2_ACCOUNT_ID:?Set UPDATE_R2_ACCOUNT_ID in GitHub Actions variables or secrets}"
 : "${AWS_ACCESS_KEY_ID:?Set UPDATE_R2_ACCESS_KEY_ID in GitHub Actions secrets}"
 : "${AWS_SECRET_ACCESS_KEY:?Set UPDATE_R2_SECRET_ACCESS_KEY in GitHub Actions secrets}"
 
@@ -31,12 +31,20 @@ installer_key="$prefix/${version}/InvidDesktop-${sha}-setup.exe"
 installer_url="$origin/$installer_key"
 feed_key="$prefix/latest.json"
 
-status=$(curl --silent --show-error --max-time 20 --output "$scratch/current.json" \
-  --write-out '%{http_code}' "$origin/$feed_key?check=$(date +%s)")
-case "$status" in
-  200|404) ;;
-  *) printf 'Unexpected response %s from the update domain.\n' "$status" >&2; exit 1 ;;
-esac
+# Read and verify through the R2 API. The public hostname can refuse a CI
+# runner (bot protection answers 403), and that says nothing about the bucket.
+r2() { aws --endpoint-url "$endpoint" "$@"; }
+
+if r2 s3api head-object --bucket "$bucket" --key "$feed_key" >/dev/null 2>"$scratch/head.err"; then
+  r2 s3 cp "s3://$bucket/$feed_key" "$scratch/current.json" --only-show-errors
+  status=200
+elif grep -Eq '\(404\)|Not Found' "$scratch/head.err"; then
+  status=404
+else
+  cat "$scratch/head.err" >&2
+  printf 'Could not read the current update feed from R2.\n' >&2
+  exit 1
+fi
 
 node --input-type=module - "$version" "$installer_url" "$signature" "$status" "$scratch" <<'JS'
 import { readFileSync, writeFileSync } from "node:fs";
@@ -67,15 +75,24 @@ writeFileSync(`${directory}/latest.json`, JSON.stringify({
 }, null, 2) + "\n");
 JS
 
-aws --endpoint-url "$endpoint" s3 cp "$installer" "s3://$bucket/$installer_key" \
+r2 s3 cp "$installer" "s3://$bucket/$installer_key" \
   --content-type application/octet-stream --cache-control 'public,max-age=31536000,immutable' --only-show-errors
-curl --fail --silent --show-error --retry 3 --retry-all-errors --max-time 60 "$installer_url" \
-  --output "$scratch/remote.exe"
+r2 s3 cp "s3://$bucket/$installer_key" "$scratch/remote.exe" --only-show-errors
 printf '%s  %s\n' "$sha" "$scratch/remote.exe" | sha256sum --check
 
-aws --endpoint-url "$endpoint" s3 cp "$scratch/latest.json" "s3://$bucket/$feed_key" \
+r2 s3 cp "$scratch/latest.json" "s3://$bucket/$feed_key" \
   --content-type application/json --cache-control 'no-store' --only-show-errors
-curl --fail --silent --show-error --retry 3 --retry-all-errors --max-time 20 \
-  "$origin/$feed_key?published=$(date +%s)" --output "$scratch/published.json"
+r2 s3 cp "s3://$bucket/$feed_key" "$scratch/published.json" --only-show-errors
 cmp "$scratch/latest.json" "$scratch/published.json"
-printf 'Published Windows x64 update %s at %s/%s\n' "$version" "$origin" "$feed_key"
+printf 'Published Windows x64 update %s to %s/%s\n' "$version" "$bucket" "$feed_key"
+
+# Installed apps fetch the feed from the public hostname. Report what this
+# runner sees there without failing a publish that is already in the bucket.
+public=$(curl --silent --max-time 20 --output /dev/null --write-out '%{http_code}' \
+  "$origin/$feed_key?published=$(date +%s)" || true)
+if [[ $public == 200 ]]; then
+  printf 'The feed is public at %s/%s\n' "$origin" "$feed_key"
+else
+  printf '::warning::%s/%s answered %s to this runner. Check it from a normal network before relying on the update.\n' \
+    "$origin" "$feed_key" "$public"
+fi

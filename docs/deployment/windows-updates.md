@@ -14,7 +14,7 @@ Create an R2 S3 API token with **Object Read & Write** access to this bucket onl
 
 | Kind | Name | Value |
 | --- | --- | --- |
-| Variable | `UPDATE_R2_ACCOUNT_ID` | Cloudflare account ID for the bucket |
+| Variable or secret | `UPDATE_R2_ACCOUNT_ID` | Cloudflare account ID for the bucket |
 | Secret | `UPDATE_R2_ACCESS_KEY_ID` | Bucket-scoped S3 access key ID |
 | Secret | `UPDATE_R2_SECRET_ACCESS_KEY` | Bucket-scoped S3 secret access key |
 | Secret | `TAURI_SIGNING_PRIVATE_KEY` | Tauri updater signing key, already configured |
@@ -25,7 +25,7 @@ Keep a secure backup of the updater signing key. The public verification key is 
 
 1. Bump the npm, Cargo and Tauri versions together and update both lockfiles. Merge the release to `master`.
 2. Run **Windows x64 installer** from `master` with **Publish this master build to the Windows update feed** enabled. Builds triggered by a push to `master` also produce a signed artifact for review.
-3. The publishing job verifies the installer checksum, uploads the installer, confirms public delivery, then publishes and checks the manifest. Publication rejects older versions and any different installer for an already published version.
+3. The publishing job verifies the installer checksum, uploads the installer, then publishes the manifest, reading each back through the R2 API. It then requests the public feed and raises a warning, without failing, if the hostname refuses the runner (bot protection can answer 403 to CI addresses). Publication rejects older versions and any different installer for an already published version.
 4. Download the NSIS installer from the workflow’s build artifact for distribution. Verify the first rollout on Windows with an older updater-enabled version installed.
 
 The feed publication and the GitHub release are separate. The feed can serve signed updates to installed apps without exposing the private source repository.

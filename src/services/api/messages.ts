@@ -1,47 +1,158 @@
 import type { Session } from "./auth";
 
 export type Filter = "all" | "unread" | "groups" | "archived";
+export type Presence = "online" | "idle" | "offline";
+
+export interface Person {
+  id: number;
+  username: string;
+  avatar?: string | null;
+  presence?: Presence;
+  lastSeen?: string | null;
+}
+
+export interface Participant extends Person {
+  isCurrentUser?: boolean;
+  isOwner?: boolean;
+}
 
 export interface Conversation {
   conversationId: string;
   conversationName: string;
+  conversationType: "direct" | "group" | null;
   lastMessage: string | null;
   lastMessageAt: string | null;
+  lastMessageType: "user" | "system";
+  lastSenderId: number | null;
+  lastSenderUsername: string | null;
   unreadCount: number;
+  presence: Presence | null;
+  isPinned: boolean;
+  isMuted: boolean;
+  isArchived: boolean;
+  hasMention: boolean;
+  participants: Person[];
+  primaryParticipant: Person | null;
 }
+
+export interface Media {
+  url: string;
+  attachmentId: number | null;
+  type: string;
+}
+
+export type Reactions = Record<string, { count: number; userIds: number[] }>;
 
 export interface Message {
-  id: string | number;
+  id: number;
   message: string;
-  senderId: string | number | null;
-  senderUsername: string | null;
-  createdAt: string;
-  type: "user" | "system";
-  media?: unknown[];
+  deleted?: boolean;
+  editedAt?: string | null;
+  media?: Media[];
   pendingAttachments?: unknown[];
+  senderId: number | null;
+  senderUsername: string | null;
+  senderAvatar?: string | null;
+  createdAt: string;
+  type?: "user" | "system";
+  clientMsgId?: string | null;
+  reactions?: Reactions;
+  replyTo?: { id: number; senderUsername: string | null; preview: string; deleted?: boolean } | null;
+  /** Set locally while a send is in flight. */
+  sending?: boolean;
 }
 
-interface ConversationPage {
-  conversations: Conversation[];
-  hasMore: boolean;
-}
-
-interface Thread {
+export interface Thread {
+  conversationId: string;
   conversationName: string;
+  conversationType: "direct" | "group" | null;
+  participants: Participant[];
   messages: Message[];
   hasMore: boolean;
+  readCursors: Record<string, number | null>;
+  isArchived: boolean;
+  isPinned: boolean;
+  isMuted: boolean;
+  isOwner: boolean;
+  blockedEither: boolean;
+  blockedByMe: boolean;
+  accountDeleted: boolean;
+  previousReadMessageId: number | null;
+  capabilities?: { reactionSet?: string[] };
 }
+
+export type ThreadState = "archive" | "unarchive" | "pin" | "unpin" | "mute" | "unmute";
+
+const thread = (id: string) => `/messages/conversations/${encodeURIComponent(id)}`;
+const clientMsgId = () => `desktop-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
 export function listConversations(session: Session, filter: Filter, q: string, page: number, signal: AbortSignal) {
-  const params = new URLSearchParams({ filter, q, page: String(page), pageSize: "24" });
-  return session.get<ConversationPage>(`/messages/conversations?${params}`, signal);
+  const params = new URLSearchParams({ filter, page: String(page), pageSize: "50" });
+  if (q) params.set("q", q);
+  return session.request<{ conversations: Conversation[]; hasMore: boolean }>(`/messages/conversations?${params}`, { signal });
 }
 
-export function openConversation(session: Session, id: string, signal: AbortSignal, before?: Message["id"]) {
-  const params = new URLSearchParams({ pageSize: "40" });
-  if (before !== undefined) {
-    params.set("beforeMessageId", String(before));
-    params.set("markRead", "false");
-  }
-  return session.get<Thread>(`/messages/conversations/${encodeURIComponent(id)}?${params}`, signal);
+export function openConversation(
+  session: Session,
+  id: string,
+  signal: AbortSignal,
+  { before, markRead = true }: { before?: number; markRead?: boolean } = {},
+) {
+  const params = new URLSearchParams({ pageSize: "50" });
+  if (before !== undefined) params.set("beforeMessageId", String(before));
+  if (before !== undefined || !markRead) params.set("markRead", "false");
+  return session.request<Thread>(`${thread(id)}?${params}`, { signal });
+}
+
+export function sendMessage(session: Session, conversationId: string, message: string, replyToMessageId?: number) {
+  const id = clientMsgId();
+  const sent = session.request<Message>("/messages/send", {
+    body: { conversationId, message, mediaUrls: [], clientMsgId: id, ...(replyToMessageId ? { replyToMessageId } : {}) },
+  });
+  return { clientMsgId: id, sent };
+}
+
+export function compose(session: Session, recipients: string[], message: string) {
+  return session.request<{ conversationId: string; reused: boolean }>("/messages/compose", {
+    body: { clientMsgId: clientMsgId(), recipients, message },
+  });
+}
+
+export async function searchRecipients(session: Session, q: string, signal: AbortSignal): Promise<Person[]> {
+  const found = await session.request<{ users: Person[] }>(
+    `/messages/compose/search-users?q=${encodeURIComponent(q)}`,
+    { signal },
+  );
+  return found.users ?? [];
+}
+
+export function setThreadState(session: Session, id: string, action: ThreadState) {
+  return session.request(`${thread(id)}/${action}`, { method: "POST" });
+}
+
+export function editMessage(session: Session, id: string, messageId: number, message: string) {
+  return session.request<{ message: string; editedAt: string }>(`${thread(id)}/messages/${messageId}`, {
+    method: "PATCH",
+    body: { message },
+  });
+}
+
+export function deleteMessage(session: Session, id: string, messageId: number) {
+  return session.request(`${thread(id)}/messages/${messageId}`, { method: "DELETE" });
+}
+
+export function toggleReaction(session: Session, id: string, messageId: number, emoji: string) {
+  return session.request<{ reactions: Reactions }>(`${thread(id)}/messages/${messageId}/reactions`, { body: { emoji } });
+}
+
+export function addParticipants(session: Session, id: string, usernames: string[]) {
+  return session.request<{ addedUsernames: string[] }>(`${thread(id)}/participants`, { body: { usernames } });
+}
+
+export function leaveConversation(session: Session, id: string) {
+  return session.request(`${thread(id)}/leave`, { method: "POST" });
+}
+
+export function setBlocked(session: Session, userId: number, blocked: boolean) {
+  return session.request(`/users/${userId}/${blocked ? "block" : "unblock"}`, { method: "POST" });
 }

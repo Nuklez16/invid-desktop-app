@@ -1,12 +1,17 @@
-import { ApiError, request } from "./client";
+import { ApiError, fetchMedia, request, type RequestOptions } from "./client";
 
 interface Tokens {
   accessToken: string;
   refreshToken: string;
 }
 
+export interface User {
+  id: number;
+  username: string;
+}
+
 export interface SignedIn extends Tokens {
-  user: { id: number | string; username: string };
+  user: User;
 }
 
 export interface Challenge {
@@ -23,28 +28,64 @@ export function verifyCode(ticket: string, code: string): Promise<SignedIn> {
   return request("/auth/verify-2fa", { body: { ticket, code } });
 }
 
+// "Remember me" keeps the rotating refresh token and the account name for the
+// next launch. Access tokens stay in memory.
+const STORE_KEY = "invid.session";
+
+function readStored(): { refreshToken: string; user: User } | null {
+  try {
+    const stored = JSON.parse(localStorage.getItem(STORE_KEY) || "null");
+    return stored?.refreshToken && stored.user?.username ? stored : null;
+  } catch {
+    return null;
+  }
+}
+
 export class Session {
-  readonly user: SignedIn["user"];
+  readonly user: User;
   private tokens: Tokens;
   private refresh?: Promise<void>;
   private closing = false;
   private closed = false;
 
-  constructor(auth: SignedIn, private readonly onExpired: () => void) {
+  constructor(auth: SignedIn, private readonly remember: boolean, private readonly onExpired: () => void) {
     if (!auth.accessToken || !auth.refreshToken || !auth.user?.username) {
       throw new Error("Invid returned an incomplete sign-in response.");
     }
-    this.user = auth.user;
+    this.user = { id: Number(auth.user.id), username: auth.user.username };
     this.tokens = { accessToken: auth.accessToken, refreshToken: auth.refreshToken };
+    this.store();
   }
 
-  async get<T>(path: string, signal: AbortSignal): Promise<T> {
+  /** Resumes a remembered session. Null means the user has to log in. */
+  static async restore(onExpired: () => void): Promise<Session | null> {
+    const stored = readStored();
+    if (!stored) return null;
+    try {
+      const tokens = await request<Tokens>("/auth/refresh", { body: { refreshToken: stored.refreshToken } });
+      return new Session({ ...tokens, user: stored.user }, true, onExpired);
+    } catch (error) {
+      // A refused token is spent. A network failure leaves it for next launch.
+      if (error instanceof ApiError && error.status === 401) localStorage.removeItem(STORE_KEY);
+      return null;
+    }
+  }
+
+  async request<T>(path: string, options: Omit<RequestOptions, "token"> = {}): Promise<T> {
+    return this.authed((token) => request<T>(path, { ...options, token }), options.signal);
+  }
+
+  media(url: string, signal: AbortSignal): Promise<Blob> {
+    return this.authed((token) => fetchMedia(url, token, signal), signal);
+  }
+
+  private async authed<T>(call: (token: string) => Promise<T>, signal?: AbortSignal): Promise<T> {
     if (this.closing || this.closed) throw new Error("This session has ended.");
     const { accessToken } = this.tokens;
     try {
-      return await request<T>(path, { token: accessToken, signal });
+      return await call(accessToken);
     } catch (error) {
-      if (!(error instanceof ApiError) || error.status !== 401 || signal.aborted || this.closing || this.closed) {
+      if (!(error instanceof ApiError) || error.status !== 401 || signal?.aborted || this.closing || this.closed) {
         throw error;
       }
     }
@@ -54,14 +95,15 @@ export class Session {
       await this.refresh;
     }
     if (this.closing || this.closed) throw new Error("This session has ended.");
-    return request<T>(path, { token: this.tokens.accessToken, signal });
+    return call(this.tokens.accessToken);
   }
 
   private async rotate(): Promise<void> {
     try {
       const next = await request<Tokens>("/auth/refresh", { body: { refreshToken: this.tokens.refreshToken } });
       if (!next.accessToken || !next.refreshToken) throw new Error("Invid returned an incomplete session.");
-      this.tokens = next;
+      this.tokens = { accessToken: next.accessToken, refreshToken: next.refreshToken };
+      this.store();
     } catch (error) {
       if (error instanceof ApiError && error.status === 401 && !this.closing) {
         this.clear();
@@ -86,8 +128,17 @@ export class Session {
     }
   }
 
+  private store(): void {
+    if (this.remember) {
+      localStorage.setItem(STORE_KEY, JSON.stringify({ refreshToken: this.tokens.refreshToken, user: this.user }));
+    } else {
+      localStorage.removeItem(STORE_KEY);
+    }
+  }
+
   private clear(): void {
     this.closed = true;
     this.tokens = { accessToken: "", refreshToken: "" };
+    localStorage.removeItem(STORE_KEY);
   }
 }
