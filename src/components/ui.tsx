@@ -1,5 +1,7 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useState } from "preact/hooks";
+import defaultAvatar from "../assets/brand/default-avatar.png";
+import { loadAvatar } from "../services/api/client";
 import type { Presence } from "../services/api/messages";
 
 export function Icon({ name, size, fill, class: className }: { name: string; size?: number; fill?: boolean; class?: string }) {
@@ -14,30 +16,29 @@ export function Icon({ name, size, fill, class: className }: { name: string; siz
   );
 }
 
-export function initials(name: string): string {
-  const words = name.replace(/[^\p{L}\p{N}\s]/gu, " ").trim().split(/\s+/).filter(Boolean);
-  const letters = words.length > 1 ? words[0][0] + words[1][0] : (words[0] ?? name).slice(0, 2);
-  return letters.toUpperCase() || "?";
-}
-
 interface AvatarProps {
   name: string;
   src?: string | null;
   size?: number;
   round?: boolean;
   presence?: Presence | null;
-  /** Colour of the ring around the presence dot: the surface the avatar sits on. */
+  /** Shown in place of a picture, for a group. */
   icon?: string;
 }
 
 export function Avatar({ name, src, size = 36, round, presence, icon }: AvatarProps) {
-  const [failed, setFailed] = useState(false);
-  useEffect(() => setFailed(false), [src]);
+  // The site's default picture until the account's own one has loaded.
+  const [picture, setPicture] = useState(defaultAvatar);
+  useEffect(() => {
+    let current = true;
+    setPicture(defaultAvatar);
+    if (!icon) void loadAvatar(src).then((loaded) => { if (current && loaded) setPicture(loaded); });
+    return () => { current = false; };
+  }, [src, icon]);
   return (
-    <span class="avatar" style={{ width: `${size}px`, height: `${size}px` }}>
-      <span class={`avatar__face${round ? " avatar__face--round" : ""}`} style={{ fontSize: `${Math.round(size / 3)}px` }}>
-        {icon ? <Icon name={icon} size={Math.round(size * 0.6)} /> : initials(name)}
-        {src && !failed && <img src={src} alt="" loading="lazy" onError={() => setFailed(true)} />}
+    <span class="avatar" style={{ width: `${size}px`, height: `${size}px` }} title={name}>
+      <span class={`avatar__face${round ? " avatar__face--round" : ""}`}>
+        {icon ? <Icon name={icon} size={Math.round(size * 0.6)} /> : <img src={picture} alt="" />}
       </span>
       {presence && <span class={`avatar__dot avatar__dot--${presence}`} />}
     </span>

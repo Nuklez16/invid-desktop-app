@@ -4,7 +4,7 @@ import { expect, test, type Page, type Route } from "@playwright/test";
 // services/dm/dmMobileThreadService.js and controllers/mobileAppController.js
 // in the web checkout.
 const me = { id: 1, username: "NuKleZ", avatar: null, presence: "online" };
-const lockjaw = { id: 2, username: "lockjaw", avatar: null, presence: "online", lastSeen: "Online now" };
+const lockjaw = { id: 2, username: "lockjaw", avatar: "https://invid.au/uploads/avatars/lockjaw.png", presence: "online", lastSeen: "Online now" };
 const snowman = { id: 3, username: "sn0wman", avatar: null, presence: "idle", lastSeen: "Idle" };
 const mira = { id: 4, username: "mira", avatar: null, presence: "offline", lastSeen: "2 hours ago" };
 const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
@@ -51,6 +51,12 @@ async function mockApi(page: Page): Promise<Api> {
   };
   let attempts = 0;
   const json = (route: Route, body: object, status = 200) => route.fulfill({ status, json: body });
+
+  // A 1x1 PNG standing in for a profile picture on the site.
+  await page.route("**/uploads/avatars/**", (route) => route.fulfill({
+    contentType: "image/png",
+    body: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==", "base64"),
+  }));
 
   await page.route("**/mobile/**", async (route) => {
     const request = route.request();
@@ -201,7 +207,11 @@ test("log in with two-factor, read and reply in a conversation", async ({ page }
   // Message text is never parsed as markup.
   await expect(thread.getByText("<img src=x onerror=alert(1)>")).toBeVisible();
   await expect(thread.locator(".mention")).toHaveText("@NuKleZ");
-  await expect(page.getByRole("complementary", { name: "Conversation details" })).toContainText("3 members");
+  const details = page.getByRole("complementary", { name: "Conversation details" });
+  await expect(details).toContainText("3 members");
+  // An account's own picture is fetched and shown; the rest use the site default.
+  await expect(details.locator(".member", { hasText: "lockjaw" }).locator("img")).toHaveAttribute("src", /^blob:/);
+  await expect(details.locator(".member", { hasText: "sn0wman" }).locator("img")).toHaveAttribute("src", /default-avatar/);
   await shot(page, "02-thread");
 
   await thread.getByText("Bracket is up").hover();

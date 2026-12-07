@@ -14,6 +14,7 @@ The reference checkout is `/srv/invid/app/current`. The desktop app talks only t
 | Block and unblock | `users/:id/block`, `users/:id/unblock` | `services/friends/blockService.js` |
 | Friends and friend requests | `user/:username/friends`, `friends/pending`, `friends/accept`, `friends/reject` | `controllers/mobileAppController.js` |
 | Notifications and unread badges | `notifications`, `notifications/:id/open`, `notifications/read-all`, `unread-summary` | `controllers/mobile/mobileNotificationController.js` |
+| Profile pictures | `/uploads/avatars/…` (site root, public) | `middlewares/avatarUploads.js` |
 | Presence | `presence/heartbeat`, `presence/offline` | `controllers/mobileAppController.js` |
 
 The app polls: the open conversation every 5 seconds, the conversation list every 15, the unread summary every 20 and friends every 60. The site's Socket.IO server refuses a handshake from a WebView origin (`config/socket.js` `allowRequest`), so live events and typing indicators need either that origin allowed on the server or a native socket client here.

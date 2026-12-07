@@ -18,9 +18,9 @@ export interface RequestOptions {
 
 // The browser path is same-origin for local frontend tests. Native traffic
 // uses the scoped Rust HTTP client and goes straight to Invid.au.
-function send(path: string, init: RequestInit): Promise<Response> {
+function send(path: string, init: RequestInit, redirects = 0): Promise<Response> {
   return isTauri()
-    ? nativeFetch(`${SITE}${path}`, { ...init, maxRedirections: 0 })
+    ? nativeFetch(`${SITE}${path}`, { ...init, maxRedirections: redirects })
     : fetch(path, init);
 }
 
@@ -72,4 +72,43 @@ export async function fetchMedia(url: string, token: string, signal: AbortSignal
   const response = await send(`${target.pathname}${target.search}`, init(new Headers(), { token, signal }));
   if (!response.ok) throw new ApiError(response.status, "Could not load the photo.");
   return response.blob();
+}
+
+const AVATARS = "/uploads/avatars/";
+const avatars = new Map<string, Promise<string | null>>();
+
+/**
+ * Profile pictures are public on the site but sent with
+ * `Cross-Origin-Resource-Policy: same-site`, so the WebView refuses them in an
+ * <img>. They are fetched here instead and handed over as object URLs, kept
+ * for the life of the window. Resolves null when the default picture applies.
+ */
+export function loadAvatar(url: string | null | undefined): Promise<string | null> {
+  if (!url) return Promise.resolve(null);
+  let target: URL;
+  try {
+    target = new URL(url, SITE);
+  } catch {
+    return Promise.resolve(null);
+  }
+  const path = target.pathname;
+  if (target.origin !== SITE || !path.startsWith(AVATARS) || path === `${AVATARS}default.png`) {
+    return Promise.resolve(null);
+  }
+
+  let loading = avatars.get(path);
+  if (!loading) {
+    // A replaced picture answers with a redirect to the current one.
+    loading = send(path, { signal: AbortSignal.timeout(15_000), credentials: "omit" }, 3)
+      .then(async (response) => {
+        const blob = response.ok ? await response.blob() : null;
+        return blob?.type.startsWith("image/") ? URL.createObjectURL(blob) : null;
+      })
+      .catch(() => {
+        avatars.delete(path);
+        return null;
+      });
+    avatars.set(path, loading);
+  }
+  return loading;
 }
