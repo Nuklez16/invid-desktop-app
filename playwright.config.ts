@@ -6,8 +6,15 @@ export default defineConfig({
     baseURL: "http://localhost:4173",
     launchOptions: { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE },
   },
-  webServer: {
-    command: "npm run preview -- --port 4173 --strictPort",
-    url: "http://localhost:4173",
-  },
+  webServer: [
+    {
+      command: "npm run preview -- --port 4173 --strictPort",
+      url: "http://localhost:4173",
+    },
+    {
+      // Invid.au Setup (setup/vite.config.ts), for tests/e2e/setup.spec.ts.
+      command: "npm run preview:setup -- --port 4174 --strictPort",
+      url: "http://localhost:4174",
+    },
+  ],
 });
