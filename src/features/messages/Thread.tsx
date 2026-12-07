@@ -718,7 +718,7 @@ function Details({ session, thread, photos, onClose, actions }: DetailsProps) {
                 <small>{person.isCurrentUser ? "You" : person.isOwner ? "Owner" : "Member"}</small>
               </span>
               {!person.isCurrentUser && person.username !== "Deleted User" && (
-                <IconButton icon="person" label="View profile" onClick={() => openSite(profilePath(person.username))} />
+                <IconButton icon="person" label="View profile" onClick={() => openSite(profilePath(person.id))} />
               )}
             </div>
           ))}

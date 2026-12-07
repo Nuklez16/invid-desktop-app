@@ -64,7 +64,7 @@ export function Friends({ session, friends, requests, onMessage, onChanged }: Pr
         <button type="button" class="button button--sm" aria-label={`Message ${friend.username}`} onClick={() => onMessage([friend])}>
           <Icon name="chat_bubble" size={16} />Message
         </button>
-        <IconButton icon="person" label="View profile" iconSize={18} onClick={() => openSite(profilePath(friend.username))} />
+        <IconButton icon="person" label="View profile" iconSize={18} onClick={() => openSite(profilePath(friend.id))} />
       </div>
     );
   };

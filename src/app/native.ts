@@ -20,7 +20,7 @@ export function sitePath(link: string | null | undefined): string | null {
   }
 }
 
-export const profilePath = (username: string) => `/user-profile?username=${encodeURIComponent(username)}`;
+export const profilePath = (id: number) => `/profile/id/${id}`;
 
 /** Shows or clears the unread dot on the tray icon and the taskbar button. */
 export function setUnreadBadge(unread: boolean): void {

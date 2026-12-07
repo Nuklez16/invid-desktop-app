@@ -317,7 +317,7 @@ export function Messages({ session, hidden, home, prefs, onPrefs, onReady, onUnr
           />
           {accountMenu && (
             <div class="popover account-menu">
-              <button type="button" class="account-menu__profile" onClick={() => { setAccountMenu(false); openSite(profilePath(me.username)); }}>
+              <button type="button" class="account-menu__profile" onClick={() => { setAccountMenu(false); openSite(profilePath(me.id)); }}>
                 <Avatar name={me.username} src={myAvatar} size={40} round />
                 <span><strong>{me.username}</strong><small>View profile</small></span>
               </button>
