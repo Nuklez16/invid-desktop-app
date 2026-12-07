@@ -14,7 +14,7 @@ Create an R2 S3 API token with **Object Read & Write** access to this bucket onl
 
 | Kind | Name | Value |
 | --- | --- | --- |
-| Variable | `UPDATE_R2_ACCOUNT_ID` | Cloudflare account ID for the bucket |
+| Variable or secret | `UPDATE_R2_ACCOUNT_ID` | Cloudflare account ID for the bucket |
 | Secret | `UPDATE_R2_ACCESS_KEY_ID` | Bucket-scoped S3 access key ID |
 | Secret | `UPDATE_R2_SECRET_ACCESS_KEY` | Bucket-scoped S3 secret access key |
 | Secret | `TAURI_SIGNING_PRIVATE_KEY` | Tauri updater signing key, already configured |

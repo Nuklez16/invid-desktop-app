@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { openSite, profilePath } from "../../app/native";
+import { canQuit, openSite, profilePath, quitApp } from "../../app/native";
 import type { Prefs } from "../../app/prefs";
 import { shortTime } from "../../components/time";
 import { Avatar, Dialog, EmptyState, errorMessage, Icon, IconButton, isAbort, useDismiss } from "../../components/ui";
@@ -329,6 +329,11 @@ export function Messages({ session, hidden, home, prefs, onPrefs, onReady, onUnr
                 <button type="button" class="menu__item" onClick={() => { setAccountMenu(false); onSignOut(); }}>
                   <Icon name="logout" size={18} fill />Sign Out
                 </button>
+                {canQuit && (
+                  <button type="button" class="menu__item" onClick={quitApp}>
+                    <Icon name="close" size={18} />Quit Invid Desktop
+                  </button>
+                )}
               </div>
             </div>
           )}
