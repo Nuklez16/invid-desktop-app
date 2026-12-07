@@ -13,26 +13,29 @@
   --ui-accent: #f22043;
   --ui-accent-hover: #d01a3a;
   --ui-accent-text: #ff5c78;
+  --ui-accent-tint: rgb(242 32 67 / 12%);
+  --ui-accent-line: rgb(242 32 67 / 45%);
   --ui-danger-text: #ff8a9e;
+  --ui-info: #7fb0f0;
+  --ui-info-tint: rgb(59 125 216 / 12%);
+  --ui-info-line: rgb(59 125 216 / 45%);
+  --ui-warn: #fbbf24;
+  --ui-warn-tint: rgb(251 191 36 / 12%);
+  --ui-online: #4ade80;
   --ui-border: #232325;
   --ui-control-border: #2e2e31;
   --ui-control-hover: #45454a;
-  --ui-focus-ring: rgb(242 32 67 / 25%);
-  --ui-focus-tint: rgb(242 32 67 / 12%);
+  --ui-focus-ring: 0 0 0 3px rgb(242 32 67 / 25%);
+  --ui-shadow-pop: 0 8px 24px rgb(0 0 0 / 50%);
+  --ui-shadow-dialog: 0 24px 64px rgb(0 0 0 / 60%);
 
   --ui-font-ui: "Inter Variable", system-ui, sans-serif;
   --ui-font-display: "Saira Condensed", "Arial Narrow", sans-serif;
-  --ui-text-h1: 700 42px / 1.05 var(--ui-font-display);
-  --ui-text-h2: 700 28px / 1.1 var(--ui-font-display);
-  --ui-text-h3: 700 20px / 1.2 var(--ui-font-display);
-  --ui-text-body: 400 14px / 1.5 var(--ui-font-ui);
-  --ui-text-small: 500 13px / 1.45 var(--ui-font-ui);
-  --ui-text-caption: 400 12px / 1.4 var(--ui-font-ui);
+  --ui-font-brand: "Causten", var(--ui-font-display);
 
   --ui-radius-control: 4px;
   --ui-radius-panel: 6px;
   --ui-radius-pill: 999px;
-  --ui-control: 36px;
-  --ui-control-large: 44px;
   --ui-nav-height: 64px;
+  --ui-pane-head: 72px;
 }

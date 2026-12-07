@@ -6,6 +6,11 @@
     "main"
   ],
   "permissions": [
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-internal-toggle-maximize",
+    "core:window:allow-close",
+    "core:window:allow-start-dragging",
     {
       "identifier": "http:default",
       "allow": [
@@ -22,10 +27,67 @@
           "url": "https://invid.au/mobile/auth/logout"
         },
         {
+          "url": "https://invid.au/mobile/unread-summary"
+        },
+        {
+          "url": "https://invid.au/mobile/notifications"
+        },
+        {
+          "url": "https://invid.au/mobile/notifications/read-all"
+        },
+        {
+          "url": "https://invid.au/mobile/notifications/:id/open"
+        },
+        {
+          "url": "https://invid.au/mobile/presence/heartbeat"
+        },
+        {
+          "url": "https://invid.au/mobile/presence/offline"
+        },
+        {
+          "url": "https://invid.au/mobile/user/:username/friends"
+        },
+        {
+          "url": "https://invid.au/mobile/friends/pending"
+        },
+        {
+          "url": "https://invid.au/mobile/friends/accept"
+        },
+        {
+          "url": "https://invid.au/mobile/friends/reject"
+        },
+        {
+          "url": "https://invid.au/mobile/users/:id/block"
+        },
+        {
+          "url": "https://invid.au/mobile/users/:id/unblock"
+        },
+        {
+          "url": "https://invid.au/mobile/messages/send"
+        },
+        {
+          "url": "https://invid.au/mobile/messages/compose"
+        },
+        {
+          "url": "https://invid.au/mobile/messages/compose/search-users"
+        },
+        {
           "url": "https://invid.au/mobile/messages/conversations"
         },
         {
           "url": "https://invid.au/mobile/messages/conversations/:conversationId"
+        },
+        {
+          "url": "https://invid.au/mobile/messages/conversations/:conversationId/:action"
+        },
+        {
+          "url": "https://invid.au/mobile/messages/conversations/:conversationId/messages/:messageId"
+        },
+        {
+          "url": "https://invid.au/mobile/messages/conversations/:conversationId/messages/:messageId/reactions"
+        },
+        {
+          "url": "https://invid.au/mobile/messages/media/:year/:month/:day/:filename"
         }
       ]
     }
