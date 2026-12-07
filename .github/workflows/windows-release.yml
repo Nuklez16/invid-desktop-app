@@ -28,6 +28,12 @@ jobs:
           rustup update stable --no-self-update
           rustup override set stable
           rustup target add x86_64-pc-windows-msvc
+      # Reuses compiled dependencies between runs; only the app crate and the
+      # final link are rebuilt when Cargo.lock is unchanged.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          key: x86_64-pc-windows-msvc
       - name: Install dependencies
         run: npm ci
       - name: Build NSIS installer

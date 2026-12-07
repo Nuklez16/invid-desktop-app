@@ -6,10 +6,12 @@ import { Login } from "../features/auth/Login";
 import { Messages } from "../features/messages/Messages";
 import { Session, type SignedIn } from "../services/api/auth";
 import { goOffline, heartbeat, unreadSummary, type UnreadSummary } from "../services/api/social";
-import { loadPrefs, playMessageSound, savePrefs, type Prefs } from "./prefs";
+import { Boot, type BootState } from "./Boot";
 import { setUnreadBadge } from "./native";
+import { announceNewMessage } from "./notify";
+import { loadPrefs, savePrefs, type Prefs } from "./prefs";
 import { TitleBar } from "./TitleBar";
-import { applyStartupUpdate } from "./updater";
+import { runStartupUpdate, updatesSupported } from "./updater";
 
 const SUMMARY_POLL_MS = 20_000;
 const HEARTBEAT_MS = 60_000;
@@ -24,7 +26,7 @@ function Splash({ label }: { label: string }) {
 }
 
 export function App() {
-  const [starting, setStarting] = useState("Starting");
+  const [boot, setBoot] = useState<BootState | null>({ phase: updatesSupported ? "checking" : "starting" });
   const [session, setSession] = useState<Session | null>(null);
   const [notice, setNotice] = useState("");
 
@@ -33,13 +35,16 @@ export function App() {
     setNotice("Your session expired. Log in again.");
   };
 
-  useEffect(() => {
-    void (async () => {
-      if (await applyStartupUpdate(setStarting)) return;
-      setSession(await Session.restore(expired));
-      setStarting("");
-    })();
-  }, []);
+  async function start(update: boolean) {
+    // Anything but "current" leaves the card up: the installer is taking
+    // over, or the error state is waiting for a choice.
+    if (update && (await runStartupUpdate(setBoot)) !== "current") return;
+    setBoot({ phase: "starting" });
+    setSession(await Session.restore(expired));
+    setBoot(null);
+  }
+
+  useEffect(() => void start(updatesSupported), []);
 
   function signedIn(auth: SignedIn, remember: boolean) {
     try {
@@ -57,7 +62,9 @@ export function App() {
       ) : (
         <>
           <TitleBar />
-          {starting ? <Splash label={starting} /> : <Login key={notice} notice={notice} onSignedIn={signedIn} />}
+          {boot
+            ? <Boot state={boot} onRetry={() => void start(true)} onSkip={() => void start(false)} />
+            : <Login key={notice} notice={notice} onSignedIn={signedIn} />}
         </>
       )}
       <Toasts />
@@ -79,7 +86,9 @@ function Workspace({ session, onSignedOut }: { session: Session; onSignedOut: ()
     const view = new AbortController();
     refresh.current = () => {
       unreadSummary(session, view.signal).then((next) => {
-        if (seen.current !== null && next.messagesUnread > seen.current) playMessageSound(prefsRef.current);
+        if (seen.current !== null && next.messagesUnread > seen.current) {
+          void announceNewMessage(session, prefsRef.current, view.signal);
+        }
         seen.current = next.messagesUnread;
         setSummary(next);
       }, (failure) => {
@@ -96,11 +105,10 @@ function Workspace({ session, onSignedOut }: { session: Session; onSignedOut: ()
     };
   }, [session]);
 
-  const hasUnread = summary.messagesUnread > 0;
   useEffect(() => {
-    setUnreadBadge(hasUnread);
-    return () => setUnreadBadge(false);
-  }, [hasUnread]);
+    setUnreadBadge(summary.messagesUnread);
+    return () => setUnreadBadge(0);
+  }, [summary.messagesUnread]);
 
   async function signOut() {
     try {

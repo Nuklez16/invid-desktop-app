@@ -1,7 +1,7 @@
 use std::process::Command;
 
 use tauri::image::Image;
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, WindowEvent};
 
@@ -9,8 +9,22 @@ const TRAY_ID: &str = "main";
 // 32x32 RGBA pixels, generated from icons/128x128.png.
 const TRAY_ICON: &[u8] = include_bytes!("../icons/tray.rgba");
 const TRAY_ICON_UNREAD: &[u8] = include_bytes!("../icons/tray-unread.rgba");
+// Taskbar badges for 1 to 9 unread messages, then "9+".
 #[cfg(windows)]
-const OVERLAY_UNREAD: &[u8] = include_bytes!("../icons/overlay-unread.rgba");
+const OVERLAYS: [&[u8]; 10] = [
+    include_bytes!("../icons/overlay-1.rgba"),
+    include_bytes!("../icons/overlay-2.rgba"),
+    include_bytes!("../icons/overlay-3.rgba"),
+    include_bytes!("../icons/overlay-4.rgba"),
+    include_bytes!("../icons/overlay-5.rgba"),
+    include_bytes!("../icons/overlay-6.rgba"),
+    include_bytes!("../icons/overlay-7.rgba"),
+    include_bytes!("../icons/overlay-8.rgba"),
+    include_bytes!("../icons/overlay-9.rgba"),
+    include_bytes!("../icons/overlay-9plus.rgba"),
+];
+/// Passed by the "open when I sign in" entry so the app starts in the tray.
+const HIDDEN_ARG: &str = "--hidden";
 
 fn tray_icon(unread: bool) -> Image<'static> {
     Image::new(if unread { TRAY_ICON_UNREAD } else { TRAY_ICON }, 32, 32)
@@ -61,21 +75,22 @@ fn open_site(path: String) -> Result<(), String> {
     command.spawn().map(|_| ()).map_err(|error| error.to_string())
 }
 
-/// Shows or clears the red unread dot on the tray icon and, on Windows, on
-/// the taskbar button.
+/// Shows the unread state the way chat apps do: a red dot on the tray icon
+/// and, on Windows, a red count badge on the taskbar button.
 #[tauri::command]
-fn set_unread(app: AppHandle, unread: bool) {
+fn set_unread(app: AppHandle, count: u32) {
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let _ = tray.set_icon(Some(tray_icon(unread)));
-        let _ = tray.set_tooltip(Some(if unread {
-            "Invid Desktop — unread messages"
-        } else {
-            "Invid Desktop"
-        }));
+        let _ = tray.set_icon(Some(tray_icon(count > 0)));
+        let tooltip = match count {
+            0 => "Invid Desktop".to_string(),
+            1 => "Invid Desktop — 1 unread message".to_string(),
+            many => format!("Invid Desktop — {many} unread messages"),
+        };
+        let _ = tray.set_tooltip(Some(tooltip));
     }
     #[cfg(windows)]
     if let Some(window) = app.get_webview_window("main") {
-        let overlay = unread.then(|| Image::new(OVERLAY_UNREAD, 32, 32));
+        let overlay = (count > 0).then(|| Image::new(OVERLAYS[(count.min(10) - 1) as usize], 32, 32));
         let _ = window.set_overlay_icon(overlay);
     }
 }
@@ -87,12 +102,21 @@ fn quit_app(app: AppHandle) {
 
 pub fn run() {
     let builder = tauri::Builder::default()
+        // Must be the first plugin. Starting the app again while it sits in
+        // the tray brings the running window forward instead.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main_window(app)))
         .plugin(tauri_plugin_http::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec![HIDDEN_ARG]),
+        ))
         .invoke_handler(tauri::generate_handler![open_site, set_unread, quit_app])
         .setup(|app| {
             let open = MenuItem::with_id(app, "open", "Open Invid Desktop", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open, &quit])?;
+            let quit = MenuItem::with_id(app, "quit", "Quit Invid Desktop", true, None::<&str>)?;
+            let rule = PredefinedMenuItem::separator(app)?;
+            let menu = Menu::with_items(app, &[&open, &rule, &quit])?;
             TrayIconBuilder::with_id(TRAY_ID)
                 .icon(tray_icon(false))
                 .tooltip("Invid Desktop")
@@ -114,6 +138,11 @@ pub fn run() {
                     }
                 })
                 .build(app)?;
+            // The window is created hidden. A launch at sign-in stays in the
+            // tray; every other launch shows it.
+            if !std::env::args().any(|arg| arg == HIDDEN_ARG) {
+                show_main_window(app.handle());
+            }
             Ok(())
         })
         // Closing the window keeps the app in the tray so messages still
