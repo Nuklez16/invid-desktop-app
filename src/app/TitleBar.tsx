@@ -44,7 +44,7 @@ export function TitleBar({ session, summary, onHome, onSummaryChanged }: Props) 
       <div class="titlebar__window">
         <button type="button" aria-label="Minimise" onClick={() => windowAction("minimize")}><Icon name="remove" size={16} /></button>
         <button type="button" aria-label="Maximise" onClick={() => windowAction("toggleMaximize")}><span class="titlebar__square" /></button>
-        <button type="button" class="titlebar__close" aria-label="Close" onClick={() => windowAction("close")}><Icon name="close" size={16} /></button>
+        <button type="button" class="titlebar__close" aria-label="Close" title="Close to tray" onClick={() => windowAction("close")}><Icon name="close" size={16} /></button>
       </div>
     </nav>
   );

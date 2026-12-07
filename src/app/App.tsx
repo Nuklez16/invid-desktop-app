@@ -7,6 +7,7 @@ import { Messages } from "../features/messages/Messages";
 import { Session, type SignedIn } from "../services/api/auth";
 import { goOffline, heartbeat, unreadSummary, type UnreadSummary } from "../services/api/social";
 import { loadPrefs, playMessageSound, savePrefs, type Prefs } from "./prefs";
+import { setUnreadBadge } from "./native";
 import { TitleBar } from "./TitleBar";
 import { applyStartupUpdate } from "./updater";
 
@@ -94,6 +95,12 @@ function Workspace({ session, onSignedOut }: { session: Session; onSignedOut: ()
       timers.forEach(clearInterval);
     };
   }, [session]);
+
+  const hasUnread = summary.messagesUnread > 0;
+  useEffect(() => {
+    setUnreadBadge(hasUnread);
+    return () => setUnreadBadge(false);
+  }, [hasUnread]);
 
   async function signOut() {
     try {

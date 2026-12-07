@@ -8,7 +8,7 @@ Invid Desktop uses a local Preact and TypeScript UI built by Vite and displayed 
 | --- | --- |
 | Startup, session restore, unread polling, presence heartbeat | `src/app/App.tsx` |
 | Title bar, notifications panel, window controls | `src/app/TitleBar.tsx` |
-| Browser links, window actions | `src/app/native.ts` |
+| Browser links, window actions, unread badge, quit | `src/app/native.ts` |
 | Sound preferences | `src/app/prefs.ts` |
 | Log in and two-factor | `src/features/auth/Login.tsx` |
 | Conversation list, account menu, message settings | `src/features/messages/Messages.tsx` |

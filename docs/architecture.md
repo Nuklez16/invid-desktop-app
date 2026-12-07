@@ -38,7 +38,7 @@ src-tauri/
   tauri.conf.json            App identity, window, build and bundle configuration
   capabilities/              Window permissions and the HTTP allow-list
   icons/                     Native app and installer icons
-  src/lib.rs                 Tauri setup and the `open_site` command
+  src/lib.rs                 Tauri setup, tray icon and native commands
 tests/e2e/                   Browser workflows against a mocked Invid API
 ```
 
@@ -46,6 +46,7 @@ tests/e2e/                   Browser workflows against a mocked Invid API
 
 - **HTTP:** requests go through Tauri's Rust HTTP plugin. `src-tauri/capabilities/default.json` lists every allowed `https://invid.au/mobile/…` path; add an endpoint there only after checking its server contract.
 - **Window:** the window has no system frame. The title bar is the drag region and draws the minimise, maximise and close controls, which need the `core:window` permissions in the same capability.
+- **Tray:** closing the window hides it to the system tray so messages keep arriving; the tray icon reopens it and its menu (or the account menu) quits. `set_unread` puts a red dot on the tray icon, and on the Windows taskbar button, while direct messages are unread. The tray pixels are raw 32x32 RGBA files under `src-tauri/icons/`.
 - **Links:** pages that live on the site (profiles, registration, password reset, notification targets) open in the user's browser through the `open_site` command. It accepts a root-relative path and always prefixes `https://invid.au`.
 - **Session:** the access token stays in memory. With "Remember me", the rotating refresh token and the account name are kept in the WebView's local storage and exchanged for a new session on the next launch.
 

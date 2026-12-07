@@ -22,6 +22,17 @@ export function sitePath(link: string | null | undefined): string | null {
 
 export const profilePath = (username: string) => `/user-profile?username=${encodeURIComponent(username)}`;
 
+/** Shows or clears the unread dot on the tray icon and the taskbar button. */
+export function setUnreadBadge(unread: boolean): void {
+  if (isTauri()) void invoke("set_unread", { unread }).catch(() => undefined);
+}
+
+/** Closing the window only hides it to the tray; this exits the app. */
+export const canQuit = isTauri();
+export function quitApp(): void {
+  void invoke("quit_app").catch(() => undefined);
+}
+
 export function windowAction(action: "minimize" | "toggleMaximize" | "close"): void {
   if (isTauri()) void getCurrentWindow()[action]().catch(() => undefined);
 }
