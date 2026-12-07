@@ -642,6 +642,101 @@ textarea::placeholder {
   background: var(--ui-border);
 }
 
+/* Right-click menu: the popover and menu styles, opened at the pointer */
+.context-menu {
+  position: fixed;
+  z-index: 80;
+  min-width: 208px;
+  max-width: 280px;
+  outline: none;
+  animation: context-menu-in 90ms ease-out;
+}
+
+@keyframes context-menu-in {
+  from {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+}
+
+.context-menu .menu__item > .icon {
+  flex: none;
+  color: var(--ui-text-3);
+}
+
+.context-menu .menu__item:hover > .icon,
+.context-menu .menu__item:focus-visible > .icon {
+  color: inherit;
+}
+
+.context-menu .menu__item:focus-visible {
+  outline: none;
+  background: var(--ui-raised);
+  color: var(--ui-text);
+}
+
+.context-menu .menu__item.is-danger > .icon {
+  color: var(--ui-danger-text);
+}
+
+.context-menu .menu__item.is-danger:hover,
+.context-menu .menu__item.is-danger:focus-visible {
+  background: var(--ui-accent-tint);
+  color: var(--ui-danger-text);
+}
+
+.context-menu .menu__item:disabled {
+  background: transparent;
+  color: var(--ui-disabled);
+  cursor: default;
+}
+
+.context-menu .menu__item:disabled > .icon {
+  color: var(--ui-disabled);
+}
+
+.context-menu__label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.context-menu__hint {
+  color: var(--ui-text-3);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.context-menu .menu__item:disabled .context-menu__hint {
+  color: var(--ui-disabled);
+}
+
+.context-menu__reactions {
+  display: flex;
+  gap: 2px;
+  padding: 2px 2px 4px;
+  margin-bottom: 2px;
+  border-bottom: 1px solid var(--ui-border);
+}
+
+.context-menu__reactions button {
+  flex: 1;
+  height: 34px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ui-radius-control);
+  background: var(--ui-raised);
+  font-size: 18px;
+}
+
+.context-menu__reactions button:hover,
+.context-menu__reactions button:focus-visible {
+  outline: none;
+  background: var(--ui-overlay);
+}
+
 /* Dialogs and toasts */
 .scrim {
   position: fixed;

@@ -84,7 +84,8 @@ export interface Thread {
 export type ThreadState = "archive" | "unarchive" | "pin" | "unpin" | "mute" | "unmute";
 
 const thread = (id: string) => `/messages/conversations/${encodeURIComponent(id)}`;
-const clientMsgId = () => `desktop-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+/** Ties a message drawn before the server has it to the saved copy. */
+export const clientMsgId = () => `desktop-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
 export function listConversations(session: Session, filter: Filter, q: string, page: number, signal: AbortSignal) {
   const params = new URLSearchParams({ filter, page: String(page), pageSize: "50" });
@@ -104,12 +105,36 @@ export function openConversation(
   return session.request<Thread>(`${thread(id)}?${params}`, { signal });
 }
 
-export function sendMessage(session: Session, conversationId: string, message: string, replyToMessageId?: number) {
-  const id = clientMsgId();
+/** Photo types and limits the server accepts (utils/dm/dmMediaUpload.js, services/dm/dmConstants.js). */
+export const IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp", "image/gif"];
+export const MAX_IMAGES = 4;
+export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+
+/**
+ * Uploads photos for a message. The server re-encodes each one and answers
+ * with a URL signed for this account, which `sendMessage` then attaches.
+ */
+export async function uploadImages(session: Session, files: File[]): Promise<string[]> {
+  const form = new FormData();
+  for (const file of files) form.append("media", file, file.name);
+  const result = await session.request<{ files: { url: string }[] }>("/messages/media/upload", { form, timeout: 120_000 });
+  return result.files.map((file) => file.url);
+}
+
+export function sendMessage(
+  session: Session,
+  conversationId: string,
+  message: string,
+  { replyToMessageId, mediaUrls = [], id = clientMsgId() }: { replyToMessageId?: number; mediaUrls?: string[]; id?: string } = {},
+) {
   const sent = session.request<Message>("/messages/send", {
-    body: { conversationId, message, mediaUrls: [], clientMsgId: id, ...(replyToMessageId ? { replyToMessageId } : {}) },
+    body: { conversationId, message, mediaUrls, clientMsgId: id, ...(replyToMessageId ? { replyToMessageId } : {}) },
   });
   return { clientMsgId: id, sent };
+}
+
+export function markRead(session: Session, id: string) {
+  return session.request(`${thread(id)}/mark-read`, { method: "POST" });
 }
 
 export function compose(session: Session, recipients: string[], message: string) {

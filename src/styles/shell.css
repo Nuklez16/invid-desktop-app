@@ -471,3 +471,12 @@
 .settings h3 .icon {
   color: var(--ui-text-3);
 }
+
+/* An update found from the tray menu's "Check for updates", over the app. */
+.update-overlay {
+  position: fixed;
+  inset: var(--ui-nav-height) 0 0;
+  z-index: 70;
+  display: flex;
+  background: var(--ui-canvas);
+}

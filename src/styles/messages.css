@@ -457,10 +457,39 @@
 }
 
 .thread__column {
+  position: relative;
   display: flex;
   flex: 1;
   flex-direction: column;
   min-width: 0;
+}
+
+/* Shown while photos are dragged over the conversation. */
+.thread__drop {
+  position: absolute;
+  inset: 12px;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 2px dashed var(--ui-accent-line);
+  border-radius: var(--ui-radius-panel);
+  background: rgb(11 11 12 / 95%);
+  color: var(--ui-text);
+  pointer-events: none;
+}
+
+.thread__drop .icon {
+  color: var(--ui-accent-text);
+}
+
+.thread__drop strong {
+  font-family: var(--ui-font-display);
+  font-size: 20px;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
 }
 
 .thread__scroll {
@@ -660,6 +689,10 @@
   object-fit: cover;
 }
 
+img.photo {
+  cursor: zoom-in;
+}
+
 .photo--loading {
   width: 200px;
   height: 140px;
@@ -812,6 +845,67 @@ button.attachment:hover {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.composer__files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 10px 8px;
+  border-bottom: 1px solid var(--ui-border);
+}
+
+.composer__file {
+  position: relative;
+  width: 88px;
+  height: 88px;
+}
+
+.composer__file img {
+  width: 100%;
+  height: 100%;
+  border: 1px solid var(--ui-control-border);
+  border-radius: var(--ui-radius-control);
+  object-fit: cover;
+}
+
+.composer__file-remove {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--ui-control-border);
+  border-radius: var(--ui-radius-pill);
+  background: var(--ui-overlay);
+  color: var(--ui-text-2);
+}
+
+.composer__file-remove:hover {
+  border-color: var(--ui-accent);
+  background: var(--ui-accent);
+  color: #fff;
+}
+
+.composer__file-add {
+  display: grid;
+  place-items: center;
+  width: 88px;
+  height: 88px;
+  padding: 0;
+  border: 1px dashed var(--ui-control-border);
+  border-radius: var(--ui-radius-control);
+  background: transparent;
+  color: var(--ui-text-3);
+}
+
+.composer__file-add:hover {
+  border-color: var(--ui-control-hover);
+  background: var(--ui-raised);
+  color: var(--ui-text);
 }
 
 .composer__row {
@@ -1271,4 +1365,32 @@ button.attachment:hover {
   .thread__find {
     width: 160px;
   }
+}
+
+/* Full-size photo viewer */
+.lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 75;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 48px;
+  background: rgb(0 0 0 / 85%);
+  backdrop-filter: blur(3px);
+}
+
+.lightbox img {
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: var(--ui-radius-panel);
+  box-shadow: var(--ui-shadow-dialog);
+  object-fit: contain;
+}
+
+.lightbox .icon-button {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  background: var(--ui-surface);
 }

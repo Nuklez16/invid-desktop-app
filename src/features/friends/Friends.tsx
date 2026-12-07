@@ -1,5 +1,6 @@
 import { useState } from "preact/hooks";
 import { openSite, profilePath } from "../../app/native";
+import { openMenu } from "../../components/contextMenu";
 import { toast, toastError } from "../../components/toast";
 import { Avatar, Icon, IconButton } from "../../components/ui";
 import type { Session } from "../../services/api/auth";
@@ -49,7 +50,16 @@ export function Friends({ session, friends, requests, onMessage, onChanged }: Pr
   const row = (friend: Person) => {
     const on = selected.includes(friend.id);
     return (
-      <div class={`friend${on ? " is-selected" : ""}${isOnline(friend) ? "" : " is-offline"}`} key={friend.id}>
+      <div
+        class={`friend${on ? " is-selected" : ""}${isOnline(friend) ? "" : " is-offline"}`}
+        key={friend.id}
+        onContextMenu={(event) => openMenu(event, [
+          { icon: "chat", label: "Message", run: () => onMessage([friend]) },
+          { icon: "person", label: "View profile", run: () => openSite(profilePath(friend.id)) },
+          "rule",
+          { icon: on ? "close" : "group_add", label: on ? "Deselect" : "Select for a group", run: () => setSelected(on ? selected.filter((id) => id !== friend.id) : [...selected, friend.id]) },
+        ])}
+      >
         <label class="check" title={`${on ? "Deselect" : "Select"} ${friend.username}`}>
           <input
             type="checkbox"
@@ -102,7 +112,16 @@ export function Friends({ session, friends, requests, onMessage, onChanged }: Pr
           <>
             <p class="friends__label overline">Incoming requests — {pending.length}</p>
             {pending.map((request) => (
-              <div class="friend" key={request.id}>
+              <div
+                class="friend"
+                key={request.id}
+                onContextMenu={(event) => openMenu(event, [
+                  { icon: "check", label: "Accept", run: () => answer(request, true) },
+                  { icon: "close", label: "Decline", run: () => answer(request, false) },
+                  "rule",
+                  { icon: "person", label: "View profile", run: () => openSite(profilePath(request.id)) },
+                ])}
+              >
                 <Avatar name={request.username} src={request.avatar} size={40} presence={request.presence ?? "offline"} />
                 <span class="friend__text"><strong>{request.username}</strong><small>Wants to be friends · {request.requestSent}</small></span>
                 <button type="button" class="button button--ghost button--sm" onClick={() => answer(request, false)}>Decline</button>
