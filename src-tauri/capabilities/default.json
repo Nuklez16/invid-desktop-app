@@ -1,0 +1,33 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Capability for the main window",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    {
+      "identifier": "http:default",
+      "allow": [
+        {
+          "url": "https://invid.au/mobile/auth/login"
+        },
+        {
+          "url": "https://invid.au/mobile/auth/verify-2fa"
+        },
+        {
+          "url": "https://invid.au/mobile/auth/refresh"
+        },
+        {
+          "url": "https://invid.au/mobile/auth/logout"
+        },
+        {
+          "url": "https://invid.au/mobile/messages/conversations"
+        },
+        {
+          "url": "https://invid.au/mobile/messages/conversations/:conversationId"
+        }
+      ]
+    }
+  ]
+}
