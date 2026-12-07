@@ -137,8 +137,11 @@ export function Dialog({ title, onClose, children, footer }: {
   );
 }
 
+/** A failure's message. Native commands reject with the Rust error as a plain string. */
 export function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : "Something went wrong. Try again.";
+  if (error instanceof Error) return error.message;
+  if (typeof error === "string" && error.trim()) return error;
+  return "Something went wrong. Try again.";
 }
 
 export const isAbort = (error: unknown) => error instanceof DOMException && error.name === "AbortError";

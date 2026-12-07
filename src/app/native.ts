@@ -1,5 +1,4 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import { disable as disableAutostart, enable as enableAutostart, isEnabled as isAutostart } from "@tauri-apps/plugin-autostart";
 import { SITE } from "../services/api/client";
 
@@ -39,8 +38,4 @@ export const openAtSignIn = {
 export const canQuit = isTauri();
 export function quitApp(): void {
   void invoke("quit_app").catch(() => undefined);
-}
-
-export function windowAction(action: "minimize" | "toggleMaximize" | "close"): void {
-  if (isTauri()) void getCurrentWindow()[action]().catch(() => undefined);
 }

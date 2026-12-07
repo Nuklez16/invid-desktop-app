@@ -1,8 +1,8 @@
 import { useEffect, useState } from "preact/hooks";
-import logo from "../assets/brand/logo.svg";
 import { relativeTime } from "../components/time";
 import { toastError } from "../components/toast";
 import { Icon, isAbort, useDismiss } from "../components/ui";
+import { BrandMark, WindowControls } from "../components/window";
 import type { Session } from "../services/api/auth";
 import {
   listNotifications,
@@ -11,7 +11,7 @@ import {
   type Notification,
   type UnreadSummary,
 } from "../services/api/social";
-import { openSite, sitePath, windowAction } from "./native";
+import { openSite, sitePath } from "./native";
 
 interface Props {
   /** Present once signed in: shows the inbox and notification controls. */
@@ -27,9 +27,7 @@ export function TitleBar({ session, summary, onHome, onSummaryChanged }: Props) 
   return (
     <nav class="titlebar" aria-label="Main" data-tauri-drag-region>
       <button type="button" class="titlebar__brand" aria-label="Invid.au home" onClick={onHome}>
-        <img src={logo} alt="" />
-        <span class="titlebar__wordmark">Invid.au</span>
-        <span class="titlebar__beta">Beta</span>
+        <BrandMark />
       </button>
       <div class="titlebar__space" data-tauri-drag-region />
       {session && summary && (
@@ -41,11 +39,7 @@ export function TitleBar({ session, summary, onHome, onSummaryChanged }: Props) 
           <Notifications session={session} unread={summary.notificationsUnread} onChanged={onSummaryChanged!} />
         </div>
       )}
-      <div class="titlebar__window">
-        <button type="button" aria-label="Minimise" onClick={() => windowAction("minimize")}><Icon name="remove" size={16} /></button>
-        <button type="button" aria-label="Maximise" onClick={() => windowAction("toggleMaximize")}><span class="titlebar__square" /></button>
-        <button type="button" class="titlebar__close" aria-label="Close" title="Close to tray" onClick={() => windowAction("close")}><Icon name="close" size={16} /></button>
-      </div>
+      <WindowControls closeTitle="Close to tray" />
     </nav>
   );
 }

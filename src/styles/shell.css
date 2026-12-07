@@ -145,6 +145,12 @@
   color: #fff;
 }
 
+.titlebar__window button:disabled {
+  background: transparent;
+  color: var(--ui-disabled);
+  cursor: not-allowed;
+}
+
 .titlebar__square {
   width: 10px;
   height: 10px;
@@ -324,7 +330,7 @@
 }
 
 .boot__version {
-  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-family: var(--ui-font-mono);
   font-size: 11px;
   color: var(--ui-disabled);
 }

@@ -169,6 +169,11 @@ small {
   cursor: not-allowed;
 }
 
+.button--ghost:disabled {
+  border-color: transparent;
+  background: transparent;
+}
+
 .icon-button {
   position: relative;
   display: inline-flex;

@@ -32,7 +32,9 @@ jobs:
       # final link are rebuilt when Cargo.lock is unchanged.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: src-tauri
+          workspaces: |
+            src-tauri
+            setup/src-tauri
           key: x86_64-pc-windows-msvc
       - name: Install dependencies
         run: npm ci
@@ -61,6 +63,67 @@ jobs:
           }
           $digest = (Get-FileHash $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           Set-Content -LiteralPath "$($installer.FullName).sha256" -Value "$digest  $($installer.Name)" -Encoding ascii
+      # Installs the NSIS installer silently on the runner the way Invid.au Setup
+      # runs it, checks what the template leaves behind, and measures the
+      # installed size that setup shows and uses for its progress bar.
+      - name: Check a silent install and measure its size
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $product = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).productName
+          $installer = Get-Item "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*_x64-setup.exe"
+          # A folder with a space: `/D=` must stay unquoted and last.
+          $dir = Join-Path $env:RUNNER_TEMP "$product Check"
+          $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$product"
+
+          $run = Start-Process -FilePath $installer.FullName -ArgumentList "/S /D=$dir" -Wait -PassThru
+          if ($run.ExitCode -ne 0) { throw "Silent install exited with $($run.ExitCode)." }
+          $entry = Get-ItemProperty -LiteralPath $uninstallKey
+          $exe = Join-Path $dir $entry.MainBinaryName
+          if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Silent install did not create $exe." }
+          if ($entry.DisplayVersion -ne $version) { throw "Registered version $($entry.DisplayVersion), expected $version." }
+          if ($entry.InstallLocation -ne "`"$dir`"") { throw "Registered location $($entry.InstallLocation), expected `"$dir`"." }
+          $desktopLink = Join-Path ([Environment]::GetFolderPath('Desktop')) "$product.lnk"
+          $startLink = Join-Path ([Environment]::GetFolderPath('Programs')) "$product.lnk"
+          if (!(Test-Path -LiteralPath $desktopLink)) { throw "Silent install did not create the desktop shortcut." }
+          "Start menu shortcut $startLink present: $(Test-Path -LiteralPath $startLink)"
+
+          $files = @(Get-ChildItem -LiteralPath $dir -Recurse -File)
+          $bytes = ($files | Measure-Object -Property Length -Sum).Sum
+          $files | ForEach-Object { "{0,12}  {1}" -f $_.Length, $_.FullName.Substring($dir.Length + 1) }
+          "Installed $bytes bytes; uninstall key: MainBinaryName=$($entry.MainBinaryName) InstallLocation=$($entry.InstallLocation)"
+
+          # Running it again over the same version is how setup reinstalls.
+          $again = Start-Process -FilePath $installer.FullName -ArgumentList "/S /D=$dir" -Wait -PassThru
+          if ($again.ExitCode -ne 0) { throw "Silent reinstall exited with $($again.ExitCode)." }
+
+          $removal = Start-Process -FilePath (Join-Path $dir 'uninstall.exe') -ArgumentList "/S _?=$dir" -Wait -PassThru
+          if ($removal.ExitCode -ne 0 -or (Test-Path -LiteralPath $exe) -or (Test-Path -LiteralPath $uninstallKey)) {
+            throw "Silent uninstall did not remove the app (exit $($removal.ExitCode))."
+          }
+
+          "INVID_SETUP_PAYLOAD=$($installer.FullName)" >> $env:GITHUB_ENV
+          "INVID_SETUP_INSTALLED_BYTES=$bytes" >> $env:GITHUB_ENV
+      - name: Build Invid.au Setup
+        run: |
+          npm run build:setup
+          cargo build --manifest-path setup/src-tauri/Cargo.toml --release --locked --target x86_64-pc-windows-msvc --features tauri/custom-protocol
+      - name: Verify Invid.au Setup and record checksum
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $built = 'setup/src-tauri/target/x86_64-pc-windows-msvc/release/invid-setup.exe'
+          $binary = [IO.File]::ReadAllBytes((Resolve-Path $built).Path)
+          $header = [BitConverter]::ToInt32($binary, 0x3c)
+          if ([BitConverter]::ToUInt32($binary, $header) -ne 0x00004550 -or
+              [BitConverter]::ToUInt16($binary, $header + 4) -ne 0x8664) {
+            throw 'Invid.au Setup is not Windows x64.'
+          }
+          New-Item -ItemType Directory -Force setup-artifact | Out-Null
+          $name = "Invid.au-Setup-$version.exe"
+          Copy-Item $built "setup-artifact/$name"
+          $digest = (Get-FileHash "setup-artifact/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath "setup-artifact/$name.sha256" -Value "$digest  $name" -Encoding ascii
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: invid-desktop-windows-x64
@@ -68,6 +131,14 @@ jobs:
             src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*_x64-setup.exe
             src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*_x64-setup.exe.sha256
             src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*_x64-setup.exe.sig
+          if-no-files-found: error
+      # First installs only. The update feed keeps serving the NSIS installer above.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: invid-desktop-windows-x64-setup
+          path: |
+            setup-artifact/Invid.au-Setup-*.exe
+            setup-artifact/Invid.au-Setup-*.exe.sha256
           if-no-files-found: error
 
   publish:
