@@ -109,14 +109,16 @@ test("installing reports progress, then finishes with the chosen options", async
   await openSetup(page);
   await page.getByText("Create a desktop shortcut").click();
   await expect(page.getByLabel("Create a desktop shortcut")).not.toBeChecked();
-  await page.getByRole("button", { name: "Install" }).click();
+  await page.getByRole("button", { name: "Install" }).dblclick();
 
   const bar = page.getByRole("progressbar", { name: "Installing Invid.au" });
   await expect(bar).toHaveAttribute("aria-valuenow", "0");
   await expect(page.getByText("Preparing…")).toBeVisible();
   await expect(page.getByRole("button", { name: "Cancel" })).toBeDisabled();
   await expect(page.getByRole("navigation", { name: "Setup" }).getByRole("button", { name: "Close" })).toBeDisabled();
-  expect((await calls(page, "install"))[0].args).toEqual({ options: { dir: DEFAULT_DIR, startup: true, shortcut: false } });
+  const installs = await calls(page, "install");
+  expect(installs).toHaveLength(1);
+  expect(installs[0].args).toEqual({ options: { dir: DEFAULT_DIR, startup: true, shortcut: false } });
 
   await page.evaluate(() => { (window as any).__setup.progress = { percent: 40, file: "invid-desktop-app.exe" }; });
   await expect(bar).toHaveAttribute("aria-valuenow", "40");

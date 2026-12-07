@@ -95,12 +95,19 @@ export function Setup() {
     }
   }
 
+  // Set from the click until the install settles, so a double click starts one install.
+  const starting = useRef(false);
+
   async function startInstall() {
-    if (!info) return;
+    if (!info || starting.current) return;
+    starting.current = true;
     // The folder may have changed since it was checked (a full drive, a removed USB stick).
     const fresh = await native.checkDir(dir).catch((error): DirCheck => ({ ok: false, message: errorMessage(error) }));
     setDirCheck(fresh);
-    if (!fresh.ok) return;
+    if (!fresh.ok) {
+      starting.current = false;
+      return;
+    }
 
     setShortcutDone(shortcut);
     setStep({ kind: "installing", percent: 0, file: null });
@@ -122,6 +129,8 @@ export function Setup() {
     } catch (error) {
       running = false;
       setStep({ kind: "error", message: errorMessage(error) });
+    } finally {
+      starting.current = false;
     }
   }
 
