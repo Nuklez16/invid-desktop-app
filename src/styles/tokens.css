@@ -22,6 +22,7 @@
   --ui-warn: #fbbf24;
   --ui-warn-tint: rgb(251 191 36 / 12%);
   --ui-online: #4ade80;
+  --ui-online-tint: rgb(74 222 128 / 12%);
   --ui-border: #232325;
   --ui-control-border: #2e2e31;
   --ui-control-hover: #45454a;
@@ -32,6 +33,7 @@
   --ui-font-ui: "Inter Variable", system-ui, sans-serif;
   --ui-font-display: "Saira Condensed", "Arial Narrow", sans-serif;
   --ui-font-brand: "Causten", var(--ui-font-display);
+  --ui-font-mono: ui-monospace, Menlo, Consolas, monospace;
 
   --ui-radius-control: 4px;
   --ui-radius-panel: 6px;

@@ -5,10 +5,13 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:setup": "vite --config setup/vite.config.ts",
     "build": "tsc && vite build",
+    "build:setup": "tsc && vite build --config setup/vite.config.ts",
     "preview": "vite preview",
+    "preview:setup": "vite preview --config setup/vite.config.ts",
     "tauri": "tauri",
-    "test:e2e": "npm run build && playwright test"
+    "test:e2e": "npm run build && npm run build:setup && playwright test"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.2",
