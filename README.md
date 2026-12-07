@@ -4,7 +4,7 @@ Desktop messaging client for Invid.au, using Tauri 2, Rust, Preact, TypeScript a
 
 ## Local development
 
-Install Node.js 22.12 or newer, or Node.js 20.19+ on the 20.x line. For the native app, install current stable Rust and your platform's [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
+Install Node.js 24 or newer (`.nvmrc` pins the major version for nvm, fnm and similar tools). For the native app, install current stable Rust and your platform's [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
 
 ```sh
 npm ci
