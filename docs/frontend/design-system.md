@@ -32,7 +32,7 @@ Icons are Material Symbols Outlined ligatures from the site's subset font (`conf
 | --- | --- | --- |
 | Buttons | `.button`, `--primary`, `--ghost`, `--sm`, `--lg`, `.icon-button` | Secondary by default. One primary action per view. |
 | Inputs | `.input`, `.field`, `.search`, `.check`, `.switch`, `.chips` | Accent border and focus ring on focus. Labels are always visible. |
-| Avatars | `.avatar` (`Avatar` component) | Initials on the muted fill, with the account picture over them when it loads. Square in lists, round for message authors and the account. The presence dot takes its ring colour from `--surface`, set by the container it sits on. |
+| Avatars | `.avatar` (`Avatar` component) | The site's default picture (`src/assets/brand/default-avatar.png`) until the account's own one loads. Pictures are fetched through `loadAvatar`, because the site serves them with a same-site resource policy that an `<img>` in the WebView cannot pass. Square in lists, round for message authors and the account. The presence dot takes its ring colour from `--surface`, set by the container it sits on. |
 | Popovers and menus | `.popover`, `.menu`, `.menu__item` | Close on Escape or an outside click (`useDismiss`). |
 | Dialogs | `.scrim`, `.dialog` (`Dialog` component) | Settings and confirmations for block, leave and delete. |
 | Feedback | `.spinner`, `.alert`, `.toast`, `.empty`, `.count` | Toasts appear under the title bar for five seconds. |

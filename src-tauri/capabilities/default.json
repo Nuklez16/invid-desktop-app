@@ -15,6 +15,9 @@
       "identifier": "http:default",
       "allow": [
         {
+          "url": "https://invid.au/uploads/avatars/*"
+        },
+        {
           "url": "https://invid.au/mobile/auth/login"
         },
         {
