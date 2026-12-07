@@ -281,3 +281,67 @@ test("a remembered session resumes without the log-in form", async ({ page }) =>
   await expect(page.getByRole("complementary", { name: "Conversations" })).toBeVisible();
   expect(await page.evaluate(() => JSON.parse(localStorage.getItem("invid.session")!).refreshToken)).toBe("refresh-2");
 });
+
+test.describe("start-up update on Windows", () => {
+  test.use({ userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130 Safari/537.36" });
+
+  // Stands in for the Tauri runtime: the first update check fails, the second
+  // finds 0.2.2 and streams a 4 MB download that pauses half way.
+  const fakeTauri = (page: Page) => page.addInitScript(() => {
+    const callbacks = new Map<number, (message: unknown) => void>();
+    let nextId = 1;
+    let checks = 0;
+    const view = window as unknown as Record<string, unknown>;
+    view.isTauri = true;
+    view.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main", windowLabel: "main" } },
+      transformCallback(callback: (message: unknown) => void) {
+        callbacks.set(nextId, callback);
+        return nextId++;
+      },
+      unregisterCallback: (id: number) => callbacks.delete(id),
+      async invoke(command: string, args: { onEvent?: { id: number } }) {
+        if (command === "plugin:updater|check") {
+          if (checks++ === 0) throw new Error("offline");
+          return { rid: 1, currentVersion: "0.2.1", version: "0.2.2", rawJson: {} };
+        }
+        if (command === "plugin:updater|download_and_install") {
+          const send = callbacks.get(args.onEvent!.id)!;
+          const half = 2 * 1_048_576;
+          send({ index: 0, message: { event: "Started", data: { contentLength: 2 * half } } });
+          send({ index: 1, message: { event: "Progress", data: { chunkLength: half } } });
+          await new Promise<void>((resume) => { view.finishDownload = resume; });
+          send({ index: 2, message: { event: "Progress", data: { chunkLength: half } } });
+          send({ index: 3, message: { event: "Finished" } });
+          return new Promise(() => undefined); // the installer takes over from here
+        }
+        return null;
+      },
+    };
+  });
+
+  test("a failed check can be retried, then downloads and installs", async ({ page }) => {
+    await fakeTauri(page);
+    await page.goto("/");
+    await expect(page.getByRole("status")).toContainText("Couldn’t check for updates");
+    await shot(page, "07-update-error");
+
+    await page.getByRole("button", { name: "Try again" }).click();
+    await expect(page.getByRole("status")).toContainText("Downloading update");
+    await expect(page.getByRole("status")).toContainText("2.0 of 4.0 MB");
+    await expect(page.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "50");
+    await shot(page, "08-update-download");
+
+    await page.evaluate(() => (window as unknown as { finishDownload: () => void }).finishDownload());
+    await expect(page.getByRole("status")).toContainText("Installing update");
+    await expect(page.getByRole("status")).toContainText("v0.2.1 → v0.2.2");
+    await shot(page, "09-update-install");
+  });
+
+  test("a failed check can be skipped", async ({ page }) => {
+    await fakeTauri(page);
+    await page.goto("/");
+    await page.getByRole("button", { name: "Continue without updating" }).click();
+    await expect(page.getByRole("heading", { name: "Log in" })).toBeVisible();
+  });
+});

@@ -29,3 +29,7 @@ Keep a secure backup of the updater signing key. The public verification key is 
 4. Download the NSIS installer from the workflow’s build artifact for distribution. Verify the first rollout on Windows with an older updater-enabled version installed.
 
 The feed publication and the GitHub release are separate. The feed can serve signed updates to installed apps without exposing the private source repository.
+
+## Installer artwork
+
+The NSIS installer uses `src-tauri/installer/header.bmp` (150x57) and `sidebar.bmp` (164x314): 24-bit bitmaps drawn from the brand mark on the panel colour with the accent rule. NSIS draws its own wizard, so the pages keep the Windows look; only these images, the icon and the per-user install mode are set in `tauri.conf.json`.

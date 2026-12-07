@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { canQuit, openSite, profilePath, quitApp } from "../../app/native";
+import { canQuit, openAtSignIn, openSite, profilePath, quitApp } from "../../app/native";
 import type { Prefs } from "../../app/prefs";
 import { shortTime } from "../../components/time";
+import { toastError } from "../../components/toast";
 import { Avatar, Dialog, EmptyState, errorMessage, Icon, IconButton, isAbort, useDismiss } from "../../components/ui";
 import type { Session } from "../../services/api/auth";
 import {
@@ -62,6 +63,10 @@ export function Messages({ session, hidden, home, prefs, onPrefs, onReady, onUnr
   const [filterMenu, setFilterMenu] = useState(false);
   const [accountMenu, setAccountMenu] = useState(false);
   const [settings, setSettings] = useState(false);
+  const [atSignIn, setAtSignIn] = useState(false);
+  useEffect(() => {
+    if (settings && openAtSignIn.available) void openAtSignIn.get().then(setAtSignIn, () => undefined);
+  }, [settings]);
   const drafts = useRef(new Map<string, string>());
   const unreadAtOpen = useRef(0);
   const query = useRef({ filter, q, pages: 1 });
@@ -403,6 +408,35 @@ export function Messages({ session, hidden, home, prefs, onPrefs, onReady, onUnr
               onChange={(soundFocused) => onPrefs({ ...prefs, soundFocused })}
             />
           </section>
+          {openAtSignIn.available && (
+            <section class="settings">
+              <h3><Icon name="notifications" size={18} />Desktop</h3>
+              <Switch
+                label="Desktop notifications"
+                hint="Show who wrote and what they said when Invid Desktop is not in front"
+                on={prefs.desktop}
+                onChange={(desktop) => onPrefs({ ...prefs, desktop })}
+              />
+              <Switch
+                label="Flash the taskbar button"
+                hint="Until you come back to the window"
+                on={prefs.flash}
+                onChange={(flash) => onPrefs({ ...prefs, flash })}
+              />
+              <Switch
+                label="Open Invid Desktop when I sign in to my computer"
+                hint="Starts in the tray so you don’t miss messages"
+                on={atSignIn}
+                onChange={(on) => {
+                  setAtSignIn(on);
+                  openAtSignIn.set(on).catch((failure) => {
+                    setAtSignIn(!on);
+                    toastError("Couldn't change the start-up setting", failure);
+                  });
+                }}
+              />
+            </section>
+          )}
         </Dialog>
       )}
     </div>

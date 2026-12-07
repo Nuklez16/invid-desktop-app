@@ -5,10 +5,14 @@ export interface Prefs {
   sound: boolean;
   /** Also play it while this window has focus. */
   soundFocused: boolean;
+  /** Show a desktop notification for a message while the window is not in front. */
+  desktop: boolean;
+  /** Flash the taskbar button for a message while the window is not in front. */
+  flash: boolean;
 }
 
 const KEY = "invid.prefs";
-const defaults: Prefs = { sound: true, soundFocused: false };
+const defaults: Prefs = { sound: true, soundFocused: false, desktop: true, flash: true };
 
 export function loadPrefs(): Prefs {
   try {

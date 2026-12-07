@@ -101,8 +101,10 @@ export function loadAvatar(url: string | null | undefined): Promise<string | nul
     // A replaced picture answers with a redirect to the current one.
     loading = send(path, { signal: AbortSignal.timeout(15_000), credentials: "omit" }, 3)
       .then(async (response) => {
-        const blob = response.ok ? await response.blob() : null;
-        return blob?.type.startsWith("image/") ? URL.createObjectURL(blob) : null;
+        // The native client's blobs carry no type, so take it from the header.
+        const type = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() ?? "";
+        if (!response.ok || !type.startsWith("image/")) return null;
+        return URL.createObjectURL(new Blob([await response.arrayBuffer()], { type }));
       })
       .catch(() => {
         avatars.delete(path);
