@@ -1,0 +1,22 @@
+{
+  "bundle": {
+    "createUpdaterArtifacts": true,
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEU3QzZDNkVGMUNBODAwNTEKUldSUkFLZ2M3OGJHNTNtOXBHM1BGaFFBdGhmWFREYkYrdnRQYmV1dXhOQWU1Q0ZldXJtVXhEY0UK",
+      "endpoints": [
+        "https://updates.invid.au/windows-x64/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

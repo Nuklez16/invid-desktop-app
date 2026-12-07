@@ -138,3 +138,26 @@ test("inbox and thread requests share a refresh and recover from list errors", a
   await expect(page.getByRole("button", { name: /Teammate/ })).toBeVisible();
   expect(refreshes).toBe(1);
 });
+
+test("the Windows app opens when the update feed is unavailable", async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "userAgent", { value: "Windows test WebView" });
+    Object.assign(window, {
+      isTauri: true,
+      __TAURI_INTERNALS__: {
+        invoke: async (command: string) => {
+          if (command !== "plugin:updater|check") throw new Error(`Unexpected command: ${command}`);
+          await new Promise<void>((resolve) => {
+            window.addEventListener("fail-update-check", () => resolve(), { once: true });
+          });
+          throw new Error("No connection to the update feed");
+        },
+      },
+    });
+  });
+
+  await page.goto("/");
+  await expect(page.getByRole("status")).toHaveText("Checking for updates…");
+  await page.evaluate(() => window.dispatchEvent(new Event("fail-update-check")));
+  await expect(page.getByRole("heading", { name: "Log in" })).toBeVisible();
+});

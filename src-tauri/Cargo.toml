@@ -1,6 +1,6 @@
 [package]
 name = "invid-desktop-app"
-version = "0.1.0"
+version = "0.1.1"
 description = "Desktop client for Invid.au"
 edition = "2024"
 
@@ -20,6 +20,9 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 tauri-plugin-http = "2"
 
+
+[target.'cfg(windows)'.dependencies]
+tauri-plugin-updater = "2"
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]
