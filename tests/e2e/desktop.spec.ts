@@ -37,6 +37,7 @@ interface Api {
   messages: Record<string, object>[];
   pinned: boolean;
   read: boolean;
+  readBody: unknown;
   uploads: { contentType: string; size: number }[];
   sent: Record<string, unknown>[];
 }
@@ -49,6 +50,7 @@ async function mockApi(page: Page): Promise<Api> {
     calls: [],
     pinned: false,
     read: false,
+    readBody: null,
     uploads: [],
     sent: [],
     messages: [
@@ -129,6 +131,7 @@ async function mockApi(page: Page): Promise<Api> {
             unreadCount: api.read ? 0 : 3,
             hasMention: !api.read,
             lastMessage: last.message,
+            lastMessageId: last.id,
             lastSenderId: last.senderId,
             lastSenderUsername: last.senderUsername,
           }),
@@ -161,6 +164,7 @@ async function mockApi(page: Page): Promise<Api> {
     }
     if (path === "/messages/conversations/group-1/mark-read") {
       api.read = true;
+      api.readBody = body;
       return json(route, { success: true });
     }
     if (path === "/messages/conversations/group-1/pin") {
@@ -326,6 +330,8 @@ test("right-click menus in the inbox, a conversation and the message box", async
   await menu.getByRole("menuitem", { name: "Mark as read" }).click();
   await expect(menu).toBeHidden();
   expect(api.calls).toContain("POST /messages/conversations/group-1/mark-read");
+  // Only as far as the message the row showed: one that arrived since stays unread.
+  expect(api.readBody).toEqual({ up_to_message_id: api.messages.at(-1)?.id });
   await expect(row.locator(".count")).toHaveCount(0);
 
   await row.click();
