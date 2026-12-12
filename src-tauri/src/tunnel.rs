@@ -1,24 +1,28 @@
 //! Loopback tunnels to self-hosted voice servers.
 //!
-//! A voice server is reached over TLS on one port. One addressed by domain
-//! has a certificate from a public authority; one addressed by IP has a
-//! self-signed certificate, which the person accepts once by its SHA-256
-//! fingerprint and the app then pins. The WebView can do neither the pinning
-//! nor the prompt, so the page talks plain HTTP and WebSocket to a port on
-//! 127.0.0.1 and this module carries each connection to the server over TLS,
-//! checking the certificate on every one.
+//! A voice server is reached over TLS on one port. Usually its certificate is
+//! from a public authority. When no public authority vouches for it (a
+//! self-signed certificate, whether the server is addressed by domain or by
+//! IP), the person accepts it once by its SHA-256 fingerprint and the app
+//! then pins it. The WebView can do neither the pinning nor the prompt, so
+//! the page talks plain HTTP and WebSocket to a port on 127.0.0.1 and this
+//! module carries each connection to the server over TLS, checking the
+//! certificate on every one.
 //!
 //! The TLS is 1.3 only, with the hybrid post-quantum key exchange
 //! X25519MLKEM768 as the only group and AES-256-GCM or ChaCha20-Poly1305 as
 //! the cipher. A server that cannot do that is refused, never downgraded to;
 //! the voice server enforces the same policy on its side.
 //!
-//! Only the control connection and LiveKit's signalling go through here.
-//! Voice and screen share media travel straight from the WebView to the
-//! server over WebRTC, which is encrypted end to end by its own keys.
+//! Everything the page sends to the voice server over HTTP or WebSocket goes
+//! through here: the control connection, LiveKit's signalling, attachment and
+//! file uploads and downloads, and custom emoji images. Voice and screen
+//! share media travel straight from the WebView to the server over WebRTC
+//! (DTLS-SRTP), and the frames inside are end-to-end encrypted by the page.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,7 +30,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::client::WebPkiServerVerifier;
 use rustls::crypto::{aws_lc_rs, verify_tls12_signature, verify_tls13_signature, CryptoProvider};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use rustls::{AlertDescription, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use serde::Serialize;
 use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, TcpStream};
@@ -36,6 +40,13 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the listener waits after a failed accept before the next one, so
+/// a lasting error (out of sockets, say) does not spin.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+/// Shown when the server cannot speak the TLS this app requires, which is
+/// what a voice server from before the post-quantum change does.
+pub const OUTDATED: &str = "This voice server is out of date and needs updating: it doesn't support the post-quantum \
+     encryption (TLS 1.3 with X25519MLKEM768) this app requires.";
 
 /// An open tunnel: the page connects to `127.0.0.1:port`.
 #[derive(Debug, Serialize)]
@@ -91,6 +102,23 @@ pub fn parse_fingerprint(text: &str) -> Option<Fingerprint> {
         out[index] = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
     }
     Some(out)
+}
+
+/// Whether a failed handshake means the server and this app have no TLS
+/// version, key exchange group or cipher suite in common.
+fn incompatible(error: &std::io::Error) -> bool {
+    let Some(error) = error.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>()) else {
+        return false;
+    };
+    matches!(
+        error,
+        rustls::Error::PeerIncompatible(_)
+            | rustls::Error::AlertReceived(
+                AlertDescription::HandshakeFailure
+                    | AlertDescription::ProtocolVersion
+                    | AlertDescription::InsufficientSecurity
+            )
+    )
 }
 
 /// The only TLS the tunnel speaks: aws-lc-rs limited to TLS 1.3 suites
@@ -211,7 +239,48 @@ impl Target {
         timeout(CONNECT_TIMEOUT, self.connector.connect(self.name.clone(), tcp))
             .await
             .map_err(|_| "The server did not answer in time.".to_string())?
-            .map_err(|error| format!("Could not open a secure connection: {error}."))
+            .map_err(|error| {
+                if incompatible(&error) {
+                    OUTDATED.to_string()
+                } else {
+                    format!("Could not open a secure connection: {error}.")
+                }
+            })
+    }
+}
+
+/// Carries each connection `accept` yields to the server until the task is
+/// aborted. A failed accept (a page connection reset before it was taken,
+/// or no sockets left for a moment) is logged and the listener carries on:
+/// ending here would leave the tunnel open but refusing every connection.
+async fn forward<A, F>(mut accept: A, target: Arc<Target>)
+where
+    A: FnMut() -> F,
+    F: Future<Output = std::io::Result<TcpStream>>,
+{
+    // Dropping the set, when the tunnel closes, ends every connection.
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = accept() => {
+                let mut page = match accepted {
+                    Ok(page) => page,
+                    Err(error) => {
+                        eprintln!("voice tunnel: accept failed: {error}");
+                        tokio::time::sleep(ACCEPT_BACKOFF).await;
+                        continue;
+                    }
+                };
+                let _ = page.set_nodelay(true);
+                let target = target.clone();
+                connections.spawn(async move {
+                    if let Ok(mut server) = target.connect().await {
+                        let _ = copy_bidirectional(&mut page, &mut server).await;
+                    }
+                });
+            }
+            Some(_) = connections.join_next() => {}
+        }
     }
 }
 
@@ -250,26 +319,12 @@ impl Tunnels {
 
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|error| unreachable(error.to_string()))?;
         let local = listener.local_addr().map_err(|error| unreachable(error.to_string()))?.port();
-        let target = Arc::new(target);
-        let task = tokio::spawn(async move {
-            // Dropping the set, when the tunnel closes, ends every connection.
-            let mut connections = JoinSet::new();
-            loop {
-                tokio::select! {
-                    accepted = listener.accept() => {
-                        let Ok((mut page, _)) = accepted else { break };
-                        let _ = page.set_nodelay(true);
-                        let target = target.clone();
-                        connections.spawn(async move {
-                            if let Ok(mut server) = target.connect().await {
-                                let _ = copy_bidirectional(&mut page, &mut server).await;
-                            }
-                        });
-                    }
-                    Some(_) = connections.join_next() => {}
-                }
-            }
-        });
+        let listener = Arc::new(listener);
+        let accept = move || {
+            let listener = listener.clone();
+            async move { listener.accept().await.map(|(page, _)| page) }
+        };
+        let task = tokio::spawn(forward(accept, Arc::new(target)));
         self.open.lock().unwrap().insert(local, task);
         Ok(Opened { port: local, fingerprint: format_fingerprint(&seen.fingerprint), trusted: seen.trusted })
     }
@@ -280,6 +335,7 @@ impl Tunnels {
         }
     }
 
+    /// Closes every tunnel; called when the app quits.
     pub fn close_all(&self) {
         for (_, task) in self.open.lock().unwrap().drain() {
             task.abort();
@@ -445,11 +501,61 @@ FMlbs+Lt+mih64IhL7vmApqkK8ahRANCAAR7lYdLluq1iT5dy8XOkpLDenSopGM7
         tunnels.close_all();
     }
 
+    /// The server has no TLS in common with the tunnel: the page is told the
+    /// server needs updating, as an `unreachable` failure it shows as is.
     async fn refused(port: u16) {
         match Tunnels::default().open("127.0.0.1", port, Some(&pin())).await {
-            Err(Failure::Unreachable { message }) => assert!(message.contains("secure connection"), "{message}"),
+            Err(Failure::Unreachable { message }) => assert_eq!(message, OUTDATED),
             other => panic!("expected a refused handshake, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_is_not_tls_is_unreachable_not_out_of_date() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let _ = tcp.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+            }
+        });
+        match Tunnels::default().open("127.0.0.1", port, Some(&pin())).await {
+            Err(Failure::Unreachable { message }) => assert!(message.contains("secure connection"), "{message}"),
+            other => panic!("expected an unreachable server, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_accept_does_not_end_the_tunnel() {
+        let (port, _) = server(all_tls13_suites(), vec![aws_lc_rs::kx_group::X25519MLKEM768], &[&rustls::version::TLS13]).await;
+        let target = Arc::new(Target::new("127.0.0.1", port, parse_fingerprint(&pin())).unwrap());
+        let listener = Arc::new(TcpListener::bind(("127.0.0.1", 0)).await.unwrap());
+        let local = listener.local_addr().unwrap().port();
+        // The first two accepts fail, as a reset page connection would.
+        let failures = Arc::new(std::sync::atomic::AtomicUsize::new(2));
+        let accept = {
+            let listener = listener.clone();
+            move || {
+                let listener = listener.clone();
+                let failures = failures.clone();
+                async move {
+                    let left = failures.load(std::sync::atomic::Ordering::SeqCst);
+                    if left > 0 {
+                        failures.store(left - 1, std::sync::atomic::Ordering::SeqCst);
+                        return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+                    }
+                    listener.accept().await.map(|(page, _)| page)
+                }
+            }
+        };
+        let task = tokio::spawn(forward(accept, target));
+
+        let mut page = TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+        page.write_all(b"ping").await.unwrap();
+        let mut reply = [0u8; 4];
+        timeout(CONNECT_TIMEOUT, page.read_exact(&mut reply)).await.unwrap().unwrap();
+        assert_eq!(&reply, b"pong");
+        task.abort();
     }
 
     #[tokio::test]

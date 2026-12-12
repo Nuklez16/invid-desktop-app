@@ -72,6 +72,19 @@ pub fn open_url(url: &str) -> Result<(), String> {
     imp::open_url(url)
 }
 
+/// Where setup's WebView2 keeps its profile while setup runs: the temp folder,
+/// so no au.invid.setup folder is left in the user's app data.
+pub fn webview_profile() -> PathBuf {
+    std::env::temp_dir().join("invid-setup-webview")
+}
+
+/// Deletes setup's WebView2 profile once setup has exited. WebView2's own
+/// processes keep the folder open until a moment after setup's window is
+/// gone, so it cannot be removed from inside setup. Best effort.
+pub fn remove_profile_after_exit() {
+    imp::remove_after_exit(&webview_profile())
+}
+
 /// How the installed version compares with this setup's: "older", "same" or
 /// "newer". An unreadable version counts as older, as in the template.
 pub fn relation(installed: &str, ours: &str) -> &'static str {
@@ -272,15 +285,27 @@ mod imp {
     /// Sets the entry the app's own "Open Invid Desktop when I sign in"
     /// setting reads: tauri-plugin-autostart builds the same AutoLaunch from
     /// productName, the executable path and `HIDDEN_ARG`.
+    ///
+    /// The entry is always the current user's (HKCU). auto-launch's default
+    /// mode writes HKLM whenever it can, which it can when setup runs as
+    /// administrator: that entry would start the app for every user on the
+    /// PC, and neither the app's own setting (unelevated) nor the uninstaller
+    /// could remove it. `disable` first removes the value from both HKLM (when
+    /// setup has the rights, ignored otherwise) and HKCU, so an entry an
+    /// earlier elevated setup left behind is cleaned up too.
     fn set_open_at_sign_in(exe: &Path, on: bool) -> Result<(), String> {
         let launcher = auto_launch::AutoLaunchBuilder::new()
             .set_app_name(PRODUCT_NAME)
             .set_app_path(&exe.display().to_string())
             .set_args(&[HIDDEN_ARG])
+            .set_windows_enable_mode(auto_launch::WindowsEnableMode::CurrentUser)
             .build()
             .map_err(|error| error.to_string())?;
-        let result = if on { launcher.enable() } else { launcher.disable() };
-        result.map_err(|error| error.to_string())
+        launcher.disable().map_err(|error| error.to_string())?;
+        if on {
+            launcher.enable().map_err(|error| error.to_string())?;
+        }
+        Ok(())
     }
 
     pub fn run(session: &Session, options: &InstallOptions, desktop: Option<PathBuf>) -> Result<(PathBuf, Option<String>), String> {
@@ -291,6 +316,7 @@ mod imp {
         let link = desktop.map(|desktop| desktop.join(format!("{PRODUCT_NAME}.lnk")));
         let link_existed = link.as_ref().is_some_and(|link| link.exists());
 
+        remove_stale_payloads();
         let payload = std::env::temp_dir().join(format!("invid-desktop-{APP_VERSION}-{}-installer.exe", std::process::id()));
         fs::write(&payload, PAYLOAD).map_err(|error| format!("Setup couldn’t unpack the installer to {}: {error}", payload.display()))?;
         let outcome = run_nsis(session, &payload, &dir);
@@ -372,6 +398,44 @@ mod imp {
         result.map(|_| ()).map_err(|error| format!("Couldn’t start Invid.au: {error}"))
     }
 
+    /// Starts a hidden cmd.exe that waits about three seconds, for WebView2's
+    /// processes to exit, then deletes `dir`. Any path that cmd could read as
+    /// more than one quoted folder is left alone.
+    pub fn remove_after_exit(dir: &Path) {
+        let text = dir.display().to_string();
+        if !dir.is_absolute() || !dir.is_dir() || text.contains(['"', '%', '\n', '\r']) {
+            return;
+        }
+        let windows = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let _ = Command::new(windows.join("System32").join("cmd.exe"))
+            .raw_arg(format!("/d /c ping -n 4 127.0.0.1 >nul & rmdir /s /q \"{text}\""))
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+
+    /// Removes installers unpacked by an earlier setup that was stopped before
+    /// it could delete its own. Only ones over an hour old, so another setup
+    /// running now keeps its file; one still running is locked anyway.
+    fn remove_stale_payloads() {
+        let Ok(entries) = fs::read_dir(std::env::temp_dir()) else { return };
+        let now = SystemTime::now();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with("invid-desktop-") && name.ends_with("-installer.exe")) {
+                continue;
+            }
+            let old = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age > Duration::from_secs(60 * 60));
+            if old {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
     pub fn open_url(url: &str) -> Result<(), String> {
         Command::new("rundll32")
             .args(["url.dll,FileProtocolHandler", url])
@@ -403,6 +467,8 @@ mod imp {
     pub fn launch(_exe: &Path) -> Result<(), String> {
         Err("Invid.au Setup installs on Windows only.".into())
     }
+
+    pub fn remove_after_exit(_dir: &Path) {}
 
     pub fn open_url(url: &str) -> Result<(), String> {
         let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Manager, RunEvent, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
 /// The NSIS installer, embedded at build time (see build.rs).
@@ -169,7 +169,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![setup_info, check_dir, browse, install, install_progress, launch_app, open_terms, quit])
         .setup(|app| {
             // WebView2 keeps its profile in the temp folder rather than leaving
-            // an au.invid.setup folder in the user's app data.
+            // an au.invid.setup folder in the user's app data; it is deleted
+            // after setup exits (install::remove_profile_after_exit).
             WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
                 .title("Invid.au Setup")
                 .inner_size(640.0, 700.0)
@@ -177,7 +178,7 @@ fn main() {
                 .maximizable(false)
                 .decorations(false)
                 .center()
-                .data_directory(std::env::temp_dir().join("invid-setup-webview"))
+                .data_directory(install::webview_profile())
                 .build()?;
             Ok(())
         })
@@ -189,6 +190,11 @@ fn main() {
                 }
             }
         })
-        .run(tauri::generate_context!())
-        .expect("failed to run Invid.au Setup");
+        .build(tauri::generate_context!())
+        .expect("failed to run Invid.au Setup")
+        .run(|_app, event| {
+            if let RunEvent::Exit = event {
+                install::remove_profile_after_exit();
+            }
+        });
 }
