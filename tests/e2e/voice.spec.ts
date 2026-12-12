@@ -490,7 +490,7 @@ test("voice settings: push to talk, hotkeys, the microphone test, sound packs an
   // Settings are one click away in Voice mode, in TeamSpeak's sections.
   await anaPage.getByRole("button", { name: "Voice settings" }).click();
   const settings = anaPage.getByRole("dialog", { name: "Voice settings" });
-  await expect(settings.getByRole("tab")).toHaveText([/Capture$/, /Playback$/, /Sounds$/, /Hotkeys$/, /Away$/]);
+  await expect(settings.getByRole("tab")).toHaveText([/Capture$/, /Playback$/, /Sounds$/, /Notifications$/, /Hotkeys$/, /Away$/]);
   await expect(settings.getByRole("tab", { name: "Capture" })).toHaveAttribute("aria-selected", "true");
   // Changing how the microphone is captured reopens it without leaving the channel.
   await expect(settings.getByRole("switch", { name: /Echo cancellation/ })).toBeChecked();
