@@ -235,7 +235,7 @@
 }
 
 .member .avatar__face {
-  transition: box-shadow 120ms;
+  transition: box-shadow 60ms;
 }
 
 .member.is-speaking .avatar__face {

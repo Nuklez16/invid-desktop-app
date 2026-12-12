@@ -194,10 +194,13 @@ test("two people connect, hear each other, chat, share a screen and an admin mod
   // Audio really flows through LiveKit: the fake microphone's beeps light up
   // the other person as talking.
   await expect(person(anaPage, "ben")).toHaveAccessibleName(/talking/, { timeout: 20_000 });
+  // Talking is measured in the app from the audio, so a person's own
+  // indicator lights too, and it goes out promptly when the voice stops.
+  await expect(person(anaPage, "ana")).toHaveAccessibleName(/talking/, { timeout: 20_000 });
 
   // Muting shows to everyone, and a muted microphone stops registering.
   await benPage.getByRole("button", { name: "Mute microphone" }).click();
-  await expect(person(anaPage, "ben")).toHaveAccessibleName("ben, muted");
+  await expect(person(anaPage, "ben")).toHaveAccessibleName("ben, muted", { timeout: 2_000 });
   await expect(benPage.getByRole("button", { name: "Unmute microphone" })).toHaveAttribute("aria-pressed", "true");
   // Deafening shows as well; unmuting undoes both.
   await benPage.getByRole("button", { name: "Deafen", exact: true }).click();
