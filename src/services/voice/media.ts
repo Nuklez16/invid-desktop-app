@@ -7,6 +7,7 @@
 
 import type { LocalTrackPublication, RemoteParticipant, RemoteTrack, RemoteTrackPublication, Room } from "livekit-client";
 import { loadVoicePrefs } from "./bookmarks";
+import { Levels, type Voices } from "./levels";
 
 /** The most a screen share is captured and sent at. */
 export const SCREEN_SHARE = { width: 1920, height: 1080, frameRate: 30, maxBitrate: 4_000_000 };
@@ -60,6 +61,8 @@ export class Media {
   /** Bumped on every join and leave; a slow join that lost the race stops. */
   private generation = 0;
 
+  private readonly levels = new Levels();
+
   constructor(private readonly events: MediaEvents) {}
 
   async join(options: JoinOptions): Promise<void> {
@@ -94,7 +97,22 @@ export class Media {
       });
       this.room = room;
 
-      const talkers = () => this.events.speaking(room.activeSpeakers.map((who) => Number(who.identity)).filter(Number.isFinite));
+      // Talking is measured here from each microphone track, so the indicator
+      // follows the voice at once. LiveKit's own report, which arrives from the
+      // server a few times a second, is the fallback.
+      const voices = () => {
+        const found: Voices = new Map();
+        for (const who of [room.localParticipant, ...room.remoteParticipants.values()]) {
+          const track = who.getTrackPublication(Track.Source.Microphone)?.track?.mediaStreamTrack;
+          const id = Number(who.identity);
+          if (track && Number.isFinite(id)) found.set(id, track);
+        }
+        return found;
+      };
+      const measured = this.levels.start(voices, (ids) => this.events.speaking(ids));
+      const talkers = () => {
+        if (!measured) this.events.speaking(room.activeSpeakers.map((who) => Number(who.identity)).filter(Number.isFinite));
+      };
       const key = (publication: RemoteTrackPublication, who: RemoteParticipant) => `${who.identity}:${publication.trackSid}`;
       room
         .on(RoomEvent.ActiveSpeakersChanged, talkers)
@@ -220,6 +238,7 @@ export class Media {
     }
     this.audio.clear();
     this.screens.clear();
+    this.levels.stop();
     this.room = undefined;
     this.events.speaking([]);
     this.events.shares([]);
