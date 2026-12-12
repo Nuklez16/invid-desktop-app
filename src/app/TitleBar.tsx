@@ -30,6 +30,9 @@ interface Props {
 
 const badge = (count: number) => (count > 99 ? "99+" : String(count));
 
+/** Unread mentions in every channel and thread of the connected voice server. */
+const voiceMentions = (reads: Record<string, { mentions: number }>) => Object.values(reads).reduce((sum, read) => sum + (read.mentions > 0 ? read.mentions : 0), 0);
+
 export function TitleBar({ session, summary, onHome, onSummaryChanged, mode = "messages", voice, onOpenVoice }: Props) {
   return (
     <nav class="titlebar" aria-label="Main" data-tauri-drag-region>
@@ -61,18 +64,23 @@ export function TitleBar({ session, summary, onHome, onSummaryChanged, mode = "m
 
 /** Switches to Voice mode. A dot shows a voice server is connected, whichever mode is on screen. */
 function VoiceTool({ voice, active, onOpen }: { voice: VoiceClient; active: boolean; onOpen: () => void }) {
-  const phase = useVoice(voice).phase;
+  const state = useVoice(voice);
+  const phase = state.phase;
+  // Unread mentions across the connected server (the server's counts), apart from Invid.au's badges.
+  const mentions = phase === "connected" ? voiceMentions(state.reads) : 0;
   return (
     <button
       type="button"
       class={`tool${active ? " is-active" : ""}${phase !== "idle" ? " is-live" : ""}`}
       aria-label="Voice"
       aria-current={active ? "page" : undefined}
-      title="Voice (Ctrl+2)"
+      title={mentions ? `Voice (Ctrl+2): ${mentions} unread ${mentions === 1 ? "mention" : "mentions"}` : "Voice (Ctrl+2)"}
       onClick={onOpen}
     >
       <Icon name="lan" />
-      {phase !== "idle" && <span class={`tool__dot${phase === "connected" ? "" : " tool__dot--waiting"}`} />}
+      {mentions > 0
+        ? <span class="tool__badge tool__badge--voice" data-voice-mentions={mentions}>{badge(mentions)}</span>
+        : phase !== "idle" && <span class={`tool__dot${phase === "connected" ? "" : " tool__dot--waiting"}`} />}
     </button>
   );
 }

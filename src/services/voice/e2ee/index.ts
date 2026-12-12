@@ -15,7 +15,7 @@ export { createCommit, createShare, verifyCommit, openCommit, commitPairs, pairs
 export type { CreateCommitInput } from './commit.ts';
 export { deriveKey, deriveAesKey, newEpochSecret } from './keys.ts';
 export { sealMessage, openMessage } from './message.ts';
-export type { SealMessageInput, OpenMessageInput, OpenedMessage } from './message.ts';
+export type { SealMessageInput, OpenMessageInput, OpenedMessage, MessageMentions } from './message.ts';
 export { encryptFile, decryptFile, sealFileMeta, openFileMeta } from './files.ts';
 export type { SealFileMetaInput, OpenFileMetaInput, OpenedFileMeta } from './files.ts';
 export { E2eeStore, indexedDbBackend, memoryBackend, serverKeyOf, accountKeyOf } from './store.ts';

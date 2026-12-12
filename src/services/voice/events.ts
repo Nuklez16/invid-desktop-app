@@ -10,7 +10,8 @@ import type { ServerLog } from "./serverLog";
 import { playSound } from "./sounds";
 import type { StateStore, VoiceState } from "./state";
 import type { TextChannels } from "./text";
-import type { Channel, CustomEmoji, Me, Member, Quality, TextMessage, VoiceService } from "./types";
+import type { Threads } from "./threads";
+import type { Ban, Channel, CustomEmoji, Me, Member, Override, Quality, Role, TextMessage, Thread, VoiceService } from "./types";
 
 export interface EventHost {
   readonly store: StateStore;
@@ -18,10 +19,11 @@ export interface EventHost {
   readonly keys: KeyManager;
   readonly log: ServerLog;
   readonly text: TextChannels;
+  readonly threads: Threads;
   readonly typing: Typing;
   notice(title: string, message: string): void;
-  /** The server ended the connection on purpose; `notice` says why. */
-  end(notice: string): void;
+  /** The server ended the connection on purpose; `notice` says why, `code` names it for a connect in progress. */
+  end(notice: string, code?: string): void;
   /** Joins a channel's media with a token the server gave. */
   startMedia(channelId: string, token: string): Promise<void>;
 }
@@ -36,14 +38,54 @@ export function applyEvent(host: EventHost, frame: Frame): void {
     case "channels": {
       const channels = list<Channel>(frame.channels);
       if (!channels) break;
-      const known = new Set(channels.map((channel) => channel.id));
+      // Threads are not in the list; their text stays while they do.
+      const known = new Set([...channels.map((channel) => channel.id), ...Object.keys(state.threads)]);
       const keep = <T,>(record: Record<string, T>) => Object.fromEntries(Object.entries(record).filter(([id]) => known.has(id)));
       // A change to the voice quality of the channel the person is in applies at once.
       const mine = state.channelId;
       const before = state.channels.find((channel) => channel.id === mine)?.bitrate;
       const after = channels.find((channel) => channel.id === mine)?.bitrate;
       if (after !== undefined && after !== before) void media.setBitrate(after).catch(() => undefined);
-      store.set({ channels, text: keep(state.text), unread: keep(state.unread) });
+      store.set({ channels, text: keep(state.text), unread: keep(state.unread), overrides: keep(state.overrides) });
+      break;
+    }
+    case "roles": {
+      const roles = list<Role>(frame.roles);
+      if (roles) store.set({ roles });
+      break;
+    }
+    case "overrides": {
+      const overrides = list<Override>(frame.overrides);
+      if (typeof frame.channelId === "string" && overrides) store.set({ overrides: { ...state.overrides, [frame.channelId]: overrides } });
+      break;
+    }
+    case "permissions":
+      if (frame.permissions && typeof frame.permissions === "object") store.set({ channelPermissions: frame.permissions as Record<string, string[]> });
+      break;
+    case "bans": {
+      const bans = list<Ban>(frame.bans);
+      if (bans) store.set({ bans });
+      break;
+    }
+    case "read":
+      if (typeof frame.channelId === "string") {
+        store.set({ reads: { ...state.reads, [frame.channelId]: { lastReadId: Number(frame.lastReadId) || 0, mentions: Number(frame.mentions) || 0 } } });
+      }
+      break;
+    case "voice.elsewhere": {
+      // Voice moved to another of this person's devices; this one is out of it.
+      const channelId = typeof frame.channelId === "string" ? frame.channelId : null;
+      log.add("moves", "devices", "Voice moved to your other device");
+      store.set({ channelId: null, voiceElsewhere: channelId, speaking: [], shares: [], sharing: false });
+      keys.forgetVoice();
+      void media.leave();
+      break;
+    }
+    case "too_many_devices": {
+      const message = typeof frame.message === "string" && frame.message
+        ? frame.message
+        : `You can be connected from up to ${Number(frame.max) || 5} devices at once. Disconnect one first.`;
+      host.end(message, "too_many_devices");
       break;
     }
     case "typing":
@@ -78,8 +120,12 @@ export function applyEvent(host: EventHost, frame: Frame): void {
         else if ([...before].some((id) => !after.has(id))) playSound("user_left");
       }
       log.presence(state.members, members);
+      // A person with several devices is listed once, in the channel of the
+      // device in voice. That may be another device, so presence only ever
+      // takes this one out of voice; joining, moves and voice.elsewhere put it in.
       if (!mine?.channelId) keys.forgetVoice();
-      store.set({ members, channelId: mine?.channelId ?? null });
+      const elsewhere = state.voiceElsewhere && mine?.channelId && mine.channelId !== state.channelId ? mine.channelId : null;
+      store.set({ members, channelId: mine?.channelId ? state.channelId : null, voiceElsewhere: elsewhere });
       break;
     }
     case "me": {
@@ -95,6 +141,15 @@ export function applyEvent(host: EventHost, frame: Frame): void {
       host.text.received(message);
       break;
     }
+    case "pins":
+      if (typeof frame.channelId === "string") host.text.pinsChanged(frame.channelId);
+      break;
+    case "thread":
+      host.threads.changed(frame.thread as Thread);
+      break;
+    case "thread.deleted":
+      if (typeof frame.threadId === "string") host.threads.deleted(frame.threadId);
+      break;
     case "message.updated":
       host.text.updated(frame.message as TextMessage);
       break;
@@ -157,7 +212,8 @@ export function applyEvent(host: EventHost, frame: Frame): void {
       host.end(reason ? `You were banned: ${reason}` : "You were banned from the server.");
       break;
     case "replaced":
-      host.end("You connected to this server from somewhere else.");
+      // Only a connection of the same device (another window, or a reconnect elsewhere) replaces this one.
+      host.end("This device connected to the server again from another window, so this one was disconnected.");
       break;
     default:
       break;

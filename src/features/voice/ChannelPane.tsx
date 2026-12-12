@@ -1,26 +1,28 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { deleteMessageConfirm, type Confirm } from "../../components/confirm";
-import { copyText, openMenu, type MenuEntry } from "../../components/contextMenu";
-import { toast, toastError } from "../../components/toast";
+import type { Confirm } from "../../components/confirm";
+import { toastError } from "../../components/toast";
 import { Icon } from "../../components/ui";
 import { loadVoicePrefs, saveVoicePrefs } from "../../services/voice/bookmarks";
 import type { VoiceClient, VoiceState } from "../../services/voice/client";
-import type { Channel, MediaItem, TextMessage } from "../../services/voice/types";
-import { Lightbox, qualityText, ReactionPicker, ServerLogPanel, signalLevel, textOf, unseen } from "./Chat";
+import type { Channel, TextMessage, Thread, ThreadRef } from "../../services/voice/types";
+import { qualityText, ServerLogPanel, signalLevel, unseen } from "./Chat";
 import { ChannelComposer, useAttachments } from "./ChannelComposer";
-import { ChannelHeader, Stage } from "./ChannelHeader";
-import { ChannelMessages, type Editing, type LineActions } from "./ChannelMessages";
+import { ChannelHeader, Stage, type SidePanel } from "./ChannelHeader";
+import { ChannelMessages } from "./ChannelMessages";
+import { PinsPanel } from "./PinsPanel";
+import { SEARCH_BOX_ID, SearchPanel } from "./SearchPanel";
+import { CreateThreadDialog, ThreadLoading, ThreadPanel, ThreadsPanel } from "./ThreadPanel";
+import { useConversation } from "./useConversation";
 import { act } from "./util";
 
-const readable = (message: TextMessage) => {
-  const state = textOf(message.body, message.plain).state;
-  return state === "ok" || state === "plain";
-};
+/** The search results stay open from one channel to the next, as Discord keeps them. */
+const keptPanel = new WeakMap<VoiceClient, SidePanel>();
 
 /**
- * One channel on screen: its header, screen shares, chat and message box, and
- * the server log beside them. Replies, edits in place, reactions and deletes
- * are handled here.
+ * One channel on screen: its header, screen shares, chat and message box, an
+ * open thread beside them, and search, pins, threads or the server log
+ * beside that. Replies, edits in place, reactions and deletes are handled by
+ * useConversation.
  */
 export function ChannelPane({ voice, state, channel, draft, onDraft, onJoin, onFiles, onConfirm }: {
   voice: VoiceClient;
@@ -32,23 +34,42 @@ export function ChannelPane({ voice, state, channel, draft, onDraft, onJoin, onF
   onFiles: () => void;
   onConfirm: (confirm: Confirm) => void;
 }) {
-  const text = state.text[channel.id];
   const mine = state.channelId === channel.id;
-  const [editing, setEditing] = useState<TextMessage | null>(null);
-  const [editDraft, setEditDraft] = useState("");
-  const [opened, setOpened] = useState<{ images: MediaItem[]; index: number } | null>(null);
-  const [replying, setReplying] = useState<TextMessage | null>(null);
-  /** The reaction picker, and the message and button it belongs to. */
-  const [reacting, setReacting] = useState<{ message: TextMessage; anchor: HTMLElement } | null>(null);
-  const [flash, setFlash] = useState<number | null>(null);
   /** The last log entry seen with the log open, for the badge on its button. */
   const [seenSeq, setSeenSeq] = useState(0);
   const [showLog, setShowLog] = useState(() => loadVoicePrefs().showLog);
-  const scroller = useRef<HTMLDivElement>(null);
-  const field = useRef<HTMLTextAreaElement>(null);
-  /** Whether the list was at the bottom before the last change. */
-  const pinned = useRef(true);
+  const [panel, setPanelState] = useState<SidePanel>(() => (keptPanel.get(voice) === "search" ? "search" : null));
+  /** The thread open beside the chat. */
+  const [threadId, setThreadId] = useState<string | null>(null);
+  /** "Create thread": from a message, or (null) in the channel. */
+  const [creating, setCreating] = useState<{ message: TextMessage | null } | null>(null);
   const attachments = useAttachments(voice, channel.id);
+  const handledJump = useRef(state.jump?.seq ?? 0);
+
+  const setPanel = (next: SidePanel) => {
+    setPanelState(next);
+    keptPanel.set(voice, next);
+  };
+
+  function openThread(ref: Pick<ThreadRef, "id"> | Thread) {
+    setThreadId(ref.id);
+    if (state.threads[ref.id]) return;
+    voice.findThread(ref.id, channel.id).then((found) => {
+      if (!found) {
+        setThreadId((current) => (current === ref.id ? null : current));
+        toastError("Couldn't open the thread", new Error("That thread was deleted."));
+      }
+    }, (failure) => toastError("Couldn't open the thread", failure));
+  }
+
+  const conversation = useConversation({
+    voice,
+    state,
+    place: { channelId: channel.id, parentId: channel.id, thread: false },
+    onConfirm,
+    onCreateThread: (message) => setCreating({ message }),
+    onOpenThread: openThread,
+  });
 
   useEffect(() => {
     voice.view(channel.id);
@@ -61,121 +82,75 @@ export function ChannelPane({ voice, state, channel, draft, onDraft, onJoin, onF
     };
   }, []);
 
-  function messageMenu(event: MouseEvent, message: TextMessage) {
-    if (message.deleted) return;
-    const own = message.author.id === state.me?.id;
-    const anchor = event.currentTarget as HTMLElement;
-    const read = textOf(message.body, message.plain);
-    const entries: MenuEntry[] = [
-      { icon: "mood", label: "Add reaction", run: () => setReacting({ message, anchor }) },
-      { icon: "reply", label: "Reply", run: () => startReply(message) },
-      own && readable(message) && { icon: "edit", label: "Edit message", run: () => startEdit(message) },
-      read.body && { icon: "content_copy", label: "Copy text", run: () => void copyText(read.body) },
-    ].filter(Boolean) as MenuEntry[];
-    if (own || voice.can("message.moderate")) {
-      entries.push("rule", { icon: "delete", label: "Delete message", danger: true, run: (click) => remove(message, click.shiftKey) });
-    }
-    openMenu(event, entries);
-  }
+  // Ctrl+F searches, while this channel is on screen.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== "f") return;
+      const box = document.getElementById(SEARCH_BOX_ID) as HTMLInputElement | null;
+      if (!box || !box.offsetParent) return;
+      event.preventDefault();
+      box.focus();
+      box.select();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
-  function startReply(message: TextMessage) {
-    setReplying(message);
-    setEditing(null);
-    field.current?.focus();
-  }
+  // A jump to a message in one of this channel's threads opens it beside the chat.
+  useEffect(() => {
+    const jump = state.jump;
+    if (!jump || jump.seq === handledJump.current) return;
+    handledJump.current = jump.seq;
+    const thread = state.threads[jump.channelId];
+    if (thread?.parentId === channel.id) setThreadId(thread.id);
+  }, [state.jump, state.threads]);
 
-  function startEdit(message: TextMessage) {
-    // Text that can't be read can't be edited: there is nothing to start from.
-    if (!readable(message)) return;
-    setEditing(message);
-    setEditDraft(textOf(message.body, message.plain).body);
-  }
-
-  function cancelEdit() {
-    setEditing(null);
-    field.current?.focus();
-  }
-
-  async function saveEdit() {
-    if (!editing) return;
-    const body = editDraft.trim();
-    if (body === textOf(editing.body, editing.plain).body) return cancelEdit();
-    // Emptied, a message with nothing else in it is deleted instead, as Discord asks.
-    if (!body && editing.attachments.length === 0) {
-      const message = editing;
-      setEditing(null);
-      return remove(message, false);
-    }
-    try {
-      await voice.editText(editing, body);
-      cancelEdit();
-    } catch (failure) {
-      toastError("Couldn't edit the message", failure);
-    }
-  }
-
-  function remove(message: TextMessage, skipConfirm: boolean) {
-    const run = () => voice.deleteText(message.id);
-    if (skipConfirm) return act("Couldn't delete the message", run());
-    onConfirm(deleteMessageConfirm(run));
-  }
-
-  function react(message: TextMessage, emoji: string, on: boolean) {
-    act("Couldn't react", voice.react(message, emoji, on));
-  }
-
-  function toggleReaction(message: TextMessage, emoji: string) {
-    const me = state.me?.id;
-    const reacted = me !== undefined && message.reactions.some((reaction) => reaction.emoji === emoji && reaction.userIds.includes(me));
-    react(message, emoji, !reacted);
-  }
-
-  /** Scrolls to the message a reply answers and lights it up. */
-  function jumpTo(id: number) {
-    const target = scroller.current?.querySelector(`[data-message="${id}"]`);
-    if (!target) return toast("Further back", "That message is further back in the chat. Load earlier messages to see it.");
-    target.scrollIntoView({ block: "center", behavior: "smooth" });
-    setFlash(id);
-    window.setTimeout(() => setFlash((current) => (current === id ? null : current)), 1_600);
-  }
-
-  /** Up in an empty box edits your last message, as in Discord. */
-  function editLast(): boolean {
-    const last = [...(text?.messages ?? [])].reverse().find((item) => item.author.id === state.me?.id && !item.deleted && readable(item));
-    if (last) startEdit(last);
-    return Boolean(last);
-  }
-
-  const actions: LineActions = {
-    menu: messageMenu,
-    reply: startReply,
-    edit: startEdit,
-    remove,
-    react,
-    toggleReaction,
-    pickReaction: (message, anchor) => setReacting({ message, anchor }),
-    jump: jumpTo,
-    openImages: (images, index) => setOpened({ images, index }),
-  };
-  const editingLine: Editing | null = editing && { message: editing, draft: editDraft, setDraft: setEditDraft, save: () => void saveEdit(), cancel: cancelEdit };
+  const thread = threadId ? state.threads[threadId] : undefined;
+  // A thread deleted while open closes.
+  const shownThread = useRef<string | null>(null);
+  useEffect(() => {
+    if (thread) shownThread.current = thread.id;
+    else if (threadId && shownThread.current === threadId) setThreadId(null);
+  }, [threadId, thread]);
 
   const myQuality = state.me ? state.quality[state.me.id] : undefined;
   const shaky = mine && state.media === "on" && signalLevel(myQuality) === 1;
   const lastSeq = state.log.at(-1)?.seq ?? 0;
   // While the log is open everything in it counts as seen.
+  const logShown = showLog && !panel;
   useEffect(() => {
-    if (showLog) setSeenSeq(lastSeq);
-  }, [showLog, lastSeq]);
-  const newInLog = showLog ? 0 : unseen(state.log, seenSeq);
+    if (logShown) setSeenSeq(lastSeq);
+  }, [logShown, lastSeq]);
+  const newInLog = logShown ? 0 : unseen(state.log, seenSeq);
 
   function toggleLog(open: boolean) {
+    // The log and the other side panels share the place beside the chat.
+    if (open) setPanel(null);
     setShowLog(open);
     saveVoicePrefs({ ...loadVoicePrefs(), showLog: open });
   }
 
+  /** Shows a message from search or pins: here, in a thread of this channel, or (via state.jump) elsewhere. */
+  function jumpTo(channelId: string, messageId: number) {
+    act("Couldn't show that message", voice.jumpTo(channelId, messageId));
+  }
+
+  const label = channel.kind === "voice" ? channel.name : `#${channel.name}`;
+
   return (
     <div class="voice__main">
-      <ChannelHeader voice={voice} state={state} channel={channel} showLog={showLog} newInLog={newInLog} onLog={toggleLog} onFiles={onFiles} onJoin={onJoin} />
+      <ChannelHeader
+        voice={voice}
+        state={state}
+        channel={channel}
+        showLog={logShown}
+        newInLog={newInLog}
+        onLog={toggleLog}
+        onFiles={onFiles}
+        onJoin={onJoin}
+        panel={panel}
+        onPanel={setPanel}
+      />
 
       {shaky && myQuality && (
         <div class="alert alert--danger vshaky" role="alert">
@@ -189,46 +164,44 @@ export function ChannelPane({ voice, state, channel, draft, onDraft, onJoin, onF
           <ChannelMessages
             voice={voice}
             state={state}
-            channel={channel}
-            scroller={scroller}
-            pinned={pinned}
-            editing={editingLine}
-            reactingId={reacting?.message.id}
-            flash={flash}
-            actions={actions}
+            channelId={channel.id}
+            name={channel.name}
+            editing={conversation.editing}
+            reactingId={conversation.reactingId}
+            actions={conversation.actions}
             onDropFiles={attachments.attach}
           />
           <ChannelComposer
             voice={voice}
             state={state}
-            channel={channel}
-            field={field}
+            place={{ channelId: channel.id, parentId: channel.id, label }}
+            field={conversation.field}
             draft={draft}
             onDraft={onDraft}
             attachments={attachments}
-            replying={replying}
-            onCancelReply={() => setReplying(null)}
-            onSent={() => {
-              pinned.current = true;
-              setReplying(null);
-            }}
-            onEditLast={editLast}
+            replying={conversation.replying}
+            onCancelReply={() => conversation.setReplying(null)}
+            onSent={() => conversation.setReplying(null)}
+            onEditLast={conversation.editLast}
           />
         </div>
-        {showLog && <ServerLogPanel state={state} voice={voice} onClose={() => toggleLog(false)} />}
+        {threadId && (thread
+          ? <ThreadPanel key={thread.id} voice={voice} state={state} channel={channel} thread={thread} onConfirm={onConfirm} onClose={() => setThreadId(null)} />
+          : <ThreadLoading onClose={() => setThreadId(null)} />)}
+        {panel === "search" && (
+          <SearchPanel voice={voice} me={state.me?.id} onJump={(result) => jumpTo(result.channelId, result.id)} onClose={() => setPanel(null)} />
+        )}
+        {panel === "pins" && (
+          <PinsPanel voice={voice} state={state} channelId={channel.id} name={label} onJump={(message) => jumpTo(message.channelId, message.id)} onClose={() => setPanel(null)} />
+        )}
+        {panel === "threads" && (
+          <ThreadsPanel voice={voice} state={state} channel={channel} onOpen={openThread} onCreate={() => setCreating({ message: null })} onClose={() => setPanel(null)} />
+        )}
+        {logShown && <ServerLogPanel state={state} voice={voice} onClose={() => toggleLog(false)} />}
       </div>
-      {opened && <Lightbox images={opened.images} start={opened.index} voice={voice} onClose={() => setOpened(null)} />}
-      {reacting && (
-        <ReactionPicker
-          anchor={reacting.anchor}
-          state={state}
-          voice={voice}
-          onPick={(emoji) => {
-            toggleReaction(reacting.message, emoji);
-            setReacting(null);
-          }}
-          onClose={() => setReacting(null)}
-        />
+      {conversation.overlays}
+      {creating && (
+        <CreateThreadDialog voice={voice} channel={channel} message={creating.message} onCreated={openThread} onClose={() => setCreating(null)} />
       )}
     </div>
   );

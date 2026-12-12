@@ -2,9 +2,19 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import type { Confirm } from "../../components/confirm";
 import { addressOf, loadBookmarks, removeBookmark, type Bookmark } from "../../services/voice/bookmarks";
 import { useVoice, type VoiceClient, type VoiceState } from "../../services/voice/client";
+import { jumpTo } from "../../services/voice/incoming";
+import { loadServerNotifyPrefs, onServerNotifyPrefs, type ServerNotifyPrefs } from "../../services/voice/notifications";
 import type { Channel, ChannelKind, Member } from "../../services/voice/types";
 import { channelMenu, memberMenu, serverMenu } from "./menus";
 import { act, sameAddress, type Address } from "./util";
+
+/** A notification asked to open this message; taken by the next `showConnected`. */
+let wantedMessage: { channelId: string; messageId: number } | null = null;
+
+/** Asks Voice mode to show a message when it next opens (from a notification). */
+export function requestVoiceJump(channelId: string, messageId: number): void {
+  wantedMessage = { channelId, messageId };
+}
 
 /** The dialog Voice mode has open, if any. */
 export type Ask =
@@ -14,7 +24,11 @@ export type Ask =
   | { kind: "settings" }
   | { kind: "info"; member: Member }
   | { kind: "volume"; member: Member }
-  | { kind: "files"; channelId: string };
+  | { kind: "files"; channelId: string }
+  | { kind: "roles" }
+  | { kind: "memberRoles"; member: Member }
+  | { kind: "permissions"; channel: Channel }
+  | { kind: "bans" };
 
 /** What Voice mode is showing, shared by the sidebar and the main area. */
 export interface VoiceUi {
@@ -51,6 +65,8 @@ export interface VoiceUi {
   serverMenu(event: MouseEvent): void;
   /** Unsent text in each channel's message box, kept while switching channels or modes. */
   drafts: Map<string, string>;
+  /** The connected server's notification settings (mutes and levels), kept current; null when not connected. */
+  notify: ServerNotifyPrefs | null;
 }
 
 /** The state behind Voice mode. One per workspace, so it survives switching to Messages and back. */
@@ -63,6 +79,13 @@ export function useVoiceUi(voice: VoiceClient): VoiceUi {
   const [confirm, setConfirm] = useState<Confirm | null>(null);
   const [connecting, setConnecting] = useState<{ bookmark?: Bookmark } | null>(null);
   const drafts = useRef(new Map<string, string>());
+  const serverId = state.server?.id;
+  const [notify, setNotify] = useState<ServerNotifyPrefs | null>(null);
+  useEffect(() => {
+    if (!serverId) return setNotify(null);
+    setNotify(loadServerNotifyPrefs(serverId));
+    return onServerNotifyPrefs((id, prefs) => { if (id === serverId) setNotify(prefs); });
+  }, [serverId]);
 
   // A server is saved, or renamed, when a connection to it opens.
   useEffect(() => setSaved(loadBookmarks()), [state.phase, state.server?.name]);
@@ -75,6 +98,15 @@ export function useVoiceUi(voice: VoiceClient): VoiceUi {
   useEffect(() => {
     if (state.channelId) setSelected(state.channelId);
   }, [state.channelId]);
+  // The text side asked to show a message elsewhere (search, pins, a notification): select its channel.
+  // A thread opens in its panel beside its parent channel, so the parent is selected.
+  useEffect(() => {
+    const jump = state.jump;
+    if (!jump) return;
+    const thread = state.threads[jump.channelId];
+    const target = thread?.parentId ?? jump.channelId;
+    if (state.channels.some((channel) => channel.id === target)) setSelected(target);
+  }, [state.jump?.seq]);
   // Drafts belong to one server's channels.
   useEffect(() => drafts.current.clear(), [addressKey]);
 
@@ -105,7 +137,15 @@ export function useVoiceUi(voice: VoiceClient): VoiceUi {
     },
     showConnected: () => {
       if (state.address) setViewedAddress(state.address);
-      if (state.channelId) setSelected(state.channelId);
+      const wanted = wantedMessage;
+      wantedMessage = null;
+      // A thread's message opens its parent channel; the text side then opens the thread.
+      const target = wanted && (state.channels.some((channel) => channel.id === wanted.channelId) ? wanted.channelId : voice.parentOf(wanted.channelId));
+      if (wanted && target) {
+        setSelected(target);
+        // After the channel is on screen, for the text side to load around the message.
+        requestAnimationFrame(() => jumpTo(wanted.channelId, wanted.messageId));
+      } else if (state.channelId) setSelected(state.channelId);
     },
     select: setSelected,
     forget: (server) => {
@@ -132,5 +172,6 @@ export function useVoiceUi(voice: VoiceClient): VoiceUi {
       }
     },
     drafts: drafts.current,
+    notify,
   };
 }

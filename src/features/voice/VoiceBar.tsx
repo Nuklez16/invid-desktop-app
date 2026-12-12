@@ -13,17 +13,27 @@ export function VoiceBar({ voice, onOpen }: { voice: VoiceClient; onOpen: () => 
   const channel = state.channels.find((item) => item.id === state.channelId);
   const inVoice = Boolean(channel);
   const waiting = state.phase !== "connected" || state.media === "connecting" || state.media === "reconnecting";
+  // Voice went to another of this person's devices (voice.elsewhere).
+  const elsewhere = !channel && state.phase === "connected" ? state.channels.find((item) => item.id === state.voiceElsewhere) : undefined;
   const where = state.phase === "reconnecting" ? "Reconnecting…"
     : state.phase === "connecting" ? "Connecting…"
-      : channel ? channel.name : "Not in a channel";
+      : channel ? channel.name : elsewhere ? "Voice is on your other device" : "Not in a channel";
   const serverMuted = Boolean(state.me?.serverMuted);
 
   return (
     <div class="voicebar" role="group" aria-label="Voice">
       <button type="button" class="voicebar__where" title="Open server" onClick={onOpen}>
         <span class={`voicebar__dot${waiting ? " is-waiting" : inVoice && state.media === "on" ? " is-on" : ""}`} />
-        <span class="voicebar__text"><strong>{where}</strong><small>{serverLabel(state)}</small></span>
+        <span class="voicebar__text"><strong>{where}</strong><small>{elsewhere ? `${elsewhere.name} · ${serverLabel(state)}` : serverLabel(state)}</small></span>
       </button>
+      {elsewhere && (
+        <button
+          type="button"
+          class="button button--sm voicebar__take"
+          title={`Join ${elsewhere.name} here, taking voice from your other device`}
+          onClick={() => voice.join(elsewhere.id).catch((failure) => toastError("Couldn't take voice back", failure))}
+        >Take voice back</button>
+      )}
       <button
         type="button"
         class={`icon-button icon-button--md${state.muted || serverMuted ? " is-off" : ""}`}
@@ -45,7 +55,7 @@ export function VoiceBar({ voice, onOpen }: { voice: VoiceClient; onOpen: () => 
       >
         <Icon name={state.deafened ? "volume_off" : "volume_up"} size={20} />
       </button>
-      {channel?.screenshare && (
+      {channel?.screenshare && voice.canIn(channel.id, "voice.screenshare") && (
         <button
           type="button"
           class={`icon-button icon-button--md${state.sharing ? " is-live" : ""}`}

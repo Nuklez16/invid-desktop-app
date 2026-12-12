@@ -80,3 +80,15 @@
   color: var(--ui-disabled);
   cursor: not-allowed;
 }
+
+/* Voice is on another of this person's devices: the way back gets its own row. */
+.voicebar:has(.voicebar__take) {
+  flex-wrap: wrap;
+  padding-bottom: 8px;
+}
+
+.voicebar__take {
+  order: 1;
+  flex: 1 0 100%;
+  justify-content: center;
+}

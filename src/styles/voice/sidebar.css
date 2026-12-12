@@ -397,3 +397,37 @@
     transition: none;
   }
 }
+
+/* Roles, permissions and notifications in the channel list */
+
+/* Plain unread is a grey count; mentions of you are the red one. */
+.channel__row .count--square {
+  background: var(--ui-control-hover);
+}
+
+.count--mention {
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--ui-radius-pill);
+  line-height: 20px;
+}
+
+/* A channel muted for notifications: dimmed, and no unread highlight. */
+.channel__row.is-muted:not(.is-selected) {
+  opacity: 0.55;
+}
+
+.channel__muted,
+.channel__lock {
+  display: inline-flex;
+}
+
+.channel__muted .icon,
+.channel__lock .icon {
+  color: var(--ui-text-3);
+}
+
+.vmember__flag.is-timeout {
+  color: var(--ui-warn);
+}

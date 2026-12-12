@@ -387,3 +387,221 @@
   field-sizing: content;
   user-select: text;
 }
+
+/* The window of history (community.md section 9): its bars, the New messages
+   line, loading at either end, and where a channel starts. */
+
+.chat-wrap {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.chat__bar {
+  position: absolute;
+  right: 20px;
+  left: 20px;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 0 4px 0 12px;
+  border-radius: var(--ui-radius-panel);
+  box-shadow: var(--ui-shadow-pop);
+  font-size: 13px;
+}
+
+.chat__bar--unread {
+  top: 4px;
+  background: var(--ui-info);
+  color: #0b1220;
+}
+
+.chat__bar--older {
+  bottom: 8px;
+  border: 1px solid var(--ui-control-border);
+  background: var(--ui-overlay);
+  color: var(--ui-text-2);
+}
+
+.chat__bar-text {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 0;
+  overflow: hidden;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+button.chat__bar-text {
+  cursor: pointer;
+}
+
+.chat__bar-action {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--ui-radius-control);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.chat__bar-action:hover {
+  background: color-mix(in srgb, currentColor 14%, transparent);
+}
+
+.chat__bar--older .chat__bar-action {
+  color: var(--ui-text);
+}
+
+.chat__new {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0 0;
+  color: var(--ui-accent-text);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.chat__new::before {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--ui-accent);
+}
+
+.chat__new span {
+  padding: 1px 6px;
+  border-radius: var(--ui-radius-control);
+  background: var(--ui-accent);
+  color: #fff;
+}
+
+.chat__paging {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin: 8px 0;
+  color: var(--ui-text-3);
+  font-size: 12px;
+}
+
+.chat__paging .spinner,
+.vside__progress .spinner {
+  width: 14px;
+  height: 14px;
+  border-width: 2px;
+}
+
+.chat__start {
+  margin: 8px 0 4px;
+  color: var(--ui-text-3);
+  font-size: 12px;
+  text-align: center;
+}
+
+/* Pinned messages and threads on a line */
+
+.line__pinned {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--ui-text-3);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.line__meta--pin {
+  margin-bottom: 2px;
+}
+
+.line__thread {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  margin-top: 6px;
+  padding: 6px 10px;
+  border: 1px solid var(--ui-control-border);
+  border-radius: var(--ui-radius-panel);
+  background: var(--ui-surface);
+  color: var(--ui-text-2);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.line__thread:hover {
+  border-color: var(--ui-control-hover);
+  color: var(--ui-text);
+}
+
+.line__thread strong {
+  overflow: hidden;
+  color: var(--ui-text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.line__thread span {
+  flex: none;
+  color: var(--ui-text-3);
+  font-size: 12px;
+}
+
+/* The message box waiting for slow mode, or closed */
+
+.chat__slow,
+.chat__blocked {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 6px;
+  color: var(--ui-text-3);
+  font-size: 12px;
+}
+
+.chat__slow strong {
+  color: var(--ui-warn);
+  font-variant-numeric: tabular-nums;
+}
+
+.chat__blocked {
+  justify-content: center;
+  min-height: 46px;
+  margin: 0;
+  padding: 8px 12px;
+  border: 1px dashed var(--ui-control-border);
+  border-radius: var(--ui-radius-panel);
+  background: var(--ui-sunken);
+  font-size: 13px;
+}
+
+.chat__box[hidden] {
+  display: none;
+}
+
+.chat__box.is-waiting {
+  border-color: color-mix(in srgb, var(--ui-warn) 40%, var(--ui-control-border));
+}

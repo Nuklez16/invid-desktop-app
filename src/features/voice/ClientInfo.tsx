@@ -2,7 +2,10 @@ import { useEffect, useState } from "preact/hooks";
 import type { Confirm } from "../../components/confirm";
 import { Dialog, errorMessage, Icon, Spinner } from "../../components/ui";
 import type { VoiceClient, VoiceState } from "../../services/voice/client";
+import { rolesOf, untilLabel } from "../../services/voice/permissions";
 import type { Member, MemberInfo } from "../../services/voice/types";
+import type { ComponentChildren } from "preact";
+import { RoleDot } from "./RolesDialog";
 import { duration, formatBytes, percent } from "./util";
 
 /** How often client info is asked for again while it is open. */
@@ -38,10 +41,21 @@ export function ClientInfoDialog({ voice, state, member, onConfirm, onClose }: {
   const channel = state.channels.find((item) => item.id === info?.channelId);
   const stats = info?.stats;
   const none = "Not in a channel";
-  const rows: [string, string][] = info ? [
+  // Presence is current; member.info is asked for every second.
+  const live = state.members.find((item) => item.id === member.id) ?? member;
+  const roles = rolesOf(state.roles, { roles: live.roles, admin: info?.admin ?? live.admin });
+  const devices = info?.devices ?? live.devices ?? 1;
+  const timeout = typeof live.timeoutUntil === "number" && live.timeoutUntil > Date.now() ? live.timeoutUntil : null;
+  const rows: [string, ComponentChildren][] = info ? [
     ["Username", info.username],
-    ["Role", info.admin ? "Admin" : "Member"],
-    ["Channel", channel?.name ?? "None"],
+    ["Roles", roles.length ? (
+      <span class="vinfo__roles">
+        {roles.map((role) => <span class="vrole-badge" key={role.id} style={role.colour ? { borderColor: role.colour } : undefined}><RoleDot colour={role.colour} />{role.name}</span>)}
+      </span>
+    ) : "None"],
+    ...(timeout ? [["Timed out", `Until ${untilLabel(timeout)}`] as [string, ComponentChildren]] : []),
+    ["Devices", devices > 1 ? `Connected on ${devices} devices` : "Connected on 1 device"],
+    ["Channel", channel?.name ?? (info.channelId ? "A channel you can't see" : "None")],
     ["Connected for", duration(info.connectedMs)],
     ["Idle for", duration(info.idleMs)],
     ["Ping", info.ping === null ? "Measuring…" : `${info.ping} ms`],

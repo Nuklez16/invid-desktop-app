@@ -25,6 +25,7 @@ import {
   type Device,
   type DeviceBundle,
   type FileRecord,
+  type MessageMentions,
   type Purpose,
   type Sealed,
   type SealedAttachment,
@@ -59,6 +60,13 @@ export interface KeyHost {
   voiceKey(channelId: string, epoch: number, key: Bytes): void;
   /** Devices new to this person's own account appeared on the server (each reported once). */
   ownDevicesAdded(count: number): void;
+  /**
+   * Whether someone can view a channel (or a thread's channel), so a new text
+   * epoch goes only to them: the server refuses a commit wrapped for anyone
+   * else. `strict` asks for certainty (people online, whose roles are known);
+   * otherwise a best guess. Missing: everyone can.
+   */
+  mayRead?(channelId: string, userId: number, strict: boolean): boolean;
 }
 
 /** One of this person's devices on the server. */
@@ -366,26 +374,40 @@ export class KeyManager {
     });
   }
 
-  /** Every device a new text epoch is for: everyone's who is not banned, and the history device. */
-  private textRecipients(): DeviceBundle[] {
-    return [...this.devices.values(), ...(this.history ? [this.history] : [])];
+  /**
+   * Every device a new text epoch is for: everyone's who is not banned and
+   * can view the channel, and the history device. Anyone left out by mistake
+   * gets the key shared later, as a newcomer does.
+   */
+  private textRecipients(channelId: string, strict = false): DeviceBundle[] {
+    const own = this.device?.bundle.userId;
+    const viewers = [...this.devices.values()].filter((bundle) => bundle.userId === own || (this.host.mayRead?.(channelId, bundle.userId, strict) ?? true));
+    return [...viewers, ...(this.history ? [this.history] : [])];
   }
 
   /**
    * Starts text epoch `epoch` for `recipients`. If another device made that
    * epoch first, its secret is dropped and the other one is waited for.
    */
-  private newTextEpoch(channelId: string, epoch: number, recipients: DeviceBundle[]): Promise<void> {
+  private newTextEpoch(channelId: string, epoch: number, recipients: DeviceBundle[], fallback?: () => DeviceBundle[]): Promise<void> {
     const running = this.creating.get(channelId);
     if (running) return running;
     const run = (async () => {
       const device = this.device;
       if (!device) throw new VoiceError("disconnected", "You are not connected to the server.");
       const secret = newEpochSecret();
-      const commit = await createCommit({ scope: "text", channelId, epoch, secret, sender: device, recipients });
+      let commit = await createCommit({ scope: "text", channelId, epoch, secret, sender: device, recipients });
       let reply: Reply;
       try {
-        reply = await this.host.request<Reply & Record<string, unknown>>("e2ee.commit", { commit });
+        try {
+          reply = await this.host.request<Reply & Record<string, unknown>>("e2ee.commit", { commit });
+        } catch (failure) {
+          // Wrapped for someone who can't view the channel (the guess about
+          // people offline was wrong): again, for those known to view it.
+          if (!(failure instanceof VoiceError && failure.code === "invalid" && fallback)) throw failure;
+          commit = await createCommit({ scope: "text", channelId, epoch, secret, sender: device, recipients: fallback() });
+          reply = await this.host.request<Reply & Record<string, unknown>>("e2ee.commit", { commit });
+        }
       } catch (failure) {
         if (failure instanceof VoiceError && failure.code === "stale") {
           await this.sync(channelId, true);
@@ -415,14 +437,14 @@ export class KeyManager {
     for (let attempt = 0; attempt < 3; attempt++) {
       const latest = this.latest.get(channelId) ?? 0;
       if (latest === 0) {
-        await this.newTextEpoch(channelId, 1, this.textRecipients());
+        await this.newTextEpoch(channelId, 1, this.textRecipients(channelId), () => this.textRecipients(channelId, true));
         continue;
       }
       if (await this.secret(channelId, latest)) {
         const born = this.born.get(channelId)?.get(latest);
         if (born !== undefined && Date.now() - born > ROTATE_MS && attempt === 0) {
           // Rotation: a sender whose epoch is a day old starts the next one.
-          await this.newTextEpoch(channelId, latest + 1, this.textRecipients()).catch(() => undefined);
+          await this.newTextEpoch(channelId, latest + 1, this.textRecipients(channelId), () => this.textRecipients(channelId, true)).catch(() => undefined);
           if (await this.secret(channelId, latest + 1)) return latest + 1;
         }
         return latest;
@@ -430,7 +452,7 @@ export class KeyManager {
       // Someone online may share the newest key; if nobody does, start a new epoch.
       this.refetch(channelId);
       if (await this.waitFor(async () => Boolean(await this.secret(channelId, latest)), SHARE_WAIT_MS)) return latest;
-      await this.newTextEpoch(channelId, latest + 1, this.textRecipients());
+      await this.newTextEpoch(channelId, latest + 1, this.textRecipients(channelId), () => this.textRecipients(channelId, true));
     }
     throw new VoiceError("no_key", "This channel's keys haven't reached you yet. Try again in a moment.");
   }
@@ -519,14 +541,19 @@ export class KeyManager {
 
   // Messages and files
 
-  /** Seals text (and its attachments' keys) for a channel. Pass `uid` to seal an edit. */
-  async seal(channelId: string, body: string, attachments: SealedAttachment[], uid?: string): Promise<Sealed> {
+  /**
+   * Seals text (and its attachments' keys) for a channel or thread (a thread's
+   * epochs are its own, keyed by its id). Pass `uid` to seal an edit, and
+   * `mentions` for a message that mentions anyone: it is then plaintext v2,
+   * its mentions under the signature (send the same object as metadata).
+   */
+  async seal(channelId: string, body: string, attachments: SealedAttachment[], uid?: string, mentions?: MessageMentions): Promise<Sealed> {
     const device = this.device;
     if (!device) throw new VoiceError("disconnected", "You are not connected to the server.");
     const epoch = await this.sendingEpoch(channelId);
     const textKey = await this.key(channelId, epoch, "text");
     if (!textKey) throw new VoiceError("no_key", "This channel's keys haven't reached you yet. Try again in a moment.");
-    const { sealed } = await sealMessage({ channelId, epoch, authorUserId: this.me, device, textKey, body, attachments, uid });
+    const { sealed } = await sealMessage({ channelId, epoch, authorUserId: this.me, device, textKey, body, attachments, uid, ...(mentions ? { mentions } : {}) });
     return sealed;
   }
 
@@ -553,7 +580,10 @@ export class KeyManager {
         result = { status: "failed" };
       } else {
         this.uids.set(message.uid, messageId);
-        result = { status: "ok", body: message.body, uid: message.uid, attachments: message.attachments, verified: message.signatureValid };
+        result = {
+          status: "ok", body: message.body, uid: message.uid, attachments: message.attachments, verified: message.signatureValid,
+          ...(message.mentions ? { mentions: message.mentions } : {}),
+        };
       }
     } catch {
       result = { status: "failed" };

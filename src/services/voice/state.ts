@@ -5,13 +5,34 @@ import { useEffect, useState } from "preact/hooks";
 import { addressOf } from "./bookmarks";
 import type { OwnDevice } from "./keys";
 import type { MediaStatus, ScreenShare } from "./media";
-import type { Attachment, Channel, CustomEmoji, FileLimit, Me, Member, Quality, TextMessage, VoiceService } from "./types";
+import type { Attachment, Ban, Channel, CustomEmoji, FileLimit, Me, Member, Override, Quality, Role, TextMessage, Thread, VoiceService } from "./types";
 
+/**
+ * A channel's or thread's text: a window of its history (paging.ts), not all
+ * of it. text.ts keeps it; `hasMore` is whether there are older messages.
+ */
 export interface ChannelText {
   messages: TextMessage[];
   hasMore: boolean;
   loaded: boolean;
   loading: boolean;
+  /** Newer messages exist that the window does not hold: it is not at the present. */
+  hasAfter: boolean;
+  /** Which end a page is loading at, while one is. */
+  paging: "older" | "newer" | null;
+  /** New messages that came while the window was not at the present, for "Jump to present". */
+  newer: number;
+  /** The read marker when the channel opened: "New messages" goes before the first message after it. */
+  divider: number | null;
+  /** Where the list should scroll after a load replaced the window: the bottom, the divider or a message (`seq` tells each apart). */
+  anchor: { to: "bottom" | "divider" | "message"; id: number | null; seq: number } | null;
+}
+
+/** A thread or channel to show at a message, for the screen that selects channels (text.ts sets it). */
+export interface JumpRequest {
+  channelId: string;
+  messageId: number;
+  seq: number;
 }
 
 export interface VoiceState {
@@ -67,6 +88,35 @@ export interface VoiceState {
   keysTick: number;
   /** Whether voice in the channel has its key yet; until then nothing is sent. */
   voiceSecured: boolean;
+  /** Every role, bottom (everyone) to top (Admin). */
+  roles: Role[];
+  /** Permission overrides by channel, for the channels this person can view. */
+  overrides: Record<string, Override[]>;
+  /** This person's effective channel keys per channel they can view (`["*"]` spelled out for an Admin). */
+  channelPermissions: Record<string, string[]>;
+  /** The ban list, for people with member.ban once it is loaded; null until then. */
+  bans: Ban[] | null;
+  /** Read markers by channel or thread; a channel missing is `{ lastReadId: 0, mentions: 0 }`. */
+  reads: Record<string, ReadMarker>;
+  /**
+   * Set when voice moved to another of this person's devices
+   * (`voice.elsewhere`): the channel it is in there. Cleared on joining here.
+   */
+  voiceElsewhere: string | null;
+  /** Threads seen, by id (from threads.list and `thread` events); their text is in `text` under the thread id. */
+  threads: Record<string, Thread>;
+  /** Bumped per channel when its pins change, so an open pins list reloads. */
+  pinsChanged: Record<string, number>;
+  /** When this person may post again in a channel or thread (ms), after slow mode or a refusal. */
+  slowUntil: Record<string, number>;
+  /** The latest request to show a message in another channel or thread; the screen selecting channels follows it. */
+  jump: JumpRequest | null;
+}
+
+/** The newest message read in a channel, and how many messages after it mention this person (server's count). */
+export interface ReadMarker {
+  lastReadId: number;
+  mentions: number;
 }
 
 /** What a server log entry is about, for filtering. */
@@ -115,9 +165,21 @@ export const IDLE: VoiceState = {
   myDevices: [],
   keysTick: 0,
   voiceSecured: false,
+  roles: [],
+  overrides: {},
+  channelPermissions: {},
+  bans: null,
+  reads: {},
+  voiceElsewhere: null,
+  threads: {},
+  pinsChanged: {},
+  slowUntil: {},
+  jump: null,
 };
 
-export const EMPTY_TEXT: ChannelText = { messages: [], hasMore: false, loaded: false, loading: false };
+export const EMPTY_TEXT: ChannelText = {
+  messages: [], hasMore: false, loaded: false, loading: false, hasAfter: false, paging: null, newer: 0, divider: null, anchor: null,
+};
 
 /** Holds the state and tells subscribers when it is replaced. */
 export class StateStore {

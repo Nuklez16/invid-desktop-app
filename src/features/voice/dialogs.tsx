@@ -8,8 +8,10 @@ import { toastError } from "../../components/toast";
 import { Dialog, EmptyState, errorMessage, Icon, IconButton, Spinner } from "../../components/ui";
 import { loadVoicePrefs, saveVoicePrefs } from "../../services/voice/bookmarks";
 import type { VoiceClient, VoiceState } from "../../services/voice/client";
+import { timedOut } from "../../services/voice/permissions";
 import { UNSHARED_TEXT, type Channel, type ChannelFile, type ChannelKind, type Member } from "../../services/voice/types";
 import { WAITING_TEXT } from "./Chat";
+import { SLOWMODE_CHOICES, slowmodeLabel } from "./ChannelHeader";
 import type { Ask } from "./useVoiceUi";
 import { act, formatBytes, iso } from "./util";
 
@@ -67,6 +69,7 @@ export function ChannelDialog({ voice, channel, kind: initialKind = "voice", onC
     topic: channel?.topic ?? "",
     kbps: (channel?.bitrate ?? 64_000) / 1000,
     screenshare: channel?.screenshare ?? true,
+    slowmode: channel?.slowmode ?? 0,
   });
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -78,9 +81,9 @@ export function ChannelDialog({ voice, channel, kind: initialKind = "voice", onC
     const audio = voiced ? { bitrate: form.kbps * 1000, screenshare: form.screenshare } : {};
     try {
       if (channel) {
-        await voice.updateChannel(channel.id, { name: form.name, topic: form.topic, ...audio });
+        await voice.updateChannel(channel.id, { name: form.name, topic: form.topic, slowmode: form.slowmode, ...audio });
       } else {
-        const created = await voice.createChannel({ name: form.name, kind: form.kind, topic: form.topic, ...audio });
+        const created = await voice.createChannel({ name: form.name, kind: form.kind, topic: form.topic, slowmode: form.slowmode, ...audio });
         onCreated?.(created.channel);
       }
       onClose();
@@ -126,6 +129,14 @@ export function ChannelDialog({ voice, channel, kind: initialKind = "voice", onC
         <div class="field">
           <label for="voice-channel-topic">Topic</label>
           <input id="voice-channel-topic" class="input input--lg" maxLength={200} value={form.topic} onInput={(event) => setForm({ ...form, topic: event.currentTarget.value })} />
+        </div>
+        <div class="field">
+          <label for="voice-channel-slowmode">Slow mode</label>
+          <select id="voice-channel-slowmode" class="input input--lg" value={String(form.slowmode)} onChange={(event) => setForm({ ...form, slowmode: Number(event.currentTarget.value) })}>
+            {(SLOWMODE_CHOICES.some((choice) => choice.seconds === form.slowmode) ? SLOWMODE_CHOICES : [...SLOWMODE_CHOICES, { seconds: form.slowmode, label: slowmodeLabel(form.slowmode) }])
+              .map((choice) => <option key={choice.seconds} value={String(choice.seconds)}>{choice.label}</option>)}
+          </select>
+          <small>How long each person waits between messages. People allowed to ignore slow mode aren't limited.</small>
         </div>
         {voiced && (
           <>
@@ -227,7 +238,9 @@ export function FilesDialog({ voice, state, channelId, onConfirm, onClose }: {
     }
   }
 
-  const mayDelete = (file: ChannelFile) => file.uploader.id === state.me?.id || voice.can("file.manage");
+  const mayDelete = (file: ChannelFile) => file.uploader.id === state.me?.id || voice.canIn(channelId, "text.manage");
+  // Uploading needs text.attach here, and is refused while timed out.
+  const mayUpload = limit.enabled && voice.canIn(channelId, "text.attach") && !timedOut(state);
 
   return (
     <Dialog
@@ -237,14 +250,14 @@ export function FilesDialog({ voice, state, channelId, onConfirm, onClose }: {
         <>
           <small class="vfiles__limit">{limit.enabled ? `Up to ${Math.floor(limit.maxBytes / 1048576)} MB a file. Everyone on the server can download them.` : "File transfer is switched off on this server."}</small>
           <button type="button" class="button button--ghost" onClick={onClose}>Close</button>
-          <button type="button" class="button button--primary" disabled={!limit.enabled} onClick={() => picker.current?.click()}><Icon name="upload" size={18} />Upload</button>
+          <button type="button" class="button button--primary" disabled={!mayUpload} onClick={() => picker.current?.click()}><Icon name="upload" size={18} />Upload</button>
         </>
       )}
     >
       <div
         class={`vfiles${over ? " is-over" : ""}`}
         onDragOver={(event) => {
-          if (!limit.enabled || !event.dataTransfer?.types.includes("Files")) return;
+          if (!mayUpload || !event.dataTransfer?.types.includes("Files")) return;
           event.preventDefault();
           setOver(true);
         }}
@@ -253,7 +266,7 @@ export function FilesDialog({ voice, state, channelId, onConfirm, onClose }: {
         }}
         onDrop={(event) => {
           setOver(false);
-          if (!limit.enabled || !event.dataTransfer?.files.length) return;
+          if (!mayUpload || !event.dataTransfer?.files.length) return;
           event.preventDefault();
           send(event.dataTransfer.files);
         }}

@@ -3,10 +3,43 @@ import { Icon, IconButton } from "../../components/ui";
 import type { VoiceClient, VoiceState } from "../../services/voice/client";
 import type { ScreenShare } from "../../services/voice/media";
 import type { Channel } from "../../services/voice/types";
+import { SearchBox } from "./SearchPanel";
 import { act } from "./util";
 
-/** A channel's name and topic, the log and files buttons, and joining or leaving its voice. */
-export function ChannelHeader({ voice, state, channel, showLog, newInLog, onLog, onFiles, onJoin }: {
+/** Slow mode choices for a channel's settings, in seconds (the server takes 0 to 21600). */
+export const SLOWMODE_CHOICES: { seconds: number; label: string }[] = [
+  { seconds: 0, label: "Off" },
+  { seconds: 5, label: "5s" },
+  { seconds: 10, label: "10s" },
+  { seconds: 15, label: "15s" },
+  { seconds: 30, label: "30s" },
+  { seconds: 60, label: "1m" },
+  { seconds: 120, label: "2m" },
+  { seconds: 300, label: "5m" },
+  { seconds: 600, label: "10m" },
+  { seconds: 900, label: "15m" },
+  { seconds: 1800, label: "30m" },
+  { seconds: 3600, label: "1h" },
+  { seconds: 7200, label: "2h" },
+  { seconds: 21600, label: "6h" },
+];
+
+/** "30s", "2m", "1h", "1m 30s": slow mode as the header shows it. */
+export function slowmodeLabel(seconds: number): string {
+  const choice = SLOWMODE_CHOICES.find((item) => item.seconds === seconds);
+  if (choice) return choice.label;
+  const parts = [[Math.floor(seconds / 3600), "h"], [Math.floor((seconds % 3600) / 60), "m"], [seconds % 60, "s"]] as const;
+  return parts.filter(([value]) => value > 0).map(([value, unit]) => `${value}${unit}`).join(" ") || "Off";
+}
+
+/** Which panel beside the chat is open. */
+export type SidePanel = "search" | "pins" | "threads" | null;
+
+/**
+ * A channel's name and topic, slow mode, threads, pins, search, the log and
+ * files buttons, and joining or leaving its voice.
+ */
+export function ChannelHeader({ voice, state, channel, showLog, newInLog, onLog, onFiles, onJoin, panel, onPanel }: {
   voice: VoiceClient;
   state: VoiceState;
   channel: Channel;
@@ -16,10 +49,14 @@ export function ChannelHeader({ voice, state, channel, showLog, newInLog, onLog,
   onLog: (open: boolean) => void;
   onFiles: () => void;
   onJoin: () => void;
+  panel: SidePanel;
+  onPanel: (panel: SidePanel) => void;
 }) {
   const voiced = channel.kind === "voice";
   const mine = state.channelId === channel.id;
   const offline = state.service !== "running";
+  const slow = channel.slowmode ?? 0;
+  const bypass = slow > 0 && voice.canIn(channel.id, "text.bypassSlowmode");
   return (
     <div class="voice__channel-head">
       {voiced ? (
@@ -33,6 +70,19 @@ export function ChannelHeader({ voice, state, channel, showLog, newInLog, onLog,
           {channel.topic && <small>{channel.topic}</small>}
         </div>
       )}
+      {slow > 0 && (
+        <span
+          class="vslowmode"
+          role="img"
+          aria-label={`Slow mode: ${slowmodeLabel(slow)}`}
+          title={`Slow mode: ${slowmodeLabel(slow)}. Each person can send one message every ${slowmodeLabel(slow)}.${bypass ? " You aren't limited by it." : ""}`}
+        >
+          <Icon name="timer" size={16} />{slowmodeLabel(slow)}
+        </span>
+      )}
+      <IconButton icon="forum" label={panel === "threads" ? "Hide threads" : "Threads"} size="md" active={panel === "threads"} onClick={() => onPanel(panel === "threads" ? null : "threads")} />
+      <IconButton icon="push_pin" label={panel === "pins" ? "Hide pinned messages" : "Pinned messages"} size="md" active={panel === "pins"} onClick={() => onPanel(panel === "pins" ? null : "pins")} />
+      <SearchBox voice={voice} onOpen={() => onPanel("search")} />
       <span class="vbadged">
         <IconButton
           icon="history"

@@ -237,7 +237,7 @@ export class ServerConnection {
     this.pending.delete(frame.re);
     clearTimeout(waiting.timer);
     if (frame.ok) waiting.resolve(frame);
-    else waiting.reject(new VoiceError(String(frame.error ?? "server_error"), String(frame.message ?? "The server refused that.")));
+    else waiting.reject(new VoiceError(String(frame.error ?? "server_error"), String(frame.message ?? "The server refused that."), frame));
   }
 
   /**

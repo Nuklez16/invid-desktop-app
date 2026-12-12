@@ -6,6 +6,10 @@ import { openMenu } from "../../components/contextMenu";
 import { toast } from "../../components/toast";
 import { loadVoicePrefs, saveVoicePrefs } from "../../services/voice/bookmarks";
 import { serverLabel, type VoiceClient, type VoiceState } from "../../services/voice/client";
+import {
+  CHANNEL_NOTIFY_LEVELS, channelNotifyPrefs, loadServerNotifyPrefs, updateChannelNotifyPrefs, updateServerNotifyPrefs,
+} from "../../services/voice/notifications";
+import { canServer, isAdmin, outranks, untilLabel } from "../../services/voice/permissions";
 import type { Channel, ChannelKind, Member } from "../../services/voice/types";
 import type { Ask } from "./useVoiceUi";
 import { act } from "./util";
@@ -25,8 +29,58 @@ function hear(userId: number, muted: boolean) {
   saveVoicePrefs({ ...prefs, mutedUsers: muted ? [...prefs.mutedUsers, userId] : prefs.mutedUsers.filter((id) => id !== userId) });
 }
 
+/** A channel's notification settings, opened in place of the channel menu (the menu has no submenus). */
+function notificationsMenu(state: VoiceState, event: MouseEvent, channel: Channel) {
+  const serverId = state.server?.id;
+  if (!serverId) return;
+  const own = channelNotifyPrefs(loadServerNotifyPrefs(serverId), channel.id);
+  openMenu(event, [
+    ...CHANNEL_NOTIFY_LEVELS.map((level) => ({
+      icon: own.level === level.id ? "radio_button_checked" : "radio_button_unchecked",
+      label: level.id === "default" ? "Default" : level.label,
+      hint: level.id === "default" ? `Server: ${({ all: "All", mentions: "@mentions", nothing: "Nothing" } as const)[loadServerNotifyPrefs(serverId).level]}` : undefined,
+      run: () => void updateChannelNotifyPrefs(serverId, channel.id, { level: level.id }),
+    })),
+    "rule" as const,
+    own.muted
+      ? { icon: "notifications_active", label: "Unmute channel", run: () => void updateChannelNotifyPrefs(serverId, channel.id, { muted: false }) }
+      : { icon: "notifications_off", label: "Mute channel", run: () => void updateChannelNotifyPrefs(serverId, channel.id, { muted: true }) },
+  ]);
+}
+
+/** Time-out lengths offered on a person's menu, in minutes (the server takes up to a week). */
+const TIMEOUTS: { label: string; minutes: number }[] = [
+  { label: "5 minutes", minutes: 5 },
+  { label: "1 hour", minutes: 60 },
+  { label: "1 day", minutes: 1440 },
+  { label: "1 week", minutes: 10080 },
+];
+
+function timeoutMenu({ voice, setAsk }: MenuContext, event: MouseEvent, member: Member) {
+  const out = typeof member.timeoutUntil === "number" && member.timeoutUntil > Date.now();
+  const run = (minutes: number) => act(minutes ? `Couldn't time out ${member.username}` : "Couldn't remove the time-out", voice.timeout(member.id, minutes));
+  openMenu(event, [
+    ...TIMEOUTS.map((item) => ({ icon: "timer", label: item.label, run: () => run(item.minutes) })),
+    {
+      icon: "edit",
+      label: "Custom…",
+      run: () => setAsk({
+        kind: "text", title: `Time out ${member.username}`, label: "Minutes (1 to 10080)", action: "Time out", maxLength: 5,
+        run: async (value) => {
+          const minutes = Number(value);
+          if (!Number.isInteger(minutes) || minutes < 1 || minutes > 10080) throw new Error("Enter a whole number of minutes from 1 to 10080 (a week).");
+          await voice.timeout(member.id, minutes);
+        },
+      }),
+    },
+    out && "rule" as const,
+    out && { icon: "timer_off", label: "Remove time-out", run: () => run(0) },
+  ]);
+}
+
 export function channelMenu({ voice, state, join, setAsk, setConfirm }: MenuContext, event: MouseEvent, channel: Channel) {
   const manage = voice.can("channel.manage");
+  const mayJoin = voice.canIn(channel.id, "voice.connect");
   const voiced = channel.kind === "voice";
   // The sidebar lists each kind in its own section, so moving swaps with the neighbour of the same kind.
   const siblings = state.channels.filter((item) => item.kind === channel.kind);
@@ -41,10 +95,12 @@ export function channelMenu({ voice, state, join, setAsk, setConfirm }: MenuCont
   openMenu(event, [
     voiced && (state.channelId === channel.id
       ? { icon: "logout", label: "Leave channel", run: () => act("Couldn't leave the channel", voice.leave()) }
-      : { icon: "volume_up", label: "Join channel", disabled: state.service !== "running", run: () => join(channel) }),
+      : { icon: mayJoin ? "volume_up" : "lock", label: "Join channel", disabled: state.service !== "running" || !mayJoin, run: () => join(channel) }),
     { icon: "folder", label: "Files", run: () => setAsk({ kind: "files", channelId: channel.id }) },
+    { icon: "notifications", label: "Notifications…", run: (click) => notificationsMenu(state, click, channel) },
     "rule",
     manage && { icon: "edit", label: "Edit channel", run: () => setAsk({ kind: "channel", channel }) },
+    manage && { icon: "lock", label: "Permissions", run: () => setAsk({ kind: "permissions", channel }) },
     manage && index > 0 && { icon: "arrow_upward", label: "Move up", run: () => reorder(-1) },
     manage && index < siblings.length - 1 && { icon: "arrow_downward", label: "Move down", run: () => reorder(1) },
     manage && voiced && !channel.isDefault && { icon: "star", label: "Make default channel", run: () => act("Couldn't change the default channel", voice.updateChannel(channel.id, { isDefault: true })) },
@@ -62,9 +118,14 @@ export function channelMenu({ voice, state, join, setAsk, setConfirm }: MenuCont
   ]);
 }
 
-export function memberMenu({ voice, state, setAsk }: MenuContext, event: MouseEvent, member: Member) {
+export function memberMenu(context: MenuContext, event: MouseEvent, member: Member) {
+  const { voice, state, setAsk } = context;
   const me = state.me;
   const self = member.id === me?.id;
+  // Nobody acts on someone at or above their own highest role, unless they are an Admin.
+  const over = outranks(state, member);
+  const roleManager = canServer(state, "role.manage") && (over || (self && isAdmin(state)));
+  const timedOutNow = typeof member.timeoutUntil === "number" && member.timeoutUntil > Date.now();
   const reason = (title: string, action: string, run: (value: string) => Promise<unknown>) =>
     setAsk({ kind: "text", title, label: "Reason (optional)", action, optional: true, maxLength: 200, run });
   openMenu(event, [
@@ -78,27 +139,28 @@ export function memberMenu({ voice, state, setAsk }: MenuContext, event: MouseEv
       ? { icon: "schedule", label: "Come back", run: () => voice.setAway(false) }
       : { icon: "schedule", label: "Set away", run: () => setAsk({ kind: "text", title: "Set away", label: "Away message (optional)", action: "Go away", optional: true, maxLength: 80, run: async (message) => voice.setAway(true, message) }) }),
     "rule",
-    !self && voice.can("member.move") && Boolean(state.channelId) && member.channelId !== state.channelId && {
+    !self && over && voice.can("member.move") && Boolean(state.channelId) && member.channelId !== state.channelId && {
       icon: "swap_horiz", label: "Move to my channel", run: () => act("Couldn't move them", voice.move(member.id, state.channelId)),
     },
-    !self && voice.can("member.move") && Boolean(member.channelId) && {
+    !self && over && voice.can("member.move") && Boolean(member.channelId) && {
       icon: "logout", label: "Remove from channel", run: () => act("Couldn't move them", voice.move(member.id, null)),
     },
-    voice.can("member.mute") && {
+    (over || (self && isAdmin(state))) && voice.can("member.mute") && {
       icon: "mic",
       label: member.serverMuted ? "Remove server mute" : "Server mute",
       run: () => act("Couldn't change the mute", voice.serverMute(member.id, !member.serverMuted)),
     },
-    voice.can("role.grant") && {
-      icon: "shield",
-      label: member.admin ? "Remove admin" : "Make admin",
-      run: () => act("Couldn't change the role", voice.setAdmin(member.id, !member.admin)),
+    !self && over && voice.can("member.mute") && {
+      icon: "timer",
+      label: timedOutNow ? `Time out (until ${untilLabel(member.timeoutUntil!)})…` : "Time out…",
+      run: (click) => timeoutMenu(context, click, member),
     },
+    roleManager && { icon: "shield", label: "Roles…", run: () => setAsk({ kind: "memberRoles", member }) },
     "rule",
-    !self && voice.can("member.kick") && {
+    !self && over && voice.can("member.kick") && {
       icon: "person_remove", label: "Kick", danger: true, run: () => reason(`Kick ${member.username}`, "Kick", (value) => voice.kick(member.id, value)),
     },
-    !self && voice.can("member.ban") && {
+    !self && over && voice.can("member.ban") && {
       icon: "block", label: "Ban", danger: true, run: () => reason(`Ban ${member.username}`, "Ban", (value) => voice.ban(member.id, value)),
     },
   ]);
@@ -106,6 +168,8 @@ export function memberMenu({ voice, state, setAsk }: MenuContext, event: MouseEv
 
 export function serverMenu({ voice, state, createChannel, setAsk }: MenuContext, event: MouseEvent) {
   const me = state.me;
+  const serverId = state.server?.id;
+  const muted = serverId ? loadServerNotifyPrefs(serverId).muted : false;
   openMenu(event, [
     me && !me.admin && {
       icon: "verified_user",
@@ -119,6 +183,11 @@ export function serverMenu({ voice, state, createChannel, setAsk }: MenuContext,
       }),
     },
     voice.can("channel.manage") && { icon: "add", label: "Create channel", run: () => createChannel() },
+    voice.can("role.manage") && { icon: "shield_person", label: "Roles", run: () => setAsk({ kind: "roles" }) },
+    voice.can("member.ban") && { icon: "gavel", label: "Bans", run: () => setAsk({ kind: "bans" }) },
+    Boolean(serverId) && (muted
+      ? { icon: "notifications_active", label: "Unmute server", run: () => void updateServerNotifyPrefs(serverId!, { muted: false }) }
+      : { icon: "notifications_off", label: "Mute server", run: () => void updateServerNotifyPrefs(serverId!, { muted: true }) }),
     { icon: "settings", label: "Voice settings", run: () => setAsk({ kind: "settings" }) },
     "rule",
     { icon: "link_off", label: "Disconnect", danger: true, run: () => void voice.disconnect() },

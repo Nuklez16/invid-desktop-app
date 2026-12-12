@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { editEntries, openMenu } from "../../components/contextMenu";
 import { toast, toastError } from "../../components/toast";
-import { IconButton, useDismiss } from "../../components/ui";
+import { Icon, IconButton, useDismiss } from "../../components/ui";
 import type { VoiceClient, VoiceState } from "../../services/voice/client";
-import type { Channel, TextMessage } from "../../services/voice/types";
+import { extractMentions, mentionLimitError, needsMentionEveryone } from "../../services/voice/mentions";
+import { VoiceError, type TextMessage } from "../../services/voice/types";
 import { EmojiPicker, emojiMatches, nameColor, PendingTray, TypingLine, type Pending } from "./Chat";
+import { useMentionPicker, useMentionSources } from "./MentionPicker";
 
 /** Up to this many attachments go with one message. */
 const MAX_ATTACHMENTS = 4;
@@ -75,14 +77,51 @@ export function useAttachments(voice: VoiceClient, channelId: string): Attachmen
   return { pending, uploading: pending.some((item) => !item.attachment), attach, remove, clear };
 }
 
+/** The refusals that say when to try again (protocol.md, Slow mode and anti-spam). */
+const WAIT_CODES = new Set(["slow_mode", "slow_down", "timed_out"]);
+
+/** "27s", "4m 05s", "1h 02m": how long until something, for a countdown. */
+export function waitLabel(ms: number): string {
+  const seconds = Math.max(0, Math.ceil(ms / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ${String(seconds % 60).padStart(2, "0")}s`;
+  return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, "0")}m`;
+}
+
+/** A refusal's message, with when to try again when the server says. */
+export function refusalText(failure: unknown): string | null {
+  if (!(failure instanceof VoiceError) || !WAIT_CODES.has(failure.code)) return null;
+  return failure.retryAfter ? `${failure.message} Try again in ${waitLabel(failure.retryAfter)}.` : failure.message;
+}
+
+/** Shows a failure to send, with the retry time for slow mode and time-outs. */
+export function sendFailed(title: string, failure: unknown): void {
+  const waiting = refusalText(failure);
+  if (waiting) toast(title, waiting, true);
+  else toastError(title, failure);
+}
+
+/** Where a message box posts: a channel, or a thread beside it. */
+export interface ComposerPlace {
+  channelId: string;
+  /** The channel whose permissions apply (a thread's channel). */
+  parentId: string;
+  /** "Lobby", "#general", or a thread's name. */
+  label: string;
+  /** Why nobody here can post, such as a locked thread; null when they can. */
+  closed?: string | null;
+}
+
 /**
- * The message box under a channel's chat: attachments waiting to go, emoji
- * by picker or :shortcut:, the reply being written, and who is typing.
+ * The message box under a channel's or thread's chat: attachments waiting to
+ * go, emoji by picker or :shortcut:, @mentions, the reply being written, who
+ * is typing, and slow mode's countdown.
  */
-export function ChannelComposer({ voice, state, channel, field, draft: initialDraft, onDraft, attachments, replying, onCancelReply, onSent, onEditLast }: {
+export function ChannelComposer({ voice, state, place, field, draft: initialDraft, onDraft, attachments, replying, onCancelReply, onSent, onEditLast }: {
   voice: VoiceClient;
   state: VoiceState;
-  channel: Channel;
+  place: ComposerPlace;
   field: { current: HTMLTextAreaElement | null };
   /** The channel's unsent text from last time. */
   draft: string;
@@ -107,7 +146,23 @@ export function ChannelComposer({ voice, state, channel, field, draft: initialDr
   const pickerToggle = useRef<HTMLSpanElement>(null);
   useDismiss(picker, () => setPicker(false), pickerBox, pickerToggle);
   const { pending, uploading } = attachments;
-  const voiced = channel.kind === "voice";
+  const { channelId, parentId, label } = place;
+  const sources = useMentionSources(voice, state, channelId, parentId);
+  const mentions = useMentionPicker(field as { current: HTMLTextAreaElement }, sources);
+  const blocked = place.closed ?? voice.sendBlockReason(parentId);
+  // Slow mode (or a refusal) holds the box until then; a tick redraws the countdown.
+  const slowUntil = state.slowUntil[channelId] ?? 0;
+  const [now, setNow] = useState(Date.now());
+  const waiting = slowUntil > now;
+  useEffect(() => {
+    if (slowUntil <= Date.now()) return undefined;
+    setNow(Date.now());
+    const timer = window.setInterval(() => {
+      setNow(Date.now());
+      if (Date.now() >= slowUntil) window.clearInterval(timer);
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [slowUntil]);
 
   const setDraft = (text: string) => {
     setDraftState(text);
@@ -137,16 +192,24 @@ export function ChannelComposer({ voice, state, channel, field, draft: initialDr
   async function send() {
     const body = draft.trim();
     const ready = pending.flatMap((item) => (item.attachment ? [item.attachment] : []));
-    if ((!body && ready.length === 0) || sending || uploading) return;
+    if ((!body && ready.length === 0) || sending || uploading || waiting || blocked) return;
+    // The server's limits, checked here first so the reason is clear.
+    const said = extractMentions(body);
+    const tooMany = mentionLimitError(said);
+    if (tooMany) return toast("Too many mentions", tooMany, true);
+    const mentionable = (id: string) => state.roles.find((role) => role.id === id)?.mentionable ?? false;
+    if (!sources.canMentionEveryone && needsMentionEveryone(said, mentionable)) {
+      return toast("Can't mention everyone here", "You don't have permission to mention @everyone, @here or that role in this channel.", true);
+    }
     setSending(true);
     try {
-      await voice.sendText(channel.id, body, ready, replying?.id ?? null);
+      await voice.sendText(channelId, body, ready, replying?.id ?? null);
       setDraft("");
       setTypedAt(0);
       attachments.clear();
       onSent();
     } catch (failure) {
-      toastError("Couldn't send the message", failure);
+      sendFailed("Couldn't send the message", failure);
     } finally {
       setSending(false);
       field.current?.focus();
@@ -157,8 +220,14 @@ export function ChannelComposer({ voice, state, channel, field, draft: initialDr
 
   return (
     <>
-      <TypingLine state={state} channelId={channel.id} selfTyping={selfTyping} />
+      <TypingLine state={state} channelId={channelId} selfTyping={selfTyping} />
       <div class="chat__composer">
+        {mentions.popover}
+        {waiting && !blocked && (
+          <p class="chat__slow" role="status" aria-label={`Slow mode: you can send again in ${waitLabel(slowUntil - now)}`}>
+            <Icon name="timer" size={16} />Slow mode · you can send again in <strong>{waitLabel(slowUntil - now)}</strong>
+          </p>
+        )}
         <PendingTray pending={pending} onRemove={attachments.remove} />
         {matches.length > 0 && (
           <ul class="vsuggest" role="listbox" aria-label="Emoji suggestions">
@@ -179,7 +248,8 @@ export function ChannelComposer({ voice, state, channel, field, draft: initialDr
             <IconButton icon="close" label="Cancel reply" onClick={onCancelReply} />
           </div>
         )}
-        <div class={`chat__box${replying ? " is-replying" : ""}`}>
+        {blocked && <p class="chat__blocked" role="status"><Icon name="block" size={16} />{blocked}</p>}
+        <div class={`chat__box${replying ? " is-replying" : ""}${blocked ? " is-blocked" : ""}${waiting ? " is-waiting" : ""}`} hidden={Boolean(blocked)}>
           <IconButton icon="attach_file" label="Attach an image, video or sound" size="md" onClick={() => attachPicker.current?.click()} />
           <input
             ref={attachPicker}
@@ -193,8 +263,8 @@ export function ChannelComposer({ voice, state, channel, field, draft: initialDr
           <textarea
             ref={field}
             rows={1}
-            placeholder={`Message ${voiced ? "" : "#"}${channel.name}`}
-            aria-label={`Message ${voiced ? "" : "#"}${channel.name}`}
+            placeholder={`Message ${label}`}
+            aria-label={`Message ${label}`}
             maxLength={state.messageLimit}
             value={draft}
             onInput={(event) => {
@@ -202,7 +272,7 @@ export function ChannelComposer({ voice, state, channel, field, draft: initialDr
               setDraft(box.value);
               if (box.value.trim()) {
                 setTypedAt(Date.now());
-                voice.typing(channel.id);
+                voice.typing(channelId);
               }
               const typed = /(?:^|\s):([a-z0-9_]{2,32})$/i.exec(box.value.slice(0, box.selectionStart));
               setSuggest(typed ? { prefix: typed[1].toLowerCase(), index: 0 } : null);
@@ -240,7 +310,7 @@ export function ChannelComposer({ voice, state, channel, field, draft: initialDr
           <span class="popover-toggle" ref={pickerToggle}>
             <IconButton icon="mood" label="Emoji" size="md" active={picker} onClick={() => setPicker(!picker)} />
           </span>
-          <IconButton icon="send" label={uploading ? "Waiting for attachments" : "Send message"} size="md" onClick={() => void send()} />
+          <IconButton icon="send" label={uploading ? "Waiting for attachments" : waiting ? "Slow mode is on" : "Send message"} size="md" onClick={() => void send()} />
         </div>
       </div>
     </>

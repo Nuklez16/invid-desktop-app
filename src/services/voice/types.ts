@@ -1,9 +1,9 @@
 // What a voice server sends and accepts: protocol version 1, documented in
 // docs/protocol.md of the invid-voice-server repository.
 
-import type { Sealed, SealedAttachment } from "./e2ee";
+import type { MessageMentions, Sealed, SealedAttachment } from "./e2ee";
 
-export type { Sealed, SealedAttachment };
+export type { MessageMentions, Sealed, SealedAttachment };
 
 export const PROTOCOL = 1;
 export const DEFAULT_PORT = 9987;
@@ -32,6 +32,40 @@ export interface Channel {
   bitrate: number;
   screenshare: boolean;
   isDefault: boolean;
+  /** Seconds between one person's messages; 0 (or missing, on older servers) is off. */
+  slowmode?: number;
+  /** Null except on threads. */
+  parentId?: string | null;
+}
+
+/**
+ * A thread (community.md section 7): a channel of its own for text, opened
+ * beside its parent. Its id works wherever a channel id does for text and keys.
+ */
+export interface Thread {
+  id: string;
+  name: string;
+  kind: "thread";
+  parentId: string;
+  /** The message it started from, or null. */
+  originId: number | null;
+  creatorId: number;
+  archived: boolean;
+  locked: boolean;
+  /** Messages in it, not counting deleted ones. */
+  count: number;
+  lastAt: number | null;
+  createdAt: number;
+  /** Its parent's. */
+  slowmode?: number;
+}
+
+/** The thread started from a message, as the message carries it. */
+export interface ThreadRef {
+  id: string;
+  name: string;
+  count: number;
+  lastAt: number | null;
 }
 
 /** Someone connected to the server, and the channel they sit in. */
@@ -46,6 +80,12 @@ export interface Member {
   admin: boolean;
   away: boolean;
   awayMessage: string;
+  /** Role ids held, not counting everyone (Admin also shows as `admin`). */
+  roles?: string[];
+  /** How many of their devices are connected. */
+  devices?: number;
+  /** When their time-out ends (ms), or null. */
+  timeoutUntil?: number | null;
 }
 
 /** How good someone's connection is: ping in milliseconds, loss in percent (null outside a channel). */
@@ -75,7 +115,33 @@ export interface Me {
   avatar: string | null;
   admin: boolean;
   serverMuted: boolean;
+  /** Server permissions: everyone's and every role's together; `["*"]` for an Admin. */
   permissions: string[];
+  /** Role ids held, not counting everyone. */
+  roles?: string[];
+  /** When this person's time-out ends (ms), or null. */
+  timeoutUntil?: number | null;
+}
+
+/** A role (community.md section 1): higher `position` is higher. */
+export interface Role {
+  id: string;
+  name: string;
+  /** `#rrggbb`, or null for no colour. */
+  colour: string | null;
+  position: number;
+  permissions: string[];
+  mentionable: boolean;
+  /** Its holders are listed apart from everyone else. */
+  hoist: boolean;
+}
+
+/** A channel's permission override for everyone or a role: channel keys only. */
+export interface Override {
+  channelId: string;
+  target: string;
+  allow: string[];
+  deny: string[];
 }
 
 /** A file kept in a channel for the people on the server. */
@@ -106,7 +172,11 @@ export const UNSHARED_TEXT = "The keys for this message were never shared with y
 
 /** A message's text as this app reads it. */
 export type OpenedText =
-  | { status: "ok"; body: string; uid: string; attachments: SealedAttachment[]; verified: boolean }
+  | {
+    status: "ok"; body: string; uid: string; attachments: SealedAttachment[]; verified: boolean;
+    /** The sealed (signed) mentions of a v2 message; undefined for v1, which mentions nobody. */
+    mentions?: MessageMentions;
+  }
   /** The key for its epoch has not reached this device yet. */
   | { status: "waiting" }
   /** `reason` "unshared": its key was asked for long enough and nobody shared it with this device. */
@@ -132,6 +202,8 @@ export interface MemberInfo {
   idleMs: number;
   /** The server's round trip to their app, in milliseconds. */
   ping: number | null;
+  /** How many of their devices are connected. */
+  devices?: number;
   /** Their app's own media figures; null when they are not in a channel. */
   stats: {
     bytesSent: number;
@@ -162,6 +234,13 @@ export interface TextMessage {
   attachments: Attachment[];
   replyTo: Reply | null;
   reactions: Reaction[];
+  /** The mention metadata it was sent or last edited with, as the server keeps it; null for none. */
+  mentions?: MessageMentions | null;
+  /** When it was pinned (ms), and by whom; null unless pinned. */
+  pinnedAt?: number | null;
+  pinnedBy?: number | null;
+  /** The thread started from it, kept current by `message.updated`. */
+  thread?: ThreadRef | null;
 }
 
 /** The message a reply answers, as it reads now. */
@@ -194,10 +273,16 @@ export type VoiceService = "running" | "starting" | "stopped" | "failed";
 /** A server refusal: `code` is stable, the message is written for people. */
 export class VoiceError extends Error {
   readonly code: string;
+  /** For `slow_mode`, `slow_down` and `timed_out`: how long until it may be tried again, in ms. */
+  readonly retryAfter?: number;
+  /** For `timed_out`: when the time-out ends (ms). */
+  readonly timeoutUntil?: number;
 
-  constructor(code: string, message: string) {
+  constructor(code: string, message: string, extra?: { retryAfter?: unknown; timeoutUntil?: unknown }) {
     super(message);
     this.code = code;
+    if (typeof extra?.retryAfter === "number") this.retryAfter = extra.retryAfter;
+    if (typeof extra?.timeoutUntil === "number") this.timeoutUntil = extra.timeoutUntil;
   }
 }
 

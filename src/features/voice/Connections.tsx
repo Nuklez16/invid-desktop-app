@@ -43,9 +43,12 @@ export function ConnectDialog({ voice, bookmark, onClose, onConnected }: {
     setError("");
     try {
       await voice.connect({ ...parsed, name: "", pin: pin ?? findBookmark(parsed)?.pin }, password || undefined);
-      // Land in the default channel, as people expect from a voice server.
+      // Land in the default channel, as people expect from a voice server,
+      // unless this account is already in voice on another device: joining
+      // here would take voice from it.
       const landing = voice.state.channels.find((channel) => channel.isDefault);
-      if (landing && voice.state.service === "running") {
+      const inVoiceElsewhere = Boolean(voice.state.members.find((member) => member.id === voice.state.me?.id)?.channelId);
+      if (landing && voice.state.service === "running" && !inVoiceElsewhere) {
         voice.join(landing.id).catch((failure) => toastError("Couldn't join the channel", failure));
       }
       if (live.current) onConnected();

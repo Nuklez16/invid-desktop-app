@@ -15,6 +15,8 @@ import {
   mentionLabel, mentionOptions, mentionQueryAt, mentionReasons, tokenizeMentions,
   type MentionOption, type MentionQuery, type MentionResolver, type Mentions, type MentionSelf, type MentionSources, type MentionToken,
 } from "../../services/voice/mentions";
+import type { MentionMember } from "../../services/voice/mentions";
+import type { VoiceClient, VoiceState } from "../../services/voice/client";
 
 export type { MentionMember, MentionOption, MentionRole, MentionSources } from "../../services/voice/mentions";
 
@@ -226,6 +228,48 @@ function OptionView({ option }: { option: MentionOption }) {
         </>
       );
   }
+}
+
+// What a voice server's state offers mentions
+
+/** Names for `<@id>` and `<@&role>`: people online, then authors of loaded messages; roles with their colours. */
+export function useMentionResolver(state: VoiceState): MentionResolver {
+  return useMemo(() => {
+    const people = new Map<number, string>();
+    for (const text of Object.values(state.text)) for (const message of text.messages) people.set(message.author.id, message.author.username);
+    for (const member of state.members) people.set(member.id, member.username);
+    const roles = new Map(state.roles.map((role) => [role.id, role]));
+    return {
+      user: (id) => {
+        const name = people.get(id);
+        return name === undefined ? undefined : { name };
+      },
+      role: (id) => {
+        const role = roles.get(id);
+        return role ? { name: role.name, colour: role.colour ?? undefined } : undefined;
+      },
+    };
+  }, [state.members, state.roles, state.text]);
+}
+
+/**
+ * Who the @ picker offers in a channel or thread: people online, and those
+ * who wrote in it; the server's roles; @everyone and @here with
+ * `text.mentionEveryone` in its channel.
+ */
+export function useMentionSources(voice: VoiceClient, state: VoiceState, channelId: string, parentId: string): MentionSources {
+  const canMentionEveryone = voice.canIn(parentId, "text.mentionEveryone");
+  const messages = state.text[channelId]?.messages;
+  return useMemo(() => {
+    const people = new Map<number, MentionMember>();
+    for (const message of messages ?? []) people.set(message.author.id, { id: message.author.id, name: message.author.username, avatar: message.author.avatar });
+    for (const member of state.members) people.set(member.id, { id: member.id, name: member.username, avatar: member.avatar });
+    return {
+      members: [...people.values()],
+      roles: state.roles.map((role) => ({ id: role.id, name: role.name, colour: role.colour ?? undefined, mentionable: role.mentionable })),
+      canMentionEveryone,
+    };
+  }, [state.members, state.roles, messages, canMentionEveryone]);
 }
 
 // Showing mentions in a message

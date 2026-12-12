@@ -25,7 +25,11 @@ import { ServerLog } from "./serverLog";
 import { playSound } from "./sounds";
 import { IDLE, StateStore, type VoiceState } from "./state";
 import { StatsReporter } from "./stats";
+import { can, canServer, memberCanView, sendBlockReason } from "./permissions";
+import { setJumpHandler } from "./incoming";
+import { Search } from "./search";
 import { TextChannels } from "./text";
+import { Threads, type ThreadChange } from "./threads";
 import { Transfers } from "./transfers";
 import {
   VoiceError,
@@ -37,11 +41,31 @@ import {
   type Member,
   type MemberInfo,
   type MediaItem,
+  type Ban,
+  type Override,
+  type Role,
   type SealedAttachment,
   type ServerInfo,
   type TextMessage,
+  type Thread,
   type VoiceService,
 } from "./types";
+
+/** hello.overrides (a flat list) by channel. */
+function groupOverrides(value: unknown): Record<string, Override[]> {
+  const grouped: Record<string, Override[]> = {};
+  for (const override of Array.isArray(value) ? (value as Override[]) : []) (grouped[override.channelId] ??= []).push(override);
+  return grouped;
+}
+
+/** hello.reads as a record by channel. */
+function readMarkers(value: unknown): VoiceState["reads"] {
+  const reads: VoiceState["reads"] = {};
+  for (const item of Array.isArray(value) ? (value as { channelId: string; lastReadId: number; mentions: number }[]) : []) {
+    reads[item.channelId] = { lastReadId: Number(item.lastReadId) || 0, mentions: Number(item.mentions) || 0 };
+  }
+  return reads;
+}
 
 export { serverLabel, useVoice, type ChannelText, type LogEntry, type LogKind, type VoiceState } from "./state";
 
@@ -52,6 +76,9 @@ export class VoiceClient {
   private readonly keys: KeyManager;
   private readonly log: ServerLog;
   private readonly text: TextChannels;
+  private readonly threads: Threads;
+  /** Searching the server's text (search.ts); screens watch `search.status`. */
+  readonly search: Search;
   private readonly transfers: Transfers;
   private readonly away: Away;
   private readonly typingNotes: Typing;
@@ -62,8 +89,12 @@ export class VoiceClient {
   private target?: { bookmark: Bookmark; password?: string };
   /** The attempt of the `connect` call in progress, if any. */
   private connecting?: Attempt;
+  /** A connect the server ended on purpose (too many devices), and why. */
+  private endedConnect?: { attempt: Attempt; error: VoiceError };
   /** Stops taking up saved settings; set while connected. */
   private stopPrefs?: () => void;
+  /** The channel whose text is on screen (`view`), or null. */
+  viewing: string | null = null;
   /** Called with a short notice the shell shows as a toast. */
   onNotice: (title: string, message: string) => void = () => undefined;
 
@@ -108,12 +139,32 @@ export class VoiceClient {
       textKeys: (channelId) => this.text.keysArrived(channelId),
       historyChanged: (history) => this.set({ history }),
       voiceChannel: () => this.state.channelId,
+      // A thread's readers are its channel's.
+      mayRead: (channelId, userId, strict) => memberCanView(this.state, this.state.threads[channelId]?.parentId ?? channelId, userId, strict),
       voiceKey: (channelId, epoch, key) => {
         if (channelId === this.state.channelId) void this.media.setKey(key, epoch % 16).catch(() => undefined);
       },
     });
     this.typingNotes = new Typing(store, request);
-    this.text = new TextChannels({ store, keys: this.keys, request, sent: () => this.typingNotes.sent() });
+    this.text = new TextChannels({
+      store,
+      keys: this.keys,
+      request,
+      sent: () => this.typingNotes.sent(),
+      bypassesSlowmode: (channelId) => this.canIn(this.parentOf(channelId), "text.bypassSlowmode"),
+    });
+    this.threads = new Threads({ store, request, forget: (threadId) => this.text.forget(threadId) });
+    this.search = new Search({
+      channels: () => this.state.channels.map((channel) => ({ id: channel.id, name: channel.name })),
+      threads: (channelId, archived) => this.threads.list(channelId, archived),
+      request,
+      sync: (channelId) => this.keys.sync(channelId),
+      open: (message) => this.keys.open(message.channelId, message.id, message.author.id, message.sealed ?? null),
+      userName: (id) => this.state.members.find((member) => member.id === id)?.username ?? this.authorName(id),
+      roleName: (id) => this.state.roles.find((role) => role.id === id)?.name,
+    });
+    // Notifications select the channel, then ask the text to show the message.
+    setJumpHandler((channelId, messageId) => void this.jumpTo(channelId, messageId).catch(() => undefined));
     this.transfers = new Transfers({ store, connection: this.connection, keys: this.keys });
     this.away = new Away({
       store,
@@ -139,9 +190,10 @@ export class VoiceClient {
       keys: this.keys,
       log: this.log,
       text: this.text,
+      threads: this.threads,
       typing: this.typingNotes,
       notice: (title, message) => this.onNotice(title, message),
-      end: (notice) => this.end(notice),
+      end: (notice, code) => this.end(notice, code),
       startMedia: (channelId, token) => this.startMedia(channelId, token),
     };
   }
@@ -162,9 +214,19 @@ export class VoiceClient {
     return this.state.phase === "connected";
   }
 
+  /** Whether this person holds a server permission (`channel.manage`, `member.ban`, ...). */
   can(action: string): boolean {
-    const held = this.state.me?.permissions ?? [];
-    return held.includes("*") || held.includes(action);
+    return canServer(this.state, action);
+  }
+
+  /** Whether this person holds a channel permission in a channel (`text.send`, `voice.connect`, ...). */
+  canIn(channelId: string | null | undefined, key: string): boolean {
+    return can(this.state, channelId, key);
+  }
+
+  /** Why this person can't post in a channel ("You're timed out until 21:40"), or null when they can. */
+  sendBlockReason(channelId: string): string | null {
+    return sendBlockReason(this.state, channelId);
   }
 
   // Connecting
@@ -185,6 +247,12 @@ export class VoiceClient {
       await this.handshake(attempt, bookmark, password, false);
     } catch (failure) {
       // Only the connect still wanted cleans up: a cancel or a newer connect has taken over.
+      if (this.endedConnect?.attempt === attempt) {
+        const ended = this.endedConnect.error;
+        this.endedConnect = undefined;
+        this.set({ notice: "" });
+        throw ended;
+      }
       if (this.connecting !== attempt) throw failure;
       this.connecting = undefined;
       this.teardown(true);
@@ -223,6 +291,12 @@ export class VoiceClient {
       messageLimit: limits?.message ?? IDLE.messageLimit,
       fileLimit: limits?.file ?? IDLE.fileLimit,
       notice: "",
+      roles: (hello.roles as Role[] | undefined) ?? [],
+      overrides: groupOverrides(hello.overrides),
+      channelPermissions: (hello.channelPermissions as Record<string, string[]> | undefined) ?? {},
+      reads: readMarkers(hello.reads),
+      bans: null,
+      voiceElsewhere: null,
     });
 
     // This computer's device for the server, registered on every connect, and everyone else's, pinned.
@@ -299,6 +373,7 @@ export class VoiceClient {
     this.keys.forgetVoice();
     if (forget) {
       this.keys.wipe();
+      this.search.clear();
       this.transfers.dropBlobs();
     }
   }
@@ -331,7 +406,9 @@ export class VoiceClient {
   }
 
   /** The server ended the connection on purpose, or reconnecting can't succeed. */
-  private end(notice: string): void {
+  private end(notice: string, code = "ended"): void {
+    // A connect in progress fails with the reason rather than as cancelled.
+    if (this.connecting) this.endedConnect = { attempt: this.connecting, error: new VoiceError(code, notice) };
     this.target = undefined;
     this.connecting = undefined;
     this.teardown(true);
@@ -352,7 +429,7 @@ export class VoiceClient {
       return;
     }
     if (channelId !== this.state.channelId) this.keys.forgetVoice();
-    this.set({ channelId });
+    this.set({ channelId, voiceElsewhere: null });
     await this.media.join({
       url: tunnel.ws,
       token,
@@ -441,12 +518,104 @@ export class VoiceClient {
 
   /** Marks a channel's text as on screen (or nothing, with null). */
   view(channelId: string | null): void {
+    this.viewing = channelId;
     this.text.view(channelId);
   }
 
-  /** Loads the newest page of a channel's text, or an earlier one. */
+  /**
+   * Shows a channel's or thread's text: from the read marker when there is
+   * something new, else at the present. With `earlier`, the page before the window.
+   */
   loadText(channelId: string, earlier = false): Promise<void> {
-    return this.text.load(channelId, earlier);
+    return earlier ? this.text.older(channelId) : this.text.open(channelId);
+  }
+
+  /** The page after the window, towards the present. */
+  loadNewer(channelId: string): Promise<void> {
+    return this.text.newer(channelId);
+  }
+
+  /**
+   * Shows a message in its channel or thread: loads around it when it isn't
+   * in the window, and lights it up. `state.jump` asks the screen to select it.
+   */
+  jumpTo(channelId: string, messageId: number): Promise<void> {
+    return this.text.jumpTo(channelId, messageId);
+  }
+
+  /** Back to the newest messages. */
+  jumpToPresent(channelId: string): Promise<void> {
+    return this.text.present(channelId);
+  }
+
+  /** The reader is at the bottom with the window focused: moves the read marker (throttled). */
+  markRead(channelId: string): void {
+    this.text.markRead(channelId);
+  }
+
+  /** "Mark as read": up to the newest message, loaded or not. */
+  markAllRead(channelId: string): Promise<void> {
+    return this.text.markAllRead(channelId);
+  }
+
+  /** Marks a thread as open beside its channel (or none). */
+  viewThread(threadId: string | null): void {
+    this.text.viewThread(threadId);
+  }
+
+  /** A thread's channel, or the id itself for a channel. */
+  parentOf(channelId: string): string {
+    return this.state.threads[channelId]?.parentId ?? channelId;
+  }
+
+  /** Seconds between one person's messages in a channel or thread (0 is off). */
+  slowmode(channelId: string): number {
+    return this.text.slowmode(channelId);
+  }
+
+  /** Someone's name from the text loaded, for people not online. */
+  private authorName(id: number): string | undefined {
+    for (const text of Object.values(this.state.text)) {
+      const found = text.messages.find((message) => message.author.id === id);
+      if (found) return found.author.username;
+    }
+    return undefined;
+  }
+
+  // Pins and threads (community.md sections 6 and 7)
+
+  pin(messageId: number, on: boolean): Promise<unknown> {
+    return this.text.pin(messageId, on);
+  }
+
+  /** A channel's pinned messages, newest pin first, opened. */
+  pins(channelId: string): Promise<TextMessage[]> {
+    return this.text.pins(channelId);
+  }
+
+  /** A channel's open threads, or its archived ones; kept in `state.threads`. */
+  listThreads(channelId: string, archived = false): Promise<Thread[]> {
+    return this.threads.list(channelId, archived);
+  }
+
+  /** A thread by id, from `state.threads` or its channel's lists. */
+  findThread(threadId: string, parentId: string): Promise<Thread | undefined> {
+    return this.threads.find(threadId, parentId);
+  }
+
+  /** Starts a thread in a channel, from a message when given. */
+  createThread(channelId: string, name: string, messageId?: number): Promise<Thread> {
+    return this.threads.create(channelId, name, messageId);
+  }
+
+  /** Renames, archives, unarchives, locks or unlocks a thread. */
+  updateThread(threadId: string, change: ThreadChange): Promise<Thread> {
+    return this.threads.update(threadId, change);
+  }
+
+  /** Deletes a thread (its creator's channel managers, `text.manage`). */
+  deleteThread(threadId: string): Promise<unknown> {
+    return this.request("channel.delete", { channelId: threadId });
   }
 
   /** Sends a message, sealed: the server never gets its text, nor its attachments' keys. */
@@ -524,11 +693,11 @@ export class VoiceClient {
     return this.request("key.redeem", { key });
   }
 
-  createChannel(input: Pick<Channel, "name" | "kind" | "topic"> & Partial<Pick<Channel, "bitrate" | "screenshare">>): Promise<{ channel: Channel }> {
+  createChannel(input: Pick<Channel, "name" | "kind" | "topic"> & Partial<Pick<Channel, "bitrate" | "screenshare" | "slowmode">>): Promise<{ channel: Channel }> {
     return this.request("channel.create", input);
   }
 
-  updateChannel(channelId: string, change: Partial<Pick<Channel, "name" | "topic" | "bitrate" | "screenshare">> & { isDefault?: true }): Promise<unknown> {
+  updateChannel(channelId: string, change: Partial<Pick<Channel, "name" | "topic" | "bitrate" | "screenshare" | "slowmode">> & { isDefault?: true }): Promise<unknown> {
     return this.request("channel.update", { channelId, ...change });
   }
 
@@ -558,6 +727,51 @@ export class VoiceClient {
 
   setAdmin(userId: number, admin: boolean): Promise<unknown> {
     return this.request("member.admin", { userId, admin });
+  }
+
+  // Roles, channel permissions, time-outs and bans (community.md sections 1, 2 and 8)
+
+  createRole(input: Partial<Pick<Role, "colour" | "permissions" | "mentionable" | "hoist">> & { name: string }): Promise<{ role: Role }> {
+    return this.request("role.create", input);
+  }
+
+  updateRole(roleId: string, change: Partial<Pick<Role, "name" | "colour" | "permissions" | "mentionable" | "hoist">>): Promise<{ role: Role }> {
+    return this.request("role.update", { roleId, ...change });
+  }
+
+  deleteRole(roleId: string): Promise<unknown> {
+    return this.request("role.delete", { roleId });
+  }
+
+  /** Every role but everyone and Admin, bottom to top. */
+  reorderRoles(roleIds: string[]): Promise<unknown> {
+    return this.request("role.reorder", { roleIds });
+  }
+
+  /** Gives someone exactly these roles (not everyone). */
+  setMemberRoles(userId: number, roleIds: string[]): Promise<unknown> {
+    return this.request("member.roles", { userId, roleIds });
+  }
+
+  /** Sets a channel's override for everyone or a role; both lists empty removes it. */
+  setChannelPermissions(channelId: string, target: string, allow: string[], deny: string[]): Promise<unknown> {
+    return this.request("channel.permissions", { channelId, target, allow, deny });
+  }
+
+  /** Stops someone posting for `minutes` (up to 10080); 0 lifts it. */
+  timeout(userId: number, minutes: number): Promise<unknown> {
+    return this.request("member.timeout", { userId, minutes });
+  }
+
+  /** Loads the ban list into `state.bans`; the `bans` event keeps it current. */
+  async loadBans(): Promise<Ban[]> {
+    const { bans } = await this.request<{ bans: Ban[] }>("bans.list");
+    this.set({ bans });
+    return bans;
+  }
+
+  unban(userId: number): Promise<unknown> {
+    return this.request("member.unban", { userId });
   }
 
   // Client info and security

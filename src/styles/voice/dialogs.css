@@ -128,3 +128,388 @@
   font-size: 12px;
   text-align: left;
 }
+
+/* Roles, a channel's permissions and bans */
+
+.dialog:has(.vroles) {
+  width: min(820px, 100%);
+}
+
+.vroles {
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+  gap: 20px;
+  height: min(62vh, 560px);
+}
+
+.vroles__side {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+}
+
+.vroles__create {
+  align-self: stretch;
+  justify-content: center;
+}
+
+.vroles__list {
+  display: grid;
+  align-content: start;
+  gap: 2px;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.vroles__item {
+  display: flex;
+  align-items: center;
+  border-radius: var(--ui-radius-control);
+}
+
+.vroles__item:hover,
+.vroles__item.is-selected {
+  background: var(--ui-raised);
+}
+
+.vroles__item.is-selected {
+  box-shadow: inset 2px 0 0 var(--ui-accent);
+}
+
+.vroles__pick {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  min-height: 36px;
+  padding: 0 10px;
+  border: 0;
+  background: transparent;
+  color: var(--ui-text-2);
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.vroles__item.is-selected .vroles__pick {
+  color: var(--ui-text);
+}
+
+.vroles__name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vroles__locked {
+  color: var(--ui-text-3);
+}
+
+.vroles__moves {
+  display: inline-flex;
+  padding-right: 2px;
+  opacity: 0;
+}
+
+.vroles__item:hover .vroles__moves,
+.vroles__item.is-selected .vroles__moves,
+.vroles__moves:focus-within {
+  opacity: 1;
+}
+
+.vroles__moves .icon-button:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+
+.vrole-dot {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+}
+
+.vrole-dot.is-none {
+  border: 2px solid var(--ui-control-hover);
+  box-sizing: border-box;
+}
+
+.vroles__edit {
+  display: grid;
+  align-content: start;
+  gap: 16px;
+  min-height: 0;
+  padding-right: 8px;
+  overflow-y: auto;
+}
+
+.vroles__fields {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.vroles__fields:disabled {
+  opacity: 0.6;
+}
+
+.vroles__note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--ui-text-3);
+  font-size: 13px;
+}
+
+.vroles__swatches {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.vroles__swatch {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 2px solid transparent;
+  border-radius: 50%;
+  cursor: pointer;
+}
+
+.vroles__swatch.is-none {
+  border-color: var(--ui-control-hover);
+  background: linear-gradient(135deg, transparent 45%, var(--ui-control-hover) 45%, var(--ui-control-hover) 55%, transparent 55%);
+}
+
+.vroles__swatch.is-active {
+  outline: 2px solid var(--ui-text);
+  outline-offset: 2px;
+}
+
+.vroles__custom {
+  width: 36px;
+  height: 30px;
+  padding: 0 2px;
+  border: 1px solid var(--ui-control-border);
+  border-radius: var(--ui-radius-control);
+  background: var(--ui-sunken);
+  cursor: pointer;
+}
+
+.vroles__group {
+  gap: 4px;
+}
+
+.vroles__perm {
+  align-items: flex-start;
+  padding: 6px 0;
+}
+
+.vroles__perm .check__box {
+  margin-top: 2px;
+}
+
+.vroles__perm:has(input:disabled) {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.vroles__perm-text {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.vroles__perm-text small {
+  color: var(--ui-text-3);
+  font-size: 12px;
+}
+
+.vroles__actions {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 0 2px;
+  border-top: 1px solid var(--ui-border);
+  background: var(--ui-surface);
+}
+
+.vroles__spacer {
+  flex: 1;
+}
+
+.vroles__checks {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.vroles__checks .vroles__perm {
+  align-items: center;
+}
+
+/* A channel's permissions: Deny, Inherit or Allow for each key */
+.vperms__set {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ui-accent);
+}
+
+.vperms__row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 6px 0;
+}
+
+.vperms__row > .vroles__perm-text {
+  flex: 1;
+}
+
+.vperms__tri {
+  display: inline-flex;
+  flex: none;
+  overflow: hidden;
+  border: 1px solid var(--ui-control-border);
+  border-radius: var(--ui-radius-control);
+}
+
+.vperms__opt {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 28px;
+  color: var(--ui-text-3);
+  cursor: pointer;
+}
+
+.vperms__opt + .vperms__opt {
+  border-left: 1px solid var(--ui-control-border);
+}
+
+.vperms__opt input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.vperms__opt:hover {
+  background: var(--ui-raised);
+}
+
+.vperms__opt:has(input:focus-visible) {
+  outline: 2px solid var(--ui-accent);
+  outline-offset: -2px;
+}
+
+.vperms__opt.is-active.is-deny {
+  background: rgb(229 72 77 / 85%);
+  color: #fff;
+}
+
+.vperms__opt.is-active.is-inherit {
+  background: var(--ui-control-hover);
+  color: var(--ui-text);
+}
+
+.vperms__opt.is-active.is-allow {
+  background: rgb(70 167 88 / 90%);
+  color: #fff;
+}
+
+.vperms__saved {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-right: auto;
+  color: var(--ui-online);
+}
+
+/* Bans */
+.vbans {
+  display: grid;
+  gap: 8px;
+  min-height: 160px;
+  align-content: start;
+}
+
+.vbans__list {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.vban {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px;
+  border-radius: var(--ui-radius-control);
+}
+
+.vban:hover {
+  background: var(--ui-raised);
+}
+
+.vban__text {
+  display: grid;
+  flex: 1;
+  gap: 2px;
+  min-width: 0;
+}
+
+.vban__text small {
+  color: var(--ui-text-3);
+  font-size: 12px;
+}
+
+.vban__reason {
+  color: var(--ui-text-2);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+/* Role badges in client info */
+.vinfo__roles {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.vrole-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 1px 8px;
+  border: 1px solid var(--ui-control-border);
+  border-radius: var(--ui-radius-pill);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.vrole-badge .vrole-dot {
+  width: 8px;
+  height: 8px;
+}

@@ -2,10 +2,13 @@ import { ConfirmDialog } from "../../components/confirm";
 import { EmptyState, Icon, Spinner } from "../../components/ui";
 import { addressOf } from "../../services/voice/bookmarks";
 import { serverLabel } from "../../services/voice/client";
+import { BansDialog } from "./BansDialog";
 import { ChannelPane } from "./ChannelPane";
+import { ChannelPermissionsDialog } from "./ChannelPermissions";
 import { ClientInfoDialog } from "./ClientInfo";
 import { ConnectDialog } from "./Connections";
 import { ChannelDialog, FilesDialog, TextDialog, VolumeDialog } from "./dialogs";
+import { MemberRolesDialog, RolesDialog } from "./RolesDialog";
 import type { VoiceUi } from "./useVoiceUi";
 import { serverInitials, serverName } from "./util";
 import { VoiceSettings } from "./VoiceSettings";
@@ -82,6 +85,10 @@ export function VoiceMain({ ui }: { ui: VoiceUi }) {
       {ui.ask?.kind === "volume" && <VolumeDialog member={ui.ask.member} onClose={close} />}
       {ui.ask?.kind === "info" && <ClientInfoDialog voice={voice} state={state} member={ui.ask.member} onConfirm={ui.setConfirm} onClose={close} />}
       {ui.ask?.kind === "files" && <FilesDialog voice={voice} state={state} channelId={ui.ask.channelId} onConfirm={ui.setConfirm} onClose={close} />}
+      {ui.ask?.kind === "roles" && <RolesDialog voice={voice} state={state} onConfirm={ui.setConfirm} onClose={close} />}
+      {ui.ask?.kind === "memberRoles" && <MemberRolesDialog voice={voice} state={state} member={ui.ask.member} onClose={close} />}
+      {ui.ask?.kind === "permissions" && <ChannelPermissionsDialog voice={voice} state={state} channel={ui.ask.channel} onClose={close} />}
+      {ui.ask?.kind === "bans" && <BansDialog voice={voice} state={state} onConfirm={ui.setConfirm} onClose={close} />}
       {ui.confirm && <ConfirmDialog confirm={ui.confirm} onClose={() => ui.setConfirm(null)} />}
       {ui.connecting && (
         <ConnectDialog voice={voice} bookmark={ui.connecting.bookmark} onClose={ui.closeConnect} onConnected={ui.closeConnect} />

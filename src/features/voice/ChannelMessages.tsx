@@ -1,13 +1,16 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { DELETED_TEXT } from "../../components/confirm";
-import { clockTime, dayLabel, sameDay } from "../../components/time";
+import { clockTime, dayLabel, relativeTime, sameDay } from "../../components/time";
 import { toastError } from "../../components/toast";
 import { Avatar, EmptyState, Icon, Spinner } from "../../components/ui";
 import type { VoiceClient, VoiceState } from "../../services/voice/client";
-import type { Channel, MediaItem, TextMessage } from "../../services/voice/types";
+import { mentionsEqual, mentionsMe, tokenizeMentions, type MentionResolver, type MentionSelf } from "../../services/voice/mentions";
+import { firstUnread, unreadCount } from "../../services/voice/paging";
+import type { MediaItem, TextMessage, ThreadRef } from "../../services/voice/types";
 import {
   AttachmentView, Gallery, MessageTools, nameColor, Reactions, ReplyPreview, RichText, sealedText, shownAttachments, textOf,
 } from "./Chat";
+import { MENTION_LINE_CLASS, MentionText, useMentionResolver } from "./MentionPicker";
 import { iso } from "./util";
 
 /** What a line in the chat can ask the channel to do. */
@@ -19,8 +22,11 @@ export interface LineActions {
   react(message: TextMessage, emoji: string, on: boolean): void;
   toggleReaction(message: TextMessage, emoji: string): void;
   pickReaction(message: TextMessage, anchor: HTMLElement): void;
+  /** Shows the message a reply answers, loading around it when needed. */
   jump(id: number): void;
   openImages(images: MediaItem[], index: number): void;
+  /** Opens the thread started from a message (absent inside a thread). */
+  openThread?: (thread: ThreadRef) => void;
 }
 
 /** The message being edited in place, and its text so far. */
@@ -32,48 +38,102 @@ export interface Editing {
   cancel(): void;
 }
 
+/** Within this many pixels of an end, the next page there loads. */
+const EDGE_PX = 600;
+/** Within this many pixels of the bottom counts as at the bottom. */
+const BOTTOM_PX = 48;
+const FLASH_MS = 1_600;
+
 /**
- * A channel's text: the messages, newest at the bottom and kept there while
- * the reader is at the bottom, even as pictures decrypt and grow. Files
- * dropped on it are attached to the next message.
+ * A channel's or thread's text: a window of its history (community.md
+ * section 9), newest at the bottom and kept there while the reader is at the
+ * bottom of the present. Scrolling up loads older pages and holds the place;
+ * scrolling down loads newer ones when the window isn't at the present. A
+ * "New messages" line marks what came since it was last read, and bars offer
+ * to mark it read or jump back to the present. Files dropped on it are
+ * attached to the next message.
  */
-export function ChannelMessages({ voice, state, channel, scroller, pinned, editing, reactingId, flash, actions, onDropFiles }: {
+export function ChannelMessages({ voice, state, channelId, name, editing, reactingId, actions, onDropFiles }: {
   voice: VoiceClient;
   state: VoiceState;
-  channel: Channel;
-  scroller: { current: HTMLDivElement | null };
-  /** Whether the list is at the bottom, so new content keeps it there. */
-  pinned: { current: boolean };
+  channelId: string;
+  /** For the list's name: "<name> text chat". */
+  name: string;
   editing: Editing | null;
   reactingId: number | undefined;
-  flash: number | null;
   actions: LineActions;
   onDropFiles: (files: FileList) => void;
 }) {
-  const text = state.text[channel.id];
-  const count = text?.messages.length ?? 0;
+  const text = state.text[channelId];
+  const messages = text?.messages ?? [];
+  const count = messages.length;
+  const me = state.me?.id;
   const [dropping, setDropping] = useState(false);
-  /** Height before earlier messages were asked for, to hold the reading position. */
-  const heightBefore = useRef<number | null>(null);
-  const lastCount = useRef(count);
+  const [flash, setFlash] = useState<number | null>(null);
+  const scroller = useRef<HTMLDivElement>(null);
+  /** Whether the reader is at the bottom of the present, so new content keeps them there. */
+  const pinned = useRef(true);
+  const handledAnchor = useRef(0);
+  const resolve = useMentionResolver(state);
+  const self: MentionSelf | undefined = state.me ? { id: state.me.id, roleIds: state.me.roles ?? [] } : undefined;
 
-  // After every change: hold the place when earlier messages arrive, otherwise
-  // stay at the bottom if that is where the reader was.
+  // Before the list changes: the top message on screen and where it sits, so
+  // a page joining either end (or the far end dropping) doesn't move the reader.
+  const lastMessages = useRef(messages);
+  const place = useRef<{ id: number; top: number } | null>(null);
+  if (lastMessages.current !== messages) {
+    lastMessages.current = messages;
+    place.current = topOnScreen(scroller.current);
+  }
+
+  const atBottom = (list: HTMLElement) => list.scrollHeight - list.scrollTop - list.clientHeight < BOTTOM_PX;
+
+  /** At the bottom of the present with the window focused: what's here has been read. */
+  const markIfRead = () => {
+    if (pinned.current && document.hasFocus() && text?.loaded && !text.hasAfter) voice.markRead(channelId);
+  };
+
+  /** Loads the next page at whichever end the reader is near. */
+  const pageIfNear = (list: HTMLElement) => {
+    if (!text?.loaded || text.loading) return;
+    if (list.scrollTop < EDGE_PX && text.hasMore) {
+      voice.loadText(channelId, true).catch((failure) => toastError("Couldn't load earlier messages", failure));
+    } else if (list.scrollHeight - list.scrollTop - list.clientHeight < EDGE_PX && text.hasAfter) {
+      voice.loadNewer(channelId).catch((failure) => toastError("Couldn't load newer messages", failure));
+    }
+  };
+
+  // After every change: go where a load asked (the bottom, the New messages
+  // line, a message), else stay at the bottom, else hold the reader's place.
   useLayoutEffect(() => {
     const list = scroller.current;
-    const grew = count !== lastCount.current;
-    lastCount.current = count;
-    if (!list) return;
-    if (heightBefore.current !== null) {
-      if (grew) {
-        list.scrollTop += list.scrollHeight - heightBefore.current;
-        heightBefore.current = null;
-      } else if (text && !text.loading) {
-        heightBefore.current = null;
+    if (!list || !text?.loaded) return;
+    const anchor = text.anchor;
+    if (anchor && anchor.seq !== handledAnchor.current) {
+      const target = anchor.id !== null ? list.querySelector<HTMLElement>(`[data-message="${anchor.id}"]`) : null;
+      if (anchor.to === "bottom" || !target) {
+        list.scrollTop = list.scrollHeight;
+        pinned.current = !text.hasAfter;
+      } else if (anchor.to === "divider") {
+        // The line just below the top, with a little of what was read above it.
+        list.scrollTop = Math.max(0, target.offsetTop - list.offsetTop - 80);
+        pinned.current = atBottom(list) && !text.hasAfter;
+      } else {
+        target.scrollIntoView({ block: "center" });
+        pinned.current = atBottom(list) && !text.hasAfter;
+        setFlash(anchor.id);
+        window.setTimeout(() => setFlash((current) => (current === anchor.id ? null : current)), FLASH_MS);
       }
-      return;
+      handledAnchor.current = anchor.seq;
+      place.current = null;
+    } else if (pinned.current && !text.hasAfter) {
+      list.scrollTop = list.scrollHeight;
+    } else if (place.current) {
+      const kept = list.querySelector<HTMLElement>(`[data-message="${place.current.id}"]`);
+      if (kept) list.scrollTop += kept.getBoundingClientRect().top - list.getBoundingClientRect().top - place.current.top;
     }
-    if (pinned.current) list.scrollTop = list.scrollHeight;
+    place.current = null;
+    markIfRead();
   });
 
   // Pictures and videos decrypt and load after their message shows, and the
@@ -82,7 +142,7 @@ export function ChannelMessages({ voice, state, channel, scroller, pinned, editi
     const list = scroller.current;
     if (!list) return undefined;
     const keep = () => {
-      if (pinned.current && heightBefore.current === null) list.scrollTop = list.scrollHeight;
+      if (pinned.current) list.scrollTop = list.scrollHeight;
     };
     list.addEventListener("load", keep, true);
     list.addEventListener("loadedmetadata", keep, true);
@@ -95,72 +155,132 @@ export function ChannelMessages({ voice, state, channel, scroller, pinned, editi
     };
   }, []);
 
-  function loadEarlier() {
-    heightBefore.current = scroller.current?.scrollHeight ?? null;
-    voice.loadText(channel.id, true).catch((failure) => toastError("Couldn't load earlier messages", failure));
+  // Coming back to the window reads what is on screen.
+  useEffect(() => {
+    window.addEventListener("focus", markIfRead);
+    return () => window.removeEventListener("focus", markIfRead);
+  });
+
+  const marker = state.reads[channelId]?.lastReadId ?? 0;
+  const divider = text?.divider ?? null;
+  const unreadFrom = divider !== null ? firstUnread(messages, divider, me) : null;
+  const unread = divider !== null ? unreadCount(messages, divider, me) : 0;
+  // The bar goes once the marker has moved past the line (read here or on another device).
+  const showReadBar = Boolean(unreadFrom) && marker <= (divider ?? 0);
+
+  function scrollToDivider() {
+    const list = scroller.current;
+    const target = unreadFrom && list?.querySelector<HTMLElement>(`[data-message="${unreadFrom.id}"]`);
+    if (list && target) list.scrollTop = Math.max(0, target.offsetTop - list.offsetTop - 80);
   }
 
   return (
-    <div
-      class={`chat${dropping ? " is-dropping" : ""}`}
-      ref={scroller}
-      onDragOver={(event) => {
-        if (!event.dataTransfer?.types.includes("Files")) return;
-        event.preventDefault();
-        setDropping(true);
-      }}
-      onDragLeave={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropping(false);
-      }}
-      onDrop={(event) => {
-        setDropping(false);
-        if (!event.dataTransfer?.files.length) return;
-        event.preventDefault();
-        onDropFiles(event.dataTransfer.files);
-      }}
-      role="log"
-      aria-label={`${channel.name} text chat`}
-      onScroll={(event) => {
-        const list = event.currentTarget;
-        pinned.current = list.scrollHeight - list.scrollTop - list.clientHeight < 48;
-      }}
-    >
-      {text?.hasMore && (
-        <button type="button" class="button button--ghost button--sm chat__earlier" disabled={text.loading} onClick={loadEarlier}>
-          {text.loading ? "Loading…" : "Load earlier messages"}
-        </button>
+    <div class="chat-wrap">
+      {showReadBar && unreadFrom && (
+        <div class="chat__bar chat__bar--unread" role="status">
+          <button type="button" class="chat__bar-text" onClick={scrollToDivider}>
+            {unread}{text?.hasAfter ? "+" : ""} new {unread === 1 && !text?.hasAfter ? "message" : "messages"} since {clockTime(iso(unreadFrom.createdAt))}
+          </button>
+          <button type="button" class="chat__bar-action" onClick={() => voice.markAllRead(channelId).catch((failure) => toastError("Couldn't mark as read", failure))}>
+            Mark as read<Icon name="done_all" size={16} />
+          </button>
+        </div>
       )}
-      {!text?.loaded && <Spinner label="Loading chat" />}
-      {text?.loaded && count === 0 && <EmptyState icon="chat_bubble" title="No messages yet" sub={`Text in ${channel.name} stays here for everyone on the server.`} />}
-      {text?.messages.map((message, index) => {
-        const previous = text.messages[index - 1];
-        const newDay = !previous || !sameDay(iso(previous.createdAt), iso(message.createdAt));
-        const grouped = !newDay && !message.replyTo && previous.author.id === message.author.id && message.createdAt - previous.createdAt < 5 * 60_000;
-        return (
-          <div key={message.id}>
-            {newDay && <p class="chat__day overline">{dayLabel(iso(message.createdAt))}</p>}
-            <ChannelLine
-              voice={voice}
-              state={state}
-              message={message}
-              grouped={grouped}
-              editing={editing?.message.id === message.id ? editing : null}
-              reacting={reactingId === message.id}
-              flash={flash === message.id}
-              actions={actions}
-            />
-          </div>
-        );
-      })}
+      <div
+        class={`chat${dropping ? " is-dropping" : ""}`}
+        ref={scroller}
+        onDragOver={(event) => {
+          if (!event.dataTransfer?.types.includes("Files")) return;
+          event.preventDefault();
+          setDropping(true);
+        }}
+        onDragLeave={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropping(false);
+        }}
+        onDrop={(event) => {
+          setDropping(false);
+          if (!event.dataTransfer?.files.length) return;
+          event.preventDefault();
+          onDropFiles(event.dataTransfer.files);
+        }}
+        role="log"
+        aria-label={`${name} text chat`}
+        aria-busy={text?.loading ? "true" : undefined}
+        onScroll={(event) => {
+          const list = event.currentTarget;
+          pinned.current = atBottom(list) && !text?.hasAfter;
+          pageIfNear(list);
+          markIfRead();
+        }}
+      >
+        {text?.loaded && text.hasMore && (
+          text.paging === "older"
+            ? <p class="chat__paging" role="status"><span class="spinner" aria-hidden="true" />Loading earlier messages…</p>
+            : <button type="button" class="button button--ghost button--sm chat__earlier" onClick={() => voice.loadText(channelId, true).catch((failure) => toastError("Couldn't load earlier messages", failure))}>Load earlier messages</button>
+        )}
+        {(!text?.loaded || (text.loading && text.paging === null)) && <Spinner label="Loading chat" />}
+        {text?.loaded && !text.loading && count === 0 && <EmptyState icon="chat_bubble" title="No messages yet" sub={`Text in ${name} stays here for everyone on the server.`} />}
+        {text?.loaded && !text.hasMore && count > 0 && <p class="chat__start">This is the start of {name}.</p>}
+        {messages.map((message, index) => {
+          const previous = messages[index - 1];
+          const newDay = !previous || !sameDay(iso(previous.createdAt), iso(message.createdAt));
+          const isNew = unreadFrom?.id === message.id;
+          const grouped = !newDay && !isNew && !message.replyTo && previous.author.id === message.author.id && message.createdAt - previous.createdAt < 5 * 60_000;
+          return (
+            <div key={message.id}>
+              {newDay && <p class="chat__day overline">{dayLabel(iso(message.createdAt))}</p>}
+              {isNew && <div class="chat__new" role="separator" aria-label="New messages"><span>New messages</span></div>}
+              <ChannelLine
+                voice={voice}
+                state={state}
+                message={message}
+                grouped={grouped}
+                editing={editing?.message.id === message.id ? editing : null}
+                reacting={reactingId === message.id}
+                flash={flash === message.id}
+                actions={actions}
+                resolve={resolve}
+                self={self}
+              />
+            </div>
+          );
+        })}
+        {text?.paging === "newer" && <p class="chat__paging" role="status"><span class="spinner" aria-hidden="true" />Loading newer messages…</p>}
+      </div>
+      {text?.loaded && text.hasAfter && (
+        <div class="chat__bar chat__bar--older" role="status">
+          <span class="chat__bar-text">You're viewing older messages{text.newer > 0 ? ` · ${text.newer} new` : ""}</span>
+          <button type="button" class="chat__bar-action" onClick={() => voice.jumpToPresent(channelId).catch((failure) => toastError("Couldn't load the newest messages", failure))}>
+            Jump to present<Icon name="arrow_downward" size={16} />
+          </button>
+        </div>
+      )}
     </div>
   );
+}
+
+/** The first message whose bottom is on screen, and how far its top is from the list's. */
+function topOnScreen(list: HTMLElement | null): { id: number; top: number } | null {
+  if (!list) return null;
+  const box = list.getBoundingClientRect();
+  for (const line of list.querySelectorAll<HTMLElement>("[data-message]")) {
+    const rect = line.getBoundingClientRect();
+    if (rect.bottom > box.top) return { id: Number(line.dataset.message), top: rect.top - box.top };
+  }
+  return null;
+}
+
+/** "3 messages · last 5 minutes ago" for a thread chip. */
+function threadSummary(thread: ThreadRef): string {
+  const count = `${thread.count} ${thread.count === 1 ? "message" : "messages"}`;
+  return thread.lastAt ? `${count} · last ${relativeTime(iso(thread.lastAt))}` : count;
 }
 
 /**
  * One message. It can take keyboard focus, which shows its actions and lets
  * the context-menu key or Shift+F10 open its menu.
  */
-function ChannelLine({ voice, state, message, grouped, editing, reacting, flash, actions }: {
+function ChannelLine({ voice, state, message, grouped, editing, reacting, flash, actions, resolve, self }: {
   voice: VoiceClient;
   state: VoiceState;
   message: TextMessage;
@@ -169,16 +289,28 @@ function ChannelLine({ voice, state, message, grouped, editing, reacting, flash,
   reacting: boolean;
   flash: boolean;
   actions: LineActions;
+  resolve: MentionResolver;
+  self: MentionSelf | undefined;
 }) {
   const own = message.author.id === state.me?.id;
-  const mayDelete = own || voice.can("message.moderate");
+  const parentId = voice.parentOf(message.channelId);
+  const mayDelete = own || voice.canIn(parentId, "text.manage");
   const shown = shownAttachments(message);
   const images = shown.filter((item) => item.kind === "image");
   const media = shown.filter((item) => item.kind !== "image");
   const read = textOf(message.body, message.plain);
+  // Mentions count only when the sealed (signed) ones match what the server was told.
+  const sealedMentions = message.plain?.status === "ok" ? message.plain.mentions : undefined;
+  const trusted = sealedMentions && mentionsEqual(sealedMentions, message.mentions) ? sealedMentions : null;
+  const mentioned = !own && Boolean(self) && mentionsMe(trusted, self!, true);
+  const hasPills = Boolean(read.body) && tokenizeMentions(read.body).some((token) => token.type !== "text");
   // A reply to you stands out, as a mention does in Discord.
-  const forMe = !own && message.replyTo?.author.id === state.me?.id && !message.replyTo?.deleted;
-  const classes = ["line", grouped && "line--grouped", forMe && "is-for-me", flash && "is-flash", editing && "is-editing", reacting && "is-active"].filter(Boolean).join(" ");
+  const forMe = !own && !mentioned && message.replyTo?.author.id === state.me?.id && !message.replyTo?.deleted;
+  const classes = [
+    "line", grouped && "line--grouped", forMe && "is-for-me", mentioned && MENTION_LINE_CLASS, message.pinnedAt && "is-pinned",
+    flash && "is-flash", editing && "is-editing", reacting && "is-active",
+  ].filter(Boolean).join(" ");
+  const pinner = message.pinnedBy ? state.members.find((member) => member.id === message.pinnedBy)?.username : undefined;
   return (
     <div class={classes} data-message={message.id} tabIndex={0} onContextMenu={(event) => actions.menu(event, message)}>
       {message.replyTo && <ReplyPreview reply={message.replyTo} me={state.me?.id} onJump={actions.jump} />}
@@ -187,7 +319,14 @@ function ChannelLine({ voice, state, message, grouped, editing, reacting, flash,
           ? <span class="line__gutter"><small>{clockTime(iso(message.createdAt))}</small></span>
           : <Avatar name={message.author.username} src={message.author.avatar} size={32} round />}
         <div class="line__body">
-          {!grouped && <p class="line__meta"><strong style={{ color: nameColor(message.author.id, state.me?.id) }}>{message.author.username}</strong><small title={new Date(message.createdAt).toLocaleString()}>{clockTime(iso(message.createdAt))}</small></p>}
+          {!grouped && (
+            <p class="line__meta">
+              <strong style={{ color: nameColor(message.author.id, state.me?.id) }}>{message.author.username}</strong>
+              <small title={new Date(message.createdAt).toLocaleString()}>{clockTime(iso(message.createdAt))}</small>
+              {message.pinnedAt && <PinnedMark at={message.pinnedAt} by={pinner} />}
+            </p>
+          )}
+          {grouped && message.pinnedAt && <p class="line__meta line__meta--pin"><PinnedMark at={message.pinnedAt} by={pinner} /></p>}
           {message.deleted && <p class="line__text line__text--gone">{DELETED_TEXT}</p>}
           {!message.deleted && editing && <EditBox editing={editing} limit={state.messageLimit} />}
           {!message.deleted && !editing && (read.state === "waiting" || read.state === "failed") && (
@@ -195,7 +334,9 @@ function ChannelLine({ voice, state, message, grouped, editing, reacting, flash,
           )}
           {!message.deleted && !editing && read.body && (
             <p class="line__text">
-              <RichText body={read.body} emojis={state.emojis} voice={voice} />
+              {hasPills
+                ? <MentionText body={read.body} resolve={resolve} me={self} mentions={trusted} renderText={(part) => <RichText body={part} emojis={state.emojis} voice={voice} />} />
+                : <RichText body={read.body} emojis={state.emojis} voice={voice} />}
               {message.editedAt && <small class="line__edited" title={`Edited ${new Date(message.editedAt).toLocaleString()}`}> (edited)</small>}
             </p>
           )}
@@ -210,6 +351,14 @@ function ChannelLine({ voice, state, message, grouped, editing, reacting, flash,
             <div class="line__attachments">
               {media.map((attachment) => <AttachmentView key={attachment.id} attachment={attachment} voice={voice} />)}
             </div>
+          )}
+          {message.thread && actions.openThread && (
+            <button type="button" class="line__thread" aria-label={`Open thread ${message.thread.name}, ${threadSummary(message.thread)}`} onClick={() => actions.openThread!(message.thread!)}>
+              <Icon name="forum" size={16} />
+              <strong>{message.thread.name}</strong>
+              <span>{threadSummary(message.thread)}</span>
+              <Icon name="chevron_right" size={16} />
+            </button>
           )}
           {!message.deleted && (
             <Reactions
@@ -238,6 +387,11 @@ function ChannelLine({ voice, state, message, grouped, editing, reacting, flash,
       )}
     </div>
   );
+}
+
+function PinnedMark({ at, by }: { at: number; by: string | undefined }) {
+  const label = `Pinned${by ? ` by ${by}` : ""} ${new Date(at).toLocaleString()}`;
+  return <span class="line__pinned" title={label} aria-label={label} role="img"><Icon name="push_pin" size={14} />Pinned</span>;
 }
 
 /** Editing a message where it is: Enter saves, Escape cancels. */
