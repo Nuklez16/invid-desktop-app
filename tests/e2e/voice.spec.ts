@@ -386,10 +386,10 @@ test("two people connect, hear each other, chat, share a screen and an admin mod
   await shot(anaPage, "27-voice-client-info");
   await info.getByRole("button", { name: "Close" }).last().click();
 
-  // Nobody is an admin yet, so there is nothing to manage with: Ana can drag
-  // herself between channels, but not Ben.
-  await expect(person(anaPage, "ana")).toHaveAttribute("draggable", "true");
-  await expect(person(anaPage, "ben")).toHaveAttribute("draggable", "false");
+  // Nobody is an admin yet, so there is nothing to manage with: Ana can't
+  // hold Ben to move him, nor herself (she joins by double-clicking).
+  await expect(person(anaPage, "ana")).not.toHaveAttribute("data-movable", "true");
+  await expect(person(anaPage, "ben")).not.toHaveAttribute("data-movable", "true");
   await expect(anaPage.getByRole("button", { name: /^Create (text|voice) channel$/ })).toHaveCount(0);
   await person(anaPage, "ben").click();
   await expect(anaPage.getByRole("menuitem", { name: "View profile" })).toBeVisible();
@@ -430,6 +430,32 @@ test("two people connect, hear each other, chat, share a screen and an admin mod
   await expect(benPage.getByRole("group", { name: "Voice" })).toContainText("Raid night");
   await person(anaPage, "ben").dragTo(channels(anaPage).getByRole("button", { name: /^Lobby/ }));
   await expect(benPage.getByRole("group", { name: "Voice" })).toContainText("Lobby");
+  // As an admin she still can't hold herself; Ben she can.
+  await expect(person(anaPage, "ana")).not.toHaveAttribute("data-movable", "true");
+  await expect(person(anaPage, "ben")).toHaveAttribute("data-movable", "true");
+  // Holding Ben dims his row and his name follows the pointer; the channel under it lights up.
+  // Escape puts him back: he stays, and no menu opens.
+  const benRow = person(anaPage, "ben");
+  const from = (await benRow.boundingBox())!;
+  const raidRow = (await channels(anaPage).getByRole("button", { name: /^Raid night/ }).boundingBox())!;
+  await anaPage.mouse.move(from.x + 30, from.y + from.height / 2);
+  await anaPage.mouse.down();
+  await anaPage.mouse.move(raidRow.x + 40, raidRow.y + raidRow.height / 2, { steps: 6 });
+  await expect(anaPage.locator(".vheld")).toContainText("ben");
+  await expect(benRow).toHaveClass(/is-held/);
+  await expect(channels(anaPage).locator(".channel.is-drop")).toContainText("Raid night");
+  await shot(anaPage, "28-voice-holding-member");
+  await anaPage.keyboard.press("Escape");
+  await expect(anaPage.locator(".vheld")).toHaveCount(0);
+  await anaPage.mouse.up();
+  await expect(benRow).not.toHaveClass(/is-held/);
+  await expect(anaPage.getByRole("menuitem")).toHaveCount(0);
+  await anaPage.waitForTimeout(500);
+  await expect(benPage.getByRole("group", { name: "Voice" })).toContainText("Lobby");
+  // A plain click on him still opens his menu.
+  await benRow.click();
+  await expect(anaPage.getByRole("menuitem", { name: "Client info" })).toBeVisible();
+  await anaPage.keyboard.press("Escape");
   await expect(benPage.getByRole("status").filter({ hasText: "Voice connected" })).toBeVisible({ timeout: 20_000 });
 
   // A change to the channel's voice quality reaches the people already in it.

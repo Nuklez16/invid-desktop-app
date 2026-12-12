@@ -4,11 +4,12 @@ import { Avatar, Icon, IconButton, OffIcon, useDismiss } from "../../components/
 import { addressOf } from "../../services/voice/bookmarks";
 import { serverLabel, type VoiceState } from "../../services/voice/client";
 import { isChannelMuted } from "../../services/voice/notifications";
-import { memberColour, rolesOf, untilLabel } from "../../services/voice/permissions";
+import { memberColour, outranks, rolesOf, untilLabel } from "../../services/voice/permissions";
 import type { Channel, Member, Role } from "../../services/voice/types";
 import { Signal } from "./Chat";
 import type { VoiceUi } from "./useVoiceUi";
-import { MEMBER_DRAG, sameAddress, serverInitials, serverName } from "./util";
+import { DROP_ATTR, HeldMember, useMemberDrag, type MemberDrag } from "./useMemberDrag";
+import { sameAddress, serverInitials, serverName } from "./util";
 
 /** Voice mode's sidebar: the server on screen, a switcher for saved servers, and its channels and people. */
 export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
@@ -56,33 +57,18 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
   const textChannels = state.channels.filter((channel) => channel.kind === "text");
   const voiceChannels = state.channels.filter((channel) => channel.kind === "voice");
   const manage = voice.can("channel.manage");
-  // Dragging a person onto a channel moves them there: anyone for themselves, an admin for others.
+  // Holding someone and letting go over a voice channel moves them there (TeamSpeak's way):
+  // people this person may move, never themselves.
   const mayMove = voice.can("member.move");
-  const [dragOver, setDragOver] = useState<string | null>(null);
-  const dropTarget = (key: string, channelId: string | null) => ({
-    onDragOver: (event: DragEvent) => {
-      if (!event.dataTransfer?.types.includes(MEMBER_DRAG)) return;
-      event.preventDefault();
-      event.dataTransfer.dropEffect = "move";
-      if (dragOver !== key) setDragOver(key);
-    },
-    onDragLeave: (event: DragEvent) => {
-      if (!(event.currentTarget as HTMLElement).contains(event.relatedTarget as Node | null)) setDragOver(null);
-    },
-    onDrop: (event: DragEvent) => {
-      const id = Number(event.dataTransfer?.getData(MEMBER_DRAG));
-      setDragOver(null);
-      if (!id) return;
-      event.preventDefault();
-      ui.drop(id, channelId);
-    },
-  });
+  const drag = useMemberDrag(ui.drop);
   const row = (member: Member, speaking: boolean) => (
     <MemberRow
       key={member.id}
       member={member}
       self={member.id === state.me?.id}
-      draggable={mayMove || member.id === state.me?.id}
+      movable={mayMove && member.id !== state.me?.id && outranks(state, member)}
+      drag={drag}
+      held={drag.held?.member.id === member.id}
       speaking={speaking}
       quality={state.quality[member.id]}
       keysChanged={state.keysChanged.includes(member.id)}
@@ -181,7 +167,7 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
             // Visible but not joinable: a lock, and double-click does nothing.
             const locked = !voice.canIn(channel.id, "voice.connect");
             return (
-              <div class={`channel${dragOver === channel.id ? " is-drop" : ""}`} key={channel.id} {...dropTarget(channel.id, channel.id)}>
+              <div class={`channel${drag.over === channel.id ? " is-drop" : ""}`} key={channel.id} {...{ [DROP_ATTR]: channel.id }}>
                 <button
                   type="button"
                   class={`channel__row${shown?.id === channel.id ? " is-selected" : ""}${mine ? " is-mine" : ""}${mark.unread > 0 || mark.mentions > 0 ? " is-unread" : ""}${mark.muted ? " is-muted" : ""}`}
@@ -215,7 +201,7 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
             </div>
           )}
           {hoistedGroups.map(({ role, members }) => (
-            <div class={`channel${dragOver === `role:${role.id}` ? " is-drop" : ""}`} key={role.id} {...dropTarget(`role:${role.id}`, null)}>
+            <div class="channel" key={role.id}>
               <p class="channel__label overline" style={role.colour ? { color: role.colour } : undefined}>{role.name} — {members.length}</p>
               <ul class="channel__members" aria-label={role.name}>
                 {members.map((member) => row(member, false))}
@@ -223,13 +209,14 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
             </div>
           ))}
           {rest.length > 0 && (
-            <div class={`channel${dragOver === "outside" ? " is-drop" : ""}`} {...dropTarget("outside", null)}>
+            <div class="channel">
               <p class="channel__label overline">Not in a channel</p>
               <ul class="channel__members">
                 {rest.map((member) => row(member, false))}
               </ul>
             </div>
           )}
+          {drag.held && <HeldMember held={drag.held} />}
         </nav>
       ) : (
         <div class="vchannels vchannels--empty">
@@ -241,10 +228,13 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
   );
 }
 
-function MemberRow({ member, self, draggable, speaking, quality, keysChanged, colour, onMenu }: {
+function MemberRow({ member, self, movable, drag, held, speaking, quality, keysChanged, colour, onMenu }: {
   member: Member;
   self: boolean;
-  draggable: boolean;
+  /** Can be held and dropped into another voice channel. */
+  movable: boolean;
+  drag: MemberDrag;
+  held: boolean;
   speaking: boolean;
   quality?: VoiceState["quality"][number];
   keysChanged: boolean;
@@ -257,15 +247,17 @@ function MemberRow({ member, self, draggable, speaking, quality, keysChanged, co
     <li>
       <button
         type="button"
-        class={`vmember${speaking ? " is-speaking" : ""}${member.away ? " is-away" : ""}`}
+        class={`vmember${speaking ? " is-speaking" : ""}${member.away ? " is-away" : ""}${held ? " is-held" : ""}`}
         title={member.away ? `Away${member.awayMessage ? `: ${member.awayMessage}` : ""}` : undefined}
         aria-label={status ? `${member.username}, ${status}` : member.username}
-        draggable={draggable}
-        onDragStart={(event) => {
-          event.dataTransfer?.setData(MEMBER_DRAG, String(member.id));
-          if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+        draggable={false}
+        // The avatar is an image the browser would drag itself, cancelling the hold.
+        onDragStart={(event) => event.preventDefault()}
+        data-movable={movable ? "true" : undefined}
+        onPointerDown={movable ? (event) => drag.press(event, member) : undefined}
+        onClick={(event) => {
+          if (!drag.swallowClick()) onMenu(event, member);
         }}
-        onClick={(event) => onMenu(event, member)}
         onContextMenu={(event) => onMenu(event, member)}
       >
         <Avatar name={member.username} src={member.avatar} size={24} round />

@@ -10,9 +10,6 @@ export const sameAddress = (a: Address | undefined | null, b: Address | undefine
 /** Runs `work`, showing `title` with the reason if it fails. */
 export const act = (title: string, work: Promise<unknown>) => void work.catch((failure) => toastError(title, failure));
 
-/** The drag type for a person being moved between channels. */
-export const MEMBER_DRAG = "application/x-invid-voice-member";
-
 /** A voice server's time, a number of milliseconds, as the ISO text the date helpers take. */
 export const iso = (at: number) => new Date(at).toISOString();
 

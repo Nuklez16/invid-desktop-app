@@ -58,7 +58,7 @@ export interface VoiceUi {
   join(channel: Channel): void;
   createChannel(kind?: ChannelKind): void;
   openFiles(channel: Channel): void;
-  /** Puts a dragged person in a channel, or out of voice with null. Moving yourself is joining. */
+  /** Puts a person held and dropped (useMemberDrag) in a channel, or out of voice with null. Moving yourself is joining. */
   drop(memberId: number, channelId: string | null): void;
   channelMenu(event: MouseEvent, channel: Channel): void;
   memberMenu(event: MouseEvent, member: Member): void;

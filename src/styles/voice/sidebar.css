@@ -376,7 +376,7 @@
   opacity: 0.55;
 }
 
-/* A channel a person is being dragged onto */
+/* A voice channel a held person is over */
 .channel {
   border-radius: var(--ui-radius-control);
   outline: 1px dashed transparent;
@@ -388,8 +388,37 @@
   background: var(--ui-accent-tint);
 }
 
-.vmember[draggable="true"] {
-  cursor: grab;
+/* Someone being held to move them: their row stays put, dimmed, and their
+   name follows the pointer. The cursor doesn't change. */
+.vmember.is-held {
+  opacity: 0.45;
+  outline: 1px dashed var(--ui-accent-line);
+  outline-offset: -1px;
+}
+
+.is-holding-member,
+.is-holding-member * {
+  user-select: none;
+}
+
+.vheld {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: var(--ui-z-floating);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px 4px 4px;
+  border: 1px solid var(--ui-accent-line);
+  border-radius: 999px;
+  background: var(--ui-raised);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 0.45);
+  color: var(--ui-text);
+  font-size: 13px;
+  font-weight: 600;
+  pointer-events: none;
+  white-space: nowrap;
 }
 
 @media (prefers-reduced-motion: reduce) {
