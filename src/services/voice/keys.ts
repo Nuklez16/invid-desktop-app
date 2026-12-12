@@ -1,0 +1,482 @@
+// End-to-end encryption keys for one server connection (docs/e2ee.md in the
+// voice server): this computer's device, the devices of everyone else (pinned
+// on first sight), and the epoch secrets of each channel's text and voice.
+// VoiceClient feeds it the server's events and asks it to seal and open text.
+
+import {
+  createCommit,
+  createShare,
+  deriveAesKey,
+  deriveKey,
+  E2eeStore,
+  newEpochSecret,
+  openCommit,
+  openFileMeta,
+  openMessage,
+  sealFileMeta,
+  sealMessage,
+  securityCode,
+  serverKeyOf,
+  verifyBundle,
+  verifyCommit,
+  type Bytes,
+  type Commit,
+  type Device,
+  type DeviceBundle,
+  type FileRecord,
+  type Purpose,
+  type Sealed,
+  type SealedAttachment,
+} from "./e2ee";
+import { VoiceError, type OpenedFile, type OpenedText } from "./types";
+
+/** A text epoch older than this is replaced by the next person to send. */
+const ROTATE_MS = 24 * 60 * 60 * 1000;
+/** How long a sender waits for someone to share the newest key before starting a new epoch. */
+const SHARE_WAIT_MS = 5_000;
+/** How often a channel's keys are asked for again while a message waits for one. */
+const REFETCH_MS = 10_000;
+const OPENED_MAX = 4_000;
+
+export interface KeyHost {
+  request<T>(op: string, data: Record<string, unknown>): Promise<T>;
+  /** People already pinned whose devices changed. */
+  keysChanged(userIds: number[]): void;
+  /** Text keys for a channel arrived. */
+  textKeys(channelId: string): void;
+  /** The server's history device came or went. */
+  historyChanged(on: boolean): void;
+  /** The voice channel this person is in, if any. */
+  voiceChannel(): string | null;
+  /** A voice key to use in the channel this person is in. */
+  voiceKey(channelId: string, epoch: number, key: Bytes): void;
+}
+
+interface Reply {
+  created: boolean;
+  stored: string[];
+}
+
+export class KeyManager {
+  private readonly store = new E2eeStore();
+  private server = "";
+  private me = 0;
+  private device?: Device;
+  /** Verified bundles of every device of everyone not banned, by id, as the server last listed them. */
+  private devices = new Map<string, DeviceBundle>();
+  /** Every pinned bundle seen, including people since banned, for checking old messages. */
+  private readonly known = new Map<string, DeviceBundle>();
+  private history: DeviceBundle | null = null;
+  /** Text epoch secrets loaded or received, by channel and epoch. */
+  private text = new Map<string, Map<number, Bytes>>();
+  /** When each text epoch began, as far as the commits seen say. */
+  private born = new Map<string, Map<number, number>>();
+  /** The newest text epoch each channel has, as far as is known. */
+  private latest = new Map<string, number>();
+  private synced = new Map<string, Promise<void>>();
+  private fetchedAt = new Map<string, number>();
+  private aesKeys = new Map<string, Promise<CryptoKey>>();
+  private creating = new Map<string, Promise<void>>();
+  private waiters = new Set<() => void>();
+  /** Voice epoch secrets, in memory only, for the channel this person is in. */
+  private voice: { channelId: string; epochs: Map<number, Bytes> } | null = null;
+  /** What each sealed text opened to, by message id and IV. */
+  private opened = new Map<string, OpenedText>();
+  /** Which message each uid was first seen in (replay protection). */
+  private uids = new Map<string, number>();
+  private generation = 0;
+
+  constructor(private readonly host: KeyHost) {}
+
+  /** Loads (or makes) this computer's device for the server and returns its bundle to register. */
+  async start(host: string, port: number, userId: number): Promise<DeviceBundle> {
+    const server = serverKeyOf(host.toLowerCase(), port);
+    if (server !== this.server || userId !== this.me) {
+      this.text.clear();
+      this.born.clear();
+      this.latest.clear();
+      this.aesKeys.clear();
+      this.opened.clear();
+      this.uids.clear();
+      this.known.clear();
+    }
+    this.generation += 1;
+    this.synced.clear();
+    this.fetchedAt.clear();
+    this.creating.clear();
+    this.voice = null;
+    this.server = server;
+    this.me = userId;
+    this.device = await this.store.deviceFor(server, userId);
+    this.devices = new Map([[this.device.bundle.deviceId, this.device.bundle]]);
+    this.known.set(this.device.bundle.deviceId, this.device.bundle);
+    return this.device.bundle;
+  }
+
+  stop(): void {
+    this.generation += 1;
+    this.device = undefined;
+    this.voice = null;
+    this.synced.clear();
+    for (const wake of this.waiters) wake();
+  }
+
+  get ready(): boolean {
+    return Boolean(this.device);
+  }
+
+  // Devices
+
+  /** The server's list of devices: checked, pinned, and any change for someone already pinned reported. */
+  async setDevices(list: unknown): Promise<void> {
+    if (!this.device || !Array.isArray(list)) return;
+    const valid = list.filter((bundle): bundle is DeviceBundle => verifyBundle(bundle) && bundle.userId !== 0);
+    const result = await this.store.pin(this.server, valid);
+    const devices = new Map(valid.map((bundle) => [bundle.deviceId, bundle]));
+    devices.set(this.device.bundle.deviceId, this.device.bundle);
+    this.devices = devices;
+    for (const bundle of valid) this.known.set(bundle.deviceId, bundle);
+    const others = result.changedUsers.filter((id) => id !== this.me);
+    if (others.length) this.host.keysChanged(others);
+  }
+
+  setHistory(bundle: unknown): void {
+    const valid = bundle && verifyBundle(bundle) && bundle.userId === 0 ? bundle : null;
+    const was = Boolean(this.history);
+    this.history = valid;
+    if (was !== Boolean(valid)) this.host.historyChanged(Boolean(valid));
+  }
+
+  /** The bundle a commit or share may be signed by: a listed device, or the history device. */
+  private signer(deviceId: string, allowHistory: boolean): DeviceBundle | undefined {
+    if (allowHistory && this.history?.deviceId === deviceId) return this.history;
+    return this.devices.get(deviceId);
+  }
+
+  /** The pinned bundle of a device that sealed something, if it is `userId`'s. */
+  private async senderBundle(deviceId: string, userId: number): Promise<DeviceBundle | undefined> {
+    let found = this.known.get(deviceId);
+    if (!found) {
+      for (const bundle of await this.store.pinned(this.server, userId)) this.known.set(bundle.deviceId, bundle);
+      found = this.known.get(deviceId);
+    }
+    return found && found.userId === userId ? found : undefined;
+  }
+
+  /** The security code of a person's devices: their pinned devices, or this person's own as the server lists them. */
+  async securityCode(userId: number): Promise<string | null> {
+    if (!this.device) return null;
+    const bundles = userId === this.me
+      ? [...this.devices.values()].filter((bundle) => bundle.userId === this.me)
+      : await this.store.pinned(this.server, userId);
+    return bundles.length ? securityCode(bundles) : null;
+  }
+
+  // Text epochs
+
+  private textMap(channelId: string): Map<number, Bytes> {
+    let map = this.text.get(channelId);
+    if (!map) this.text.set(channelId, (map = new Map()));
+    return map;
+  }
+
+  private noteEpoch(channelId: string, epoch: number, createdAt?: number): void {
+    if (epoch > (this.latest.get(channelId) ?? 0)) this.latest.set(channelId, epoch);
+    if (createdAt === undefined) return;
+    let map = this.born.get(channelId);
+    if (!map) this.born.set(channelId, (map = new Map()));
+    // A share is made after its epoch began, so the earliest commit seen counts.
+    map.set(epoch, Math.min(map.get(epoch) ?? Infinity, createdAt));
+  }
+
+  private async secret(channelId: string, epoch: number): Promise<Bytes | null> {
+    const held = this.text.get(channelId)?.get(epoch);
+    if (held) return held;
+    if (!this.server) return null;
+    const stored = await this.store.loadEpochSecret(this.server, "text", channelId, epoch).catch(() => null);
+    if (stored) this.textMap(channelId).set(epoch, stored);
+    return stored;
+  }
+
+  private async hold(channelId: string, epoch: number, secret: Bytes, createdAt?: number): Promise<void> {
+    this.textMap(channelId).set(epoch, secret);
+    this.noteEpoch(channelId, epoch, createdAt);
+    await this.store.saveEpochSecret(this.server, "text", channelId, epoch, secret).catch(() => undefined);
+    for (const wake of this.waiters) wake();
+    this.host.textKeys(channelId);
+  }
+
+  private key(channelId: string, epoch: number, purpose: Purpose): Promise<CryptoKey | null> {
+    const id = `${channelId}\0${epoch}\0${purpose}`;
+    const cached = this.aesKeys.get(id);
+    if (cached) return cached;
+    return this.secret(channelId, epoch).then((secret) => {
+      if (!secret) return null;
+      const made = deriveAesKey(secret, purpose, channelId, epoch);
+      this.aesKeys.set(id, made);
+      return made;
+    });
+  }
+
+  /** Asks the server for the channel's text epochs this device holds, once per connection unless forced. */
+  sync(channelId: string, force = false): Promise<void> {
+    const known = this.synced.get(channelId);
+    if (known && !force) return known;
+    const generation = this.generation;
+    const run = (async () => {
+      this.fetchedAt.set(channelId, Date.now());
+      const reply = await this.host.request<{ latest: number; epochs: Commit[] }>("e2ee.keys", { channelId });
+      if (generation !== this.generation) return;
+      this.noteEpoch(channelId, Number(reply.latest) || 0);
+      for (const commit of reply.epochs ?? []) await this.acceptText(commit);
+    })();
+    this.synced.set(channelId, run);
+    run.catch(() => {
+      if (this.synced.get(channelId) === run) this.synced.delete(channelId);
+    });
+    return run;
+  }
+
+  /** Asks again for a channel's keys while something waits for one, at most every few seconds. */
+  private refetch(channelId: string): void {
+    if (Date.now() - (this.fetchedAt.get(channelId) ?? 0) < REFETCH_MS) return;
+    this.sync(channelId, true).catch(() => undefined);
+  }
+
+  /** A text commit (new epoch or share) delivered to this device: checked, opened and kept. */
+  private async acceptText(commit: Commit): Promise<boolean> {
+    if (!this.device || commit?.scope !== "text" || typeof commit.channelId !== "string") return false;
+    const sender = this.signer(commit.sender, true);
+    if (!sender || !(await verifyCommit(commit, sender))) return false;
+    this.noteEpoch(commit.channelId, commit.epoch, commit.createdAt);
+    if (await this.secret(commit.channelId, commit.epoch)) return true;
+    let secret: Bytes;
+    try {
+      secret = await openCommit(commit, this.device);
+    } catch {
+      return false;
+    }
+    await this.hold(commit.channelId, commit.epoch, secret, commit.createdAt);
+    return true;
+  }
+
+  private waitFor(ready: () => Promise<boolean>, ms: number): Promise<boolean> {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (value: boolean) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        this.waiters.delete(check);
+        resolve(value);
+      };
+      const check = () => void ready().then((ok) => { if (ok) finish(true); });
+      const timer = setTimeout(() => void ready().then(finish), ms);
+      this.waiters.add(check);
+      check();
+    });
+  }
+
+  /** Every device a new text epoch is for: everyone's who is not banned, and the history device. */
+  private textRecipients(): DeviceBundle[] {
+    return [...this.devices.values(), ...(this.history ? [this.history] : [])];
+  }
+
+  /**
+   * Starts text epoch `epoch` for `recipients`. If another device made that
+   * epoch first, its secret is dropped and the other one is waited for.
+   */
+  private newTextEpoch(channelId: string, epoch: number, recipients: DeviceBundle[]): Promise<void> {
+    const running = this.creating.get(channelId);
+    if (running) return running;
+    const run = (async () => {
+      const device = this.device;
+      if (!device) throw new VoiceError("disconnected", "You are not connected to the server.");
+      const secret = newEpochSecret();
+      const commit = await createCommit({ scope: "text", channelId, epoch, secret, sender: device, recipients });
+      let reply: Reply;
+      try {
+        reply = await this.host.request<Reply & Record<string, unknown>>("e2ee.commit", { commit });
+      } catch (failure) {
+        if (failure instanceof VoiceError && failure.code === "stale") {
+          await this.sync(channelId, true);
+          return;
+        }
+        throw failure;
+      }
+      if (reply.created) {
+        await this.hold(channelId, epoch, secret, commit.createdAt);
+      } else {
+        secret.fill(0);
+        this.noteEpoch(channelId, epoch);
+        // The winner's commit comes as an event; ask for it if it doesn't.
+        if (!(await this.waitFor(async () => Boolean(await this.secret(channelId, epoch)), 3_000))) await this.sync(channelId, true);
+      }
+    })();
+    this.creating.set(channelId, run);
+    void run.finally(() => {
+      if (this.creating.get(channelId) === run) this.creating.delete(channelId);
+    }).catch(() => undefined);
+    return run;
+  }
+
+  /** The text epoch to seal with now, making the channel's first or a newer one when needed. */
+  async sendingEpoch(channelId: string): Promise<number> {
+    await this.sync(channelId);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const latest = this.latest.get(channelId) ?? 0;
+      if (latest === 0) {
+        await this.newTextEpoch(channelId, 1, this.textRecipients());
+        continue;
+      }
+      if (await this.secret(channelId, latest)) {
+        const born = this.born.get(channelId)?.get(latest);
+        if (born !== undefined && Date.now() - born > ROTATE_MS && attempt === 0) {
+          // Rotation: a sender whose epoch is a day old starts the next one.
+          await this.newTextEpoch(channelId, latest + 1, this.textRecipients()).catch(() => undefined);
+          if (await this.secret(channelId, latest + 1)) return latest + 1;
+        }
+        return latest;
+      }
+      // Someone online may share the newest key; if nobody does, start a new epoch.
+      this.refetch(channelId);
+      if (await this.waitFor(async () => Boolean(await this.secret(channelId, latest)), SHARE_WAIT_MS)) return latest;
+      await this.newTextEpoch(channelId, latest + 1, this.textRecipients());
+    }
+    throw new VoiceError("no_key", "This channel's keys haven't reached you yet. Try again in a moment.");
+  }
+
+  /** e2ee.need: shares the epochs this device holds with a device that lacks them. */
+  async need(channelId: string, deviceId: string, epochs: number[]): Promise<void> {
+    const device = this.device;
+    const recipient = this.signer(deviceId, true);
+    if (!device || !recipient || !Array.isArray(epochs)) return;
+    for (const epoch of epochs) {
+      const secret = Number.isSafeInteger(epoch) ? await this.secret(channelId, epoch) : null;
+      if (!secret) continue;
+      const commit = await createShare({ scope: "text", channelId, epoch, secret, sender: device, recipient });
+      await this.host.request("e2ee.commit", { commit: { ...commit, share: true } }).catch(() => undefined);
+    }
+  }
+
+  /** e2ee.rekey: the server asks this device to start an epoch for `devices`. */
+  async rekey(scope: string, channelId: string, epoch: number, deviceIds: string[]): Promise<void> {
+    if (!this.device || !Array.isArray(deviceIds) || !Number.isSafeInteger(epoch)) return;
+    if (scope === "text") {
+      const recipients = deviceIds.map((id) => this.signer(id, true)).filter((bundle): bundle is DeviceBundle => Boolean(bundle));
+      if (recipients.length) await this.newTextEpoch(channelId, epoch, recipients);
+    } else if (scope === "voice") {
+      if (this.host.voiceChannel() !== channelId) return;
+      const recipients = deviceIds.map((id) => this.devices.get(id)).filter((bundle): bundle is DeviceBundle => Boolean(bundle));
+      if (!recipients.some((bundle) => bundle.deviceId === this.device!.bundle.deviceId)) recipients.push(this.device.bundle);
+      const secret = newEpochSecret();
+      const commit = await createCommit({ scope: "voice", channelId, epoch, secret, sender: this.device, recipients });
+      const reply = await this.host.request<Reply & Record<string, unknown>>("e2ee.commit", { commit }).catch(() => null);
+      if (reply?.created) await this.holdVoice(channelId, epoch, secret);
+    }
+  }
+
+  /** An e2ee.commit event: a text or voice key for this device. */
+  async commit(commit: Commit): Promise<void> {
+    if (commit?.scope === "text") {
+      await this.acceptText(commit);
+    } else if (commit?.scope === "voice" && this.device && this.host.voiceChannel() === commit.channelId) {
+      const sender = this.signer(commit.sender, false);
+      if (!sender || !(await verifyCommit(commit, sender))) return;
+      try {
+        await this.holdVoice(commit.channelId, commit.epoch, await openCommit(commit, this.device));
+      } catch {
+        // Not for this device, or altered: ignored.
+      }
+    }
+  }
+
+  // Voice
+
+  private async holdVoice(channelId: string, epoch: number, secret: Bytes): Promise<void> {
+    if (this.voice?.channelId !== channelId) this.voice = { channelId, epochs: new Map() };
+    this.voice.epochs.set(epoch, secret);
+    // Only the last few are kept: LiveKit holds 16 keys by index.
+    for (const old of this.voice.epochs.keys()) if (old <= epoch - 4) this.voice.epochs.delete(old);
+    const key = await deriveKey(secret, "voice", channelId, epoch);
+    if (this.host.voiceChannel() === channelId) this.host.voiceKey(channelId, epoch, key);
+  }
+
+  /** Forgets voice keys: they live only while this person is in the channel. */
+  forgetVoice(): void {
+    if (!this.voice) return;
+    for (const secret of this.voice.epochs.values()) secret.fill(0);
+    this.voice = null;
+  }
+
+  // Messages and files
+
+  /** Seals text (and its attachments' keys) for a channel. Pass `uid` to seal an edit. */
+  async seal(channelId: string, body: string, attachments: SealedAttachment[], uid?: string): Promise<Sealed> {
+    const device = this.device;
+    if (!device) throw new VoiceError("disconnected", "You are not connected to the server.");
+    const epoch = await this.sendingEpoch(channelId);
+    const textKey = await this.key(channelId, epoch, "text");
+    if (!textKey) throw new VoiceError("no_key", "This channel's keys haven't reached you yet. Try again in a moment.");
+    const { sealed } = await sealMessage({ channelId, epoch, authorUserId: this.me, device, textKey, body, attachments, uid });
+    return sealed;
+  }
+
+  /** Opens a message's sealed text. Cached by message and IV, so an edit opens afresh. */
+  async open(channelId: string, messageId: number, authorId: number, sealed: Sealed | null): Promise<OpenedText> {
+    if (!sealed) return { status: "plain" };
+    const id = `${messageId}\0${sealed.iv}`;
+    const cached = this.opened.get(id);
+    if (cached) return cached;
+    if (!Number.isSafeInteger(sealed.epoch) || sealed.epoch < 1) return { status: "failed" };
+    const textKey = await this.key(channelId, sealed.epoch, "text");
+    if (!textKey) {
+      this.refetch(channelId);
+      return { status: "waiting" };
+    }
+    let result: OpenedText;
+    try {
+      const message = await openMessage(sealed, { channelId, authorUserId: authorId, textKey, senderBundle: await this.senderBundle(sealed.device, authorId) });
+      const first = this.uids.get(message.uid);
+      if (first !== undefined && first !== messageId) {
+        // The same text shown again under another message: a replay.
+        result = { status: "failed" };
+      } else {
+        this.uids.set(message.uid, messageId);
+        result = { status: "ok", body: message.body, uid: message.uid, attachments: message.attachments, verified: message.signatureValid };
+      }
+    } catch {
+      result = { status: "failed" };
+    }
+    if (this.opened.size > OPENED_MAX) this.opened.clear();
+    this.opened.set(id, result);
+    return result;
+  }
+
+  /** Seals a channel file's record under the channel's newest files key. */
+  async sealFile(channelId: string, record: FileRecord): Promise<Sealed> {
+    const device = this.device;
+    if (!device) throw new VoiceError("disconnected", "You are not connected to the server.");
+    const epoch = await this.sendingEpoch(channelId);
+    const filesKey = await this.key(channelId, epoch, "files");
+    if (!filesKey) throw new VoiceError("no_key", "This channel's keys haven't reached you yet. Try again in a moment.");
+    return sealFileMeta({ channelId, epoch, device, filesKey, record });
+  }
+
+  async openFile(channelId: string, uploaderId: number, meta: Sealed | null): Promise<OpenedFile> {
+    if (!meta) return { status: "plain" };
+    if (!Number.isSafeInteger(meta.epoch) || meta.epoch < 1) return { status: "failed" };
+    await this.sync(channelId).catch(() => undefined);
+    const filesKey = await this.key(channelId, meta.epoch, "files");
+    if (!filesKey) {
+      this.refetch(channelId);
+      return { status: "waiting" };
+    }
+    try {
+      const record = await openFileMeta(meta, { channelId, filesKey, senderBundle: await this.senderBundle(meta.device, uploaderId) });
+      return { status: "ok", name: record.name, type: record.type, key: record.key, iv: record.iv, verified: record.signatureValid };
+    } catch {
+      return { status: "failed" };
+    }
+  }
+}

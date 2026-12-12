@@ -12,11 +12,11 @@ import type { ScreenShare } from "../../services/voice/media";
 import type { Channel, ChannelFile, ChannelKind, Member, MemberInfo, TextMessage } from "../../services/voice/types";
 import { ConnectDialog } from "./Connections";
 import {
-  AttachmentView, EmojiPicker, emojiMatches, Gallery, Lightbox, MessageTools, nameColor, PendingTray, qualityText, ReactionPicker, Reactions,
-  ReplyPreview, RichText, ServerLogPanel, Signal, signalLevel, TypingLine, unseen,
+  AttachmentView, EmojiPicker, emojiMatches, FAILED_TEXT, Gallery, Lightbox, MessageTools, nameColor, PendingTray, qualityText, ReactionPicker, Reactions,
+  ReplyPreview, RichText, ServerLogPanel, shownAttachments, Signal, signalLevel, textOf, TypingLine, unseen, WAITING_TEXT,
   type Pending,
 } from "./Chat";
-import type { Attachment } from "../../services/voice/types";
+import type { MediaItem } from "../../services/voice/types";
 
 const iso = (at: number) => new Date(at).toISOString();
 /** The drag type for a person being moved between channels. */
@@ -408,7 +408,7 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
                 {inside.length > 0 && (
                   <ul class="channel__members">
                     {inside.map((member) => (
-                      <MemberRow key={member.id} member={member} self={member.id === state.me?.id} draggable={mayMove || member.id === state.me?.id} speaking={mine && state.speaking.includes(member.id)} quality={state.quality[member.id]} onMenu={ui.memberMenu} />
+                      <MemberRow key={member.id} member={member} self={member.id === state.me?.id} draggable={mayMove || member.id === state.me?.id} speaking={mine && state.speaking.includes(member.id)} quality={state.quality[member.id]} keysChanged={state.keysChanged.includes(member.id)} onMenu={ui.memberMenu} />
                     ))}
                   </ul>
                 )}
@@ -419,7 +419,7 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
             <div class={`channel${dragOver === "outside" ? " is-drop" : ""}`} {...dropTarget("outside", null)}>
               <p class="channel__label overline">Not in a channel</p>
               <ul class="channel__members">
-                {outside.map((member) => <MemberRow key={member.id} member={member} self={member.id === state.me?.id} draggable={mayMove || member.id === state.me?.id} speaking={false} quality={state.quality[member.id]} onMenu={ui.memberMenu} />)}
+                {outside.map((member) => <MemberRow key={member.id} member={member} self={member.id === state.me?.id} draggable={mayMove || member.id === state.me?.id} speaking={false} quality={state.quality[member.id]} keysChanged={state.keysChanged.includes(member.id)} onMenu={ui.memberMenu} />)}
               </ul>
             </div>
           )}
@@ -503,8 +503,8 @@ export function VoiceMain({ ui }: { ui: VoiceUi }) {
   );
 }
 
-function MemberRow({ member, self, draggable, speaking, quality, onMenu }: { member: Member; self: boolean; draggable: boolean; speaking: boolean; quality?: VoiceState["quality"][number]; onMenu: (event: MouseEvent, member: Member) => void }) {
-  const status = [member.away && "away", member.serverMuted && "muted by an admin", member.deafened && "deafened", member.muted && !member.deafened && "muted", speaking && "talking"].filter(Boolean).join(", ");
+function MemberRow({ member, self, draggable, speaking, quality, keysChanged, onMenu }: { member: Member; self: boolean; draggable: boolean; speaking: boolean; quality?: VoiceState["quality"][number]; keysChanged: boolean; onMenu: (event: MouseEvent, member: Member) => void }) {
+  const status = [member.away && "away", member.serverMuted && "muted by an admin", member.deafened && "deafened", member.muted && !member.deafened && "muted", speaking && "talking", keysChanged && "security keys changed"].filter(Boolean).join(", ");
   return (
     <li>
       <button
@@ -527,6 +527,7 @@ function MemberRow({ member, self, draggable, speaking, quality, onMenu }: { mem
         {member.serverMuted && <span class="member__flag is-server"><OffIcon name="mic" size={14} /></span>}
         {!member.serverMuted && member.muted && <span class="member__flag"><OffIcon name="mic" size={14} /></span>}
         {member.deafened && <span class="member__flag"><Icon name="volume_off" size={14} /></span>}
+        {keysChanged && <span class="member__flag is-keys" title="Security keys changed. Check their security code in Client info."><Icon name="warning" size={14} /></span>}
         <Signal quality={quality} />
       </button>
     </li>
@@ -548,7 +549,7 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
   const [sending, setSending] = useState(false);
   const [pending, setPending] = useState<Pending[]>([]);
   const [picker, setPicker] = useState(false);
-  const [opened, setOpened] = useState<{ images: Attachment[]; index: number } | null>(null);
+  const [opened, setOpened] = useState<{ images: MediaItem[]; index: number } | null>(null);
   const [replying, setReplying] = useState<TextMessage | null>(null);
   /** The reaction picker, and the message and button it belongs to. */
   const [reacting, setReacting] = useState<{ message: TextMessage; anchor: HTMLElement } | null>(null);
@@ -654,11 +655,11 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
 
   async function send() {
     const body = draft.trim();
-    const attachmentIds = pending.flatMap((item) => (item.attachment ? [item.attachment.id] : []));
-    if ((!body && attachmentIds.length === 0) || sending || uploading) return;
+    const attachments = pending.flatMap((item) => (item.attachment ? [item.attachment] : []));
+    if ((!body && attachments.length === 0) || sending || uploading) return;
     setSending(true);
     try {
-      await voice.sendText(channel.id, body, attachmentIds, replying?.id ?? null);
+      await voice.sendText(channel.id, body, attachments, replying?.id ?? null);
       pinned.current = true;
       setDraft("");
       setReplying(null);
@@ -677,11 +678,13 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
     if (message.deleted) return;
     const own = message.author.id === state.me?.id;
     const anchor = event.currentTarget as HTMLElement;
+    const read = textOf(message.body, message.plain);
+    const readable = read.state === "ok" || read.state === "plain";
     const entries: MenuEntry[] = [
       { icon: "mood", label: "Add reaction", run: () => setReacting({ message, anchor }) },
       { icon: "reply", label: "Reply", run: () => startReply(message) },
-      own && { icon: "edit", label: "Edit", run: () => startEdit(message) },
-      message.body && { icon: "content_copy", label: "Copy text", run: () => void copyText(message.body) },
+      own && readable && { icon: "edit", label: "Edit", run: () => startEdit(message) },
+      read.body && { icon: "content_copy", label: "Copy text", run: () => void copyText(read.body) },
     ].filter(Boolean) as MenuEntry[];
     if (own || voice.can("message.moderate")) {
       entries.push("rule", { icon: "delete", label: "Delete", danger: true, run: () => remove(message, false) });
@@ -696,14 +699,17 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
   }
 
   function startEdit(message: TextMessage) {
+    const read = textOf(message.body, message.plain);
+    // Text that can't be read can't be edited: there is nothing to start from.
+    if (read.state !== "ok" && read.state !== "plain") return;
     setEditing(message);
-    setEditDraft(message.body);
+    setEditDraft(read.body);
   }
 
   async function saveEdit() {
     if (!editing) return;
     const body = editDraft.trim();
-    if (body === editing.body) return setEditing(null);
+    if (body === textOf(editing.body, editing.plain).body) return setEditing(null);
     // Emptied, a message with nothing else in it is deleted instead, as Discord asks.
     if (!body && editing.attachments.length === 0) {
       const message = editing;
@@ -711,7 +717,7 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
       return remove(message, false);
     }
     try {
-      await voice.editText(editing.id, body);
+      await voice.editText(editing, body);
       setEditing(null);
       field.current?.focus();
     } catch (failure) {
@@ -767,12 +773,12 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
       <div class="voice__channel-head">
         {voiced ? (
           <div class="voice__channel-title">
-            <strong><Icon name="volume_up" size={18} />{channel.name}</strong>
+            <strong><Icon name="volume_up" size={18} />{channel.name}<Sealing history={state.history} /></strong>
             <small>{channel.topic && `${channel.topic} · `}{channel.bitrate / 1000} kbps Opus{channel.screenshare && " · screen sharing up to 1080p"}</small>
           </div>
         ) : (
           <div class="voice__channel-title">
-            <strong><Icon name="tag" size={18} />{channel.name}</strong>
+            <strong><Icon name="tag" size={18} />{channel.name}<Sealing history={state.history} /></strong>
             {channel.topic && <small>{channel.topic}</small>}
           </div>
         )}
@@ -851,8 +857,10 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
           const own = message.author.id === state.me?.id;
           const mayDelete = own || voice.can("message.moderate");
           const isEditing = editing?.id === message.id;
-          const images = message.attachments.filter((item) => item.kind === "image");
-          const media = message.attachments.filter((item) => item.kind !== "image");
+          const shown = shownAttachments(message);
+          const images = shown.filter((item) => item.kind === "image");
+          const media = shown.filter((item) => item.kind !== "image");
+          const read = textOf(message.body, message.plain);
           // A reply to you stands out, as a mention does in Discord.
           const forMe = !own && message.replyTo?.author.id === state.me?.id && !message.replyTo?.deleted;
           const classes = ["line", grouped && "line--grouped", forMe && "is-for-me", flash === message.id && "is-flash", isEditing && "is-editing", reacting?.message.id === message.id && "is-active"].filter(Boolean).join(" ");
@@ -901,8 +909,20 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
                         </small>
                       </div>
                     )}
-                    {!message.deleted && !isEditing && message.body && (
-                      <p class="line__text"><RichText body={message.body} emojis={state.emojis} voice={voice} />{message.editedAt && <small class="line__edited" title={`Edited ${new Date(message.editedAt).toLocaleString()}`}> (edited)</small>}</p>
+                    {!message.deleted && !isEditing && (read.state === "waiting" || read.state === "failed") && (
+                      <p class="line__text line__text--sealed">{read.state === "waiting" ? WAITING_TEXT : FAILED_TEXT}</p>
+                    )}
+                    {!message.deleted && !isEditing && read.body && (
+                      <p class="line__text">
+                        <RichText body={read.body} emojis={state.emojis} voice={voice} />
+                        {message.editedAt && <small class="line__edited" title={`Edited ${new Date(message.editedAt).toLocaleString()}`}> (edited)</small>}
+                      </p>
+                    )}
+                    {!message.deleted && read.state === "plain" && (
+                      <small class="line__flag" title="Sent before this server encrypted messages">Not encrypted</small>
+                    )}
+                    {!message.deleted && read.state === "ok" && !read.verified && (
+                      <small class="line__flag is-warning" title="The message decrypted, but its signature didn't match a known device of its author"><Icon name="warning" size={14} />Sender couldn't be verified</small>
                     )}
                     {!message.deleted && images.length > 0 && <Gallery images={images} voice={voice} onOpen={(index) => setOpened({ images, index })} />}
                     {!message.deleted && media.length > 0 && (
@@ -1022,7 +1042,10 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
                 setReplying(null);
               } else if (event.key === "ArrowUp" && !draft) {
                 // As in Discord: up in an empty box edits your last message.
-                const last = [...(text?.messages ?? [])].reverse().find((item) => item.author.id === state.me?.id && !item.deleted);
+                const last = [...(text?.messages ?? [])].reverse().find((item) => {
+                  const read = textOf(item.body, item.plain).state;
+                  return item.author.id === state.me?.id && !item.deleted && (read === "ok" || read === "plain");
+                });
                 if (last) {
                   event.preventDefault();
                   startEdit(last);
@@ -1055,11 +1078,27 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
 }
 
 function VoiceStatus({ state }: { state: VoiceState }) {
-  const label = { off: "Not connected", connecting: "Connecting voice", on: "Voice connected", reconnecting: "Reconnecting voice", failed: "Voice failed" }[state.media];
+  // Connected but without its key yet, nothing is sent: the voice is being secured.
+  const securing = state.media === "on" && !state.voiceSecured;
+  const label = securing ? "Securing voice…" : { off: "Not connected", connecting: "Connecting voice", on: "Voice connected", reconnecting: "Reconnecting voice", failed: "Voice failed" }[state.media];
   return (
-    <span class={`voice-status voice-status--${state.media}`} role="status" title={state.mediaError || undefined}>
+    <span class={`voice-status voice-status--${securing ? "connecting" : state.media}`} role="status" title={state.mediaError || undefined}>
       {label}
     </span>
+  );
+}
+
+/** The lock beside a channel's name, and the history notice when the operator can read text history. */
+function Sealing({ history }: { history: boolean }) {
+  return (
+    <>
+      <span class="vseal" role="img" aria-label="End-to-end encrypted" title="End-to-end encrypted"><Icon name="lock" size={15} /></span>
+      {history && (
+        <span class="vseal vseal--history" role="img" aria-label="History on this server can be read by its operator" title="History on this server can be read by its operator. Its operator lets newcomers read text history straight away, so the server holds a key to it.">
+          <Icon name="visibility" size={15} />
+        </span>
+      )}
+    </>
   );
 }
 
@@ -1297,11 +1336,48 @@ function ClientInfoDialog({ voice, state, member, onClose }: { voice: VoiceClien
           ))}
         </dl>
       )}
+      <SecurityCode voice={voice} state={state} member={member} />
     </Dialog>
   );
 }
 
-const DOWNLOAD_FRAME = "voice-download";
+/**
+ * A person's security code: a digest of their devices' public keys, which two
+ * people compare to know nobody slipped a device in between them.
+ */
+function SecurityCode({ voice, state, member }: { voice: VoiceClient; state: VoiceState; member: Member }) {
+  const self = member.id === state.me?.id;
+  const [code, setCode] = useState<string | null | undefined>(undefined);
+  const changed = state.keysChanged.includes(member.id);
+  useEffect(() => {
+    let current = true;
+    voice.securityCode(member.id).then((made) => { if (current) setCode(made); }, () => { if (current) setCode(null); });
+    return () => { current = false; };
+  }, [member.id, state.keysChanged.length]);
+  // Looking here is how the change is checked.
+  useEffect(() => () => voice.acknowledgeKeys(member.id), [member.id]);
+  const groups = code ? code.split(" ") : [];
+  return (
+    <section class="vcode" aria-label={self ? "Your security code" : `${member.username}'s security code`}>
+      <h3 class="vcode__title"><Icon name="lock" size={16} />{self ? "Your security code" : "Security code"}</h3>
+      {changed && (
+        <div class="alert vcode__changed" role="alert"><Icon name="warning" size={16} />{member.username}'s security keys changed since you last saw them.</div>
+      )}
+      {code === undefined && <Spinner label="Working out the security code" />}
+      {code === null && <p class="muted">No security keys yet: {self ? "this device hasn't registered" : `${member.username} hasn't connected with encryption`}.</p>}
+      {code && (
+        <p class="vcode__digits" aria-label={code}>
+          {groups.map((group, index) => <span key={index}>{group}</span>)}
+        </p>
+      )}
+      <small class="vcode__hint">
+        {self
+          ? "Others see this code for you in your Client info. If theirs matches, your conversations are end-to-end encrypted."
+          : `Compare this with what ${member.username} sees as their own code in their Client info. If it matches, your conversation is end-to-end encrypted.`}
+      </small>
+    </section>
+  );
+}
 
 interface Upload {
   key: number;
@@ -1335,7 +1411,7 @@ function FilesDialog({ voice, state, channelId, onConfirm, onClose }: {
       (failure) => { if (current) setError(errorMessage(failure)); },
     );
     return () => { current = false; };
-  }, [channelId, changed]);
+  }, [channelId, changed, state.keysTick]);
   // The channel was deleted while its files were open.
   useEffect(() => {
     if (!channel) onClose();
@@ -1386,8 +1462,6 @@ function FilesDialog({ voice, state, channelId, onConfirm, onClose }: {
         }}
       >
         <input ref={picker} type="file" multiple hidden aria-label="Choose files to upload" onChange={(event) => { send(event.currentTarget.files); event.currentTarget.value = ""; }} />
-        {/* Downloads load here, never in the app's own window: leaving the page would drop the voice connection. Nothing in it may run. */}
-        <iframe name={DOWNLOAD_FRAME} title="Downloads" sandbox="allow-downloads" hidden />
         {error && <div class="alert alert--danger" role="alert">{error}</div>}
         {!files && !error && <Spinner label="Loading files" />}
         {uploads.map((upload) => (
@@ -1406,26 +1480,37 @@ function FilesDialog({ voice, state, channelId, onConfirm, onClose }: {
         )}
         {files && files.length > 0 && (
           <ul class="vfiles__list" aria-label="Files">
-            {files.map((file) => (
-              <li class="vfile" key={file.id}>
-                <Icon name="description" />
-                <span class="vfile__text">
-                  <strong title={file.name}>{file.name}</strong>
-                  <small>{bytes(file.size)} · {file.uploader.username} · {dayLabel(iso(file.createdAt))} {clockTime(iso(file.createdAt))}</small>
-                </span>
-                <a class="icon-button icon-button--md" href={voice.fileUrl(file)} target={DOWNLOAD_FRAME} aria-label={`Download ${file.name}`} title="Download">
-                  <Icon name="download" />
-                </a>
-                {mayDelete(file) && (
-                  <IconButton
-                    icon="delete"
-                    label={`Delete ${file.name}`}
-                    size="md"
-                    onClick={() => onConfirm({ title: "Delete file", body: `Delete ${file.name} for everyone on the server?`, label: "Delete", run: () => voice.deleteFile(file.id) })}
-                  />
-                )}
-              </li>
-            ))}
+            {files.map((file) => {
+              const opened = file.opened;
+              const readable = opened?.status === "ok" || opened?.status === "plain";
+              const name = opened?.status === "ok" ? opened.name : opened?.status === "plain" ? file.name
+                : opened?.status === "waiting" ? WAITING_TEXT : "This file can't be decrypted";
+              const size = file.meta ? Math.max(0, file.size - 16) : file.size;
+              return (
+                <li class={`vfile${readable ? "" : " is-sealed"}`} key={file.id}>
+                  <Icon name={readable ? "description" : "lock"} />
+                  <span class="vfile__text">
+                    <strong title={name}>{name}</strong>
+                    <small>
+                      {bytes(size)} · {file.uploader.username} · {dayLabel(iso(file.createdAt))} {clockTime(iso(file.createdAt))}
+                      {opened?.status === "plain" && <span class="line__flag">Not encrypted</span>}
+                      {opened?.status === "ok" && !opened.verified && <span class="line__flag is-warning"><Icon name="warning" size={14} />Uploader couldn't be verified</span>}
+                    </small>
+                  </span>
+                  {readable && (
+                    <IconButton icon="download" label={`Download ${name}`} size="md" onClick={() => act(`Couldn't download ${name}`, voice.saveFile(file))} />
+                  )}
+                  {mayDelete(file) && (
+                    <IconButton
+                      icon="delete"
+                      label={`Delete ${readable ? name : "this file"}`}
+                      size="md"
+                      onClick={() => onConfirm({ title: "Delete file", body: `Delete ${readable ? name : "this file"} for everyone on the server?`, label: "Delete", run: () => voice.deleteFile(file.id) })}
+                    />
+                  )}
+                </li>
+              );
+            })}
           </ul>
         )}
       </div>

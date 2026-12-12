@@ -8,15 +8,16 @@
 // tunnel and its certificate prompt are not covered here (see
 // src-tauri/src/tunnel.rs and its tests).
 
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { createServer } from "node:net";
 import { crc32, deflateSync } from "node:zlib";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { expect, request as httpClient, test, type Browser, type Page } from "@playwright/test";
+import { expect, request as httpClient, test, type Browser, type BrowserContext, type Page } from "@playwright/test";
 
 const serverDir = resolve(process.env.INVID_VOICE_SERVER_DIR ?? join(import.meta.dirname, "..", "..", "..", "invid-voice-server"));
 const available = existsSync(join(serverDir, "src", "main.ts")) && existsSync(join(serverDir, "bin", "livekit-server"));
@@ -118,11 +119,28 @@ test.afterAll(async () => {
   if (dataDir) rmSync(dataDir, { recursive: true, force: true });
 });
 
+/**
+ * Each person's browser profile, kept across tests as an install keeps its
+ * encryption keys (in IndexedDB) between runs of the app.
+ */
+const profiles = new Map<number, BrowserContext>();
+
 /** The app, signed in as `user` through a remembered session, on a mocked Invid.au. */
 async function openApp(browser: Browser, user: typeof ana): Promise<Page> {
-  const context = await browser.newContext();
+  let context = profiles.get(user.id);
+  if (!context) {
+    const made = await browser.newContext();
+    made.on("close", () => { if (profiles.get(user.id) === made) profiles.delete(user.id); });
+    profiles.set(user.id, (context = made));
+  }
+  for (const open of context.pages()) await open.close();
   const page = await context.newPage();
   await page.addInitScript((account) => {
+    // Settings and saved servers start afresh in each test; the device's keys stay.
+    if (!sessionStorage.getItem("e2e.started")) {
+      sessionStorage.setItem("e2e.started", "1");
+      localStorage.clear();
+    }
     localStorage.setItem("invid.session", JSON.stringify({ refreshToken: "refresh", user: account }));
     // Chromium's fake microphone beeps steadily, which noise suppression and
     // automatic gain learn to fade out as background noise. Off, the beep
@@ -155,6 +173,16 @@ async function openApp(browser: Browser, user: typeof ana): Promise<Page> {
   await page.goto("/");
   await expect(page.getByRole("button", { name: "Connections" })).toBeVisible();
   return page;
+}
+
+/** Forgets a person's encryption keys, as a new install of the app would start without them. */
+async function newDevice(page: Page) {
+  await page.evaluate(() => new Promise<void>((resolve, reject) => {
+    const removing = indexedDB.deleteDatabase("invid-e2ee");
+    removing.onsuccess = () => resolve();
+    removing.onerror = () => reject(removing.error);
+    removing.onblocked = () => reject(new Error("The key store is still open"));
+  }));
 }
 
 /** Voice mode, then a new server by address. */
@@ -316,7 +344,7 @@ test("two people connect, hear each other, chat, share a screen and an admin mod
   await expect(anaFiles.getByRole("button", { name: "Delete tuesday demo.txt" })).toHaveCount(0);
   const [download] = await Promise.all([
     anaPage.waitForEvent("download"),
-    anaFiles.getByRole("link", { name: "Download tuesday demo.txt" }).click(),
+    anaFiles.getByRole("button", { name: "Download tuesday demo.txt" }).click(),
   ]);
   expect(download.suggestedFilename()).toBe("tuesday demo.txt");
   expect(readFileSync(await download.path(), "utf8")).toBe("round 14 onwards\n".repeat(500));
@@ -741,8 +769,8 @@ test("chat: custom emoji from the panel, shortcuts, uploads, typing, away, the s
   }
 
   await operator.dispose();
-  await anaPage.context().close();
-  await benPage.context().close();
+  await anaPage.close();
+  await benPage.close();
 });
 
 test("chat: reactions, replies, editing and deleting, a gallery of images, and the server log panel", async ({ browser }) => {
@@ -905,8 +933,8 @@ test("chat: reactions, replies, editing and deleting, a gallery of images, and t
   await panel.getByRole("button", { name: "Unmute" }).click();
   await expect(panel.getByRole("status")).toHaveCount(0);
 
-  await anaPage.context().close();
-  await benPage.context().close();
+  await anaPage.close();
+  await benPage.close();
 });
 
 test("text channels: listed on their own, chat only, nobody joins or is dragged in, and unread shows", async ({ browser }) => {
@@ -1003,6 +1031,159 @@ test("text channels: listed on their own, chat only, nobody joins or is dragged 
   expect(listed.find((channel) => channel.name === "Lobby")?.kind).toBe("voice");
   await operator.dispose();
 
-  await anaPage.context().close();
-  await benPage.context().close();
+  await anaPage.close();
+  await benPage.close();
+});
+
+/** Every file under a folder, for looking through what the server keeps. */
+function filesUnder(folder: string): string[] {
+  return readdirSync(folder, { withFileTypes: true, recursive: true }).filter((entry) => entry.isFile()).map((entry) => join(entry.parentPath, entry.name));
+}
+
+/** The server's database, read beside the running server. */
+function serverDb<T>(read: (db: DatabaseSync) => T): T {
+  const db = new DatabaseSync(join(dataDir, "voice.db"), { readOnly: true });
+  try {
+    return read(db);
+  } finally {
+    db.close();
+  }
+}
+
+test("end-to-end encryption: nothing readable at rest, security codes, encrypted voice, a newcomer waiting for keys, and the history device", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const anaPage = await openApp(browser, ana);
+  const benPage = await openApp(browser, ben);
+  await connect(anaPage);
+  await connect(benPage);
+  const anaBox = anaPage.getByRole("textbox", { name: "Message Lobby" });
+  const anaChat = anaPage.getByRole("log", { name: "Lobby text chat" });
+  const benChat = () => benPage.getByRole("log", { name: "Lobby text chat" });
+  const line = (chat: ReturnType<typeof benChat>, text: string) => chat.locator(".line").filter({ has: chat.page().locator(".line__text", { hasText: text }) }).last();
+
+  // Voice is encrypted in a worker, and still heard both ways.
+  for (const page of [anaPage, benPage]) {
+    await expect(page.getByRole("status").filter({ hasText: "Voice connected" })).toBeVisible({ timeout: 20_000 });
+    expect(page.workers().some((worker) => worker.url().includes("e2ee.worker"))).toBe(true);
+  }
+  // (Ben is still muted by an admin from the first test, which heard both ways.)
+  await talks(benPage, "ana", 20_000);
+
+  // The channel header says so.
+  await expect(anaPage.locator(".voice__channel-head").getByRole("img", { name: "End-to-end encrypted" })).toBeVisible();
+  await expect(anaPage.getByRole("img", { name: "History on this server can be read by its operator" })).toHaveCount(0);
+
+  // Text and a picture reach Ben, while the server only ever holds ciphertext.
+  const secretPicture = png(64, 48, (x, y) => [x * 3, y * 5, 200, 255]);
+  await anaPage.getByLabel("Choose images, videos or sounds").setInputFiles({ name: "secret plan.png", mimeType: "image/png", buffer: secretPicture });
+  await expect(anaPage.getByRole("list", { name: "Attachments" }).locator("li.is-ready")).toHaveCount(1);
+  await anaBox.fill("secret words");
+  await anaBox.press("Enter");
+  const secret = line(benChat(), "secret words");
+  await expect(secret).toBeVisible();
+  await expect.poll(() => secret.getByRole("img", { name: "secret plan.png" }).evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(64);
+  expect(await secret.getByRole("img", { name: "secret plan.png" }).getAttribute("src")).toMatch(/^blob:/);
+  await expect(secret.locator(".line__flag")).toHaveCount(0);
+  const rows = serverDb((db) => db.prepare("SELECT * FROM messages").all() as Record<string, unknown>[]);
+  expect(rows.length).toBeGreaterThan(0);
+  expect(JSON.stringify(rows)).not.toContain("secret words");
+  const newest = rows.at(-1)!;
+  expect(newest.body).toBe("");
+  expect(JSON.parse(String(newest.sealed))).toMatchObject({ epoch: expect.any(Number), iv: expect.any(String), ct: expect.any(String) });
+  for (const file of filesUnder(dataDir)) {
+    const content = readFileSync(file);
+    expect(content.includes("secret words"), file).toBe(false);
+    expect(content.includes(secretPicture.subarray(-64)), file).toBe(false);
+  }
+  // Channel files too: the server keeps a placeholder name and ciphertext.
+  await anaPage.getByRole("button", { name: "Files in Lobby" }).click();
+  const files = anaPage.getByRole("dialog", { name: "Files in Lobby" });
+  await files.getByLabel("Choose files to upload").setInputFiles({ name: "battle plan.txt", mimeType: "text/plain", buffer: Buffer.from("flank left at 9") });
+  await expect(files.getByRole("list", { name: "Files" })).toContainText("battle plan.txt");
+  expect(JSON.stringify(serverDb((db) => db.prepare("SELECT * FROM files").all()))).not.toContain("battle plan");
+  for (const file of filesUnder(dataDir)) expect(readFileSync(file).includes("flank left"), file).toBe(false);
+  await files.getByRole("button", { name: "Close", exact: true }).last().click();
+
+  // Security codes: what Ana sees for Ben is what Ben sees for himself.
+  await person(anaPage, "ben").click({ button: "right" });
+  await anaPage.getByRole("menuitem", { name: "Client info" }).click();
+  const benAsSeen = anaPage.getByRole("region", { name: "ben's security code" });
+  await expect(benAsSeen.locator(".vcode__digits")).toHaveText(/^(\d{5}){12}$/);
+  await expect(benAsSeen).toContainText("Compare this with what ben sees as their own code");
+  await shot(anaPage, "46-voice-security-code");
+  const seenByAna = await benAsSeen.locator(".vcode__digits").getAttribute("aria-label");
+  await anaPage.keyboard.press("Escape");
+  await person(benPage, "ben").click({ button: "right" });
+  await benPage.getByRole("menuitem", { name: "Client info" }).click();
+  const own = benPage.getByRole("region", { name: "Your security code" });
+  await expect(own.locator(".vcode__digits")).toHaveText(/^(\d{5}){12}$/);
+  expect(await own.locator(".vcode__digits").getAttribute("aria-label")).toBe(seenByAna);
+  await benPage.keyboard.press("Escape");
+
+  // A newcomer: Ben comes back on a new install while Ana is away. Nobody
+  // online holds the keys, so the history waits; it opens once Ana is back.
+  await benPage.getByRole("button", { name: "Disconnect from the server" }).click();
+  await anaBox.fill("while you were out");
+  await anaBox.press("Enter");
+  await expect(line(anaChat, "while you were out")).toBeVisible();
+  await anaPage.getByRole("button", { name: "Disconnect from the server" }).click();
+  await benPage.close();
+  const newBen = await openApp(browser, ben);
+  await newDevice(newBen);
+  await connect(newBen);
+  const newBenChat = newBen.getByRole("log", { name: "Lobby text chat" });
+  await expect(newBenChat.locator(".line__text--sealed", { hasText: "Waiting for a member to share the keys" }).first()).toBeVisible();
+  await expect(newBenChat).not.toContainText("while you were out");
+  await shot(newBen, "47-voice-waiting-for-keys");
+  await anaPage.getByRole("region", { name: "Friday Night Squad" }).getByRole("button", { name: "Connect" }).click();
+  // Ana's app sees Ben's new keys and says so, in the log and beside his name.
+  await expect(person(anaPage, "ben")).toHaveAttribute("aria-label", /security keys changed/, { timeout: 20_000 });
+  await anaPage.getByRole("button", { name: /^Show the server log/ }).click();
+  await expect(anaPage.getByRole("complementary", { name: "Server log" })).toContainText("ben's security keys changed. Check their security code.");
+  await shot(anaPage, "48-voice-keys-changed");
+  await expect(line(newBenChat, "while you were out")).toBeVisible({ timeout: 60_000 });
+  await expect(line(newBenChat, "secret words")).toBeVisible();
+  await shot(newBen, "49-voice-keys-shared");
+  // Looking at his client info is how Ana checks; the mark goes.
+  await person(anaPage, "ben").click({ button: "right" });
+  await anaPage.getByRole("menuitem", { name: "Client info" }).click();
+  await expect(anaPage.getByRole("region", { name: "ben's security code" }).getByRole("alert")).toContainText("security keys changed");
+  await anaPage.keyboard.press("Escape");
+  await expect(person(anaPage, "ben")).not.toHaveAttribute("aria-label", /security keys changed/);
+
+  // The operator lets newcomers read history straight away: the server gets
+  // a history device, which everyone's apps share their keys with, and the
+  // header says the operator could read text history.
+  const operator = await httpClient.newContext({ baseURL: panel });
+  expect((await operator.post("/api/login", { data: { password: "panel-password-1" } })).ok()).toBe(true);
+  expect((await operator.put("/api/settings", { data: { historyEscrow: true } })).ok()).toBe(true);
+  const notice = anaPage.locator(".voice__channel-head").getByRole("img", { name: "History on this server can be read by its operator" });
+  await expect(notice).toBeVisible();
+  await expect(newBen.locator(".voice__channel-head").getByRole("img", { name: "History on this server can be read by its operator" })).toBeVisible();
+  await shot(anaPage, "50-voice-history-notice");
+  // Once the history device holds every epoch, Ana leaves.
+  const shared = () => serverDb((db) => {
+    const epochs = (db.prepare("SELECT COUNT(*) AS n FROM text_epochs").get() as { n: number }).n;
+    const held = (db.prepare("SELECT COUNT(*) AS n FROM epoch_wraps WHERE device_id NOT IN (SELECT device_id FROM devices)").get() as { n: number }).n;
+    return epochs > 0 && held === epochs;
+  });
+  await expect.poll(shared, { timeout: 20_000 }).toBe(true);
+  await anaPage.getByRole("button", { name: "Disconnect from the server" }).click();
+  // Ben on yet another install reads the history with nobody else online.
+  await newBen.close();
+  const thirdBen = await openApp(browser, ben);
+  await newDevice(thirdBen);
+  await connect(thirdBen);
+  const thirdChat = thirdBen.getByRole("log", { name: "Lobby text chat" });
+  await expect(line(thirdChat, "secret words")).toBeVisible({ timeout: 20_000 });
+  await expect(line(thirdChat, "while you were out")).toBeVisible();
+  await expect(thirdChat.locator(".line__text--sealed")).toHaveCount(0);
+  await shot(thirdBen, "51-voice-history-device");
+
+  // Turned off, the notice goes.
+  expect((await operator.put("/api/settings", { data: { historyEscrow: false } })).ok()).toBe(true);
+  await expect(thirdBen.locator(".voice__channel-head").getByRole("img", { name: "History on this server can be read by its operator" })).toHaveCount(0);
+  await operator.dispose();
+  await anaPage.close();
+  await thirdBen.close();
 });

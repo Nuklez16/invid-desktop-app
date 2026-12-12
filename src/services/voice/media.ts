@@ -4,8 +4,12 @@
 //
 // livekit-client is loaded when a channel is first joined, so the messaging
 // screens do not carry it.
+//
+// Media is end-to-end encrypted with LiveKit's frame encryption (AES-256-GCM
+// in a worker). The keys come from the channel's voice epochs
+// (services/voice/keys.ts); the microphone stays closed until the first one.
 
-import type { LocalAudioTrack, LocalTrack, LocalTrackPublication, RemoteParticipant, RemoteTrack, RemoteTrackPublication, Room } from "livekit-client";
+import type { BaseKeyProvider, LocalAudioTrack, LocalTrack, LocalTrackPublication, RemoteParticipant, RemoteTrack, RemoteTrackPublication, Room } from "livekit-client";
 import { loadVoicePrefs, type VoicePrefs } from "./bookmarks";
 import { Gate } from "./gate";
 import { decibels, Levels, THRESHOLD, type Voices } from "./levels";
@@ -34,6 +38,29 @@ export interface MediaCounters {
 
 export type MediaStatus = "off" | "connecting" | "on" | "reconnecting" | "failed";
 
+/** Why a channel can't be joined here. */
+export const NO_VOICE_ENCRYPTION = "Your system can't encrypt voice, so it can't join.";
+
+/** LiveKit's key provider, given the channel's voice keys by epoch. */
+interface VoiceKeyProvider extends BaseKeyProvider {
+  use(key: Uint8Array, index: number): Promise<void>;
+}
+
+function voiceKeyProvider(Base: typeof BaseKeyProvider): VoiceKeyProvider {
+  return new (class extends Base {
+    constructor() {
+      // One key for everyone in the channel, never ratcheted: a new epoch replaces it.
+      super({ sharedKey: true, ratchetWindowSize: 0, failureTolerance: -1, keySize: 256 });
+    }
+
+    async use(key: Uint8Array, index: number): Promise<void> {
+      // LiveKit derives its AES-256-GCM frame key from this with HKDF.
+      const material = await crypto.subtle.importKey("raw", key as Uint8Array<ArrayBuffer>, "HKDF", false, ["deriveBits", "deriveKey"]);
+      this.onSetEncryptionKey(material, undefined, index);
+    }
+  })();
+}
+
 /** Someone's screen in the channel. Attach it to a <video> to watch. */
 export interface ScreenShare {
   userId: number;
@@ -59,6 +86,8 @@ export interface MediaEvents {
   sharing(on: boolean): void;
   /** The microphone could not be opened; the person is left muted. */
   micUnavailable(reason: string): void;
+  /** Whether a voice key is in place, so media is encrypted and the microphone may open. */
+  secured(on: boolean): void;
 }
 
 export interface JoinOptions {
@@ -104,6 +133,10 @@ export class Media {
   private mayTalk = true;
   /** Bumped on every join and leave; a slow join that lost the race stops. */
   private generation = 0;
+  private keyProvider?: VoiceKeyProvider;
+  /** The newest voice key, kept until the key provider exists. */
+  private pendingKey?: { key: Uint8Array; index: number };
+  private secured = false;
 
   private readonly levels = new Levels();
   /** What the microphone is to be encoded at, in bits a second. */
@@ -111,6 +144,30 @@ export class Media {
 
   constructor(private readonly events: MediaEvents) {}
 
+  /** Whether this system can encrypt voice frames (insertable streams or RTCRtpScriptTransform). */
+  async canEncrypt(): Promise<boolean> {
+    try {
+      const { isE2EESupported } = await import("livekit-client");
+      return isE2EESupported();
+    } catch {
+      return false;
+    }
+  }
+
+  /** Uses a voice epoch's key from now on, for sending and to read frames marked with its index. */
+  async setKey(key: Uint8Array, index: number): Promise<void> {
+    const provider = this.keyProvider;
+    if (!provider) {
+      this.pendingKey = { key, index };
+      return;
+    }
+    await provider.use(key, index);
+    if (!this.secured && this.keyProvider === provider) {
+      this.secured = true;
+      this.events.secured(true);
+      await this.applyMicrophone();
+    }
+  }
   async join(options: JoinOptions): Promise<void> {
     await this.leave();
     const generation = ++this.generation;
@@ -122,9 +179,16 @@ export class Media {
     this.bitrate = options.bitrate;
 
     try {
-      const { Room, RoomEvent, Track } = await import("livekit-client");
+      const { Room, RoomEvent, Track, BaseKeyProvider, isE2EESupported } = await import("livekit-client");
       if (generation !== this.generation) return;
+      // There is no unencrypted voice: without frame encryption, no joining.
+      if (!isE2EESupported()) throw new Error(NO_VOICE_ENCRYPTION);
+      const { default: E2eeWorker } = await import("livekit-client/e2ee-worker?worker");
+      if (generation !== this.generation) return;
+      const keyProvider = voiceKeyProvider(BaseKeyProvider);
+      this.keyProvider = keyProvider;
       const room = new Room({
+        encryption: { keyProvider, worker: new E2eeWorker() },
         adaptiveStream: true,
         dynacast: true,
         audioCaptureDefaults: this.captureOptions(prefs),
@@ -199,6 +263,10 @@ export class Media {
           this.events.status("off");
         });
 
+      await room.setE2EEEnabled(true);
+      const pending = this.pendingKey;
+      this.pendingKey = undefined;
+      if (pending) await this.setKey(pending.key, pending.index);
       await room.connect(options.url, options.token);
       if (generation !== this.generation) {
         void room.disconnect();
@@ -369,7 +437,8 @@ export class Media {
   private async applyMicrophone(): Promise<void> {
     const room = this.room;
     if (!room) return;
-    const open = !this.muted && !this.deafened && this.mayTalk;
+    // Nothing is sent before there is a key to encrypt it with.
+    const open = this.secured && !this.muted && !this.deafened && this.mayTalk;
     try {
       await room.localParticipant.setMicrophoneEnabled(open);
     } catch (failure) {
@@ -503,6 +572,12 @@ export class Media {
     this.pttHeld = false;
     this.pushMuted = false;
     this.room = undefined;
+    this.keyProvider = undefined;
+    this.pendingKey = undefined;
+    if (this.secured) {
+      this.secured = false;
+      this.events.secured(false);
+    }
     this.events.speaking([]);
     this.events.shares([]);
     this.events.sharing(false);

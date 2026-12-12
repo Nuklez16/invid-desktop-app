@@ -8,7 +8,9 @@ import type { Session } from "../api/auth";
 import { addressOf, loadBookmarks, loadVoicePrefs, onVoicePrefs, saveBookmark, saveVoicePrefs, type Bookmark, type VoicePrefs } from "./bookmarks";
 import { Hotkeys } from "./hotkeys";
 import { playSound } from "./sounds";
-import { Media, type MediaCounters, type MediaStatus, type ScreenShare } from "./media";
+import { b64, decryptFile, encryptFile, utf8, type Commit } from "./e2ee";
+import { KeyManager } from "./keys";
+import { Media, NO_VOICE_ENCRYPTION, type MediaCounters, type MediaStatus, type ScreenShare } from "./media";
 import { openTunnel, type Tunnel } from "./tunnel";
 import {
   PasswordNeeded,
@@ -23,6 +25,10 @@ import {
   type Me,
   type Member,
   type MemberInfo,
+  type MediaItem,
+  type OpenedText,
+  type Reply,
+  type SealedAttachment,
   type ServerInfo,
   type TextMessage,
   type VoiceService,
@@ -32,6 +38,8 @@ const REQUEST_TIMEOUT_MS = 10_000;
 const RETRY_MS = [2_000, 5_000, 10_000, 30_000];
 /** How often this app tells the server its media figures, for client info. */
 const STATS_EVERY_MS = 1_000;
+/** How often keys are asked for again while messages on screen wait for them. */
+const KEYS_RETRY_MS = 15_000;
 /** How often talking is reported as activity, at most. */
 const ACTIVITY_EVERY_MS = 10_000;
 
@@ -85,6 +93,14 @@ export interface VoiceState {
   attachmentLimits: Record<Attachment["kind"], number>;
   /** What happened on the server, newest last, as TeamSpeak's server log shows it. */
   log: LogEntry[];
+  /** Whether the server's operator keeps a history device, which can read text history. */
+  history: boolean;
+  /** People whose security keys changed since this person last looked at their client info. */
+  keysChanged: number[];
+  /** Bumped when text keys arrive, so anything waiting for one opens again. */
+  keysTick: number;
+  /** Whether voice in the channel has its key yet; until then nothing is sent. */
+  voiceSecured: boolean;
 }
 
 /** What a server log entry is about, for filtering. */
@@ -141,7 +157,39 @@ const IDLE: VoiceState = {
   emojis: [],
   attachmentLimits: { image: 0, video: 0, audio: 0 },
   log: [],
+  history: false,
+  keysChanged: [],
+  keysTick: 0,
+  voiceSecured: false,
 };
+
+/** Bytes an encrypted file has beyond the file itself: AES-GCM's tag. */
+const TAG_BYTES = 16;
+/** Decrypted attachments kept as blob: URLs, beyond those on screen. */
+const BLOBS_KEPT = 48;
+
+/** Whether a file's first bytes are what its type says, before it is encrypted and nobody can check. */
+function looksLike(type: string, bytes: Uint8Array): boolean {
+  const at = (expected: number[], offset = 0) => expected.every((value, index) => bytes[offset + index] === value);
+  const text = (expected: string, offset = 0) => at([...expected].map((char) => char.charCodeAt(0)), offset);
+  switch (type) {
+    case "image/png": return at([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    case "image/jpeg": return at([0xff, 0xd8, 0xff]);
+    case "image/gif": return text("GIF87a") || text("GIF89a");
+    case "image/webp": return text("RIFF") && text("WEBP", 8);
+    case "video/webm": case "audio/webm": return at([0x1a, 0x45, 0xdf, 0xa3]);
+    case "video/mp4": case "audio/mp4": case "audio/x-m4a": return text("ftyp", 4);
+    case "audio/mpeg": case "audio/mp3": return text("ID3") || (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0);
+    case "audio/ogg": case "video/ogg": return text("OggS");
+    case "audio/wav": case "audio/x-wav": case "audio/wave": return text("RIFF") && text("WAVE", 8);
+    default: return false;
+  }
+}
+
+/** A media type safe to give a decrypted blob: the kind it claims, or nothing a page could run. */
+function blobType(item: MediaItem): string {
+  return new RegExp(`^${item.kind}/[\\w.+-]+$`).test(item.type) ? item.type : "application/octet-stream";
+}
 
 const EMPTY_TEXT: ChannelText = { messages: [], hasMore: false, loaded: false, loading: false };
 
@@ -181,6 +229,7 @@ export class VoiceClient {
   /** The session with this server, for file transfers. */
   private token = "";
   private statsTimer?: number;
+  private keysTimer?: number;
   private lastCounters?: { at: number; counters: MediaCounters };
   private lastActivity = 0;
   private retryTimer?: number;
@@ -189,6 +238,12 @@ export class VoiceClient {
   private viewing: string | null = null;
   /** Called with a short notice the shell shows as a toast. */
   onNotice: (title: string, message: string) => void = () => undefined;
+  private readonly keys: KeyManager;
+  /** Text events are handled in order, as each waits for its text to be opened. */
+  private textQueue: Promise<void> = Promise.resolve();
+  private reopenTimers = new Map<string, number>();
+  /** Decrypted attachments as blob: URLs, by attachment id, least recently used first. */
+  private readonly blobs = new Map<string, { url?: string; promise: Promise<string>; refs: number }>();
 
   constructor(private readonly session: Session) {
     this.media = new Media({
@@ -211,6 +266,23 @@ export class VoiceClient {
         this.set({ muted: true });
         this.report();
         this.onNotice("Microphone unavailable", reason);
+      },
+      secured: (voiceSecured) => this.set({ voiceSecured }),
+    });
+    this.keys = new KeyManager({
+      request: <T,>(op: string, data: Record<string, unknown>) => this.request(op, data) as unknown as Promise<T>,
+      keysChanged: (ids) => {
+        for (const id of ids) {
+          const member = this.state.members.find((item) => item.id === id);
+          this.logEvent("people", "warning", member ? "'s security keys changed. Check their security code." : "Someone's security keys changed. Check their security code.", member);
+        }
+        this.set({ keysChanged: [...new Set([...this.state.keysChanged, ...ids])] });
+      },
+      textKeys: (channelId) => this.keysArrived(channelId),
+      historyChanged: (history) => this.set({ history }),
+      voiceChannel: () => this.state.channelId,
+      voiceKey: (channelId, epoch, key) => {
+        if (channelId === this.state.channelId) void this.media.setKey(key, epoch % 16);
       },
     });
     this.hotkeys = new Hotkeys((action, down) => this.hotkey(action, down));
@@ -359,8 +431,17 @@ export class VoiceClient {
 
     const hello = await this.open(`${tunnel.ws}/api/ws?token=${encodeURIComponent(token)}`);
     this.token = token;
+    // This computer's device for the server, registered on every connect, and everyone else's, pinned.
+    const bundle = await this.keys.start(bookmark.host, bookmark.port, (hello.me as Me).id);
+    await this.keys.setDevices(hello.devices);
+    this.keys.setHistory(hello.history ?? null);
+    await this.request("device.register", { bundle }).catch((failure) => {
+      this.onNotice("Encryption isn't ready", failure instanceof Error ? failure.message : "This device could not be registered with the server.");
+    });
     window.clearInterval(this.statsTimer);
     this.statsTimer = window.setInterval(() => void this.reportStats(), STATS_EVERY_MS);
+    window.clearInterval(this.keysTimer);
+    this.keysTimer = window.setInterval(() => this.retryWaiting(), KEYS_RETRY_MS);
     const saved: Bookmark = { host: bookmark.host, port: bookmark.port, name: info.name, pin: tunnel.pin, serverId: info.serverId };
     saveBookmark(saved);
     this.target = { bookmark: saved, password };
@@ -384,6 +465,7 @@ export class VoiceClient {
       messageLimit: limits?.message ?? IDLE.messageLimit,
       fileLimit: limits?.file ?? IDLE.fileLimit,
       notice: "",
+      history: Boolean(hello.history),
     });
     this.bindHotkeys();
     this.report();
@@ -552,6 +634,7 @@ export class VoiceClient {
     clearTimeout(this.retryTimer);
     if (this.state.phase === "connected") playSound("disconnected");
     this.teardown();
+    this.dropBlobs();
     await this.media.leave();
     if (this.state.phase !== "idle") this.set({ ...IDLE, notice: this.state.notice });
   }
@@ -567,6 +650,8 @@ export class VoiceClient {
     this.pending.clear();
     window.clearInterval(this.statsTimer);
     this.statsTimer = undefined;
+    window.clearInterval(this.keysTimer);
+    this.keysTimer = undefined;
     this.lastCounters = undefined;
     this.hotkeys.stop();
     window.clearInterval(this.awayTimer);
@@ -575,6 +660,16 @@ export class VoiceClient {
     this.token = "";
     this.tunnel?.close();
     this.tunnel = undefined;
+    this.keys.stop();
+    this.keys.forgetVoice();
+    for (const timer of this.reopenTimers.values()) clearTimeout(timer);
+    this.reopenTimers.clear();
+  }
+
+  /** Lets go of every decrypted attachment, once the server is left for good. */
+  private dropBlobs(): void {
+    for (const entry of this.blobs.values()) if (entry.url) URL.revokeObjectURL(entry.url);
+    this.blobs.clear();
   }
 
   /** The connection dropped without anyone asking: keep trying to return. */
@@ -609,6 +704,7 @@ export class VoiceClient {
     this.target = undefined;
     clearTimeout(this.retryTimer);
     this.teardown();
+    this.dropBlobs();
     void this.media.leave();
     this.set({ ...IDLE, notice });
   }
@@ -686,6 +782,7 @@ export class VoiceClient {
           else if ([...before].some((id) => !after.has(id))) playSound("user_left");
         }
         this.logPresence(this.state.members, members);
+        if (!mine?.channelId) this.keys.forgetVoice();
         this.set({ members, channelId: mine?.channelId ?? null });
         break;
       }
@@ -699,19 +796,28 @@ export class VoiceClient {
       case "message": {
         const message = frame.message as TextMessage;
         this.stoppedTyping(message.channelId, message.author.id);
-        this.addMessage(message);
+        this.inOrder(async () => this.addMessage(await this.openMessage(message)));
         break;
       }
-      case "message.updated": {
-        const message = frame.message as TextMessage;
-        // Replies to it show its new text, or that it is gone.
-        const reply = { id: message.id, author: { id: message.author.id, username: message.author.username }, body: message.body.slice(0, 160), deleted: message.deleted, attachments: message.deleted ? 0 : message.attachments.length };
-        this.patchText(message.channelId, (text) => ({
-          ...text,
-          messages: text.messages.map((item) => (item.id === message.id ? message : item.replyTo?.id === message.id ? { ...item, replyTo: reply } : item)),
-        }));
+      case "message.updated":
+        this.inOrder(async () => this.updateMessage(await this.openMessage(frame.message as TextMessage)));
         break;
-      }
+      case "devices":
+        // Someone's device came (back): it may hold keys a waiting message needs.
+        void this.keys.setDevices(frame.devices).then(() => this.retryWaiting());
+        break;
+      case "history":
+        this.keys.setHistory(frame.history ?? null);
+        break;
+      case "e2ee.commit":
+        void this.keys.commit(frame.commit as Commit).catch(() => undefined);
+        break;
+      case "e2ee.need":
+        void this.keys.need(String(frame.channelId), String(frame.device), frame.epochs as number[]).catch(() => undefined);
+        break;
+      case "e2ee.rekey":
+        void this.keys.rekey(String(frame.scope), String(frame.channelId), Number(frame.epoch), frame.devices as string[]).catch(() => undefined);
+        break;
       case "moved": {
         const channelId = typeof frame.channelId === "string" ? frame.channelId : null;
         if (reason) this.onNotice(channelId ? "You were moved" : "You were removed from the channel", reason);
@@ -759,6 +865,13 @@ export class VoiceClient {
     const tunnel = this.tunnel;
     const channel = this.state.channels.find((item) => item.id === channelId);
     if (!tunnel || !channel) return;
+    if (!(await this.media.canEncrypt())) {
+      // Moved here by an admin, on a system that can't encrypt voice: out again.
+      this.request("channel.leave").catch(() => undefined);
+      this.onNotice("Voice unavailable", NO_VOICE_ENCRYPTION);
+      return;
+    }
+    if (channelId !== this.state.channelId) this.keys.forgetVoice();
     this.set({ channelId });
     await this.media.join({
       url: tunnel.ws,
@@ -772,6 +885,7 @@ export class VoiceClient {
 
   async join(channelId: string): Promise<void> {
     if (channelId === this.state.channelId && this.state.media !== "failed" && this.state.media !== "off") return;
+    if (!(await this.media.canEncrypt())) throw new VoiceError("unsupported", NO_VOICE_ENCRYPTION);
     const { token } = await this.request<{ token: string }>("channel.join", { channelId });
     if (this.state.channelId && this.state.channelId !== channelId) playSound("channel_switched");
     await this.startMedia(channelId, token);
@@ -779,6 +893,7 @@ export class VoiceClient {
 
   async leave(): Promise<void> {
     this.set({ channelId: null });
+    this.keys.forgetVoice();
     await Promise.all([this.media.leave(), this.request("channel.leave").catch(() => undefined)]);
   }
 
@@ -824,6 +939,21 @@ export class VoiceClient {
     this.set({ text: { ...this.state.text, [channelId]: change(current) } });
   }
 
+  /** Runs text events one after another, each after its text is opened. */
+  private inOrder(work: () => Promise<void>): void {
+    this.textQueue = this.textQueue.then(work).catch(() => undefined);
+  }
+
+  /** A message with its sealed text, and that of what it answers, opened. */
+  private async openMessage(message: TextMessage): Promise<TextMessage> {
+    const plain = message.deleted ? undefined : await this.keys.open(message.channelId, message.id, message.author.id, message.sealed ?? null);
+    let replyTo = message.replyTo;
+    if (replyTo && !replyTo.deleted) {
+      replyTo = { ...replyTo, plain: await this.keys.open(message.channelId, replyTo.id, replyTo.author.id, replyTo.sealed ?? null) };
+    }
+    return { ...message, plain, replyTo };
+  }
+
   private addMessage(message: TextMessage): void {
     const current = this.state.text[message.channelId];
     // History not loaded yet will include this message when it is.
@@ -834,6 +964,51 @@ export class VoiceClient {
     if (message.author.id !== this.state.me?.id && message.channelId === this.state.channelId) playSound("message");
     if (!seen && message.author.id !== this.state.me?.id) {
       this.set({ unread: { ...this.state.unread, [message.channelId]: (this.state.unread[message.channelId] ?? 0) + 1 } });
+    }
+  }
+
+  /** A message was edited, deleted or reacted to: it and the replies quoting it change. */
+  private updateMessage(message: TextMessage): void {
+    const reply: Reply = {
+      id: message.id,
+      author: { id: message.author.id, username: message.author.username },
+      body: message.body.slice(0, 160),
+      sealed: message.deleted ? null : message.sealed,
+      plain: message.plain,
+      deleted: message.deleted,
+      attachments: message.deleted ? 0 : message.attachments.length,
+    };
+    this.patchText(message.channelId, (text) => ({
+      ...text,
+      messages: text.messages.map((item) => (item.id === message.id ? message : item.replyTo?.id === message.id ? { ...item, replyTo: reply } : item)),
+    }));
+  }
+
+  /** Text keys for a channel arrived: messages there that waited for one open now. */
+  private keysArrived(channelId: string): void {
+    window.clearTimeout(this.reopenTimers.get(channelId));
+    // Keys often come several at once; open once they have.
+    this.reopenTimers.set(channelId, window.setTimeout(() => {
+      this.reopenTimers.delete(channelId);
+      this.set({ keysTick: this.state.keysTick + 1 });
+      const waiting = (plain?: OpenedText) => plain?.status === "waiting";
+      if (!this.state.text[channelId]?.messages.some((item) => waiting(item.plain) || waiting(item.replyTo?.plain))) return;
+      this.inOrder(async () => {
+        const messages = this.state.text[channelId]?.messages ?? [];
+        const opened = new Map<number, TextMessage>();
+        for (const item of messages) {
+          if (waiting(item.plain) || waiting(item.replyTo?.plain)) opened.set(item.id, await this.openMessage(item));
+        }
+        this.patchText(channelId, (text) => ({ ...text, messages: text.messages.map((item) => opened.get(item.id) ?? item) }));
+      });
+    }, 30));
+  }
+
+  /** Asks again for the keys of loaded channels with messages that wait for one. */
+  private retryWaiting(): void {
+    const waiting = (plain?: OpenedText) => plain?.status === "waiting";
+    for (const [channelId, text] of Object.entries(this.state.text)) {
+      if (text.messages.some((item) => waiting(item.plain) || waiting(item.replyTo?.plain))) this.keys.sync(channelId, true).catch(() => undefined);
     }
   }
 
@@ -852,12 +1027,16 @@ export class VoiceClient {
     if (current.loading || (current.loaded && !earlier) || (earlier && !current.hasMore)) return;
     this.patchText(channelId, (text) => ({ ...text, loading: true }));
     try {
+      // The channel's keys first, so the page opens as it arrives.
+      await this.keys.sync(channelId).catch(() => undefined);
       const before = earlier ? current.messages[0]?.id : undefined;
       const page = await this.request<{ messages: TextMessage[]; hasMore: boolean }>("text.history", { channelId, before });
+      const messages: TextMessage[] = [];
+      for (const message of page.messages) messages.push(await this.openMessage(message));
       this.patchText(channelId, (text) => {
-        const known = new Set(page.messages.map((message) => message.id));
+        const known = new Set(messages.map((message) => message.id));
         return {
-          messages: [...page.messages, ...text.messages.filter((message) => !known.has(message.id))].sort((a, b) => a.id - b.id),
+          messages: [...messages, ...text.messages.filter((message) => !known.has(message.id))].sort((a, b) => a.id - b.id),
           hasMore: page.hasMore,
           loaded: true,
           loading: false,
@@ -869,49 +1048,133 @@ export class VoiceClient {
     }
   }
 
-  async sendText(channelId: string, body: string, attachmentIds: string[] = [], replyTo: number | null = null): Promise<void> {
-    const { message } = await this.request<{ message: TextMessage }>("text.send", { channelId, body, attachmentIds, replyTo });
+  /** Sends a message, sealed: the server never gets its text, nor its attachments' keys. */
+  async sendText(channelId: string, body: string, attachments: SealedAttachment[] = [], replyTo: number | null = null): Promise<void> {
+    const sealed = await this.keys.seal(channelId, body, attachments);
+    const { message } = await this.request<{ message: TextMessage }>("text.send", { channelId, sealed, attachmentIds: attachments.map((item) => item.id), replyTo });
     this.typedAt = 0;
-    this.addMessage(message);
+    const opened = await this.openMessage(message);
+    this.inOrder(async () => this.addMessage(opened));
   }
 
-  /** Where an attachment or emoji is shown from. It carries the session, so it is not for sharing. */
-  mediaUrl(kind: "attachments" | "emojis", id: string): string {
+  /** Where a server emoji is shown from. It carries the session, so it is not for sharing. */
+  mediaUrl(kind: "emojis", id: string): string {
     return `${this.tunnel?.http ?? ""}/api/${kind}/${encodeURIComponent(id)}?token=${encodeURIComponent(this.token)}`;
   }
 
-  /** Uploads an image, video or sound for a message about to be sent. `onProgress` gets 0 to 1. */
-  uploadAttachment(channelId: string, file: File, onProgress: (done: number) => void, signal?: AbortSignal): Promise<Attachment> {
+  /** Fetches something from the server with the session in a header, not the address. */
+  private async download(path: string): Promise<Uint8Array<ArrayBuffer>> {
+    const tunnel = this.tunnel;
+    if (!tunnel || !this.token) throw new VoiceError("disconnected", "You are not connected to the server.");
+    let response: Response;
+    try {
+      response = await fetch(`${tunnel.http}${path}`, { headers: { Authorization: `Bearer ${this.token}` }, credentials: "omit", cache: "no-store" });
+    } catch {
+      throw new VoiceError("unreachable", "Could not reach the server.");
+    }
+    if (!response.ok) {
+      const data = await response.json().catch(() => undefined);
+      throw new VoiceError(data?.error ?? "server_error", data?.message ?? `The server returned an error (${response.status}).`);
+    }
+    return new Uint8Array(await response.arrayBuffer());
+  }
+
+  /**
+   * A blob: URL of an attachment, decrypted here. Release it when it is off
+   * screen; the last few stay decrypted for a while.
+   */
+  acquireMedia(item: MediaItem): Promise<string> {
+    let entry = this.blobs.get(item.id);
+    if (entry) {
+      // Most recently used goes last.
+      this.blobs.delete(item.id);
+    } else {
+      const made: { url?: string; promise: Promise<string>; refs: number } = { promise: Promise.resolve(""), refs: 0 };
+      made.promise = (async () => {
+        const bytes = await this.download(`/api/attachments/${encodeURIComponent(item.id)}`);
+        const plain = item.key && item.iv ? await decryptFile(bytes, item.key, item.iv) : bytes;
+        const url = URL.createObjectURL(new Blob([plain], { type: blobType(item) }));
+        if (this.blobs.get(item.id) === made) made.url = url;
+        else URL.revokeObjectURL(url);
+        return url;
+      })();
+      made.promise.catch(() => {
+        if (this.blobs.get(item.id) === made) this.blobs.delete(item.id);
+      });
+      entry = made;
+    }
+    entry.refs += 1;
+    this.blobs.set(item.id, entry);
+    return entry.promise;
+  }
+
+  releaseMedia(id: string): void {
+    const entry = this.blobs.get(id);
+    if (entry) entry.refs = Math.max(0, entry.refs - 1);
+    let extra = this.blobs.size - BLOBS_KEPT;
+    for (const [key, item] of this.blobs) {
+      if (extra <= 0) break;
+      if (item.refs > 0 || !item.url) continue;
+      URL.revokeObjectURL(item.url);
+      this.blobs.delete(key);
+      extra -= 1;
+    }
+  }
+
+  /** Sends bytes to the server with upload progress. */
+  private upload<T>(path: string, body: Uint8Array<ArrayBuffer>, headers: Record<string, string>, onProgress: (done: number) => void, signal?: AbortSignal): Promise<T> {
     const tunnel = this.tunnel;
     if (!tunnel || this.state.phase !== "connected") return Promise.reject(new VoiceError("disconnected", "You are not connected to the server."));
-    // Windows leaves the type empty for some files; the server checks the bytes either way.
-    const type = file.type || EXTENSION_TYPES[file.name.split(".").pop()?.toLowerCase() ?? ""] || "";
-    const kind = type.split("/")[0] as Attachment["kind"];
-    const limit = this.state.attachmentLimits[kind];
-    if (!["image", "video", "audio"].includes(kind)) return Promise.reject(new VoiceError("invalid", `${file.name} is not an image, video or sound.`));
-    if (!limit) return Promise.reject(new VoiceError("files_off", `This server does not take ${kind === "audio" ? "sound" : kind} uploads.`));
-    if (file.size > limit) return Promise.reject(new VoiceError("too_large", `${file.name} is too large. ${kind === "audio" ? "Sounds" : kind === "image" ? "Images" : "Videos"} can be up to ${Math.floor(limit / 1048576)} MB here.`));
-    const query = new URLSearchParams({ token: this.token, channel: channelId, name: file.name });
     return new Promise((resolve, reject) => {
+      // XMLHttpRequest, for upload progress.
       const upload = new XMLHttpRequest();
-      upload.open("POST", `${tunnel.http}/api/attachments?${query}`);
+      upload.open("POST", `${tunnel.http}${path}`);
       upload.responseType = "json";
-      upload.setRequestHeader("Content-Type", type);
+      upload.setRequestHeader("Authorization", `Bearer ${this.token}`);
+      upload.setRequestHeader("Content-Type", "application/octet-stream");
+      for (const [name, value] of Object.entries(headers)) upload.setRequestHeader(name, value);
       upload.upload.onprogress = (event) => onProgress(event.lengthComputable ? event.loaded / event.total : 0);
       upload.onload = () => {
-        const reply = upload.response as { attachment?: Attachment; error?: string; message?: string } | null;
-        if (upload.status === 200 && reply?.attachment) resolve(reply.attachment);
+        const reply = upload.response as (T & { ok?: boolean; error?: string; message?: string }) | null;
+        if (upload.status === 200 && reply?.ok) resolve(reply);
         else reject(new VoiceError(reply?.error ?? "server_error", reply?.message ?? "The server did not take the file."));
       };
       upload.onerror = () => reject(new VoiceError("unreachable", "The upload was interrupted."));
       upload.onabort = () => reject(new VoiceError("cancelled", "Upload cancelled."));
+      if (signal?.aborted) return upload.abort();
       signal?.addEventListener("abort", () => upload.abort());
-      upload.send(file);
+      upload.send(body);
     });
   }
 
-  editText(messageId: number, body: string): Promise<unknown> {
-    return this.request("text.edit", { messageId, body });
+  /**
+   * Encrypts an image, video or sound and uploads it for a message about to
+   * be sent. Its key, real name and type go in the sealed message. `onProgress` gets 0 to 1.
+   */
+  async uploadAttachment(channelId: string, file: File, onProgress: (done: number) => void, signal?: AbortSignal): Promise<SealedAttachment> {
+    if (!this.tunnel || this.state.phase !== "connected") throw new VoiceError("disconnected", "You are not connected to the server.");
+    // Windows leaves the type empty for some files.
+    const type = file.type || EXTENSION_TYPES[file.name.split(".").pop()?.toLowerCase() ?? ""] || "";
+    const kind = type.split("/")[0] as Attachment["kind"];
+    const limit = this.state.attachmentLimits[kind];
+    if (!["image", "video", "audio"].includes(kind)) throw new VoiceError("invalid", `${file.name} is not an image, video or sound.`);
+    if (!limit) throw new VoiceError("files_off", `This server does not take ${kind === "audio" ? "sound" : kind} uploads.`);
+    if (file.size + TAG_BYTES > limit) throw new VoiceError("too_large", `${file.name} is too large. ${kind === "audio" ? "Sounds" : kind === "image" ? "Images" : "Videos"} can be up to ${Math.floor(limit / 1048576)} MB here.`);
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    // The server can't look inside an encrypted file, so the check is made here.
+    if (!looksLike(type, bytes)) throw new VoiceError("invalid", "That file is not the kind it says it is.");
+    const { ciphertext, key, iv } = await encryptFile(bytes);
+    const query = new URLSearchParams({ channel: channelId, kind });
+    const { attachment } = await this.upload<{ attachment: Attachment }>(`/api/attachments?${query}`, ciphertext, {}, onProgress, signal);
+    return { id: attachment.id, key: b64(key), iv: b64(iv), name: file.name, type, kind, size: file.size };
+  }
+
+  /** Replaces a message's text, sealed again with the same uid and attachments. */
+  async editText(message: TextMessage, body: string): Promise<void> {
+    if (message.plain?.status !== "ok" && message.plain?.status !== "plain") throw new VoiceError("invalid", "This message can't be decrypted, so it can't be edited.");
+    const opened = message.plain.status === "ok" ? message.plain : undefined;
+    const sealed = await this.keys.seal(message.channelId, body, opened?.attachments ?? [], opened?.uid);
+    await this.request("text.edit", { messageId: message.id, sealed });
   }
 
   /** Adds or takes back this person's reaction, showing it at once. */
@@ -1025,49 +1288,59 @@ export class VoiceClient {
 
   // Channel files
 
+  /** A channel's files, newest first, with each one's sealed record opened. */
   async listFiles(channelId: string): Promise<ChannelFile[]> {
     const reply = await this.request<{ files: ChannelFile[]; limit: FileLimit }>("files.list", { channelId });
     if (reply.limit.maxBytes !== this.state.fileLimit.maxBytes || reply.limit.enabled !== this.state.fileLimit.enabled) this.set({ fileLimit: reply.limit });
-    return reply.files;
+    return Promise.all(reply.files.map(async (file) => ({ ...file, opened: await this.keys.openFile(channelId, file.uploader.id, file.meta ?? null) })));
   }
 
   deleteFile(fileId: string): Promise<unknown> {
     return this.request("file.delete", { fileId });
   }
 
-  /** A link that downloads the file. It carries the session, so it is not for sharing. */
-  fileUrl(file: ChannelFile): string {
-    return `${this.tunnel?.http ?? ""}/api/files/${encodeURIComponent(file.id)}?token=${encodeURIComponent(this.token)}`;
+  /** Downloads a file, decrypts it here and saves it under its real name. */
+  async saveFile(file: ChannelFile): Promise<void> {
+    const opened = file.opened;
+    if (file.meta && opened?.status !== "ok") throw new VoiceError("invalid", "This file can't be decrypted yet.");
+    const bytes = await this.download(`/api/files/${encodeURIComponent(file.id)}`);
+    const plain = opened?.status === "ok" ? await decryptFile(bytes, opened.key, opened.iv) : bytes;
+    const name = opened?.status === "ok" ? opened.name : file.name;
+    const url = URL.createObjectURL(new Blob([plain], { type: "application/octet-stream" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = name.replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_") || "file";
+    link.hidden = true;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
   }
 
-  /** Uploads a file to a channel. `onProgress` is called with 0 to 1. `signal` cancels. */
-  uploadFile(channelId: string, file: File, onProgress: (done: number) => void, signal?: AbortSignal): Promise<ChannelFile> {
-    const tunnel = this.tunnel;
-    if (!tunnel || this.state.phase !== "connected") return Promise.reject(new VoiceError("disconnected", "You are not connected to the server."));
+  /** Encrypts a file and uploads it to a channel, its name and key sealed beside it. `onProgress` is called with 0 to 1. `signal` cancels. */
+  async uploadFile(channelId: string, file: File, onProgress: (done: number) => void, signal?: AbortSignal): Promise<ChannelFile> {
+    if (!this.tunnel || this.state.phase !== "connected") throw new VoiceError("disconnected", "You are not connected to the server.");
     const limit = this.state.fileLimit;
-    if (!limit.enabled) return Promise.reject(new VoiceError("files_off", "File transfer is switched off on this server."));
-    if (file.size === 0) return Promise.reject(new VoiceError("invalid", `${file.name} is empty.`));
-    if (file.size > limit.maxBytes) {
-      return Promise.reject(new VoiceError("too_large", `${file.name} is too large. Files can be up to ${Math.floor(limit.maxBytes / 1048576)} MB on this server.`));
+    if (!limit.enabled) throw new VoiceError("files_off", "File transfer is switched off on this server.");
+    if (file.size === 0) throw new VoiceError("invalid", `${file.name} is empty.`);
+    if (file.size + TAG_BYTES > limit.maxBytes) {
+      throw new VoiceError("too_large", `${file.name} is too large. Files can be up to ${Math.floor(limit.maxBytes / 1048576)} MB on this server.`);
     }
-    const query = new URLSearchParams({ token: this.token, channel: channelId, name: file.name });
-    return new Promise((resolve, reject) => {
-      // XMLHttpRequest, for upload progress.
-      const upload = new XMLHttpRequest();
-      upload.open("POST", `${tunnel.http}/api/files?${query}`);
-      upload.responseType = "json";
-      upload.setRequestHeader("Content-Type", "application/octet-stream");
-      upload.upload.onprogress = (event) => onProgress(event.lengthComputable ? event.loaded / event.total : 0);
-      upload.onload = () => {
-        const reply = upload.response as { ok?: boolean; file?: ChannelFile; error?: string; message?: string } | null;
-        if (upload.status === 200 && reply?.file) resolve(reply.file);
-        else reject(new VoiceError(reply?.error ?? "server_error", reply?.message ?? "The server did not take the file."));
-      };
-      upload.onerror = () => reject(new VoiceError("unreachable", "The upload was interrupted."));
-      upload.onabort = () => reject(new VoiceError("cancelled", "Upload cancelled."));
-      signal?.addEventListener("abort", () => upload.abort());
-      upload.send(file);
-    });
+    const { ciphertext, key, iv } = await encryptFile(new Uint8Array(await file.arrayBuffer()));
+    const meta = await this.keys.sealFile(channelId, { name: file.name.slice(0, 255), type: file.type || "application/octet-stream", key: b64(key), iv: b64(iv) });
+    const query = new URLSearchParams({ channel: channelId });
+    const reply = await this.upload<{ file: ChannelFile }>(`/api/files?${query}`, ciphertext, { "X-Invid-Meta": b64(utf8(JSON.stringify(meta))) }, onProgress, signal);
+    return reply.file;
+  }
+
+  /** A person's security code, from their pinned devices (or this person's own). */
+  securityCode(userId: number): Promise<string | null> {
+    return this.keys.securityCode(userId);
+  }
+
+  /** This person has seen that someone's keys changed. */
+  acknowledgeKeys(userId: number): void {
+    if (this.state.keysChanged.includes(userId)) this.set({ keysChanged: this.state.keysChanged.filter((id) => id !== userId) });
   }
 
   dismissNotice(): void {

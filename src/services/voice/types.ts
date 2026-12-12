@@ -1,6 +1,10 @@
 // What a voice server sends and accepts: protocol version 1, documented in
 // docs/protocol.md of the invid-voice-server repository.
 
+import type { Sealed, SealedAttachment } from "./e2ee";
+
+export type { Sealed, SealedAttachment };
+
 export const PROTOCOL = 1;
 export const DEFAULT_PORT = 9987;
 
@@ -78,11 +82,36 @@ export interface Me {
 export interface ChannelFile {
   id: string;
   channelId: string;
+  /** The placeholder "file" for an encrypted file; its real name is in `meta`. */
   name: string;
+  /** The sealed record with the real name, type and key; null for files from before encryption. */
+  meta: Sealed | null;
+  /** Stored bytes: for an encrypted file, 16 more than the file itself. */
   size: number;
   uploader: { id: number; username: string };
   createdAt: number;
+  /** What this app made of `meta`, added by VoiceClient.listFiles. */
+  opened?: OpenedFile;
 }
+
+/** A channel file's record as this app reads it. */
+export type OpenedFile =
+  | { status: "ok"; name: string; type: string; key: string; iv: string; verified: boolean }
+  | { status: "waiting" }
+  | { status: "failed" }
+  | { status: "plain" };
+
+/** A message's text as this app reads it. */
+export type OpenedText =
+  | { status: "ok"; body: string; uid: string; attachments: SealedAttachment[]; verified: boolean }
+  /** The key for its epoch has not reached this device yet. */
+  | { status: "waiting" }
+  | { status: "failed" }
+  /** Sent before encryption: the text is the message's `body`. */
+  | { status: "plain" };
+
+/** An image, video or sound to show: an encrypted one carries its key and IV. */
+export type MediaItem = Attachment & { key?: string; iv?: string };
 
 export interface FileLimit {
   maxBytes: number;
@@ -118,7 +147,11 @@ export interface TextMessage {
   id: number;
   channelId: string;
   author: { id: number; username: string; avatar: string | null };
+  /** Plain text of a message from before encryption; empty for sealed ones. */
   body: string;
+  sealed: Sealed | null;
+  /** What this app made of `sealed`, added as the message arrives. */
+  plain?: OpenedText;
   createdAt: number;
   editedAt: number | null;
   deleted: boolean;
@@ -132,6 +165,8 @@ export interface Reply {
   id: number;
   author: { id: number; username: string };
   body: string;
+  sealed: Sealed | null;
+  plain?: OpenedText;
   deleted: boolean;
   attachments: number;
 }

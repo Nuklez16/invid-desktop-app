@@ -5,13 +5,13 @@
 
 import type { ComponentChildren } from "preact";
 import { createPortal } from "preact/compat";
-import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { clockTime, dayLabel, sameDay } from "../../components/time";
 import { openMenu } from "../../components/contextMenu";
 import { Avatar, Icon, IconButton, useDismiss } from "../../components/ui";
 import { loadVoicePrefs, saveVoicePrefs } from "../../services/voice/bookmarks";
 import type { LogEntry, LogKind, VoiceClient, VoiceState } from "../../services/voice/client";
-import type { Attachment, CustomEmoji, Member, Quality, Reaction, Reply, TextMessage } from "../../services/voice/types";
+import type { CustomEmoji, MediaItem, Member, OpenedText, Quality, Reaction, Reply, SealedAttachment, TextMessage } from "../../services/voice/types";
 
 // Emoji
 
@@ -144,13 +144,50 @@ export function TypingLine({ state, channelId, selfTyping }: { state: VoiceState
 
 const bytes = (count: number) => (count < 1048576 ? `${Math.max(1, Math.round(count / 1024))} KB` : `${(count / 1048576).toFixed(1)} MB`);
 
-export function AttachmentView({ attachment, voice }: { attachment: Attachment; voice: VoiceClient }) {
-  const url = voice.mediaUrl("attachments", attachment.id);
+/**
+ * The attachments a message shows, in the order sent: for a sealed message
+ * those whose keys it carries, for an old plain one those the server lists.
+ */
+export function shownAttachments(message: TextMessage): MediaItem[] {
+  const plain = message.plain;
+  if (plain?.status === "plain" || (!message.sealed && !plain)) return message.attachments;
+  if (plain?.status !== "ok") return [];
+  const sealed = new Map(plain.attachments.map((item) => [item.id, item]));
+  return message.attachments.flatMap((item) => (sealed.has(item.id) ? [sealed.get(item.id)!] : []));
+}
+
+/** A decrypted attachment's blob: URL while the component shows it: undefined while it loads, null if it can't be read. */
+export function useMediaUrl(voice: VoiceClient, item: MediaItem): string | null | undefined {
+  const [url, setUrl] = useState<string | null | undefined>(undefined);
+  useEffect(() => {
+    let live = true;
+    setUrl(undefined);
+    voice.acquireMedia(item).then((made) => { if (live) setUrl(made); }, () => { if (live) setUrl(null); });
+    return () => {
+      live = false;
+      voice.releaseMedia(item.id);
+    };
+  }, [voice, item.id, item.key]);
+  return url;
+}
+
+/** An attachment's picture, once decrypted. */
+function MediaImage({ voice, item, alt, loading }: { voice: VoiceClient; item: MediaItem; alt: string; loading?: "lazy" }) {
+  const url = useMediaUrl(voice, item);
+  if (url === null) return <span class="vmedia-missing" title="This attachment can't be decrypted"><Icon name="error" size={20} /></span>;
+  if (!url) return <span class="vmedia-loading" aria-label={`Decrypting ${item.name}`} />;
+  return <img src={url} alt={alt} loading={loading} draggable={false} />;
+}
+
+export function AttachmentView({ attachment, voice }: { attachment: MediaItem; voice: VoiceClient }) {
+  const url = useMediaUrl(voice, attachment);
   return (
     <figure class={`vattach vattach--${attachment.kind}`}>
-      {attachment.kind === "video"
-        ? <video src={url} controls preload="metadata" aria-label={attachment.name} />
-        : <audio src={url} controls preload="metadata" aria-label={attachment.name} />}
+      {url === null ? <p class="line__text line__text--gone">This attachment can't be decrypted</p>
+        : !url ? <span class="vmedia-loading" aria-label={`Decrypting ${attachment.name}`} />
+          : attachment.kind === "video"
+            ? <video src={url} controls preload="metadata" aria-label={attachment.name} />
+            : <audio src={url} controls preload="metadata" aria-label={attachment.name} />}
       <figcaption><Icon name={attachment.kind === "video" ? "movie" : "volume_up"} size={16} />{attachment.name}<small>{bytes(attachment.size)}</small></figcaption>
     </figure>
   );
@@ -161,13 +198,13 @@ export function AttachmentView({ attachment, voice }: { attachment: Attachment; 
  * by side, three as one tall and two stacked, four in a square. Each opens
  * the viewer at that picture.
  */
-export function Gallery({ images, voice, onOpen }: { images: Attachment[]; voice: VoiceClient; onOpen: (index: number) => void }) {
+export function Gallery({ images, voice, onOpen }: { images: MediaItem[]; voice: VoiceClient; onOpen: (index: number) => void }) {
   if (images.length === 0) return null;
   return (
     <div class="vgallery" data-count={Math.min(images.length, 4)} role="group" aria-label={images.length > 1 ? `${images.length} images` : images[0].name}>
       {images.map((image, index) => (
         <button type="button" key={image.id} class="vgallery__tile" aria-label={images.length > 1 ? `Open ${image.name}, image ${index + 1} of ${images.length}` : `Open ${image.name}`} onClick={() => onOpen(index)}>
-          <img src={voice.mediaUrl("attachments", image.id)} alt={image.name} loading="lazy" draggable={false} />
+          <MediaImage voice={voice} item={image} alt={image.name} loading="lazy" />
         </button>
       ))}
     </div>
@@ -175,7 +212,7 @@ export function Gallery({ images, voice, onOpen }: { images: Attachment[]; voice
 }
 
 /** Images at full size, over everything, with the others from the same message a click or arrow key away. */
-export function Lightbox({ images, start, voice, onClose }: { images: Attachment[]; start: number; voice: VoiceClient; onClose: () => void }) {
+export function Lightbox({ images, start, voice, onClose }: { images: MediaItem[]; start: number; voice: VoiceClient; onClose: () => void }) {
   const [index, setIndex] = useState(start);
   const box = useRef<HTMLDivElement>(null);
   const count = images.length;
@@ -195,7 +232,6 @@ export function Lightbox({ images, start, voice, onClose }: { images: Attachment
     return () => window.removeEventListener("keydown", onKey, true);
   }, [count]);
   const image = images[index];
-  const url = (item: Attachment) => voice.mediaUrl("attachments", item.id);
   return (
     <div ref={box} tabIndex={-1} class="scrim vlightbox" role="dialog" aria-modal="true" aria-label={image.name} onClick={onClose}>
       <div class="vlightbox__bar" onClick={(event) => event.stopPropagation()}>
@@ -205,14 +241,14 @@ export function Lightbox({ images, start, voice, onClose }: { images: Attachment
       </div>
       <div class="vlightbox__stage">
         {count > 1 && <button type="button" class="vlightbox__nav is-prev" aria-label="Previous image" onClick={(event) => { event.stopPropagation(); go(-1); }}><Icon name="chevron_left" size={32} /></button>}
-        <img key={image.id} src={url(image)} alt={image.name} onClick={(event) => event.stopPropagation()} />
+        <span class="vlightbox__image" key={image.id} onClick={(event) => event.stopPropagation()}><MediaImage voice={voice} item={image} alt={image.name} /></span>
         {count > 1 && <button type="button" class="vlightbox__nav is-next" aria-label="Next image" onClick={(event) => { event.stopPropagation(); go(1); }}><Icon name="chevron_right" size={32} /></button>}
       </div>
       {count > 1 && (
         <div class="vlightbox__strip" role="tablist" aria-label="Images" onClick={(event) => event.stopPropagation()}>
           {images.map((item, at) => (
             <button type="button" role="tab" key={item.id} aria-selected={at === index} aria-label={`Image ${at + 1}: ${item.name}`} onClick={() => setIndex(at)}>
-              <img src={url(item)} alt="" />
+              <MediaImage voice={voice} item={item} alt="" />
             </button>
           ))}
         </div>
@@ -221,17 +257,33 @@ export function Lightbox({ images, start, voice, onClose }: { images: Attachment
   );
 }
 
+// Encrypted text
+
+/** The words for a message whose text is not readable. */
+export const WAITING_TEXT = "Waiting for a member to share the keys";
+export const FAILED_TEXT = "This message can't be decrypted";
+
+/** A message's text as this app read it: its body, or why there is none. */
+export function textOf(body: string, plain: OpenedText | undefined): { body: string; state: "ok" | "plain" | "waiting" | "failed" | "opening"; verified: boolean } {
+  if (!plain) return { body: "", state: "opening", verified: true };
+  if (plain.status === "ok") return { body: plain.body, state: "ok", verified: plain.verified };
+  if (plain.status === "plain") return { body, state: "plain", verified: true };
+  return { body: "", state: plain.status, verified: true };
+}
+
 // Replies and reactions
 
 /** The line above a reply that says what it answers. */
 export function ReplyPreview({ reply, me, onJump }: { reply: Reply; me: number | undefined; onJump: (id: number) => void }) {
-  const text = reply.deleted ? "Original message was deleted" : reply.body || (reply.attachments ? `${reply.attachments === 1 ? "An attachment" : `${reply.attachments} attachments`}` : "");
+  const read = textOf(reply.body, reply.plain);
+  const body = read.state === "waiting" ? WAITING_TEXT : read.state === "failed" ? FAILED_TEXT : read.body.slice(0, 160);
+  const text = reply.deleted ? "Original message was deleted" : body || (reply.attachments ? `${reply.attachments === 1 ? "An attachment" : `${reply.attachments} attachments`}` : "");
   return (
     <button type="button" class={`line__reply${reply.deleted ? " is-gone" : ""}`} aria-label={reply.deleted ? "Replying to a deleted message" : `Replying to ${reply.author.username}: ${text}`} disabled={reply.deleted} onClick={() => onJump(reply.id)}>
       <span class="line__reply-curve" aria-hidden="true" />
       {!reply.deleted && <Avatar name={reply.author.username} size={16} round />}
       {!reply.deleted && <strong style={{ color: nameColor(reply.author.id, me) }}>{reply.author.username}</strong>}
-      <span class="line__reply-text">{reply.attachments > 0 && !reply.body && !reply.deleted && <Icon name="image" size={14} />}{text}</span>
+      <span class={`line__reply-text${read.state === "waiting" || read.state === "failed" ? " is-sealed" : ""}`}>{reply.attachments > 0 && !body && !reply.deleted && <Icon name="image" size={14} />}{text}</span>
     </button>
   );
 }
@@ -347,7 +399,8 @@ export interface Pending {
   file: File;
   preview?: string;
   done: number;
-  attachment?: Attachment;
+  /** The uploaded, encrypted attachment and its key, once it is up. */
+  attachment?: SealedAttachment;
   cancel: AbortController;
 }
 
@@ -497,7 +550,7 @@ function LogLine({ entry, me }: { entry: LogEntry; me: number | undefined }) {
       <span class="vlogline__icon"><Icon name={entry.icon} size={14} /></span>
       <span class="vlogline__text">
         {entry.who && <strong style={{ color: nameColor(entry.who.id, me) }}>{entry.who.id === me ? "You" : entry.who.name}</strong>}
-        {entry.who ? " " : ""}{entry.who?.id === me ? youVerb(entry.text) : entry.text}
+        {entry.who && !entry.text.startsWith("'") ? " " : ""}{entry.who?.id === me ? youVerb(entry.text) : entry.text}
       </span>
       <small>{clockTime(new Date(entry.at).toISOString())}</small>
     </p>
