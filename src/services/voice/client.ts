@@ -940,8 +940,8 @@ export class VoiceClient {
     return this.request("key.redeem", { key });
   }
 
-  createChannel(name: string): Promise<{ channel: Channel }> {
-    return this.request("channel.create", { name });
+  createChannel(input: Pick<Channel, "name" | "kind" | "topic"> & Partial<Pick<Channel, "bitrate" | "screenshare">>): Promise<{ channel: Channel }> {
+    return this.request("channel.create", input);
   }
 
   updateChannel(channelId: string, change: Partial<Pick<Channel, "name" | "topic" | "bitrate" | "screenshare">> & { isDefault?: true }): Promise<unknown> {

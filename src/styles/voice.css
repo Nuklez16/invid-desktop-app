@@ -274,6 +274,11 @@
   padding: 0 2px 4px 10px;
 }
 
+/* The voice section's head, set apart from the text channels above it. */
+.vchannels__head--next {
+  margin-top: 12px;
+}
+
 .vchannels--empty {
   gap: 6px;
   padding: 24px 20px;
@@ -360,6 +365,24 @@
 .channel__row.is-selected {
   background: var(--ui-raised);
   color: var(--ui-text);
+}
+
+/* A text channel with messages not yet read, as Discord marks it: bright name and a pip at the edge. */
+.channel__row.is-unread {
+  position: relative;
+  color: var(--ui-text);
+}
+
+.channel__row.is-unread::before {
+  position: absolute;
+  top: 50%;
+  left: -8px;
+  width: 4px;
+  height: 8px;
+  border-radius: 0 4px 4px 0;
+  background: var(--ui-text);
+  content: "";
+  transform: translateY(-50%);
 }
 
 .channel__row.is-mine > .icon:first-child {
@@ -1838,6 +1861,23 @@
 .vmode small {
   color: var(--ui-text-3);
   font-size: 12px;
+}
+
+/* A channel type choice: the icon the channel will have in the sidebar. */
+.vkind {
+  align-items: center;
+}
+
+.vkind input {
+  margin-top: 0;
+}
+
+.vkind > .icon {
+  color: var(--ui-text-3);
+}
+
+.vkind.is-active > .icon {
+  color: var(--ui-accent-text);
 }
 
 /* The level meter sits behind the sensitivity slider, on the same scale. */

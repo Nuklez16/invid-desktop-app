@@ -354,7 +354,7 @@ test("two people connect, hear each other, chat, share a screen and an admin mod
   // herself between channels, but not Ben.
   await expect(person(anaPage, "ana")).toHaveAttribute("draggable", "true");
   await expect(person(anaPage, "ben")).toHaveAttribute("draggable", "false");
-  await expect(anaPage.getByRole("button", { name: "Create channel" })).toHaveCount(0);
+  await expect(anaPage.getByRole("button", { name: /^Create (text|voice) channel$/ })).toHaveCount(0);
   await person(anaPage, "ben").click();
   await expect(anaPage.getByRole("menuitem", { name: "View profile" })).toBeVisible();
   await expect(anaPage.getByRole("menuitem", { name: "Kick" })).toHaveCount(0);
@@ -370,8 +370,9 @@ test("two people connect, hear each other, chat, share a screen and an admin mod
   await anaPage.getByRole("button", { name: "Redeem" }).click();
   await expect(anaPage.getByText("You're an admin")).toBeVisible();
 
-  // She creates a channel; Ben sees it and joins it by double-click.
-  await anaPage.getByRole("button", { name: "Create channel" }).click();
+  // She creates a voice channel; Ben sees it and joins it by double-click.
+  await anaPage.getByRole("button", { name: "Create voice channel" }).click();
+  await expect(anaPage.getByRole("radio", { name: /^Voice/ })).toBeChecked();
   await anaPage.getByLabel("Channel name").fill("Raid night");
   await anaPage.getByRole("button", { name: "Create", exact: true }).click();
   const raid = channels(benPage).getByRole("button", { name: /^Raid night/ });
@@ -892,6 +893,104 @@ test("chat: reactions, replies, editing and deleting, a gallery of images, and t
   await expect(panel.locator(".vlogline")).toHaveCount(2);
   await panel.getByRole("button", { name: "Unmute" }).click();
   await expect(panel.getByRole("status")).toHaveCount(0);
+
+  await anaPage.context().close();
+  await benPage.context().close();
+});
+
+test("text channels: listed on their own, chat only, nobody joins or is dragged in, and unread shows", async ({ browser }) => {
+  test.setTimeout(120_000);
+  const anaPage = await openApp(browser, ana);
+  const benPage = await openApp(browser, ben);
+  await connect(anaPage);
+  await connect(benPage);
+  await expect(benPage.getByRole("status").filter({ hasText: "Voice connected" })).toBeVisible({ timeout: 20_000 });
+  // Ben is not an admin, so he has nothing to create channels with.
+  await expect(benPage.getByRole("button", { name: /^Create (text|voice) channel$/ })).toHaveCount(0);
+
+  // Ana, an admin since the first test, creates one from the Text channels section.
+  await channels(anaPage).getByRole("button", { name: "Create text channel" }).click();
+  const create = anaPage.getByRole("dialog", { name: "Create channel" });
+  await expect(create.getByRole("radio", { name: /^Text/ })).toBeChecked();
+  // Voice settings only show for a voice channel.
+  await expect(create.getByLabel(/^Voice quality/)).toHaveCount(0);
+  await create.getByRole("radio", { name: /^Voice/ }).check();
+  await expect(create.getByLabel(/^Voice quality/)).toBeVisible();
+  await create.getByRole("radio", { name: /^Text/ }).check();
+  await create.getByLabel("Channel name").fill("general");
+  await create.getByLabel("Topic").fill("Anything goes");
+  await shot(anaPage, "43-voice-create-text-channel");
+  await create.getByRole("button", { name: "Create", exact: true }).click();
+
+  // Both see it under Text channels, above the voice channels.
+  for (const page of [anaPage, benPage]) {
+    await expect(channels(page).getByRole("button", { name: /^general/ })).toBeVisible();
+    expect(await channels(page).innerText()).toMatch(/text channels[\s\S]*general[\s\S]*voice channels[\s\S]*lobby/i);
+  }
+
+  // Ana is shown the new channel: a # header with its topic, and nothing about voice,
+  // while her voice stays in the Lobby.
+  const anaChat = anaPage.getByRole("log", { name: "general text chat" });
+  await expect(anaChat).toBeVisible();
+  const anaHead = anaPage.locator(".voice__channel-head");
+  await expect(anaHead).toContainText("general");
+  await expect(anaHead).toContainText("Anything goes");
+  await expect(anaHead).not.toContainText("kbps");
+  await expect(anaPage.getByRole("button", { name: "Join voice" })).toHaveCount(0);
+  await expect(anaPage.getByRole("button", { name: "Leave", exact: true })).toHaveCount(0);
+  await expect(anaPage.getByRole("button", { name: "Files in general" })).toBeVisible();
+  await expect(anaPage.getByRole("group", { name: "Voice" })).toContainText("Lobby");
+
+  // Chatting works there; Ben, looking at the Lobby, sees it as unread.
+  await anaPage.getByRole("textbox", { name: "Message #general" }).fill("gg everyone");
+  await anaPage.getByRole("textbox", { name: "Message #general" }).press("Enter");
+  await expect(anaChat).toContainText("gg everyone");
+  const benGeneral = channels(benPage).getByRole("button", { name: /^general/ });
+  await expect(benGeneral.getByLabel("1 unread")).toBeVisible();
+  await expect(benGeneral).toHaveClass(/is-unread/);
+  await shot(benPage, "44-voice-text-channel-unread");
+
+  // Double-clicking a text channel only shows it: there is no voice to join.
+  await benGeneral.dblclick();
+  await expect(benGeneral).toHaveAttribute("aria-current", "true");
+  await expect(benGeneral.getByLabel(/unread/)).toHaveCount(0);
+  await expect(benGeneral).not.toHaveClass(/is-unread/);
+  await expect(benPage.getByRole("log", { name: "general text chat" })).toContainText("gg everyone");
+  await expect(benPage.getByRole("button", { name: "Join voice" })).toHaveCount(0);
+  await benPage.getByRole("textbox", { name: "Message #general" }).fill("wp");
+  await benPage.getByRole("textbox", { name: "Message #general" }).press("Enter");
+  await expect(anaChat).toContainText("wp");
+  // His voice stays where it was.
+  await expect(benPage.getByRole("group", { name: "Voice" })).toContainText("Lobby");
+  await shot(benPage, "45-voice-text-channel");
+
+  // Nobody can be dragged into it: Ben stays in the Lobby.
+  await person(anaPage, "ben").dragTo(channels(anaPage).getByRole("button", { name: /^general/ }));
+  await anaPage.waitForTimeout(500);
+  await expect(benPage.getByRole("group", { name: "Voice" })).toContainText("Lobby");
+  await expect(channels(anaPage).locator(".channel.is-drop")).toHaveCount(0);
+  await expect(person(anaPage, "ben")).toBeVisible();
+
+  // Its menu has no Join, nor the default star a text channel can't take.
+  await channels(anaPage).getByRole("button", { name: /^general/ }).click({ button: "right" });
+  await expect(anaPage.getByRole("menuitem", { name: "Files" })).toBeVisible();
+  await expect(anaPage.getByRole("menuitem", { name: "Join channel" })).toHaveCount(0);
+  await expect(anaPage.getByRole("menuitem", { name: "Make default channel" })).toHaveCount(0);
+  // Editing it shows no voice settings.
+  await anaPage.getByRole("menuitem", { name: "Edit channel" }).click();
+  const edit = anaPage.getByRole("dialog", { name: "Edit text channel" });
+  await expect(edit.getByLabel("Channel name")).toHaveValue("general");
+  await expect(edit.getByLabel(/^Voice quality/)).toHaveCount(0);
+  await expect(edit.getByRole("switch", { name: /Screen sharing/ })).toHaveCount(0);
+  await edit.getByRole("button", { name: "Cancel" }).click();
+
+  // The panel lists it as a text channel.
+  const operator = await httpClient.newContext({ baseURL: panel });
+  expect((await operator.post("/api/login", { data: { password: "panel-password-1" } })).ok()).toBe(true);
+  const listed = (await (await operator.get("/api/channels")).json()).channels as { name: string; kind: string }[];
+  expect(listed.find((channel) => channel.name === "general")?.kind).toBe("text");
+  expect(listed.find((channel) => channel.name === "Lobby")?.kind).toBe("voice");
+  await operator.dispose();
 
   await anaPage.context().close();
   await benPage.context().close();

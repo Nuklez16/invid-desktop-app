@@ -14,9 +14,14 @@ export interface ServerInfo {
   version: string;
 }
 
+/** Voice channels are joined to talk and keep a chat; text channels only chat, as in Discord. */
+export type ChannelKind = "voice" | "text";
+
 export interface Channel {
   id: string;
   name: string;
+  /** Set when the channel is made; the server refuses to change it. */
+  kind: ChannelKind;
   topic: string;
   position: number;
   /** Target voice bitrate in bits a second (Opus). */

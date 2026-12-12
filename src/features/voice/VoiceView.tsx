@@ -9,7 +9,7 @@ import { addressOf, loadBookmarks, loadVoicePrefs, removeBookmark, saveVoicePref
 import { VoiceSettings } from "./VoiceSettings";
 import { serverLabel, useVoice, type VoiceClient, type VoiceState } from "../../services/voice/client";
 import type { ScreenShare } from "../../services/voice/media";
-import type { Channel, ChannelFile, Member, MemberInfo, TextMessage } from "../../services/voice/types";
+import type { Channel, ChannelFile, ChannelKind, Member, MemberInfo, TextMessage } from "../../services/voice/types";
 import { ConnectDialog } from "./Connections";
 import {
   AttachmentView, EmojiPicker, emojiMatches, Gallery, Lightbox, MessageTools, nameColor, PendingTray, qualityText, ReactionPicker, Reactions,
@@ -42,6 +42,7 @@ const sameAddress = (a: Address | undefined | null, b: Address | undefined | nul
 type Ask =
   | { kind: "text"; title: string; label: string; action: string; optional?: boolean; maxLength: number; run: (value: string) => Promise<unknown> }
   | { kind: "channel"; channel: Channel }
+  | { kind: "newChannel"; channelKind: ChannelKind }
   | { kind: "settings" }
   | { kind: "info"; member: Member }
   | { kind: "volume"; member: Member }
@@ -71,8 +72,9 @@ export interface VoiceUi {
   setConfirm(confirm: Confirm | null): void;
   connecting: { bookmark?: Bookmark } | null;
   closeConnect(): void;
+  /** Joins a voice channel; text channels have no voice to join. */
   join(channel: Channel): void;
-  createChannel(): void;
+  createChannel(kind?: ChannelKind): void;
   openFiles(channel: Channel): void;
   /** Puts a dragged person in a channel, or out of voice with null. Moving yourself is joining. */
   drop(memberId: number, channelId: string | null): void;
@@ -117,31 +119,38 @@ export function useVoiceUi(voice: VoiceClient): VoiceUi {
 
   const me = state.me;
   const manage = voice.can("channel.manage");
-  const join = (channel: Channel) => act("Couldn't join the channel", voice.join(channel.id));
+  const join = (channel: Channel) => {
+    if (channel.kind === "voice") act("Couldn't join the channel", voice.join(channel.id));
+  };
   /** Silences or restores one person for this person alone. */
   const hear = (userId: number, muted: boolean) => {
     const prefs = loadVoicePrefs();
     saveVoicePrefs({ ...prefs, mutedUsers: muted ? [...prefs.mutedUsers, userId] : prefs.mutedUsers.filter((id) => id !== userId) });
   };
-  const createChannel = () => setAsk({ kind: "text", title: "Create channel", label: "Channel name", action: "Create", maxLength: 40, run: (name) => voice.createChannel(name) });
+  const createChannel = (kind: ChannelKind = "voice") => setAsk({ kind: "newChannel", channelKind: kind });
 
   function channelMenu(event: MouseEvent, channel: Channel) {
-    const index = state.channels.indexOf(channel);
+    const voiced = channel.kind === "voice";
+    // The sidebar lists each kind in its own section, so moving swaps with the neighbour of the same kind.
+    const siblings = state.channels.filter((item) => item.kind === channel.kind);
+    const index = siblings.indexOf(channel);
     const reorder = (by: number) => {
       const ids = state.channels.map((item) => item.id);
-      [ids[index], ids[index + by]] = [ids[index + by], ids[index]];
+      const from = ids.indexOf(channel.id);
+      const to = ids.indexOf(siblings[index + by].id);
+      [ids[from], ids[to]] = [ids[to], ids[from]];
       act("Couldn't move the channel", voice.reorderChannels(ids));
     };
     openMenu(event, [
-      state.channelId === channel.id
+      voiced && (state.channelId === channel.id
         ? { icon: "logout", label: "Leave channel", run: () => act("Couldn't leave the channel", voice.leave()) }
-        : { icon: "volume_up", label: "Join channel", disabled: state.service !== "running", run: () => join(channel) },
+        : { icon: "volume_up", label: "Join channel", disabled: state.service !== "running", run: () => join(channel) }),
       { icon: "folder", label: "Files", run: () => setAsk({ kind: "files", channelId: channel.id }) },
       "rule",
       manage && { icon: "edit", label: "Edit channel", run: () => setAsk({ kind: "channel", channel }) },
       manage && index > 0 && { icon: "arrow_upward", label: "Move up", run: () => reorder(-1) },
-      manage && index < state.channels.length - 1 && { icon: "arrow_downward", label: "Move down", run: () => reorder(1) },
-      manage && !channel.isDefault && { icon: "star", label: "Make default channel", run: () => act("Couldn't change the default channel", voice.updateChannel(channel.id, { isDefault: true })) },
+      manage && index < siblings.length - 1 && { icon: "arrow_downward", label: "Move down", run: () => reorder(1) },
+      manage && voiced && !channel.isDefault && { icon: "star", label: "Make default channel", run: () => act("Couldn't change the default channel", voice.updateChannel(channel.id, { isDefault: true })) },
       manage && !channel.isDefault && {
         icon: "delete",
         label: "Delete channel",
@@ -209,7 +218,7 @@ export function useVoiceUi(voice: VoiceClient): VoiceUi {
         },
       }),
     },
-    manage && { icon: "add", label: "Create channel", run: createChannel },
+    manage && { icon: "add", label: "Create channel", run: () => createChannel() },
     { icon: "settings", label: "Voice settings", run: () => setAsk({ kind: "settings" }) },
     "rule",
     { icon: "link_off", label: "Disconnect", danger: true, run: () => void voice.disconnect() },
@@ -239,6 +248,7 @@ export function useVoiceUi(voice: VoiceClient): VoiceUi {
     drop: (memberId, channelId) => {
       const member = state.members.find((item) => item.id === memberId);
       if (!member || member.channelId === channelId) return;
+      if (channelId && state.channels.find((item) => item.id === channelId)?.kind !== "voice") return;
       if (memberId === me?.id) {
         act(channelId ? "Couldn't join the channel" : "Couldn't leave the channel", channelId ? voice.join(channelId) : voice.leave());
       } else if (voice.can("member.move")) {
@@ -267,6 +277,10 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
     action();
   };
   const outside = connected ? state.members.filter((member) => !member.channelId) : [];
+  // Discord's layout: text channels first, then voice channels with their people.
+  const textChannels = state.channels.filter((channel) => channel.kind === "text");
+  const voiceChannels = state.channels.filter((channel) => channel.kind === "voice");
+  const manage = voice.can("channel.manage");
   // Dragging a person onto a channel moves them there: anyone for themselves, an admin for others.
   const mayMove = voice.can("member.move");
   const [dragOver, setDragOver] = useState<string | null>(null);
@@ -341,11 +355,37 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
 
       {connected ? (
         <nav class="vchannels" aria-label="Channels">
-          <div class="vchannels__head">
-            <span class="overline">Channels</span>
-            {voice.can("channel.manage") && <IconButton icon="add" label="Create channel" iconSize={18} onClick={ui.createChannel} />}
+          {(textChannels.length > 0 || manage) && (
+            <div class="vchannels__head">
+              <span class="overline">Text channels</span>
+              {manage && <IconButton icon="add" label="Create text channel" iconSize={18} onClick={() => ui.createChannel("text")} />}
+            </div>
+          )}
+          {textChannels.map((channel) => {
+            const unread = shown?.id === channel.id ? 0 : state.unread[channel.id] ?? 0;
+            // No drop target: nobody can be put in a channel without voice.
+            return (
+              <div class="channel" key={channel.id}>
+                <button
+                  type="button"
+                  class={`channel__row${shown?.id === channel.id ? " is-selected" : ""}${unread > 0 ? " is-unread" : ""}`}
+                  aria-current={shown?.id === channel.id ? "true" : undefined}
+                  title={channel.topic ? `${channel.name}: ${channel.topic}` : channel.name}
+                  onClick={() => ui.select(channel.id)}
+                  onContextMenu={(event) => ui.channelMenu(event, channel)}
+                >
+                  <Icon name="tag" size={18} />
+                  <span class="channel__name">{channel.name}</span>
+                  {unread > 0 && <span class="count count--square" aria-label={`${unread} unread`}>{unread > 99 ? "99+" : unread}</span>}
+                </button>
+              </div>
+            );
+          })}
+          <div class={`vchannels__head${textChannels.length > 0 || manage ? " vchannels__head--next" : ""}`}>
+            <span class="overline">Voice channels</span>
+            {manage && <IconButton icon="add" label="Create voice channel" iconSize={18} onClick={() => ui.createChannel("voice")} />}
           </div>
-          {state.channels.map((channel) => {
+          {voiceChannels.map((channel) => {
             const inside = state.members.filter((member) => member.channelId === channel.id);
             const mine = state.channelId === channel.id;
             const unread = state.unread[channel.id] ?? 0;
@@ -443,6 +483,14 @@ export function VoiceMain({ ui }: { ui: VoiceUi }) {
       {body}
       {ui.ask?.kind === "text" && <TextDialog ask={ui.ask} onClose={() => ui.setAsk(null)} />}
       {ui.ask?.kind === "channel" && <ChannelDialog voice={voice} channel={ui.ask.channel} onClose={() => ui.setAsk(null)} />}
+      {ui.ask?.kind === "newChannel" && (
+        <ChannelDialog
+          voice={voice}
+          kind={ui.ask.channelKind}
+          onClose={() => ui.setAsk(null)}
+          onCreated={(channel) => { if (channel.kind === "text") ui.select(channel.id); }}
+        />
+      )}
       {ui.ask?.kind === "settings" && <VoiceSettings voice={voice} onClose={() => ui.setAsk(null)} />}
       {ui.ask?.kind === "volume" && <VolumeDialog member={ui.ask.member} onClose={() => ui.setAsk(null)} />}
       {ui.ask?.kind === "info" && <ClientInfoDialog voice={voice} state={state} member={ui.ask.member} onClose={() => ui.setAsk(null)} />}
@@ -697,6 +745,7 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
   }
 
   const offline = state.service !== "running";
+  const voiced = channel.kind === "voice";
   const shares = mine ? state.shares : [];
   const myQuality = state.me ? state.quality[state.me.id] : undefined;
   const shaky = mine && state.media === "on" && signalLevel(myQuality) === 1;
@@ -716,10 +765,17 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
   return (
     <div class="voice__main">
       <div class="voice__channel-head">
-        <div class="voice__channel-title">
-          <strong><Icon name="volume_up" size={18} />{channel.name}</strong>
-          <small>{channel.topic && `${channel.topic} · `}{channel.bitrate / 1000} kbps Opus{channel.screenshare && " · screen sharing up to 1080p"}</small>
-        </div>
+        {voiced ? (
+          <div class="voice__channel-title">
+            <strong><Icon name="volume_up" size={18} />{channel.name}</strong>
+            <small>{channel.topic && `${channel.topic} · `}{channel.bitrate / 1000} kbps Opus{channel.screenshare && " · screen sharing up to 1080p"}</small>
+          </div>
+        ) : (
+          <div class="voice__channel-title">
+            <strong><Icon name="tag" size={18} />{channel.name}</strong>
+            {channel.topic && <small>{channel.topic}</small>}
+          </div>
+        )}
         <span class="vbadged">
           <IconButton
             icon="history"
@@ -731,7 +787,7 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
           {!showLog && newInLog > 0 && <span class="vbadge" aria-hidden="true">{newInLog > 99 ? "99+" : newInLog}</span>}
         </span>
         <IconButton icon="folder" label={`Files in ${channel.name}`} size="md" onClick={onFiles} />
-        {mine ? (
+        {!voiced ? null : mine ? (
           <>
             <VoiceStatus state={state} />
             <button type="button" class="button button--sm" onClick={() => act("Couldn't leave the channel", voice.leave())}>Leave</button>
@@ -925,8 +981,8 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
           <textarea
             ref={field}
             rows={1}
-            placeholder={`Message ${channel.name}`}
-            aria-label={`Message ${channel.name}`}
+            placeholder={`Message ${voiced ? "" : "#"}${channel.name}`}
+            aria-label={`Message ${voiced ? "" : "#"}${channel.name}`}
             maxLength={state.messageLimit}
             value={draft}
             onInput={(event) => {
@@ -1070,51 +1126,94 @@ function TextDialog({ ask, onClose }: { ask: Extract<Ask, { kind: "text" }>; onC
   );
 }
 
-function ChannelDialog({ voice, channel, onClose }: { voice: VoiceClient; channel: Channel; onClose: () => void }) {
-  const [form, setForm] = useState({ name: channel.name, topic: channel.topic, kbps: channel.bitrate / 1000, screenshare: channel.screenshare });
+/** Edits `channel`, or creates a channel starting as `kind`. A channel's kind is chosen once, here. */
+function ChannelDialog({ voice, channel, kind: initialKind = "voice", onClose, onCreated }: {
+  voice: VoiceClient;
+  channel?: Channel;
+  kind?: ChannelKind;
+  onClose: () => void;
+  onCreated?: (channel: Channel) => void;
+}) {
+  const [form, setForm] = useState({
+    name: channel?.name ?? "",
+    kind: channel?.kind ?? initialKind,
+    topic: channel?.topic ?? "",
+    kbps: (channel?.bitrate ?? 64_000) / 1000,
+    screenshare: channel?.screenshare ?? true,
+  });
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const voiced = form.kind === "voice";
   async function save() {
     setBusy(true);
     setError("");
+    // Bitrate and screen sharing mean nothing without voice, so a text channel leaves them alone.
+    const audio = voiced ? { bitrate: form.kbps * 1000, screenshare: form.screenshare } : {};
     try {
-      await voice.updateChannel(channel.id, { name: form.name, topic: form.topic, bitrate: form.kbps * 1000, screenshare: form.screenshare });
+      if (channel) {
+        await voice.updateChannel(channel.id, { name: form.name, topic: form.topic, ...audio });
+      } else {
+        const created = await voice.createChannel({ name: form.name, kind: form.kind, topic: form.topic, ...audio });
+        onCreated?.(created.channel);
+      }
       onClose();
     } catch (failure) {
       setError(errorMessage(failure));
       setBusy(false);
     }
   }
+  const kinds: { id: ChannelKind; icon: string; label: string; hint: string }[] = [
+    { id: "text", icon: "tag", label: "Text", hint: "Messages, images, files and reactions" },
+    { id: "voice", icon: "volume_up", label: "Voice", hint: "Talk and share screens, with a chat beside it" },
+  ];
   return (
     <Dialog
-      title="Edit channel"
+      title={channel ? `Edit ${voiced ? "voice" : "text"} channel` : "Create channel"}
       onClose={onClose}
       footer={(
         <>
           <button type="button" class="button button--ghost" onClick={onClose}>Cancel</button>
-          <button type="submit" form="voice-channel" class="button button--primary" disabled={busy}>Save</button>
+          <button type="submit" form="voice-channel" class="button button--primary" disabled={busy}>{channel ? "Save" : "Create"}</button>
         </>
       )}
     >
       <form id="voice-channel" class="voice-form" onSubmit={(event) => { event.preventDefault(); void save(); }}>
+        {!channel && (
+          <fieldset class="vsettings__group">
+            <legend>Channel type</legend>
+            <div class="vmodes" role="radiogroup" aria-label="Channel type">
+              {kinds.map((option) => (
+                <label class={`vmode vkind${form.kind === option.id ? " is-active" : ""}`} key={option.id}>
+                  <input type="radio" name="voice-channel-kind" checked={form.kind === option.id} onChange={() => setForm({ ...form, kind: option.id })} />
+                  <Icon name={option.icon} size={20} />
+                  <span><strong>{option.label}</strong><small>{option.hint}</small></span>
+                </label>
+              ))}
+            </div>
+          </fieldset>
+        )}
         <div class="field">
-          <label for="voice-channel-name">Name</label>
-          <input id="voice-channel-name" class="input input--lg" required maxLength={40} value={form.name} onInput={(event) => setForm({ ...form, name: event.currentTarget.value })} />
+          <label for="voice-channel-name">Channel name</label>
+          <input id="voice-channel-name" class="input input--lg" autoFocus={!channel} required maxLength={40} value={form.name} onInput={(event) => setForm({ ...form, name: event.currentTarget.value })} />
         </div>
         <div class="field">
           <label for="voice-channel-topic">Topic</label>
           <input id="voice-channel-topic" class="input input--lg" maxLength={200} value={form.topic} onInput={(event) => setForm({ ...form, topic: event.currentTarget.value })} />
         </div>
-        <div class="field">
-          <label for="voice-channel-quality">Voice quality: {form.kbps} kbps</label>
-          <input id="voice-channel-quality" type="range" min={16} max={128} step={8} value={form.kbps} onInput={(event) => setForm({ ...form, kbps: Number(event.currentTarget.value) })} />
-          <small>Opus. 64 kbps suits speech; higher uses more bandwidth for everyone in the channel. Applies straight away to the people inside.</small>
-        </div>
-        <label class="switch">
-          <input type="checkbox" role="switch" checked={form.screenshare} onChange={(event) => setForm({ ...form, screenshare: event.currentTarget.checked })} />
-          <span class="switch__track" />
-          <span class="switch__text"><span>Screen sharing</span><small>Up to 1080p at 30 frames a second</small></span>
-        </label>
+        {voiced && (
+          <>
+            <div class="field">
+              <label for="voice-channel-quality">Voice quality: {form.kbps} kbps</label>
+              <input id="voice-channel-quality" type="range" min={16} max={128} step={8} value={form.kbps} onInput={(event) => setForm({ ...form, kbps: Number(event.currentTarget.value) })} />
+              <small>Opus. 64 kbps suits speech; higher uses more bandwidth for everyone in the channel. Applies straight away to the people inside.</small>
+            </div>
+            <label class="switch">
+              <input type="checkbox" role="switch" checked={form.screenshare} onChange={(event) => setForm({ ...form, screenshare: event.currentTarget.checked })} />
+              <span class="switch__track" />
+              <span class="switch__text"><span>Screen sharing</span><small>Up to 1080p at 30 frames a second</small></span>
+            </label>
+          </>
+        )}
         {error && <div class="alert alert--danger" role="alert">{error}</div>}
       </form>
     </Dialog>

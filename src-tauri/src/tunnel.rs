@@ -8,6 +8,11 @@
 //! 127.0.0.1 and this module carries each connection to the server over TLS,
 //! checking the certificate on every one.
 //!
+//! The TLS is 1.3 only, with the hybrid post-quantum key exchange
+//! X25519MLKEM768 as the only group and AES-256-GCM or ChaCha20-Poly1305 as
+//! the cipher. A server that cannot do that is refused, never downgraded to;
+//! the voice server enforces the same policy on its side.
+//!
 //! Only the control connection and LiveKit's signalling go through here.
 //! Voice and screen share media travel straight from the WebView to the
 //! server over WebRTC, which is encrypted end to end by its own keys.
@@ -19,7 +24,7 @@ use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
-use rustls::crypto::{ring, verify_tls12_signature, verify_tls13_signature, CryptoProvider};
+use rustls::crypto::{aws_lc_rs, verify_tls12_signature, verify_tls13_signature, CryptoProvider};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use serde::Serialize;
@@ -58,7 +63,7 @@ pub enum Failure {
 type Fingerprint = [u8; 32];
 
 fn fingerprint_of(certificate: &CertificateDer<'_>) -> Fingerprint {
-    let digest = ::ring::digest::digest(&::ring::digest::SHA256, certificate.as_ref());
+    let digest = ::aws_lc_rs::digest::digest(&::aws_lc_rs::digest::SHA256, certificate.as_ref());
     let mut out = [0u8; 32];
     out.copy_from_slice(digest.as_ref());
     out
@@ -86,6 +91,19 @@ pub fn parse_fingerprint(text: &str) -> Option<Fingerprint> {
         out[index] = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
     }
     Some(out)
+}
+
+/// The only TLS the tunnel speaks: aws-lc-rs limited to TLS 1.3 suites
+/// (AES-256-GCM first) and the X25519MLKEM768 hybrid group.
+fn provider() -> CryptoProvider {
+    CryptoProvider {
+        cipher_suites: vec![
+            aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
+            aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        ],
+        kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
+        ..aws_lc_rs::default_provider()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -168,11 +186,7 @@ struct Target {
 impl Target {
     fn new(host: &str, port: u16, pin: Option<Fingerprint>) -> Result<Self, String> {
         let name = ServerName::try_from(host.to_owned()).map_err(|_| "That address is not valid.".to_string())?;
-        // ring is the provider the rest of the app's TLS (the HTTP plugin)
-        // already uses; rustls marks it deprecated only for lacking
-        // post-quantum key exchange.
-        #[allow(deprecated)]
-        let provider = Arc::new(ring::default_provider());
+        let provider = Arc::new(provider());
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let public = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
@@ -180,7 +194,7 @@ impl Target {
             .map_err(|error| error.to_string())?;
         let checker = Arc::new(Checker { provider: provider.clone(), public, pin, seen: Mutex::new(None) });
         let config = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|error| error.to_string())?
             .dangerous()
             .with_custom_certificate_verifier(checker.clone())
@@ -287,5 +301,171 @@ mod tests {
         assert_eq!(parse_fingerprint(&text.to_lowercase().replace(':', "")), Some(bytes));
         assert_eq!(parse_fingerprint("AA:BB"), None);
         assert_eq!(parse_fingerprint(&"ZZ".repeat(32)), None);
+    }
+
+    use rustls::crypto::SupportedKxGroup;
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::PrivateKeyDer;
+    use rustls::{CipherSuite, NamedGroup, ServerConfig, SupportedCipherSuite};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use std::sync::mpsc;
+    use tokio_rustls::TlsAcceptor;
+
+    // A self-signed P-256 certificate for 127.0.0.1, valid until 2126.
+    const CERT: &str = "-----BEGIN CERTIFICATE-----
+MIIBlDCCATqgAwIBAgIUeHNWl8sNE3yay7g4EGfzXaRfteEwCgYIKoZIzj0EAwIw
+FjEUMBIGA1UEAwwLdHVubmVsLXRlc3QwIBcNMjYxMjEyMTAyMTUzWhgPMjEyNjEx
+MTgxMDIxNTNaMBYxFDASBgNVBAMMC3R1bm5lbC10ZXN0MFkwEwYHKoZIzj0CAQYI
+KoZIzj0DAQcDQgAEe5WHS5bqtYk+XcvFzpKSw3p0qKRjO908zRmGREVk6J8d6D1Q
+dlTkDtTjhU0I3NMoian7Sby+80pl9tpjLp6WeqNkMGIwHQYDVR0OBBYEFELcTT5z
+VwakVqjPE7Z2sINZzEzJMB8GA1UdIwQYMBaAFELcTT5zVwakVqjPE7Z2sINZzEzJ
+MA8GA1UdEwEB/wQFMAMBAf8wDwYDVR0RBAgwBocEfwAAATAKBggqhkjOPQQDAgNI
+ADBFAiEAmQ4q1HC59GFNbrFxehfQ7Y80UIB0uj2/f3QsM8iZ1ZsCIDS2E9mqyXF/
+pJXEMhEXJPp3+w3XPTirIrH0MGB8VJrC
+-----END CERTIFICATE-----
+";
+    const KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgIvnrY5h4zx7vUg6j
+FMlbs+Lt+mih64IhL7vmApqkK8ahRANCAAR7lYdLluq1iT5dy8XOkpLDenSopGM7
+3TzNGYZERWTonx3oPVB2VOQO1OOFTQjc0yiJqftJvL7zSmX22mMunpZ6
+-----END PRIVATE KEY-----
+";
+
+    fn pin() -> String {
+        format_fingerprint(&fingerprint_of(&CertificateDer::from_pem_slice(CERT.as_bytes()).unwrap()))
+    }
+
+    /// A TLS server on 127.0.0.1 with the given suites, groups and versions.
+    /// It answers "pong" to "ping" and reports what each handshake agreed on.
+    async fn server(
+        suites: Vec<SupportedCipherSuite>,
+        groups: Vec<&'static dyn SupportedKxGroup>,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> (u16, Agreed) {
+        let provider = CryptoProvider { cipher_suites: suites, kx_groups: groups, ..aws_lc_rs::default_provider() };
+        let config = ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(versions)
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from_pem_slice(CERT.as_bytes()).unwrap()],
+                PrivateKeyDer::from_pem_slice(KEY.as_bytes()).unwrap(),
+            )
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (agreed, receiver) = mpsc::channel();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let agreed = agreed.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else { return };
+                    let (_, connection) = tls.get_ref();
+                    let _ = agreed.send((
+                        connection.negotiated_cipher_suite().unwrap().suite(),
+                        connection.negotiated_key_exchange_group().unwrap().name(),
+                    ));
+                    let mut buffer = [0u8; 4];
+                    if tls.read_exact(&mut buffer).await.is_ok() && &buffer == b"ping" {
+                        let _ = tls.write_all(b"pong").await;
+                        let _ = tls.flush().await;
+                    }
+                });
+            }
+        });
+        (port, Agreed(receiver))
+    }
+
+    /// What the test server's handshakes agreed on, in order.
+    struct Agreed(mpsc::Receiver<(CipherSuite, NamedGroup)>);
+
+    impl Agreed {
+        async fn next(&mut self) -> (CipherSuite, NamedGroup) {
+            for _ in 0..500 {
+                if let Ok(agreed) = self.0.try_recv() {
+                    return agreed;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the server finished no handshake");
+        }
+    }
+
+    fn all_tls13_suites() -> Vec<SupportedCipherSuite> {
+        vec![
+            aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+            aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+            aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_post_quantum_tls13_server_is_reached_through_the_tunnel() {
+        let (port, mut agreed) = server(
+            all_tls13_suites(),
+            vec![aws_lc_rs::kx_group::X25519, aws_lc_rs::kx_group::X25519MLKEM768],
+            &[&rustls::version::TLS13],
+        )
+        .await;
+        let tunnels = Tunnels::default();
+        let opened = tunnels.open("127.0.0.1", port, Some(&pin())).await.expect("the tunnel opens");
+        assert_eq!(opened.fingerprint, pin());
+        assert!(!opened.trusted);
+
+        // The probe connection, then one carried for the page. Each uses the
+        // hybrid group and AES-256-GCM, whatever the server would prefer.
+        let mut page = TcpStream::connect(("127.0.0.1", opened.port)).await.unwrap();
+        page.write_all(b"ping").await.unwrap();
+        let mut reply = [0u8; 4];
+        timeout(CONNECT_TIMEOUT, page.read_exact(&mut reply)).await.unwrap().unwrap();
+        assert_eq!(&reply, b"pong");
+        for _ in 0..2 {
+            let (suite, group) = agreed.next().await;
+            assert_eq!(suite, CipherSuite::TLS13_AES_256_GCM_SHA384);
+            assert_eq!(group, NamedGroup::X25519MLKEM768);
+        }
+        tunnels.close_all();
+    }
+
+    #[tokio::test]
+    async fn chacha20_is_used_when_the_server_has_no_aes_256() {
+        let (port, mut agreed) = server(
+            vec![aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256],
+            vec![aws_lc_rs::kx_group::X25519MLKEM768],
+            &[&rustls::version::TLS13],
+        )
+        .await;
+        let tunnels = Tunnels::default();
+        tunnels.open("127.0.0.1", port, Some(&pin())).await.expect("the tunnel opens");
+        let (suite, group) = agreed.next().await;
+        assert_eq!(suite, CipherSuite::TLS13_CHACHA20_POLY1305_SHA256);
+        assert_eq!(group, NamedGroup::X25519MLKEM768);
+        tunnels.close_all();
+    }
+
+    async fn refused(port: u16) {
+        match Tunnels::default().open("127.0.0.1", port, Some(&pin())).await {
+            Err(Failure::Unreachable { message }) => assert!(message.contains("secure connection"), "{message}"),
+            other => panic!("expected a refused handshake, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_with_only_classical_x25519_is_refused() {
+        let (port, _) = server(all_tls13_suites(), vec![aws_lc_rs::kx_group::X25519], &[&rustls::version::TLS13]).await;
+        refused(port).await;
+    }
+
+    #[tokio::test]
+    async fn a_server_with_only_aes_128_is_refused() {
+        let (port, _) = server(
+            vec![aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256],
+            vec![aws_lc_rs::kx_group::X25519MLKEM768],
+            &[&rustls::version::TLS13],
+        )
+        .await;
+        refused(port).await;
     }
 }
