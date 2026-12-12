@@ -19,8 +19,8 @@ Invid Desktop uses a local Preact and TypeScript UI built by Vite and displayed 
 | Conversation, composer, details panel | `src/features/messages/Thread.tsx` |
 | New message and "Add people" | `src/features/messages/Compose.tsx` |
 | Friends and friend requests | `src/features/friends/Friends.tsx` |
-| Connections menu, connect dialog, fingerprint check | `src/features/voice/Connections.tsx` |
-| Voice server: channels, people, channel text, screen shares, admin menus, voice settings | `src/features/voice/VoiceView.tsx` |
+| Connect dialog and fingerprint check; whether the WebView can do voice | `src/features/voice/Connections.tsx` |
+| Voice mode: sidebar (server switcher, channels, people) and main area (channel text, screen shares, connect card), admin menus, voice settings | `src/features/voice/VoiceView.tsx` |
 | Mute, deafen, share and disconnect above the account | `src/features/voice/VoiceBar.tsx` |
 | Voice server connection and state (`VoiceClient`, `useVoice`) | `src/services/voice/client.ts` |
 | Microphone, playback and screen share on LiveKit | `src/services/voice/media.ts` |
@@ -37,7 +37,7 @@ Components render server text as text nodes; nothing from the API is parsed as m
 - **Messages** lists conversations with search, the All, Unread, Groups and Archived filters, pinned and muted markers, drafts, mentions and unread counts. A conversation shows history with earlier pages, replies, edits, deletes, reactions, mentions, photos, a "New messages" line and seen state. The header searches the loaded messages and holds pin, mute, archive, add people, block and leave. The details panel lists members and shared photos.
 - **Friends** lists friends by presence with Online, All and Pending tabs, accepts or declines requests, and starts a direct or group message from a selection.
 - **New message** picks recipients from friends or a player search and sends the first message. The same screen adds people to a group you own.
-- **Connections** in the title bar connects to a self-hosted voice server by address, lists saved servers and disconnects. A server reached by IP shows its fingerprint to confirm once, and warns if it later changes. The server view lists channels with the people in them (a ring marks who is talking) beside the selected channel's text chat; double-click a channel to join it. Screen shares in your channel appear above the chat. Admins get channel and member actions on right-click, and anyone can enter a privilege key from the server menu. The voice bar stays above the account on every screen while connected. Shown only where the WebView has WebRTC.
+- **Messages** and **Connections** in the title bar switch between the app's two modes (Ctrl+1 and Ctrl+2). Voice mode replaces the inbox in the sidebar with the voice server on screen: a switcher for saved servers and "Connect to a server…", then its channels with the people in them (a ring marks who is talking; double-click a channel to join). The main area shows the selected channel's text chat with screen shares above it, or a Connect card for a saved server that is not connected. A server reached by IP shows its fingerprint to confirm once, and warns if it later changes. Admins get channel and member actions on right-click, and anyone can enter a privilege key from the server menu. The voice bar stays above the account in both modes while connected, and a dot on Connections shows the connection. Voice is shown only where the WebView has WebRTC.
 - **Notifications** in the title bar lists recent notifications, marks them read, and opens their target on the site.
 - **Setup** (`setup/`, its own window) installs the app: options (folder, open at sign-in, desktop shortcut), install progress, then finish, closed or error. An existing install is updated in place.
 

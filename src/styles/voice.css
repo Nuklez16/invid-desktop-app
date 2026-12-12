@@ -41,51 +41,6 @@
   background: var(--ui-warn);
 }
 
-.connections {
-  top: calc(100% + 8px);
-  right: 0;
-  width: 280px;
-}
-
-.connections__current {
-  display: grid;
-  gap: 2px;
-  padding: 12px 16px 6px;
-}
-
-.connections__current strong {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.connections__label {
-  margin: 0;
-  padding: 6px 10px 2px;
-}
-
-.connections__saved {
-  min-height: 44px;
-}
-
-.connections__saved > span:not(.icon) {
-  display: grid;
-  flex: 1;
-  min-width: 0;
-}
-
-.connections__saved strong,
-.connections__saved small {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.connections__saved strong {
-  color: var(--ui-text);
-  font-weight: 600;
-}
-
 /* Dialogs */
 .voice-form {
   display: grid;
@@ -124,43 +79,262 @@
 }
 
 /* Server view */
-.voice__name {
+/* A square tile standing for a server: its initials. */
+.vtile {
+  position: relative;
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--ui-radius-control);
+  background: var(--ui-muted-fill);
+  color: var(--ui-text);
+  font: 700 15px / 1 var(--ui-font-display);
+  letter-spacing: 0.04em;
+}
+
+.vtile--sm {
+  width: 28px;
+  height: 28px;
+  font-size: 13px;
+}
+
+.vtile--lg {
+  width: 56px;
+  height: 56px;
+  border-radius: var(--ui-radius-panel);
+  font-size: 24px;
+}
+
+.vtile__dot {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--ui-online);
+  box-shadow: 0 0 0 2px var(--surface, var(--ui-sunken));
+}
+
+.vtile__dot.is-waiting {
+  background: var(--ui-warn);
+}
+
+/* Sidebar in Voice mode: the server and its switcher */
+.vserver {
+  position: relative;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  height: var(--ui-pane-head);
+  padding: 0 12px 0 16px;
+  border-bottom: 1px solid var(--ui-border);
+}
+
+.vserver__switch {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  height: 52px;
+  margin-left: -6px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--ui-radius-control);
+  background: transparent;
+  text-align: left;
+}
+
+.vserver__switch:hover,
+.vserver__switch[aria-expanded="true"] {
+  --surface: var(--ui-raised);
+  background: var(--ui-raised);
+}
+
+.vserver__text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.vserver__name {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  min-width: 0;
+}
+
+.vserver__name strong {
   overflow: hidden;
-  font-size: 15px;
+  font: 700 20px / 1.1 var(--ui-font-display);
+  letter-spacing: 0.02em;
+  text-overflow: ellipsis;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.vserver__name .icon {
+  flex: none;
+  color: var(--ui-text-3);
+}
+
+.vserver__text small {
+  overflow: hidden;
+  color: var(--ui-text-3);
+  font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.voice__badge {
-  padding: 1px 8px;
-  border-radius: var(--ui-radius-pill);
-  background: var(--ui-accent-tint);
-  color: var(--ui-accent-text);
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
+.vswitcher {
+  top: calc(100% - 6px);
+  right: 8px;
+  left: 8px;
+  padding: 4px;
 }
 
-.voice__body {
+.vswitcher__label {
+  margin: 0;
+  padding: 6px 8px 4px;
+}
+
+.vswitcher__server {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--ui-radius-control);
+  background: transparent;
+  text-align: left;
+}
+
+.vswitcher__server:hover {
+  background: var(--ui-raised);
+}
+
+.vswitcher__text {
   display: flex;
   flex: 1;
-  min-height: 0;
+  flex-direction: column;
+  min-width: 0;
 }
 
-.voice__channels {
-  display: flex;
+.vswitcher__text strong,
+.vswitcher__text small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vswitcher__text strong {
+  font-weight: 600;
+}
+
+.vswitcher__text small {
+  color: var(--ui-text-3);
+  font-size: 12px;
+}
+
+.vswitcher__live {
   flex: none;
+  color: var(--ui-online);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.vswitcher__check {
+  flex: none;
+  color: var(--ui-accent);
+}
+
+.vchannels {
+  display: flex;
+  flex: 1;
   flex-direction: column;
   gap: 4px;
-  width: 264px;
+  min-height: 0;
   padding: 12px 8px;
   overflow-y: auto;
-  border-right: 1px solid var(--ui-border);
-  background: var(--ui-sunken);
+}
+
+.vchannels__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 24px;
+  padding: 0 2px 4px 10px;
+}
+
+.vchannels--empty {
+  gap: 6px;
+  padding: 24px 20px;
+  color: var(--ui-text-3);
+  font-size: 13px;
+}
+
+/* Main area for a saved server that is not connected */
+.vconnect {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  width: min(380px, 100%);
+  padding: 32px 28px;
+  border: 1px solid var(--ui-control-border);
+  border-top: 3px solid var(--ui-accent);
+  border-radius: var(--ui-radius-panel);
+  background: var(--ui-surface);
+  text-align: center;
+}
+
+.vconnect__text {
+  display: grid;
+  gap: 2px;
+}
+
+.vconnect__text strong {
+  font: 700 24px / 1.1 var(--ui-font-display);
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  overflow-wrap: anywhere;
+}
+
+.vconnect__text small {
+  color: var(--ui-text-3);
+  font: 12px var(--ui-font-mono);
+}
+
+.vconnect p {
+  margin: 0;
+  color: var(--ui-text-3);
+  font-size: 13px;
+  text-wrap: pretty;
+}
+
+.vconnect p strong {
+  color: var(--ui-text-2);
+}
+
+.thread--empty {
+  flex-direction: column;
+  gap: 16px;
+}
+
+.count--square {
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--ui-radius-control);
+  line-height: 20px;
 }
 
 .channel__row {
@@ -188,8 +362,16 @@
   color: var(--ui-text);
 }
 
-.channel__row.is-mine .icon {
+.channel__row.is-mine > .icon:first-child {
   color: var(--ui-online);
+}
+
+.channel__default {
+  display: inline-flex;
+}
+
+.channel__default .icon {
+  color: var(--ui-disabled);
 }
 
 .channel__name {
@@ -254,6 +436,7 @@
 }
 
 .member__admin {
+  display: inline-flex;
   color: var(--ui-accent-text);
 }
 
@@ -278,8 +461,8 @@
   flex: none;
   align-items: center;
   gap: 12px;
-  min-height: 56px;
-  padding: 8px 16px 8px 20px;
+  height: var(--ui-pane-head);
+  padding: 0 16px 0 20px;
   border-bottom: 1px solid var(--ui-border);
 }
 

@@ -4,11 +4,12 @@ import { ConfirmDialog, type Confirm } from "../../components/confirm";
 import { copyText, editEntries, openMenu, type MenuEntry } from "../../components/contextMenu";
 import { clockTime, dayLabel, sameDay } from "../../components/time";
 import { toast, toastError } from "../../components/toast";
-import { Avatar, Dialog, EmptyState, errorMessage, Icon, IconButton, Spinner } from "../../components/ui";
-import { loadVoicePrefs, saveVoicePrefs, type VoicePrefs } from "../../services/voice/bookmarks";
+import { Avatar, Dialog, EmptyState, errorMessage, Icon, IconButton, Spinner, useDismiss } from "../../components/ui";
+import { addressOf, loadBookmarks, loadVoicePrefs, removeBookmark, saveVoicePrefs, type Bookmark, type VoicePrefs } from "../../services/voice/bookmarks";
 import { serverLabel, useVoice, type VoiceClient, type VoiceState } from "../../services/voice/client";
 import type { ScreenShare } from "../../services/voice/media";
 import type { Channel, Member, TextMessage } from "../../services/voice/types";
+import { ConnectDialog } from "./Connections";
 
 const iso = (at: number) => new Date(at).toISOString();
 const act = (title: string, work: Promise<unknown>) => void work.catch((failure) => toastError(title, failure));
@@ -18,46 +19,91 @@ export function OffIcon({ name, size }: { name: string; size?: number }) {
   return <span class="icon-off"><Icon name={name} size={size} /></span>;
 }
 
+/** Two letters to stand for a server: the initials of its name, or the start of its address. */
+export function serverInitials(name: string): string {
+  const words = name.split(/[^A-Za-z0-9]+/).filter(Boolean);
+  const letters = words.length > 1 && !/^\d/.test(words[0]) ? words[0][0] + words[1][0] : (words[0] ?? "?").slice(0, 2);
+  return letters.toUpperCase();
+}
+
+type Address = { host: string; port: number };
+const sameAddress = (a: Address | undefined | null, b: Address | undefined | null) =>
+  Boolean(a && b) && a!.host.toLowerCase() === b!.host.toLowerCase() && a!.port === b!.port;
+
 type Ask =
   | { kind: "text"; title: string; label: string; action: string; optional?: boolean; maxLength: number; run: (value: string) => Promise<unknown> }
   | { kind: "channel"; channel: Channel }
   | { kind: "settings" };
 
-/** A voice server: channels and the people in them, and the selected channel's text. */
-export function VoiceView({ voice }: { voice: VoiceClient }) {
+/** What Voice mode is showing, shared by the sidebar and the main area. */
+export interface VoiceUi {
+  voice: VoiceClient;
+  state: VoiceState;
+  saved: Bookmark[];
+  /** The server on screen: the connected one or a saved one being looked at. */
+  viewed: Bookmark | null;
+  /** Whether the server on screen is the one the app is connected or connecting to. */
+  here: boolean;
+  /** The channel whose text is shown. */
+  shown: Channel | undefined;
+  view(server: Address): void;
+  /** Shows the connected server and the channel the person is in. */
+  showConnected(): void;
+  select(channelId: string): void;
+  forget(server: Bookmark): void;
+  /** Opens the connect dialog: for a new address, or for a saved server. */
+  connect(bookmark?: Bookmark): void;
+  ask: Ask | null;
+  setAsk(ask: Ask | null): void;
+  confirm: Confirm | null;
+  setConfirm(confirm: Confirm | null): void;
+  connecting: { bookmark?: Bookmark } | null;
+  closeConnect(): void;
+  join(channel: Channel): void;
+  createChannel(): void;
+  channelMenu(event: MouseEvent, channel: Channel): void;
+  memberMenu(event: MouseEvent, member: Member): void;
+  serverMenu(event: MouseEvent): void;
+}
+
+/** The state behind Voice mode. One per workspace, so it survives switching to Messages and back. */
+export function useVoiceUi(voice: VoiceClient): VoiceUi {
   const state = useVoice(voice);
+  const [saved, setSaved] = useState<Bookmark[]>(loadBookmarks);
+  const [viewedAddress, setViewedAddress] = useState<Address | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [ask, setAsk] = useState<Ask | null>(null);
   const [confirm, setConfirm] = useState<Confirm | null>(null);
+  const [connecting, setConnecting] = useState<{ bookmark?: Bookmark } | null>(null);
 
+  // A server is saved, or renamed, when a connection to it opens.
+  useEffect(() => setSaved(loadBookmarks()), [state.phase, state.server?.name]);
+  // Connecting somewhere puts that server on screen.
+  const addressKey = state.address ? addressOf(state.address) : "";
+  useEffect(() => {
+    if (state.address) setViewedAddress(state.address);
+  }, [addressKey]);
   // Follow the person into the channel they join; otherwise keep the choice.
   useEffect(() => {
     if (state.channelId) setSelected(state.channelId);
   }, [state.channelId]);
-  const shown = state.channels.find((channel) => channel.id === selected)
-    ?? state.channels.find((channel) => channel.id === state.channelId)
-    ?? state.channels.find((channel) => channel.isDefault)
-    ?? state.channels[0];
 
-  if (state.phase === "idle") {
-    return (
-      <section class="thread thread--empty">
-        <EmptyState icon="lan" title="Not connected" sub={state.notice || "Choose Connections in the title bar, then Connect, to join a voice server."} />
-      </section>
-    );
-  }
-  if (state.phase !== "connected" || !state.me) {
-    return (
-      <section class="thread thread--empty">
-        <Spinner label={state.phase === "reconnecting" ? `Reconnecting to ${serverLabel(state)}` : `Connecting to ${serverLabel(state)}`} />
-        <button type="button" class="button button--ghost" onClick={() => void voice.disconnect()}>Cancel</button>
-      </section>
-    );
-  }
+  const live = state.phase !== "idle";
+  const target = viewedAddress ?? (live ? state.address : undefined) ?? saved[0] ?? null;
+  const here = live && sameAddress(target, state.address);
+  const viewed: Bookmark | null = target
+    ? saved.find((item) => sameAddress(item, target)) ?? { host: target.host, port: target.port, name: here ? state.server?.name ?? "" : "" }
+    : null;
+  const shown = !here ? undefined
+    : state.channels.find((channel) => channel.id === selected)
+      ?? state.channels.find((channel) => channel.id === state.channelId)
+      ?? state.channels.find((channel) => channel.isDefault)
+      ?? state.channels[0];
 
   const me = state.me;
   const manage = voice.can("channel.manage");
   const join = (channel: Channel) => act("Couldn't join the channel", voice.join(channel.id));
+  const createChannel = () => setAsk({ kind: "text", title: "Create channel", label: "Channel name", action: "Create", maxLength: 40, run: (name) => voice.createChannel(name) });
 
   function channelMenu(event: MouseEvent, channel: Channel) {
     const index = state.channels.indexOf(channel);
@@ -90,7 +136,7 @@ export function VoiceView({ voice }: { voice: VoiceClient }) {
   }
 
   function memberMenu(event: MouseEvent, member: Member) {
-    const self = member.id === me.id;
+    const self = member.id === me?.id;
     const reason = (title: string, action: string, run: (value: string) => Promise<unknown>) =>
       setAsk({ kind: "text", title, label: "Reason (optional)", action, optional: true, maxLength: 200, run });
     openMenu(event, [
@@ -123,7 +169,7 @@ export function VoiceView({ voice }: { voice: VoiceClient }) {
   }
 
   const serverMenu = (event: MouseEvent) => openMenu(event, [
-    !me.admin && {
+    me && !me.admin && {
       icon: "verified_user",
       label: "Use privilege key",
       run: () => setAsk({
@@ -134,40 +180,110 @@ export function VoiceView({ voice }: { voice: VoiceClient }) {
         },
       }),
     },
-    manage && {
-      icon: "add",
-      label: "Create channel",
-      run: () => setAsk({ kind: "text", title: "Create channel", label: "Channel name", action: "Create", maxLength: 40, run: (name) => voice.createChannel(name) }),
-    },
+    manage && { icon: "add", label: "Create channel", run: createChannel },
     { icon: "settings", label: "Voice settings", run: () => setAsk({ kind: "settings" }) },
     "rule",
     { icon: "link_off", label: "Disconnect", danger: true, run: () => void voice.disconnect() },
   ]);
 
-  const outside = state.members.filter((member) => !member.channelId);
+  return {
+    voice, state, saved, viewed, here, shown,
+    view: (server) => {
+      setViewedAddress({ host: server.host, port: server.port });
+      if (sameAddress(server, state.address) && state.channelId) setSelected(state.channelId);
+    },
+    showConnected: () => {
+      if (state.address) setViewedAddress(state.address);
+      if (state.channelId) setSelected(state.channelId);
+    },
+    select: setSelected,
+    forget: (server) => {
+      removeBookmark(server);
+      setSaved(loadBookmarks());
+      if (sameAddress(server, viewedAddress)) setViewedAddress(null);
+    },
+    connect: (bookmark) => setConnecting({ bookmark }),
+    ask, setAsk, confirm, setConfirm,
+    connecting, closeConnect: () => setConnecting(null),
+    join, createChannel, channelMenu, memberMenu, serverMenu,
+  };
+}
+
+const nameOf = (server: Bookmark) => server.name || addressOf(server);
+
+/** Voice mode's sidebar: the server on screen, a switcher for saved servers, and its channels and people. */
+export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
+  const { voice, state, viewed, here, shown } = ui;
+  const [switcher, setSwitcher] = useState(false);
+  useDismiss(switcher, () => setSwitcher(false));
+  const connected = here && state.phase === "connected" && Boolean(state.me);
+  const name = here ? serverLabel(state) : viewed ? nameOf(viewed) : "Voice servers";
+  const address = viewed ? addressOf(viewed) : "";
+  const sub = !viewed ? "No saved servers yet"
+    : connected ? `${state.members.length} online${state.service !== "running" ? " · voice is offline" : ""} · ${address}`
+      : here ? `${state.phase === "reconnecting" ? "Reconnecting…" : "Connecting…"} · ${address}`
+        : `Saved server · ${address}`;
+  const pick = (action: () => void) => () => {
+    setSwitcher(false);
+    action();
+  };
+  const outside = connected ? state.members.filter((member) => !member.channelId) : [];
 
   return (
-    <section class="pane voice" aria-label={serverLabel(state)}>
-      <header class="pane__head" onContextMenu={serverMenu}>
-        <Icon name="dns" />
-        <div class="pane__title">
-          <strong class="voice__name">{serverLabel(state)}{me.admin && <span class="voice__badge">Admin</span>}</strong>
-          <small>{state.members.length} online{state.service !== "running" && " · voice is offline, text still works"}</small>
-        </div>
-        {manage && (
-          <button
-            type="button"
-            class="button button--sm"
-            onClick={() => setAsk({ kind: "text", title: "Create channel", label: "Channel name", action: "Create", maxLength: 40, run: (name) => voice.createChannel(name) })}
-          >
-            <Icon name="add" size={16} />Channel
-          </button>
+    <>
+      <header class="vserver" data-popover>
+        <button type="button" class="vserver__switch" aria-expanded={switcher} aria-haspopup="menu" title="Switch server" onClick={() => setSwitcher(!switcher)}>
+          <span class="vtile">
+            {viewed ? serverInitials(name) : <Icon name="lan" size={18} />}
+            {here && <span class={`vtile__dot${connected ? "" : " is-waiting"}`} />}
+          </span>
+          <span class="vserver__text">
+            <span class="vserver__name"><strong>{name}</strong><Icon name="unfold_more" size={18} /></span>
+            <small>{sub}</small>
+          </span>
+        </button>
+        {connected && <IconButton icon="more_horiz" label="Server menu" size="md" onClick={ui.serverMenu} />}
+        {switcher && (
+          <div class="popover vswitcher" role="menu" aria-label="Voice servers">
+            {ui.saved.length > 0 && <p class="vswitcher__label overline">Saved servers</p>}
+            {ui.saved.map((server) => {
+              const isLive = state.phase !== "idle" && sameAddress(server, state.address);
+              return (
+                <button
+                  type="button"
+                  role="menuitem"
+                  key={addressOf(server)}
+                  class="vswitcher__server"
+                  onClick={pick(() => ui.view(server))}
+                  onContextMenu={(event) => openMenu(event, [{
+                    icon: "delete",
+                    label: "Remove from saved servers",
+                    danger: true,
+                    disabled: isLive,
+                    run: () => ui.forget(server),
+                  }])}
+                >
+                  <span class="vtile vtile--sm">{serverInitials(nameOf(server))}</span>
+                  <span class="vswitcher__text"><strong>{nameOf(server)}</strong><small>{addressOf(server)}</small></span>
+                  {isLive && <span class="vswitcher__live">{state.phase === "connected" ? "Connected" : "Connecting"}</span>}
+                  {sameAddress(server, viewed) && <Icon name="check" size={16} class="vswitcher__check" />}
+                </button>
+              );
+            })}
+            {ui.saved.length > 0 && <span class="menu__rule" />}
+            <button type="button" role="menuitem" class="menu__item" onClick={pick(() => ui.connect())}>
+              <Icon name="add" size={18} />Connect to a server…
+            </button>
+          </div>
         )}
-        <IconButton icon="more_horiz" label="Server menu" size="md" onClick={serverMenu} />
       </header>
 
-      <div class="voice__body">
-        <nav class="voice__channels" aria-label="Channels">
+      {connected ? (
+        <nav class="vchannels" aria-label="Channels">
+          <div class="vchannels__head">
+            <span class="overline">Channels</span>
+            {voice.can("channel.manage") && <IconButton icon="add" label="Create channel" iconSize={18} onClick={ui.createChannel} />}
+          </div>
           {state.channels.map((channel) => {
             const inside = state.members.filter((member) => member.channelId === channel.id);
             const mine = state.channelId === channel.id;
@@ -179,18 +295,19 @@ export function VoiceView({ voice }: { voice: VoiceClient }) {
                   class={`channel__row${shown?.id === channel.id ? " is-selected" : ""}${mine ? " is-mine" : ""}`}
                   aria-current={shown?.id === channel.id ? "true" : undefined}
                   title={mine ? channel.name : `${channel.name}: double-click to join`}
-                  onClick={() => setSelected(channel.id)}
-                  onDblClick={() => { if (!mine) join(channel); }}
-                  onContextMenu={(event) => channelMenu(event, channel)}
+                  onClick={() => ui.select(channel.id)}
+                  onDblClick={() => { if (!mine) ui.join(channel); }}
+                  onContextMenu={(event) => ui.channelMenu(event, channel)}
                 >
                   <Icon name="volume_up" size={18} />
                   <span class="channel__name">{channel.name}</span>
-                  {unread > 0 && <span class="count" aria-label={`${unread} unread`}>{unread > 99 ? "99+" : unread}</span>}
+                  {channel.isDefault && <span class="channel__default" title="Default channel"><Icon name="star" size={14} /></span>}
+                  {unread > 0 && shown?.id !== channel.id && <span class="count count--square" aria-label={`${unread} unread`}>{unread > 99 ? "99+" : unread}</span>}
                 </button>
                 {inside.length > 0 && (
                   <ul class="channel__members">
                     {inside.map((member) => (
-                      <MemberRow key={member.id} member={member} speaking={mine && state.speaking.includes(member.id)} onMenu={memberMenu} />
+                      <MemberRow key={member.id} member={member} self={member.id === state.me?.id} speaking={mine && state.speaking.includes(member.id)} onMenu={ui.memberMenu} />
                     ))}
                   </ul>
                 )}
@@ -201,28 +318,80 @@ export function VoiceView({ voice }: { voice: VoiceClient }) {
             <div class="channel">
               <p class="channel__label overline">Not in a channel</p>
               <ul class="channel__members">
-                {outside.map((member) => <MemberRow key={member.id} member={member} speaking={false} onMenu={memberMenu} />)}
+                {outside.map((member) => <MemberRow key={member.id} member={member} self={member.id === state.me?.id} speaking={false} onMenu={ui.memberMenu} />)}
               </ul>
             </div>
           )}
         </nav>
-
-        {shown ? (
-          <ChannelPane key={shown.id} voice={voice} state={state} channel={shown} onJoin={() => join(shown)} onConfirm={setConfirm} />
-        ) : (
-          <div class="voice__main"><EmptyState icon="volume_up" title="No channels yet" sub="An admin can create the first one." /></div>
-        )}
-      </div>
-
-      {ask?.kind === "text" && <TextDialog ask={ask} onClose={() => setAsk(null)} />}
-      {ask?.kind === "channel" && <ChannelDialog voice={voice} channel={ask.channel} onClose={() => setAsk(null)} />}
-      {ask?.kind === "settings" && <VoiceSettings voice={voice} onClose={() => setAsk(null)} />}
-      {confirm && <ConfirmDialog confirm={confirm} onClose={() => setConfirm(null)} />}
-    </section>
+      ) : (
+        <div class="vchannels vchannels--empty">
+          <span class="overline">{here ? (state.phase === "reconnecting" ? "Reconnecting" : "Connecting") : "Not connected"}</span>
+          <span>Channels and people show once you connect.</span>
+        </div>
+      )}
+    </>
   );
 }
 
-function MemberRow({ member, speaking, onMenu }: { member: Member; speaking: boolean; onMenu: (event: MouseEvent, member: Member) => void }) {
+/** Voice mode's main area: the selected channel's text, or a way to connect. */
+export function VoiceMain({ ui }: { ui: VoiceUi }) {
+  const { voice, state, viewed, here, shown } = ui;
+  const connected = here && state.phase === "connected" && Boolean(state.me);
+  const elsewhere = state.phase !== "idle" && !here;
+
+  let body;
+  if (!viewed) {
+    body = (
+      <section class="thread thread--empty">
+        <EmptyState icon="lan" title="No voice server yet" sub="Connect to a self-hosted voice server by its address to talk, chat and share your screen." />
+        <button type="button" class="button button--primary" onClick={() => ui.connect()}><Icon name="add" size={18} />Connect to a server</button>
+      </section>
+    );
+  } else if (!here) {
+    body = (
+      <section class="thread thread--empty" aria-label={nameOf(viewed)}>
+        <div class="vconnect">
+          <span class="vtile vtile--lg">{serverInitials(nameOf(viewed))}</span>
+          <span class="vconnect__text"><strong>{nameOf(viewed)}</strong><small>{addressOf(viewed)}</small></span>
+          {elsewhere && <p>You can be on one server at a time. Connecting here leaves <strong>{serverLabel(state)}</strong>.</p>}
+          <button type="button" class="button button--primary button--block" onClick={() => ui.connect(viewed)}><Icon name="link" size={18} />Connect</button>
+        </div>
+      </section>
+    );
+  } else if (!connected) {
+    body = (
+      <section class="thread thread--empty">
+        <Spinner label={state.phase === "reconnecting" ? `Reconnecting to ${serverLabel(state)}` : `Connecting to ${serverLabel(state)}`} />
+        <button type="button" class="button button--ghost" onClick={() => void voice.disconnect()}>Cancel</button>
+      </section>
+    );
+  } else {
+    body = (
+      <section class="pane voice" aria-label={serverLabel(state)}>
+        {shown ? (
+          <ChannelPane key={shown.id} voice={voice} state={state} channel={shown} onJoin={() => ui.join(shown)} onConfirm={ui.setConfirm} />
+        ) : (
+          <div class="voice__main"><EmptyState icon="volume_up" title="No channels yet" sub="An admin can create the first one." /></div>
+        )}
+      </section>
+    );
+  }
+
+  return (
+    <>
+      {body}
+      {ui.ask?.kind === "text" && <TextDialog ask={ui.ask} onClose={() => ui.setAsk(null)} />}
+      {ui.ask?.kind === "channel" && <ChannelDialog voice={voice} channel={ui.ask.channel} onClose={() => ui.setAsk(null)} />}
+      {ui.ask?.kind === "settings" && <VoiceSettings voice={voice} onClose={() => ui.setAsk(null)} />}
+      {ui.confirm && <ConfirmDialog confirm={ui.confirm} onClose={() => ui.setConfirm(null)} />}
+      {ui.connecting && (
+        <ConnectDialog voice={voice} bookmark={ui.connecting.bookmark} onClose={ui.closeConnect} onConnected={ui.closeConnect} />
+      )}
+    </>
+  );
+}
+
+function MemberRow({ member, self, speaking, onMenu }: { member: Member; self: boolean; speaking: boolean; onMenu: (event: MouseEvent, member: Member) => void }) {
   const status = [member.serverMuted && "muted by an admin", member.deafened && "deafened", member.muted && !member.deafened && "muted", speaking && "talking"].filter(Boolean).join(", ");
   return (
     <li>
@@ -234,8 +403,8 @@ function MemberRow({ member, speaking, onMenu }: { member: Member; speaking: boo
         onContextMenu={(event) => onMenu(event, member)}
       >
         <Avatar name={member.username} src={member.avatar} size={24} round />
-        <span class="member__name">{member.username}</span>
-        {member.admin && <Icon name="shield" size={14} class="member__admin" />}
+        <span class="member__name">{member.username}{self && " (you)"}</span>
+        {member.admin && <span class="member__admin" title="Admin"><Icon name="shield" size={14} /></span>}
         {member.serverMuted && <span class="member__flag is-server"><OffIcon name="mic" size={14} /></span>}
         {!member.serverMuted && member.muted && <span class="member__flag"><OffIcon name="mic" size={14} /></span>}
         {member.deafened && <span class="member__flag"><Icon name="volume_off" size={14} /></span>}
