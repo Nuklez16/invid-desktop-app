@@ -516,7 +516,6 @@ test("voice settings: push to talk, hotkeys, the microphone test, sound packs an
   writeFileSync(join(pack, "readme.txt"), "not a sound");
   await settings.getByLabel("Choose a sound pack folder").setInputFiles(pack);
   await expect(settings.getByLabel("Sound pack", { exact: true }).locator("option:checked")).toHaveText("Tournament pack");
-  await expect(settings).toContainText("Tournament pack has 2 of 17 sounds.");
   await shot(anaPage, "30-voice-settings-sounds");
   await settings.getByRole("button", { name: "Remove Tournament pack" }).click();
   await expect(settings.getByLabel("Sound pack", { exact: true })).toHaveValue("tones");
@@ -530,7 +529,6 @@ test("voice settings: push to talk, hotkeys, the microphone test, sound packs an
   await expect(settings.getByRole("switch", { name: /Microphone muted/ })).not.toBeChecked();
   await expect(settings.getByRole("switch", { name: /Push-to-talk pressed/ })).not.toBeChecked();
   await settings.getByLabel("Sound pack", { exact: true }).selectOption({ label: "No sounds" });
-  await expect(settings).toContainText("The app makes no sound for voice events.");
   await expect(settings.getByRole("switch", { name: /Microphone muted/ })).toBeDisabled();
   await expect(settings.getByRole("button", { name: /^Switch all/ })).toBeDisabled();
   await expect(settings.getByRole("button", { name: "Play: Microphone muted" })).toHaveCount(0);

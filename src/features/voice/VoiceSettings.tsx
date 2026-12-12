@@ -342,7 +342,14 @@ function Sounds({ prefs, change }: SectionProps) {
             {BUILT_IN_PACKS.map((pack) => <option key={pack.id} value={pack.id}>{pack.name}</option>)}
             {packs.map((pack) => <option key={pack.id} value={`custom:${pack.id}`}>{pack.name}</option>)}
           </select>
-          <button type="button" class="button button--sm" onClick={() => picker.current?.click()}><Icon name="add" size={18} />Add pack</button>
+          <button
+            type="button"
+            class="button button--sm"
+            title="Choose a folder of audio files named after the events, such as mic_muted.wav. Events without a file use the tone."
+            onClick={() => picker.current?.click()}
+          >
+            <Icon name="add" size={18} />Add pack
+          </button>
           {custom && <IconButton icon="delete" label={`Remove ${custom.name}`} size="md" onClick={() => void remove(custom)} />}
         </div>
         <input
@@ -354,10 +361,6 @@ function Sounds({ prefs, change }: SectionProps) {
           {...{ webkitdirectory: true }}
           onChange={(event) => { void add(event.currentTarget.files); event.currentTarget.value = ""; }}
         />
-        <small class="voice-form__hint">
-          {off ? "The app makes no sound for voice events. You still hear the channel. " : ""}A pack is a folder of audio files named after the events below, such as <code>mic_muted.wav</code> and <code>user_joined.mp3</code>. Events without a file use the tone.
-          {custom && ` ${custom.name} has ${Object.keys(custom.files).length} of ${SOUND_EVENTS.length} sounds.`}
-        </small>
       </div>
 
       <div class="vsettings__row">
