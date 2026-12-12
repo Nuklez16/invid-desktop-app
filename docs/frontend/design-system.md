@@ -10,6 +10,7 @@ The visual baseline is Invid.au's public graphite kit in `/srv/invid/app/current
 | Sidebar, details panel, inputs | `--ui-sunken` | `#0F0F10` |
 | Cards, dialogs, popovers | `--ui-surface` | `#141415` |
 | Hover, selection, secondary buttons | `--ui-raised` | `#1B1B1D` |
+| Floating toolbars (a message's action bar) | `--ui-overlay` | `#232325` |
 | Avatar and chip fill | `--ui-muted-fill` | `#26262A` |
 | Dividers and control borders | `--ui-border`, `--ui-control-border`, `--ui-control-hover` | `#232325`, `#2E2E31`, `#45454A` |
 | Primary, secondary, metadata and disabled text | `--ui-text`, `--ui-text-2`, `--ui-text-3`, `--ui-disabled` | `#F4F4F5`, `#D4D4D8`, `#8B8B91`, `#5E5E64` |
@@ -34,13 +35,37 @@ Icons are Material Symbols Outlined ligatures from the site's subset font (`conf
 | Buttons | `.button`, `--primary`, `--ghost`, `--sm`, `--lg`, `.icon-button` | Secondary by default. One primary action per view. |
 | Inputs | `.input`, `.field`, `.search`, `.check`, `.switch`, `.chips` | Accent border and focus ring on focus. Labels are always visible. |
 | Avatars | `.avatar` (`Avatar` component) | The site's default picture (`src/assets/brand/default-avatar.png`) until the account's own one loads. Pictures are fetched through `loadAvatar`, because the site serves them with a same-site resource policy that an `<img>` in the WebView cannot pass. Square in lists, round for message authors and the account. The presence dot takes its ring colour from `--surface`, set by the container it sits on. |
-| Popovers and menus | `.popover`, `.menu`, `.menu__item` | Close on Escape or an outside click (`useDismiss`). |
-| Dialogs | `.scrim`, `.dialog` (`Dialog` component) | Settings and confirmations for block, leave and delete. |
+| Popovers and menus | `.popover`, `.menu`, `.menu__item` | Close on Escape (when they are the topmost layer) or an outside click (`useDismiss`). |
+| Right-click menu | `.context-menu` (`openMenu`, `ContextMenuHost`) | Opened at the pointer, or by the context-menu key or Shift+F10 on a focused row. Arrow keys, Home and End move through it; Escape or Tab closes it. Editable fields get Cut, Copy, Paste and Select all; selected text gets Copy. |
+| Dialogs | `.scrim`, `.dialog` (`Dialog` component) | Settings and confirmations. The backdrop starts below the title bar, so the window can still be moved. A dialog fits the window: head and buttons stay put and `.dialog__body` scrolls. On every open it focuses the element marked `data-autofocus`, else the first field, else the primary button; Tab stays inside, and focus goes back to what opened it. Escape closes only the topmost layer; the backdrop closes it only when the press and the release both land on it. |
+| Viewers | `.lightbox`, `.vlightbox` | Full-size photos and images, below the title bar. |
 | Feedback | `.spinner`, `.alert`, `.toast`, `.empty`, `.count` | Toasts appear under the title bar for five seconds. |
 | Title bar | `.titlebar` (`BrandMark`, `WindowControls`) | Brand, inbox and notification buttons with unread badges, window controls. Also the window drag region. The setup window uses the same brand and controls without maximise. |
 | Setup | `.setup`, `.setup__card` | 560px card with the accent top rule, a three-step bar, and the options, progress and outcome bodies. |
 | Conversation list | `.sidebar`, `.row` | 300px. Selected row is raised with an accent edge. |
-| Conversation | `.thread`, `.message`, `.composer`, `.details` | Message actions appear on hover or keyboard focus. Below 1100px the details panel floats over the conversation. |
+| Conversation | `.thread`, `.message`, `.composer`, `.details` | Each message takes focus with Tab. Its actions appear on hover or while focus is anywhere inside it (`:focus-within`), and the context-menu key or Shift+F10 opens its menu. Below 1100px the details panel floats over the conversation. |
+| Voice sidebar | `.vserver`, `.channel__row`, `.vmember` | Server tile and switcher, text channels with unread counts, voice channels with the people in them, their signal bars and flags (away, muted, keys changed). |
+| Channel chat | `.chat`, `.line`, `.line__tools` | Same focus behaviour as `.message`: `.line` is focusable and its toolbar shows on hover, `:focus-within` or while its picker is open (`.is-active`). |
+| Voice bar | `.voicebar` | Above the account on every screen while connected. |
 | Panes | `.pane`, `.tabs`, `.friend`, `.suggestions` | Friends and New message share the pane header. |
 
-Put reusable components in `src/components/` and their styles in `src/styles/base.css`. Keep layout rules in `shell.css` (title bar, log-in, loading), `messages.css` (inbox, friends, compose) or `setup.css` (the setup window).
+## Stacking
+
+Everything that sits over the page takes its `z-index` from the scale in `tokens.css`, lowest first. Numbers below 30 are local to one component, such as a toolbar over its message.
+
+| Layer | Token | Value |
+| --- | --- | --- |
+| Popovers, menus and pickers anchored in the page | `--ui-z-popover` | 30 |
+| Title bar | `--ui-z-titlebar` | 50 |
+| Reaction picker, which may reach up over the title bar | `--ui-z-floating` | 55 |
+| Dialogs and their backdrop | `--ui-z-dialog` | 60 |
+| Photo and image viewers | `--ui-z-viewer` | 65 |
+| Update card opened from the tray menu | `--ui-z-overlay` | 75 |
+| Right-click menu | `--ui-z-menu` | 80 |
+| Toasts | `--ui-z-toast` | 90 |
+
+Dialogs, viewers and popovers register with `useLayer` (`src/components/layers.ts`) so one Escape closes only the newest. The right-click menu sits above them and handles its own keys.
+
+## Where styles go
+
+Put reusable components in `src/components/` and their styles in `src/styles/base.css`. Keep layout rules in `shell.css` (title bar, log-in, loading, the update overlay), `messages.css` (inbox, friends, compose), `setup.css` (the setup window) or `tray.css` (the tray menu window). Voice mode's styles are in `src/styles/voice/`, loaded after `messages.css` through `index.css` in this order: `forms.css` (dialog forms, the certificate fingerprint), `sidebar.css` (server tile and switcher, channels, people, drag targets), `main.css` (connect card, channel layout and header), `log.css` (the server log panel), `stage.css` (screen shares), `chat.css` (messages, toolbar, editing, reactions, reply bar, message box), `emoji.css` (emoji, picker, suggestions, typing), `media.css` (image gallery, attachments, pending tray, viewer, decrypting placeholders), `voicebar.css`, `settings.css` (Voice settings), `dialogs.css` (Client info, channel files) and `e2ee.css` (sealed text, flags, the channel lock, security codes and devices).
