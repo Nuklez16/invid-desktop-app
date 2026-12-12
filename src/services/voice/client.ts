@@ -5,7 +5,7 @@
 import { useEffect, useState } from "preact/hooks";
 import { systemIdleMs } from "../../app/presence";
 import type { Session } from "../api/auth";
-import { addressOf, loadVoicePrefs, onVoicePrefs, saveBookmark, saveVoicePrefs, type Bookmark, type VoicePrefs } from "./bookmarks";
+import { addressOf, loadBookmarks, loadVoicePrefs, onVoicePrefs, saveBookmark, saveVoicePrefs, type Bookmark, type VoicePrefs } from "./bookmarks";
 import { Hotkeys } from "./hotkeys";
 import { playSound } from "./sounds";
 import { Media, type MediaCounters, type MediaStatus, type ScreenShare } from "./media";
@@ -335,6 +335,16 @@ export class VoiceClient {
         : "This server runs an older version that this app can no longer connect to.");
     }
     if (info.passwordRequired && !password) throw new PasswordNeeded(false);
+    // A voice pass works only on the server it names. A server claiming the id
+    // of another saved server, or changing its own, could be trying to get a
+    // pass it can replay there, so it gets none.
+    if (bookmark.serverId && bookmark.serverId !== info.serverId) {
+      throw new VoiceError("identity", "This server's identity changed since you last connected. Remove it and add it again only if its owner says they rebuilt it.");
+    }
+    const claimed = loadBookmarks().find((other) => other.serverId === info.serverId && addressOf(other) !== addressOf(bookmark));
+    if (claimed) {
+      throw new VoiceError("identity", `This server claims to be ${claimed.name} (${addressOf(claimed)}). It was not contacted further.`);
+    }
 
     const { pass } = await this.session.request<{ pass: string }>("/voice/pass", { body: { serverId: info.serverId } });
     let token: string;
@@ -351,7 +361,7 @@ export class VoiceClient {
     this.token = token;
     window.clearInterval(this.statsTimer);
     this.statsTimer = window.setInterval(() => void this.reportStats(), STATS_EVERY_MS);
-    const saved: Bookmark = { host: bookmark.host, port: bookmark.port, name: info.name, pin: tunnel.pin };
+    const saved: Bookmark = { host: bookmark.host, port: bookmark.port, name: info.name, pin: tunnel.pin, serverId: info.serverId };
     saveBookmark(saved);
     this.target = { bookmark: saved, password };
     this.retries = 0;

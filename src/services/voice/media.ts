@@ -9,6 +9,7 @@ import type { LocalAudioTrack, LocalTrack, LocalTrackPublication, RemoteParticip
 import { loadVoicePrefs, type VoicePrefs } from "./bookmarks";
 import { Gate } from "./gate";
 import { decibels, Levels, THRESHOLD, type Voices } from "./levels";
+import { prepareRnnoise, RNNOISE_SAMPLE_RATE, rnnoiseReady } from "./rnnoise";
 
 /** How long voice activation keeps the microphone open after the level drops, to bridge the gaps between words. */
 const VOICE_HOLD_MS = 350;
@@ -91,6 +92,8 @@ export class Media {
   private gateNode?: Gate;
   private context?: AudioContext;
   private installing = false;
+  /** The gate could not be put on the microphone, so RNNoise is not in its path. */
+  private gateFailed = false;
   private pttHeld = false;
   private pttReleasedAt = -Infinity;
   private pushMuted = false;
@@ -124,12 +127,7 @@ export class Media {
       const room = new Room({
         adaptiveStream: true,
         dynacast: true,
-        audioCaptureDefaults: {
-          deviceId: prefs.inputId || undefined,
-          echoCancellation: prefs.echoCancellation,
-          noiseSuppression: prefs.noiseSuppression,
-          autoGainControl: prefs.autoGainControl,
-        },
+        audioCaptureDefaults: this.captureOptions(prefs),
         audioOutput: { deviceId: prefs.outputId || undefined },
         publishDefaults: {
           audioPreset: { maxBitrate: options.bitrate },
@@ -153,11 +151,10 @@ export class Media {
         }
         return found;
       };
-      try {
-        this.context = new AudioContext({ latencyHint: "interactive" });
-      } catch {
-        // Without Web Audio the microphone is sent as it is, always open.
-      }
+      this.context = openContext();
+      // Fetched while connecting, so the microphone opens knowing whether
+      // RNNoise or the browser removes background noise.
+      const denoiseReady = this.context && prefs.noiseSuppression ? prepareRnnoise(this.context) : Promise.resolve(false);
       const measured = this.levels.start(voices, (ids) => this.events.speaking(ids), {
         id: () => Number(room.localParticipant.identity),
         gate: (now) => this.gate(now),
@@ -209,6 +206,9 @@ export class Media {
       }
       await room.startAudio().catch(() => undefined);
       this.events.status("on");
+      await denoiseReady;
+      if (generation !== this.generation) return;
+      room.options.audioCaptureDefaults = { ...room.options.audioCaptureDefaults, ...this.captureOptions(this.prefs) };
       await this.applyMicrophone();
     } catch (failure) {
       if (generation !== this.generation) return;
@@ -263,16 +263,51 @@ export class Media {
       return;
     }
     this.installing = true;
+    const denoise = this.denoising(this.prefs);
     try {
-      const gate = new Gate();
+      const gate = new Gate(denoise, () => this.denoiseFailed());
       await track.setAudioContext(context);
       await track.setProcessor(gate as unknown as Parameters<LocalAudioTrack["setProcessor"]>[0]);
       this.gateNode = gate;
     } catch {
-      // Left ungated: heard all the time, which beats not being heard.
+      // Left ungated: heard all the time, which beats not being heard. The
+      // browser removes background noise then, as RNNoise is not in the path.
+      if (denoise) {
+        this.gateFailed = true;
+        await this.recapture();
+      }
     } finally {
       this.installing = false;
     }
+  }
+
+  /** Whether RNNoise, in the gate, removes background noise rather than the browser. */
+  private denoising(prefs: VoicePrefs): boolean {
+    return prefs.noiseSuppression && !this.gateFailed && rnnoiseReady(this.context);
+  }
+
+  /** How the microphone is to be captured. The browser's noise suppression is off while RNNoise does the job, so it is not done twice. */
+  private captureOptions(prefs: VoicePrefs) {
+    return {
+      deviceId: prefs.inputId || undefined,
+      echoCancellation: prefs.echoCancellation,
+      noiseSuppression: prefs.noiseSuppression && !this.denoising(prefs),
+      autoGainControl: prefs.autoGainControl,
+    };
+  }
+
+  /** Reopens the microphone with the capture options the settings ask for now. */
+  private async recapture(): Promise<void> {
+    const room = this.room;
+    if (!room) return;
+    const options = this.captureOptions(this.prefs);
+    room.options.audioCaptureDefaults = { ...room.options.audioCaptureDefaults, ...options };
+    await (this.microphone() as LocalAudioTrack | undefined)?.restartTrack(options).catch(() => undefined);
+  }
+
+  /** RNNoise could not run: the browser's own noise suppression takes over. */
+  private denoiseFailed(): void {
+    if (this.prefs.noiseSuppression) void this.recapture();
   }
 
   /**
@@ -321,16 +356,13 @@ export class Media {
     if (next.outputId !== before.outputId) await this.room?.switchActiveDevice("audiooutput", next.outputId || "default").catch(() => undefined);
     const capture = (prefs: VoicePrefs) => [prefs.inputId, prefs.noiseSuppression, prefs.echoCancellation, prefs.autoGainControl].join("|");
     if (capture(next) === capture(before)) return;
-    const room = this.room;
-    if (!room) return;
-    const options = {
-      deviceId: next.inputId || undefined,
-      echoCancellation: next.echoCancellation,
-      noiseSuppression: next.noiseSuppression,
-      autoGainControl: next.autoGainControl,
-    };
-    room.options.audioCaptureDefaults = { ...room.options.audioCaptureDefaults, ...options };
-    await (this.microphone() as LocalAudioTrack | undefined)?.restartTrack(options).catch(() => undefined);
+    if (!this.room) return;
+    if (next.noiseSuppression && this.context) await prepareRnnoise(this.context);
+    if (this.prefs !== next) return;
+    // The gate changes its graph at once; reopening the microphone then
+    // turns the browser's noise suppression off or on to match.
+    await this.gateNode?.setDenoise(this.denoising(next));
+    await this.recapture();
   }
 
   /** Opens or closes the microphone to match mute, deafen and a server mute. */
@@ -465,6 +497,7 @@ export class Media {
     this.screens.clear();
     this.levels.stop();
     this.gateNode = undefined;
+    this.gateFailed = false;
     void this.context?.close().catch(() => undefined);
     this.context = undefined;
     this.pttHeld = false;
@@ -481,5 +514,20 @@ export class Media {
     this.clear();
     this.events.status("off");
     await room?.disconnect().catch(() => undefined);
+  }
+}
+
+/** The audio context the microphone is processed in, at the rate RNNoise needs. Undefined without Web Audio. */
+function openContext(): AudioContext | undefined {
+  try {
+    return new AudioContext({ latencyHint: "interactive", sampleRate: RNNOISE_SAMPLE_RATE });
+  } catch {
+    try {
+      // RNNoise is left out at another rate; the browser removes noise instead.
+      return new AudioContext({ latencyHint: "interactive" });
+    } catch {
+      // Without Web Audio the microphone is sent as it is, always open.
+      return undefined;
+    }
   }
 }

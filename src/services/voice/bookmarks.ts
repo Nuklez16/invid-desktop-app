@@ -13,6 +13,12 @@ export interface Bookmark {
    * self-signed certificate. Absent when a public authority vouches for it.
    */
   pin?: string;
+  /**
+   * The server's id when it was first connected to. A voice pass is made out
+   * to this id, so a server that later claims another id (perhaps one it
+   * wants to impersonate) is refused.
+   */
+  serverId?: string;
 }
 
 const KEY = "invid.voice.servers";

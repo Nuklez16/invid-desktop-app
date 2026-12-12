@@ -478,6 +478,17 @@ test("voice settings: push to talk, hotkeys, the microphone test, sound packs an
   await talks(benPage, "ana", 10_000);
   await settings.getByRole("button", { name: "Stop test" }).click();
 
+  // Background noise removal runs RNNoise in the microphone path, live, without leaving the channel.
+  const warnings: string[] = [];
+  anaPage.on("console", (message) => { if (message.type() === "warning" || message.type() === "error") warnings.push(message.text()); });
+  await settings.getByText("Remove background noise", { exact: true }).click();
+  await expect(settings.getByRole("switch", { name: /Remove background noise/ })).toBeChecked();
+  await anaPage.waitForTimeout(3_000);
+  expect(warnings.filter((text) => /rnnoise|noise/i.test(text))).toEqual([]);
+  await talks(benPage, "ana", 10_000);
+  await settings.getByText("Remove background noise", { exact: true }).click();
+  await expect(settings.getByRole("switch", { name: /Remove background noise/ })).not.toBeChecked();
+
   // Push to talk: silent until a key is bound and held.
   await settings.getByRole("radio", { name: /Push to talk/ }).check();
   await expect(settings.getByText("Nobody will hear you until a push-to-talk key is set.")).toBeVisible();

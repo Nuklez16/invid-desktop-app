@@ -270,7 +270,7 @@ function Capture({ prefs, change, devices, onHotkeys }: SectionProps & { onHotke
 
       <fieldset class="vsettings__group">
         <legend>Processing</legend>
-        <Switch checked={prefs.noiseSuppression} label="Remove background noise" hint="Filters keyboards, fans and other steady noise." onChange={(noiseSuppression) => change({ noiseSuppression })} />
+        <Switch checked={prefs.noiseSuppression} label="Remove background noise" hint="Uses RNNoise to filter out keyboards, fans and other background noise." onChange={(noiseSuppression) => change({ noiseSuppression })} />
         <Switch checked={prefs.echoCancellation} label="Echo cancellation" hint="Stops your speakers feeding back into your microphone." onChange={(echoCancellation) => change({ echoCancellation })} />
         <Switch checked={prefs.autoGainControl} label="Automatic gain" hint="Evens out your volume as you move closer to or further from the microphone." onChange={(autoGainControl) => change({ autoGainControl })} />
       </fieldset>
