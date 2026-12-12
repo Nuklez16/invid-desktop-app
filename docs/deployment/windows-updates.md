@@ -19,12 +19,24 @@ Create an R2 S3 API token with **Object Read & Write** access to this bucket onl
 | Secret | `UPDATE_R2_SECRET_ACCESS_KEY` | Bucket-scoped S3 secret access key |
 | Secret | `TAURI_SIGNING_PRIVATE_KEY` | Tauri updater signing key, already configured |
 
+The workflows set no `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, so the configured key has no password. If the key is ever replaced with a password-protected one, add that secret and pass it as `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` next to `TAURI_SIGNING_PRIVATE_KEY` in the **Build NSIS installer** step of both `windows-update.yml` and `windows-release.yml`. Otherwise signing fails in CI.
+
 Keep a secure backup of the updater signing key. The public verification key is embedded in the Windows configuration. Future updates must be signed with the matching private key to reach existing installations. Updater signing verifies the downloaded package in the app. Windows Authenticode publisher signing is a separate setup. See [Tauri updater signing](https://v2.tauri.app/plugin/updater/#signing-updates).
+
+### Signed versions
+
+`src-tauri/tauri.windows.conf.json` sets `requireSignedVersion: true`. The updater then reads the version recorded in the signature's trusted comment, which the signature covers, and refuses any update where it doesn't match the `version` in `latest.json`. A signature without a recorded version is refused too. Signatures made before the Tauri CLI started recording the version have none. In practice:
+
+- A signed installer can't be served under a different version number. That rules out a rollback that publishes an old build as a new version: rebuild and re-sign it at the new version instead.
+- An installer signed by an older CLI, before signed versions existed, can't be re-published. Rebuild it with the current CLI.
+- The publish script already refuses older versions and any different installer for a version already published (see Publish below).
+
+The updater downloads over HTTPS with rustls. The app installs aws-lc-rs as the process-wide provider, so the download offers the post-quantum X25519MLKEM768 key exchange and uses it if `updates.invid.au` does. It still accepts a classical one ([ADR 0004](../adr/0004-voice-tls-is-1-3-post-quantum-only.md)). Either way, the minisign signature is what authenticates the installer.
 
 ## Publish
 
 1. Bump the npm, Cargo and Tauri versions together (`package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json` and `setup/src-tauri/Cargo.toml`; the setup's Tauri config reads `package.json`) and update the lockfiles. Merge the release to `master`.
-2. Run **Windows x64 update** (`windows-update.yml`) from `master`. It builds and signs the NSIS installer and publishes it to the feed, and nothing else: no Invid.au Setup and no silent-install check, so it is the quicker run when installed apps only need the new version. It does nothing when started from another branch. **Windows x64 installer** from `master` with **Publish this master build to the Windows update feed** enabled does the same and also builds Invid.au Setup. Builds triggered by a push to `master` also produce a signed artifact for review.
+2. Run **Windows x64 update** (`windows-update.yml`) from `master`. Before signing anything, it runs the unit tests (`npm run test:unit`) and the app crate's Rust tests on that commit. It then builds and signs the NSIS installer and publishes it to the feed, and nothing else: no Invid.au Setup and no silent-install check, so it is the quicker run when installed apps only need the new version. It does nothing when started from another branch. **Windows x64 installer** from `master` with **Publish this master build to the Windows update feed** enabled does the same and also builds Invid.au Setup. Builds triggered by a push to `master` also produce a signed artifact for review. **Windows x64 installer** runs the same tests before its build. The browser suite (`npm run test:e2e`) and the setup crate's tests run on every pull request (`ci.yml`), not in these workflows.
 3. The publishing job verifies the installer checksum, uploads the installer, then publishes the manifest, reading each back through the R2 API. It then requests the public feed and raises a warning, without failing, if the hostname refuses the runner (bot protection can answer 403 to CI addresses). Publication rejects older versions and any different installer for an already published version.
 4. Download `Invid.au-Setup-<version>.exe` from the `invid-desktop-windows-x64-setup` artifact of a **Windows x64 installer** run for new users (see [Installers](#installers)). Verify the first rollout on Windows with an older updater-enabled version installed.
 
@@ -50,12 +62,12 @@ Setup is a separate Tauri app in `setup/` (native crate `setup/src-tauri`, front
 3. On Windows, setup shows the version, the payload size and "Needs N MB of free space" from those values. The default folder is the template's per-user default, `%LOCALAPPDATA%\Invid Desktop`. Browse uses the native folder picker and, like the NSIS directory page, appends `Invid Desktop` to the folder picked. A folder on a drive without enough space, or one the account cannot write to, shows an inline error and blocks Install.
 4. Install writes the payload to `%TEMP%` and runs `<payload> /S /D=<folder>` (raw arguments: `/D=` must be last and unquoted). It waits for the exit code. Progress is the installer process's bytes written (`GetProcessIoCounters`) against the measured installed size, capped at 99%. The file name is the newest file to change in the install folder. Setup finishes at 100% only when the exit code is 0, `<folder>\<MainBinaryName>` exists and the uninstall key's `InstallLocation` is that folder. Anything else shows the error state.
 5. "Create a desktop shortcut" unticked: setup deletes `Desktop\Invid Desktop.lnk` afterwards, but only if the install created it. It does not pass `/NS`, which would also skip the Start menu shortcut.
-6. "Open Invid.au when I sign in": setup builds the same `auto-launch` 0.6.1 entry `tauri-plugin-autostart` makes for the app's own setting, with name `Invid Desktop`, the installed exe and `--hidden`. That writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (or HKLM when elevated) and its `StartupApproved\Run` value, so the setting shows the right state. Unticked removes the entry.
+6. "Open Invid.au when I sign in": setup builds the same `auto-launch` 0.6.1 entry `tauri-plugin-autostart` makes for the app's own setting, with name `Invid Desktop`, the installed exe and `--hidden`. It always writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` and its `StartupApproved\Run` value (`WindowsEnableMode::CurrentUser`), so the setting shows the right state. It never writes HKLM, even when setup runs as administrator. A machine-wide entry would start the app for every account on the PC, and neither the unelevated app nor the uninstaller could remove it. Before writing, setup removes any existing entry of that name. This includes an HKLM entry an earlier elevated setup left behind, which only an elevated setup has the rights to remove. Unticked, setup only removes.
 7. With an existing install (the uninstall key below), the options say which version is installed, lock the folder to the installed one (installing elsewhere would leave a second copy) and label the button Update, or Reinstall for the same or a newer version. Launch starts the installed exe detached. If setup itself was run as administrator, it starts the exe through Explorer so the app does not run elevated.
 
-Setup declares `asInvoker` in its manifest (`setup/src-tauri/setup.manifest`). Without it, Windows' installer detection would elevate an exe named "Setup", and the install could land in another account's profile. Setup's WebView profile lives in `%TEMP%\invid-setup-webview`. Setup needs the WebView2 runtime to open its own window. That is built into Windows 11 and current Windows 10. On a PC without it, use the NSIS installer, which downloads the runtime.
+Setup declares `asInvoker` in its manifest (`setup/src-tauri/setup.manifest`). Without it, Windows' installer detection would elevate an exe named "Setup", and the install could land in another account's profile. Setup's WebView profile lives in `%TEMP%\invid-setup-webview`. When setup exits, it starts a hidden `cmd.exe` that waits about three seconds for WebView2's processes to let go of the folder, then deletes it. An installer that a killed setup unpacked to `%TEMP%` is deleted by the next setup, once it is over an hour old. Setup needs the WebView2 runtime to open its own window. That is built into Windows 11 and current Windows 10. On a PC without it, use the NSIS installer, which downloads the runtime.
 
-To build setup locally on Windows, build the NSIS installer, then:
+To build setup locally on Windows, build the NSIS installer, then run the following.
 
 ```sh
 npm run build:setup
@@ -63,6 +75,8 @@ INVID_SETUP_PAYLOAD="src-tauri/target/release/bundle/nsis/Invid Desktop_<version
 INVID_SETUP_INSTALLED_BYTES=<bytes> \
 cargo build --manifest-path setup/src-tauri/Cargo.toml --release --features tauri/custom-protocol
 ```
+
+To compile or test setup without a real installer, for example to work on its window on another system, point `INVID_SETUP_PAYLOAD` at any non-empty file named `<anything>_<version>_x64-setup.exe` (the version from `package.json`) and set `INVID_SETUP_INSTALLED_BYTES=1`. This is what the pull-request check does. Setup then shows its window, but Install is refused outside Windows. `npm run dev:setup` previews only the frontend.
 
 ### What the NSIS template does
 
@@ -80,7 +94,7 @@ Setup relies on the Tauri 2 NSIS template in tauri-bundler 2.11.0, the version `
 | The reinstall/uninstall page is not shown in silent mode, so a reinstall or update overwrites files in place. Downgrades only abort when `allowDowngrades` is false (the default is true). | `installer.nsi` 241-242, 362-387 |
 | A missing WebView2 runtime is downloaded and installed silently. A failure aborts the install. | `webview2.nsh` 47-67 |
 | The app starts after a silent install only with `/R`. Setup doesn't pass it and launches the app itself. | `installer.nsi` 509-520 |
-| Uninstalling (not updating) deletes the `HKCU\…\Run` value named `${PRODUCTNAME}`, the sign-in entry. | `installer.nsi` 639-645 |
+| Uninstalling (not updating) deletes the `HKCU\…\Run` value named `${PRODUCTNAME}`, the sign-in entry. It doesn't touch HKLM, which is why setup never writes there. | `installer.nsi` 639-645 |
 | Exit codes are NSIS's own: 0 finished, 1 cancelled by the user, 2 aborted by the script (any `Abort` above). | NSIS manual, "Error Levels" |
 
 ### Installer artwork

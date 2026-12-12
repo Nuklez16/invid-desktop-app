@@ -35,3 +35,16 @@ export function ConfirmDialog({ confirm, onClose }: { confirm: Confirm; onClose:
     </Dialog>
   );
 }
+
+/** The words for a message that was deleted, in direct messages and voice chat alike. */
+export const DELETED_TEXT = "This message was deleted";
+/** A reply's preview when the message it answers was deleted. */
+export const DELETED_REPLY_TEXT = "Original message was deleted";
+
+/** The question before deleting a message. Holding Shift on Delete skips it. */
+export const deleteMessageConfirm = (run: () => Promise<unknown>): Confirm => ({
+  title: "Delete message",
+  body: "Delete this message for everyone? Hold Shift when you click Delete to skip this question.",
+  label: "Delete",
+  run,
+});

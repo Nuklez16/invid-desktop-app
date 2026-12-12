@@ -7,7 +7,7 @@
 // registered, so they are registered only while connected to a server.
 
 import { isTauri } from "@tauri-apps/api/core";
-import type { Hotkey } from "./bookmarks";
+import type { Hotkey } from "./prefs";
 
 export interface HotkeyAction {
   id: string;
@@ -28,6 +28,7 @@ export const HOTKEY_ACTIONS: HotkeyAction[] = [
   { id: "volume_up", label: "Volume up" },
   { id: "volume_down", label: "Volume down" },
   { id: "toggle_share", label: "Start or stop sharing your screen" },
+  { id: "toggle_away", label: "Go away or come back" },
   { id: "disconnect", label: "Disconnect from the server" },
 ];
 
@@ -82,18 +83,33 @@ export class Hotkeys {
 
   constructor(private readonly handler: Handler) {}
 
-  /** Binds `hotkeys`, replacing whatever was bound. `system` asks for system-wide keys. */
-  async bind(hotkeys: Hotkey[], system: boolean): Promise<void> {
+  /** Binds and releases run one after another, so two never interleave. */
+  private queue: Promise<void> = Promise.resolve();
+
+  /**
+   * Binds `hotkeys`, replacing whatever was bound. `system` asks for
+   * system-wide keys. Calls are serialised: a bind that is overtaken by a
+   * newer one before it starts does nothing, so only the newest takes effect.
+   */
+  bind(hotkeys: Hotkey[], system: boolean): Promise<void> {
     const generation = ++this.generation;
+    const run = this.queue.then(() => this.bindNow(generation, hotkeys, system));
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  private async bindNow(generation: number, hotkeys: Hotkey[], system: boolean): Promise<void> {
+    if (generation !== this.generation) return;
     await this.release();
     if (generation !== this.generation) return;
-    this.bound = hotkeys.filter((hotkey) => hotkey.keys);
+    this.bound = hotkeys.filter((hotkey) => typeof hotkey?.keys === "string" && hotkey.keys);
     this.failed = [];
     if (this.bound.length === 0) return;
     if (system && isTauri()) {
       const api = await import("@tauri-apps/plugin-global-shortcut").catch(() => null) as GlobalShortcuts | null;
-      if (generation !== this.generation) return;
       for (const keys of new Set(this.bound.map((hotkey) => hotkey.keys))) {
+        // Overtaken: the next bind in the queue releases what this one registered.
+        if (generation !== this.generation) return;
         try {
           if (!api) throw new Error("unavailable");
           await api.register(keys, (event) => this.fire(keys, event.state === "Pressed"));
@@ -101,7 +117,6 @@ export class Hotkeys {
         } catch {
           this.failed.push(keys);
         }
-        if (generation !== this.generation) return void this.release();
       }
     }
     // Whatever the system does not handle is caught while the window has the focus.
@@ -167,8 +182,10 @@ export class Hotkeys {
     for (const keys of registered) await api?.unregister(keys).catch(() => undefined);
   }
 
+  /** Releases every key once any bind in progress has finished. */
   stop(): void {
     this.generation += 1;
-    void this.release();
+    const run = this.queue.then(() => this.release());
+    this.queue = run.catch(() => undefined);
   }
 }

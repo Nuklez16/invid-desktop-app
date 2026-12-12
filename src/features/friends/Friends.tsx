@@ -32,7 +32,8 @@ export function Friends({ session, friends, requests, onMessage, onChanged }: Pr
   const visible = friends.filter(matches);
   const online = visible.filter(isOnline);
   const offline = tab === "all" ? visible.filter((friend) => !isOnline(friend)) : [];
-  const pending = requests.filter((request) => !answered.includes(request.id) && matches(request));
+  const unanswered = requests.filter((request) => !answered.includes(request.id));
+  const pending = unanswered.filter(matches);
   const picked = friends.filter((friend) => selected.includes(friend.id));
 
   async function answer(request: FriendRequest, accept: boolean) {
@@ -97,7 +98,7 @@ export function Friends({ session, friends, requests, onMessage, onChanged }: Pr
               onClick={() => { setTab(key); setSelected([]); }}
             >
               {key[0].toUpperCase() + key.slice(1)}
-              {key === "pending" && requests.length > 0 && <span class="count">{requests.length}</span>}
+              {key === "pending" && unanswered.length > 0 && <span class="count">{unanswered.length}</span>}
             </button>
           ))}
         </div>

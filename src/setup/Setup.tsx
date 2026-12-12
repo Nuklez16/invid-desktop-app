@@ -36,8 +36,8 @@ function existingNote(info: SetupInfo): string | null {
   if (!existing) return null;
   const where = "Setup installs into the same folder and keeps your sign-in and settings.";
   switch (existing.relation) {
-    case "older": return `Invid.au v${existing.version} is installed. ${where}`;
-    case "same": return `This version of Invid.au is already installed. ${where}`;
+    case "older": return `Invid Desktop v${existing.version} is installed. ${where}`;
+    case "same": return `This version of Invid Desktop is already installed. ${where}`;
     case "newer": return `A newer version, v${existing.version}, is installed. Setup will replace it with v${info.version}.`;
   }
 }
@@ -158,10 +158,10 @@ export function Setup() {
           <header class="setup__head">
             <img src={logo} alt="" />
             <div class="setup__heading">
-              <h1 class="setup__title">{step.kind === "done" ? "Setup complete" : "Install Invid.au"}</h1>
+              <h1 class="setup__title">{step.kind === "done" ? "Setup complete" : "Install Invid Desktop"}</h1>
               {info && (
                 <span class="setup__meta">
-                  Invid.au for Windows · v{info.version} · {(info.payloadBytes / MB).toFixed(1)} MB
+                  Invid Desktop for Windows · v{info.version} · {(info.payloadBytes / MB).toFixed(1)} MB
                 </span>
               )}
             </div>
@@ -181,7 +181,7 @@ export function Setup() {
           </ol>
 
           {failure ? (
-            <Outcome icon="error" tone="danger" title="Setup can’t start" text={failure} />
+            <Outcome icon="error" tone="danger" title="Setup can't start" text={failure} />
           ) : !info ? (
             <div class="setup__loading" role="status"><span class="spinner" aria-hidden="true" /><span class="overline">Preparing setup</span></div>
           ) : step.kind === "options" ? (
@@ -189,7 +189,7 @@ export function Setup() {
               <div class="setup__body">
                 <p class="setup__intro">Messages from invid.au, on your desktop. Your conversations and friends sync with your account.</p>
                 {info.existing && (
-                  <p class="setup__note" role="note"><Icon name="info" size={18} /><span>{existingNote(info)} If Invid.au is open, setup closes it first.</span></p>
+                  <p class="setup__note" role="note"><Icon name="info" size={18} /><span>{existingNote(info)} If Invid Desktop is open, setup closes it first.</span></p>
                 )}
                 <div class="field">
                   <label for="installPath">Install location</label>
@@ -207,7 +207,7 @@ export function Setup() {
                       class="button setup__browse"
                       onClick={() => void browse()}
                       disabled={!!info.existing}
-                      title={info.existing ? "Uninstall Invid.au first to move it to another folder" : undefined}
+                      title={info.existing ? "Uninstall Invid Desktop first to move it to another folder" : undefined}
                     >
                       <Icon name="folder_open" />Browse
                     </button>
@@ -218,8 +218,8 @@ export function Setup() {
                 </div>
                 <div class="setup__options">
                   <Option
-                    label="Open Invid.au when I sign in to my computer"
-                    hint="Starts in the tray so you don’t miss messages"
+                    label="Open Invid Desktop when I sign in to my computer"
+                    hint="Starts in the tray so you don't miss messages"
                     on={startup}
                     onChange={setStartup}
                   />
@@ -247,7 +247,7 @@ export function Setup() {
             <>
               <div class="setup__progress">
                 <div class="setup__progress-head">
-                  <span class="setup__progress-title" id="installingLabel">Installing Invid.au</span>
+                  <span class="setup__progress-title" id="installingLabel">Installing Invid Desktop</span>
                   <span class="setup__percent" aria-hidden="true">{step.percent}%</span>
                 </div>
                 <div
@@ -271,7 +271,7 @@ export function Setup() {
               <Outcome
                 icon="check"
                 tone="success"
-                title="Invid.au is installed"
+                title="Invid Desktop is installed"
                 text={`${shortcutDone ? "A shortcut is on your desktop. " : ""}Updates install automatically when the app starts.`}
                 extra={step.warning}
               />
@@ -283,7 +283,7 @@ export function Setup() {
                   class="button button--primary"
                   onClick={() => void native.launchApp().then(() => native.quit(), (error) => setStep({ kind: "error", message: errorMessage(error) }))}
                 >
-                  Launch Invid.au<Icon name="arrow_forward" />
+                  Launch Invid Desktop<Icon name="arrow_forward" />
                 </button>
               </footer>
             </>
@@ -291,7 +291,7 @@ export function Setup() {
             <>
               {step.kind === "cancelled"
                 ? <Outcome icon="close" tone="quiet" title="Setup closed" text="Nothing was installed." />
-                : <Outcome icon="error" tone="danger" title="Setup couldn’t finish" text={step.message} />}
+                : <Outcome icon="error" tone="danger" title="Setup couldn't finish" text={step.message} />}
               <footer class="setup__foot setup__foot--end">
                 <button ref={focusTarget} type="button" class="button" onClick={startAgain}>
                   <Icon name="restart_alt" />Start again

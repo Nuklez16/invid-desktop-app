@@ -1,19 +1,21 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { handOverFocus } from "./layers";
 import { toast } from "./toast";
 import { Icon } from "./ui";
 
-export interface MenuAction {
+interface MenuAction {
   icon?: string;
   label: string;
   /** Shortcut shown on the right, e.g. "Ctrl+C". */
   hint?: string;
   danger?: boolean;
   disabled?: boolean;
-  run: () => void;
+  /** Given the click, so an action can read Shift. */
+  run: (event: MouseEvent) => void;
 }
 
 /** A row of quick reactions across the top of a message menu. */
-export interface MenuReactions {
+interface MenuReactions {
   reactions: string[];
   onPick: (emoji: string) => void;
 }
@@ -50,8 +52,6 @@ export function openMenu(event: MouseEvent, entries: (MenuEntry | false | null |
   const tidied = tidy(entries);
   show(tidied.length ? { x: event.clientX, y: event.clientY, entries: tidied } : null);
 }
-
-export const closeMenu = () => show(null);
 
 const selectedText = () => window.getSelection()?.toString() ?? "";
 
@@ -155,9 +155,15 @@ export function ContextMenuHost() {
   const [menu, setMenu] = useState<Open | null>(null);
   const [place, setPlace] = useState<{ left: number; top: number } | null>(null);
   const box = useRef<HTMLDivElement>(null);
+  /** What had keyboard focus when the menu opened, to give it back. */
+  const opener = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
-    show = (next) => { setPlace(null); setMenu(next); };
+    show = (next) => {
+      if (next && !box.current) opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      setPlace(null);
+      setMenu(next);
+    };
     const fallback = (event: MouseEvent) => {
       if (event.defaultPrevented || (import.meta.env.DEV && event.shiftKey)) return;
       const field = editableField(event.target);
@@ -213,6 +219,17 @@ export function ContextMenuHost() {
     setPlace({ left, top });
   }, [menu]);
 
+  // Closed with nothing else focused (Escape, Tab or a pick), focus goes back.
+  useLayoutEffect(() => {
+    if (!menu) return undefined;
+    return () => {
+      if (box.current && box.current.isConnected) return;
+      const active = document.activeElement;
+      const target = opener.current;
+      if ((!active || active === document.body) && target && target !== document.body && target.isConnected) target.focus({ preventScroll: true });
+    };
+  }, [menu === null]);
+
   // Take keyboard focus once placed: a hidden element cannot be focused.
   useLayoutEffect(() => {
     if (place) box.current?.focus({ preventScroll: true });
@@ -238,6 +255,7 @@ export function ContextMenuHost() {
 
   const pick = (run: () => void) => {
     setMenu(null);
+    handOverFocus(opener.current);
     run();
   };
 
@@ -271,7 +289,7 @@ export function ContextMenuHost() {
             role="menuitem"
             class={`menu__item menu__item--sm${entry.danger ? " is-danger" : ""}`}
             disabled={entry.disabled}
-            onClick={() => pick(entry.run)}
+            onClick={(event) => pick(() => entry.run(event))}
           >
             {entry.icon && <Icon name={entry.icon} size={18} />}
             <span class="context-menu__label">{entry.label}</span>

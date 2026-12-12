@@ -1,0 +1,118 @@
+/* Mentions in voice chat: the @ picker above the message box, the pills in
+   messages, and the highlight of a message that mentions you. */
+
+.vmention-picker {
+  position: fixed;
+  z-index: var(--ui-z-popover);
+  max-height: min(320px, 50vh);
+  padding: 6px;
+  overflow-y: auto;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-panel);
+  background: var(--ui-overlay);
+  box-shadow: var(--ui-shadow-pop);
+}
+
+.vmention-picker__item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 36px;
+  padding: 4px 8px;
+  border-radius: var(--ui-radius-control);
+  color: var(--ui-text-2);
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.vmention-picker__item.is-active {
+  background: var(--ui-raised);
+  color: var(--ui-text);
+}
+
+.vmention-picker__name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vmention-picker__mark {
+  display: inline-flex;
+  flex: 0 0 24px;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--ui-sunken);
+  color: var(--ui-text-2);
+  font-weight: 700;
+}
+
+.vmention-picker__item small {
+  margin-left: auto;
+  overflow: hidden;
+  color: var(--ui-text-3);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Pills in a message */
+
+.vmention {
+  display: inline;
+  padding: 0 3px;
+  border: 0;
+  border-radius: 3px;
+  background: var(--ui-info-tint);
+  color: var(--ui-info);
+  font: inherit;
+  font-weight: 600;
+}
+
+button.vmention {
+  cursor: pointer;
+}
+
+button.vmention:hover {
+  text-decoration: underline;
+}
+
+button.vmention:focus-visible {
+  outline: none;
+  box-shadow: var(--ui-focus-ring);
+}
+
+.vmention--me,
+.vmention--everyone,
+.vmention--here {
+  background: var(--ui-warn-tint);
+  color: var(--ui-warn);
+}
+
+.vmention--unknown {
+  background: var(--ui-muted-fill);
+  color: var(--ui-text-3);
+}
+
+/* A message that mentions you, as Discord marks it */
+
+.vmention-body--me {
+  border-radius: 3px;
+  background: var(--ui-warn-tint);
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+.vmention-line,
+.vmention-line:hover {
+  background: var(--ui-warn-tint);
+  box-shadow: inset 2px 0 0 var(--ui-warn);
+}
+
+.vmention-line .vmention-body--me {
+  background: transparent;
+}

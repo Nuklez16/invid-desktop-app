@@ -1,156 +1,116 @@
-// The app's connection to one self-hosted voice server: the handshake, live
-// state over the WebSocket, text, admin requests, and the channel's media.
-// Screens read `state` through `useVoice` and call the methods here.
+// The app's connection to one self-hosted voice server. Screens read `state`
+// through `useVoice` and call the methods here; the work is done by:
+//
+//   state.ts          the state screens see, and useVoice
+//   connection.ts     tunnel, session, WebSocket requests, attempts and reconnect timing
+//   events.ts         the server's events applied to the state
+//   text.ts           channel text: history, live messages, edits, reactions
+//   transfers.ts      attachments and channel files, encrypted here
+//   away.ts           away, auto-away, activity and typing
+//   serverLog.ts      the server log
+//   hotkeyActions.ts  what hotkeys do, and keeping them bound
+//   stats.ts          media figures for client info
+//   keys.ts, media.ts end-to-end keys, and the channel's voice and screen shares
 
-import { useEffect, useState } from "preact/hooks";
 import type { Session } from "../api/auth";
-import { addressOf, loadVoicePrefs, onVoicePrefs, saveBookmark, saveVoicePrefs, type Bookmark, type VoicePrefs } from "./bookmarks";
-import { Hotkeys } from "./hotkeys";
+import { Away, Typing } from "./away";
+import { saveBookmark, type Bookmark } from "./bookmarks";
+import { givenUp, retryable, ServerConnection, type Attempt, type Frame } from "./connection";
+import { applyEvent, type EventHost } from "./events";
+import { HotkeyActions } from "./hotkeyActions";
+import { KeyManager } from "./keys";
+import { Media, NO_VOICE_ENCRYPTION } from "./media";
+import { loadVoicePrefs, onVoicePrefs, saveVoicePrefs } from "./prefs";
+import { ServerLog } from "./serverLog";
 import { playSound } from "./sounds";
-import { Media, type MediaCounters, type MediaStatus, type ScreenShare } from "./media";
-import { openTunnel, type Tunnel } from "./tunnel";
+import { IDLE, StateStore, type VoiceState } from "./state";
+import { StatsReporter } from "./stats";
+import { can, canServer, memberCanView, sendBlockReason } from "./permissions";
+import { setJumpHandler } from "./incoming";
+import { Search } from "./search";
+import { TextChannels } from "./text";
+import { Threads, type ThreadChange } from "./threads";
+import { Transfers } from "./transfers";
 import {
-  PasswordNeeded,
-  PROTOCOL,
   VoiceError,
   type Channel,
   type ChannelFile,
+  type CustomEmoji,
   type FileLimit,
   type Me,
   type Member,
   type MemberInfo,
+  type MediaItem,
+  type Ban,
+  type Override,
+  type Role,
+  type SealedAttachment,
   type ServerInfo,
   type TextMessage,
+  type Thread,
   type VoiceService,
 } from "./types";
 
-const REQUEST_TIMEOUT_MS = 10_000;
-const RETRY_MS = [2_000, 5_000, 10_000, 30_000];
-/** How often this app tells the server its media figures, for client info. */
-const STATS_EVERY_MS = 1_000;
-/** How often talking is reported as activity, at most. */
-const ACTIVITY_EVERY_MS = 10_000;
-
-export interface ChannelText {
-  messages: TextMessage[];
-  hasMore: boolean;
-  loaded: boolean;
-  loading: boolean;
+/** hello.overrides (a flat list) by channel. */
+function groupOverrides(value: unknown): Record<string, Override[]> {
+  const grouped: Record<string, Override[]> = {};
+  for (const override of Array.isArray(value) ? (value as Override[]) : []) (grouped[override.channelId] ??= []).push(override);
+  return grouped;
 }
 
-export interface VoiceState {
-  phase: "idle" | "connecting" | "connected" | "reconnecting";
-  /** The server being connected to or connected. */
-  address?: { host: string; port: number };
-  server?: { id: string; name: string; version: string };
-  me?: Me;
-  channels: Channel[];
-  members: Member[];
-  /** Whether the server's voice service is up. Text works without it. */
-  service: VoiceService;
-  /** The channel this person sits in. */
-  channelId: string | null;
-  media: MediaStatus;
-  mediaError: string;
-  muted: boolean;
-  deafened: boolean;
-  speaking: number[];
-  shares: ScreenShare[];
-  sharing: boolean;
-  text: Record<string, ChannelText>;
-  /** Unread text messages by channel, for channels not on screen. */
-  unread: Record<string, number>;
-  /** Why the connection ended (kicked, banned, server closed), until dismissed. */
-  notice: string;
-  messageLimit: number;
-  /** Whether channels take files here, and how large. */
-  fileLimit: FileLimit;
-  /** Bumped per channel when its files change, so an open list reloads. */
-  filesChanged: Record<string, number>;
-  /** Hotkeys the system would not register, usually because another app holds them. */
-  hotkeysFailed: string[];
-}
-
-const IDLE: VoiceState = {
-  phase: "idle",
-  channels: [],
-  members: [],
-  service: "stopped",
-  channelId: null,
-  media: "off",
-  mediaError: "",
-  muted: false,
-  deafened: false,
-  speaking: [],
-  shares: [],
-  sharing: false,
-  text: {},
-  unread: {},
-  notice: "",
-  messageLimit: 2000,
-  fileLimit: { maxBytes: 0, enabled: false },
-  filesChanged: {},
-  hotkeysFailed: [],
-};
-
-const EMPTY_TEXT: ChannelText = { messages: [], hasMore: false, loaded: false, loading: false };
-
-type Frame = Record<string, unknown>;
-
-async function call<T>(url: string, body?: object): Promise<T> {
-  let response: Response;
-  try {
-    response = await fetch(url, {
-      method: body ? "POST" : "GET",
-      headers: body ? { "Content-Type": "application/json" } : undefined,
-      body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      credentials: "omit",
-    });
-  } catch {
-    throw new VoiceError("unreachable", "Could not reach that server.");
+/** hello.reads as a record by channel. */
+function readMarkers(value: unknown): VoiceState["reads"] {
+  const reads: VoiceState["reads"] = {};
+  for (const item of Array.isArray(value) ? (value as { channelId: string; lastReadId: number; mentions: number }[]) : []) {
+    reads[item.channelId] = { lastReadId: Number(item.lastReadId) || 0, mentions: Number(item.mentions) || 0 };
   }
-  const data = await response.json().catch(() => undefined);
-  if (!response.ok || !data) {
-    throw new VoiceError(data?.error ?? "server_error", data?.message ?? `The server returned an error (${response.status}).`);
-  }
-  return data as T;
+  return reads;
 }
+
+export { serverLabel, useVoice, type ChannelText, type LogEntry, type LogKind, type VoiceState } from "./state";
 
 export class VoiceClient {
-  state: VoiceState = IDLE;
-  private readonly listeners = new Set<() => void>();
+  private readonly store = new StateStore();
+  private readonly connection: ServerConnection;
   private readonly media: Media;
-  private readonly hotkeys: Hotkeys;
-  private tunnel?: Tunnel;
-  private socket?: WebSocket;
-  private readonly pending = new Map<number, { resolve: (value: Frame) => void; reject: (error: Error) => void; timer: number }>();
-  private nextId = 1;
+  private readonly keys: KeyManager;
+  private readonly log: ServerLog;
+  private readonly text: TextChannels;
+  private readonly threads: Threads;
+  /** Searching the server's text (search.ts); screens watch `search.status`. */
+  readonly search: Search;
+  private readonly transfers: Transfers;
+  private readonly away: Away;
+  private readonly typingNotes: Typing;
+  private readonly stats: StatsReporter;
+  private readonly hotkeys: HotkeyActions;
+  private readonly events: EventHost;
   /** What to reconnect to. The password is kept only while connected. */
   private target?: { bookmark: Bookmark; password?: string };
-  /** The session with this server, for file transfers. */
-  private token = "";
-  private statsTimer?: number;
-  private lastCounters?: { at: number; counters: MediaCounters };
-  private lastActivity = 0;
-  private retryTimer?: number;
-  private retries = 0;
-  /** The channel whose text is on screen, so new messages there are read. */
-  private viewing: string | null = null;
+  /** The attempt of the `connect` call in progress, if any. */
+  private connecting?: Attempt;
+  /** A connect the server ended on purpose (too many devices), and why. */
+  private endedConnect?: { attempt: Attempt; error: VoiceError };
+  /** Stops taking up saved settings; set while connected. */
+  private stopPrefs?: () => void;
+  /** The channel whose text is on screen (`view`), or null. */
+  viewing: string | null = null;
   /** Called with a short notice the shell shows as a toast. */
   onNotice: (title: string, message: string) => void = () => undefined;
 
   constructor(private readonly session: Session) {
+    const store = this.store;
+    const request = <T extends Frame = Frame>(op: string, data: Frame = {}) => this.connection.request<T>(op, data);
+    this.connection = new ServerConnection({
+      event: (frame) => applyEvent(this.events, frame),
+      lost: () => this.lost(),
+    });
+    this.log = new ServerLog(store);
     this.media = new Media({
       status: (media, detail) => this.set({ media, mediaError: media === "failed" ? detail ?? "" : "" }),
       speaking: (speaking) => {
         this.set({ speaking });
-        // Talking is activity the server cannot see for itself.
-        const me = this.state.me?.id;
-        if (me !== undefined && speaking.includes(me) && Date.now() - this.lastActivity > ACTIVITY_EVERY_MS) {
-          this.lastActivity = Date.now();
-          this.request("activity").catch(() => undefined);
-        }
+        this.away.speaking(speaking);
       },
       shares: (shares) => {
         if (shares.length > this.state.shares.length) playSound("share_started");
@@ -162,96 +122,111 @@ export class VoiceClient {
         this.report();
         this.onNotice("Microphone unavailable", reason);
       },
+      secured: (voiceSecured) => this.set({ voiceSecured }),
     });
-    this.hotkeys = new Hotkeys((action, down) => this.hotkey(action, down));
-    // Settings saved anywhere in the app take effect at once.
-    onVoicePrefs((prefs) => {
-      void this.media.applyPrefs(prefs);
-      if (this.state.phase === "connected") this.bindHotkeys(prefs);
+    this.keys = new KeyManager({
+      request: <T,>(op: string, data: Record<string, unknown>) => request(op, data) as unknown as Promise<T>,
+      keysChanged: (ids) => {
+        for (const id of ids) {
+          const member = this.state.members.find((item) => item.id === id);
+          this.log.add("people", "warning", member ? "'s security keys changed. Check their security code." : "Someone's security keys changed. Check their security code.", member);
+        }
+        this.set({ keysChanged: [...new Set([...this.state.keysChanged, ...ids])] });
+      },
+      ownDevicesAdded: (count) => {
+        for (let index = 0; index < count; index++) this.log.add("people", "warning", "A new device was added to your account on this server");
+      },
+      textKeys: (channelId) => this.text.keysArrived(channelId),
+      historyChanged: (history) => this.set({ history }),
+      voiceChannel: () => this.state.channelId,
+      // A thread's readers are its channel's.
+      mayRead: (channelId, userId, strict) => memberCanView(this.state, this.state.threads[channelId]?.parentId ?? channelId, userId, strict),
+      voiceKey: (channelId, epoch, key) => {
+        if (channelId === this.state.channelId) void this.media.setKey(key, epoch % 16).catch(() => undefined);
+      },
     });
-  }
-
-  private bindHotkeys(prefs: VoicePrefs = loadVoicePrefs()): void {
-    void this.hotkeys.bind(prefs.hotkeys, prefs.globalHotkeys).then(() => {
-      if (this.hotkeys.failed.length === this.state.hotkeysFailed.length && this.hotkeys.failed.every((keys) => this.state.hotkeysFailed.includes(keys))) return;
-      this.set({ hotkeysFailed: [...this.hotkeys.failed] });
+    this.typingNotes = new Typing(store, request);
+    this.text = new TextChannels({
+      store,
+      keys: this.keys,
+      request,
+      sent: () => this.typingNotes.sent(),
+      bypassesSlowmode: (channelId) => this.canIn(this.parentOf(channelId), "text.bypassSlowmode"),
     });
-  }
-
-  /** A bound key was pressed, or let go for the actions that are held. */
-  private hotkey(action: string, down: boolean): void {
-    const prefs = loadVoicePrefs();
-    const cycle = async (kind: "audioinput" | "audiooutput", key: "inputId" | "outputId", what: string) => {
-      const devices = (await navigator.mediaDevices?.enumerateDevices().catch(() => []) ?? [])
-        .filter((device) => device.kind === kind && device.deviceId && device.deviceId !== "default" && device.deviceId !== "communications");
-      if (devices.length === 0) return;
-      const next = devices[(devices.findIndex((device) => device.deviceId === prefs[key]) + 1) % devices.length];
-      saveVoicePrefs({ ...prefs, [key]: next.deviceId });
-      this.onNotice(what, next.label || "Switched");
+    this.threads = new Threads({ store, request, forget: (threadId) => this.text.forget(threadId) });
+    this.search = new Search({
+      channels: () => this.state.channels.map((channel) => ({ id: channel.id, name: channel.name })),
+      threads: (channelId, archived) => this.threads.list(channelId, archived),
+      request,
+      sync: (channelId) => this.keys.sync(channelId),
+      open: (message) => this.keys.open(message.channelId, message.id, message.author.id, message.sealed ?? null),
+      userName: (id) => this.state.members.find((member) => member.id === id)?.username ?? this.authorName(id),
+      roleName: (id) => this.state.roles.find((role) => role.id === id)?.name,
+    });
+    // Notifications select the channel, then ask the text to show the message.
+    setJumpHandler((channelId, messageId) => void this.jumpTo(channelId, messageId).catch(() => undefined));
+    this.transfers = new Transfers({ store, connection: this.connection, keys: this.keys });
+    this.away = new Away({
+      store,
+      request,
+      setMuted: (muted) => this.setMuted(muted),
+      setDeafened: (deafened) => this.setDeafened(deafened),
+      report: () => this.report(),
+    });
+    this.stats = new StatsReporter({ counters: () => this.media.counters(), report: (figures) => request("stats.report", figures) });
+    this.hotkeys = new HotkeyActions({
+      store,
+      media: this.media,
+      setMuted: (muted) => this.setMuted(muted),
+      setDeafened: (deafened) => this.setDeafened(deafened),
+      setSharing: (on) => this.setSharing(on),
+      setAway: (away, message) => this.setAway(away, message),
+      disconnect: () => this.disconnect(),
+      notice: (title, message) => this.onNotice(title, message),
+    });
+    this.events = {
+      store,
+      media: this.media,
+      keys: this.keys,
+      log: this.log,
+      text: this.text,
+      threads: this.threads,
+      typing: this.typingNotes,
+      notice: (title, message) => this.onNotice(title, message),
+      end: (notice, code) => this.end(notice, code),
+      startMedia: (channelId, token) => this.startMedia(channelId, token),
     };
-    switch (action) {
-      case "ptt":
-        this.media.setTalkKey(down);
-        if (prefs.transmit === "ptt" && !this.state.muted) playSound(down ? "ptt_on" : "ptt_off");
-        break;
-      case "push_mute":
-        this.media.setMuteKey(down);
-        break;
-      case "toggle_mute":
-        if (!this.state.me?.serverMuted) this.setMuted(!this.state.muted);
-        break;
-      case "toggle_deafen":
-        this.setDeafened(!this.state.deafened);
-        break;
-      case "next_input":
-        void cycle("audioinput", "inputId", "Microphone");
-        break;
-      case "next_output":
-        void cycle("audiooutput", "outputId", "Speakers");
-        break;
-      case "toggle_transmit": {
-        const transmit = prefs.transmit === "ptt" ? "voice" : "ptt";
-        saveVoicePrefs({ ...prefs, transmit });
-        this.onNotice("Microphone", transmit === "ptt" ? "Push to talk" : "Voice activation");
-        break;
-      }
-      case "toggle_streams":
-        this.onNotice("Screen shares", this.media.toggleStreamsMuted() ? "Sound muted" : "Sound on");
-        break;
-      case "volume_up":
-      case "volume_down": {
-        const outputVolume = Math.min(1, Math.max(0, Math.round((prefs.outputVolume + (action === "volume_up" ? 0.1 : -0.1)) * 10) / 10));
-        saveVoicePrefs({ ...prefs, outputVolume });
-        break;
-      }
-      case "toggle_share":
-        if (this.state.media === "on") void this.setSharing(!this.state.sharing).catch(() => undefined);
-        break;
-      case "disconnect":
-        void this.disconnect();
-        break;
-      default:
-        break;
-    }
+  }
+
+  get state(): VoiceState {
+    return this.store.state;
   }
 
   subscribe(listener: () => void): () => void {
-    this.listeners.add(listener);
-    return () => void this.listeners.delete(listener);
+    return this.store.subscribe(listener);
   }
 
   private set(change: Partial<VoiceState>): void {
-    this.state = { ...this.state, ...change };
-    for (const listener of this.listeners) listener();
+    this.store.set(change);
   }
 
   get connected(): boolean {
     return this.state.phase === "connected";
   }
 
+  /** Whether this person holds a server permission (`channel.manage`, `member.ban`, ...). */
   can(action: string): boolean {
-    const held = this.state.me?.permissions ?? [];
-    return held.includes("*") || held.includes(action);
+    return canServer(this.state, action);
+  }
+
+  /** Whether this person holds a channel permission in a channel (`text.send`, `voice.connect`, ...). */
+  canIn(channelId: string | null | undefined, key: string): boolean {
+    return can(this.state, channelId, key);
+  }
+
+  /** Why this person can't post in a channel ("You're timed out until 21:40"), or null when they can. */
+  sendBlockReason(channelId: string): string | null {
+    return sendBlockReason(this.state, channelId);
   }
 
   // Connecting
@@ -259,123 +234,148 @@ export class VoiceClient {
   /**
    * Connects to a server. Rejects with TrustNeeded when its certificate has
    * to be confirmed (connect again with the fingerprint as `pin`) and with
-   * PasswordNeeded when it wants a password.
+   * PasswordNeeded when it wants a password. Rejects with code "cancelled"
+   * when it is disconnected (or another connect starts) before it finishes.
    */
   async connect(bookmark: Bookmark, password?: string): Promise<void> {
     await this.disconnect();
     this.set({ ...IDLE, phase: "connecting", address: { host: bookmark.host, port: bookmark.port } });
+    const attempt = this.connection.begin();
+    this.connecting = attempt;
+    this.connection.resetRetries();
     try {
-      await this.handshake(bookmark, password);
+      await this.handshake(attempt, bookmark, password, false);
     } catch (failure) {
-      this.teardown();
+      // Only the connect still wanted cleans up: a cancel or a newer connect has taken over.
+      if (this.endedConnect?.attempt === attempt) {
+        const ended = this.endedConnect.error;
+        this.endedConnect = undefined;
+        this.set({ notice: "" });
+        throw ended;
+      }
+      if (this.connecting !== attempt) throw failure;
+      this.connecting = undefined;
+      this.teardown(true);
       this.set(IDLE);
+      // Overtaken by nobody: the connection closed under it.
+      if (failure instanceof VoiceError && failure.code === "cancelled") throw new VoiceError("unreachable", "The server closed the connection.");
       throw failure;
     }
+    if (this.connecting === attempt) this.connecting = undefined;
   }
 
-  private async handshake(bookmark: Bookmark, password?: string): Promise<void> {
-    const tunnel = (this.tunnel = await openTunnel(bookmark.host, bookmark.port, bookmark.pin));
-    const info = await call<ServerInfo>(`${tunnel.http}/api/info`);
-    if (info.protocol !== PROTOCOL) {
-      throw new VoiceError("protocol", info.protocol > PROTOCOL
-        ? "This server needs a newer version of Invid Desktop."
-        : "This server runs an older version that this app can no longer connect to.");
-    }
-    if (info.passwordRequired && !password) throw new PasswordNeeded(false);
-
-    const { pass } = await this.session.request<{ pass: string }>("/voice/pass", { body: { serverId: info.serverId } });
-    let token: string;
-    try {
-      ({ token } = await call<{ token: string }>(`${tunnel.http}/api/session`, { pass, password }));
-    } catch (failure) {
-      if (failure instanceof VoiceError && (failure.code === "wrong_password" || failure.code === "password_required")) {
-        throw new PasswordNeeded(failure.code === "wrong_password");
-      }
-      throw failure;
-    }
-
-    const hello = await this.open(`${tunnel.ws}/api/ws?token=${encodeURIComponent(token)}`);
-    this.token = token;
-    window.clearInterval(this.statsTimer);
-    this.statsTimer = window.setInterval(() => void this.reportStats(), STATS_EVERY_MS);
-    const saved: Bookmark = { host: bookmark.host, port: bookmark.port, name: info.name, pin: tunnel.pin };
-    saveBookmark(saved);
-    this.target = { bookmark: saved, password };
-    this.retries = 0;
-    const limits = hello.limits as { message?: number; file?: FileLimit } | undefined;
+  /**
+   * Makes the connection, then this computer's device for the server. The
+   * server's `hello` is applied as soon as it comes, so events that arrive
+   * while the keys are set up change it rather than being overwritten.
+   */
+  private async handshake(attempt: Attempt, bookmark: Bookmark, password: string | undefined, reconnect: boolean): Promise<void> {
+    const { hello, info, tunnel } = await this.connection.dial(attempt, this.session, bookmark, password);
+    const me = hello.me as Me;
+    const limits = hello.limits as { message?: number; file?: FileLimit; attachments?: VoiceState["attachmentLimits"] } | undefined;
+    const prefs = loadVoicePrefs();
+    // A reconnect keeps mute, deafen and away as they were: nobody comes back
+    // talking after a drop. A new connection takes them from last time, as in TeamSpeak.
+    const kept = reconnect
+      ? { muted: this.state.muted, deafened: this.state.deafened, away: this.state.away, awayMessage: this.state.awayMessage }
+      : { ...(prefs.rememberMute ? { muted: prefs.muted, deafened: prefs.deafened } : { muted: false, deafened: false }), away: false, awayMessage: "" };
     this.set({
-      phase: "connected",
+      ...kept,
+      attachmentLimits: limits?.attachments ?? IDLE.attachmentLimits,
+      emojis: (hello.emojis as CustomEmoji[] | undefined) ?? [],
       server: hello.server as VoiceState["server"],
-      me: hello.me as Me,
+      me,
       channels: hello.channels as Channel[],
       members: hello.members as Member[],
       service: hello.voice as VoiceService,
       messageLimit: limits?.message ?? IDLE.messageLimit,
       fileLimit: limits?.file ?? IDLE.fileLimit,
       notice: "",
+      roles: (hello.roles as Role[] | undefined) ?? [],
+      overrides: groupOverrides(hello.overrides),
+      channelPermissions: (hello.channelPermissions as Record<string, string[]> | undefined) ?? {},
+      reads: readMarkers(hello.reads),
+      bans: null,
+      voiceElsewhere: null,
     });
-    this.bindHotkeys();
+
+    // This computer's device for the server, registered on every connect, and everyone else's, pinned.
+    const bundle = await this.keys.start(bookmark.host, bookmark.port, me.id);
+    attempt.check();
+    await this.keys.setDevices(hello.devices);
+    attempt.check();
+    this.set({ myDevices: this.keys.ownDevices(), history: this.keys.setHistory(hello.history ?? null) });
+    await this.connection.request("device.register", { bundle }).catch((failure) => {
+      if (attempt.live) this.onNotice("Encryption isn't ready", failure instanceof Error ? failure.message : "This device could not be registered with the server.");
+    });
+    attempt.check();
+
+    this.finishConnect(bookmark, password, info, tunnel.pin, reconnect);
+  }
+
+  /** The handshake finished: start everything that runs while connected. */
+  private finishConnect(bookmark: Bookmark, password: string | undefined, info: ServerInfo, pin: string | undefined, reconnect: boolean): void {
+    const saved: Bookmark = { host: bookmark.host, port: bookmark.port, name: info.name, pin, serverId: info.serverId };
+    saveBookmark(saved);
+    this.target = { bookmark: saved, password };
+    this.connection.connected();
+    this.set({ phase: "connected" });
+    this.stats.start();
+    this.text.start();
+    this.stopPrefs?.();
+    // Settings saved anywhere in the app take effect at once.
+    this.stopPrefs = onVoicePrefs((prefs) => {
+      void this.media.applyPrefs(prefs).catch(() => undefined);
+      if (this.state.phase === "connected") this.hotkeys.bind(prefs, true);
+    });
+    this.hotkeys.bind();
+    this.report();
+    this.away.watch();
+    if (reconnect) this.text.reloadAll();
+    this.log.add("people", "link", `Connected to ${this.state.server?.name ?? "the server"}`);
     playSound("connected");
   }
 
-  /** Opens the live connection and resolves with the server's `hello`. */
-  private open(url: string): Promise<Frame> {
-    return new Promise((resolve, reject) => {
-      const socket = new WebSocket(url);
-      this.socket = socket;
-      let greeted = false;
-      const timer = window.setTimeout(() => {
-        if (!greeted) socket.close();
-      }, REQUEST_TIMEOUT_MS);
-      socket.onmessage = (event) => {
-        let frame: Frame;
-        try {
-          frame = JSON.parse(String(event.data)) as Frame;
-        } catch {
-          return;
-        }
-        if (!greeted && frame.event === "hello") {
-          greeted = true;
-          clearTimeout(timer);
-          resolve(frame);
-        } else if (greeted && this.socket === socket) {
-          this.receive(frame);
-        }
-      };
-      socket.onclose = () => {
-        clearTimeout(timer);
-        if (!greeted) reject(new VoiceError("unreachable", "The server closed the connection."));
-        else if (this.socket === socket) this.lost();
-      };
-    });
-  }
-
-  /** Ends the connection for good and forgets the server. */
+  /** Ends the connection for good and forgets the server. Also cancels a connect in progress. */
   async disconnect(): Promise<void> {
     this.target = undefined;
-    clearTimeout(this.retryTimer);
+    this.connecting = undefined;
     if (this.state.phase === "connected") playSound("disconnected");
-    this.teardown();
+    this.teardown(true);
     await this.media.leave();
     if (this.state.phase !== "idle") this.set({ ...IDLE, notice: this.state.notice });
   }
 
-  private teardown(): void {
-    const socket = this.socket;
-    this.socket = undefined;
-    socket?.close();
-    for (const { reject, timer } of this.pending.values()) {
-      clearTimeout(timer);
-      reject(new VoiceError("disconnected", "The connection to the server was lost."));
-    }
-    this.pending.clear();
-    window.clearInterval(this.statsTimer);
-    this.statsTimer = undefined;
-    this.lastCounters = undefined;
+  /**
+   * Disconnects and lets go of everything this client holds, for when the
+   * session it belongs to ends. Disconnecting already does as much; this
+   * says so where a screen is done with the client.
+   */
+  dispose(): Promise<void> {
+    return this.disconnect();
+  }
+
+  /**
+   * Closes the connection and stops what runs while connected. `forget`
+   * (leaving the server for good) also wipes the keys and decrypted text
+   * held in memory and the decrypted attachments.
+   */
+  private teardown(forget: boolean): void {
+    this.connection.close();
+    this.stats.stop();
+    this.text.stop();
+    this.typingNotes.stop();
     this.hotkeys.stop();
-    this.token = "";
-    this.tunnel?.close();
-    this.tunnel = undefined;
+    this.away.stop(forget);
+    this.stopPrefs?.();
+    this.stopPrefs = undefined;
+    this.keys.stop();
+    this.keys.forgetVoice();
+    if (forget) {
+      this.keys.wipe();
+      this.search.clear();
+      this.transfers.dropBlobs();
+    }
   }
 
   /** The connection dropped without anyone asking: keep trying to return. */
@@ -383,164 +383,55 @@ export class VoiceClient {
     const target = this.target;
     const channelId = this.state.channelId;
     if (this.state.phase === "connected") playSound("connection_lost");
-    this.teardown();
+    this.teardown(false);
     void this.media.leave();
+    // Lost while connecting: the connect in progress fails and cleans up.
     if (!target) return;
     this.set({ phase: "reconnecting", channelId: null, speaking: [], members: [] });
-    const delay = RETRY_MS[Math.min(this.retries, RETRY_MS.length - 1)];
-    this.retries += 1;
-    this.retryTimer = window.setTimeout(() => {
-      this.handshake(target.bookmark, target.password).then(
-        () => (channelId ? this.join(channelId).catch(() => undefined) : undefined),
-        (failure) => {
-          this.teardown();
-          // A refusal will not change by asking again; anything else might.
-          if (failure instanceof VoiceError && failure.code !== "unreachable" && failure.code !== "server_error" && failure.code !== "full") {
-            this.end(failure.message);
-          } else if (this.target === target) {
-            this.lost();
-          }
-        },
-      );
-    }, delay);
+    this.connection.retryLater(() => void this.reconnect(target, channelId));
   }
 
-  /** The server ended the connection on purpose. */
-  private end(notice: string): void {
-    this.target = undefined;
-    clearTimeout(this.retryTimer);
-    this.teardown();
-    void this.media.leave();
-    this.set({ ...IDLE, notice });
-  }
-
-  // Requests and events
-
-  private request<T extends Frame = Frame>(op: string, data: Frame = {}): Promise<T> {
-    const socket = this.socket;
-    if (!socket || socket.readyState !== WebSocket.OPEN) {
-      return Promise.reject(new VoiceError("disconnected", "You are not connected to the server."));
-    }
-    const id = this.nextId++;
-    return new Promise<T>((resolve, reject) => {
-      const timer = window.setTimeout(() => {
-        this.pending.delete(id);
-        reject(new VoiceError("timeout", "The server did not answer in time."));
-      }, REQUEST_TIMEOUT_MS);
-      this.pending.set(id, { resolve: resolve as (value: Frame) => void, reject, timer });
-      socket.send(JSON.stringify({ id, op, ...data }));
-    });
-  }
-
-  private receive(frame: Frame): void {
-    if (typeof frame.re === "number") {
-      const waiting = this.pending.get(frame.re);
-      if (!waiting) return;
-      this.pending.delete(frame.re);
-      clearTimeout(waiting.timer);
-      if (frame.ok) waiting.resolve(frame);
-      else waiting.reject(new VoiceError(String(frame.error ?? "server_error"), String(frame.message ?? "The server refused that.")));
+  private async reconnect(target: NonNullable<VoiceClient["target"]>, channelId: string | null): Promise<void> {
+    const attempt = this.connection.begin();
+    try {
+      await this.handshake(attempt, target.bookmark, target.password, true);
+    } catch (failure) {
+      // Overtaken (disconnected, or a new connect): what overtook it owns the connection now.
+      if (!attempt.live || this.target !== target) return;
+      if (retryable(failure)) this.lost();
+      else this.end(givenUp(failure));
       return;
     }
-    const reason = typeof frame.reason === "string" ? frame.reason : "";
-    switch (frame.event) {
-      case "channels": {
-        const channels = frame.channels as Channel[];
-        const known = new Set(channels.map((channel) => channel.id));
-        const keep = <T,>(record: Record<string, T>) => Object.fromEntries(Object.entries(record).filter(([id]) => known.has(id)));
-        // A change to the voice quality of the channel the person is in applies at once.
-        const mine = this.state.channelId;
-        const before = this.state.channels.find((channel) => channel.id === mine)?.bitrate;
-        const after = channels.find((channel) => channel.id === mine)?.bitrate;
-        if (after !== undefined && after !== before) void this.media.setBitrate(after);
-        this.set({ channels, text: keep(this.state.text), unread: keep(this.state.unread) });
-        break;
-      }
-      case "files": {
-        const channelId = String(frame.channelId);
-        this.set({ filesChanged: { ...this.state.filesChanged, [channelId]: (this.state.filesChanged[channelId] ?? 0) + 1 } });
-        break;
-      }
-      case "presence": {
-        const members = frame.members as Member[];
-        const mine = members.find((member) => member.id === this.state.me?.id);
-        // People arriving in or leaving the channel this person stays in.
-        const here = this.state.channelId;
-        if (here && mine?.channelId === here) {
-          const inside = (list: Member[]) => new Set(list.filter((member) => member.channelId === here && member.id !== mine.id).map((member) => member.id));
-          const before = inside(this.state.members);
-          const after = inside(members);
-          if ([...after].some((id) => !before.has(id))) playSound("user_joined");
-          else if ([...before].some((id) => !after.has(id))) playSound("user_left");
-        }
-        this.set({ members, channelId: mine?.channelId ?? null });
-        break;
-      }
-      case "me": {
-        const me = frame.me as Me;
-        if (me.serverMuted && !this.state.me?.serverMuted) playSound("server_muted");
-        this.set({ me });
-        void this.media.setMayTalk(!me.serverMuted);
-        break;
-      }
-      case "message":
-        this.addMessage(frame.message as TextMessage);
-        break;
-      case "message.updated": {
-        const message = frame.message as TextMessage;
-        this.patchText(message.channelId, (text) => ({
-          ...text,
-          messages: text.messages.map((item) => (item.id === message.id ? message : item)),
-        }));
-        break;
-      }
-      case "moved": {
-        const channelId = typeof frame.channelId === "string" ? frame.channelId : null;
-        if (reason) this.onNotice(channelId ? "You were moved" : "You were removed from the channel", reason);
-        playSound("moved");
-        if (channelId && typeof frame.token === "string") void this.startMedia(channelId, frame.token);
-        else {
-          this.set({ channelId: null });
-          void this.media.leave();
-        }
-        break;
-      }
-      case "voice": {
-        const service = frame.voice as VoiceService;
-        const was = this.state.service;
-        this.set({ service });
-        if (service !== "running") {
-          this.set({ channelId: null });
-          void this.media.leave();
-          if (was === "running") this.onNotice("Voice is offline", "This server's voice service stopped. Text chat still works.");
-        }
-        break;
-      }
-      case "server":
-        this.set({ server: frame.server as VoiceState["server"] });
-        break;
-      case "kicked":
-        playSound("kicked");
-        this.end(reason ? `You were kicked: ${reason}` : "You were kicked from the server.");
-        break;
-      case "banned":
-        this.end(reason ? `You were banned: ${reason}` : "You were banned from the server.");
-        break;
-      case "replaced":
-        this.end("You connected to this server from somewhere else.");
-        break;
-      default:
-        break;
-    }
+    if (channelId && this.state.service === "running") this.join(channelId).catch(() => undefined);
+  }
+
+  /** The server ended the connection on purpose, or reconnecting can't succeed. */
+  private end(notice: string, code = "ended"): void {
+    // A connect in progress fails with the reason rather than as cancelled; the
+    // screen that asked to connect shows it, so there's no disconnect notice too.
+    const connecting = this.connecting;
+    if (connecting) this.endedConnect = { attempt: connecting, error: new VoiceError(code, notice) };
+    this.target = undefined;
+    this.connecting = undefined;
+    this.teardown(true);
+    void this.media.leave();
+    this.set({ ...IDLE, notice: connecting ? "" : notice });
   }
 
   // Voice
 
   private async startMedia(channelId: string, token: string): Promise<void> {
-    const tunnel = this.tunnel;
+    const tunnel = this.connection.tunnel;
     const channel = this.state.channels.find((item) => item.id === channelId);
     if (!tunnel || !channel) return;
-    this.set({ channelId });
+    if (!(await this.media.canEncrypt())) {
+      // Moved here by an admin, on a system that can't encrypt voice: out again.
+      this.connection.request("channel.leave").catch(() => undefined);
+      this.onNotice("Voice unavailable", NO_VOICE_ENCRYPTION);
+      return;
+    }
+    if (channelId !== this.state.channelId) this.keys.forgetVoice();
+    this.set({ channelId, voiceElsewhere: null });
     await this.media.join({
       url: tunnel.ws,
       token,
@@ -549,23 +440,37 @@ export class VoiceClient {
       deafened: this.state.deafened,
       mayTalk: !this.state.me?.serverMuted,
     });
+    // Back in the same room (voice dropped and was rejoined, or moved into the
+    // channel already in): the people in it did not change, so the server does
+    // not rekey, and the voice keys already held are the room's. A new
+    // channel gets its key from the server's rekey instead.
+    if (this.state.channelId === channelId) await this.keys.replayVoice(channelId).catch(() => false);
   }
 
   async join(channelId: string): Promise<void> {
     if (channelId === this.state.channelId && this.state.media !== "failed" && this.state.media !== "off") return;
-    const { token } = await this.request<{ token: string }>("channel.join", { channelId });
-    if (this.state.channelId && this.state.channelId !== channelId) playSound("channel_switched");
+    if (!(await this.media.canEncrypt())) throw new VoiceError("unsupported", NO_VOICE_ENCRYPTION);
+    // Taken before asking: the server's presence update, which comes first, moves it.
+    const was = this.state.channelId;
+    const { token } = await this.connection.request<{ token: string }>("channel.join", { channelId });
+    if (was && was !== channelId) playSound("channel_switched");
     await this.startMedia(channelId, token);
   }
 
   async leave(): Promise<void> {
     this.set({ channelId: null });
-    await Promise.all([this.media.leave(), this.request("channel.leave").catch(() => undefined)]);
+    this.keys.forgetVoice();
+    await Promise.all([this.media.leave(), this.connection.request("channel.leave").catch(() => undefined)]);
   }
 
   /** Tells the server what to show beside this person's name. */
   private report(): void {
-    void this.request("voice.state", { muted: this.state.muted, deafened: this.state.deafened }).catch(() => undefined);
+    const { muted, deafened, away, awayMessage } = this.state;
+    void this.connection.request("voice.state", { muted, deafened, away, awayMessage }).catch(() => undefined);
+    const prefs = loadVoicePrefs();
+    if (prefs.rememberMute && !this.away.holdingMute && (prefs.muted !== muted || prefs.deafened !== deafened)) {
+      saveVoicePrefs({ ...prefs, muted, deafened });
+    }
   }
 
   setMuted(muted: boolean): void {
@@ -574,14 +479,14 @@ export class VoiceClient {
     if (muted !== this.state.muted) playSound(muted ? "mic_muted" : "mic_unmuted");
     else if (deafened !== this.state.deafened) playSound("sound_unmuted");
     this.set({ muted, deafened });
-    void this.media.setDeafened(deafened).then(() => this.media.setMuted(muted));
+    void this.media.setDeafened(deafened).then(() => this.media.setMuted(muted)).catch(() => undefined);
     this.report();
   }
 
   setDeafened(deafened: boolean): void {
     if (deafened !== this.state.deafened) playSound(deafened ? "sound_muted" : "sound_unmuted");
     this.set({ deafened });
-    void this.media.setDeafened(deafened);
+    void this.media.setDeafened(deafened).catch(() => undefined);
     this.report();
   }
 
@@ -594,82 +499,207 @@ export class VoiceClient {
     this.media.setStreamMuted(userId, muted);
   }
 
+  /** Shows this person as away (or back). `automatic` is for auto-away, which undoes itself on return. */
+  setAway(away: boolean, message = "", automatic = false): void {
+    this.away.set(away, message, automatic);
+  }
+
+  /** Called as the person types in a channel's message box. */
+  typing(channelId: string): void {
+    this.typingNotes.typing(channelId);
+  }
+
+  // Server log
+
+  /** Empties the server log on this computer. */
+  clearLog(): void {
+    this.log.clear();
+  }
+
   // Text
-
-  private patchText(channelId: string, change: (text: ChannelText) => ChannelText): void {
-    const current = this.state.text[channelId] ?? EMPTY_TEXT;
-    this.set({ text: { ...this.state.text, [channelId]: change(current) } });
-  }
-
-  private addMessage(message: TextMessage): void {
-    const current = this.state.text[message.channelId];
-    // History not loaded yet will include this message when it is.
-    if (current?.loaded && !current.messages.some((item) => item.id === message.id)) {
-      this.patchText(message.channelId, (text) => ({ ...text, messages: [...text.messages, message] }));
-    }
-    const seen = this.viewing === message.channelId && document.hasFocus();
-    if (message.author.id !== this.state.me?.id && message.channelId === this.state.channelId) playSound("message");
-    if (!seen && message.author.id !== this.state.me?.id) {
-      this.set({ unread: { ...this.state.unread, [message.channelId]: (this.state.unread[message.channelId] ?? 0) + 1 } });
-    }
-  }
 
   /** Marks a channel's text as on screen (or nothing, with null). */
   view(channelId: string | null): void {
     this.viewing = channelId;
-    if (channelId && this.state.unread[channelId]) {
-      const { [channelId]: _read, ...unread } = this.state.unread;
-      this.set({ unread });
+    this.text.view(channelId);
+  }
+
+  /**
+   * Shows a channel's or thread's text: from the read marker when there is
+   * something new, else at the present. With `earlier`, the page before the window.
+   */
+  loadText(channelId: string, earlier = false): Promise<void> {
+    return earlier ? this.text.older(channelId) : this.text.open(channelId);
+  }
+
+  /** The page after the window, towards the present. */
+  loadNewer(channelId: string): Promise<void> {
+    return this.text.newer(channelId);
+  }
+
+  /**
+   * Shows a message in its channel or thread: loads around it when it isn't
+   * in the window, and lights it up. `state.jump` asks the screen to select it.
+   */
+  jumpTo(channelId: string, messageId: number): Promise<void> {
+    return this.text.jumpTo(channelId, messageId);
+  }
+
+  /** Back to the newest messages. */
+  jumpToPresent(channelId: string): Promise<void> {
+    return this.text.present(channelId);
+  }
+
+  /** The reader is at the bottom with the window focused: moves the read marker (throttled). */
+  markRead(channelId: string): void {
+    this.text.markRead(channelId);
+  }
+
+  /** "Mark as read": up to the newest message, loaded or not. */
+  markAllRead(channelId: string): Promise<void> {
+    return this.text.markAllRead(channelId);
+  }
+
+  /** Marks a thread as open beside its channel (or none). */
+  viewThread(threadId: string | null): void {
+    this.text.viewThread(threadId);
+  }
+
+  /** A thread's channel, or the id itself for a channel. */
+  parentOf(channelId: string): string {
+    return this.state.threads[channelId]?.parentId ?? channelId;
+  }
+
+  /** Seconds between one person's messages in a channel or thread (0 is off). */
+  slowmode(channelId: string): number {
+    return this.text.slowmode(channelId);
+  }
+
+  /** Someone's name from the text loaded, for people not online. */
+  private authorName(id: number): string | undefined {
+    for (const text of Object.values(this.state.text)) {
+      const found = text.messages.find((message) => message.author.id === id);
+      if (found) return found.author.username;
     }
+    return undefined;
   }
 
-  /** Loads the newest page of a channel's text, or an earlier one. */
-  async loadText(channelId: string, earlier = false): Promise<void> {
-    const current = this.state.text[channelId] ?? EMPTY_TEXT;
-    if (current.loading || (current.loaded && !earlier) || (earlier && !current.hasMore)) return;
-    this.patchText(channelId, (text) => ({ ...text, loading: true }));
-    try {
-      const before = earlier ? current.messages[0]?.id : undefined;
-      const page = await this.request<{ messages: TextMessage[]; hasMore: boolean }>("text.history", { channelId, before });
-      this.patchText(channelId, (text) => {
-        const known = new Set(page.messages.map((message) => message.id));
-        return {
-          messages: [...page.messages, ...text.messages.filter((message) => !known.has(message.id))].sort((a, b) => a.id - b.id),
-          hasMore: page.hasMore,
-          loaded: true,
-          loading: false,
-        };
-      });
-    } catch (failure) {
-      this.patchText(channelId, (text) => ({ ...text, loading: false }));
-      throw failure;
-    }
+  // Pins and threads (community.md sections 6 and 7)
+
+  pin(messageId: number, on: boolean): Promise<unknown> {
+    return this.text.pin(messageId, on);
   }
 
-  async sendText(channelId: string, body: string): Promise<void> {
-    const { message } = await this.request<{ message: TextMessage }>("text.send", { channelId, body });
-    this.addMessage(message);
+  /** A channel's pinned messages, newest pin first, opened. */
+  pins(channelId: string): Promise<TextMessage[]> {
+    return this.text.pins(channelId);
   }
 
-  editText(messageId: number, body: string): Promise<unknown> {
-    return this.request("text.edit", { messageId, body });
+  /** A channel's open threads, or its archived ones; kept in `state.threads`. */
+  listThreads(channelId: string, archived = false): Promise<Thread[]> {
+    return this.threads.list(channelId, archived);
+  }
+
+  /** A thread by id, from `state.threads` or its channel's lists. */
+  findThread(threadId: string, parentId: string): Promise<Thread | undefined> {
+    return this.threads.find(threadId, parentId);
+  }
+
+  /** Starts a thread in a channel, from a message when given. */
+  createThread(channelId: string, name: string, messageId?: number): Promise<Thread> {
+    return this.threads.create(channelId, name, messageId);
+  }
+
+  /** Renames, archives, unarchives, locks or unlocks a thread. */
+  updateThread(threadId: string, change: ThreadChange): Promise<Thread> {
+    return this.threads.update(threadId, change);
+  }
+
+  /** Deletes a thread (its creator's channel managers, `text.manage`). */
+  deleteThread(threadId: string): Promise<unknown> {
+    return this.request("channel.delete", { channelId: threadId });
+  }
+
+  /** Sends a message, sealed: the server never gets its text, nor its attachments' keys. */
+  sendText(channelId: string, body: string, attachments: SealedAttachment[] = [], replyTo: number | null = null): Promise<void> {
+    return this.text.send(channelId, body, attachments, replyTo);
+  }
+
+  /** Replaces a message's text, sealed again with the same uid and attachments. */
+  editText(message: TextMessage, body: string): Promise<void> {
+    return this.text.edit(message, body);
+  }
+
+  /** Adds or takes back this person's reaction, showing it at once. */
+  react(message: TextMessage, emoji: string, on: boolean): Promise<void> {
+    return this.text.react(message, emoji, on);
   }
 
   deleteText(messageId: number): Promise<unknown> {
-    return this.request("text.delete", { messageId });
+    return this.text.delete(messageId);
+  }
+
+  // Attachments and files
+
+  /** Where a server emoji is shown from. It carries the session, so it is not for sharing. */
+  mediaUrl(kind: "emojis", id: string): string {
+    return this.transfers.mediaUrl(kind, id);
+  }
+
+  /**
+   * A blob: URL of an attachment, decrypted here. Release it when it is off
+   * screen; the last few stay decrypted for a while.
+   */
+  acquireMedia(item: MediaItem): Promise<string> {
+    return this.transfers.acquireMedia(item);
+  }
+
+  releaseMedia(id: string): void {
+    this.transfers.releaseMedia(id);
+  }
+
+  /**
+   * Encrypts an image, video or sound and uploads it for a message about to
+   * be sent. Its key, real name and type go in the sealed message. `onProgress` gets 0 to 1.
+   */
+  uploadAttachment(channelId: string, file: File, onProgress: (done: number) => void, signal?: AbortSignal): Promise<SealedAttachment> {
+    return this.transfers.uploadAttachment(channelId, file, onProgress, signal);
+  }
+
+  /** A channel's files, newest first, with each one's sealed record opened. */
+  listFiles(channelId: string): Promise<ChannelFile[]> {
+    return this.transfers.listFiles(channelId);
+  }
+
+  deleteFile(fileId: string): Promise<unknown> {
+    return this.transfers.deleteFile(fileId);
+  }
+
+  /** Downloads a file, decrypts it here and saves it under its real name. */
+  saveFile(file: ChannelFile): Promise<void> {
+    return this.transfers.saveFile(file);
+  }
+
+  /** Encrypts a file and uploads it to a channel, its name and key sealed beside it. `onProgress` is called with 0 to 1. `signal` cancels. */
+  uploadFile(channelId: string, file: File, onProgress: (done: number) => void, signal?: AbortSignal): Promise<ChannelFile> {
+    return this.transfers.uploadFile(channelId, file, onProgress, signal);
   }
 
   // Admin and roles. The server checks every one of these.
+
+  private request<T extends Frame = Frame>(op: string, data: Frame = {}): Promise<T> {
+    return this.connection.request<T>(op, data);
+  }
 
   redeemKey(key: string): Promise<unknown> {
     return this.request("key.redeem", { key });
   }
 
-  createChannel(name: string): Promise<{ channel: Channel }> {
-    return this.request("channel.create", { name });
+  createChannel(input: Pick<Channel, "name" | "kind" | "topic"> & Partial<Pick<Channel, "bitrate" | "screenshare" | "slowmode">>): Promise<{ channel: Channel }> {
+    return this.request("channel.create", input);
   }
 
-  updateChannel(channelId: string, change: Partial<Pick<Channel, "name" | "topic" | "bitrate" | "screenshare">> & { isDefault?: true }): Promise<unknown> {
+  updateChannel(channelId: string, change: Partial<Pick<Channel, "name" | "topic" | "bitrate" | "screenshare" | "slowmode">> & { isDefault?: true }): Promise<unknown> {
     return this.request("channel.update", { channelId, ...change });
   }
 
@@ -701,103 +731,73 @@ export class VoiceClient {
     return this.request("member.admin", { userId, admin });
   }
 
-  // Client info
+  // Roles, channel permissions, time-outs and bans (community.md sections 1, 2 and 8)
+
+  createRole(input: Partial<Pick<Role, "colour" | "permissions" | "mentionable" | "hoist">> & { name: string }): Promise<{ role: Role }> {
+    return this.request("role.create", input);
+  }
+
+  updateRole(roleId: string, change: Partial<Pick<Role, "name" | "colour" | "permissions" | "mentionable" | "hoist">>): Promise<{ role: Role }> {
+    return this.request("role.update", { roleId, ...change });
+  }
+
+  deleteRole(roleId: string): Promise<unknown> {
+    return this.request("role.delete", { roleId });
+  }
+
+  /** Every role but everyone and Admin, bottom to top. */
+  reorderRoles(roleIds: string[]): Promise<unknown> {
+    return this.request("role.reorder", { roleIds });
+  }
+
+  /** Gives someone exactly these roles (not everyone). */
+  setMemberRoles(userId: number, roleIds: string[]): Promise<unknown> {
+    return this.request("member.roles", { userId, roleIds });
+  }
+
+  /** Sets a channel's override for everyone or a role; both lists empty removes it. */
+  setChannelPermissions(channelId: string, target: string, allow: string[], deny: string[]): Promise<unknown> {
+    return this.request("channel.permissions", { channelId, target, allow, deny });
+  }
+
+  /** Stops someone posting for `minutes` (up to 10080); 0 lifts it. */
+  timeout(userId: number, minutes: number): Promise<unknown> {
+    return this.request("member.timeout", { userId, minutes });
+  }
+
+  /** Loads the ban list into `state.bans`; the `bans` event keeps it current. */
+  async loadBans(): Promise<Ban[]> {
+    const { bans } = await this.request<{ bans: Ban[] }>("bans.list");
+    this.set({ bans });
+    return bans;
+  }
+
+  unban(userId: number): Promise<unknown> {
+    return this.request("member.unban", { userId });
+  }
+
+  // Client info and security
 
   memberInfo(userId: number): Promise<MemberInfo> {
     return this.request<{ info: MemberInfo }>("member.info", { userId }).then((reply) => reply.info);
   }
 
-  /**
-   * Tells the server how this app's media connection is doing, every few
-   * seconds while in a channel, so anyone's client info can show it.
-   */
-  private async reportStats(): Promise<void> {
-    const counters = await this.media.counters();
-    if (!counters) {
-      this.lastCounters = undefined;
-      return;
-    }
-    const now = performance.now();
-    const last = this.lastCounters;
-    this.lastCounters = { at: now, counters };
-    // Totals that went down mean a new media connection: start again.
-    if (!last || counters.bytesSent < last.counters.bytesSent || counters.bytesReceived < last.counters.bytesReceived) return;
-    const seconds = (now - last.at) / 1000;
-    if (seconds <= 0) return;
-    const lossOf = (lost: number, passed: number) => (lost + passed > 0 ? Math.max(0, (lost / (lost + passed)) * 100) : 0);
-    const sent = counters.packetsSent - last.counters.packetsSent;
-    const lostSent = counters.lostSent - last.counters.lostSent;
-    this.request("stats.report", {
-      bytesSent: counters.bytesSent,
-      bytesReceived: counters.bytesReceived,
-      rateSent: (counters.bytesSent - last.counters.bytesSent) / seconds,
-      rateReceived: (counters.bytesReceived - last.counters.bytesReceived) / seconds,
-      lossSent: sent > 0 ? Math.min(100, Math.max(0, (lostSent / sent) * 100)) : 0,
-      lossReceived: lossOf(counters.lostReceived - last.counters.lostReceived, counters.packetsReceived - last.counters.packetsReceived),
-      voiceBitrate: counters.voiceBitrate,
-    }).catch(() => undefined);
+  /** A person's security code, from their pinned devices (or this person's own). */
+  securityCode(userId: number): Promise<string | null> {
+    return this.keys.securityCode(userId);
   }
 
-  // Channel files
-
-  async listFiles(channelId: string): Promise<ChannelFile[]> {
-    const reply = await this.request<{ files: ChannelFile[]; limit: FileLimit }>("files.list", { channelId });
-    if (reply.limit.maxBytes !== this.state.fileLimit.maxBytes || reply.limit.enabled !== this.state.fileLimit.enabled) this.set({ fileLimit: reply.limit });
-    return reply.files;
+  /** Removes one of this person's other devices from the server: it gets no later keys. */
+  removeDevice(deviceId: string): Promise<unknown> {
+    return this.request("device.remove", { deviceId });
   }
 
-  deleteFile(fileId: string): Promise<unknown> {
-    return this.request("file.delete", { fileId });
-  }
-
-  /** A link that downloads the file. It carries the session, so it is not for sharing. */
-  fileUrl(file: ChannelFile): string {
-    return `${this.tunnel?.http ?? ""}/api/files/${encodeURIComponent(file.id)}?token=${encodeURIComponent(this.token)}`;
-  }
-
-  /** Uploads a file to a channel. `onProgress` is called with 0 to 1. `signal` cancels. */
-  uploadFile(channelId: string, file: File, onProgress: (done: number) => void, signal?: AbortSignal): Promise<ChannelFile> {
-    const tunnel = this.tunnel;
-    if (!tunnel || this.state.phase !== "connected") return Promise.reject(new VoiceError("disconnected", "You are not connected to the server."));
-    const limit = this.state.fileLimit;
-    if (!limit.enabled) return Promise.reject(new VoiceError("files_off", "File transfer is switched off on this server."));
-    if (file.size === 0) return Promise.reject(new VoiceError("invalid", `${file.name} is empty.`));
-    if (file.size > limit.maxBytes) {
-      return Promise.reject(new VoiceError("too_large", `${file.name} is too large. Files can be up to ${Math.floor(limit.maxBytes / 1048576)} MB on this server.`));
-    }
-    const query = new URLSearchParams({ token: this.token, channel: channelId, name: file.name });
-    return new Promise((resolve, reject) => {
-      // XMLHttpRequest, for upload progress.
-      const upload = new XMLHttpRequest();
-      upload.open("POST", `${tunnel.http}/api/files?${query}`);
-      upload.responseType = "json";
-      upload.setRequestHeader("Content-Type", "application/octet-stream");
-      upload.upload.onprogress = (event) => onProgress(event.lengthComputable ? event.loaded / event.total : 0);
-      upload.onload = () => {
-        const reply = upload.response as { ok?: boolean; file?: ChannelFile; error?: string; message?: string } | null;
-        if (upload.status === 200 && reply?.file) resolve(reply.file);
-        else reject(new VoiceError(reply?.error ?? "server_error", reply?.message ?? "The server did not take the file."));
-      };
-      upload.onerror = () => reject(new VoiceError("unreachable", "The upload was interrupted."));
-      upload.onabort = () => reject(new VoiceError("cancelled", "Upload cancelled."));
-      signal?.addEventListener("abort", () => upload.abort());
-      upload.send(file);
-    });
+  /** This person has seen that someone's keys changed. */
+  acknowledgeKeys(userId: number): void {
+    if (this.state.keysChanged.includes(userId)) this.set({ keysChanged: this.state.keysChanged.filter((id) => id !== userId) });
   }
 
   dismissNotice(): void {
     this.set({ notice: "" });
   }
 }
-
-/** The client's state, re-rendering the component when it changes. */
-export function useVoice(client: VoiceClient): VoiceState {
-  const [state, setState] = useState(client.state);
-  useEffect(() => {
-    setState(client.state);
-    return client.subscribe(() => setState(client.state));
-  }, [client]);
-  return state;
-}
-
-export const serverLabel = (state: VoiceState) => state.server?.name ?? (state.address ? addressOf(state.address) : "Voice server");

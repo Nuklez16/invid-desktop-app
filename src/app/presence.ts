@@ -12,7 +12,7 @@ const ACTIVE_WITHIN_MS = HEARTBEAT_MS + CHECK_MS;
 const INPUT_EVENTS = ["pointerdown", "pointermove", "keydown", "wheel"] as const;
 
 /** Time since the last keyboard or mouse input anywhere on the computer. */
-async function systemIdleMs(): Promise<number | null> {
+export async function systemIdleMs(): Promise<number | null> {
   if (!isTauri()) return null;
   const idle = await invoke<number | null>("system_idle_ms").catch(() => null);
   return typeof idle === "number" ? idle : null;

@@ -1,0 +1,38 @@
+/* Voice mode's dialog forms: fields, hints and the certificate fingerprint. */
+
+/* Dialogs */
+.voice-form {
+  display: grid;
+  gap: 16px;
+}
+
+.voice-form__hint {
+  color: var(--ui-text-3);
+  font-size: 12px;
+}
+
+.voice-form input[type="range"] {
+  width: 100%;
+  accent-color: var(--ui-accent);
+}
+
+.voice-form select.input {
+  appearance: auto;
+}
+
+.fingerprint {
+  margin-top: 16px;
+  padding: 12px;
+  border: 1px solid var(--ui-control-border);
+  border-radius: var(--ui-radius-control);
+  background: var(--ui-sunken);
+  font-family: var(--ui-font-mono);
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.fingerprint + .alert {
+  margin-top: 16px;
+}

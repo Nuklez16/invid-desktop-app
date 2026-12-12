@@ -368,8 +368,10 @@
 }
 
 .thread--empty {
+  flex-direction: column;
   align-items: center;
   justify-content: center;
+  gap: 16px;
 }
 
 .thread__head {
@@ -760,9 +762,15 @@ button.attachment:hover {
   box-shadow: var(--ui-shadow-pop);
 }
 
+/* On hover, and for keyboard users when the message or one of its buttons has focus. */
 .message:hover .message__actions,
 .message:focus-within .message__actions {
   display: flex;
+}
+
+.message:focus-visible {
+  outline: 2px solid var(--ui-accent-line);
+  outline-offset: -2px;
 }
 
 .message__actions .icon-button:hover,
@@ -1367,11 +1375,11 @@ button.attachment:hover {
   }
 }
 
-/* Full-size photo viewer */
+/* Full-size photo viewer, under the title bar so the window can still be moved */
 .lightbox {
   position: fixed;
-  inset: 0;
-  z-index: 75;
+  inset: var(--ui-nav-height) 0 0;
+  z-index: var(--ui-z-viewer);
   display: flex;
   align-items: center;
   justify-content: center;

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { relativeTime } from "../components/time";
 import { toastError } from "../components/toast";
 import { Icon, isAbort, useDismiss } from "../components/ui";
@@ -30,6 +30,9 @@ interface Props {
 
 const badge = (count: number) => (count > 99 ? "99+" : String(count));
 
+/** Unread mentions in every channel and thread of the connected voice server. */
+const voiceMentions = (reads: Record<string, { mentions: number }>) => Object.values(reads).reduce((sum, read) => sum + (read.mentions > 0 ? read.mentions : 0), 0);
+
 export function TitleBar({ session, summary, onHome, onSummaryChanged, mode = "messages", voice, onOpenVoice }: Props) {
   return (
     <nav class="titlebar" aria-label="Main" data-tauri-drag-region>
@@ -50,7 +53,7 @@ export function TitleBar({ session, summary, onHome, onSummaryChanged, mode = "m
             <Icon name="chat_bubble" />
             {summary.messagesUnread > 0 && <span class="tool__badge">{badge(summary.messagesUnread)}</span>}
           </button>
-          {voice && voiceSupported && <ConnectionsTool voice={voice} active={mode === "voice"} onOpen={onOpenVoice!} />}
+          {voice && voiceSupported && <VoiceTool voice={voice} active={mode === "voice"} onOpen={onOpenVoice!} />}
           <Notifications session={session} unread={summary.notificationsUnread} onChanged={onSummaryChanged!} />
         </div>
       )}
@@ -60,19 +63,24 @@ export function TitleBar({ session, summary, onHome, onSummaryChanged, mode = "m
 }
 
 /** Switches to Voice mode. A dot shows a voice server is connected, whichever mode is on screen. */
-function ConnectionsTool({ voice, active, onOpen }: { voice: VoiceClient; active: boolean; onOpen: () => void }) {
-  const phase = useVoice(voice).phase;
+function VoiceTool({ voice, active, onOpen }: { voice: VoiceClient; active: boolean; onOpen: () => void }) {
+  const state = useVoice(voice);
+  const phase = state.phase;
+  // Unread mentions across the connected server (the server's counts), apart from Invid.au's badges.
+  const mentions = phase === "connected" ? voiceMentions(state.reads) : 0;
   return (
     <button
       type="button"
       class={`tool${active ? " is-active" : ""}${phase !== "idle" ? " is-live" : ""}`}
-      aria-label="Connections"
+      aria-label="Voice"
       aria-current={active ? "page" : undefined}
-      title="Connections (Ctrl+2)"
+      title={mentions ? `Voice (Ctrl+2): ${mentions} unread ${mentions === 1 ? "mention" : "mentions"}` : "Voice (Ctrl+2)"}
       onClick={onOpen}
     >
       <Icon name="lan" />
-      {phase !== "idle" && <span class={`tool__dot${phase === "connected" ? "" : " tool__dot--waiting"}`} />}
+      {mentions > 0
+        ? <span class="tool__badge tool__badge--voice" data-voice-mentions={mentions}>{badge(mentions)}</span>
+        : phase !== "idle" && <span class={`tool__dot${phase === "connected" ? "" : " tool__dot--waiting"}`} />}
     </button>
   );
 }
@@ -81,7 +89,8 @@ function Notifications({ session, unread, onChanged }: { session: Session; unrea
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<Notification[] | null>(null);
   const [error, setError] = useState(false);
-  useDismiss(open, () => setOpen(false));
+  const root = useRef<HTMLDivElement>(null);
+  useDismiss(open, () => setOpen(false), root);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -108,7 +117,7 @@ function Notifications({ session, unread, onChanged }: { session: Session; unrea
   }
 
   return (
-    <div class="popover-anchor" data-popover>
+    <div class="popover-anchor" ref={root}>
       <button
         type="button"
         class={`tool${open ? " is-open" : ""}`}

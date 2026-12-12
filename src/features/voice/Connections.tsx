@@ -26,7 +26,12 @@ export function ConnectDialog({ voice, bookmark, onClose, onConnected }: {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const live = useRef(true);
+  const passwordField = useRef<HTMLInputElement>(null);
   useEffect(() => () => { live.current = false; }, []);
+  // The password field appears once the server asks for one: it takes the focus.
+  useEffect(() => {
+    if (needsPassword) passwordField.current?.focus();
+  }, [needsPassword]);
 
   async function connect(pin?: string) {
     const parsed = parseAddress(address);
@@ -38,9 +43,12 @@ export function ConnectDialog({ voice, bookmark, onClose, onConnected }: {
     setError("");
     try {
       await voice.connect({ ...parsed, name: "", pin: pin ?? findBookmark(parsed)?.pin }, password || undefined);
-      // Land in the default channel, as people expect from a voice server.
+      // Land in the default channel, as people expect from a voice server,
+      // unless this account is already in voice on another device: joining
+      // here would take voice from it.
       const landing = voice.state.channels.find((channel) => channel.isDefault);
-      if (landing && voice.state.service === "running") {
+      const inVoiceElsewhere = Boolean(voice.state.members.find((member) => member.id === voice.state.me?.id)?.channelId);
+      if (landing && voice.state.service === "running" && !inVoiceElsewhere) {
         voice.join(landing.id).catch((failure) => toastError("Couldn't join the channel", failure));
       }
       if (live.current) onConnected();
@@ -68,6 +76,7 @@ export function ConnectDialog({ voice, bookmark, onClose, onConnected }: {
   if (trust) {
     return (
       <Dialog
+        key="trust"
         title={trust.changed ? "This server's identity changed" : "Check this server's identity"}
         onClose={onClose}
         footer={(
@@ -99,6 +108,7 @@ export function ConnectDialog({ voice, bookmark, onClose, onConnected }: {
 
   return (
     <Dialog
+      key="connect"
       title="Connect to a voice server"
       onClose={onClose}
       footer={(
@@ -115,7 +125,6 @@ export function ConnectDialog({ voice, bookmark, onClose, onConnected }: {
             id="voice-address"
             class="input input--lg"
             placeholder="voice.example.com or 203.0.113.10"
-            autoFocus
             autoComplete="off"
             spellcheck={false}
             value={address}
@@ -129,7 +138,7 @@ export function ConnectDialog({ voice, bookmark, onClose, onConnected }: {
               id="voice-password"
               class="input input--lg"
               type="password"
-              autoFocus
+              ref={passwordField}
               autoComplete="off"
               value={password}
               onInput={(event) => setPassword(event.currentTarget.value)}

@@ -1,6 +1,6 @@
 # Invid Desktop
 
-The desktop messaging client for Invid.au: sign-in, direct messages, friends and notifications, kept running in the system tray.
+The desktop client for Invid.au: sign-in, direct messages, friends and notifications, kept running in the system tray, and connections to self-hosted voice servers for voice, text chat and screen sharing.
 
 ## Language
 
@@ -41,8 +41,12 @@ The app's link to one **Voice server**. A person has at most one at a time, and 
 _Avoid_: Session, call
 
 **Channel**:
-A named place on a **Voice server** where people talk, with its own text chat. A connected person sits in one channel or in none.
+A named place on a **Voice server** where people talk, with its own text chat. A connected person sits in one channel or in none. Where the difference matters it is called a voice channel, as opposed to a **Text channel**.
 _Avoid_: Room, lobby
+
+**Text channel**:
+A named place on a **Voice server** for text chat, attachments and files only. Nobody sits in it or talks in it, and it is never the **Default channel**.
+_Avoid_: Chat room, text-only channel
 
 **Default channel**:
 The **Channel** a person lands in when their **Connection** opens.
@@ -53,7 +57,7 @@ A short-lived statement from Invid.au of who a person is, made out to one **Voic
 _Avoid_: Token, ticket, login
 
 **Fingerprint**:
-The short identity of a **Voice server** reached by IP address, which the person confirms the first time they connect and the app holds the server to afterwards.
+The short identity of a **Voice server** whose certificate no public authority vouches for, such as a self-signed one, whether the server is addressed by domain or by IP address. The person confirms it the first time they connect, and the app holds the server to it afterwards.
 _Avoid_: Certificate, key, hash
 
 **Saved server**:
@@ -78,3 +82,29 @@ A person has closed their own microphone.
 **Deafened**:
 A person has chosen to hear nothing from their **Channel**; they are not heard either.
 _Avoid_: Speakers off, sound muted
+
+### End-to-end encryption
+
+**Device**:
+One install of the app as it is known to a **Voice server**, with its own keys. A person may have several. Each one receives keys separately and can be removed on its own.
+_Avoid_: Client, install, session
+
+**Security code**:
+Twelve groups of five digits that sum up a person's **Devices**. Two people compare what one sees for the other with what the other sees as their own, to confirm that nobody added a device in between.
+_Avoid_: Safety number, fingerprint, verification code
+
+**Epoch**:
+One numbered generation of the keys for a **Channel**'s voice or text. A new epoch begins when the people who may read change, and on a regular schedule. Messages stay tied to the epoch they were written in.
+_Avoid_: Key version, generation, session key
+
+**History device**:
+A **Device** that belongs to a **Voice server** itself. The server's operator may turn it on so that newcomers can read older text history without waiting for a member. While it is on, that operator can read the server's text history.
+_Avoid_: Server key, escrow, backup device
+
+**Not encrypted**:
+The label on a message or file from before a **Voice server** encrypted end to end. Nothing new is ever sent this way.
+_Avoid_: Plain, insecure, legacy
+
+**Server log**:
+The running account of what happens on a **Voice server** while a person is connected: people connecting, leaving and moving, admin actions, file changes, and changed **Devices**.
+_Avoid_: Activity feed, audit log, history

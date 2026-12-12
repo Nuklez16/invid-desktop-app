@@ -587,7 +587,7 @@ textarea::placeholder {
 
 .popover {
   position: absolute;
-  z-index: 30;
+  z-index: var(--ui-z-popover);
   border: 1px solid var(--ui-control-border);
   border-radius: var(--ui-radius-panel);
   background: var(--ui-surface);
@@ -651,7 +651,7 @@ textarea::placeholder {
 /* Right-click menu: the popover and menu styles, opened at the pointer */
 .context-menu {
   position: fixed;
-  z-index: 80;
+  z-index: var(--ui-z-menu);
   min-width: 208px;
   max-width: 280px;
   outline: none;
@@ -743,11 +743,17 @@ textarea::placeholder {
   background: var(--ui-overlay);
 }
 
-/* Dialogs and toasts */
+/* A button that opens a popover, wrapped so a click on it counts as inside. */
+.popover-toggle {
+  display: contents;
+}
+
+/* Dialogs and toasts. The backdrop starts under the title bar, so the window
+   can still be moved, minimised or closed while a dialog is open. */
 .scrim {
   position: fixed;
-  inset: 0;
-  z-index: 60;
+  inset: var(--ui-nav-height) 0 0;
+  z-index: var(--ui-z-dialog);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -756,9 +762,14 @@ textarea::placeholder {
   backdrop-filter: blur(3px);
 }
 
+/* A dialog fits the window: its head and buttons stay put and the body scrolls. */
 .dialog {
+  display: flex;
+  flex-direction: column;
   width: min(520px, 100%);
+  max-height: 100%;
   overflow: hidden;
+  outline: none;
   border: 1px solid var(--ui-control-border);
   border-radius: var(--ui-radius-panel);
   background: var(--ui-surface);
@@ -767,6 +778,7 @@ textarea::placeholder {
 
 .dialog__head {
   display: flex;
+  flex: none;
   align-items: flex-start;
   gap: 12px;
   padding: 20px 24px 16px;
@@ -777,7 +789,9 @@ textarea::placeholder {
 }
 
 .dialog__body {
+  min-height: 0;
   padding: 4px 24px 20px;
+  overflow-y: auto;
 }
 
 .dialog__text {
@@ -786,16 +800,21 @@ textarea::placeholder {
 
 .dialog__foot {
   display: flex;
+  flex: none;
   justify-content: flex-end;
   gap: 10px;
   padding: 8px 24px 20px;
 }
 
-.toast {
+/* Always there, empty between toasts, so screen readers announce each one. */
+.toast-region {
   position: fixed;
   top: calc(var(--ui-nav-height) + 12px);
   right: 16px;
-  z-index: 70;
+  z-index: var(--ui-z-toast);
+}
+
+.toast {
   display: flex;
   align-items: flex-start;
   gap: 12px;
@@ -827,4 +846,23 @@ textarea::placeholder {
   color: var(--ui-text);
   font-size: 14px;
   font-weight: 600;
+}
+
+/* A glyph with a line through it, for a muted microphone. */
+.icon-off {
+  position: relative;
+  display: inline-flex;
+}
+
+.icon-off::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 8%;
+  width: 84%;
+  height: 2px;
+  border-radius: 1px;
+  background: currentcolor;
+  box-shadow: 0 0 0 1.5px var(--surface, var(--ui-canvas));
+  transform: rotate(-45deg);
 }

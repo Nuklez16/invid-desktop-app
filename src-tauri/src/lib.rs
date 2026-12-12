@@ -178,6 +178,7 @@ fn set_unread(app: AppHandle, count: u32) {
 
 #[tauri::command]
 fn quit_app(app: AppHandle) {
+    app.state::<tunnel::Tunnels>().close_all();
     app.exit(0);
 }
 
@@ -233,6 +234,19 @@ fn idle_ms() -> Option<u64> {
 }
 
 pub fn run() {
+    // HTTPS to invid.au (tauri-plugin-http) and to the update feed
+    // (tauri-plugin-updater) goes through reqwest 0.12 with rustls, which
+    // takes the process-wide default provider when one is installed and only
+    // otherwise falls back to ring; the updater installs ring as the default
+    // before its first check if none is set. aws-lc-rs installed here first
+    // offers X25519MLKEM768 ahead of the classical groups, so those
+    // connections are post-quantum wherever the server supports it. It is not
+    // limited the way the voice tunnel is (see tunnel.rs): invid.au and the
+    // update feed may still answer with classical X25519 or TLS 1.2. The call
+    // fails only if a provider is already installed, which nothing does
+    // before this point.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
     let builder = tauri::Builder::default()
         // Must be the first plugin. Starting the app again while it sits in
         // the tray brings the running window forward instead.

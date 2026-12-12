@@ -40,4 +40,15 @@
   --ui-radius-pill: 999px;
   --ui-nav-height: 64px;
   --ui-pane-head: 72px;
+
+  /* Stacking for everything that sits over the page, lowest first. Numbers
+     below 30 are local to one component (a toolbar over its message). */
+  --ui-z-popover: 30; /* menus and pickers anchored in the page */
+  --ui-z-titlebar: 50;
+  --ui-z-floating: 55; /* the reaction picker, which may reach up over the title bar */
+  --ui-z-dialog: 60; /* dialogs and their backdrop */
+  --ui-z-viewer: 65; /* photo and image viewers */
+  --ui-z-overlay: 75; /* the update card opened from the tray menu */
+  --ui-z-menu: 80; /* the right-click menu */
+  --ui-z-toast: 90; /* toasts, over everything */
 }

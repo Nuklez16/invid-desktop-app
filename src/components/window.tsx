@@ -3,7 +3,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import logo from "../assets/brand/logo.svg";
 import { Icon } from "./ui";
 
-export function windowAction(action: "minimize" | "toggleMaximize" | "close"): void {
+function windowAction(action: "minimize" | "toggleMaximize" | "close"): void {
   if (isTauri()) void getCurrentWindow()[action]().catch(() => undefined);
 }
 
