@@ -556,6 +556,29 @@ test("menu text sits left beside its icon, and the details panel stays as it was
   await expect(details).toBeVisible();
 });
 
+test("presence follows the person: active while they use the computer, not once they stop", async ({ page }) => {
+  const beats: unknown[] = [];
+  page.on("request", (request) => {
+    if (request.url().endsWith("/mobile/presence/heartbeat")) beats.push(request.postDataJSON());
+  });
+  await page.clock.install();
+  await mockApi(page);
+  await logIn(page);
+  await expect.poll(() => beats).toEqual([{ active: true }]);
+
+  // Nothing is touched for two and a half minutes: the app stays online, no
+  // longer active.
+  await page.clock.runFor("02:30");
+  await expect.poll(() => beats.at(-1)).toEqual({ active: false });
+
+  // Coming back is reported within seconds, well before the next minute's beat.
+  const before = beats.length;
+  await page.mouse.move(200, 200);
+  await page.clock.runFor(6_000);
+  await expect.poll(() => beats.length).toBe(before + 1);
+  expect(beats.at(-1)).toEqual({ active: true });
+});
+
 test("a remembered session resumes without the log-in form", async ({ page }) => {
   await mockApi(page);
   await page.addInitScript(() => {

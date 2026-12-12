@@ -6,7 +6,8 @@ Invid Desktop uses a local Preact and TypeScript UI built by Vite and displayed 
 
 | Area | Location |
 | --- | --- |
-| Startup, session restore, unread polling, presence heartbeat | `src/app/App.tsx` |
+| Startup, session restore, unread polling, going offline on quit | `src/app/App.tsx` |
+| Presence heartbeat: online while the computer is in use, idle once it is not | `src/app/presence.ts` |
 | Title bar, notifications panel, window controls | `src/app/TitleBar.tsx` |
 | Browser links, window actions, unread badge, quit | `src/app/native.ts` |
 | Start-up update card | `src/app/Boot.tsx`, `src/app/updater.ts` |

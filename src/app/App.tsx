@@ -8,16 +8,18 @@ import { isAbort, Spinner } from "../components/ui";
 import { Login } from "../features/auth/Login";
 import { Messages } from "../features/messages/Messages";
 import { Session, type SignedIn } from "../services/api/auth";
-import { goOffline, heartbeat, unreadSummary, type UnreadSummary } from "../services/api/social";
+import { goOffline, unreadSummary, type UnreadSummary } from "../services/api/social";
 import { Boot, type BootState } from "./Boot";
-import { setUnreadBadge } from "./native";
+import { onQuitRequested, quitApp, setUnreadBadge } from "./native";
 import { announceNewMessage } from "./notify";
+import { keepPresence } from "./presence";
 import { loadPrefs, onPrefsChanged, savePrefs, type Prefs } from "./prefs";
 import { TitleBar } from "./TitleBar";
 import { runStartupUpdate, updatesSupported, type UpdateState } from "./updater";
 
 const SUMMARY_POLL_MS = 20_000;
-const HEARTBEAT_MS = 60_000;
+// Quitting waits this long for the server to hear the person has gone.
+const QUIT_OFFLINE_MS = 2_000;
 
 function Splash({ label }: { label: string }) {
   return (
@@ -73,6 +75,9 @@ export function App() {
     const off = listen("check-updates", () => void checkForUpdates());
     return () => void off.then((unlisten) => unlisten(), () => undefined);
   }, []);
+
+  // Signed out, nobody is online to take offline, so Quit exits at once.
+  useEffect(() => (session ? undefined : onQuitRequested(quitApp)), [session]);
 
   function signedIn(auth: SignedIn, remember: boolean) {
     try {
@@ -131,14 +136,20 @@ function Workspace({ session, onSignedOut }: { session: Session; onSignedOut: ()
       });
     };
     refresh.current();
-    const beat = () => void heartbeat(session).catch(() => undefined);
-    beat();
-    const timers = [setInterval(() => refresh.current(), SUMMARY_POLL_MS), setInterval(beat, HEARTBEAT_MS)];
+    const poll = setInterval(() => refresh.current(), SUMMARY_POLL_MS);
+    const stopPresence = keepPresence(session);
     return () => {
       view.abort();
-      timers.forEach(clearInterval);
+      clearInterval(poll);
+      stopPresence();
     };
   }, [session]);
+
+  // Quit drops the person offline straight away. A crash or a sleeping
+  // computer leaves the platform to notice the heartbeats have stopped.
+  useEffect(() => onQuitRequested(() => {
+    void goOffline(session, QUIT_OFFLINE_MS).catch(() => undefined).then(quitApp);
+  }), [session]);
 
   useEffect(() => {
     setUnreadBadge(summary.messagesUnread);
