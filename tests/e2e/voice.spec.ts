@@ -8,6 +8,7 @@
 // tunnel and its certificate prompt are not covered here (see
 // src-tauri/src/tunnel.rs and its tests).
 
+import { readFileSync } from "node:fs";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -143,9 +144,10 @@ async function openApp(browser: Browser, user: typeof ana): Promise<Page> {
   return page;
 }
 
+/** Voice mode, then a new server by address. */
 async function connect(page: Page) {
   await page.getByRole("button", { name: "Connections" }).click();
-  await page.getByRole("menuitem", { name: "Connect" }).click();
+  await page.getByRole("button", { name: "Connect to a server", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Connect to a voice server" });
   await dialog.getByLabel("Server address").fill(address);
   await dialog.getByRole("button", { name: "Connect" }).click();
@@ -168,9 +170,13 @@ test("two people connect, hear each other, chat, share a screen and an admin mod
   const benPage = await openApp(browser, ben);
 
   // An address that is not one is refused before anything is sent.
+  // Connections switches to Voice mode; with no saved server it offers to connect.
+  await expect(anaPage.getByRole("button", { name: "Messages" })).toHaveAttribute("aria-current", "page");
   await anaPage.getByRole("button", { name: "Connections" }).click();
-  await shot(anaPage, "19-voice-connections");
-  await anaPage.getByRole("menuitem", { name: "Connect" }).click();
+  await expect(anaPage.getByRole("button", { name: "Connections" })).toHaveAttribute("aria-current", "page");
+  await expect(anaPage.getByRole("complementary", { name: "Voice server" })).toContainText("No saved servers yet");
+  await shot(anaPage, "19-voice-mode-empty");
+  await anaPage.getByRole("button", { name: "Connect to a server", exact: true }).click();
   await shot(anaPage, "20-voice-connect");
   await anaPage.getByLabel("Server address").fill("not an address!");
   await anaPage.getByRole("dialog").getByRole("button", { name: "Connect" }).click();
@@ -239,8 +245,73 @@ test("two people connect, hear each other, chat, share a screen and an admin mod
   await benPage.getByRole("button", { name: "Stop sharing your screen" }).click();
   await expect(anaPage.getByLabel("Screen shares")).toHaveCount(0);
 
-  // Nobody is an admin yet, so there is nothing to manage with.
-  await expect(anaPage.getByRole("button", { name: "Channel", exact: true })).toHaveCount(0);
+  // Messages and Voice are two modes: the voice bar stays in both, and leads back.
+  await anaPage.keyboard.press("Control+1");
+  await expect(anaPage.getByRole("button", { name: "Messages" })).toHaveAttribute("aria-current", "page");
+  await expect(anaPage.getByRole("complementary", { name: "Conversations" })).toBeVisible();
+  await expect(channels(anaPage)).toHaveCount(0);
+  await expect(anaPage.getByRole("group", { name: "Voice" })).toContainText("Lobby");
+  await shot(anaPage, "24-voice-bar-in-messages");
+  await anaPage.getByTitle("Open server").click();
+  await expect(channels(anaPage)).toBeVisible();
+  await anaPage.keyboard.press("Control+1");
+  await anaPage.keyboard.press("Control+2");
+  await expect(anaPage.getByRole("log", { name: "Lobby text chat" })).toContainText("in 5");
+
+  // Channel files: Ben uploads one from the channel's header, Ana finds it
+  // from the channel's menu and downloads it, and only Ben may delete it.
+  await benPage.getByRole("button", { name: "Files in Lobby" }).click();
+  const benFiles = benPage.getByRole("dialog", { name: "Files in Lobby" });
+  await expect(benFiles).toContainText("No files here yet");
+  await benFiles.getByLabel("Choose files to upload").setInputFiles({ name: "tuesday demo.txt", mimeType: "text/plain", buffer: Buffer.from("round 14 onwards\n".repeat(500)) });
+  await expect(benFiles.getByRole("list", { name: "Files" })).toContainText("tuesday demo.txt");
+  await expect(benFiles.getByRole("list", { name: "Files" })).toContainText("8.3 KB · ben");
+
+  await channels(anaPage).getByRole("button", { name: /^Lobby/ }).click({ button: "right" });
+  await anaPage.getByRole("menuitem", { name: "Files" }).click();
+  const anaFiles = anaPage.getByRole("dialog", { name: "Files in Lobby" });
+  await expect(anaFiles.getByRole("button", { name: "Delete tuesday demo.txt" })).toHaveCount(0);
+  const [download] = await Promise.all([
+    anaPage.waitForEvent("download"),
+    anaFiles.getByRole("link", { name: "Download tuesday demo.txt" }).click(),
+  ]);
+  expect(download.suggestedFilename()).toBe("tuesday demo.txt");
+  expect(readFileSync(await download.path(), "utf8")).toBe("round 14 onwards\n".repeat(500));
+  await shot(anaPage, "26-voice-files");
+  // Downloading does not leave the page, so her voice stays up.
+  await expect(anaPage.getByRole("status").filter({ hasText: "Voice connected" })).toBeVisible();
+  await expect(person(benPage, "ana")).toHaveAccessibleName(/talking/, { timeout: 10_000 });
+
+  // The open list follows the server: Ben deletes the file and it leaves Ana's.
+  await benFiles.getByRole("button", { name: "Delete tuesday demo.txt" }).click();
+  await benPage.getByRole("button", { name: "Delete", exact: true }).click();
+  await expect(anaFiles).toContainText("No files here yet");
+  await anaFiles.getByRole("button", { name: "Close", exact: true }).last().click();
+  await benPage.keyboard.press("Escape");
+
+  // Client info, as in TeamSpeak: ping, idle time, and Ben's own connection figures.
+  await person(anaPage, "ben").click({ button: "right" });
+  await anaPage.getByRole("menuitem", { name: "Client info" }).click();
+  const info = anaPage.getByRole("dialog", { name: "Client info: ben" });
+  const row = (label: string) => info.locator(".vinfo > div").filter({ has: anaPage.getByText(label, { exact: true }) }).locator("dd");
+  await expect(row("Username")).toHaveText("ben");
+  await expect(row("Channel")).toHaveText("Lobby");
+  await expect(row("Ping")).toHaveText(/^\d+ ms$/);
+  await expect(row("Idle for")).toHaveText(/^\d+s$/);
+  await expect(row("Connected for")).toHaveText(/^\d+s$/);
+  await expect(row("Bytes sent")).toHaveText(/^[\d.]+ (KB|MB)$/, { timeout: 10_000 });
+  await expect(row("Bytes received")).toHaveText(/^[\d.]+ (KB|MB)$/);
+  await expect(row("Bandwidth, last second")).toHaveText(/^[\d.]+ (B|KB)\/s sent · [\d.]+ (B|KB)\/s received$/);
+  await expect(row("Packet loss")).toHaveText(/^[\d.]+% sent · [\d.]+% received$/);
+  await expect(row("Voice codec")).toHaveText("Opus, up to 64 kbps");
+  await shot(anaPage, "27-voice-client-info");
+  await info.getByRole("button", { name: "Close" }).last().click();
+
+  // Nobody is an admin yet, so there is nothing to manage with: Ana can drag
+  // herself between channels, but not Ben.
+  await expect(person(anaPage, "ana")).toHaveAttribute("draggable", "true");
+  await expect(person(anaPage, "ben")).toHaveAttribute("draggable", "false");
+  await expect(anaPage.getByRole("button", { name: "Create channel" })).toHaveCount(0);
   await person(anaPage, "ben").click();
   await expect(anaPage.getByRole("menuitem", { name: "View profile" })).toBeVisible();
   await expect(anaPage.getByRole("menuitem", { name: "Kick" })).toHaveCount(0);
@@ -254,12 +325,12 @@ test("two people connect, hear each other, chat, share a screen and an admin mod
   await expect(anaPage.getByRole("alert")).toContainText("wrong or was already used");
   await anaPage.getByRole("textbox", { name: "Privilege key" }).fill(privilegeKey);
   await anaPage.getByRole("button", { name: "Redeem" }).click();
-  await expect(anaPage.getByRole("region", { name: "Friday Night Squad" }).getByText("Admin", { exact: true })).toBeVisible();
+  await expect(anaPage.getByText("You're an admin")).toBeVisible();
 
   // She creates a channel; Ben sees it and joins it by double-click.
-  await anaPage.getByRole("button", { name: "Channel", exact: true }).click();
+  await anaPage.getByRole("button", { name: "Create channel" }).click();
   await anaPage.getByLabel("Channel name").fill("Raid night");
-  await anaPage.getByRole("button", { name: "Create" }).click();
+  await anaPage.getByRole("button", { name: "Create", exact: true }).click();
   const raid = channels(benPage).getByRole("button", { name: /^Raid night/ });
   await raid.dblclick();
   await expect(benPage.getByRole("group", { name: "Voice" })).toContainText("Raid night");
@@ -269,11 +340,30 @@ test("two people connect, hear each other, chat, share a screen and an admin mod
   await anaPage.getByLabel("Message Lobby").press("Enter");
   await expect(channels(benPage).getByLabel("1 unread")).toBeVisible();
 
-  // Ana moves him back, server-mutes him, then kicks him.
+  // Ana moves him back from his menu, then drags him to Raid night and back.
   await person(anaPage, "ben").click({ button: "right" });
   await anaPage.getByRole("menuitem", { name: "Move to my channel" }).click();
   await expect(benPage.getByRole("group", { name: "Voice" })).toContainText("Lobby");
   await expect(benPage.getByText("ana moved you to Lobby.")).toBeVisible();
+
+  await person(anaPage, "ben").dragTo(channels(anaPage).getByRole("button", { name: /^Raid night/ }));
+  await expect(benPage.getByRole("group", { name: "Voice" })).toContainText("Raid night");
+  await person(anaPage, "ben").dragTo(channels(anaPage).getByRole("button", { name: /^Lobby/ }));
+  await expect(benPage.getByRole("group", { name: "Voice" })).toContainText("Lobby");
+  await expect(benPage.getByRole("status").filter({ hasText: "Voice connected" })).toBeVisible({ timeout: 20_000 });
+
+  // A change to the channel's voice quality reaches the people already in it.
+  await channels(anaPage).getByRole("button", { name: /^Lobby/ }).click({ button: "right" });
+  await anaPage.getByRole("menuitem", { name: "Edit channel" }).click();
+  await anaPage.getByLabel(/^Voice quality/).fill("96");
+  await anaPage.getByRole("button", { name: "Save" }).click();
+  await expect(benPage.getByRole("region", { name: "Friday Night Squad" })).toContainText("96 kbps Opus");
+  await person(anaPage, "ben").click({ button: "right" });
+  await anaPage.getByRole("menuitem", { name: "Client info" }).click();
+  await expect(anaPage.getByRole("dialog", { name: "Client info: ben" })).toContainText("Opus, up to 96 kbps", { timeout: 10_000 });
+  await anaPage.keyboard.press("Escape");
+
+  // She server-mutes him, then kicks him.
 
   await person(anaPage, "ben").click({ button: "right" });
   await anaPage.getByRole("menuitem", { name: "Server mute" }).click();
@@ -290,8 +380,12 @@ test("two people connect, hear each other, chat, share a screen and an admin mod
   await expect(person(anaPage, "ben")).toHaveCount(0);
 
   // The server is remembered, and the text is still there when Ben returns.
-  await benPage.getByRole("button", { name: "Connections" }).click();
+  // He is left looking at the saved server, with a way back in.
+  await expect(benPage.getByRole("complementary", { name: "Voice server" })).toContainText("Saved server");
+  await benPage.getByTitle("Switch server").click();
+  await shot(benPage, "25-voice-switcher");
   await benPage.getByRole("menuitem", { name: /Friday Night Squad/ }).click();
+  await benPage.getByRole("button", { name: "Connect", exact: true }).click();
   await expect(benPage.getByRole("region", { name: "Friday Night Squad" })).toBeVisible();
   await expect(benPage.getByRole("log", { name: "Lobby text chat" })).toContainText("where did you go");
 

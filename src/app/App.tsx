@@ -122,6 +122,7 @@ function Workspace({ session, onSignedOut }: { session: Session; onSignedOut: ()
   const voice = useMemo(() => new VoiceClient(session), [session]);
   const voiceNotice = useVoice(voice).notice;
   const [voiceOpen, setVoiceOpen] = useState(0);
+  const [mode, setMode] = useState<"messages" | "voice">("messages");
   const prefsRef = useRef(prefs);
   prefsRef.current = prefs;
   const seen = useRef<number | null>(null);
@@ -193,6 +194,7 @@ function Workspace({ session, onSignedOut }: { session: Session; onSignedOut: ()
         summary={summary}
         onHome={() => setHome(home + 1)}
         onSummaryChanged={() => refresh.current()}
+        mode={mode}
         voice={voice}
         onOpenVoice={() => setVoiceOpen(voiceOpen + 1)}
       />
@@ -203,6 +205,7 @@ function Workspace({ session, onSignedOut }: { session: Session; onSignedOut: ()
         home={home}
         voice={voice}
         voiceOpen={voiceOpen}
+        onMode={setMode}
         prefs={prefs}
         onPrefs={(next) => { setPrefs(next); savePrefs(next); }}
         onReady={() => setReady(true)}

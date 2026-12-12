@@ -22,7 +22,8 @@ import { listFriendRequests, listFriends, type FriendRequest } from "../../servi
 import type { VoiceClient } from "../../services/voice/client";
 import { Friends } from "../friends/Friends";
 import { VoiceBar } from "../voice/VoiceBar";
-import { VoiceView } from "../voice/VoiceView";
+import { voiceSupported } from "../voice/Connections";
+import { useVoiceUi, VoiceMain, VoiceSidebar } from "../voice/VoiceView";
 import { Compose } from "./Compose";
 import { ThreadView } from "./Thread";
 
@@ -54,6 +55,8 @@ interface Props {
   /** The voice server connection, and a counter bumped to show the server. */
   voice: VoiceClient;
   voiceOpen: number;
+  /** Told which mode is on screen, for the title bar. */
+  onMode: (mode: "messages" | "voice") => void;
   prefs: Prefs;
   onPrefs: (prefs: Prefs) => void;
   onReady: () => void;
@@ -61,7 +64,7 @@ interface Props {
   onSignOut: () => void;
 }
 
-export function Messages({ session, hidden, home, voice, voiceOpen, prefs, onPrefs, onReady, onUnreadChanged, onSignOut }: Props) {
+export function Messages({ session, hidden, home, voice, voiceOpen, onMode, prefs, onPrefs, onReady, onUnreadChanged, onSignOut }: Props) {
   const me = session.user;
   const [view, setView] = useState<View>({ kind: "messages" });
   const [filter, setFilter] = useState<Filter>("all");
@@ -157,9 +160,31 @@ export function Messages({ session, hidden, home, voice, voiceOpen, prefs, onPre
     setSearch("");
   }, [home]);
 
+  // Messages and Voice are the two modes; everything but the voice view is Messages.
+  const voiceUi = useVoiceUi(voice);
+  const voiceMode = view.kind === "voice";
+  const openVoice = () => {
+    voiceUi.showConnected();
+    setView({ kind: "voice" });
+  };
   useEffect(() => {
-    if (voiceOpen) setView({ kind: "voice" });
+    if (voiceOpen) openVoice();
   }, [voiceOpen]);
+  useEffect(() => onMode(voiceMode ? "voice" : "messages"), [voiceMode]);
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || hidden) return;
+      if (event.key === "1") {
+        event.preventDefault();
+        setView((current) => (current.kind === "voice" ? { kind: "messages" } : current));
+      } else if (event.key === "2" && voiceSupported) {
+        event.preventDefault();
+        openVoice();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
 
   function changed() {
     void loadList();
@@ -257,8 +282,9 @@ export function Messages({ session, hidden, home, voice, voiceOpen, prefs, onPre
 
   return (
     <div class="workspace" hidden={hidden}>
-      <aside class="sidebar" aria-label="Conversations">
-        <div class="sidebar__top">
+      <aside class="sidebar" aria-label={voiceMode ? "Voice server" : "Conversations"}>
+        {voiceMode && <VoiceSidebar ui={voiceUi} />}
+        <div class="sidebar__top" hidden={voiceMode}>
           <div class="sidebar__search">
             <label class="search">
               <Icon name="search" />
@@ -290,7 +316,7 @@ export function Messages({ session, hidden, home, voice, voiceOpen, prefs, onPre
           </nav>
         </div>
 
-        <div class="sidebar__bar" data-popover>
+        <div class="sidebar__bar" data-popover hidden={voiceMode}>
           <span class="overline">Messages</span>
           <button
             type="button"
@@ -323,7 +349,7 @@ export function Messages({ session, hidden, home, voice, voiceOpen, prefs, onPre
           )}
         </div>
 
-        <div class="sidebar__list">
+        <div class="sidebar__list" hidden={voiceMode}>
           {listError && !rows?.length && (
             <div class="empty">
               <Icon name="error" size={32} />
@@ -391,7 +417,7 @@ export function Messages({ session, hidden, home, voice, voiceOpen, prefs, onPre
           )}
         </div>
 
-        <VoiceBar voice={voice} onOpen={() => setView({ kind: "voice" })} />
+        <VoiceBar voice={voice} onOpen={openVoice} />
         <div class="sidebar__account" data-popover>
           <button type="button" class={`account${accountMenu ? " is-open" : ""}`} aria-label="Account menu" aria-expanded={accountMenu} onClick={() => setAccountMenu(!accountMenu)}>
             <Avatar name={me.username} src={myAvatar} size={32} round presence="online" />
@@ -430,7 +456,7 @@ export function Messages({ session, hidden, home, voice, voiceOpen, prefs, onPre
         </div>
       </aside>
 
-      {view.kind === "voice" && <VoiceView voice={voice} />}
+      {voiceMode && <VoiceMain ui={voiceUi} />}
       {view.kind === "friends" && (
         <Friends
           session={session}

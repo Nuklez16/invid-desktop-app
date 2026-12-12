@@ -5,15 +5,18 @@
 import { useEffect, useState } from "preact/hooks";
 import type { Session } from "../api/auth";
 import { addressOf, saveBookmark, type Bookmark } from "./bookmarks";
-import { Media, type MediaStatus, type ScreenShare } from "./media";
+import { Media, type MediaCounters, type MediaStatus, type ScreenShare } from "./media";
 import { openTunnel, type Tunnel } from "./tunnel";
 import {
   PasswordNeeded,
   PROTOCOL,
   VoiceError,
   type Channel,
+  type ChannelFile,
+  type FileLimit,
   type Me,
   type Member,
+  type MemberInfo,
   type ServerInfo,
   type TextMessage,
   type VoiceService,
@@ -21,6 +24,10 @@ import {
 
 const REQUEST_TIMEOUT_MS = 10_000;
 const RETRY_MS = [2_000, 5_000, 10_000, 30_000];
+/** How often this app tells the server its media figures, for client info. */
+const STATS_EVERY_MS = 1_000;
+/** How often talking is reported as activity, at most. */
+const ACTIVITY_EVERY_MS = 10_000;
 
 export interface ChannelText {
   messages: TextMessage[];
@@ -54,6 +61,10 @@ export interface VoiceState {
   /** Why the connection ended (kicked, banned, server closed), until dismissed. */
   notice: string;
   messageLimit: number;
+  /** Whether channels take files here, and how large. */
+  fileLimit: FileLimit;
+  /** Bumped per channel when its files change, so an open list reloads. */
+  filesChanged: Record<string, number>;
 }
 
 const IDLE: VoiceState = {
@@ -73,6 +84,8 @@ const IDLE: VoiceState = {
   unread: {},
   notice: "",
   messageLimit: 2000,
+  fileLimit: { maxBytes: 0, enabled: false },
+  filesChanged: {},
 };
 
 const EMPTY_TEXT: ChannelText = { messages: [], hasMore: false, loaded: false, loading: false };
@@ -109,6 +122,11 @@ export class VoiceClient {
   private nextId = 1;
   /** What to reconnect to. The password is kept only while connected. */
   private target?: { bookmark: Bookmark; password?: string };
+  /** The session with this server, for file transfers. */
+  private token = "";
+  private statsTimer?: number;
+  private lastCounters?: { at: number; counters: MediaCounters };
+  private lastActivity = 0;
   private retryTimer?: number;
   private retries = 0;
   /** The channel whose text is on screen, so new messages there are read. */
@@ -119,7 +137,15 @@ export class VoiceClient {
   constructor(private readonly session: Session) {
     this.media = new Media({
       status: (media, detail) => this.set({ media, mediaError: media === "failed" ? detail ?? "" : "" }),
-      speaking: (speaking) => this.set({ speaking }),
+      speaking: (speaking) => {
+        this.set({ speaking });
+        // Talking is activity the server cannot see for itself.
+        const me = this.state.me?.id;
+        if (me !== undefined && speaking.includes(me) && Date.now() - this.lastActivity > ACTIVITY_EVERY_MS) {
+          this.lastActivity = Date.now();
+          this.request("activity").catch(() => undefined);
+        }
+      },
       shares: (shares) => this.set({ shares }),
       sharing: (sharing) => this.set({ sharing }),
       micUnavailable: (reason) => {
@@ -190,11 +216,14 @@ export class VoiceClient {
     }
 
     const hello = await this.open(`${tunnel.ws}/api/ws?token=${encodeURIComponent(token)}`);
+    this.token = token;
+    window.clearInterval(this.statsTimer);
+    this.statsTimer = window.setInterval(() => void this.reportStats(), STATS_EVERY_MS);
     const saved: Bookmark = { host: bookmark.host, port: bookmark.port, name: info.name, pin: tunnel.pin };
     saveBookmark(saved);
     this.target = { bookmark: saved, password };
     this.retries = 0;
-    const limits = hello.limits as { message?: number } | undefined;
+    const limits = hello.limits as { message?: number; file?: FileLimit } | undefined;
     this.set({
       phase: "connected",
       server: hello.server as VoiceState["server"],
@@ -203,6 +232,7 @@ export class VoiceClient {
       members: hello.members as Member[],
       service: hello.voice as VoiceService,
       messageLimit: limits?.message ?? IDLE.messageLimit,
+      fileLimit: limits?.file ?? IDLE.fileLimit,
       notice: "",
     });
   }
@@ -257,6 +287,10 @@ export class VoiceClient {
       reject(new VoiceError("disconnected", "The connection to the server was lost."));
     }
     this.pending.clear();
+    window.clearInterval(this.statsTimer);
+    this.statsTimer = undefined;
+    this.lastCounters = undefined;
+    this.token = "";
     this.tunnel?.close();
     this.tunnel = undefined;
   }
@@ -330,7 +364,17 @@ export class VoiceClient {
         const channels = frame.channels as Channel[];
         const known = new Set(channels.map((channel) => channel.id));
         const keep = <T,>(record: Record<string, T>) => Object.fromEntries(Object.entries(record).filter(([id]) => known.has(id)));
+        // A change to the voice quality of the channel the person is in applies at once.
+        const mine = this.state.channelId;
+        const before = this.state.channels.find((channel) => channel.id === mine)?.bitrate;
+        const after = channels.find((channel) => channel.id === mine)?.bitrate;
+        if (after !== undefined && after !== before) void this.media.setBitrate(after);
         this.set({ channels, text: keep(this.state.text), unread: keep(this.state.unread) });
+        break;
+      }
+      case "files": {
+        const channelId = String(frame.channelId);
+        this.set({ filesChanged: { ...this.state.filesChanged, [channelId]: (this.state.filesChanged[channelId] ?? 0) + 1 } });
         break;
       }
       case "presence": {
@@ -553,6 +597,90 @@ export class VoiceClient {
 
   setAdmin(userId: number, admin: boolean): Promise<unknown> {
     return this.request("member.admin", { userId, admin });
+  }
+
+  // Client info
+
+  memberInfo(userId: number): Promise<MemberInfo> {
+    return this.request<{ info: MemberInfo }>("member.info", { userId }).then((reply) => reply.info);
+  }
+
+  /**
+   * Tells the server how this app's media connection is doing, every few
+   * seconds while in a channel, so anyone's client info can show it.
+   */
+  private async reportStats(): Promise<void> {
+    const counters = await this.media.counters();
+    if (!counters) {
+      this.lastCounters = undefined;
+      return;
+    }
+    const now = performance.now();
+    const last = this.lastCounters;
+    this.lastCounters = { at: now, counters };
+    // Totals that went down mean a new media connection: start again.
+    if (!last || counters.bytesSent < last.counters.bytesSent || counters.bytesReceived < last.counters.bytesReceived) return;
+    const seconds = (now - last.at) / 1000;
+    if (seconds <= 0) return;
+    const lossOf = (lost: number, passed: number) => (lost + passed > 0 ? Math.max(0, (lost / (lost + passed)) * 100) : 0);
+    const sent = counters.packetsSent - last.counters.packetsSent;
+    const lostSent = counters.lostSent - last.counters.lostSent;
+    this.request("stats.report", {
+      bytesSent: counters.bytesSent,
+      bytesReceived: counters.bytesReceived,
+      rateSent: (counters.bytesSent - last.counters.bytesSent) / seconds,
+      rateReceived: (counters.bytesReceived - last.counters.bytesReceived) / seconds,
+      lossSent: sent > 0 ? Math.min(100, Math.max(0, (lostSent / sent) * 100)) : 0,
+      lossReceived: lossOf(counters.lostReceived - last.counters.lostReceived, counters.packetsReceived - last.counters.packetsReceived),
+      voiceBitrate: counters.voiceBitrate,
+    }).catch(() => undefined);
+  }
+
+  // Channel files
+
+  async listFiles(channelId: string): Promise<ChannelFile[]> {
+    const reply = await this.request<{ files: ChannelFile[]; limit: FileLimit }>("files.list", { channelId });
+    if (reply.limit.maxBytes !== this.state.fileLimit.maxBytes || reply.limit.enabled !== this.state.fileLimit.enabled) this.set({ fileLimit: reply.limit });
+    return reply.files;
+  }
+
+  deleteFile(fileId: string): Promise<unknown> {
+    return this.request("file.delete", { fileId });
+  }
+
+  /** A link that downloads the file. It carries the session, so it is not for sharing. */
+  fileUrl(file: ChannelFile): string {
+    return `${this.tunnel?.http ?? ""}/api/files/${encodeURIComponent(file.id)}?token=${encodeURIComponent(this.token)}`;
+  }
+
+  /** Uploads a file to a channel. `onProgress` is called with 0 to 1. `signal` cancels. */
+  uploadFile(channelId: string, file: File, onProgress: (done: number) => void, signal?: AbortSignal): Promise<ChannelFile> {
+    const tunnel = this.tunnel;
+    if (!tunnel || this.state.phase !== "connected") return Promise.reject(new VoiceError("disconnected", "You are not connected to the server."));
+    const limit = this.state.fileLimit;
+    if (!limit.enabled) return Promise.reject(new VoiceError("files_off", "File transfer is switched off on this server."));
+    if (file.size === 0) return Promise.reject(new VoiceError("invalid", `${file.name} is empty.`));
+    if (file.size > limit.maxBytes) {
+      return Promise.reject(new VoiceError("too_large", `${file.name} is too large. Files can be up to ${Math.floor(limit.maxBytes / 1048576)} MB on this server.`));
+    }
+    const query = new URLSearchParams({ token: this.token, channel: channelId, name: file.name });
+    return new Promise((resolve, reject) => {
+      // XMLHttpRequest, for upload progress.
+      const upload = new XMLHttpRequest();
+      upload.open("POST", `${tunnel.http}/api/files?${query}`);
+      upload.responseType = "json";
+      upload.setRequestHeader("Content-Type", "application/octet-stream");
+      upload.upload.onprogress = (event) => onProgress(event.lengthComputable ? event.loaded / event.total : 0);
+      upload.onload = () => {
+        const reply = upload.response as { ok?: boolean; file?: ChannelFile; error?: string; message?: string } | null;
+        if (upload.status === 200 && reply?.file) resolve(reply.file);
+        else reject(new VoiceError(reply?.error ?? "server_error", reply?.message ?? "The server did not take the file."));
+      };
+      upload.onerror = () => reject(new VoiceError("unreachable", "The upload was interrupted."));
+      upload.onabort = () => reject(new VoiceError("cancelled", "Upload cancelled."));
+      signal?.addEventListener("abort", () => upload.abort());
+      upload.send(file);
+    });
   }
 
   dismissNotice(): void {

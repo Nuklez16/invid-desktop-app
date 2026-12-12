@@ -3,7 +3,7 @@ import { relativeTime } from "../components/time";
 import { toastError } from "../components/toast";
 import { Icon, isAbort, useDismiss } from "../components/ui";
 import { BrandMark, WindowControls } from "../components/window";
-import { Connections, voiceSupported } from "../features/voice/Connections";
+import { voiceSupported } from "../features/voice/Connections";
 import type { Session } from "../services/api/auth";
 import {
   listNotifications,
@@ -12,7 +12,7 @@ import {
   type Notification,
   type UnreadSummary,
 } from "../services/api/social";
-import type { VoiceClient } from "../services/voice/client";
+import { useVoice, type VoiceClient } from "../services/voice/client";
 import { openSite, sitePath } from "./native";
 
 interface Props {
@@ -21,6 +21,8 @@ interface Props {
   summary?: UnreadSummary;
   onHome?: () => void;
   onSummaryChanged?: () => void;
+  /** Which of the two modes is on screen. */
+  mode?: "messages" | "voice";
   /** The voice server connection, where the WebView can do voice. */
   voice?: VoiceClient;
   onOpenVoice?: () => void;
@@ -28,7 +30,7 @@ interface Props {
 
 const badge = (count: number) => (count > 99 ? "99+" : String(count));
 
-export function TitleBar({ session, summary, onHome, onSummaryChanged, voice, onOpenVoice }: Props) {
+export function TitleBar({ session, summary, onHome, onSummaryChanged, mode = "messages", voice, onOpenVoice }: Props) {
   return (
     <nav class="titlebar" aria-label="Main" data-tauri-drag-region>
       <button type="button" class="titlebar__brand" aria-label="Invid.au home" onClick={onHome}>
@@ -37,16 +39,41 @@ export function TitleBar({ session, summary, onHome, onSummaryChanged, voice, on
       <div class="titlebar__space" data-tauri-drag-region />
       {session && summary && (
         <div class="titlebar__tools">
-          <button type="button" class="tool is-active" aria-label="Messages" aria-current="page" title="Messages" onClick={onHome}>
+          <button
+            type="button"
+            class={`tool${mode === "messages" ? " is-active" : ""}`}
+            aria-label="Messages"
+            aria-current={mode === "messages" ? "page" : undefined}
+            title="Messages (Ctrl+1)"
+            onClick={onHome}
+          >
             <Icon name="chat_bubble" />
             {summary.messagesUnread > 0 && <span class="tool__badge">{badge(summary.messagesUnread)}</span>}
           </button>
-          {voice && voiceSupported && <Connections voice={voice} onOpen={onOpenVoice!} />}
+          {voice && voiceSupported && <ConnectionsTool voice={voice} active={mode === "voice"} onOpen={onOpenVoice!} />}
           <Notifications session={session} unread={summary.notificationsUnread} onChanged={onSummaryChanged!} />
         </div>
       )}
       <WindowControls closeTitle="Close to tray" />
     </nav>
+  );
+}
+
+/** Switches to Voice mode. A dot shows a voice server is connected, whichever mode is on screen. */
+function ConnectionsTool({ voice, active, onOpen }: { voice: VoiceClient; active: boolean; onOpen: () => void }) {
+  const phase = useVoice(voice).phase;
+  return (
+    <button
+      type="button"
+      class={`tool${active ? " is-active" : ""}${phase !== "idle" ? " is-live" : ""}`}
+      aria-label="Connections"
+      aria-current={active ? "page" : undefined}
+      title="Connections (Ctrl+2)"
+      onClick={onOpen}
+    >
+      <Icon name="lan" />
+      {phase !== "idle" && <span class={`tool__dot${phase === "connected" ? "" : " tool__dot--waiting"}`} />}
+    </button>
   );
 }
 

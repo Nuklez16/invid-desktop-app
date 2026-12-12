@@ -5,12 +5,25 @@
 // livekit-client is loaded when a channel is first joined, so the messaging
 // screens do not carry it.
 
-import type { LocalTrackPublication, RemoteParticipant, RemoteTrack, RemoteTrackPublication, Room } from "livekit-client";
+import type { LocalTrack, LocalTrackPublication, RemoteParticipant, RemoteTrack, RemoteTrackPublication, Room } from "livekit-client";
 import { loadVoicePrefs } from "./bookmarks";
 import { Levels, type Voices } from "./levels";
 
 /** The most a screen share is captured and sent at. */
 export const SCREEN_SHARE = { width: 1920, height: 1080, frameRate: 30, maxBitrate: 4_000_000 };
+
+/** Cumulative figures for the media connection since the channel was joined. */
+export interface MediaCounters {
+  bytesSent: number;
+  bytesReceived: number;
+  packetsSent: number;
+  packetsReceived: number;
+  /** Packets the other end reports missing, of those sent. */
+  lostSent: number;
+  lostReceived: number;
+  /** The most the microphone encoder may use, in bits a second; 0 while it is closed. */
+  voiceBitrate: number;
+}
 
 export type MediaStatus = "off" | "connecting" | "on" | "reconnecting" | "failed";
 
@@ -62,6 +75,8 @@ export class Media {
   private generation = 0;
 
   private readonly levels = new Levels();
+  /** What the microphone is to be encoded at, in bits a second. */
+  private bitrate = 0;
 
   constructor(private readonly events: MediaEvents) {}
 
@@ -73,6 +88,7 @@ export class Media {
     this.muted = options.muted;
     this.deafened = options.deafened;
     this.mayTalk = options.mayTalk;
+    this.bitrate = options.bitrate;
 
     try {
       const { Room, RoomEvent, Track } = await import("livekit-client");
@@ -172,9 +188,68 @@ export class Media {
     const open = !this.muted && !this.deafened && this.mayTalk;
     try {
       await room.localParticipant.setMicrophoneEnabled(open);
+      if (open) await this.applyBitrate();
     } catch (failure) {
       if (open) this.events.micUnavailable(micReason(failure));
     }
+  }
+
+  /** Holds the microphone's encoder to the channel's bitrate. */
+  private async applyBitrate(): Promise<void> {
+    const sender = this.microphone()?.sender;
+    if (!sender || !this.bitrate) return;
+    const parameters = sender.getParameters();
+    if (!parameters.encodings?.length || parameters.encodings[0].maxBitrate === this.bitrate) return;
+    parameters.encodings[0].maxBitrate = this.bitrate;
+    await sender.setParameters(parameters).catch(() => undefined);
+  }
+
+  private microphone(): LocalTrack | undefined {
+    return this.room?.localParticipant.getTrackPublications().find((publication) => publication.source === "microphone")?.track as LocalTrack | undefined;
+  }
+
+  /** The channel's voice quality changed while the person is in it. */
+  async setBitrate(bitrate: number): Promise<void> {
+    this.bitrate = bitrate;
+    await this.applyBitrate();
+  }
+
+  /**
+   * Running totals for this app's media connection, from WebRTC's own
+   * statistics: everything sent and received in the channel, voice and
+   * screen shares alike. Null when not in a channel.
+   */
+  async counters(): Promise<MediaCounters | null> {
+    const room = this.room;
+    if (!room || room.state !== "connected") return null;
+    const totals: MediaCounters = { bytesSent: 0, bytesReceived: 0, packetsSent: 0, packetsReceived: 0, lostSent: 0, lostReceived: 0, voiceBitrate: 0 };
+    const microphone = this.microphone();
+    const read = async (track: { getRTCStatsReport(): Promise<RTCStatsReport | undefined> } | undefined) => {
+      const report = await track?.getRTCStatsReport().catch(() => undefined);
+      report?.forEach((entry: Record<string, unknown>) => {
+        const number = (key: string) => (typeof entry[key] === "number" ? (entry[key] as number) : 0);
+        if (entry.type === "outbound-rtp") {
+          totals.bytesSent += number("bytesSent");
+          totals.packetsSent += number("packetsSent");
+        } else if (entry.type === "remote-inbound-rtp") {
+          totals.lostSent += Math.max(0, number("packetsLost"));
+        } else if (entry.type === "inbound-rtp") {
+          totals.bytesReceived += number("bytesReceived");
+          totals.packetsReceived += number("packetsReceived");
+          totals.lostReceived += Math.max(0, number("packetsLost"));
+        }
+      });
+    };
+    const tracks: Promise<void>[] = [];
+    for (const publication of room.localParticipant.getTrackPublications()) tracks.push(read(publication.track));
+    for (const who of room.remoteParticipants.values()) {
+      for (const publication of who.getTrackPublications()) tracks.push(read(publication.track));
+    }
+    await Promise.all(tracks);
+    // The limit the encoder is actually held to, read back from it. What it
+    // spends moment to moment is lower: it rests in silence.
+    if (microphone && !microphone.isMuted) totals.voiceBitrate = microphone.sender?.getParameters().encodings?.[0]?.maxBitrate ?? this.bitrate;
+    return totals;
   }
 
   async setMuted(muted: boolean): Promise<void> {
