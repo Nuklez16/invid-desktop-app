@@ -222,7 +222,7 @@ function OptionView({ option }: { option: MentionOption }) {
     default:
       return (
         <>
-          <span class="vmention-picker__mark"><Icon name={option.kind === "everyone" ? "groups" : "podcasts"} size={16} /></span>
+          <span class="vmention-picker__mark"><Icon name={option.kind === "everyone" ? "groups" : "campaign"} size={16} /></span>
           <span class="vmention-picker__name">@{option.kind}</span>
           <small>{option.kind === "everyone" ? "Everyone who can see this channel" : "Everyone here who is connected"}</small>
         </>

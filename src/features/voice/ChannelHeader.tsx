@@ -36,10 +36,10 @@ export function slowmodeLabel(seconds: number): string {
 export type SidePanel = "search" | "pins" | "threads" | null;
 
 /**
- * A channel's name and topic, slow mode, threads, pins, search, the log and
- * files buttons, and joining or leaving its voice.
+ * A channel's name and topic, slow mode, threads, pins, search and the log,
+ * and joining or leaving its voice. Files are in the channel's right-click menu.
  */
-export function ChannelHeader({ voice, state, channel, showLog, newInLog, onLog, onFiles, onJoin, panel, onPanel }: {
+export function ChannelHeader({ voice, state, channel, showLog, newInLog, onLog, onJoin, panel, onPanel }: {
   voice: VoiceClient;
   state: VoiceState;
   channel: Channel;
@@ -47,7 +47,6 @@ export function ChannelHeader({ voice, state, channel, showLog, newInLog, onLog,
   /** Log entries since it was last open, for the badge. */
   newInLog: number;
   onLog: (open: boolean) => void;
-  onFiles: () => void;
   onJoin: () => void;
   panel: SidePanel;
   onPanel: (panel: SidePanel) => void;
@@ -62,7 +61,7 @@ export function ChannelHeader({ voice, state, channel, showLog, newInLog, onLog,
       {voiced ? (
         <div class="voice__channel-title">
           <strong><Icon name="volume_up" size={18} />{channel.name}<Sealing history={state.history} /></strong>
-          <small>{channel.topic && `${channel.topic} · `}{channel.bitrate / 1000} kbps Opus{channel.screenshare && " · screen sharing up to 1080p"}</small>
+          {channel.topic && <small>{channel.topic}</small>}
         </div>
       ) : (
         <div class="voice__channel-title">
@@ -93,7 +92,6 @@ export function ChannelHeader({ voice, state, channel, showLog, newInLog, onLog,
         />
         {!showLog && newInLog > 0 && <span class="vbadge" aria-hidden="true">{newInLog > 99 ? "99+" : newInLog}</span>}
       </span>
-      <IconButton icon="folder" label={`Files in ${channel.name}`} size="md" onClick={onFiles} />
       {!voiced ? null : mine ? (
         <>
           <VoiceStatus state={state} />
@@ -108,10 +106,18 @@ export function ChannelHeader({ voice, state, channel, showLog, newInLog, onLog,
   );
 }
 
-function VoiceStatus({ state }: { state: VoiceState }) {
+/** How this person's voice is: "Voice connected", "Securing voice…", "Voice failed"... */
+export function voiceStatusLabel(state: Pick<VoiceState, "media" | "voiceSecured">): string {
   // Connected but without its key yet, nothing is sent: the voice is being secured.
+  if (state.media === "on" && !state.voiceSecured) return "Securing voice…";
+  return { off: "Not connected", connecting: "Connecting voice", on: "Voice connected", reconnecting: "Reconnecting voice", failed: "Voice failed" }[state.media];
+}
+
+/** Shown beside Leave only while voice isn't simply working; the voice bar's dot says it is. */
+function VoiceStatus({ state }: { state: VoiceState }) {
   const securing = state.media === "on" && !state.voiceSecured;
-  const label = securing ? "Securing voice…" : { off: "Not connected", connecting: "Connecting voice", on: "Voice connected", reconnecting: "Reconnecting voice", failed: "Voice failed" }[state.media];
+  if (state.media === "on" && !securing) return null;
+  const label = voiceStatusLabel(state);
   return (
     <span class={`voice-status voice-status--${securing ? "connecting" : state.media}`} role="status" title={state.mediaError || undefined}>
       {label}

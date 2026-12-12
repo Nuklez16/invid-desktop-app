@@ -1,3 +1,4 @@
+import { voiceStatusLabel } from "./ChannelHeader";
 import { toastError } from "../../components/toast";
 import { Icon, OffIcon } from "../../components/ui";
 import { serverLabel, useVoice, type VoiceClient } from "../../services/voice/client";
@@ -23,7 +24,9 @@ export function VoiceBar({ voice, onOpen }: { voice: VoiceClient; onOpen: () => 
   return (
     <div class="voicebar" role="group" aria-label="Voice">
       <button type="button" class="voicebar__where" title="Open server" onClick={onOpen}>
-        <span class={`voicebar__dot${waiting ? " is-waiting" : inVoice && state.media === "on" ? " is-on" : ""}`} />
+        <span class={`voicebar__dot${waiting ? " is-waiting" : inVoice && state.media === "on" ? " is-on" : ""}`} title={inVoice ? voiceStatusLabel(state) : undefined} />
+        {/* The channel header no longer says "Voice connected"; screen readers hear it here. */}
+        <span class="visually-hidden" role="status">{inVoice ? voiceStatusLabel(state) : ""}</span>
         <span class="voicebar__text"><strong>{where}</strong><small>{elsewhere ? `${elsewhere.name} · ${serverLabel(state)}` : serverLabel(state)}</small></span>
       </button>
       {elsewhere && (

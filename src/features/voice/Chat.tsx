@@ -379,17 +379,18 @@ export function ReactionPicker({ anchor, state, voice, onPick, onClose }: { anch
 /** Discord's three most used reactions, one click from any message. */
 const QUICK_REACTIONS = ["👍", "❤️", "😂"];
 
-/** The actions that show when hovering a message. */
-export function MessageTools({ message, own, mayDelete, state, onReact, onPicker, onReply, onEdit, onDelete, onMore }: {
+/**
+ * The actions that show when hovering a message: three quick reactions, the
+ * emoji picker, Reply and (your own) Edit; More holds everything else.
+ */
+export function MessageTools({ message, own, state, onReact, onPicker, onReply, onEdit, onMore }: {
   message: TextMessage;
   own: boolean;
-  mayDelete: boolean;
   state: VoiceState;
   onReact: (emoji: string) => void;
   onPicker: (anchor: HTMLElement) => void;
   onReply: () => void;
   onEdit: () => void;
-  onDelete: (skipConfirm: boolean) => void;
   onMore: (event: MouseEvent) => void;
 }) {
   const me = state.me?.id;
@@ -405,11 +406,7 @@ export function MessageTools({ message, own, mayDelete, state, onReact, onPicker
       <button type="button" class="line__tool" aria-label="Add reaction" title="Add reaction" onClick={(event) => onPicker(event.currentTarget)}><Icon name="mood" size={18} /></button>
       <button type="button" class="line__tool" aria-label="Reply" title="Reply" onClick={onReply}><Icon name="reply" size={18} /></button>
       {own && <button type="button" class="line__tool" aria-label="Edit" title="Edit" onClick={onEdit}><Icon name="edit" size={18} /></button>}
-      {mayDelete && (
-        <button type="button" class="line__tool is-danger" aria-label="Delete" title="Delete (hold Shift to skip the question)" onClick={(event) => onDelete(event.shiftKey)}>
-          <Icon name="delete" size={18} />
-        </button>
-      )}
+      <span class="line__tools-rule" />
       <button type="button" class="line__tool" aria-label="More" title="More" onClick={onMore}><Icon name="more_horiz" size={18} /></button>
     </div>
   );

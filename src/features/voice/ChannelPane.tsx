@@ -24,14 +24,13 @@ const keptPanel = new WeakMap<VoiceClient, SidePanel>();
  * beside that. Replies, edits in place, reactions and deletes are handled by
  * useConversation.
  */
-export function ChannelPane({ voice, state, channel, draft, onDraft, onJoin, onFiles, onConfirm }: {
+export function ChannelPane({ voice, state, channel, draft, onDraft, onJoin, onConfirm }: {
   voice: VoiceClient;
   state: VoiceState;
   channel: Channel;
   draft: string;
   onDraft: (text: string) => void;
   onJoin: () => void;
-  onFiles: () => void;
   onConfirm: (confirm: Confirm) => void;
 }) {
   const mine = state.channelId === channel.id;
@@ -146,7 +145,6 @@ export function ChannelPane({ voice, state, channel, draft, onDraft, onJoin, onF
         showLog={logShown}
         newInLog={newInLog}
         onLog={toggleLog}
-        onFiles={onFiles}
         onJoin={onJoin}
         panel={panel}
         onPanel={setPanel}

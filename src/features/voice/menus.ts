@@ -75,7 +75,7 @@ function timeoutMenu({ voice, setAsk }: MenuContext, event: MouseEvent, member: 
       }),
     },
     out && "rule" as const,
-    out && { icon: "timer_off", label: "Remove time-out", run: () => run(0) },
+    out && { icon: "hourglass_empty", label: "Remove time-out", run: () => run(0) },
   ]);
 }
 

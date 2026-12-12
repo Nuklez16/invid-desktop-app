@@ -8,23 +8,31 @@
 
 .vsettings {
   display: grid;
-  grid-template-columns: 168px minmax(0, 1fr);
-  gap: 20px;
+  grid-template-columns: 176px minmax(0, 1fr);
+  gap: 24px;
   height: min(60vh, 520px);
 }
 
+/* The section list keeps to its own column, a rule between it and the section. */
 .vsettings__tabs {
   display: grid;
   align-content: start;
   gap: 2px;
+  min-width: 0;
+  padding-right: 12px;
+  border-right: 1px solid var(--ui-border);
 }
 
 .vsettings__tab {
   display: flex;
   align-items: center;
   gap: 10px;
+  min-width: 0;
   min-height: 40px;
   padding: 0 12px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   border: 0;
   border-radius: var(--ui-radius-control);
   background: none;
@@ -265,5 +273,8 @@
   .vsettings__tabs {
     grid-auto-flow: column;
     overflow-x: auto;
+    padding: 0 0 8px;
+    border-right: 0;
+    border-bottom: 1px solid var(--ui-border);
   }
 }

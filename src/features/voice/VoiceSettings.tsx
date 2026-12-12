@@ -20,7 +20,7 @@ type Section = "capture" | "playback" | "sounds" | "notifications" | "hotkeys" |
 const SECTIONS: { id: Section; label: string; icon: string }[] = [
   { id: "capture", label: "Capture", icon: "mic" },
   { id: "playback", label: "Playback", icon: "volume_up" },
-  { id: "sounds", label: "Sounds", icon: "music_note" },
+  { id: "sounds", label: "Sounds", icon: "graphic_eq" },
   { id: "notifications", label: "Notifications", icon: "notifications" },
   { id: "hotkeys", label: "Hotkeys", icon: "keyboard" },
   { id: "away", label: "Away", icon: "schedule" },
@@ -242,7 +242,6 @@ function Capture({ prefs, change, devices, onHotkeys }: SectionProps & { onHotke
                 onInput={(event) => change({ sensitivity: Number(event.currentTarget.value) })}
               />
             </div>
-            <small class="voice-form__hint">Speech should pass the marker and background noise should stay below it. Begin the test to see your level.</small>
           </div>
         )}
 

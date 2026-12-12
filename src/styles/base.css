@@ -866,3 +866,16 @@ textarea::placeholder {
   box-shadow: 0 0 0 1.5px var(--surface, var(--ui-canvas));
   transform: rotate(-45deg);
 }
+
+/* Read by screen readers, not shown. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  border: 0;
+  white-space: nowrap;
+}

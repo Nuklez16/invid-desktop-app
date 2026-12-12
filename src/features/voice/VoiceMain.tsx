@@ -57,7 +57,6 @@ export function VoiceMain({ ui }: { ui: VoiceUi }) {
             draft={ui.drafts.get(shown.id) ?? ""}
             onDraft={(text) => ui.drafts.set(shown.id, text)}
             onJoin={() => ui.join(shown)}
-            onFiles={() => ui.openFiles(shown)}
             onConfirm={ui.setConfirm}
           />
         ) : (

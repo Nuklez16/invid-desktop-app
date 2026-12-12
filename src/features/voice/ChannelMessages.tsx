@@ -15,7 +15,10 @@ import { iso } from "./util";
 
 /** What a line in the chat can ask the channel to do. */
 export interface LineActions {
+  /** The full menu, on right-click. */
   menu(event: MouseEvent, message: TextMessage): void;
+  /** The hover toolbar's More: what the toolbar doesn't already show. */
+  more(event: MouseEvent, message: TextMessage): void;
   reply(message: TextMessage): void;
   edit(message: TextMessage): void;
   remove(message: TextMessage, skipConfirm: boolean): void;
@@ -293,8 +296,6 @@ function ChannelLine({ voice, state, message, grouped, editing, reacting, flash,
   self: MentionSelf | undefined;
 }) {
   const own = message.author.id === state.me?.id;
-  const parentId = voice.parentOf(message.channelId);
-  const mayDelete = own || voice.canIn(parentId, "text.manage");
   const shown = shownAttachments(message);
   const images = shown.filter((item) => item.kind === "image");
   const media = shown.filter((item) => item.kind !== "image");
@@ -375,14 +376,12 @@ function ChannelLine({ voice, state, message, grouped, editing, reacting, flash,
         <MessageTools
           message={message}
           own={own && (read.state === "ok" || read.state === "plain")}
-          mayDelete={mayDelete}
           state={state}
           onReact={(emoji) => actions.toggleReaction(message, emoji)}
           onPicker={(anchor) => actions.pickReaction(message, anchor)}
           onReply={() => actions.reply(message)}
           onEdit={() => actions.edit(message)}
-          onDelete={(skip) => actions.remove(message, skip)}
-          onMore={(event) => actions.menu(event, message)}
+          onMore={(event) => actions.more(event, message)}
         />
       )}
     </div>

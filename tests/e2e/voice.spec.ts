@@ -329,9 +329,11 @@ test("two people connect, hear each other, chat, share a screen and an admin mod
   await anaPage.keyboard.press("Control+2");
   await expect(anaPage.getByRole("log", { name: "Lobby text chat" })).toContainText("in 5");
 
-  // Channel files: Ben uploads one from the channel's header, Ana finds it
-  // from the channel's menu and downloads it, and only Ben may delete it.
-  await benPage.getByRole("button", { name: "Files in Lobby" }).click();
+  // Channel files: Ben uploads one from the channel's menu (the header has no
+  // Files button), Ana finds it there too and downloads it, and only Ben may delete it.
+  await expect(benPage.getByRole("button", { name: "Files in Lobby" })).toHaveCount(0);
+  await channels(benPage).getByRole("button", { name: /^Lobby/ }).click({ button: "right" });
+  await benPage.getByRole("menuitem", { name: "Files" }).click();
   const benFiles = benPage.getByRole("dialog", { name: "Files in Lobby" });
   await expect(benFiles).toContainText("No files here yet");
   await benFiles.getByLabel("Choose files to upload").setInputFiles({ name: "tuesday demo.txt", mimeType: "text/plain", buffer: Buffer.from("round 14 onwards\n".repeat(500)) });
@@ -463,7 +465,8 @@ test("two people connect, hear each other, chat, share a screen and an admin mod
   await anaPage.getByRole("menuitem", { name: "Edit channel" }).click();
   await anaPage.getByLabel(/^Voice quality/).fill("96");
   await anaPage.getByRole("button", { name: "Save" }).click();
-  await expect(benPage.getByRole("region", { name: "Friday Night Squad" })).toContainText("96 kbps Opus");
+  // The header keeps to the topic: no codec or screen-share line.
+  await expect(benPage.locator(".voice__channel-head")).not.toContainText("kbps");
   await person(anaPage, "ben").click({ button: "right" });
   await anaPage.getByRole("menuitem", { name: "Client info" }).click();
   await expect(anaPage.getByRole("dialog", { name: "Client info: ben" })).toContainText("Opus, up to 96 kbps", { timeout: 10_000 });
@@ -900,11 +903,19 @@ test("chat: reactions, replies, editing and deleting, a gallery of images, and t
   await anaBox.press("Enter");
   const oops = line(anaChat, "oops wrong channel");
   await oops.hover();
-  await oops.getByRole("button", { name: "Delete", exact: true }).click({ modifiers: ["Shift"] });
+  // The toolbar holds the quick reactions, the picker, Reply and Edit; More has the rest.
+  const tools = await oops.getByRole("toolbar", { name: "Message actions" }).getByRole("button").evaluateAll((buttons) => buttons.map((button) => button.getAttribute("aria-label")));
+  expect(tools.slice(0, 3).every((label) => label?.startsWith("React with"))).toBe(true);
+  expect(tools.slice(3)).toEqual(["Add reaction", "Reply", "Edit", "More"]);
+  await expect(oops.getByRole("button", { name: "Delete", exact: true })).toHaveCount(0);
+  await oops.getByRole("button", { name: "More" }).click();
+  await expect(anaPage.getByRole("menuitem", { name: "Reply" })).toHaveCount(0);
+  await anaPage.getByRole("menuitem", { name: "Delete message" }).click({ modifiers: ["Shift"] });
   await expect(benChat).not.toContainText("oops wrong channel");
   const mine = line(benChat, "me, from 9");
   await mine.hover();
-  await mine.getByRole("button", { name: "Delete", exact: true }).click();
+  await mine.getByRole("button", { name: "More" }).click();
+  await benPage.getByRole("menuitem", { name: "Delete message" }).click();
   await benPage.getByRole("dialog", { name: "Delete message" }).getByRole("button", { name: "Delete" }).click();
   await expect(anaChat).not.toContainText("me, from 9");
   // Deleting the original shows on replies to it.
@@ -914,7 +925,8 @@ test("chat: reactions, replies, editing and deleting, a gallery of images, and t
   await line(benChat, "starting at 9").getByRole("button", { name: "Reply" }).click();
   await benBox.press("Enter");
   await line(anaChat, "starting at 9").hover();
-  await line(anaChat, "starting at 9").getByRole("button", { name: "Delete", exact: true }).click({ modifiers: ["Shift"] });
+  await line(anaChat, "starting at 9").getByRole("button", { name: "More" }).click();
+  await anaPage.getByRole("menuitem", { name: "Delete message" }).click({ modifiers: ["Shift"] });
   await expect(line(benChat, "count me in").getByRole("button", { name: "Replying to a deleted message" })).toBeVisible();
 
   // Several images go together, and the viewer pages through them.
@@ -1034,7 +1046,7 @@ test("text channels: listed on their own, chat only, nobody joins or is dragged 
   await expect(anaHead).not.toContainText("kbps");
   await expect(anaPage.getByRole("button", { name: "Join voice" })).toHaveCount(0);
   await expect(anaPage.getByRole("button", { name: "Leave", exact: true })).toHaveCount(0);
-  await expect(anaPage.getByRole("button", { name: "Files in general" })).toBeVisible();
+  await expect(anaPage.getByRole("button", { name: "Files in general" })).toHaveCount(0);
   await expect(anaPage.getByRole("group", { name: "Voice" })).toContainText("Lobby");
 
   // Chatting works there; Ben, looking at the Lobby, sees it as unread.
@@ -1161,7 +1173,8 @@ test("end-to-end encryption: nothing readable at rest, security codes, encrypted
     expect(content.includes(secretPicture.subarray(-64)), file).toBe(false);
   }
   // Channel files too: the server keeps a placeholder name and ciphertext.
-  await anaPage.getByRole("button", { name: "Files in Lobby" }).click();
+  await channels(anaPage).getByRole("button", { name: /^Lobby/ }).click({ button: "right" });
+  await anaPage.getByRole("menuitem", { name: "Files" }).click();
   const files = anaPage.getByRole("dialog", { name: "Files in Lobby" });
   await files.getByLabel("Choose files to upload").setInputFiles({ name: "battle plan.txt", mimeType: "text/plain", buffer: Buffer.from("flank left at 9") });
   await expect(files.getByRole("list", { name: "Files" })).toContainText("battle plan.txt");

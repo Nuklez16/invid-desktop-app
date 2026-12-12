@@ -63,15 +63,16 @@ export function useConversation({ voice, state, place, onConfirm, onCreateThread
   const manage = voice.canIn(parentId, "text.manage");
   const mayThread = !place.thread && Boolean(onCreateThread) && voice.canIn(parentId, "thread.create") && voice.canIn(parentId, "text.send");
 
-  function messageMenu(event: MouseEvent, message: TextMessage) {
+  /** The full menu (right-click), or with `rest` only what the hover toolbar doesn't show (its More). */
+  function messageMenu(event: MouseEvent, message: TextMessage, rest = false) {
     if (message.deleted) return;
     const own = message.author.id === state.me?.id;
     const anchor = event.currentTarget as HTMLElement;
     const read = textOf(message.body, message.plain);
     const entries: (MenuEntry | false | null | undefined)[] = [
-      { icon: "mood", label: "Add reaction", run: () => setReacting({ message, anchor }) },
-      { icon: "reply", label: "Reply", run: () => startReply(message) },
-      own && readable(message) && { icon: "edit", label: "Edit message", run: () => startEdit(message) },
+      !rest && { icon: "mood", label: "Add reaction", run: () => setReacting({ message, anchor }) },
+      !rest && { icon: "reply", label: "Reply", run: () => startReply(message) },
+      !rest && own && readable(message) && { icon: "edit", label: "Edit message", run: () => startEdit(message) },
       Boolean(read.body) && { icon: "content_copy", label: "Copy text", run: () => void copyText(read.body) },
       manage && (message.pinnedAt
         ? { icon: "push_pin", label: "Unpin message", run: () => pin(message, false) }
@@ -147,7 +148,8 @@ export function useConversation({ voice, state, place, onConfirm, onCreateThread
   }
 
   const actions: LineActions = {
-    menu: messageMenu,
+    menu: (event, message) => messageMenu(event, message),
+    more: (event, message) => messageMenu(event, message, true),
     reply: startReply,
     edit: startEdit,
     remove,
