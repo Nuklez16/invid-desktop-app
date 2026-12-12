@@ -1,0 +1,389 @@
+/* A channel's text: messages, replies, the hover toolbar, editing in place,
+   reactions, the reply bar and the message box. */
+
+.chat {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  padding: 12px 20px;
+  overflow-y: auto;
+  user-select: text;
+}
+
+.chat > .busy,
+.chat > .empty {
+  margin: auto;
+}
+
+.chat__earlier {
+  align-self: center;
+  margin-bottom: 8px;
+}
+
+.chat__day {
+  margin: 16px 0 8px;
+  text-align: center;
+}
+
+.line {
+  position: relative;
+  margin-top: 12px;
+  padding: 2px 8px;
+  border-left: 2px solid transparent;
+  border-radius: var(--ui-radius-control);
+  transition: background-color 400ms;
+}
+
+.line:hover,
+.line:focus-within,
+.line.is-active {
+  background: var(--ui-sunken);
+}
+
+/* Lines take keyboard focus, so their actions can be reached without a mouse. */
+.line:focus-visible {
+  outline: 2px solid var(--ui-accent-line);
+  outline-offset: -2px;
+}
+
+.line--grouped {
+  margin-top: 0;
+}
+
+/* A reply to you, as Discord marks a mention */
+.line.is-for-me {
+  border-left-color: var(--ui-accent);
+  background: var(--ui-accent-tint);
+}
+
+.line.is-flash {
+  background: var(--ui-accent-tint);
+  transition: none;
+}
+
+.line__row {
+  display: flex;
+  gap: 12px;
+}
+
+.line__gutter {
+  display: flex;
+  flex: none;
+  justify-content: flex-end;
+  width: 32px;
+  padding-top: 3px;
+}
+
+.line__gutter small {
+  visibility: hidden;
+  color: var(--ui-text-3);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.line:hover .line__gutter small {
+  visibility: visible;
+}
+
+.line__body {
+  flex: 1;
+  min-width: 0;
+}
+
+.line__edited {
+  color: var(--ui-text-3);
+  font-size: 11px;
+}
+
+/* What a reply answers, joined to the avatar by a curve */
+
+.line__reply {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  margin: 0 0 2px 16px;
+  padding: 0 0 0 28px;
+  border: 0;
+  background: transparent;
+  color: var(--ui-text-3);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  position: relative;
+}
+
+.line__reply:disabled {
+  cursor: default;
+}
+
+.line__reply-curve {
+  position: absolute;
+  top: 8px;
+  left: 0;
+  width: 26px;
+  height: 10px;
+  border-top: 2px solid var(--ui-border);
+  border-left: 2px solid var(--ui-border);
+  border-top-left-radius: 6px;
+}
+
+.line__reply strong {
+  flex: none;
+  font-weight: 600;
+}
+
+.line__reply-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  /* Room for the slant of italic text, which overflow would cut off. */
+  padding: 1px 3px 1px 0;
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.line__reply:not(:disabled):hover .line__reply-text {
+  color: var(--ui-text);
+}
+
+.line__reply.is-gone .line__reply-text {
+  font-style: italic;
+}
+
+/* Hover actions, top right, as Discord has them; also shown while the line
+   or one of its buttons has keyboard focus. */
+
+.line__tools {
+  position: absolute;
+  top: -16px;
+  right: 16px;
+  z-index: 5;
+  display: none;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-control);
+  background: var(--ui-overlay);
+  box-shadow: var(--ui-shadow-pop);
+}
+
+.line:hover .line__tools,
+.line:focus-within .line__tools,
+.line.is-active .line__tools {
+  display: flex;
+}
+
+.line__tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 28px;
+  border: 0;
+  border-radius: var(--ui-radius-control);
+  background: transparent;
+  color: var(--ui-text-2);
+  cursor: pointer;
+}
+
+.line__tool:hover {
+  background: var(--ui-raised);
+  color: var(--ui-text);
+}
+
+.line__tool.is-danger:hover {
+  color: var(--ui-danger-text);
+}
+
+.line__tool--emoji {
+  font-size: 16px;
+}
+
+.line__tool--emoji[aria-pressed="true"] {
+  background: var(--ui-accent-tint);
+}
+
+.line__tools-rule {
+  width: 1px;
+  height: 18px;
+  margin: 0 2px;
+  background: var(--ui-border);
+}
+
+/* Editing in place */
+
+.line__edit {
+  display: grid;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.line__edit textarea {
+  min-height: 38px;
+  max-height: 200px;
+  padding: 8px 10px;
+  line-height: 1.4;
+  resize: none;
+  field-sizing: content;
+  user-select: text;
+}
+
+.line__edit small {
+  color: var(--ui-text-3);
+  font-size: 11px;
+}
+
+.line__edit .link {
+  font-size: 11px;
+}
+
+/* Reactions */
+
+.vreactions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.vreact {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: var(--ui-raised);
+  color: var(--ui-text-2);
+  font-size: 15px;
+  cursor: pointer;
+}
+
+.vreact:hover {
+  border-color: var(--ui-border);
+}
+
+.vreact.is-mine {
+  border-color: var(--ui-accent-line);
+  background: var(--ui-accent-tint);
+  color: var(--ui-accent-text);
+}
+
+.vreact .emoji {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  vertical-align: middle;
+}
+
+.vreact__count {
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.vreact--add {
+  gap: 0;
+  padding: 0 6px;
+  visibility: hidden;
+  color: var(--ui-text-3);
+}
+
+.line:hover .vreact--add,
+.line:focus-visible .vreact--add,
+.vreact--add:focus-visible {
+  visibility: visible;
+}
+
+.emoji-missing {
+  font-size: 12px;
+}
+
+/* Replying, above the message box */
+
+.chat__replying {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 4px 4px 12px;
+  border: 1px solid var(--ui-control-border);
+  border-bottom: 0;
+  border-radius: var(--ui-radius-panel) var(--ui-radius-panel) 0 0;
+  background: var(--ui-raised);
+  color: var(--ui-text-2);
+  font-size: 12px;
+}
+
+.chat__box.is-replying {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+
+.line__meta {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.line__text {
+  color: var(--ui-text-2);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.line__text--gone {
+  color: var(--ui-text-3);
+  font-style: italic;
+}
+
+.chat__composer {
+  position: relative;
+  flex: none;
+  padding: 0 16px 16px;
+}
+
+.chat.is-dropping {
+  outline: 2px dashed var(--ui-accent-line);
+  outline-offset: -8px;
+  background: var(--ui-accent-tint);
+}
+
+.chat__box > input[type="file"] {
+  display: none;
+}
+
+.chat__box {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  padding: 4px 4px 4px 12px;
+  border: 1px solid var(--ui-control-border);
+  border-radius: var(--ui-radius-panel);
+  background: var(--ui-sunken);
+}
+
+.chat__box:focus-within {
+  border-color: var(--ui-accent);
+  box-shadow: var(--ui-focus-ring);
+}
+
+.chat__box textarea {
+  flex: 1;
+  min-height: 36px;
+  max-height: 160px;
+  padding: 8px 0;
+  border: 0;
+  background: transparent;
+  line-height: 1.4;
+  outline: none;
+  resize: none;
+  field-sizing: content;
+  user-select: text;
+}

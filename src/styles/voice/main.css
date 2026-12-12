@@ -1,0 +1,169 @@
+/* Voice mode's main area: the connect card, the channel's layout and its
+   header with the log badge and voice status. */
+
+/* Main area for a saved server that is not connected */
+.vconnect {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  width: min(380px, 100%);
+  padding: 32px 28px;
+  border: 1px solid var(--ui-control-border);
+  border-top: 3px solid var(--ui-accent);
+  border-radius: var(--ui-radius-panel);
+  background: var(--ui-surface);
+  text-align: center;
+}
+
+.vconnect__text {
+  display: grid;
+  gap: 2px;
+}
+
+.vconnect__text strong {
+  font: 700 24px / 1.1 var(--ui-font-display);
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  overflow-wrap: anywhere;
+}
+
+.vconnect__text small {
+  color: var(--ui-text-3);
+  font: 12px var(--ui-font-mono);
+}
+
+.vconnect p {
+  margin: 0;
+  color: var(--ui-text-3);
+  font-size: 13px;
+  text-wrap: pretty;
+}
+
+.vconnect p strong {
+  color: var(--ui-text-2);
+}
+
+.voice__main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.voice__body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.voice__column {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* A count on a header button */
+
+.vbadged {
+  position: relative;
+  display: inline-flex;
+}
+
+.vbadge {
+  position: absolute;
+  top: 0;
+  right: 0;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: var(--ui-accent);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+  pointer-events: none;
+}
+
+.voice__channel-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  height: var(--ui-pane-head);
+  padding: 0 16px 0 20px;
+  border-bottom: 1px solid var(--ui-border);
+}
+
+.voice__channel-title {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+
+.voice__channel-title strong {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.voice__channel-title strong .icon {
+  color: var(--ui-text-3);
+}
+
+.voice__channel-title small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.voice-status {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  color: var(--ui-text-3);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.voice-status::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ui-text-3);
+}
+
+.voice-status--on {
+  color: var(--ui-online);
+}
+
+.voice-status--on::before {
+  background: var(--ui-online);
+}
+
+.voice-status--connecting::before,
+.voice-status--reconnecting::before {
+  background: var(--ui-warn);
+}
+
+.voice-status--failed {
+  color: var(--ui-danger-text);
+}
+
+.voice-status--failed::before {
+  background: var(--ui-accent);
+}
+
+.vshaky {
+  align-items: center;
+  margin: 8px 20px 0;
+  padding: 10px 14px;
+}

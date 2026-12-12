@@ -1,8 +1,9 @@
 import type { ComponentChildren } from "preact";
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import defaultAvatar from "../assets/brand/default-avatar.png";
 import { loadAvatar } from "../services/api/client";
 import type { Presence } from "../services/api/messages";
+import { trapTab, useFocusReturn, useLayer, useScrimClose } from "./layers";
 
 export function Icon({ name, size, fill, class: className }: { name: string; size?: number; fill?: boolean; class?: string }) {
   return (
@@ -91,41 +92,52 @@ export function EmptyState({ icon, title, sub }: { icon: string; title: string; 
   );
 }
 
-/** Closes a popover on Escape or a click outside the element marked `data-popover`. */
-export function useDismiss(open: boolean, close: () => void): void {
+/**
+ * Closes a popover on Escape (when it is the newest layer) or on a click
+ * outside it. `roots` are the popover and the button that opens it; a click in
+ * any other popover closes this one.
+ */
+export function useDismiss(open: boolean, close: () => void, ...roots: { current: Element | null }[]): void {
+  useLayer(open, close);
   useEffect(() => {
     if (!open) return undefined;
     const onClick = (event: MouseEvent) => {
-      if (!(event.target as Element).closest?.("[data-popover]")) close();
-    };
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") close();
+      const target = event.target as Node;
+      if (!roots.some((root) => root.current?.contains(target))) close();
     };
     document.addEventListener("click", onClick);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("click", onClick);
-      document.removeEventListener("keydown", onKey);
-    };
+    return () => document.removeEventListener("click", onClick);
   }, [open]);
 }
 
+/**
+ * A modal dialog. It fits the window and scrolls its body, takes focus on
+ * opening (the element marked `data-autofocus`, else the first field, else the
+ * primary button), keeps Tab inside, and gives focus back when it closes.
+ * Escape closes only the topmost dialog; the backdrop closes it only when a
+ * click both starts and ends on it.
+ */
 export function Dialog({ title, onClose, children, footer }: {
   title: string;
   onClose: () => void;
   children: ComponentChildren;
   footer: ComponentChildren;
 }) {
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, []);
+  const box = useRef<HTMLDivElement>(null);
+  useLayer(true, onClose);
+  useFocusReturn(box);
+  const scrim = useScrimClose(onClose);
   return (
-    <div class="scrim" onClick={onClose}>
-      <div class="dialog" role="dialog" aria-modal="true" aria-label={title} onClick={(event) => event.stopPropagation()}>
+    <div class="scrim" {...scrim}>
+      <div
+        ref={box}
+        class="dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        tabIndex={-1}
+        onKeyDown={(event) => trapTab(event, box.current!)}
+      >
         <div class="dialog__head">
           <h2 class="display-title">{title}</h2>
           <IconButton icon="close" label="Close" onClick={onClose} />
@@ -135,6 +147,11 @@ export function Dialog({ title, onClose, children, footer }: {
       </div>
     </div>
   );
+}
+
+/** A glyph with a line through it: the icon subset has no "off" microphone. */
+export function OffIcon({ name, size }: { name: string; size?: number }) {
+  return <span class="icon-off"><Icon name={name} size={size} /></span>;
 }
 
 /** A failure's message. Native commands reject with the Rust error as a plain string. */

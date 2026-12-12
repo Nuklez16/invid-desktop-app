@@ -26,7 +26,12 @@ export function ConnectDialog({ voice, bookmark, onClose, onConnected }: {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const live = useRef(true);
+  const passwordField = useRef<HTMLInputElement>(null);
   useEffect(() => () => { live.current = false; }, []);
+  // The password field appears once the server asks for one: it takes the focus.
+  useEffect(() => {
+    if (needsPassword) passwordField.current?.focus();
+  }, [needsPassword]);
 
   async function connect(pin?: string) {
     const parsed = parseAddress(address);
@@ -68,6 +73,7 @@ export function ConnectDialog({ voice, bookmark, onClose, onConnected }: {
   if (trust) {
     return (
       <Dialog
+        key="trust"
         title={trust.changed ? "This server's identity changed" : "Check this server's identity"}
         onClose={onClose}
         footer={(
@@ -99,6 +105,7 @@ export function ConnectDialog({ voice, bookmark, onClose, onConnected }: {
 
   return (
     <Dialog
+      key="connect"
       title="Connect to a voice server"
       onClose={onClose}
       footer={(
@@ -115,7 +122,6 @@ export function ConnectDialog({ voice, bookmark, onClose, onConnected }: {
             id="voice-address"
             class="input input--lg"
             placeholder="voice.example.com or 203.0.113.10"
-            autoFocus
             autoComplete="off"
             spellcheck={false}
             value={address}
@@ -129,7 +135,7 @@ export function ConnectDialog({ voice, bookmark, onClose, onConnected }: {
               id="voice-password"
               class="input input--lg"
               type="password"
-              autoFocus
+              ref={passwordField}
               autoComplete="off"
               value={password}
               onInput={(event) => setPassword(event.currentTarget.value)}

@@ -175,6 +175,16 @@ async function mockApi(page: Page): Promise<Api> {
       expect(body).toEqual({ emoji: "👍" });
       return json(route, { success: true, reactions: { "👍": { count: 1, userIds: [1] } } });
     }
+    const own = /^\/messages\/conversations\/group-1\/messages\/(\d+)$/.exec(path);
+    if (own && request.method() === "PATCH") {
+      const message = api.messages.find((item) => item.id === Number(own[1]))!;
+      Object.assign(message, { message: body.message, editedAt: new Date().toISOString() });
+      return json(route, { message: body.message, editedAt: (message as { editedAt: string }).editedAt });
+    }
+    if (own && request.method() === "DELETE") {
+      Object.assign(api.messages.find((item) => item.id === Number(own[1]))!, { deleted: true, message: "", reactions: {} });
+      return json(route, { success: true });
+    }
     if (path.startsWith("/messages/conversations/")) {
       const id = path.split("/")[3];
       const group = id === "group-1";
@@ -251,6 +261,9 @@ test("log in with two-factor, read and reply in a conversation", async ({ page }
   // An account's own picture is fetched and shown; the rest use the site default.
   await expect(details.locator(".member", { hasText: "lockjaw" }).locator("img")).toHaveAttribute("src", /^blob:/);
   await expect(details.locator(".member", { hasText: "sn0wman" }).locator("img")).toHaveAttribute("src", /default-avatar/);
+  // Member rows are flush, at body size; voice's channel rows don't reach them.
+  await expect(details.locator(".member").first()).toHaveCSS("padding", "6px 0px");
+  await expect(details.locator(".member").first()).toHaveCSS("font-size", "14px");
   await shot(page, "02-thread");
 
   await thread.getByText("Bracket is up").hover();
@@ -306,7 +319,7 @@ test("friends, a new message, notifications and signing out", async ({ page }) =
   await expect(page.getByRole("button", { name: "Turn message sounds on" })).toBeVisible();
 
   await page.getByRole("button", { name: "Account menu" }).click();
-  await page.getByRole("button", { name: "Sign Out" }).click();
+  await page.getByRole("button", { name: "Sign out" }).click();
   await expect(page.getByRole("heading", { name: "Log in" })).toBeVisible();
   expect(api.calls).toContain("POST /auth/logout");
 });
@@ -432,6 +445,23 @@ test("photos attach, preview, upload, send and open", async ({ page }) => {
   await sentPhoto.click();
   const viewer = page.getByRole("dialog", { name: "Photo" });
   await expect(viewer).toBeVisible();
+  // A toast from the viewer's own menu shows over the viewer, not under it.
+  await viewer.locator("img").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Copy photo" }).click();
+  const photoToast = page.locator(".toast");
+  await expect(photoToast).toBeVisible();
+  const topmost = await photoToast.evaluate((toast) => {
+    const box = toast.getBoundingClientRect();
+    return toast.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
+  });
+  expect(topmost).toBe(true);
+  // Letting go on the backdrop after pressing on the photo leaves the viewer open.
+  const picture = (await viewer.locator("img").boundingBox())!;
+  await page.mouse.move(picture.x + picture.width / 2, picture.y + picture.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(5, 700, { steps: 4 });
+  await page.mouse.up();
+  await expect(viewer).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(viewer).toBeHidden();
 
@@ -449,6 +479,219 @@ test("photos attach, preview, upload, send and open", async ({ page }) => {
   await box.press("Enter");
   await expect.poll(() => api.sent.length).toBe(2);
   expect(api.sent[1]).toMatchObject({ message: "", mediaUrls: ["https://invid.au/mobile/messages/media/2026/12/07/up-0.png?sig=1"] });
+  // A message of photos alone has no text to edit, so it offers no Edit.
+  const photosOnly = thread.locator(".message").last();
+  await expect(photosOnly).not.toHaveClass(/is-sending/);
+  await photosOnly.hover();
+  await expect(photosOnly.getByRole("toolbar", { name: "Message actions" })).toBeVisible();
+  await expect(photosOnly.getByRole("button", { name: "Edit", exact: true })).toHaveCount(0);
+});
+
+test("editing a message puts the draft aside and brings it back", async ({ page }) => {
+  const api = await mockApi(page);
+  await logIn(page);
+  const list = page.getByRole("complementary", { name: "Conversations" });
+  const group = list.getByRole("button", { name: /ANZ Open/ });
+  await group.click();
+  const thread = page.getByRole("region", { name: "Conversation", exact: true });
+  const box = thread.getByLabel("Message", { exact: true });
+  const banner = thread.locator(".composer__banner");
+  const mine = thread.locator(".message", { hasText: "<img src=x onerror=alert(1)>" });
+  const edit = async () => {
+    await mine.hover();
+    await mine.getByRole("button", { name: "Edit", exact: true }).click();
+    await expect(banner).toContainText("Editing message");
+  };
+
+  await box.fill("half-typed draft");
+  await edit();
+  await expect(box).toHaveValue("<img src=x onerror=alert(1)>");
+  // Escape cancels the edit and the draft comes back.
+  await box.press("Escape");
+  await expect(banner).toHaveCount(0);
+  await expect(box).toHaveValue("half-typed draft");
+
+  // Leaving the conversation mid-edit cancels it; the list shows the real draft.
+  await edit();
+  await list.getByRole("button", { name: /mira/ }).click();
+  await expect(group).toContainText("Draft: half-typed draft");
+  await group.click();
+  await expect(box).toHaveValue("half-typed draft");
+  await expect(banner).toHaveCount(0);
+
+  // Saving puts the draft back too.
+  await edit();
+  await box.fill("GG all");
+  await box.press("Enter");
+  await expect(mine).toHaveCount(0);
+  await expect(thread.locator(".message", { hasText: "GG all" })).toContainText("(edited)");
+  await expect(box).toHaveValue("half-typed draft");
+  expect(api.calls).toContain("PATCH /messages/conversations/group-1/messages/12");
+
+  // Emptied, the edit asks to delete the message instead of getting stuck.
+  const edited = thread.locator(".message", { hasText: "GG all" });
+  await edited.hover();
+  await edited.getByRole("button", { name: "Edit", exact: true }).click();
+  await box.fill("");
+  await box.press("Enter");
+  const confirm = page.getByRole("dialog", { name: "Delete message" });
+  await expect(confirm).toContainText("Hold Shift");
+  await expect(confirm.getByRole("button", { name: "Delete" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(confirm).toBeHidden();
+  await expect(banner).toHaveCount(0);
+  await expect(box).toHaveValue("half-typed draft");
+
+  // Shift skips the question, as in voice chat.
+  await edited.hover();
+  await edited.getByRole("button", { name: "Delete", exact: true }).click({ modifiers: ["Shift"] });
+  await expect(confirm).toHaveCount(0);
+  await expect(thread.getByText("This message was deleted")).toBeVisible();
+  expect(api.calls).toContain("DELETE /messages/conversations/group-1/messages/12");
+});
+
+test("messages and their actions can be reached with the keyboard", async ({ page }) => {
+  await mockApi(page);
+  await logIn(page);
+  await page.getByRole("complementary", { name: "Conversations" }).getByRole("button", { name: /ANZ Open/ }).click();
+  const thread = page.getByRole("region", { name: "Conversation", exact: true });
+  const message = thread.locator(".message", { hasText: "Bracket is up" });
+  const tools = message.getByRole("toolbar", { name: "Message actions" });
+  await expect(thread.getByText("Bracket is up")).toBeVisible();
+  await page.mouse.move(0, 0);
+  await expect(tools).toBeHidden();
+
+  // A focused message shows its toolbar, and Tab goes into it.
+  await message.focus();
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Tab");
+  await expect(message).toBeFocused();
+  await expect(tools).toBeVisible();
+  await page.keyboard.press("Tab");
+  await expect(tools.getByRole("button", { name: "React 👍" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(message.getByRole("button", { name: "👍, 1 reaction" })).toHaveAttribute("aria-pressed", "true");
+  await shot(page, "17-message-keyboard");
+
+  // The context-menu key opens the message's menu; Escape gives focus back.
+  await message.focus();
+  await page.keyboard.press("Shift+F10");
+  const menu = page.getByRole("menu");
+  await expect(menu.getByRole("menuitem", { name: "Reply" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  await expect(message).toBeFocused();
+});
+
+test("dialogs take focus, keep it, fit the window and close only on purpose", async ({ page }) => {
+  await mockApi(page);
+  await logIn(page);
+  const opener = page.getByRole("button", { name: "Message settings" });
+  const dialog = page.getByRole("dialog", { name: "Message settings" });
+  const focusInDialog = () => page.evaluate(() => Boolean(document.activeElement?.closest(".dialog")));
+
+  // Focus goes in on every open, not only the first of the session.
+  for (let open = 0; open < 2; open += 1) {
+    await opener.click();
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole("switch", { name: /Mute all notifications/ })).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+    await expect(opener).toBeFocused();
+  }
+
+  // Tab and Shift+Tab stay inside.
+  await opener.click();
+  for (let step = 0; step < 12; step += 1) await page.keyboard.press("Tab");
+  expect(await focusInDialog()).toBe(true);
+  for (let step = 0; step < 12; step += 1) await page.keyboard.press("Shift+Tab");
+  expect(await focusInDialog()).toBe(true);
+
+  // A drag that ends on the backdrop leaves it open; a click on the backdrop closes it.
+  const title = (await dialog.locator("h2").boundingBox())!;
+  await page.mouse.move(title.x + 5, title.y + 5);
+  await page.mouse.down();
+  await page.mouse.move(5, 880, { steps: 5 });
+  await page.mouse.up();
+  await expect(dialog).toBeVisible();
+  await page.mouse.click(5, 880);
+  await expect(dialog).toBeHidden();
+  await expect(opener).toBeFocused();
+
+  // In a short window it fits under the title bar and its body scrolls; the
+  // title bar stays usable.
+  await page.setViewportSize({ width: 940, height: 420 });
+  await opener.click();
+  const box = (await dialog.boundingBox())!;
+  expect(box.y).toBeGreaterThanOrEqual(64);
+  expect(box.y + box.height).toBeLessThanOrEqual(420);
+  await expect(dialog.getByRole("button", { name: "Done" })).toBeInViewport();
+  const scrolls = await dialog.locator(".dialog__body").evaluate((body) => body.scrollHeight > body.clientHeight);
+  expect(scrolls).toBe(true);
+  const minimise = page.getByRole("button", { name: "Minimise" });
+  const control = (await minimise.boundingBox())!;
+  const onTop = await page.evaluate(([x, y]) => Boolean(document.elementFromPoint(x, y)?.closest(".titlebar")), [control.x + control.width / 2, control.y + control.height / 2]);
+  expect(onTop).toBe(true);
+  await shot(page, "18-dialog-short-window");
+  await dialog.getByRole("button", { name: "Done" }).click();
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  // Opening one popover closes another.
+  await page.getByRole("button", { name: "Notifications" }).click();
+  await expect(page.getByRole("dialog", { name: "Notifications" })).toBeVisible();
+  await page.getByRole("button", { name: "Account menu" }).click();
+  await expect(page.getByRole("dialog", { name: "Notifications" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("button", { name: "Sign out" })).toHaveCount(0);
+
+  // The emoji picker closes on Escape and on a click outside it.
+  await page.getByRole("complementary", { name: "Conversations" }).getByRole("button", { name: /ANZ Open/ }).click();
+  const thread = page.getByRole("region", { name: "Conversation", exact: true });
+  await thread.getByRole("button", { name: "Emoji" }).click();
+  await expect(thread.locator(".composer__emojis")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(thread.locator(".composer__emojis")).toHaveCount(0);
+  await thread.getByRole("button", { name: "Emoji" }).click();
+  await thread.getByText("Bracket is up").click();
+  await expect(thread.locator(".composer__emojis")).toHaveCount(0);
+});
+
+test("a file dropped where nothing takes it is refused, not opened", async ({ page }) => {
+  await mockApi(page);
+  await logIn(page);
+  const refused = await page.evaluate(() => {
+    const transfer = new DataTransfer();
+    transfer.items.add(new File(["x"], "notes.txt", { type: "text/plain" }));
+    const target = document.querySelector(".sidebar")!;
+    const over = new DragEvent("dragover", { bubbles: true, cancelable: true, dataTransfer: transfer });
+    const drop = new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: transfer });
+    target.dispatchEvent(over);
+    target.dispatchEvent(drop);
+    return { over: over.defaultPrevented, effect: transfer.dropEffect, drop: drop.defaultPrevented };
+  });
+  expect(refused).toEqual({ over: true, effect: "none", drop: true });
+});
+
+test("a sign-in the app can't use shows why and can be tried again", async ({ page }) => {
+  await mockApi(page);
+  let incomplete = true;
+  await page.route("**/mobile/auth/verify-2fa", (route) => route.fulfill({
+    json: incomplete ? { accessToken: "access" } : { accessToken: "access", refreshToken: "refresh", user: { id: 1, username: "NuKleZ" } },
+  }));
+  await page.goto("/");
+  await page.getByLabel("Username or email").fill("NuKleZ");
+  await page.getByLabel("Password", { exact: true }).fill("wrong");
+  await page.getByRole("button", { name: "Log in" }).click();
+  await expect(page.getByRole("alert")).toContainText("Invalid credentials");
+  await page.getByRole("button", { name: "Log in" }).click();
+  await page.getByLabel("Verification code").fill("012345");
+  await page.getByRole("button", { name: "Verify" }).click();
+  await expect(page.getByRole("alert")).toContainText("incomplete sign-in response");
+  await expect(page.locator(".login__busy")).toHaveCount(0);
+  incomplete = false;
+  await page.getByRole("button", { name: "Verify" }).click();
+  await expect(page.getByRole("complementary", { name: "Conversations" })).toBeVisible();
 });
 
 test.describe("tray menu on Windows", () => {
@@ -485,7 +728,7 @@ test.describe("tray menu on Windows", () => {
     const menu = tray.getByRole("menu", { name: "Invid Desktop" });
     await expect(menu.getByRole("menuitem", { name: "Open Invid Desktop" })).toBeVisible();
     await expect(menu.getByRole("menuitem", { name: "Check for updates…" })).toBeVisible();
-    const startup = menu.getByRole("menuitemcheckbox", { name: "Start with Windows" });
+    const startup = menu.getByRole("menuitemcheckbox", { name: "Open when I sign in" });
     await expect(startup).toHaveAttribute("aria-checked", "false");
     await expect(tray.locator("body")).toHaveCSS("background-color", "rgb(20, 20, 21)");
     await expect(menu.getByRole("menuitem", { name: "Quit Invid Desktop" })).toHaveCSS("color", "rgb(255, 138, 158)");
@@ -524,7 +767,7 @@ test("menu text sits left beside its icon, and the details panel stays as it was
   };
 
   await page.getByRole("button", { name: "Account menu" }).click();
-  await leftAligned(page.getByRole("button", { name: "Sign Out" }));
+  await leftAligned(page.getByRole("button", { name: "Sign out" }));
   await shot(page, "17-account-menu");
   await page.keyboard.press("Escape");
 
@@ -630,18 +873,20 @@ test.describe("start-up update on Windows", () => {
   test("a failed check can be retried, then downloads and installs", async ({ page }) => {
     await fakeTauri(page);
     await page.goto("/");
-    await expect(page.getByRole("status")).toContainText("Couldn’t check for updates");
+    // The start-up card's status, not the toasts' live region.
+    const status = page.locator(".boot").getByRole("status");
+    await expect(status).toContainText("Couldn't check for updates");
     await shot(page, "07-update-error");
 
     await page.getByRole("button", { name: "Try again" }).click();
-    await expect(page.getByRole("status")).toContainText("Downloading update");
-    await expect(page.getByRole("status")).toContainText("2.0 of 4.0 MB");
+    await expect(status).toContainText("Downloading update");
+    await expect(status).toContainText("2.0 of 4.0 MB");
     await expect(page.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "50");
     await shot(page, "08-update-download");
 
     await page.evaluate(() => (window as unknown as { finishDownload: () => void }).finishDownload());
-    await expect(page.getByRole("status")).toContainText("Installing update");
-    await expect(page.getByRole("status")).toContainText("v0.2.1 → v0.2.2");
+    await expect(status).toContainText("Installing update");
+    await expect(status).toContainText("v0.2.1 → v0.2.2");
     await shot(page, "09-update-install");
   });
 

@@ -1,10 +1,11 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { openSite, profilePath } from "../../app/native";
-import { ConfirmDialog, type Confirm } from "../../components/confirm";
+import { ConfirmDialog, DELETED_REPLY_TEXT, DELETED_TEXT, deleteMessageConfirm, type Confirm } from "../../components/confirm";
 import { copyImage, copyText, editEntries, openMenu, saveImage, type MenuEntry } from "../../components/contextMenu";
 import { clockTime, dayLabel, messageTime, sameDay } from "../../components/time";
 import { toast, toastError } from "../../components/toast";
+import { useFocusReturn, useLayer, useScrimClose } from "../../components/layers";
 import { Avatar, errorMessage, Icon, IconButton, isAbort, Spinner, useDismiss } from "../../components/ui";
 import type { Session } from "../../services/api/auth";
 import { ApiError } from "../../services/api/client";
@@ -133,7 +134,13 @@ export function ThreadView(props: Props) {
   const newest = useRef(0);
   const stick = useRef(true);
   const anchor = useRef<number | null>(null);
-  useDismiss(menu, () => setMenu(false));
+  /** The draft put aside while a message is edited in the box; null when not editing. */
+  const keptDraft = useRef<string | null>(null);
+  const menuRoot = useRef<HTMLDivElement>(null);
+  const pickerBox = useRef<HTMLDivElement>(null);
+  const pickerToggle = useRef<HTMLSpanElement>(null);
+  useDismiss(menu, () => setMenu(false), menuRoot);
+  useDismiss(picker, () => setPicker(false), pickerBox, pickerToggle);
 
   async function refresh(initial = false) {
     if (loading.current) return;
@@ -178,16 +185,6 @@ export function ThreadView(props: Props) {
     for (const photo of photosRef.current) URL.revokeObjectURL(photo.url);
     for (const url of localUrls.current) URL.revokeObjectURL(url);
   }, []);
-
-  // Before paint, so an Escape pressed as the photo opens is not missed.
-  useLayoutEffect(() => {
-    if (!viewer) return undefined;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setViewer(null);
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [viewer]);
 
   useEffect(() => {
     const field = input.current;
@@ -238,12 +235,29 @@ export function ThreadView(props: Props) {
     field.style.height = `${Math.min(field.scrollHeight, 150)}px`;
   }
 
-  function setText(text: string) {
+  /** Puts text in the message box without touching the saved draft. */
+  function fill(text: string) {
     if (!input.current) return;
     input.current.value = text;
-    props.onDraft(text);
     resize();
     input.current.focus();
+  }
+
+  /** Changes the box's text, and the conversation's draft unless a message is being edited. */
+  function setText(text: string) {
+    fill(text);
+    saveDraft(text);
+  }
+
+  function saveDraft(text: string) {
+    if (keptDraft.current === null) props.onDraft(text);
+  }
+
+  /** Leaves editing: the draft that was put aside comes back. */
+  function endEdit() {
+    const draft = keptDraft.current;
+    keptDraft.current = null;
+    if (draft !== null) fill(draft);
   }
 
   const patch = (messageId: number, change: Partial<Message>) =>
@@ -280,9 +294,13 @@ export function ThreadView(props: Props) {
     const text = input.current!.value.trim();
     const current = banner;
     if (current?.mode === "edit") {
-      if (!text) return;
       setBanner(null);
-      setText("");
+      endEdit();
+      // Emptied, a message with nothing else in it is deleted instead, as voice chat does.
+      if (!text) {
+        if (!current.message.media?.length) remove(current.message, false);
+        return;
+      }
       if (text === current.message.message) return;
       try {
         const result = await editMessage(session, id, current.message.id, text);
@@ -290,8 +308,9 @@ export function ThreadView(props: Props) {
         onChanged();
       } catch (failure) {
         toastError("Couldn't edit the message", failure);
+        keptDraft.current = input.current?.value ?? "";
         setBanner(current);
-        setText(text);
+        fill(text);
       }
       return;
     }
@@ -350,14 +369,14 @@ export function ThreadView(props: Props) {
   }
 
   function cancelBanner() {
-    if (banner?.mode === "edit") setText("");
+    if (banner?.mode === "edit") endEdit();
     setBanner(null);
   }
 
   function insertEmoji(emoji: string) {
     const field = input.current!;
     field.setRangeText(emoji, field.selectionStart, field.selectionEnd, "end");
-    props.onDraft(field.value);
+    saveDraft(field.value);
     field.focus();
   }
 
@@ -430,23 +449,27 @@ export function ThreadView(props: Props) {
       run: () => leaveConversation(session, id).then(props.onGone),
     });
   };
-  const remove = (message: Message) => setConfirm({
-    title: "Delete this message?",
-    body: "It is removed for everyone in the conversation.",
-    label: "Delete",
-    run: () => deleteMessage(session, id, message.id).then(() => {
-      patch(message.id, { deleted: true, message: "This message was deleted", media: [], reactions: {} });
+  /** Deletes a message after asking, or straight away with Shift held, as voice chat does. */
+  function remove(message: Message, skipConfirm: boolean) {
+    const run = () => deleteMessage(session, id, message.id).then(() => {
+      patch(message.id, { deleted: true, message: DELETED_TEXT, media: [], reactions: {} });
       onChanged();
-    }),
-  });
+    });
+    if (skipConfirm) run().catch((failure) => toastError("Couldn't delete the message", failure));
+    else setConfirm(deleteMessageConfirm(run));
+  }
   const reactionSet = thread?.capabilities?.reactionSet ?? DEFAULT_REACTIONS;
   const startReply = (message: Message) => {
+    if (banner?.mode === "edit") endEdit();
     setBanner({ mode: "reply", message });
     input.current?.focus();
   };
+  /** Edits in the message box. Whatever was typed there is put aside and comes back after. */
   const startEdit = (message: Message) => {
+    if (!message.message) return;
+    if (keptDraft.current === null) keptDraft.current = input.current?.value ?? "";
     setBanner({ mode: "edit", message });
-    setText(message.message);
+    fill(message.message);
   };
 
   /** The message's right-click menu, and the hover toolbar's More button. */
@@ -468,7 +491,7 @@ export function ThreadView(props: Props) {
         : Boolean(message.message) && !message.deleted && { icon: "content_copy", label: "Copy text", run: () => void copyText(message.message) },
       live && !mine && message.senderId !== null && { icon: "person", label: "View profile", run: () => openSite(profilePath(message.senderId!)) },
       "rule",
-      canAct && mine && { icon: "delete", label: "Delete message", danger: true, run: () => remove(message) },
+      canAct && mine && { icon: "delete", label: "Delete message", danger: true, run: (click) => remove(message, click.shiftKey) },
     ]);
   }
 
@@ -521,7 +544,7 @@ export function ThreadView(props: Props) {
             {needle && <span>{shown.length} {shown.length === 1 ? "match" : "matches"}</span>}
           </label>
           <IconButton icon="info" label="Conversation details" active={props.detailsOpen} onClick={props.onToggleDetails} />
-          <div class="popover-anchor" data-popover>
+          <div class="popover-anchor" ref={menuRoot}>
             <IconButton icon="more_horiz" label="More conversation actions" outlined expanded={menu} onClick={() => thread && setMenu(!menu)} />
             {menu && thread && (
               <div class="popover menu thread__menu" role="menu">
@@ -620,6 +643,7 @@ export function ThreadView(props: Props) {
                       ) : (
                         <div
                           class={`message${head ? " message--head" : ""}${mentionsMe(message) ? " message--mention" : ""}${message.sending ? " is-sending" : ""}`}
+                          tabIndex={0}
                           onContextMenu={(event) => messageMenu(event, message)}
                         >
                           {head
@@ -630,7 +654,7 @@ export function ThreadView(props: Props) {
                               <span class="message__reply">
                                 <Icon name="reply" size={15} />
                                 <strong>{message.replyTo.senderUsername ?? "Deleted User"}</strong>
-                                <span>{message.replyTo.deleted ? "Message deleted" : message.replyTo.preview || "Attachment"}</span>
+                                <span>{message.replyTo.deleted ? DELETED_REPLY_TEXT : message.replyTo.preview || "Attachment"}</span>
                               </span>
                             )}
                             {head && (
@@ -639,25 +663,30 @@ export function ThreadView(props: Props) {
                                 <small>{message.sending ? "Sending…" : messageTime(message.createdAt)}</small>
                               </div>
                             )}
-                            {message.message && (
+                            {(message.message || message.deleted) && (
                               <p class={`message__text${message.deleted ? " is-deleted" : ""}`}>
-                                {message.deleted ? message.message : body(message.message)}
+                                {message.deleted ? DELETED_TEXT : body(message.message)}
                                 {message.editedAt && !message.deleted && <small> (edited)</small>}
                               </p>
                             )}
                             {!message.deleted && <Attachments session={session} message={message} onOpen={setViewer} />}
                             {reactions.length > 0 && (
                               <div class="message__reactions">
-                                {reactions.map(([emoji, reaction]) => (
-                                  <button
-                                    type="button"
-                                    key={emoji}
-                                    class={`reaction${reaction.userIds.map(Number).includes(me) ? " is-mine" : ""}`}
-                                    onClick={() => react(message, emoji)}
-                                  >
-                                    {emoji}<span>{reaction.count}</span>
-                                  </button>
-                                ))}
+                                {reactions.map(([emoji, reaction]) => {
+                                  const reacted = reaction.userIds.map(Number).includes(me);
+                                  return (
+                                    <button
+                                      type="button"
+                                      key={emoji}
+                                      class={`reaction${reacted ? " is-mine" : ""}`}
+                                      aria-pressed={reacted}
+                                      aria-label={`${emoji}, ${reaction.count} ${reaction.count === 1 ? "reaction" : "reactions"}`}
+                                      onClick={() => react(message, emoji)}
+                                    >
+                                      {emoji}<span>{reaction.count}</span>
+                                    </button>
+                                  );
+                                })}
                               </div>
                             )}
                           </div>
@@ -670,11 +699,13 @@ export function ThreadView(props: Props) {
                               ))}
                               <span class="message__actions-rule" />
                               <IconButton icon="reply" label="Reply" iconSize={18} onClick={() => startReply(message)} />
+                              {mine && Boolean(message.message) && (
+                                <IconButton icon="edit" label="Edit" iconSize={18} onClick={() => startEdit(message)} />
+                              )}
                               {mine && (
-                                <>
-                                  <IconButton icon="edit" label="Edit" iconSize={18} onClick={() => startEdit(message)} />
-                                  <IconButton icon="delete" label="Delete" iconSize={18} onClick={() => remove(message)} />
-                                </>
+                                <button type="button" class="icon-button icon-button--sm" aria-label="Delete" title="Delete (hold Shift to skip the question)" onClick={(event) => remove(message, event.shiftKey)}>
+                                  <Icon name="delete" size={18} />
+                                </button>
                               )}
                               <IconButton icon="more_horiz" label="More" iconSize={18} onClick={(event) => messageMenu(event, message)} />
                             </div>
@@ -751,7 +782,7 @@ export function ThreadView(props: Props) {
                         maxLength={MAX_LENGTH}
                         placeholder={`Message ${group ? "the group" : title}`}
                         aria-label="Message"
-                        onInput={(event) => { props.onDraft(event.currentTarget.value); resize(); }}
+                        onInput={(event) => { saveDraft(event.currentTarget.value); resize(); }}
                         onKeyDown={onKey}
                         onPaste={(event) => {
                           const files = [...(event.clipboardData?.files ?? [])];
@@ -761,13 +792,15 @@ export function ThreadView(props: Props) {
                         }}
                         onContextMenu={(event) => openMenu(event, editEntries(event.currentTarget, addPhotos))}
                       />
-                      <IconButton icon="mood" label="Emoji" active={picker} onClick={() => setPicker(!picker)} />
+                      <span class="popover-toggle" ref={pickerToggle}>
+                        <IconButton icon="mood" label="Emoji" active={picker} onClick={() => setPicker(!picker)} />
+                      </span>
                       <button type="button" class="button button--primary button--sm" onClick={send}>
                         <Icon name="send" size={16} />Send
                       </button>
                     </div>
                     {picker && (
-                      <div class="composer__emojis">
+                      <div class="composer__emojis" ref={pickerBox}>
                         {EMOJIS.map((emoji) => (
                           <button type="button" key={emoji} onClick={() => insertEmoji(emoji)}>{emoji}</button>
                         ))}
@@ -800,18 +833,22 @@ export function ThreadView(props: Props) {
       {confirm && (
         <ConfirmDialog confirm={confirm} onClose={() => setConfirm(null)} />
       )}
-      {viewer && (
-        <div class="lightbox" role="dialog" aria-modal="true" aria-label="Photo" onClick={() => setViewer(null)}>
-          <img
-            src={viewer}
-            alt="Shared photo"
-            onClick={(event) => event.stopPropagation()}
-            onContextMenu={(event) => openMenu(event, photoEntries(viewer, setViewer).slice(1))}
-          />
-          <IconButton icon="close" label="Close photo" size="md" onClick={() => setViewer(null)} />
-        </div>
-      )}
+      {viewer && <PhotoViewer src={viewer} onOpen={setViewer} onClose={() => setViewer(null)} />}
     </section>
+  );
+}
+
+/** A photo at full size over the conversation. */
+function PhotoViewer({ src, onOpen, onClose }: { src: string; onOpen: (src: string) => void; onClose: () => void }) {
+  const box = useRef<HTMLDivElement>(null);
+  useLayer(true, onClose);
+  useFocusReturn(box, (root) => root.querySelector("button"));
+  const scrim = useScrimClose(onClose);
+  return (
+    <div ref={box} class="lightbox" role="dialog" aria-modal="true" aria-label="Photo" {...scrim}>
+      <img src={src} alt="Shared photo" onContextMenu={(event) => openMenu(event, photoEntries(src, onOpen).slice(1))} />
+      <IconButton icon="close" label="Close photo" size="md" onClick={onClose} />
+    </div>
   );
 }
 

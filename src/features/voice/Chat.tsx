@@ -3,20 +3,24 @@
 // message, who is typing, and the server log. Also the connection signal
 // beside each person's name.
 
-import type { ComponentChildren } from "preact";
+import type { ComponentChildren, Ref } from "preact";
 import { createPortal } from "preact/compat";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { DELETED_REPLY_TEXT } from "../../components/confirm";
 import { clockTime, dayLabel, sameDay } from "../../components/time";
 import { openMenu } from "../../components/contextMenu";
+import { useFocusReturn, useLayer, useScrimClose } from "../../components/layers";
 import { Avatar, Icon, IconButton, useDismiss } from "../../components/ui";
 import { loadVoicePrefs, saveVoicePrefs } from "../../services/voice/bookmarks";
 import type { LogEntry, LogKind, VoiceClient, VoiceState } from "../../services/voice/client";
+import { formatBytes } from "./util";
+import { UNSHARED_TEXT } from "../../services/voice/types";
 import type { CustomEmoji, MediaItem, Member, OpenedText, Quality, Reaction, Reply, SealedAttachment, TextMessage } from "../../services/voice/types";
 
 // Emoji
 
 /** Standard emoji with the shortcuts people type for them. */
-export const STANDARD_EMOJI: [string, string][] = [
+const STANDARD_EMOJI: [string, string][] = [
   ["smile", "😄"], ["grin", "😁"], ["joy", "😂"], ["rofl", "🤣"], ["sweat_smile", "😅"], ["wink", "😉"],
   ["blush", "😊"], ["heart_eyes", "😍"], ["sunglasses", "😎"], ["thinking", "🤔"], ["neutral", "😐"], ["eyeroll", "🙄"],
   ["smirk", "😏"], ["sob", "😭"], ["angry", "😠"], ["rage", "😡"], ["triumph", "😤"], ["cold", "🥶"],
@@ -71,14 +75,25 @@ export function emojiMatches(prefix: string, emojis: CustomEmoji[]): { name: str
 }
 
 /** The emoji picker: the server's own first, then standard ones. */
-export function EmojiPicker({ emojis, voice, onPick, style, label = "Emoji" }: { emojis: CustomEmoji[]; voice: VoiceClient; onPick: (text: string) => void; style?: Record<string, string>; label?: string }) {
+export function EmojiPicker({ emojis, voice, onPick, style, label = "Emoji", box }: {
+  emojis: CustomEmoji[];
+  voice: VoiceClient;
+  onPick: (text: string) => void;
+  style?: Record<string, string>;
+  label?: string;
+  /** The picker's element, for closing it on a click outside. */
+  box?: Ref<HTMLDivElement>;
+}) {
   const [filter, setFilter] = useState("");
+  const find = useRef<HTMLInputElement>(null);
+  // Focused on every open: the autofocus attribute only works once per window.
+  useLayoutEffect(() => find.current?.focus(), []);
   const wanted = filter.trim().toLowerCase().replace(/:/g, "");
   const custom = emojis.filter((emoji) => emoji.name.includes(wanted));
   const standard = STANDARD_EMOJI.filter(([name]) => name.includes(wanted));
   return (
-    <div class={`vemoji${style ? " vemoji--floating" : ""}`} style={style} role="dialog" aria-label={label} data-popover>
-      <input class="input" placeholder="Find emoji" aria-label="Find emoji" value={filter} onInput={(event) => setFilter(event.currentTarget.value)} autoFocus />
+    <div ref={box} class={`vemoji${style ? " vemoji--floating" : ""}`} style={style} role="dialog" aria-label={label}>
+      <input ref={find} class="input" placeholder="Find emoji" aria-label="Find emoji" value={filter} onInput={(event) => setFilter(event.currentTarget.value)} />
       <div class="vemoji__scroll">
         {custom.length > 0 && <p class="overline">This server</p>}
         {custom.length > 0 && (
@@ -107,7 +122,7 @@ export function EmojiPicker({ emojis, voice, onPick, style, label = "Emoji" }: {
 /** Name colours, as Discord gives roles: distinct, readable on dark, and never this app's red. */
 const NAME_COLORS = ["#5b8def", "#3ec27a", "#f0a73a", "#e45fb3", "#27b9d6", "#a77bf3", "#1fc8a4", "#ef8a4a", "#93c94b", "#e8c547"];
 /** The red of your own messages in direct messages. */
-export const OWN_COLOR = "var(--ui-accent)";
+const OWN_COLOR = "var(--ui-accent)";
 
 export function nameColor(userId: number, me: number | undefined): string {
   if (userId === me) return OWN_COLOR;
@@ -142,8 +157,6 @@ export function TypingLine({ state, channelId, selfTyping }: { state: VoiceState
 
 // Attachments
 
-const bytes = (count: number) => (count < 1048576 ? `${Math.max(1, Math.round(count / 1024))} KB` : `${(count / 1048576).toFixed(1)} MB`);
-
 /**
  * The attachments a message shows, in the order sent: for a sealed message
  * those whose keys it carries, for an old plain one those the server lists.
@@ -157,7 +170,7 @@ export function shownAttachments(message: TextMessage): MediaItem[] {
 }
 
 /** A decrypted attachment's blob: URL while the component shows it: undefined while it loads, null if it can't be read. */
-export function useMediaUrl(voice: VoiceClient, item: MediaItem): string | null | undefined {
+function useMediaUrl(voice: VoiceClient, item: MediaItem): string | null | undefined {
   const [url, setUrl] = useState<string | null | undefined>(undefined);
   useEffect(() => {
     let live = true;
@@ -188,7 +201,7 @@ export function AttachmentView({ attachment, voice }: { attachment: MediaItem; v
           : attachment.kind === "video"
             ? <video src={url} controls preload="metadata" aria-label={attachment.name} />
             : <audio src={url} controls preload="metadata" aria-label={attachment.name} />}
-      <figcaption><Icon name={attachment.kind === "video" ? "movie" : "volume_up"} size={16} />{attachment.name}<small>{bytes(attachment.size)}</small></figcaption>
+      <figcaption><Icon name={attachment.kind === "video" ? "movie" : "volume_up"} size={16} />{attachment.name}<small>{formatBytes(attachment.size)}</small></figcaption>
     </figure>
   );
 }
@@ -217,35 +230,36 @@ export function Lightbox({ images, start, voice, onClose }: { images: MediaItem[
   const box = useRef<HTMLDivElement>(null);
   const count = images.length;
   const go = (step: number) => setIndex((current) => (current + step + count) % count);
+  useLayer(true, onClose);
+  useFocusReturn(box, (root) => root);
+  const scrim = useScrimClose(onClose);
   // Ready before the first paint, so a key pressed at once still works.
   useLayoutEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-      else if (event.key === "ArrowLeft" && count > 1) go(-1);
+      if (event.key === "ArrowLeft" && count > 1) go(-1);
       else if (event.key === "ArrowRight" && count > 1) go(1);
       else return;
       event.preventDefault();
       event.stopPropagation();
     };
     window.addEventListener("keydown", onKey, true);
-    box.current?.focus();
     return () => window.removeEventListener("keydown", onKey, true);
   }, [count]);
   const image = images[index];
   return (
-    <div ref={box} tabIndex={-1} class="scrim vlightbox" role="dialog" aria-modal="true" aria-label={image.name} onClick={onClose}>
-      <div class="vlightbox__bar" onClick={(event) => event.stopPropagation()}>
-        <span class="vlightbox__name">{image.name}<small>{bytes(image.size)}</small></span>
+    <div ref={box} tabIndex={-1} class="scrim vlightbox" role="dialog" aria-modal="true" aria-label={image.name} {...scrim}>
+      <div class="vlightbox__bar">
+        <span class="vlightbox__name">{image.name}<small>{formatBytes(image.size)}</small></span>
         {count > 1 && <span class="vlightbox__count" aria-live="polite">{index + 1} of {count}</span>}
         <IconButton icon="close" label="Close" onClick={onClose} />
       </div>
-      <div class="vlightbox__stage">
-        {count > 1 && <button type="button" class="vlightbox__nav is-prev" aria-label="Previous image" onClick={(event) => { event.stopPropagation(); go(-1); }}><Icon name="chevron_left" size={32} /></button>}
-        <span class="vlightbox__image" key={image.id} onClick={(event) => event.stopPropagation()}><MediaImage voice={voice} item={image} alt={image.name} /></span>
-        {count > 1 && <button type="button" class="vlightbox__nav is-next" aria-label="Next image" onClick={(event) => { event.stopPropagation(); go(1); }}><Icon name="chevron_right" size={32} /></button>}
+      <div class="vlightbox__stage" data-scrim>
+        {count > 1 && <button type="button" class="vlightbox__nav is-prev" aria-label="Previous image" onClick={() => go(-1)}><Icon name="chevron_left" size={32} /></button>}
+        <span class="vlightbox__image" key={image.id}><MediaImage voice={voice} item={image} alt={image.name} /></span>
+        {count > 1 && <button type="button" class="vlightbox__nav is-next" aria-label="Next image" onClick={() => go(1)}><Icon name="chevron_right" size={32} /></button>}
       </div>
       {count > 1 && (
-        <div class="vlightbox__strip" role="tablist" aria-label="Images" onClick={(event) => event.stopPropagation()}>
+        <div class="vlightbox__strip" role="tablist" aria-label="Images">
           {images.map((item, at) => (
             <button type="button" role="tab" key={item.id} aria-selected={at === index} aria-label={`Image ${at + 1}: ${item.name}`} onClick={() => setIndex(at)}>
               <MediaImage voice={voice} item={item} alt="" />
@@ -264,11 +278,18 @@ export const WAITING_TEXT = "Waiting for a member to share the keys";
 export const FAILED_TEXT = "This message can't be decrypted";
 
 /** A message's text as this app read it: its body, or why there is none. */
-export function textOf(body: string, plain: OpenedText | undefined): { body: string; state: "ok" | "plain" | "waiting" | "failed" | "opening"; verified: boolean } {
+export function textOf(body: string, plain: OpenedText | undefined): { body: string; state: "ok" | "plain" | "waiting" | "failed" | "opening"; verified: boolean; unshared?: boolean } {
   if (!plain) return { body: "", state: "opening", verified: true };
   if (plain.status === "ok") return { body: plain.body, state: "ok", verified: plain.verified };
   if (plain.status === "plain") return { body, state: "plain", verified: true };
+  if (plain.status === "failed") return { body: "", state: "failed", verified: true, unshared: plain.reason === "unshared" };
   return { body: "", state: plain.status, verified: true };
+}
+
+/** Why a message's text can't be shown: still waiting, never shared with you, or unreadable. */
+export function sealedText(read: { state: string; unshared?: boolean }): string {
+  if (read.state === "waiting") return WAITING_TEXT;
+  return read.unshared ? UNSHARED_TEXT : FAILED_TEXT;
 }
 
 // Replies and reactions
@@ -276,8 +297,8 @@ export function textOf(body: string, plain: OpenedText | undefined): { body: str
 /** The line above a reply that says what it answers. */
 export function ReplyPreview({ reply, me, onJump }: { reply: Reply; me: number | undefined; onJump: (id: number) => void }) {
   const read = textOf(reply.body, reply.plain);
-  const body = read.state === "waiting" ? WAITING_TEXT : read.state === "failed" ? FAILED_TEXT : read.body.slice(0, 160);
-  const text = reply.deleted ? "Original message was deleted" : body || (reply.attachments ? `${reply.attachments === 1 ? "An attachment" : `${reply.attachments} attachments`}` : "");
+  const body = read.state === "waiting" || read.state === "failed" ? sealedText(read) : read.body.slice(0, 160);
+  const text = reply.deleted ? DELETED_REPLY_TEXT : body || (reply.attachments ? `${reply.attachments === 1 ? "An attachment" : `${reply.attachments} attachments`}` : "");
   return (
     <button type="button" class={`line__reply${reply.deleted ? " is-gone" : ""}`} aria-label={reply.deleted ? "Replying to a deleted message" : `Replying to ${reply.author.username}: ${text}`} disabled={reply.deleted} onClick={() => onJump(reply.id)}>
       <span class="line__reply-curve" aria-hidden="true" />
@@ -292,7 +313,7 @@ function emojiLabel(emoji: string): string {
   return emoji.startsWith(":") ? emoji : SHORTCUT_OF.has(emoji) ? `:${SHORTCUT_OF.get(emoji)}:` : emoji;
 }
 
-export function EmojiGlyph({ emoji, emojis, voice }: { emoji: string; emojis: CustomEmoji[]; voice: VoiceClient }) {
+function EmojiGlyph({ emoji, emojis, voice }: { emoji: string; emojis: CustomEmoji[]; voice: VoiceClient }) {
   const custom = emoji.startsWith(":") ? emojis.find((item) => `:${item.name}:` === emoji) : undefined;
   if (custom) return <img class="emoji" src={voice.mediaUrl("emojis", custom.id)} alt={emoji} draggable={false} />;
   if (emoji.startsWith(":")) return <span class="emoji-missing">{emoji}</span>;
@@ -344,18 +365,19 @@ export function Reactions({ reactions, state, voice, onReact, onAdd }: {
 
 /** The emoji picker, floating beside what opened it, for a reaction. */
 export function ReactionPicker({ anchor, state, voice, onPick, onClose }: { anchor: HTMLElement; state: VoiceState; voice: VoiceClient; onPick: (emoji: string) => void; onClose: () => void }) {
-  useDismiss(true, onClose);
+  const box = useRef<HTMLDivElement>(null);
+  useDismiss(true, onClose, box);
   const rect = anchor.getBoundingClientRect();
   const width = 340;
   const height = 360;
   const left = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8));
   const top = rect.top - height - 6 > 8 ? rect.top - height - 6 : Math.min(rect.bottom + 6, window.innerHeight - height - 8);
   // On the page itself, so nothing in the chat's layout can cover it or move it.
-  return createPortal(<EmojiPicker emojis={state.emojis} voice={voice} label="Add reaction" style={{ left: `${left}px`, top: `${top}px` }} onPick={onPick} />, document.body);
+  return createPortal(<EmojiPicker box={box} emojis={state.emojis} voice={voice} label="Add reaction" style={{ left: `${left}px`, top: `${top}px` }} onPick={onPick} />, document.body);
 }
 
 /** Discord's three most used reactions, one click from any message. */
-export const QUICK_REACTIONS = ["👍", "❤️", "😂"];
+const QUICK_REACTIONS = ["👍", "❤️", "😂"];
 
 /** The actions that show when hovering a message. */
 export function MessageTools({ message, own, mayDelete, state, onReact, onPicker, onReply, onEdit, onDelete, onMore }: {

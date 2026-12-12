@@ -171,7 +171,7 @@ async function openApp(browser: Browser, user: typeof ana): Promise<Page> {
     return json({ success: true });
   });
   await page.goto("/");
-  await expect(page.getByRole("button", { name: "Connections" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Voice", exact: true })).toBeVisible();
   return page;
 }
 
@@ -187,7 +187,7 @@ async function newDevice(page: Page) {
 
 /** Voice mode, then a new server by address. */
 async function connect(page: Page) {
-  await page.getByRole("button", { name: "Connections" }).click();
+  await page.getByRole("button", { name: "Voice", exact: true }).click();
   await page.getByRole("button", { name: "Connect to a server", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Connect to a voice server" });
   await dialog.getByLabel("Server address").fill(address);
@@ -208,7 +208,7 @@ const channels = (page: Page) => page.getByRole("navigation", { name: "Channels"
 // a check made once a second can land in the gap between beeps every time.
 async function talks(page: Page, name: string, timeout = 20_000) {
   await page.waitForFunction((who) => {
-    const row = [...document.querySelectorAll('nav[aria-label="Channels"] button.member')].find((item) => item.getAttribute("aria-label")?.split(",")[0] === who);
+    const row = [...document.querySelectorAll('nav[aria-label="Channels"] button.vmember')].find((item) => item.getAttribute("aria-label")?.split(",")[0] === who);
     return Boolean(row?.getAttribute("aria-label")?.includes("talking"));
   }, name, { timeout, polling: "raf" }).catch(() => {
     throw new Error(`${name} never showed as talking`);
@@ -221,7 +221,7 @@ async function silent(page: Page, name: string, timeout = 8_000) {
     const heard = await page.evaluate((who) => new Promise<boolean>((resolve) => {
       const started = performance.now();
       const look = () => {
-        const row = [...document.querySelectorAll('nav[aria-label="Channels"] button.member')].find((item) => item.getAttribute("aria-label")?.split(",")[0] === who);
+        const row = [...document.querySelectorAll('nav[aria-label="Channels"] button.vmember')].find((item) => item.getAttribute("aria-label")?.split(",")[0] === who);
         if (row?.getAttribute("aria-label")?.includes("talking")) resolve(true);
         else if (performance.now() - started > 2_500) resolve(false);
         else requestAnimationFrame(look);
@@ -241,10 +241,10 @@ test("two people connect, hear each other, chat, share a screen and an admin mod
   const benPage = await openApp(browser, ben);
 
   // An address that is not one is refused before anything is sent.
-  // Connections switches to Voice mode; with no saved server it offers to connect.
+  // The Voice button switches to Voice mode; with no saved server it offers to connect.
   await expect(anaPage.getByRole("button", { name: "Messages" })).toHaveAttribute("aria-current", "page");
-  await anaPage.getByRole("button", { name: "Connections" }).click();
-  await expect(anaPage.getByRole("button", { name: "Connections" })).toHaveAttribute("aria-current", "page");
+  await anaPage.getByRole("button", { name: "Voice", exact: true }).click();
+  await expect(anaPage.getByRole("button", { name: "Voice", exact: true })).toHaveAttribute("aria-current", "page");
   await expect(anaPage.getByRole("complementary", { name: "Voice server" })).toContainText("No saved servers yet");
   await shot(anaPage, "19-voice-mode-empty");
   await anaPage.getByRole("button", { name: "Connect to a server", exact: true }).click();
@@ -354,6 +354,14 @@ test("two people connect, hear each other, chat, share a screen and an admin mod
   await talks(benPage, "ana", 10_000);
 
   // The open list follows the server: Ben deletes the file and it leaves Ana's.
+  await benFiles.getByRole("button", { name: "Delete tuesday demo.txt" }).click();
+  // Escape closes only the question on top, not the files under it.
+  const deleteFile = benPage.getByRole("dialog", { name: "Delete file" });
+  await expect(deleteFile.getByRole("button", { name: "Delete", exact: true })).toBeFocused();
+  await benPage.keyboard.press("Escape");
+  await expect(deleteFile).toHaveCount(0);
+  await expect(benFiles).toBeVisible();
+  await expect(benFiles.getByRole("button", { name: "Delete tuesday demo.txt" })).toBeFocused();
   await benFiles.getByRole("button", { name: "Delete tuesday demo.txt" }).click();
   await benPage.getByRole("button", { name: "Delete", exact: true }).click();
   await expect(anaFiles).toContainText("No files here yet");
@@ -748,7 +756,7 @@ test("chat: custom emoji from the panel, shortcuts, uploads, typing, away, the s
   await anaPage.getByRole("button", { name: "Disconnect from the server" }).click();
   await expect(person(benPage, "ana")).toHaveCount(0);
   await anaPage.reload();
-  await anaPage.getByRole("button", { name: "Connections" }).click();
+  await anaPage.getByRole("button", { name: "Voice", exact: true }).click();
   await anaPage.getByRole("region", { name: "Friday Night Squad" }).getByRole("button", { name: "Connect" }).click();
   await expect(person(benPage, "ana")).toHaveAttribute("aria-label", /muted/);
   await expect(anaPage.getByRole("button", { name: "Unmute microphone" })).toBeVisible();
@@ -843,6 +851,23 @@ test("chat: reactions, replies, editing and deleting, a gallery of images, and t
   await editor.fill("never mind");
   await editor.press("Escape");
   await expect(line(benChat, "starting at 9")).toBeVisible();
+
+  // Keyboard: a line takes focus and shows its actions, Tab goes into it, and
+  // the context-menu key opens its menu.
+  const asked = line(benChat, "starting at 9");
+  await benBox.focus();
+  await benPage.keyboard.press("Tab");
+  await asked.focus();
+  await expect(asked.getByRole("toolbar", { name: "Message actions" })).toBeVisible();
+  await benPage.keyboard.press("Tab");
+  expect(await asked.evaluate((element) => element !== document.activeElement && element.contains(document.activeElement))).toBe(true);
+  await expect(asked.getByRole("toolbar", { name: "Message actions" })).toBeVisible();
+  await asked.focus();
+  await benPage.keyboard.press("Shift+F10");
+  await expect(benPage.getByRole("menuitem", { name: "Reply" })).toBeVisible();
+  await benPage.keyboard.press("Escape");
+  await expect(benPage.getByRole("menu")).toHaveCount(0);
+  await expect(asked).toBeFocused();
 
   // Deleting: Shift skips the question; otherwise it asks.
   await anaBox.fill("oops wrong channel");
@@ -948,8 +973,14 @@ test("text channels: listed on their own, chat only, nobody joins or is dragged 
   await expect(benPage.getByRole("button", { name: /^Create (text|voice) channel$/ })).toHaveCount(0);
 
   // Ana, an admin since the first test, creates one from the Text channels section.
-  await channels(anaPage).getByRole("button", { name: "Create text channel" }).click();
+  // The name takes the focus each time the dialog opens, not just the first.
   const create = anaPage.getByRole("dialog", { name: "Create channel" });
+  await channels(anaPage).getByRole("button", { name: "Create voice channel" }).click();
+  await expect(create.getByLabel("Channel name")).toBeFocused();
+  await anaPage.keyboard.press("Escape");
+  await expect(create).toHaveCount(0);
+  await channels(anaPage).getByRole("button", { name: "Create text channel" }).click();
+  await expect(create.getByLabel("Channel name")).toBeFocused();
   await expect(create.getByRole("radio", { name: /^Text/ })).toBeChecked();
   // Voice settings only show for a voice channel.
   await expect(create.getByLabel(/^Voice quality/)).toHaveCount(0);
@@ -998,6 +1029,14 @@ test("text channels: listed on their own, chat only, nobody joins or is dragged 
   await expect(benPage.getByRole("button", { name: "Join voice" })).toHaveCount(0);
   await benPage.getByRole("textbox", { name: "Message #general" }).fill("wp");
   await benPage.getByRole("textbox", { name: "Message #general" }).press("Enter");
+  await expect(benPage.getByRole("log", { name: "general text chat" })).toContainText("wp");
+  // Unsent text stays with its channel while looking at another.
+  await benPage.getByRole("textbox", { name: "Message #general" }).fill("half a thought");
+  await channels(benPage).getByRole("button", { name: /^Lobby/ }).click();
+  await expect(benPage.getByRole("textbox", { name: "Message Lobby" })).toHaveValue("");
+  await channels(benPage).getByRole("button", { name: /^general/ }).click();
+  await expect(benPage.getByRole("textbox", { name: "Message #general" })).toHaveValue("half a thought");
+  await benPage.getByRole("textbox", { name: "Message #general" }).fill("");
   await expect(anaChat).toContainText("wp");
   // His voice stays where it was.
   await expect(benPage.getByRole("group", { name: "Voice" })).toContainText("Lobby");

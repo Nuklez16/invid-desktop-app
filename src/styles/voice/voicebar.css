@@ -1,0 +1,82 @@
+/* The voice bar above the account, on every screen while connected. */
+
+/* Voice bar, above the account */
+.voicebar {
+  --surface: var(--ui-surface);
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  min-height: 52px;
+  padding: 0 8px;
+  border-top: 1px solid var(--ui-border);
+  background: var(--ui-surface);
+}
+
+.voicebar__where {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  height: 40px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--ui-radius-control);
+  background: transparent;
+  text-align: left;
+}
+
+.voicebar__where:hover {
+  background: var(--ui-raised);
+}
+
+.voicebar__dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ui-text-3);
+}
+
+.voicebar__dot.is-on {
+  background: var(--ui-online);
+}
+
+.voicebar__dot.is-waiting {
+  background: var(--ui-warn);
+}
+
+.voicebar__text {
+  display: grid;
+  min-width: 0;
+}
+
+.voicebar__text strong,
+.voicebar__text small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.voicebar__text strong {
+  font-size: 13px;
+}
+
+.voicebar .icon-button.is-off {
+  color: var(--ui-danger-text);
+}
+
+.voicebar .icon-button.is-live {
+  background: var(--ui-accent-tint);
+  color: var(--ui-accent-text);
+}
+
+.voicebar .icon-button.is-danger:hover {
+  color: var(--ui-danger-text);
+}
+
+.voicebar .icon-button:disabled {
+  color: var(--ui-disabled);
+  cursor: not-allowed;
+}

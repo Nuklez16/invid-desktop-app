@@ -1,0 +1,269 @@
+/* Voice settings: tabs, transmit modes, the channel type choice, the level
+   meter, sound packs and hotkeys. */
+
+/* Voice settings */
+.dialog:has(.vsettings) {
+  width: min(760px, 100%);
+}
+
+.vsettings {
+  display: grid;
+  grid-template-columns: 168px minmax(0, 1fr);
+  gap: 20px;
+  height: min(60vh, 520px);
+}
+
+.vsettings__tabs {
+  display: grid;
+  align-content: start;
+  gap: 2px;
+}
+
+.vsettings__tab {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--ui-radius-control);
+  background: none;
+  color: var(--ui-text-2);
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.vsettings__tab:hover {
+  background: var(--ui-raised);
+  color: var(--ui-text);
+}
+
+.vsettings__tab.is-active {
+  background: var(--ui-accent-tint);
+  color: var(--ui-text);
+}
+
+.vsettings__panel {
+  align-content: start;
+  min-height: 0;
+  padding: 2px 10px 2px 2px;
+  overflow-y: auto;
+  /* A long section, such as Sounds, shows that it scrolls. */
+  scrollbar-gutter: stable;
+  scrollbar-width: auto;
+  scrollbar-color: var(--ui-text-3) var(--ui-raised);
+}
+
+.vsettings__panel::-webkit-scrollbar {
+  width: 10px;
+}
+
+.vsettings__panel::-webkit-scrollbar-track {
+  border-radius: 5px;
+  background: var(--ui-raised);
+}
+
+.vsettings__panel::-webkit-scrollbar-thumb {
+  border: 2px solid var(--ui-raised);
+  border-radius: 5px;
+  background: var(--ui-text-3);
+}
+
+.vsounds.is-off {
+  opacity: 0.5;
+}
+
+.vsettings__group {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.vsettings__group > legend {
+  margin-bottom: 8px;
+  padding: 0;
+  color: var(--ui-text-3);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.vsettings__row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.vsettings__row > span,
+.vsettings__row > select {
+  flex: 1;
+  min-width: 0;
+}
+
+.vsettings__row > span {
+  color: var(--ui-text-2);
+  font-size: 13px;
+}
+
+.vsettings__lamp::before {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 8px;
+  border-radius: 50%;
+  background: var(--ui-text-3);
+  content: "";
+}
+
+.vsettings__lamp[data-on="true"]::before {
+  background: var(--ui-online);
+}
+
+.vmodes {
+  display: grid;
+  gap: 6px;
+}
+
+.vmode {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-control);
+  cursor: pointer;
+}
+
+.vmode.is-active {
+  border-color: var(--ui-accent-line);
+  background: var(--ui-accent-tint);
+}
+
+.vmode input {
+  margin-top: 3px;
+  accent-color: var(--ui-accent);
+}
+
+.vmode span {
+  display: grid;
+}
+
+.vmode small {
+  color: var(--ui-text-3);
+  font-size: 12px;
+}
+
+/* A channel type choice: the icon the channel will have in the sidebar. */
+.vkind {
+  align-items: center;
+}
+
+.vkind input {
+  margin-top: 0;
+}
+
+.vkind > .icon {
+  color: var(--ui-text-3);
+}
+
+.vkind.is-active > .icon {
+  color: var(--ui-accent-text);
+}
+
+/* The level meter sits behind the sensitivity slider, on the same scale. */
+.vmeter {
+  display: grid;
+  gap: 6px;
+}
+
+.vmeter__bar {
+  position: relative;
+  height: 10px;
+  overflow: hidden;
+  border-radius: 5px;
+  background: var(--ui-raised);
+}
+
+.vmeter__level {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: var(--ui-text-3);
+  transition: width 60ms linear;
+}
+
+.vmeter__bar.is-open .vmeter__level {
+  background: var(--ui-online);
+}
+
+.vmeter__mark {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--ui-text);
+}
+
+.vsounds,
+.vhotkeys {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.vsounds li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+}
+
+.vsounds .switch {
+  flex: 1;
+}
+
+.vhotkeys li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(140px, auto) auto;
+  align-items: center;
+  gap: 8px;
+}
+
+.vhotkeys__keys {
+  justify-content: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.vhotkeys__keys.is-capturing {
+  border-color: var(--ui-accent-line);
+  background: var(--ui-accent-tint);
+}
+
+.vhotkeys__note {
+  grid-column: 1 / -1;
+  color: var(--ui-text-3);
+  font-size: 12px;
+}
+
+.voice-form code {
+  font-size: 12px;
+}
+
+@media (max-width: 640px) {
+  .vsettings {
+    grid-template-columns: 1fr;
+    height: auto;
+  }
+
+  .vsettings__tabs {
+    grid-auto-flow: column;
+    overflow-x: auto;
+  }
+}

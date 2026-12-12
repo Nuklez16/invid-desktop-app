@@ -1,7 +1,6 @@
 import { toastError } from "../../components/toast";
-import { Icon } from "../../components/ui";
+import { Icon, OffIcon } from "../../components/ui";
 import { serverLabel, useVoice, type VoiceClient } from "../../services/voice/client";
-import { OffIcon } from "./VoiceView";
 
 /**
  * The voice controls above the account bar, there for as long as a server is

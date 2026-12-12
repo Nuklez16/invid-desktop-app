@@ -1,0 +1,16 @@
+/* Voice mode: a self-hosted voice server's channels, people, text and screen
+   shares, its settings, and the voice bar above the account. Loaded after
+   messages.css, in this order. */
+
+@import "./forms.css";
+@import "./sidebar.css";
+@import "./main.css";
+@import "./log.css";
+@import "./stage.css";
+@import "./chat.css";
+@import "./emoji.css";
+@import "./media.css";
+@import "./voicebar.css";
+@import "./settings.css";
+@import "./dialogs.css";
+@import "./e2ee.css";

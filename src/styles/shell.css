@@ -8,7 +8,7 @@
 /* Title bar: the site navigation, the app tools and the window controls. */
 .titlebar {
   position: relative;
-  z-index: 50;
+  z-index: var(--ui-z-titlebar);
   display: flex;
   flex: none;
   align-items: center;
@@ -476,7 +476,28 @@
 .update-overlay {
   position: fixed;
   inset: var(--ui-nav-height) 0 0;
-  z-index: 70;
+  z-index: var(--ui-z-overlay);
   display: flex;
   background: var(--ui-canvas);
+}
+
+/* Title bar: the Voice button's dot while a voice server is connected */
+.tool.is-live {
+  color: var(--ui-text);
+}
+
+.tool__dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 8px;
+  height: 8px;
+  border: 2px solid var(--ui-sunken);
+  border-radius: 50%;
+  box-sizing: content-box;
+  background: var(--ui-online);
+}
+
+.tool__dot--waiting {
+  background: var(--ui-warn);
 }

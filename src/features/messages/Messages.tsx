@@ -23,7 +23,9 @@ import type { VoiceClient } from "../../services/voice/client";
 import { Friends } from "../friends/Friends";
 import { VoiceBar } from "../voice/VoiceBar";
 import { voiceSupported } from "../voice/Connections";
-import { useVoiceUi, VoiceMain, VoiceSidebar } from "../voice/VoiceView";
+import { useVoiceUi } from "../voice/useVoiceUi";
+import { VoiceMain } from "../voice/VoiceMain";
+import { VoiceSidebar } from "../voice/VoiceSidebar";
 import { Compose } from "./Compose";
 import { ThreadView } from "./Thread";
 
@@ -95,8 +97,10 @@ export function Messages({ session, hidden, home, voice, voiceOpen, onMode, pref
   const query = useRef({ filter, q, pages: 1 });
   const listRun = useRef<AbortController | undefined>(undefined);
   const peopleRun = useRef(new AbortController());
-  useDismiss(filterMenu, () => setFilterMenu(false));
-  useDismiss(accountMenu, () => setAccountMenu(false));
+  const filterRoot = useRef<HTMLDivElement>(null);
+  const accountRoot = useRef<HTMLDivElement>(null);
+  useDismiss(filterMenu, () => setFilterMenu(false), filterRoot);
+  useDismiss(accountMenu, () => setAccountMenu(false), accountRoot);
 
   async function loadList(pages = query.current.pages) {
     listRun.current?.abort();
@@ -316,7 +320,7 @@ export function Messages({ session, hidden, home, voice, voiceOpen, onMode, pref
           </nav>
         </div>
 
-        <div class="sidebar__bar" data-popover hidden={voiceMode}>
+        <div class="sidebar__bar" ref={filterRoot} hidden={voiceMode}>
           <span class="overline">Messages</span>
           <button
             type="button"
@@ -418,7 +422,7 @@ export function Messages({ session, hidden, home, voice, voiceOpen, onMode, pref
         </div>
 
         <VoiceBar voice={voice} onOpen={openVoice} />
-        <div class="sidebar__account" data-popover>
+        <div class="sidebar__account" ref={accountRoot}>
           <button type="button" class={`account${accountMenu ? " is-open" : ""}`} aria-label="Account menu" aria-expanded={accountMenu} onClick={() => setAccountMenu(!accountMenu)}>
             <Avatar name={me.username} src={myAvatar} size={32} round presence="online" />
             <span class="account__text"><strong>{me.username}</strong><small>Online</small></span>
@@ -443,7 +447,7 @@ export function Messages({ session, hidden, home, voice, voiceOpen, onMode, pref
                 </button>
                 <span class="menu__rule" />
                 <button type="button" class="menu__item" onClick={() => { setAccountMenu(false); onSignOut(); }}>
-                  <Icon name="logout" size={18} fill />Sign Out
+                  <Icon name="logout" size={18} fill />Sign out
                 </button>
                 {canQuit && (
                   <button type="button" class="menu__item" onClick={requestQuit}>
@@ -546,7 +550,7 @@ export function Messages({ session, hidden, home, voice, voiceOpen, onMode, pref
               />
               <Switch
                 label="Open Invid Desktop when I sign in to my computer"
-                hint="Starts in the tray so you don’t miss messages"
+                hint="Starts in the tray so you don't miss messages"
                 on={atSignIn}
                 onChange={(on) => {
                   setAtSignIn(on);

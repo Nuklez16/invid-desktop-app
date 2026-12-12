@@ -80,13 +80,10 @@ export function App() {
   // Signed out, nobody is online to take offline, so Quit exits at once.
   useEffect(() => (session ? undefined : onQuitRequested(quitApp)), [session]);
 
+  /** Throws when the sign-in can't start a session, for Login to show and allow a retry. */
   function signedIn(auth: SignedIn, remember: boolean) {
-    try {
-      setSession(new Session(auth, remember, expired));
-      setNotice("");
-    } catch (failure) {
-      toastError("Couldn't log in", failure);
-    }
+    setSession(new Session(auth, remember, expired));
+    setNotice("");
   }
 
   return (
@@ -154,7 +151,10 @@ function Workspace({ session, onSignedOut }: { session: Session; onSignedOut: ()
 
   useEffect(() => {
     voice.onNotice = (title, message) => toast(title, message);
-    return () => void voice.disconnect();
+    return () => {
+      void voice.disconnect();
+      void voice.dispose();
+    };
   }, [voice]);
 
   // Being kicked, banned or replaced ends the connection with a reason.

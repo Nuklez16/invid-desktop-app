@@ -1,0 +1,136 @@
+import { useEffect, useRef, useState } from "preact/hooks";
+import type { Confirm } from "../../components/confirm";
+import { addressOf, loadBookmarks, removeBookmark, type Bookmark } from "../../services/voice/bookmarks";
+import { useVoice, type VoiceClient, type VoiceState } from "../../services/voice/client";
+import type { Channel, ChannelKind, Member } from "../../services/voice/types";
+import { channelMenu, memberMenu, serverMenu } from "./menus";
+import { act, sameAddress, type Address } from "./util";
+
+/** The dialog Voice mode has open, if any. */
+export type Ask =
+  | { kind: "text"; title: string; label: string; action: string; optional?: boolean; maxLength: number; run: (value: string) => Promise<unknown> }
+  | { kind: "channel"; channel: Channel }
+  | { kind: "newChannel"; channelKind: ChannelKind }
+  | { kind: "settings" }
+  | { kind: "info"; member: Member }
+  | { kind: "volume"; member: Member }
+  | { kind: "files"; channelId: string };
+
+/** What Voice mode is showing, shared by the sidebar and the main area. */
+export interface VoiceUi {
+  voice: VoiceClient;
+  state: VoiceState;
+  saved: Bookmark[];
+  /** The server on screen: the connected one or a saved one being looked at. */
+  viewed: Bookmark | null;
+  /** Whether the server on screen is the one the app is connected or connecting to. */
+  here: boolean;
+  /** The channel whose text is shown. */
+  shown: Channel | undefined;
+  view(server: Address): void;
+  /** Shows the connected server and the channel the person is in. */
+  showConnected(): void;
+  select(channelId: string): void;
+  forget(server: Bookmark): void;
+  /** Opens the connect dialog: for a new address, or for a saved server. */
+  connect(bookmark?: Bookmark): void;
+  ask: Ask | null;
+  setAsk(ask: Ask | null): void;
+  confirm: Confirm | null;
+  setConfirm(confirm: Confirm | null): void;
+  connecting: { bookmark?: Bookmark } | null;
+  closeConnect(): void;
+  /** Joins a voice channel; text channels have no voice to join. */
+  join(channel: Channel): void;
+  createChannel(kind?: ChannelKind): void;
+  openFiles(channel: Channel): void;
+  /** Puts a dragged person in a channel, or out of voice with null. Moving yourself is joining. */
+  drop(memberId: number, channelId: string | null): void;
+  channelMenu(event: MouseEvent, channel: Channel): void;
+  memberMenu(event: MouseEvent, member: Member): void;
+  serverMenu(event: MouseEvent): void;
+  /** Unsent text in each channel's message box, kept while switching channels or modes. */
+  drafts: Map<string, string>;
+}
+
+/** The state behind Voice mode. One per workspace, so it survives switching to Messages and back. */
+export function useVoiceUi(voice: VoiceClient): VoiceUi {
+  const state = useVoice(voice);
+  const [saved, setSaved] = useState<Bookmark[]>(loadBookmarks);
+  const [viewedAddress, setViewedAddress] = useState<Address | null>(null);
+  const [selected, setSelected] = useState<string | null>(null);
+  const [ask, setAsk] = useState<Ask | null>(null);
+  const [confirm, setConfirm] = useState<Confirm | null>(null);
+  const [connecting, setConnecting] = useState<{ bookmark?: Bookmark } | null>(null);
+  const drafts = useRef(new Map<string, string>());
+
+  // A server is saved, or renamed, when a connection to it opens.
+  useEffect(() => setSaved(loadBookmarks()), [state.phase, state.server?.name]);
+  // Connecting somewhere puts that server on screen.
+  const addressKey = state.address ? addressOf(state.address) : "";
+  useEffect(() => {
+    if (state.address) setViewedAddress(state.address);
+  }, [addressKey]);
+  // Follow the person into the channel they join; otherwise keep the choice.
+  useEffect(() => {
+    if (state.channelId) setSelected(state.channelId);
+  }, [state.channelId]);
+  // Drafts belong to one server's channels.
+  useEffect(() => drafts.current.clear(), [addressKey]);
+
+  const live = state.phase !== "idle";
+  const target = viewedAddress ?? (live ? state.address : undefined) ?? saved[0] ?? null;
+  const here = live && sameAddress(target, state.address);
+  const viewed: Bookmark | null = target
+    ? saved.find((item) => sameAddress(item, target)) ?? { host: target.host, port: target.port, name: here ? state.server?.name ?? "" : "" }
+    : null;
+  const shown = !here ? undefined
+    : state.channels.find((channel) => channel.id === selected)
+      ?? state.channels.find((channel) => channel.id === state.channelId)
+      ?? state.channels.find((channel) => channel.isDefault)
+      ?? state.channels[0];
+
+  const me = state.me;
+  const join = (channel: Channel) => {
+    if (channel.kind === "voice") act("Couldn't join the channel", voice.join(channel.id));
+  };
+  const createChannel = (kind: ChannelKind = "voice") => setAsk({ kind: "newChannel", channelKind: kind });
+  const menus = { voice, state, join, createChannel, setAsk, setConfirm };
+
+  return {
+    voice, state, saved, viewed, here, shown,
+    view: (server) => {
+      setViewedAddress({ host: server.host, port: server.port });
+      if (sameAddress(server, state.address) && state.channelId) setSelected(state.channelId);
+    },
+    showConnected: () => {
+      if (state.address) setViewedAddress(state.address);
+      if (state.channelId) setSelected(state.channelId);
+    },
+    select: setSelected,
+    forget: (server) => {
+      removeBookmark(server);
+      setSaved(loadBookmarks());
+      if (sameAddress(server, viewedAddress)) setViewedAddress(null);
+    },
+    connect: (bookmark) => setConnecting({ bookmark }),
+    ask, setAsk, confirm, setConfirm,
+    connecting, closeConnect: () => setConnecting(null),
+    join, createChannel,
+    channelMenu: (event, channel) => channelMenu(menus, event, channel),
+    memberMenu: (event, member) => memberMenu(menus, event, member),
+    serverMenu: (event) => serverMenu(menus, event),
+    openFiles: (channel) => setAsk({ kind: "files", channelId: channel.id }),
+    drop: (memberId, channelId) => {
+      const member = state.members.find((item) => item.id === memberId);
+      if (!member || member.channelId === channelId) return;
+      if (channelId && state.channels.find((item) => item.id === channelId)?.kind !== "voice") return;
+      if (memberId === me?.id) {
+        act(channelId ? "Couldn't join the channel" : "Couldn't leave the channel", channelId ? voice.join(channelId) : voice.leave());
+      } else if (voice.can("member.move")) {
+        act(`Couldn't move ${member.username}`, voice.move(memberId, channelId));
+      }
+    },
+    drafts: drafts.current,
+  };
+}

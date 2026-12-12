@@ -1,4 +1,4 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { relativeTime } from "../components/time";
 import { toastError } from "../components/toast";
 import { Icon, isAbort, useDismiss } from "../components/ui";
@@ -50,7 +50,7 @@ export function TitleBar({ session, summary, onHome, onSummaryChanged, mode = "m
             <Icon name="chat_bubble" />
             {summary.messagesUnread > 0 && <span class="tool__badge">{badge(summary.messagesUnread)}</span>}
           </button>
-          {voice && voiceSupported && <ConnectionsTool voice={voice} active={mode === "voice"} onOpen={onOpenVoice!} />}
+          {voice && voiceSupported && <VoiceTool voice={voice} active={mode === "voice"} onOpen={onOpenVoice!} />}
           <Notifications session={session} unread={summary.notificationsUnread} onChanged={onSummaryChanged!} />
         </div>
       )}
@@ -60,15 +60,15 @@ export function TitleBar({ session, summary, onHome, onSummaryChanged, mode = "m
 }
 
 /** Switches to Voice mode. A dot shows a voice server is connected, whichever mode is on screen. */
-function ConnectionsTool({ voice, active, onOpen }: { voice: VoiceClient; active: boolean; onOpen: () => void }) {
+function VoiceTool({ voice, active, onOpen }: { voice: VoiceClient; active: boolean; onOpen: () => void }) {
   const phase = useVoice(voice).phase;
   return (
     <button
       type="button"
       class={`tool${active ? " is-active" : ""}${phase !== "idle" ? " is-live" : ""}`}
-      aria-label="Connections"
+      aria-label="Voice"
       aria-current={active ? "page" : undefined}
-      title="Connections (Ctrl+2)"
+      title="Voice (Ctrl+2)"
       onClick={onOpen}
     >
       <Icon name="lan" />
@@ -81,7 +81,8 @@ function Notifications({ session, unread, onChanged }: { session: Session; unrea
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<Notification[] | null>(null);
   const [error, setError] = useState(false);
-  useDismiss(open, () => setOpen(false));
+  const root = useRef<HTMLDivElement>(null);
+  useDismiss(open, () => setOpen(false), root);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -108,7 +109,7 @@ function Notifications({ session, unread, onChanged }: { session: Session; unrea
   }
 
   return (
-    <div class="popover-anchor" data-popover>
+    <div class="popover-anchor" ref={root}>
       <button
         type="button"
         class={`tool${open ? " is-open" : ""}`}

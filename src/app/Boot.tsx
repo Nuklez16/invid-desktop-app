@@ -18,11 +18,11 @@ function describe(state: BootState): { title: string; sub: string } {
     case "installing":
       return { title: "Installing update", sub: `v${state.from} → v${state.to}` };
     case "starting":
-      return { title: "Starting Invid.au", sub: "" };
+      return { title: "Starting Invid Desktop", sub: "" };
     case "error":
       return state.stage === "check"
-        ? { title: "Couldn’t check for updates", sub: "Check your connection and try again." }
-        : { title: "Couldn’t download the update", sub: "Check your connection and try again." };
+        ? { title: "Couldn't check for updates", sub: "Check your connection and try again." }
+        : { title: "Couldn't download the update", sub: "Check your connection and try again." };
   }
 }
 

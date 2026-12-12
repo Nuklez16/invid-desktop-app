@@ -14,7 +14,6 @@ const act = (action: Action) => {
   if (isTauri()) void invoke("tray_menu", { action }).catch(() => undefined);
 };
 
-const windows = navigator.userAgent.includes("Windows");
 
 /**
  * The tray icon's right-click menu. It is its own small window so that it
@@ -105,7 +104,7 @@ export function TrayMenu() {
       {openAtSignIn.available && startup !== null && (
         <button type="button" role="menuitemcheckbox" aria-checked={startup} class="menu__item menu__item--sm" onClick={() => void toggleStartup()}>
           <Icon name="rocket_launch" size={18} />
-          <span class="tray__label">{windows ? "Start with Windows" : "Open when I sign in"}</span>
+          <span class="tray__label">Open when I sign in</span>
           <span class={`tray__check${startup ? " is-on" : ""}`}><Icon name="check" size={14} /></span>
         </button>
       )}
