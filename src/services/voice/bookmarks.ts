@@ -105,8 +105,10 @@ export interface VoicePrefs {
   /** Mute and deafen while away, and undo it on return. */
   awayMutes: boolean;
   awayMessage: string;
-  /** Whether the voice event log shows under the channel's chat. */
+  /** Whether the server log panel is open beside the chat. */
   showLog: boolean;
+  /** Kinds of server log entry hidden by its filters. */
+  logHidden: string[];
 }
 
 const PREFS_KEY = "invid.voice.prefs";
@@ -134,6 +136,7 @@ export const DEFAULT_VOICE_PREFS: VoicePrefs = {
   awayMutes: false,
   awayMessage: "",
   showLog: false,
+  logHidden: [],
 };
 
 export function loadVoicePrefs(): VoicePrefs {

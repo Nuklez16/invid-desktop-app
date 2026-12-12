@@ -4,11 +4,13 @@
 // beside each person's name.
 
 import type { ComponentChildren } from "preact";
+import { createPortal } from "preact/compat";
 import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import { clockTime } from "../../components/time";
-import { Icon, IconButton } from "../../components/ui";
-import type { LogEntry, VoiceClient, VoiceState } from "../../services/voice/client";
-import type { Attachment, CustomEmoji, Quality } from "../../services/voice/types";
+import { clockTime, dayLabel, sameDay } from "../../components/time";
+import { Avatar, Icon, IconButton, useDismiss } from "../../components/ui";
+import { loadVoicePrefs, saveVoicePrefs } from "../../services/voice/bookmarks";
+import type { LogEntry, LogKind, VoiceClient, VoiceState } from "../../services/voice/client";
+import type { Attachment, CustomEmoji, Member, Quality, Reaction, Reply, TextMessage } from "../../services/voice/types";
 
 // Emoji
 
@@ -29,6 +31,7 @@ export const STANDARD_EMOJI: [string, string][] = [
 ];
 
 const STANDARD = new Map(STANDARD_EMOJI);
+const SHORTCUT_OF = new Map(STANDARD_EMOJI.map(([name, glyph]) => [glyph, name]));
 const SHORTCUT = /:([a-z0-9_]{2,32}):/g;
 
 /** Message text with :shortcuts: turned into emoji. Custom emoji are pictures from the server. */
@@ -67,13 +70,13 @@ export function emojiMatches(prefix: string, emojis: CustomEmoji[]): { name: str
 }
 
 /** The emoji picker: the server's own first, then standard ones. */
-export function EmojiPicker({ emojis, voice, onPick }: { emojis: CustomEmoji[]; voice: VoiceClient; onPick: (text: string) => void }) {
+export function EmojiPicker({ emojis, voice, onPick, style, label = "Emoji" }: { emojis: CustomEmoji[]; voice: VoiceClient; onPick: (text: string) => void; style?: Record<string, string>; label?: string }) {
   const [filter, setFilter] = useState("");
   const wanted = filter.trim().toLowerCase().replace(/:/g, "");
   const custom = emojis.filter((emoji) => emoji.name.includes(wanted));
   const standard = STANDARD_EMOJI.filter(([name]) => name.includes(wanted));
   return (
-    <div class="vemoji" role="dialog" aria-label="Emoji" data-popover>
+    <div class={`vemoji${style ? " vemoji--floating" : ""}`} style={style} role="dialog" aria-label={label} data-popover>
       <input class="input" placeholder="Find emoji" aria-label="Find emoji" value={filter} onInput={(event) => setFilter(event.currentTarget.value)} autoFocus />
       <div class="vemoji__scroll">
         {custom.length > 0 && <p class="overline">This server</p>}
@@ -140,15 +143,8 @@ export function TypingLine({ state, channelId, selfTyping }: { state: VoiceState
 
 const bytes = (count: number) => (count < 1048576 ? `${Math.max(1, Math.round(count / 1024))} KB` : `${(count / 1048576).toFixed(1)} MB`);
 
-export function AttachmentView({ attachment, voice, onOpen }: { attachment: Attachment; voice: VoiceClient; onOpen: (attachment: Attachment) => void }) {
+export function AttachmentView({ attachment, voice }: { attachment: Attachment; voice: VoiceClient }) {
   const url = voice.mediaUrl("attachments", attachment.id);
-  if (attachment.kind === "image") {
-    return (
-      <button type="button" class="vattach vattach--image" aria-label={`Open ${attachment.name}`} onClick={() => onOpen(attachment)}>
-        <img src={url} alt={attachment.name} loading="lazy" />
-      </button>
-    );
-  }
   return (
     <figure class={`vattach vattach--${attachment.kind}`}>
       {attachment.kind === "video"
@@ -159,24 +155,187 @@ export function AttachmentView({ attachment, voice, onOpen }: { attachment: Atta
   );
 }
 
-/** An image at full size, over everything. */
-export function Lightbox({ attachment, voice, onClose }: { attachment: Attachment; voice: VoiceClient; onClose: () => void }) {
+/**
+ * A message's images laid out together, as Discord does: one large, two side
+ * by side, three as one tall and two stacked, four in a square. Each opens
+ * the viewer at that picture.
+ */
+export function Gallery({ images, voice, onOpen }: { images: Attachment[]; voice: VoiceClient; onOpen: (index: number) => void }) {
+  if (images.length === 0) return null;
+  return (
+    <div class="vgallery" data-count={Math.min(images.length, 4)} role="group" aria-label={images.length > 1 ? `${images.length} images` : images[0].name}>
+      {images.map((image, index) => (
+        <button type="button" key={image.id} class="vgallery__tile" aria-label={images.length > 1 ? `Open ${image.name}, image ${index + 1} of ${images.length}` : `Open ${image.name}`} onClick={() => onOpen(index)}>
+          <img src={voice.mediaUrl("attachments", image.id)} alt={image.name} loading="lazy" draggable={false} />
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** Images at full size, over everything, with the others from the same message a click or arrow key away. */
+export function Lightbox({ images, start, voice, onClose }: { images: Attachment[]; start: number; voice: VoiceClient; onClose: () => void }) {
+  const [index, setIndex] = useState(start);
   const box = useRef<HTMLDivElement>(null);
-  // Ready before the first paint, so an Escape pressed at once still closes it.
+  const count = images.length;
+  const go = (step: number) => setIndex((current) => (current + step + count) % count);
+  // Ready before the first paint, so a key pressed at once still works.
   useLayoutEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (event.key === "Escape") onClose();
+      else if (event.key === "ArrowLeft" && count > 1) go(-1);
+      else if (event.key === "ArrowRight" && count > 1) go(1);
+      else return;
+      event.preventDefault();
       event.stopPropagation();
-      onClose();
     };
     window.addEventListener("keydown", onKey, true);
     box.current?.focus();
     return () => window.removeEventListener("keydown", onKey, true);
-  }, []);
+  }, [count]);
+  const image = images[index];
+  const url = (item: Attachment) => voice.mediaUrl("attachments", item.id);
   return (
-    <div ref={box} tabIndex={-1} class="scrim vlightbox" role="dialog" aria-modal="true" aria-label={attachment.name} onClick={onClose}>
-      <img src={voice.mediaUrl("attachments", attachment.id)} alt={attachment.name} onClick={(event) => event.stopPropagation()} />
-      <IconButton icon="close" label="Close" onClick={onClose} />
+    <div ref={box} tabIndex={-1} class="scrim vlightbox" role="dialog" aria-modal="true" aria-label={image.name} onClick={onClose}>
+      <div class="vlightbox__bar" onClick={(event) => event.stopPropagation()}>
+        <span class="vlightbox__name">{image.name}<small>{bytes(image.size)}</small></span>
+        {count > 1 && <span class="vlightbox__count" aria-live="polite">{index + 1} of {count}</span>}
+        <IconButton icon="close" label="Close" onClick={onClose} />
+      </div>
+      <div class="vlightbox__stage">
+        {count > 1 && <button type="button" class="vlightbox__nav is-prev" aria-label="Previous image" onClick={(event) => { event.stopPropagation(); go(-1); }}><Icon name="chevron_left" size={32} /></button>}
+        <img key={image.id} src={url(image)} alt={image.name} onClick={(event) => event.stopPropagation()} />
+        {count > 1 && <button type="button" class="vlightbox__nav is-next" aria-label="Next image" onClick={(event) => { event.stopPropagation(); go(1); }}><Icon name="chevron_right" size={32} /></button>}
+      </div>
+      {count > 1 && (
+        <div class="vlightbox__strip" role="tablist" aria-label="Images" onClick={(event) => event.stopPropagation()}>
+          {images.map((item, at) => (
+            <button type="button" role="tab" key={item.id} aria-selected={at === index} aria-label={`Image ${at + 1}: ${item.name}`} onClick={() => setIndex(at)}>
+              <img src={url(item)} alt="" />
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Replies and reactions
+
+/** The line above a reply that says what it answers. */
+export function ReplyPreview({ reply, me, onJump }: { reply: Reply; me: number | undefined; onJump: (id: number) => void }) {
+  const text = reply.deleted ? "Original message was deleted" : reply.body || (reply.attachments ? `${reply.attachments === 1 ? "An attachment" : `${reply.attachments} attachments`}` : "");
+  return (
+    <button type="button" class={`line__reply${reply.deleted ? " is-gone" : ""}`} aria-label={reply.deleted ? "Replying to a deleted message" : `Replying to ${reply.author.username}: ${text}`} disabled={reply.deleted} onClick={() => onJump(reply.id)}>
+      <span class="line__reply-curve" aria-hidden="true" />
+      {!reply.deleted && <Avatar name={reply.author.username} size={16} round />}
+      {!reply.deleted && <strong style={{ color: nameColor(reply.author.id, me) }}>{reply.author.username}</strong>}
+      <span class="line__reply-text">{reply.attachments > 0 && !reply.body && !reply.deleted && <Icon name="image" size={14} />}{text}</span>
+    </button>
+  );
+}
+
+function emojiLabel(emoji: string): string {
+  return emoji.startsWith(":") ? emoji : SHORTCUT_OF.has(emoji) ? `:${SHORTCUT_OF.get(emoji)}:` : emoji;
+}
+
+export function EmojiGlyph({ emoji, emojis, voice }: { emoji: string; emojis: CustomEmoji[]; voice: VoiceClient }) {
+  const custom = emoji.startsWith(":") ? emojis.find((item) => `:${item.name}:` === emoji) : undefined;
+  if (custom) return <img class="emoji" src={voice.mediaUrl("emojis", custom.id)} alt={emoji} draggable={false} />;
+  if (emoji.startsWith(":")) return <span class="emoji-missing">{emoji}</span>;
+  return <span>{emoji}</span>;
+}
+
+function names(ids: number[], members: Member[], me: number | undefined): string {
+  const list = ids.map((id) => (id === me ? "You" : members.find((member) => member.id === id)?.username ?? "Someone"));
+  if (list.length <= 3) return list.length > 1 ? `${list.slice(0, -1).join(", ")} and ${list.at(-1)}` : list[0];
+  return `${list.slice(0, 3).join(", ")} and ${list.length - 3} more`;
+}
+
+/** The emoji under a message, as Discord shows them: click one to add yours or take it back. */
+export function Reactions({ reactions, state, voice, onReact, onAdd }: {
+  reactions: Reaction[];
+  state: VoiceState;
+  voice: VoiceClient;
+  onReact: (emoji: string, on: boolean) => void;
+  onAdd: (anchor: HTMLElement) => void;
+}) {
+  if (reactions.length === 0) return null;
+  const me = state.me?.id;
+  return (
+    <div class="vreactions" role="group" aria-label="Reactions">
+      {reactions.map((reaction) => {
+        const mine = me !== undefined && reaction.userIds.includes(me);
+        const label = emojiLabel(reaction.emoji);
+        return (
+          <button
+            type="button"
+            key={reaction.emoji}
+            class={`vreact${mine ? " is-mine" : ""}`}
+            aria-pressed={mine}
+            aria-label={`${label}, ${reaction.userIds.length} ${reaction.userIds.length === 1 ? "reaction" : "reactions"}`}
+            title={`${names(reaction.userIds, state.members, me)} reacted with ${label}`}
+            onClick={() => onReact(reaction.emoji, !mine)}
+          >
+            <EmojiGlyph emoji={reaction.emoji} emojis={state.emojis} voice={voice} />
+            <span class="vreact__count">{reaction.userIds.length}</span>
+          </button>
+        );
+      })}
+      <button type="button" class="vreact vreact--add" aria-label="Add reaction" title="Add reaction" onClick={(event) => onAdd(event.currentTarget)}>
+        <Icon name="mood" size={16} /><Icon name="add" size={12} />
+      </button>
+    </div>
+  );
+}
+
+/** The emoji picker, floating beside what opened it, for a reaction. */
+export function ReactionPicker({ anchor, state, voice, onPick, onClose }: { anchor: HTMLElement; state: VoiceState; voice: VoiceClient; onPick: (emoji: string) => void; onClose: () => void }) {
+  useDismiss(true, onClose);
+  const rect = anchor.getBoundingClientRect();
+  const width = 340;
+  const height = 360;
+  const left = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8));
+  const top = rect.top - height - 6 > 8 ? rect.top - height - 6 : Math.min(rect.bottom + 6, window.innerHeight - height - 8);
+  // On the page itself, so nothing in the chat's layout can cover it or move it.
+  return createPortal(<EmojiPicker emojis={state.emojis} voice={voice} label="Add reaction" style={{ left: `${left}px`, top: `${top}px` }} onPick={onPick} />, document.body);
+}
+
+/** Discord's three most used reactions, one click from any message. */
+export const QUICK_REACTIONS = ["👍", "❤️", "😂"];
+
+/** The actions that show when hovering a message. */
+export function MessageTools({ message, own, mayDelete, state, onReact, onPicker, onReply, onEdit, onDelete, onMore }: {
+  message: TextMessage;
+  own: boolean;
+  mayDelete: boolean;
+  state: VoiceState;
+  onReact: (emoji: string) => void;
+  onPicker: (anchor: HTMLElement) => void;
+  onReply: () => void;
+  onEdit: () => void;
+  onDelete: (skipConfirm: boolean) => void;
+  onMore: (event: MouseEvent) => void;
+}) {
+  const me = state.me?.id;
+  return (
+    <div class="line__tools" role="toolbar" aria-label="Message actions">
+      {QUICK_REACTIONS.map((emoji) => {
+        const mine = me !== undefined && message.reactions.some((reaction) => reaction.emoji === emoji && reaction.userIds.includes(me));
+        return (
+          <button type="button" key={emoji} class="line__tool line__tool--emoji" aria-label={`React with ${emojiLabel(emoji)}`} title={emojiLabel(emoji)} aria-pressed={mine} onClick={() => onReact(emoji)}>{emoji}</button>
+        );
+      })}
+      <span class="line__tools-rule" />
+      <button type="button" class="line__tool" aria-label="Add reaction" title="Add reaction" onClick={(event) => onPicker(event.currentTarget)}><Icon name="mood" size={18} /></button>
+      <button type="button" class="line__tool" aria-label="Reply" title="Reply" onClick={onReply}><Icon name="reply" size={18} /></button>
+      {own && <button type="button" class="line__tool" aria-label="Edit" title="Edit" onClick={onEdit}><Icon name="edit" size={18} /></button>}
+      {mayDelete && (
+        <button type="button" class="line__tool is-danger" aria-label="Delete" title="Delete (hold Shift to skip the question)" onClick={(event) => onDelete(event.shiftKey)}>
+          <Icon name="delete" size={18} />
+        </button>
+      )}
+      <button type="button" class="line__tool" aria-label="More" title="More" onClick={onMore}><Icon name="more_horiz" size={18} /></button>
     </div>
   );
 }
@@ -237,17 +396,98 @@ export function Signal({ quality }: { quality: Quality | undefined }) {
 
 // Server log
 
-export function ServerLog({ log }: { log: LogEntry[] }) {
+const LOG_FILTERS: { kind: LogKind; label: string; icon: string }[] = [
+  { kind: "people", label: "People", icon: "groups" },
+  { kind: "moves", label: "Moves", icon: "swap_horiz" },
+  { kind: "status", label: "Status", icon: "schedule" },
+  { kind: "files", label: "Files", icon: "folder" },
+];
+
+/**
+ * The server log as a panel beside the chat: what happened on the server
+ * while connected, newest at the bottom, with filters by kind that are
+ * remembered, and a way to clear it.
+ */
+export function ServerLogPanel({ state, voice, onClose }: { state: VoiceState; voice: VoiceClient; onClose: () => void }) {
+  const [hidden, setHidden] = useState<string[]>(() => loadVoicePrefs().logHidden);
+  const list = useRef<HTMLDivElement>(null);
+  const pinned = useRef(true);
+  const shown = state.log.filter((entry) => !hidden.includes(entry.kind));
+  const me = state.me?.id;
+
+  useLayoutEffect(() => {
+    if (pinned.current && list.current) list.current.scrollTop = list.current.scrollHeight;
+  }, [shown.length]);
+
+  function toggle(kind: LogKind) {
+    const next = hidden.includes(kind) ? hidden.filter((item) => item !== kind) : [...hidden, kind];
+    setHidden(next);
+    saveVoicePrefs({ ...loadVoicePrefs(), logHidden: next });
+  }
+
   return (
-    <div class="vlog" role="log" aria-label="Server log">
-      {log.length === 0 && <p class="muted">Nothing yet.</p>}
-      {log.map((entry, index) => (
-        <p key={index}>
-          <small>{clockTime(new Date(entry.at).toISOString())}</small>
-          <Icon name={entry.icon} size={14} />
-          <span>{entry.text}</span>
-        </p>
-      ))}
-    </div>
+    <aside class="vlogpanel" aria-label="Server log">
+      <header class="vlogpanel__head">
+        <Icon name="history" size={18} />
+        <strong>Server log</strong>
+        <IconButton icon="delete_sweep" label="Clear the server log" onClick={() => voice.clearLog()} />
+        <IconButton icon="close" label="Close the server log" onClick={onClose} />
+      </header>
+      <div class="vlogpanel__filters" role="group" aria-label="Show in the log">
+        {LOG_FILTERS.map((filter) => (
+          <button type="button" key={filter.kind} class={`vchip vchip--${filter.kind}`} aria-pressed={!hidden.includes(filter.kind)} onClick={() => toggle(filter.kind)}>
+            <Icon name={filter.icon} size={14} />{filter.label}
+          </button>
+        ))}
+      </div>
+      <div
+        class="vlogpanel__list"
+        ref={list}
+        role="log"
+        aria-label="Server events"
+        onScroll={(event) => {
+          const box = event.currentTarget;
+          pinned.current = box.scrollHeight - box.scrollTop - box.clientHeight < 24;
+        }}
+      >
+        {shown.length === 0 && (
+          <p class="vlogpanel__empty">{state.log.length === 0 ? "Nothing has happened since you connected." : "Nothing matches these filters."}</p>
+        )}
+        {shown.map((entry, index) => {
+          const previous = shown[index - 1];
+          const newDay = !previous || !sameDay(new Date(previous.at).toISOString(), new Date(entry.at).toISOString());
+          return (
+            <div key={entry.seq}>
+              {newDay && <p class="vlogpanel__day overline">{dayLabel(new Date(entry.at).toISOString())}</p>}
+              <LogLine entry={entry} me={me} />
+            </div>
+          );
+        })}
+      </div>
+    </aside>
   );
 }
+
+function LogLine({ entry, me }: { entry: LogEntry; me: number | undefined }) {
+  return (
+    <p class={`vlogline vlogline--${entry.kind}`} title={new Date(entry.at).toLocaleString()}>
+      <span class="vlogline__icon"><Icon name={entry.icon} size={14} /></span>
+      <span class="vlogline__text">
+        {entry.who && <strong style={{ color: nameColor(entry.who.id, me) }}>{entry.who.id === me ? "You" : entry.who.name}</strong>}
+        {entry.who ? " " : ""}{entry.who?.id === me ? youVerb(entry.text) : entry.text}
+      </span>
+      <small>{clockTime(new Date(entry.at).toISOString())}</small>
+    </p>
+  );
+}
+
+/** "is away" reads "are away" after "You". */
+function youVerb(text: string): string {
+  return text.replace(/^is /, "are ").replace(/^was /, "were ");
+}
+
+/** How many log entries arrived since `seenSeq`, for the badge on the log button. */
+export function unseen(log: LogEntry[], seenSeq: number): number {
+  return log.filter((entry) => entry.seq > seenSeq).length;
+}
+

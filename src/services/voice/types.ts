@@ -118,6 +118,23 @@ export interface TextMessage {
   editedAt: number | null;
   deleted: boolean;
   attachments: Attachment[];
+  replyTo: Reply | null;
+  reactions: Reaction[];
+}
+
+/** The message a reply answers, as it reads now. */
+export interface Reply {
+  id: number;
+  author: { id: number; username: string };
+  body: string;
+  deleted: boolean;
+  attachments: number;
+}
+
+/** One emoji on a message: the character, or `:name:` for a server emoji, and who gave it. */
+export interface Reaction {
+  emoji: string;
+  userIds: number[];
 }
 
 export interface Ban {

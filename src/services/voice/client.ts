@@ -87,9 +87,17 @@ export interface VoiceState {
   log: LogEntry[];
 }
 
+/** What a server log entry is about, for filtering. */
+export type LogKind = "people" | "moves" | "status" | "files";
+
 export interface LogEntry {
+  /** Increasing, for keys and for counting what is new. */
+  seq: number;
   at: number;
+  kind: LogKind;
   icon: string;
+  /** The person it is about, shown first in their colour. */
+  who?: { id: number; name: string };
   text: string;
 }
 
@@ -370,14 +378,22 @@ export class VoiceClient {
     this.bindHotkeys();
     this.report();
     this.watchAway();
-    this.logEvent("link", `Connected to ${(hello.server as { name?: string })?.name ?? "the server"}`);
+    this.logEvent("people", "link", `Connected to ${(hello.server as { name?: string })?.name ?? "the server"}`);
     playSound("connected");
   }
 
   // Server log
 
-  private logEvent(icon: string, text: string): void {
-    this.set({ log: [...this.state.log, { at: Date.now(), icon, text }].slice(-LOG_MAX) });
+  private logSeq = 0;
+
+  private logEvent(kind: LogKind, icon: string, text: string, who?: Member): void {
+    const entry: LogEntry = { seq: ++this.logSeq, at: Date.now(), kind, icon, text, who: who && { id: who.id, name: who.username } };
+    this.set({ log: [...this.state.log, entry].slice(-LOG_MAX) });
+  }
+
+  /** Empties the server log on this computer. */
+  clearLog(): void {
+    this.set({ log: [] });
   }
 
   private channelName(id: string | null): string {
@@ -390,16 +406,16 @@ export class VoiceClient {
     const now = new Map(after.map((member) => [member.id, member]));
     for (const member of after) {
       const old = was.get(member.id);
-      if (!old) this.logEvent("login", `${member.username} connected`);
+      if (!old) this.logEvent("people", "person_add", "connected", member);
       else if (old.channelId !== member.channelId) {
-        this.logEvent(member.channelId ? "swap_horiz" : "logout", member.channelId ? `${member.username} joined ${this.channelName(member.channelId)}` : `${member.username} left ${this.channelName(old.channelId)}`);
+        this.logEvent("moves", member.channelId ? "swap_horiz" : "logout", member.channelId ? `joined ${this.channelName(member.channelId)}` : `left ${this.channelName(old.channelId)}`, member);
       } else if (old.away !== member.away) {
-        this.logEvent("schedule", member.away ? `${member.username} is away${member.awayMessage ? `: ${member.awayMessage}` : ""}` : `${member.username} is back`);
+        this.logEvent("status", "schedule", member.away ? `is away${member.awayMessage ? `: ${member.awayMessage}` : ""}` : "is back", member);
       } else if (old.serverMuted !== member.serverMuted) {
-        this.logEvent("mic", `${member.username} was ${member.serverMuted ? "muted" : "unmuted"} by an admin`);
+        this.logEvent("status", "mic", `was ${member.serverMuted ? "muted" : "unmuted"} by an admin`, member);
       }
     }
-    for (const member of before) if (!now.has(member.id)) this.logEvent("logout", `${member.username} disconnected`);
+    for (const member of before) if (!now.has(member.id)) this.logEvent("people", "person_remove", "disconnected", member);
   }
 
   // Away
@@ -642,7 +658,7 @@ export class VoiceClient {
         break;
       case "files": {
         const channelId = String(frame.channelId);
-        this.logEvent("folder", `A file changed in ${this.channelName(channelId)}`);
+        this.logEvent("files", "folder", `Files changed in ${this.channelName(channelId)}`);
         this.set({ filesChanged: { ...this.state.filesChanged, [channelId]: (this.state.filesChanged[channelId] ?? 0) + 1 } });
         break;
       }
@@ -677,16 +693,18 @@ export class VoiceClient {
       }
       case "message.updated": {
         const message = frame.message as TextMessage;
+        // Replies to it show its new text, or that it is gone.
+        const reply = { id: message.id, author: { id: message.author.id, username: message.author.username }, body: message.body.slice(0, 160), deleted: message.deleted, attachments: message.deleted ? 0 : message.attachments.length };
         this.patchText(message.channelId, (text) => ({
           ...text,
-          messages: text.messages.map((item) => (item.id === message.id ? message : item)),
+          messages: text.messages.map((item) => (item.id === message.id ? message : item.replyTo?.id === message.id ? { ...item, replyTo: reply } : item)),
         }));
         break;
       }
       case "moved": {
         const channelId = typeof frame.channelId === "string" ? frame.channelId : null;
         if (reason) this.onNotice(channelId ? "You were moved" : "You were removed from the channel", reason);
-        this.logEvent("swap_horiz", channelId ? `You were moved to ${this.channelName(channelId)}${reason ? `: ${reason}` : ""}` : `You were removed from the channel${reason ? `: ${reason}` : ""}`);
+        this.logEvent("moves", "swap_horiz", channelId ? `You were moved to ${this.channelName(channelId)}${reason ? `: ${reason}` : ""}` : `You were removed from the channel${reason ? `: ${reason}` : ""}`);
         playSound("moved");
         if (channelId && typeof frame.token === "string") void this.startMedia(channelId, frame.token);
         else {
@@ -840,8 +858,8 @@ export class VoiceClient {
     }
   }
 
-  async sendText(channelId: string, body: string, attachmentIds: string[] = []): Promise<void> {
-    const { message } = await this.request<{ message: TextMessage }>("text.send", { channelId, body, attachmentIds });
+  async sendText(channelId: string, body: string, attachmentIds: string[] = [], replyTo: number | null = null): Promise<void> {
+    const { message } = await this.request<{ message: TextMessage }>("text.send", { channelId, body, attachmentIds, replyTo });
     this.typedAt = 0;
     this.addMessage(message);
   }
@@ -883,6 +901,32 @@ export class VoiceClient {
 
   editText(messageId: number, body: string): Promise<unknown> {
     return this.request("text.edit", { messageId, body });
+  }
+
+  /** Adds or takes back this person's reaction, showing it at once. */
+  async react(message: TextMessage, emoji: string, on: boolean): Promise<void> {
+    const me = this.state.me?.id;
+    if (me === undefined) return;
+    const apply = (adding: boolean) => this.patchText(message.channelId, (text) => ({
+      ...text,
+      messages: text.messages.map((item) => {
+        if (item.id !== message.id) return item;
+        const others = item.reactions.map((reaction) => (reaction.emoji === emoji ? { ...reaction, userIds: reaction.userIds.filter((id) => id !== me) } : reaction));
+        const reactions = adding
+          ? (others.some((reaction) => reaction.emoji === emoji)
+            ? others.map((reaction) => (reaction.emoji === emoji ? { ...reaction, userIds: [...reaction.userIds, me] } : reaction))
+            : [...others, { emoji, userIds: [me] }])
+          : others;
+        return { ...item, reactions: reactions.filter((reaction) => reaction.userIds.length > 0) };
+      }),
+    }));
+    apply(on);
+    try {
+      await this.request(on ? "reaction.add" : "reaction.remove", { messageId: message.id, emoji });
+    } catch (failure) {
+      apply(!on);
+      throw failure;
+    }
   }
 
   deleteText(messageId: number): Promise<unknown> {

@@ -12,7 +12,8 @@ import type { ScreenShare } from "../../services/voice/media";
 import type { Channel, ChannelFile, Member, MemberInfo, TextMessage } from "../../services/voice/types";
 import { ConnectDialog } from "./Connections";
 import {
-  AttachmentView, EmojiPicker, emojiMatches, Lightbox, nameColor, PendingTray, qualityText, RichText, ServerLog, Signal, signalLevel, TypingLine,
+  AttachmentView, EmojiPicker, emojiMatches, Gallery, Lightbox, MessageTools, nameColor, PendingTray, qualityText, ReactionPicker, Reactions,
+  ReplyPreview, RichText, ServerLogPanel, Signal, signalLevel, TypingLine, unseen,
   type Pending,
 } from "./Chat";
 import type { Attachment } from "../../services/voice/types";
@@ -499,7 +500,14 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
   const [sending, setSending] = useState(false);
   const [pending, setPending] = useState<Pending[]>([]);
   const [picker, setPicker] = useState(false);
-  const [opened, setOpened] = useState<Attachment | null>(null);
+  const [opened, setOpened] = useState<{ images: Attachment[]; index: number } | null>(null);
+  const [replying, setReplying] = useState<TextMessage | null>(null);
+  /** The reaction picker, and the message and button it belongs to. */
+  const [reacting, setReacting] = useState<{ message: TextMessage; anchor: HTMLElement } | null>(null);
+  const [editDraft, setEditDraft] = useState("");
+  const [flash, setFlash] = useState<number | null>(null);
+  /** The last log entry seen with the log open, for the badge on its button. */
+  const [seenSeq, setSeenSeq] = useState(0);
   const [dropping, setDropping] = useState(false);
   /** The emoji shortcut being typed, and the highlighted suggestion. */
   const [suggest, setSuggest] = useState<{ prefix: string; index: number } | null>(null);
@@ -598,22 +606,19 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
 
   async function send() {
     const body = draft.trim();
-    const attachmentIds = editing ? [] : pending.flatMap((item) => (item.attachment ? [item.attachment.id] : []));
+    const attachmentIds = pending.flatMap((item) => (item.attachment ? [item.attachment.id] : []));
     if ((!body && attachmentIds.length === 0) || sending || uploading) return;
     setSending(true);
     try {
-      if (editing) await voice.editText(editing.id, body);
-      else await voice.sendText(channel.id, body, attachmentIds);
+      await voice.sendText(channel.id, body, attachmentIds, replying?.id ?? null);
       pinned.current = true;
       setDraft("");
-      setEditing(null);
+      setReplying(null);
       setTypedAt(0);
-      if (!editing) {
-        pending.forEach((item) => item.preview && URL.revokeObjectURL(item.preview));
-        setPending([]);
-      }
+      pending.forEach((item) => item.preview && URL.revokeObjectURL(item.preview));
+      setPending([]);
     } catch (failure) {
-      toastError(editing ? "Couldn't save the edit" : "Couldn't send the message", failure);
+      toastError("Couldn't send the message", failure);
     } finally {
       setSending(false);
       field.current?.focus();
@@ -623,29 +628,72 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
   function messageMenu(event: MouseEvent, message: TextMessage) {
     if (message.deleted) return;
     const own = message.author.id === state.me?.id;
+    const anchor = event.currentTarget as HTMLElement;
     const entries: MenuEntry[] = [
-      { icon: "content_copy", label: "Copy text", run: () => void copyText(message.body) },
-    ];
-    if (own) {
-      entries.push({
-        icon: "edit",
-        label: "Edit",
-        run: () => {
-          setEditing(message);
-          setDraft(message.body);
-          field.current?.focus();
-        },
-      });
-    }
+      { icon: "mood", label: "Add reaction", run: () => setReacting({ message, anchor }) },
+      { icon: "reply", label: "Reply", run: () => startReply(message) },
+      own && { icon: "edit", label: "Edit", run: () => startEdit(message) },
+      message.body && { icon: "content_copy", label: "Copy text", run: () => void copyText(message.body) },
+    ].filter(Boolean) as MenuEntry[];
     if (own || voice.can("message.moderate")) {
-      entries.push("rule", {
-        icon: "delete",
-        label: "Delete",
-        danger: true,
-        run: () => onConfirm({ title: "Delete message", body: "Delete this message for everyone?", label: "Delete", run: () => voice.deleteText(message.id) }),
-      });
+      entries.push("rule", { icon: "delete", label: "Delete", danger: true, run: () => remove(message, false) });
     }
     openMenu(event, entries);
+  }
+
+  function startReply(message: TextMessage) {
+    setReplying(message);
+    setEditing(null);
+    field.current?.focus();
+  }
+
+  function startEdit(message: TextMessage) {
+    setEditing(message);
+    setEditDraft(message.body);
+  }
+
+  async function saveEdit() {
+    if (!editing) return;
+    const body = editDraft.trim();
+    if (body === editing.body) return setEditing(null);
+    // Emptied, a message with nothing else in it is deleted instead, as Discord asks.
+    if (!body && editing.attachments.length === 0) {
+      const message = editing;
+      setEditing(null);
+      return remove(message, false);
+    }
+    try {
+      await voice.editText(editing.id, body);
+      setEditing(null);
+      field.current?.focus();
+    } catch (failure) {
+      toastError("Couldn't edit the message", failure);
+    }
+  }
+
+  function remove(message: TextMessage, skipConfirm: boolean) {
+    const run = () => voice.deleteText(message.id);
+    if (skipConfirm) return act("Couldn't delete the message", run());
+    onConfirm({ title: "Delete message", body: "Delete this message for everyone? Hold Shift when you click Delete to skip this next time.", label: "Delete", run });
+  }
+
+  function react(message: TextMessage, emoji: string, on: boolean) {
+    act("Couldn't react", voice.react(message, emoji, on));
+  }
+
+  function toggleReaction(message: TextMessage, emoji: string) {
+    const me = state.me?.id;
+    const mine = me !== undefined && message.reactions.some((reaction) => reaction.emoji === emoji && reaction.userIds.includes(me));
+    react(message, emoji, !mine);
+  }
+
+  /** Scrolls to the message a reply answers and lights it up. */
+  function jumpTo(id: number) {
+    const target = scroller.current?.querySelector(`[data-message="${id}"]`);
+    if (!target) return toast("Further back", "That message is further back in the chat. Load earlier messages to see it.");
+    target.scrollIntoView({ block: "center", behavior: "smooth" });
+    setFlash(id);
+    window.setTimeout(() => setFlash((current) => (current === id ? null : current)), 1_600);
   }
 
   const offline = state.service !== "running";
@@ -653,6 +701,17 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
   const myQuality = state.me ? state.quality[state.me.id] : undefined;
   const shaky = mine && state.media === "on" && signalLevel(myQuality) === 1;
   const selfTyping = Boolean(draft.trim()) && Date.now() - typedAt < 6_000;
+  const lastSeq = state.log.at(-1)?.seq ?? 0;
+  // While the log is open everything in it counts as seen.
+  useEffect(() => {
+    if (showLog) setSeenSeq(lastSeq);
+  }, [showLog, lastSeq]);
+  const newInLog = showLog ? 0 : unseen(state.log, seenSeq);
+
+  function toggleLog(open: boolean) {
+    setShowLog(open);
+    saveVoicePrefs({ ...loadVoicePrefs(), showLog: open });
+  }
 
   return (
     <div class="voice__main">
@@ -661,16 +720,16 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
           <strong><Icon name="volume_up" size={18} />{channel.name}</strong>
           <small>{channel.topic && `${channel.topic} · `}{channel.bitrate / 1000} kbps Opus{channel.screenshare && " · screen sharing up to 1080p"}</small>
         </div>
-        <IconButton
-          icon="history"
-          label={showLog ? "Hide the server log" : "Show the server log"}
-          size="md"
-          active={showLog}
-          onClick={() => {
-            setShowLog(!showLog);
-            saveVoicePrefs({ ...loadVoicePrefs(), showLog: !showLog });
-          }}
-        />
+        <span class="vbadged">
+          <IconButton
+            icon="history"
+            label={showLog ? "Hide the server log" : newInLog ? `Show the server log, ${newInLog} new` : "Show the server log"}
+            size="md"
+            active={showLog}
+            onClick={() => toggleLog(!showLog)}
+          />
+          {!showLog && newInLog > 0 && <span class="vbadge" aria-hidden="true">{newInLog > 99 ? "99+" : newInLog}</span>}
+        </span>
         <IconButton icon="folder" label={`Files in ${channel.name}`} size="md" onClick={onFiles} />
         {mine ? (
           <>
@@ -690,8 +749,8 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
         </div>
       )}
 
-      {showLog && <ServerLog log={state.log} />}
-
+      <div class="voice__body">
+      <div class="voice__column">
       {shares.length > 0 && (
         <div class="stage" aria-label="Screen shares">
           {shares.map((share) => <ShareTile key={share.userId} share={share} onMute={(muted) => voice.setStreamMuted(share.userId, muted)} />)}
@@ -732,23 +791,94 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
         {text?.messages.map((message, index) => {
           const previous = text.messages[index - 1];
           const newDay = !previous || !sameDay(iso(previous.createdAt), iso(message.createdAt));
-          const grouped = !newDay && previous.author.id === message.author.id && message.createdAt - previous.createdAt < 5 * 60_000;
+          const grouped = !newDay && !message.replyTo && previous.author.id === message.author.id && message.createdAt - previous.createdAt < 5 * 60_000;
+          const own = message.author.id === state.me?.id;
+          const mayDelete = own || voice.can("message.moderate");
+          const isEditing = editing?.id === message.id;
+          const images = message.attachments.filter((item) => item.kind === "image");
+          const media = message.attachments.filter((item) => item.kind !== "image");
+          // A reply to you stands out, as a mention does in Discord.
+          const forMe = !own && message.replyTo?.author.id === state.me?.id && !message.replyTo?.deleted;
+          const classes = ["line", grouped && "line--grouped", forMe && "is-for-me", flash === message.id && "is-flash", isEditing && "is-editing", reacting?.message.id === message.id && "is-active"].filter(Boolean).join(" ");
           return (
             <div key={message.id}>
               {newDay && <p class="chat__day overline">{dayLabel(iso(message.createdAt))}</p>}
-              <div class={`line${grouped ? " line--grouped" : ""}`} onContextMenu={(event) => messageMenu(event, message)}>
-                {grouped ? <span class="line__gutter" /> : <Avatar name={message.author.username} src={message.author.avatar} size={32} round />}
-                <div class="line__body">
-                  {!grouped && <p class="line__meta"><strong style={{ color: nameColor(message.author.id, state.me?.id) }}>{message.author.username}</strong><small>{clockTime(iso(message.createdAt))}</small></p>}
-                  {message.deleted
-                    ? <p class="line__text line__text--gone">Message deleted</p>
-                    : (message.body || message.editedAt) && <p class="line__text"><RichText body={message.body} emojis={state.emojis} voice={voice} />{message.editedAt && <small> (edited)</small>}</p>}
-                  {!message.deleted && message.attachments?.length > 0 && (
-                    <div class="line__attachments">
-                      {message.attachments.map((attachment) => <AttachmentView key={attachment.id} attachment={attachment} voice={voice} onOpen={setOpened} />)}
-                    </div>
-                  )}
+              <div class={classes} data-message={message.id} onContextMenu={(event) => messageMenu(event, message)}>
+                {message.replyTo && <ReplyPreview reply={message.replyTo} me={state.me?.id} onJump={jumpTo} />}
+                <div class="line__row">
+                  {grouped
+                    ? <span class="line__gutter"><small>{clockTime(iso(message.createdAt))}</small></span>
+                    : <Avatar name={message.author.username} src={message.author.avatar} size={32} round />}
+                  <div class="line__body">
+                    {!grouped && <p class="line__meta"><strong style={{ color: nameColor(message.author.id, state.me?.id) }}>{message.author.username}</strong><small title={new Date(message.createdAt).toLocaleString()}>{clockTime(iso(message.createdAt))}</small></p>}
+                    {message.deleted && <p class="line__text line__text--gone">Message deleted</p>}
+                    {!message.deleted && isEditing && (
+                      <div class="line__edit">
+                        <textarea
+                          class="input"
+                          aria-label="Edit message"
+                          rows={1}
+                          maxLength={state.messageLimit}
+                          value={editDraft}
+                          ref={(box) => {
+                            if (box && document.activeElement !== box && !box.dataset.focused) {
+                              box.dataset.focused = "1";
+                              box.focus();
+                              box.setSelectionRange(box.value.length, box.value.length);
+                            }
+                          }}
+                          onInput={(event) => setEditDraft(event.currentTarget.value)}
+                          onKeyDown={(event) => {
+                            if (event.key === "Escape") {
+                              event.stopPropagation();
+                              setEditing(null);
+                              field.current?.focus();
+                            } else if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+                              event.preventDefault();
+                              void saveEdit();
+                            }
+                          }}
+                        />
+                        <small>
+                          Escape to <button type="button" class="link" onClick={() => setEditing(null)}>cancel</button>
+                          {" · "}Enter to <button type="button" class="link" onClick={() => void saveEdit()}>save</button>
+                        </small>
+                      </div>
+                    )}
+                    {!message.deleted && !isEditing && message.body && (
+                      <p class="line__text"><RichText body={message.body} emojis={state.emojis} voice={voice} />{message.editedAt && <small class="line__edited" title={`Edited ${new Date(message.editedAt).toLocaleString()}`}> (edited)</small>}</p>
+                    )}
+                    {!message.deleted && images.length > 0 && <Gallery images={images} voice={voice} onOpen={(index) => setOpened({ images, index })} />}
+                    {!message.deleted && media.length > 0 && (
+                      <div class="line__attachments">
+                        {media.map((attachment) => <AttachmentView key={attachment.id} attachment={attachment} voice={voice} />)}
+                      </div>
+                    )}
+                    {!message.deleted && (
+                      <Reactions
+                        reactions={message.reactions}
+                        state={state}
+                        voice={voice}
+                        onReact={(emoji, on) => react(message, emoji, on)}
+                        onAdd={(anchor) => setReacting({ message, anchor })}
+                      />
+                    )}
+                  </div>
                 </div>
+                {!message.deleted && !isEditing && (
+                  <MessageTools
+                    message={message}
+                    own={own}
+                    mayDelete={mayDelete}
+                    state={state}
+                    onReact={(emoji) => toggleReaction(message, emoji)}
+                    onPicker={(anchor) => setReacting({ message, anchor })}
+                    onReply={() => startReply(message)}
+                    onEdit={() => startEdit(message)}
+                    onDelete={(skip) => remove(message, skip)}
+                    onMore={(event) => messageMenu(event, message)}
+                  />
+                )}
               </div>
             </div>
           );
@@ -771,14 +901,14 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
           </ul>
         )}
         {picker && <EmojiPicker emojis={state.emojis} voice={voice} onPick={(text) => { insert(text); setPicker(false); }} />}
-        {editing && (
-          <p class="chat__editing">
-            <Icon name="edit" size={16} />Editing your message
-            <button type="button" class="link" onClick={() => { setEditing(null); setDraft(""); }}>Cancel</button>
-          </p>
+        {replying && (
+          <div class="chat__replying" role="status">
+            <span>Replying to <strong style={{ color: nameColor(replying.author.id, state.me?.id) }}>{replying.author.id === state.me?.id ? "yourself" : replying.author.username}</strong></span>
+            <IconButton icon="close" label="Cancel reply" onClick={() => setReplying(null)} />
+          </div>
         )}
-        <div class="chat__box">
-          {!editing && (
+        <div class={`chat__box${replying ? " is-replying" : ""}`}>
+          {(
             <>
               <IconButton icon="attach_file" label="Attach an image, video or sound" size="md" onClick={() => attachPicker.current?.click()} />
               <input
@@ -811,7 +941,7 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
             }}
             onPaste={(event) => {
               const files = Array.from(event.clipboardData?.files ?? []);
-              if (files.length && !editing) {
+              if (files.length) {
                 event.preventDefault();
                 attach(files);
               }
@@ -832,17 +962,38 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
               } else if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
                 event.preventDefault();
                 void send();
-              } else if (event.key === "Escape" && editing) {
-                setEditing(null);
-                setDraft("");
+              } else if (event.key === "Escape" && replying) {
+                setReplying(null);
+              } else if (event.key === "ArrowUp" && !draft) {
+                // As in Discord: up in an empty box edits your last message.
+                const last = [...(text?.messages ?? [])].reverse().find((item) => item.author.id === state.me?.id && !item.deleted);
+                if (last) {
+                  event.preventDefault();
+                  startEdit(last);
+                }
               }
             }}
           />
           <IconButton icon="mood" label="Emoji" size="md" active={picker} onClick={() => setPicker(!picker)} />
-          <IconButton icon="send" label={editing ? "Save edit" : uploading ? "Waiting for attachments" : "Send message"} size="md" onClick={() => void send()} />
+          <IconButton icon="send" label={uploading ? "Waiting for attachments" : "Send message"} size="md" onClick={() => void send()} />
         </div>
       </div>
-      {opened && <Lightbox attachment={opened} voice={voice} onClose={() => setOpened(null)} />}
+      </div>
+      {showLog && <ServerLogPanel state={state} voice={voice} onClose={() => toggleLog(false)} />}
+      </div>
+      {opened && <Lightbox images={opened.images} start={opened.index} voice={voice} onClose={() => setOpened(null)} />}
+      {reacting && (
+        <ReactionPicker
+          anchor={reacting.anchor}
+          state={state}
+          voice={voice}
+          onPick={(emoji) => {
+            toggleReaction(reacting.message, emoji);
+            setReacting(null);
+          }}
+          onClose={() => setReacting(null)}
+        />
+      )}
     </div>
   );
 }

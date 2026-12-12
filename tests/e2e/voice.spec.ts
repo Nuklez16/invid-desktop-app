@@ -270,8 +270,8 @@ test("two people connect, hear each other, chat, share a screen and an admin mod
   // Ana edits her message; Ben sees the edit.
   await anaPage.getByRole("log").getByText("<b>anyone</b> up for a scrim?").click({ button: "right" });
   await anaPage.getByRole("menuitem", { name: "Edit" }).click();
-  await anaPage.getByLabel("Message Lobby").fill("anyone up for a scrim at 8?");
-  await anaPage.getByRole("button", { name: "Save edit" }).click();
+  await anaPage.getByRole("textbox", { name: "Edit message" }).fill("anyone up for a scrim at 8?");
+  await anaPage.getByRole("textbox", { name: "Edit message" }).press("Enter");
   await expect(log).toContainText("anyone up for a scrim at 8? (edited)");
   await shot(benPage, "21-voice-server");
 
@@ -690,8 +690,8 @@ test("chat: custom emoji from the panel, shortcuts, uploads, typing, away, the s
   await anaPage.getByRole("dialog").getByRole("button", { name: "Go away" }).click();
   await expect(person(benPage, "ana")).toHaveAttribute("aria-label", /^ana, away/);
   await expect(person(benPage, "ana")).toHaveAttribute("title", "Away: brb");
-  await benPage.getByRole("button", { name: "Show the server log" }).click();
-  const log = benPage.getByRole("log", { name: "Server log" });
+  await benPage.getByRole("button", { name: /^Show the server log/ }).click();
+  const log = benPage.getByRole("complementary", { name: "Server log" });
   await expect(log).toContainText("ana is away: brb");
   await person(anaPage, "ana").click();
   await anaPage.getByRole("menuitem", { name: "Come back" }).click();
@@ -729,6 +729,155 @@ test("chat: custom emoji from the panel, shortcuts, uploads, typing, away, the s
   }
 
   await operator.dispose();
+  await anaPage.context().close();
+  await benPage.context().close();
+});
+
+test("chat: reactions, replies, editing and deleting, a gallery of images, and the server log panel", async ({ browser }) => {
+  test.setTimeout(120_000);
+  const anaPage = await openApp(browser, ana);
+  const benPage = await openApp(browser, ben);
+  await connect(anaPage);
+  await connect(benPage);
+  const anaBox = anaPage.getByRole("textbox", { name: "Message Lobby" });
+  const benBox = benPage.getByRole("textbox", { name: "Message Lobby" });
+  const anaChat = anaPage.getByRole("log", { name: "Lobby text chat" });
+  const benChat = benPage.getByRole("log", { name: "Lobby text chat" });
+  // A message by its own text, not a reply quoting it.
+  const line = (chat: typeof anaChat, text: string) => chat.locator(".line").filter({ has: chat.page().locator(".line__text", { hasText: text }) }).last();
+
+  await anaBox.fill("who's on tonight?");
+  await anaBox.press("Enter");
+  const question = line(benChat, "who's on tonight?");
+  await expect(question).toBeVisible();
+
+  // Reactions: one click from the hover bar, then the chip under the message.
+  await question.hover();
+  await question.getByRole("toolbar", { name: "Message actions" }).getByRole("button", { name: "React with :thumbsup:" }).click();
+  const anaThumbs = line(anaChat, "who's on tonight?").getByRole("button", { name: /^:thumbsup:, / });
+  await expect(anaThumbs).toHaveAccessibleName(":thumbsup:, 1 reaction");
+  await expect(anaThumbs).toHaveAttribute("aria-pressed", "false");
+  await expect(anaThumbs).toHaveAttribute("title", "ben reacted with :thumbsup:");
+  await anaThumbs.click();
+  await expect(question.getByRole("button", { name: ":thumbsup:, 2 reactions" })).toHaveAttribute("title", "You and ana reacted with :thumbsup:");
+  await expect(anaThumbs).toHaveAttribute("aria-pressed", "true");
+  await anaThumbs.click();
+  await expect(question.getByRole("button", { name: ":thumbsup:, 1 reaction" })).toBeVisible();
+  // Any emoji from the picker.
+  await question.hover();
+  await question.getByRole("toolbar", { name: "Message actions" }).getByRole("button", { name: "Add reaction" }).click();
+  const picker = benPage.getByRole("dialog", { name: "Add reaction" });
+  await picker.getByLabel("Find emoji").fill("fire");
+  await picker.getByRole("button", { name: ":fire:" }).click();
+  await expect(picker).toHaveCount(0);
+  await expect(line(anaChat, "who's on tonight?").getByRole("button", { name: ":fire:, 1 reaction" })).toBeVisible();
+
+  // Replying: the answer shows what it answers, and stands out for the person answered.
+  await question.hover();
+  await question.getByRole("toolbar", { name: "Message actions" }).getByRole("button", { name: "Reply" }).click();
+  await expect(benPage.getByRole("status").filter({ hasText: "Replying to ana" })).toBeVisible();
+  await benBox.fill("me, from 9");
+  await benBox.press("Enter");
+  await expect(benPage.getByRole("status").filter({ hasText: "Replying to" })).toHaveCount(0);
+  const answer = line(anaChat, "me, from 9");
+  await expect(answer.getByRole("button", { name: "Replying to ana: who's on tonight?" })).toBeVisible();
+  await expect(answer).toHaveClass(/is-for-me/);
+  await expect(line(benChat, "me, from 9")).not.toHaveClass(/is-for-me/);
+  await answer.getByRole("button", { name: /^Replying to ana/ }).click();
+  await expect(line(anaChat, "who's on tonight?")).toHaveClass(/is-flash/);
+  await shot(anaPage, "39-voice-chat-reactions-and-reply");
+
+  // Editing in place: up in an empty box takes your last message; the reply follows the edit.
+  await anaBox.focus();
+  await anaBox.press("ArrowUp");
+  const editor = anaChat.getByRole("textbox", { name: "Edit message" });
+  await expect(editor).toHaveValue("who's on tonight?");
+  await editor.fill("who's on tonight? starting at 9");
+  await editor.press("Enter");
+  await expect(editor).toHaveCount(0);
+  await expect(line(benChat, "starting at 9")).toContainText("(edited)");
+  await expect(line(benChat, "me, from 9").getByRole("button", { name: "Replying to ana: who's on tonight? starting at 9" })).toBeVisible();
+  // Escape leaves an edit unsaved.
+  await line(anaChat, "starting at 9").hover();
+  await line(anaChat, "starting at 9").getByRole("button", { name: "Edit", exact: true }).click();
+  await editor.fill("never mind");
+  await editor.press("Escape");
+  await expect(line(benChat, "starting at 9")).toBeVisible();
+
+  // Deleting: Shift skips the question; otherwise it asks.
+  await anaBox.fill("oops wrong channel");
+  await anaBox.press("Enter");
+  const oops = line(anaChat, "oops wrong channel");
+  await oops.hover();
+  await oops.getByRole("button", { name: "Delete", exact: true }).click({ modifiers: ["Shift"] });
+  await expect(benChat).not.toContainText("oops wrong channel");
+  const mine = line(benChat, "me, from 9");
+  await mine.hover();
+  await mine.getByRole("button", { name: "Delete", exact: true }).click();
+  await benPage.getByRole("dialog", { name: "Delete message" }).getByRole("button", { name: "Delete" }).click();
+  await expect(anaChat).not.toContainText("me, from 9");
+  // Deleting the original shows on replies to it.
+  await benBox.fill("count me in");
+  await benBox.focus();
+  await line(benChat, "starting at 9").hover();
+  await line(benChat, "starting at 9").getByRole("button", { name: "Reply" }).click();
+  await benBox.press("Enter");
+  await line(anaChat, "starting at 9").hover();
+  await line(anaChat, "starting at 9").getByRole("button", { name: "Delete", exact: true }).click({ modifiers: ["Shift"] });
+  await expect(line(benChat, "count me in").getByRole("button", { name: "Replying to a deleted message" })).toBeVisible();
+
+  // Several images go together, and the viewer pages through them.
+  const colours: [number, number, number][] = [[242, 32, 67], [60, 140, 240], [62, 194, 122]];
+  await anaPage.getByLabel("Choose images, videos or sounds").setInputFiles(colours.map((colour, index) => ({
+    name: `round ${index + 1}.png`,
+    mimeType: "image/png",
+    buffer: png(240, 160, (x, y) => [Math.round(colour[0] * (0.6 + x / 600)), Math.round(colour[1] * (0.6 + y / 400)), colour[2], 255]),
+  })));
+  await expect(anaPage.getByRole("list", { name: "Attachments" }).locator("li.is-ready")).toHaveCount(3);
+  await anaBox.fill("final scores");
+  await anaBox.press("Enter");
+  const gallery = line(benChat, "final scores").getByRole("group", { name: "3 images" });
+  await expect(gallery.getByRole("button")).toHaveCount(3);
+  await shot(benPage, "40-voice-chat-gallery");
+  await gallery.getByRole("button", { name: "Open round 2.png, image 2 of 3" }).click();
+  const viewer = benPage.getByRole("dialog", { name: "round 2.png" });
+  await expect(viewer).toContainText("2 of 3");
+  await shot(benPage, "41-voice-chat-viewer");
+  await benPage.keyboard.press("ArrowRight");
+  await expect(benPage.getByRole("dialog", { name: "round 3.png" })).toContainText("3 of 3");
+  await benPage.keyboard.press("ArrowRight");
+  await expect(benPage.getByRole("dialog", { name: "round 1.png" })).toContainText("1 of 3");
+  await benPage.getByRole("button", { name: "Previous image" }).click();
+  await expect(benPage.getByRole("dialog", { name: "round 3.png" })).toBeVisible();
+  await benPage.getByRole("tab", { name: "Image 2: round 2.png" }).click();
+  await expect(benPage.getByRole("dialog", { name: "round 2.png" })).toBeVisible();
+  await benPage.keyboard.press("Escape");
+  await expect(benPage.getByRole("dialog")).toHaveCount(0);
+
+  // The server log: a panel beside the chat, with filters and a count of what's new while it's closed.
+  await benPage.getByRole("button", { name: /^Show the server log/ }).click();
+  const panel = benPage.getByRole("complementary", { name: "Server log" });
+  await expect(panel).toContainText("Connected to Friday Night Squad");
+  await panel.getByRole("button", { name: "People" }).click();
+  await expect(panel.getByRole("button", { name: "People" })).toHaveAttribute("aria-pressed", "false");
+  await expect(panel).not.toContainText("Connected to Friday Night Squad");
+  await panel.getByRole("button", { name: "People" }).click();
+  await shot(benPage, "42-voice-server-log");
+  await panel.getByRole("button", { name: "Clear the server log" }).click();
+  await expect(panel).toContainText("Nothing has happened since you connected.");
+  await panel.getByRole("button", { name: "Close the server log" }).click();
+  await expect(panel).toHaveCount(0);
+  await person(anaPage, "ana").click();
+  await anaPage.getByRole("menuitem", { name: "Set away" }).click();
+  await anaPage.getByRole("dialog").getByRole("button", { name: "Go away" }).click();
+  await expect(benPage.getByRole("button", { name: "Show the server log, 1 new" })).toBeVisible();
+  await person(anaPage, "ana").click();
+  await anaPage.getByRole("menuitem", { name: "Come back" }).click();
+  await expect(benPage.getByRole("button", { name: "Show the server log, 2 new" })).toBeVisible();
+  await benPage.getByRole("button", { name: "Show the server log, 2 new" }).click();
+  await expect(panel.locator(".vlogline")).toHaveText([/ana is away/, /ana is back/]);
+  await expect(benPage.getByRole("button", { name: "Hide the server log" })).toBeVisible();
+
   await anaPage.context().close();
   await benPage.context().close();
 });
