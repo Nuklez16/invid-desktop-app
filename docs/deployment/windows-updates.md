@@ -24,9 +24,9 @@ Keep a secure backup of the updater signing key. The public verification key is 
 ## Publish
 
 1. Bump the npm, Cargo and Tauri versions together (`package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json` and `setup/src-tauri/Cargo.toml`; the setup's Tauri config reads `package.json`) and update the lockfiles. Merge the release to `master`.
-2. Run **Windows x64 installer** from `master` with **Publish this master build to the Windows update feed** enabled. Builds triggered by a push to `master` also produce a signed artifact for review.
+2. Run **Windows x64 update** (`windows-update.yml`) from `master`. It builds and signs the NSIS installer and publishes it to the feed, and nothing else: no Invid.au Setup and no silent-install check, so it is the quicker run when installed apps only need the new version. It does nothing when started from another branch. **Windows x64 installer** from `master` with **Publish this master build to the Windows update feed** enabled does the same and also builds Invid.au Setup. Builds triggered by a push to `master` also produce a signed artifact for review.
 3. The publishing job verifies the installer checksum, uploads the installer, then publishes the manifest, reading each back through the R2 API. It then requests the public feed and raises a warning, without failing, if the hostname refuses the runner (bot protection can answer 403 to CI addresses). Publication rejects older versions and any different installer for an already published version.
-4. Download `Invid.au-Setup-<version>.exe` from the `invid-desktop-windows-x64-setup` artifact for new users (see [Installers](#installers)). Verify the first rollout on Windows with an older updater-enabled version installed.
+4. Download `Invid.au-Setup-<version>.exe` from the `invid-desktop-windows-x64-setup` artifact of a **Windows x64 installer** run for new users (see [Installers](#installers)). Verify the first rollout on Windows with an older updater-enabled version installed.
 
 The feed publication and the GitHub release are separate. The feed can serve signed updates to installed apps without exposing the private source repository.
 

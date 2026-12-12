@@ -1,0 +1,93 @@
+name: Windows x64 update
+
+# Builds the signed NSIS installer and publishes it to the update feed, so
+# installed apps pick up the new version. It skips Invid.au Setup, the
+# first-install download, and the silent-install check that measures for it:
+# run "Windows x64 installer" for those.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/master'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Install Rust target
+        run: |
+          rustup update stable --no-self-update
+          rustup override set stable
+          rustup target add x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          key: x86_64-pc-windows-msvc
+      - name: Install dependencies
+        run: npm ci
+      - name: Build NSIS installer
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: npm run tauri build -- --ci --target x86_64-pc-windows-msvc --bundles nsis -- --locked
+      - name: Verify build architecture and record checksum
+        shell: pwsh
+        run: |
+          $releaseDir = 'src-tauri/target/x86_64-pc-windows-msvc/release'
+          $binary = [IO.File]::ReadAllBytes((Resolve-Path "$releaseDir/invid-desktop-app.exe").Path)
+          $header = [BitConverter]::ToInt32($binary, 0x3c)
+          if ([BitConverter]::ToUInt32($binary, $header) -ne 0x00004550 -or
+              [BitConverter]::ToUInt16($binary, $header + 4) -ne 0x8664) {
+            throw 'The app executable is not Windows x64.'
+          }
+
+          $installers = @(Get-ChildItem "$releaseDir/bundle/nsis" -File -Filter '*_x64-setup.exe')
+          if ($installers.Count -ne 1 -or $installers[0].Length -eq 0) {
+            throw 'Expected one Windows x64 NSIS installer.'
+          }
+          $installer = $installers[0]
+          if (!(Test-Path -LiteralPath "$($installer.FullName).sig" -PathType Leaf)) {
+            throw 'Expected a Tauri update signature for the installer.'
+          }
+          $digest = (Get-FileHash $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath "$($installer.FullName).sha256" -Value "$digest  $($installer.Name)" -Encoding ascii
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: invid-desktop-windows-x64
+          path: |
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*_x64-setup.exe
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*_x64-setup.exe.sha256
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*_x64-setup.exe.sig
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: invid-desktop-windows-update-feed
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: invid-desktop-windows-x64
+          path: update-artifact
+      - name: Publish signed installer and update feed
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.UPDATE_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.UPDATE_R2_SECRET_ACCESS_KEY }}
+          R2_ACCOUNT_ID: ${{ vars.UPDATE_R2_ACCOUNT_ID || secrets.UPDATE_R2_ACCOUNT_ID }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: WHEN_REQUIRED
+          AWS_RESPONSE_CHECKSUM_VALIDATION: WHEN_REQUIRED
+        run: bash scripts/publish-windows-update.sh update-artifact
