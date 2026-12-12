@@ -52,6 +52,14 @@ export interface KeyHost {
   voiceKey(channelId: string, epoch: number, key: Bytes): void;
 }
 
+/** One of this person's devices on the server. */
+export interface OwnDevice {
+  deviceId: string;
+  createdAt: number;
+  /** The device of this computer. */
+  current: boolean;
+}
+
 interface Reply {
   created: boolean;
   stored: string[];
@@ -161,6 +169,15 @@ export class KeyManager {
       found = this.known.get(deviceId);
     }
     return found && found.userId === userId ? found : undefined;
+  }
+
+  /** This person's devices as the server lists them, oldest first, marking the one on this computer. */
+  ownDevices(): OwnDevice[] {
+    const mine = this.device?.bundle.deviceId;
+    return [...this.devices.values()]
+      .filter((bundle) => bundle.userId === this.me)
+      .sort((left, right) => left.createdAt - right.createdAt)
+      .map((bundle) => ({ deviceId: bundle.deviceId, createdAt: bundle.createdAt, current: bundle.deviceId === mine }));
   }
 
   /** The security code of a person's devices: their pinned devices, or this person's own as the server lists them. */

@@ -1180,6 +1180,23 @@ test("end-to-end encryption: nothing readable at rest, security codes, encrypted
   await expect(thirdChat.locator(".line__text--sealed")).toHaveCount(0);
   await shot(thirdBen, "51-voice-history-device");
 
+  // Ben now has three devices on the server; he removes an old one from his own Client info.
+  await person(thirdBen, "ben").click({ button: "right" });
+  await thirdBen.getByRole("menuitem", { name: "Client info" }).click();
+  const devices = thirdBen.getByRole("region", { name: "Your devices on this server" });
+  await expect(devices.locator(".vdevices > div")).toHaveCount(3);
+  await expect(devices.getByText("This computer")).toHaveCount(1);
+  await expect(devices.locator(".vdevices > div").last()).toContainText("This computer");
+  const oldest = await devices.locator(".vdevices > div").first().getAttribute("data-device");
+  await shot(thirdBen, "52-voice-own-devices");
+  await devices.getByRole("button", { name: "Remove" }).first().click();
+  await thirdBen.getByRole("dialog", { name: "Remove device" }).getByRole("button", { name: "Remove" }).click();
+  await expect(devices.locator(".vdevices > div")).toHaveCount(2);
+  const left = serverDb((db) => db.prepare("SELECT device_id FROM devices WHERE user_id = ?").all(ben.id) as { device_id: string }[]);
+  expect(left.map((row) => row.device_id)).not.toContain(oldest);
+  expect(serverDb((db) => db.prepare("SELECT COUNT(*) AS n FROM epoch_wraps WHERE device_id = ?").get(oldest) as { n: number }).n).toBe(0);
+  await thirdBen.keyboard.press("Escape");
+
   // Turned off, the notice goes.
   expect((await operator.put("/api/settings", { data: { historyEscrow: false } })).ok()).toBe(true);
   await expect(thirdBen.locator(".voice__channel-head").getByRole("img", { name: "History on this server can be read by its operator" })).toHaveCount(0);

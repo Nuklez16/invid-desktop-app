@@ -9,7 +9,7 @@ import { addressOf, loadBookmarks, loadVoicePrefs, onVoicePrefs, saveBookmark, s
 import { Hotkeys } from "./hotkeys";
 import { playSound } from "./sounds";
 import { b64, decryptFile, encryptFile, utf8, type Commit } from "./e2ee";
-import { KeyManager } from "./keys";
+import { KeyManager, type OwnDevice } from "./keys";
 import { Media, NO_VOICE_ENCRYPTION, type MediaCounters, type MediaStatus, type ScreenShare } from "./media";
 import { openTunnel, type Tunnel } from "./tunnel";
 import {
@@ -97,6 +97,8 @@ export interface VoiceState {
   history: boolean;
   /** People whose security keys changed since this person last looked at their client info. */
   keysChanged: number[];
+  /** This person's devices on the server, oldest first. */
+  myDevices: OwnDevice[];
   /** Bumped when text keys arrive, so anything waiting for one opens again. */
   keysTick: number;
   /** Whether voice in the channel has its key yet; until then nothing is sent. */
@@ -159,6 +161,7 @@ const IDLE: VoiceState = {
   log: [],
   history: false,
   keysChanged: [],
+  myDevices: [],
   keysTick: 0,
   voiceSecured: false,
 };
@@ -434,6 +437,7 @@ export class VoiceClient {
     // This computer's device for the server, registered on every connect, and everyone else's, pinned.
     const bundle = await this.keys.start(bookmark.host, bookmark.port, (hello.me as Me).id);
     await this.keys.setDevices(hello.devices);
+    this.set({ myDevices: this.keys.ownDevices() });
     this.keys.setHistory(hello.history ?? null);
     await this.request("device.register", { bundle }).catch((failure) => {
       this.onNotice("Encryption isn't ready", failure instanceof Error ? failure.message : "This device could not be registered with the server.");
@@ -804,7 +808,10 @@ export class VoiceClient {
         break;
       case "devices":
         // Someone's device came (back): it may hold keys a waiting message needs.
-        void this.keys.setDevices(frame.devices).then(() => this.retryWaiting());
+        void this.keys.setDevices(frame.devices).then(() => {
+          this.set({ myDevices: this.keys.ownDevices() });
+          this.retryWaiting();
+        });
         break;
       case "history":
         this.keys.setHistory(frame.history ?? null);
@@ -1336,6 +1343,11 @@ export class VoiceClient {
   /** A person's security code, from their pinned devices (or this person's own). */
   securityCode(userId: number): Promise<string | null> {
     return this.keys.securityCode(userId);
+  }
+
+  /** Removes one of this person's other devices from the server: it gets no later keys. */
+  removeDevice(deviceId: string): Promise<unknown> {
+    return this.request("device.remove", { deviceId });
   }
 
   /** This person has seen that someone's keys changed. */

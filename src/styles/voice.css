@@ -2250,6 +2250,17 @@
   color: var(--ui-text-3);
 }
 
+.vdevices > div {
+  align-items: center;
+  padding: 4px 0;
+  min-height: 36px;
+}
+
+.vdevices__here {
+  color: var(--ui-text-3);
+  font-size: 13px;
+}
+
 .vcode__changed {
   padding: 8px 12px;
   display: flex;

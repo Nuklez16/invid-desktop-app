@@ -493,7 +493,7 @@ export function VoiceMain({ ui }: { ui: VoiceUi }) {
       )}
       {ui.ask?.kind === "settings" && <VoiceSettings voice={voice} onClose={() => ui.setAsk(null)} />}
       {ui.ask?.kind === "volume" && <VolumeDialog member={ui.ask.member} onClose={() => ui.setAsk(null)} />}
-      {ui.ask?.kind === "info" && <ClientInfoDialog voice={voice} state={state} member={ui.ask.member} onClose={() => ui.setAsk(null)} />}
+      {ui.ask?.kind === "info" && <ClientInfoDialog voice={voice} state={state} member={ui.ask.member} onConfirm={ui.setConfirm} onClose={() => ui.setAsk(null)} />}
       {ui.ask?.kind === "files" && <FilesDialog voice={voice} state={state} channelId={ui.ask.channelId} onConfirm={ui.setConfirm} onClose={() => ui.setAsk(null)} />}
       {ui.confirm && <ConfirmDialog confirm={ui.confirm} onClose={() => ui.setConfirm(null)} />}
       {ui.connecting && (
@@ -1291,7 +1291,13 @@ const INFO_EVERY_MS = 1_000;
  * A connected person's details, kept current while open. The connection
  * figures come from their own app, a couple of seconds behind.
  */
-function ClientInfoDialog({ voice, state, member, onClose }: { voice: VoiceClient; state: VoiceState; member: Member; onClose: () => void }) {
+function ClientInfoDialog({ voice, state, member, onConfirm, onClose }: {
+  voice: VoiceClient;
+  state: VoiceState;
+  member: Member;
+  onConfirm: (confirm: Confirm) => void;
+  onClose: () => void;
+}) {
   const [info, setInfo] = useState<MemberInfo | null>(null);
   const [error, setError] = useState("");
   useEffect(() => {
@@ -1337,7 +1343,48 @@ function ClientInfoDialog({ voice, state, member, onClose }: { voice: VoiceClien
         </dl>
       )}
       <SecurityCode voice={voice} state={state} member={member} />
+      {member.id === state.me?.id && <OwnDevices voice={voice} state={state} onConfirm={onConfirm} />}
     </Dialog>
+  );
+}
+
+const deviceDate = (at: number) => new Date(at).toLocaleString(undefined, { day: "numeric", month: "short", year: "numeric", hour: "numeric", minute: "2-digit" });
+
+/**
+ * This person's devices on the server, each a holder of their keys. One
+ * no longer used can be removed so it gets no later keys; the server also
+ * removes devices unseen for 90 days.
+ */
+function OwnDevices({ voice, state, onConfirm }: { voice: VoiceClient; state: VoiceState; onConfirm: (confirm: Confirm) => void }) {
+  const devices = state.myDevices;
+  return (
+    <section class="vcode" aria-label="Your devices on this server">
+      <h3 class="vcode__title"><Icon name="devices" size={16} />Your devices on this server</h3>
+      {devices.length === 0 ? <p class="muted">None registered yet.</p> : (
+        <dl class="vinfo vdevices">
+          {devices.map((device) => (
+            <div key={device.deviceId} data-device={device.deviceId}>
+              <dt>Added {deviceDate(device.createdAt)}</dt>
+              <dd>
+                {device.current ? <span class="vdevices__here">This computer</span> : (
+                  <button
+                    type="button"
+                    class="button button--ghost button--sm"
+                    onClick={() => onConfirm({
+                      title: "Remove device",
+                      body: `Remove the device added ${deviceDate(device.createdAt)}? It won't get keys for new messages or voice on this server. If it connects again it is added back as a new device.`,
+                      label: "Remove",
+                      run: () => voice.removeDevice(device.deviceId),
+                    })}
+                  >Remove</button>
+                )}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      )}
+      <small class="vcode__hint">Devices unseen for 90 days are removed by the server.</small>
+    </section>
   );
 }
 
