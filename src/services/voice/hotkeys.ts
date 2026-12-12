@@ -28,6 +28,7 @@ export const HOTKEY_ACTIONS: HotkeyAction[] = [
   { id: "volume_up", label: "Volume up" },
   { id: "volume_down", label: "Volume down" },
   { id: "toggle_share", label: "Start or stop sharing your screen" },
+  { id: "toggle_away", label: "Go away or come back" },
   { id: "disconnect", label: "Disconnect from the server" },
 ];
 

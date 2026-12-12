@@ -96,6 +96,17 @@ export interface VoicePrefs {
   userVolume: Record<string, number>;
   /** People this person does not want to hear. */
   mutedUsers: number[];
+  /** Whether mute and deafen are kept for the next connection, as TeamSpeak does. */
+  rememberMute: boolean;
+  muted: boolean;
+  deafened: boolean;
+  /** Minutes without input before going away; 0 never. */
+  autoAwayMinutes: number;
+  /** Mute and deafen while away, and undo it on return. */
+  awayMutes: boolean;
+  awayMessage: string;
+  /** Whether the voice event log shows under the channel's chat. */
+  showLog: boolean;
 }
 
 const PREFS_KEY = "invid.voice.prefs";
@@ -116,6 +127,13 @@ export const DEFAULT_VOICE_PREFS: VoicePrefs = {
   globalHotkeys: true,
   userVolume: {},
   mutedUsers: [],
+  rememberMute: true,
+  muted: false,
+  deafened: false,
+  autoAwayMinutes: 10,
+  awayMutes: false,
+  awayMessage: "",
+  showLog: false,
 };
 
 export function loadVoicePrefs(): VoicePrefs {

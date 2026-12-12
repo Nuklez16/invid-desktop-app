@@ -641,8 +641,358 @@
 }
 
 .chat__composer {
+  position: relative;
   flex: none;
-  padding: 8px 16px 16px;
+  padding: 0 16px 16px;
+}
+
+.chat.is-dropping {
+  outline: 2px dashed var(--ui-accent-line);
+  outline-offset: -8px;
+  background: var(--ui-accent-tint);
+}
+
+.chat__box > input[type="file"] {
+  display: none;
+}
+
+/* Emoji */
+
+.emoji {
+  display: inline-block;
+  width: 1.375em;
+  height: 1.375em;
+  margin: 0 1px;
+  object-fit: contain;
+  vertical-align: -0.3em;
+}
+
+.rich--big {
+  font-size: 32px;
+  line-height: 1.2;
+}
+
+.vemoji {
+  position: absolute;
+  right: 16px;
+  bottom: calc(100% - 8px);
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 340px;
+  max-height: 360px;
+  padding: 12px;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-panel);
+  background: var(--ui-overlay);
+  box-shadow: var(--ui-shadow-pop);
+}
+
+.vemoji__scroll {
+  overflow-y: auto;
+  scrollbar-color: var(--ui-text-3) transparent;
+}
+
+.vemoji .overline {
+  margin: 4px 0;
+}
+
+.vemoji__grid {
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  gap: 2px;
+}
+
+.vemoji__grid button,
+.vsuggest button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 36px;
+  border: 0;
+  border-radius: var(--ui-radius-control);
+  background: transparent;
+  color: var(--ui-text-2);
+  font-size: 20px;
+  cursor: pointer;
+}
+
+.vemoji__grid button:hover {
+  background: var(--ui-raised);
+}
+
+.vemoji__grid .emoji {
+  width: 26px;
+  height: 26px;
+}
+
+.vsuggest {
+  position: absolute;
+  right: 16px;
+  bottom: calc(100% - 8px);
+  left: 16px;
+  z-index: 20;
+  margin: 0;
+  padding: 6px;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-panel);
+  background: var(--ui-overlay);
+  box-shadow: var(--ui-shadow-pop);
+  list-style: none;
+}
+
+.vsuggest button {
+  justify-content: flex-start;
+  gap: 10px;
+  width: 100%;
+  height: 32px;
+  padding: 0 8px;
+  font-size: 14px;
+}
+
+.vsuggest [aria-selected="true"] button,
+.vsuggest button:hover {
+  background: var(--ui-raised);
+  color: var(--ui-text);
+}
+
+.vsuggest button > span {
+  font-size: 18px;
+}
+
+/* Typing, as Discord shows it, between the chat and the message box */
+
+.vtyping {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 20px;
+  overflow: hidden;
+  color: var(--ui-text-2);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.vtyping strong {
+  font-weight: 600;
+}
+
+.vtyping__dots {
+  display: inline-flex;
+  gap: 3px;
+}
+
+.vtyping__dots i {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--ui-text-2);
+  animation: vtyping 1.2s infinite ease-in-out;
+}
+
+.vtyping__dots i:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.vtyping__dots i:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+@keyframes vtyping {
+  0%, 60%, 100% { opacity: 0.3; transform: translateY(0); }
+  30% { opacity: 1; transform: translateY(-2px); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vtyping__dots i {
+    animation: none;
+  }
+}
+
+/* Attachments */
+
+.line__attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.vattach {
+  margin: 0;
+  overflow: hidden;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-panel);
+  background: var(--ui-sunken);
+}
+
+.vattach--image {
+  padding: 0;
+  cursor: zoom-in;
+}
+
+.vattach--image img {
+  display: block;
+  max-width: min(400px, 100%);
+  max-height: 300px;
+  object-fit: contain;
+}
+
+.vattach--video video {
+  display: block;
+  max-width: min(480px, 100%);
+  max-height: 320px;
+  background: #000;
+}
+
+.vattach--audio {
+  width: min(400px, 100%);
+  padding: 8px;
+}
+
+.vattach--audio audio {
+  display: block;
+  width: 100%;
+}
+
+.vattach figcaption {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  color: var(--ui-text-2);
+  font-size: 12px;
+}
+
+.vattach figcaption small {
+  margin-left: auto;
+  color: var(--ui-text-3);
+}
+
+.vlightbox img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: var(--ui-radius-panel);
+}
+
+.vlightbox > .icon-button {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+}
+
+.vpending {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0 0 8px;
+  padding: 0;
+  list-style: none;
+}
+
+.vpending li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 260px;
+  padding: 4px 4px 4px 8px;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-panel);
+  background: var(--ui-sunken);
+  font-size: 12px;
+}
+
+.vpending li img {
+  width: 36px;
+  height: 36px;
+  border-radius: var(--ui-radius-control);
+  object-fit: cover;
+}
+
+.vpending li span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vpending progress {
+  width: 48px;
+  accent-color: var(--ui-accent);
+}
+
+/* Connection signal beside each person */
+
+.vsignal {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 1px;
+  height: 12px;
+}
+
+.vsignal i {
+  width: 3px;
+  border-radius: 1px;
+  background: var(--ui-text-3);
+  opacity: 0.35;
+}
+
+.vsignal i:nth-child(1) { height: 5px; }
+.vsignal i:nth-child(2) { height: 8px; }
+.vsignal i:nth-child(3) { height: 11px; }
+
+.vsignal[data-level="3"] i { background: var(--ui-online); opacity: 1; }
+.vsignal[data-level="2"] i:nth-child(-n + 2) { background: #f0a73a; opacity: 1; }
+.vsignal[data-level="1"] i:nth-child(1) { background: var(--ui-danger-text); opacity: 1; }
+
+.member.is-away .member__name,
+.member.is-away .avatar {
+  opacity: 0.55;
+}
+
+.vshaky {
+  align-items: center;
+  margin: 8px 20px 0;
+  padding: 10px 14px;
+}
+
+/* Server log */
+
+.vlog {
+  flex: none;
+  max-height: 140px;
+  margin: 8px 20px 0;
+  padding: 8px 12px;
+  overflow-y: auto;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-panel);
+  background: var(--ui-sunken);
+  font-size: 12px;
+  scrollbar-color: var(--ui-text-3) transparent;
+  user-select: text;
+}
+
+.vlog p {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 2px 0;
+  color: var(--ui-text-2);
+}
+
+.vlog small {
+  flex: none;
+  width: 56px;
+  color: var(--ui-text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.vlog .icon {
+  flex: none;
+  color: var(--ui-text-3);
 }
 
 .chat__editing {

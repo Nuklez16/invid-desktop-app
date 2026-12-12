@@ -11,6 +11,11 @@ import { serverLabel, useVoice, type VoiceClient, type VoiceState } from "../../
 import type { ScreenShare } from "../../services/voice/media";
 import type { Channel, ChannelFile, Member, MemberInfo, TextMessage } from "../../services/voice/types";
 import { ConnectDialog } from "./Connections";
+import {
+  AttachmentView, EmojiPicker, emojiMatches, Lightbox, nameColor, PendingTray, qualityText, RichText, ServerLog, Signal, signalLevel, TypingLine,
+  type Pending,
+} from "./Chat";
+import type { Attachment } from "../../services/voice/types";
 
 const iso = (at: number) => new Date(at).toISOString();
 /** The drag type for a person being moved between channels. */
@@ -161,6 +166,9 @@ export function useVoiceUi(voice: VoiceClient): VoiceUi {
         ? { icon: "volume_up", label: "Unmute for me", run: () => hear(member.id, false) }
         : { icon: "volume_off", label: "Mute for me", run: () => hear(member.id, true) }),
       member.id !== me?.id && { icon: "tune", label: "Volume", run: () => setAsk({ kind: "volume", member }) },
+      self && (state.away
+        ? { icon: "schedule", label: "Come back", run: () => voice.setAway(false) }
+        : { icon: "schedule", label: "Set away", run: () => setAsk({ kind: "text", title: "Set away", label: "Away message (optional)", action: "Go away", optional: true, maxLength: 80, run: async (message) => voice.setAway(true, message) }) }),
       "rule",
       !self && voice.can("member.move") && Boolean(state.channelId) && member.channelId !== state.channelId && {
         icon: "swap_horiz", label: "Move to my channel", run: () => act("Couldn't move them", voice.move(member.id, state.channelId)),
@@ -359,7 +367,7 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
                 {inside.length > 0 && (
                   <ul class="channel__members">
                     {inside.map((member) => (
-                      <MemberRow key={member.id} member={member} self={member.id === state.me?.id} draggable={mayMove || member.id === state.me?.id} speaking={mine && state.speaking.includes(member.id)} onMenu={ui.memberMenu} />
+                      <MemberRow key={member.id} member={member} self={member.id === state.me?.id} draggable={mayMove || member.id === state.me?.id} speaking={mine && state.speaking.includes(member.id)} quality={state.quality[member.id]} onMenu={ui.memberMenu} />
                     ))}
                   </ul>
                 )}
@@ -370,7 +378,7 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
             <div class={`channel${dragOver === "outside" ? " is-drop" : ""}`} {...dropTarget("outside", null)}>
               <p class="channel__label overline">Not in a channel</p>
               <ul class="channel__members">
-                {outside.map((member) => <MemberRow key={member.id} member={member} self={member.id === state.me?.id} draggable={mayMove || member.id === state.me?.id} speaking={false} onMenu={ui.memberMenu} />)}
+                {outside.map((member) => <MemberRow key={member.id} member={member} self={member.id === state.me?.id} draggable={mayMove || member.id === state.me?.id} speaking={false} quality={state.quality[member.id]} onMenu={ui.memberMenu} />)}
               </ul>
             </div>
           )}
@@ -446,13 +454,14 @@ export function VoiceMain({ ui }: { ui: VoiceUi }) {
   );
 }
 
-function MemberRow({ member, self, draggable, speaking, onMenu }: { member: Member; self: boolean; draggable: boolean; speaking: boolean; onMenu: (event: MouseEvent, member: Member) => void }) {
-  const status = [member.serverMuted && "muted by an admin", member.deafened && "deafened", member.muted && !member.deafened && "muted", speaking && "talking"].filter(Boolean).join(", ");
+function MemberRow({ member, self, draggable, speaking, quality, onMenu }: { member: Member; self: boolean; draggable: boolean; speaking: boolean; quality?: VoiceState["quality"][number]; onMenu: (event: MouseEvent, member: Member) => void }) {
+  const status = [member.away && "away", member.serverMuted && "muted by an admin", member.deafened && "deafened", member.muted && !member.deafened && "muted", speaking && "talking"].filter(Boolean).join(", ");
   return (
     <li>
       <button
         type="button"
-        class={`member${speaking ? " is-speaking" : ""}`}
+        class={`member${speaking ? " is-speaking" : ""}${member.away ? " is-away" : ""}`}
+        title={member.away ? `Away${member.awayMessage ? `: ${member.awayMessage}` : ""}` : undefined}
         aria-label={status ? `${member.username}, ${status}` : member.username}
         draggable={draggable}
         onDragStart={(event) => {
@@ -464,10 +473,12 @@ function MemberRow({ member, self, draggable, speaking, onMenu }: { member: Memb
       >
         <Avatar name={member.username} src={member.avatar} size={24} round />
         <span class="member__name">{member.username}{self && " (you)"}</span>
+        {member.away && <span class="member__flag" title={member.awayMessage || "Away"}><Icon name="schedule" size={14} /></span>}
         {member.admin && <span class="member__admin" title="Admin"><Icon name="shield" size={14} /></span>}
         {member.serverMuted && <span class="member__flag is-server"><OffIcon name="mic" size={14} /></span>}
         {!member.serverMuted && member.muted && <span class="member__flag"><OffIcon name="mic" size={14} /></span>}
         {member.deafened && <span class="member__flag"><Icon name="volume_off" size={14} /></span>}
+        <Signal quality={quality} />
       </button>
     </li>
   );
@@ -486,6 +497,18 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
   const [draft, setDraft] = useState("");
   const [editing, setEditing] = useState<TextMessage | null>(null);
   const [sending, setSending] = useState(false);
+  const [pending, setPending] = useState<Pending[]>([]);
+  const [picker, setPicker] = useState(false);
+  const [opened, setOpened] = useState<Attachment | null>(null);
+  const [dropping, setDropping] = useState(false);
+  /** The emoji shortcut being typed, and the highlighted suggestion. */
+  const [suggest, setSuggest] = useState<{ prefix: string; index: number } | null>(null);
+  /** When this person last typed here, for their own line in the typing notice. */
+  const [typedAt, setTypedAt] = useState(0);
+  const [, setTick] = useState(0);
+  const [showLog, setShowLog] = useState(() => loadVoicePrefs().showLog);
+  const nextKey = useRef(1);
+  const attachPicker = useRef<HTMLInputElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const field = useRef<HTMLTextAreaElement>(null);
   /** Whether the list was at the bottom before the last change. */
@@ -521,16 +544,74 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
     voice.loadText(channel.id, true).catch((failure) => toastError("Couldn't load earlier messages", failure));
   }
 
+  // The typing notice for yourself fades as it does for others.
+  useEffect(() => {
+    if (!typedAt) return undefined;
+    const timer = window.setTimeout(() => setTick((tick) => tick + 1), 6_050);
+    return () => window.clearTimeout(timer);
+  }, [typedAt]);
+  useEffect(() => () => pending.forEach((item) => { item.cancel.abort(); if (item.preview) URL.revokeObjectURL(item.preview); }), []);
+
+  function attach(files: FileList | File[] | null | undefined) {
+    const room = 4 - pending.length;
+    const chosen = Array.from(files ?? []);
+    if (chosen.length > room) toast("Up to 4 attachments", "A message can carry up to four images, videos or sounds.");
+    for (const file of chosen.slice(0, Math.max(0, room))) {
+      const item: Pending = {
+        key: nextKey.current++,
+        file,
+        preview: file.type.startsWith("image/") ? URL.createObjectURL(file) : undefined,
+        done: 0,
+        cancel: new AbortController(),
+      };
+      setPending((current) => [...current, item]);
+      voice.uploadAttachment(channel.id, file, (done) => {
+        setPending((current) => current.map((entry) => (entry.key === item.key ? { ...entry, done } : entry)));
+      }, item.cancel.signal).then((attachment) => {
+        setPending((current) => current.map((entry) => (entry.key === item.key ? { ...entry, attachment, done: 1 } : entry)));
+      }, (failure) => {
+        if (!item.cancel.signal.aborted) toastError(`Couldn't attach ${file.name}`, failure);
+        removePending(item);
+      });
+    }
+  }
+
+  function removePending(item: Pending) {
+    item.cancel.abort();
+    if (item.preview) URL.revokeObjectURL(item.preview);
+    setPending((current) => current.filter((entry) => entry.key !== item.key));
+  }
+
+  /** Puts text where the caret is, replacing `replace` characters before it. */
+  function insert(text: string, replace = 0) {
+    const box = field.current;
+    if (!box) return setDraft(draft + text);
+    const start = box.selectionStart - replace;
+    box.setRangeText(text, Math.max(0, start), box.selectionEnd, "end");
+    setDraft(box.value);
+    setSuggest(null);
+    box.focus();
+  }
+
+  const matches = suggest ? emojiMatches(suggest.prefix, state.emojis) : [];
+  const uploading = pending.some((item) => !item.attachment);
+
   async function send() {
     const body = draft.trim();
-    if (!body || sending) return;
+    const attachmentIds = editing ? [] : pending.flatMap((item) => (item.attachment ? [item.attachment.id] : []));
+    if ((!body && attachmentIds.length === 0) || sending || uploading) return;
     setSending(true);
     try {
       if (editing) await voice.editText(editing.id, body);
-      else await voice.sendText(channel.id, body);
+      else await voice.sendText(channel.id, body, attachmentIds);
       pinned.current = true;
       setDraft("");
       setEditing(null);
+      setTypedAt(0);
+      if (!editing) {
+        pending.forEach((item) => item.preview && URL.revokeObjectURL(item.preview));
+        setPending([]);
+      }
     } catch (failure) {
       toastError(editing ? "Couldn't save the edit" : "Couldn't send the message", failure);
     } finally {
@@ -569,6 +650,9 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
 
   const offline = state.service !== "running";
   const shares = mine ? state.shares : [];
+  const myQuality = state.me ? state.quality[state.me.id] : undefined;
+  const shaky = mine && state.media === "on" && signalLevel(myQuality) === 1;
+  const selfTyping = Boolean(draft.trim()) && Date.now() - typedAt < 6_000;
 
   return (
     <div class="voice__main">
@@ -577,6 +661,16 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
           <strong><Icon name="volume_up" size={18} />{channel.name}</strong>
           <small>{channel.topic && `${channel.topic} · `}{channel.bitrate / 1000} kbps Opus{channel.screenshare && " · screen sharing up to 1080p"}</small>
         </div>
+        <IconButton
+          icon="history"
+          label={showLog ? "Hide the server log" : "Show the server log"}
+          size="md"
+          active={showLog}
+          onClick={() => {
+            setShowLog(!showLog);
+            saveVoicePrefs({ ...loadVoicePrefs(), showLog: !showLog });
+          }}
+        />
         <IconButton icon="folder" label={`Files in ${channel.name}`} size="md" onClick={onFiles} />
         {mine ? (
           <>
@@ -590,6 +684,14 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
         )}
       </div>
 
+      {shaky && myQuality && (
+        <div class="alert alert--danger vshaky" role="alert">
+          <Icon name="warning" size={18} />Your connection is unstable. {qualityText(myQuality)}.
+        </div>
+      )}
+
+      {showLog && <ServerLog log={state.log} />}
+
       {shares.length > 0 && (
         <div class="stage" aria-label="Screen shares">
           {shares.map((share) => <ShareTile key={share.userId} share={share} onMute={(muted) => voice.setStreamMuted(share.userId, muted)} />)}
@@ -597,8 +699,22 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
       )}
 
       <div
-        class="chat"
+        class={`chat${dropping ? " is-dropping" : ""}`}
         ref={scroller}
+        onDragOver={(event) => {
+          if (!event.dataTransfer?.types.includes("Files")) return;
+          event.preventDefault();
+          setDropping(true);
+        }}
+        onDragLeave={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropping(false);
+        }}
+        onDrop={(event) => {
+          if (!event.dataTransfer?.files.length) return;
+          event.preventDefault();
+          setDropping(false);
+          attach(event.dataTransfer.files);
+        }}
         role="log"
         aria-label={`${channel.name} text chat`}
         onScroll={(event) => {
@@ -623,10 +739,15 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
               <div class={`line${grouped ? " line--grouped" : ""}`} onContextMenu={(event) => messageMenu(event, message)}>
                 {grouped ? <span class="line__gutter" /> : <Avatar name={message.author.username} src={message.author.avatar} size={32} round />}
                 <div class="line__body">
-                  {!grouped && <p class="line__meta"><strong>{message.author.username}</strong><small>{clockTime(iso(message.createdAt))}</small></p>}
+                  {!grouped && <p class="line__meta"><strong style={{ color: nameColor(message.author.id, state.me?.id) }}>{message.author.username}</strong><small>{clockTime(iso(message.createdAt))}</small></p>}
                   {message.deleted
                     ? <p class="line__text line__text--gone">Message deleted</p>
-                    : <p class="line__text">{message.body}{message.editedAt && <small> (edited)</small>}</p>}
+                    : (message.body || message.editedAt) && <p class="line__text"><RichText body={message.body} emojis={state.emojis} voice={voice} />{message.editedAt && <small> (edited)</small>}</p>}
+                  {!message.deleted && message.attachments?.length > 0 && (
+                    <div class="line__attachments">
+                      {message.attachments.map((attachment) => <AttachmentView key={attachment.id} attachment={attachment} voice={voice} onOpen={setOpened} />)}
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -634,7 +755,22 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
         })}
       </div>
 
+      <TypingLine state={state} channelId={channel.id} selfTyping={selfTyping} />
       <div class="chat__composer">
+        <PendingTray pending={pending} onRemove={removePending} />
+        {matches.length > 0 && (
+          <ul class="vsuggest" role="listbox" aria-label="Emoji suggestions">
+            {matches.map((match, index) => (
+              <li key={match.name} role="option" aria-selected={index === suggest!.index}>
+                <button type="button" onMouseDown={(event) => { event.preventDefault(); insert(match.custom ? `:${match.name}: ` : `${match.glyph} `, suggest!.prefix.length + 1); }}>
+                  {match.custom ? <img class="emoji" src={voice.mediaUrl("emojis", match.custom.id)} alt="" /> : <span>{match.glyph}</span>}
+                  :{match.name}:
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        {picker && <EmojiPicker emojis={state.emojis} voice={voice} onPick={(text) => { insert(text); setPicker(false); }} />}
         {editing && (
           <p class="chat__editing">
             <Icon name="edit" size={16} />Editing your message
@@ -642,6 +778,20 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
           </p>
         )}
         <div class="chat__box">
+          {!editing && (
+            <>
+              <IconButton icon="attach_file" label="Attach an image, video or sound" size="md" onClick={() => attachPicker.current?.click()} />
+              <input
+                ref={attachPicker}
+                type="file"
+                multiple
+                hidden
+                accept="image/png,image/jpeg,image/gif,image/webp,video/mp4,video/webm,audio/mpeg,audio/ogg,audio/wav,audio/webm,audio/mp4"
+                aria-label="Choose images, videos or sounds"
+                onChange={(event) => { attach(event.currentTarget.files); event.currentTarget.value = ""; }}
+              />
+            </>
+          )}
           <textarea
             ref={field}
             rows={1}
@@ -649,10 +799,37 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
             aria-label={`Message ${channel.name}`}
             maxLength={state.messageLimit}
             value={draft}
-            onInput={(event) => setDraft(event.currentTarget.value)}
+            onInput={(event) => {
+              const box = event.currentTarget;
+              setDraft(box.value);
+              if (box.value.trim()) {
+                setTypedAt(Date.now());
+                voice.typing(channel.id);
+              }
+              const typed = /(?:^|\s):([a-z0-9_]{2,32})$/i.exec(box.value.slice(0, box.selectionStart));
+              setSuggest(typed ? { prefix: typed[1].toLowerCase(), index: 0 } : null);
+            }}
+            onPaste={(event) => {
+              const files = Array.from(event.clipboardData?.files ?? []);
+              if (files.length && !editing) {
+                event.preventDefault();
+                attach(files);
+              }
+            }}
+            onBlur={() => setSuggest(null)}
             onContextMenu={(event) => openMenu(event, editEntries(event.currentTarget))}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+              if (matches.length && suggest && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+                event.preventDefault();
+                const step = event.key === "ArrowDown" ? 1 : -1;
+                setSuggest({ ...suggest, index: (suggest.index + step + matches.length) % matches.length });
+              } else if (matches.length && suggest && (event.key === "Enter" || event.key === "Tab")) {
+                event.preventDefault();
+                const match = matches[suggest.index];
+                insert(match.custom ? `:${match.name}: ` : `${match.glyph} `, suggest.prefix.length + 1);
+              } else if (event.key === "Escape" && suggest) {
+                setSuggest(null);
+              } else if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
                 event.preventDefault();
                 void send();
               } else if (event.key === "Escape" && editing) {
@@ -661,9 +838,11 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
               }
             }}
           />
-          <IconButton icon="send" label={editing ? "Save edit" : "Send message"} size="md" onClick={() => void send()} />
+          <IconButton icon="mood" label="Emoji" size="md" active={picker} onClick={() => setPicker(!picker)} />
+          <IconButton icon="send" label={editing ? "Save edit" : uploading ? "Waiting for attachments" : "Send message"} size="md" onClick={() => void send()} />
         </div>
       </div>
+      {opened && <Lightbox attachment={opened} voice={voice} onClose={() => setOpened(null)} />}
     </div>
   );
 }

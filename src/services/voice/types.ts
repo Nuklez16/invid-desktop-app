@@ -35,6 +35,29 @@ export interface Member {
   deafened: boolean;
   serverMuted: boolean;
   admin: boolean;
+  away: boolean;
+  awayMessage: string;
+}
+
+/** How good someone's connection is: ping in milliseconds, loss in percent (null outside a channel). */
+export interface Quality {
+  ping: number | null;
+  loss: number | null;
+}
+
+/** A server's own emoji, typed between colons. */
+export interface CustomEmoji {
+  id: string;
+  name: string;
+}
+
+/** An image, video or sound sent with a message. */
+export interface Attachment {
+  id: string;
+  kind: "image" | "video" | "audio";
+  type: string;
+  name: string;
+  size: number;
 }
 
 export interface Me {
@@ -94,6 +117,7 @@ export interface TextMessage {
   createdAt: number;
   editedAt: number | null;
   deleted: boolean;
+  attachments: Attachment[];
 }
 
 export interface Ban {

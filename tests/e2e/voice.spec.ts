@@ -13,9 +13,10 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
+import { crc32, deflateSync } from "node:zlib";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { expect, test, type Browser, type Page } from "@playwright/test";
+import { expect, request as httpClient, test, type Browser, type Page } from "@playwright/test";
 
 const serverDir = resolve(process.env.INVID_VOICE_SERVER_DIR ?? join(import.meta.dirname, "..", "..", "..", "invid-voice-server"));
 const available = existsSync(join(serverDir, "src", "main.ts")) && existsSync(join(serverDir, "bin", "livekit-server"));
@@ -50,6 +51,8 @@ let daemon: ChildProcess | undefined;
 let dataDir = "";
 let address = "";
 let privilegeKey = "";
+let panel = "";
+let setupCode = "";
 let passesIssued = 0;
 
 test.skip(!available, `No voice server with livekit-server at ${serverDir}`);
@@ -84,6 +87,8 @@ test.beforeAll(async () => {
   cli("set", "publicIp", "127.0.0.1");
   cli("set", "serverName", "Friday Night Squad");
   privilegeKey = cli("privilege-key", "e2e");
+  setupCode = cli("setup-code");
+  panel = `http://127.0.0.1:${panelPort}`;
   address = `127.0.0.1:${clientPort}`;
 
   daemon = spawn(process.execPath, ["src/main.ts", "--data", dataDir, "--keys", keys, "--livekit-port", String(livekitPort)], { cwd: serverDir });
@@ -448,7 +453,7 @@ test("voice settings: push to talk, hotkeys, the microphone test, sound packs an
   // Settings are one click away in Voice mode, in TeamSpeak's sections.
   await anaPage.getByRole("button", { name: "Voice settings" }).click();
   const settings = anaPage.getByRole("dialog", { name: "Voice settings" });
-  await expect(settings.getByRole("tab")).toHaveText([/Capture$/, /Playback$/, /Sounds$/, /Hotkeys$/]);
+  await expect(settings.getByRole("tab")).toHaveText([/Capture$/, /Playback$/, /Sounds$/, /Hotkeys$/, /Away$/]);
   await expect(settings.getByRole("tab", { name: "Capture" })).toHaveAttribute("aria-selected", "true");
   // Changing how the microphone is captured reopens it without leaving the channel.
   await expect(settings.getByRole("switch", { name: /Echo cancellation/ })).toBeChecked();
@@ -567,4 +572,163 @@ test("voice settings: push to talk, hotkeys, the microphone test, sound packs an
   await anaPage.getByLabel(/^ben's volume/).fill("0.4");
   await expect(anaPage.getByText("ben's volume: 40%")).toBeVisible();
   await anaPage.getByRole("button", { name: "Done" }).click();
+});
+
+/** A PNG drawn pixel by pixel, for test pictures. */
+function png(width: number, height: number, colour: (x: number, y: number) => [number, number, number, number]): Buffer {
+  const rows = Buffer.alloc((width * 4 + 1) * height);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) rows.set(colour(x, y), y * (width * 4 + 1) + 1 + x * 4);
+  }
+  const chunk = (type: string, data: Buffer) => {
+    const body = Buffer.concat([Buffer.from(type), data]);
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(data.length);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(body));
+    return Buffer.concat([length, body, crc]);
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header.set([8, 6, 0, 0, 0], 8);
+  return Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), chunk("IHDR", header), chunk("IDAT", deflateSync(rows)), chunk("IEND", Buffer.alloc(0))]);
+}
+// A red and gold badge for the server's emoji, and a dusk gradient for a screenshot.
+const EMOJI_PNG = png(32, 32, (x, y) => {
+  const d = Math.hypot(x - 15.5, y - 15.5);
+  return d > 15 ? [0, 0, 0, 0] : d > 11 ? [242, 32, 67, 255] : [255, 200, 60, 255];
+});
+const PNG = png(320, 180, (x, y) => [40 + Math.round(x / 2), 30 + Math.round(y / 3), 120 - Math.round(y / 3), 255]);
+/** The red of your own name, as in direct messages. */
+const OWN_RED = "rgb(242, 32, 67)";
+
+test("chat: custom emoji from the panel, shortcuts, uploads, typing, away, the server log and connection quality", async ({ browser }) => {
+  test.setTimeout(120_000);
+  // The operator adds an emoji and turns video uploads off in the web panel.
+  const operator = await httpClient.newContext({ baseURL: panel });
+  const setup = await operator.post("/api/setup", { data: { code: setupCode, password: "panel-password-1" } });
+  if (!setup.ok()) expect((await operator.post("/api/login", { data: { password: "panel-password-1" } })).ok()).toBe(true);
+  for (const emoji of (await (await operator.get("/api/emojis")).json()).emojis) await operator.delete(`/api/emojis/${emoji.id}`);
+  const added = await operator.post("/api/emojis", { data: { name: "pog", data: EMOJI_PNG.toString("base64") } });
+  expect(added.ok(), await added.text()).toBe(true);
+  expect((await operator.post("/api/emojis", { data: { name: "nope", data: Buffer.from("<svg/>").toString("base64") } })).status()).toBe(400);
+  expect((await operator.put("/api/settings", { data: { maxVideoMb: 0 } })).ok()).toBe(true);
+
+  const anaPage = await openApp(browser, ana);
+  const benPage = await openApp(browser, ben);
+  await connect(anaPage);
+  await connect(benPage);
+  await anaPage.getByRole("button", { name: /^Lobby/ }).first().click();
+  await benPage.getByRole("button", { name: /^Lobby/ }).first().click();
+  const anaBox = anaPage.getByRole("textbox", { name: "Message Lobby" });
+  const benBox = benPage.getByRole("textbox", { name: "Message Lobby" });
+
+  // Typing shows to the other person in their colour, and to yourself in red.
+  await benBox.pressSequentially("gg ", { delay: 30 });
+  const anaTyping = anaPage.locator(".vtyping");
+  await expect(anaTyping).toContainText("ben is typing…");
+  const benColour = await anaTyping.locator("strong").evaluate((name) => getComputedStyle(name).color);
+  expect(benColour).not.toBe(OWN_RED);
+  await expect(benPage.locator(".vtyping")).toContainText("You are typing…");
+  expect(await benPage.locator(".vtyping strong").evaluate((name) => getComputedStyle(name).color)).toBe(OWN_RED);
+
+  // A shortcut being typed offers emoji, the server's own first.
+  await benBox.pressSequentially(":po");
+  const suggestions = benPage.getByRole("listbox", { name: "Emoji suggestions" });
+  await expect(suggestions.getByRole("option").first()).toContainText(":pog:");
+  await benBox.press("Enter");
+  await expect(benBox).toHaveValue("gg :pog: ");
+  await benBox.pressSequentially(":fire: well played");
+  await shot(benPage, "34-voice-chat-typing");
+  await benBox.press("Enter");
+
+  // The message arrives with the picture and the emoji, and typing ends.
+  const line = anaPage.locator(".line").filter({ hasText: "well played" });
+  await expect(line.getByRole("img", { name: ":pog:" })).toBeVisible();
+  expect(await line.getByRole("img", { name: ":pog:" }).evaluate((image: HTMLImageElement) => image.complete && image.naturalWidth)).toBe(32);
+  await expect(line).toContainText("🔥");
+  await expect(anaTyping).toBeEmpty();
+  // Names keep their colours in the chat; your own is red.
+  expect(await line.locator(".line__meta strong").evaluate((name) => getComputedStyle(name).color)).toBe(benColour);
+  await expect(benPage.locator(".line").filter({ hasText: "well played" }).locator(".line__meta strong")).toHaveCSS("color", OWN_RED);
+
+  // The picker inserts the server's emoji too.
+  await anaPage.getByRole("button", { name: "Emoji" }).click();
+  await anaPage.getByRole("dialog", { name: "Emoji" }).getByRole("button", { name: ":pog:" }).click();
+  await expect(anaBox).toHaveValue(":pog:");
+  await anaBox.fill("");
+
+  // An image goes up, then with the message; the other person sees it and opens it large.
+  const files = anaPage.getByLabel("Choose images, videos or sounds");
+  await files.setInputFiles({ name: "clutch.png", mimeType: "image/png", buffer: PNG });
+  const tray = anaPage.getByRole("list", { name: "Attachments" });
+  await expect(tray.locator("li.is-ready")).toHaveCount(1);
+  await anaBox.fill("look at this");
+  await anaBox.press("Enter");
+  await expect(tray).toHaveCount(0);
+  const picture = benPage.locator(".line").filter({ hasText: "look at this" }).getByRole("img", { name: "clutch.png" });
+  await expect(picture).toBeVisible();
+  await expect.poll(() => picture.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(320);
+  await benPage.getByRole("button", { name: "Open clutch.png" }).click();
+  await expect(benPage.getByRole("dialog", { name: "clutch.png" })).toBeVisible();
+  await shot(benPage, "38-voice-chat-image-open");
+  await benPage.keyboard.press("Escape");
+  await expect(benPage.getByRole("dialog", { name: "clutch.png" })).toHaveCount(0);
+
+  // Video is off on this server, and a file that only claims to be an image is refused by the server.
+  await files.setInputFiles({ name: "round.webm", mimeType: "video/webm", buffer: Buffer.from("1a45dfa3", "hex") });
+  await expect(anaPage.getByText("This server does not take video uploads.")).toBeVisible();
+  await files.setInputFiles({ name: "fake.png", mimeType: "image/png", buffer: Buffer.from("<script>alert(1)</script>") });
+  await expect(anaPage.getByText("That file is not the kind it says it is.")).toBeVisible();
+  await expect(tray).toHaveCount(0);
+
+  // Away: Ana says so with a message; Ben sees it in the tree and the server log.
+  await person(anaPage, "ana").click();
+  await anaPage.getByRole("menuitem", { name: "Set away" }).click();
+  await anaPage.getByLabel("Away message (optional)").fill("brb");
+  await anaPage.getByRole("dialog").getByRole("button", { name: "Go away" }).click();
+  await expect(person(benPage, "ana")).toHaveAttribute("aria-label", /^ana, away/);
+  await expect(person(benPage, "ana")).toHaveAttribute("title", "Away: brb");
+  await benPage.getByRole("button", { name: "Show the server log" }).click();
+  const log = benPage.getByRole("log", { name: "Server log" });
+  await expect(log).toContainText("ana is away: brb");
+  await person(anaPage, "ana").click();
+  await anaPage.getByRole("menuitem", { name: "Come back" }).click();
+  await expect(log).toContainText("ana is back");
+  await expect(person(benPage, "ana")).not.toHaveAttribute("aria-label", /away/);
+
+  // Everyone's connection shows as signal bars from their ping and packet loss.
+  await expect(person(benPage, "ana").getByRole("img", { name: /^Connection good/ })).toBeVisible({ timeout: 20_000 });
+  await shot(benPage, "35-voice-chat-log-and-signal");
+
+  // Mute is remembered for the next time Ana connects (Ben is still muted by an admin from the first test).
+  await anaPage.getByRole("button", { name: "Mute microphone" }).click();
+  await expect(person(benPage, "ana")).toHaveAttribute("aria-label", /muted/);
+  await anaPage.getByRole("button", { name: "Disconnect from the server" }).click();
+  await expect(person(benPage, "ana")).toHaveCount(0);
+  await anaPage.reload();
+  await anaPage.getByRole("button", { name: "Connections" }).click();
+  await anaPage.getByRole("region", { name: "Friday Night Squad" }).getByRole("button", { name: "Connect" }).click();
+  await expect(person(benPage, "ana")).toHaveAttribute("aria-label", /muted/);
+  await expect(anaPage.getByRole("button", { name: "Unmute microphone" })).toBeVisible();
+  await anaPage.getByRole("button", { name: "Unmute microphone" }).click();
+  await expect(person(benPage, "ana")).not.toHaveAttribute("aria-label", /muted/);
+
+  // The panel's Emoji tab and upload limits, for the screenshots.
+  if (process.env.SCREENSHOT_DIR) {
+    const panelPage = await (await browser.newContext({ storageState: await operator.storageState() })).newPage();
+    await panelPage.goto(panel);
+    await panelPage.getByRole("tab", { name: "Emoji" }).or(panelPage.getByRole("button", { name: "Emoji" })).first().click();
+    await expect(panelPage.getByText(":pog:")).toBeVisible();
+    await shot(panelPage, "36-panel-emoji");
+    await panelPage.getByRole("tab", { name: "Settings" }).or(panelPage.getByRole("button", { name: "Settings" })).first().click();
+    await panelPage.getByText("Chat uploads").scrollIntoViewIfNeeded();
+    await shot(panelPage, "37-panel-chat-uploads");
+    await panelPage.context().close();
+  }
+
+  await operator.dispose();
+  await anaPage.context().close();
+  await benPage.context().close();
 });

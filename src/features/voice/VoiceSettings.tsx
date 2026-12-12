@@ -12,12 +12,13 @@ import { HOTKEY_ACTIONS, isBareKey, keysLabel, keysOf } from "../../services/voi
 import { decibels, rmsOf } from "../../services/voice/levels";
 import { BUILT_IN_PACKS, QUIET_BY_DEFAULT, customPacks, importPack, playSound, removePack, SOUND_EVENTS, soundOff, type CustomPack } from "../../services/voice/sounds";
 
-type Section = "capture" | "playback" | "sounds" | "hotkeys";
+type Section = "capture" | "playback" | "sounds" | "hotkeys" | "away";
 const SECTIONS: { id: Section; label: string; icon: string }[] = [
   { id: "capture", label: "Capture", icon: "mic" },
   { id: "playback", label: "Playback", icon: "volume_up" },
   { id: "sounds", label: "Sounds", icon: "notifications" },
   { id: "hotkeys", label: "Hotkeys", icon: "keyboard" },
+  { id: "away", label: "Away", icon: "schedule" },
 ];
 
 /** The quietest and loudest levels the meter and the sensitivity slider span, in dBFS. */
@@ -73,6 +74,7 @@ export function VoiceSettings({ voice, onClose }: { voice: VoiceClient; onClose:
           {section === "playback" && <Playback {...shared} />}
           {section === "sounds" && <Sounds {...shared} />}
           {section === "hotkeys" && <Hotkeys {...shared} failed={state.hotkeysFailed} connected={state.phase === "connected"} />}
+          {section === "away" && <Away {...shared} />}
         </div>
       </div>
     </Dialog>
@@ -445,6 +447,38 @@ function Hotkeys({ prefs, change, failed, connected }: SectionProps & { failed: 
         onChange={(globalHotkeys) => change({ globalHotkeys })}
       />
       {!connected && <p class="voice-form__hint">Connect to a server to try your hotkeys.</p>}
+    </>
+  );
+}
+
+const AWAY_AFTER = [0, 5, 10, 15, 30, 60];
+
+function Away({ prefs, change }: SectionProps) {
+  return (
+    <>
+      <Switch
+        checked={prefs.rememberMute}
+        label="Remember mute and deafen"
+        hint="Connect muted or deafened if you were when you last left."
+        onChange={(rememberMute) => change({ rememberMute })}
+      />
+      <div class="field">
+        <label for="voice-away-after">Go away when idle</label>
+        <select id="voice-away-after" class="input input--lg" value={prefs.autoAwayMinutes} onChange={(event) => change({ autoAwayMinutes: Number(event.currentTarget.value) })}>
+          {AWAY_AFTER.map((minutes) => <option key={minutes} value={minutes}>{minutes === 0 ? "Never" : `After ${minutes} minutes`}</option>)}
+        </select>
+        <span class="voice-form__hint">Idle means no keyboard or mouse input and no talking. You come back as soon as you return.</span>
+      </div>
+      <div class="field">
+        <label for="voice-away-message">Away message</label>
+        <input id="voice-away-message" class="input input--lg" maxLength={80} placeholder="Shown beside your name, such as Back in 5" value={prefs.awayMessage} onInput={(event) => change({ awayMessage: event.currentTarget.value })} />
+      </div>
+      <Switch
+        checked={prefs.awayMutes}
+        label="Mute and deafen while away"
+        hint="Your microphone and speakers come back on when you return."
+        onChange={(awayMutes) => change({ awayMutes })}
+      />
     </>
   );
 }
