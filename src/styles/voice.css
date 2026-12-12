@@ -764,6 +764,151 @@
   cursor: not-allowed;
 }
 
+/* A channel a person is being dragged onto */
+.channel {
+  border-radius: var(--ui-radius-control);
+  outline: 1px dashed transparent;
+  outline-offset: 1px;
+}
+
+.channel.is-drop {
+  outline-color: var(--ui-accent-line);
+  background: var(--ui-accent-tint);
+}
+
+.member[draggable="true"] {
+  cursor: grab;
+}
+
+/* Client info */
+.vinfo {
+  display: grid;
+  margin: 0;
+}
+
+.vinfo > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--ui-border);
+}
+
+.vinfo > div:last-child {
+  border-bottom: 0;
+}
+
+.vinfo dt {
+  flex: none;
+  color: var(--ui-text-3);
+  font-size: 13px;
+}
+
+.vinfo dd {
+  margin: 0;
+  color: var(--ui-text);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+/* Channel files */
+.vfiles {
+  display: grid;
+  gap: 4px;
+  min-height: 180px;
+  max-height: min(52vh, 440px);
+  margin: -4px;
+  padding: 4px;
+  overflow-y: auto;
+  border: 1px dashed transparent;
+  border-radius: var(--ui-radius-panel);
+  align-content: start;
+}
+
+.vfiles.is-over {
+  border-color: var(--ui-accent-line);
+  background: var(--ui-accent-tint);
+}
+
+.vfiles > .busy,
+.vfiles > .empty {
+  margin: auto;
+  align-self: center;
+}
+
+.vfiles__list {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.vfile {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 48px;
+  padding: 4px 4px 4px 10px;
+  border-radius: var(--ui-radius-control);
+}
+
+.vfile:hover {
+  background: var(--ui-raised);
+}
+
+.vfile > .icon {
+  flex: none;
+  color: var(--ui-text-3);
+}
+
+.vfile__text {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+
+.vfile__text strong,
+.vfile__text small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vfile__text strong {
+  font-weight: 600;
+}
+
+.vfile__text small,
+.vfile > small {
+  color: var(--ui-text-3);
+  font-size: 12px;
+}
+
+.vfile progress {
+  width: 100%;
+  height: 4px;
+  margin-top: 6px;
+  accent-color: var(--ui-accent);
+}
+
+.vfile a.icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ui-text-2);
+}
+
+.vfiles__limit {
+  flex: 1;
+  color: var(--ui-text-3);
+  font-size: 12px;
+  text-align: left;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .member .avatar__face {
     transition: none;

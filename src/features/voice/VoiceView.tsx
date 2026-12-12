@@ -8,10 +8,12 @@ import { Avatar, Dialog, EmptyState, errorMessage, Icon, IconButton, Spinner, us
 import { addressOf, loadBookmarks, loadVoicePrefs, removeBookmark, saveVoicePrefs, type Bookmark, type VoicePrefs } from "../../services/voice/bookmarks";
 import { serverLabel, useVoice, type VoiceClient, type VoiceState } from "../../services/voice/client";
 import type { ScreenShare } from "../../services/voice/media";
-import type { Channel, Member, TextMessage } from "../../services/voice/types";
+import type { Channel, ChannelFile, Member, MemberInfo, TextMessage } from "../../services/voice/types";
 import { ConnectDialog } from "./Connections";
 
 const iso = (at: number) => new Date(at).toISOString();
+/** The drag type for a person being moved between channels. */
+const MEMBER_DRAG = "application/x-invid-voice-member";
 const act = (title: string, work: Promise<unknown>) => void work.catch((failure) => toastError(title, failure));
 
 /** A glyph with a line through it: the icon subset has no "off" microphone. */
@@ -33,7 +35,9 @@ const sameAddress = (a: Address | undefined | null, b: Address | undefined | nul
 type Ask =
   | { kind: "text"; title: string; label: string; action: string; optional?: boolean; maxLength: number; run: (value: string) => Promise<unknown> }
   | { kind: "channel"; channel: Channel }
-  | { kind: "settings" };
+  | { kind: "settings" }
+  | { kind: "info"; member: Member }
+  | { kind: "files"; channelId: string };
 
 /** What Voice mode is showing, shared by the sidebar and the main area. */
 export interface VoiceUi {
@@ -61,6 +65,9 @@ export interface VoiceUi {
   closeConnect(): void;
   join(channel: Channel): void;
   createChannel(): void;
+  openFiles(channel: Channel): void;
+  /** Puts a dragged person in a channel, or out of voice with null. Moving yourself is joining. */
+  drop(memberId: number, channelId: string | null): void;
   channelMenu(event: MouseEvent, channel: Channel): void;
   memberMenu(event: MouseEvent, member: Member): void;
   serverMenu(event: MouseEvent): void;
@@ -116,6 +123,7 @@ export function useVoiceUi(voice: VoiceClient): VoiceUi {
       state.channelId === channel.id
         ? { icon: "logout", label: "Leave channel", run: () => act("Couldn't leave the channel", voice.leave()) }
         : { icon: "volume_up", label: "Join channel", disabled: state.service !== "running", run: () => join(channel) },
+      { icon: "folder", label: "Files", run: () => setAsk({ kind: "files", channelId: channel.id }) },
       "rule",
       manage && { icon: "edit", label: "Edit channel", run: () => setAsk({ kind: "channel", channel }) },
       manage && index > 0 && { icon: "arrow_upward", label: "Move up", run: () => reorder(-1) },
@@ -140,6 +148,7 @@ export function useVoiceUi(voice: VoiceClient): VoiceUi {
     const reason = (title: string, action: string, run: (value: string) => Promise<unknown>) =>
       setAsk({ kind: "text", title, label: "Reason (optional)", action, optional: true, maxLength: 200, run });
     openMenu(event, [
+      { icon: "info", label: "Client info", run: () => setAsk({ kind: "info", member }) },
       { icon: "person", label: "View profile", run: () => openSite(profilePath(member.id)) },
       "rule",
       !self && voice.can("member.move") && Boolean(state.channelId) && member.channelId !== state.channelId && {
@@ -206,6 +215,16 @@ export function useVoiceUi(voice: VoiceClient): VoiceUi {
     ask, setAsk, confirm, setConfirm,
     connecting, closeConnect: () => setConnecting(null),
     join, createChannel, channelMenu, memberMenu, serverMenu,
+    openFiles: (channel) => setAsk({ kind: "files", channelId: channel.id }),
+    drop: (memberId, channelId) => {
+      const member = state.members.find((item) => item.id === memberId);
+      if (!member || member.channelId === channelId) return;
+      if (memberId === me?.id) {
+        act(channelId ? "Couldn't join the channel" : "Couldn't leave the channel", channelId ? voice.join(channelId) : voice.leave());
+      } else if (voice.can("member.move")) {
+        act(`Couldn't move ${member.username}`, voice.move(memberId, channelId));
+      }
+    },
   };
 }
 
@@ -228,6 +247,27 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
     action();
   };
   const outside = connected ? state.members.filter((member) => !member.channelId) : [];
+  // Dragging a person onto a channel moves them there: anyone for themselves, an admin for others.
+  const mayMove = voice.can("member.move");
+  const [dragOver, setDragOver] = useState<string | null>(null);
+  const dropTarget = (key: string, channelId: string | null) => ({
+    onDragOver: (event: DragEvent) => {
+      if (!event.dataTransfer?.types.includes(MEMBER_DRAG)) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "move";
+      if (dragOver !== key) setDragOver(key);
+    },
+    onDragLeave: (event: DragEvent) => {
+      if (!(event.currentTarget as HTMLElement).contains(event.relatedTarget as Node | null)) setDragOver(null);
+    },
+    onDrop: (event: DragEvent) => {
+      const id = Number(event.dataTransfer?.getData(MEMBER_DRAG));
+      setDragOver(null);
+      if (!id) return;
+      event.preventDefault();
+      ui.drop(id, channelId);
+    },
+  });
 
   return (
     <>
@@ -289,7 +329,7 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
             const mine = state.channelId === channel.id;
             const unread = state.unread[channel.id] ?? 0;
             return (
-              <div class="channel" key={channel.id}>
+              <div class={`channel${dragOver === channel.id ? " is-drop" : ""}`} key={channel.id} {...dropTarget(channel.id, channel.id)}>
                 <button
                   type="button"
                   class={`channel__row${shown?.id === channel.id ? " is-selected" : ""}${mine ? " is-mine" : ""}`}
@@ -307,7 +347,7 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
                 {inside.length > 0 && (
                   <ul class="channel__members">
                     {inside.map((member) => (
-                      <MemberRow key={member.id} member={member} self={member.id === state.me?.id} speaking={mine && state.speaking.includes(member.id)} onMenu={ui.memberMenu} />
+                      <MemberRow key={member.id} member={member} self={member.id === state.me?.id} draggable={mayMove || member.id === state.me?.id} speaking={mine && state.speaking.includes(member.id)} onMenu={ui.memberMenu} />
                     ))}
                   </ul>
                 )}
@@ -315,10 +355,10 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
             );
           })}
           {outside.length > 0 && (
-            <div class="channel">
+            <div class={`channel${dragOver === "outside" ? " is-drop" : ""}`} {...dropTarget("outside", null)}>
               <p class="channel__label overline">Not in a channel</p>
               <ul class="channel__members">
-                {outside.map((member) => <MemberRow key={member.id} member={member} self={member.id === state.me?.id} speaking={false} onMenu={ui.memberMenu} />)}
+                {outside.map((member) => <MemberRow key={member.id} member={member} self={member.id === state.me?.id} draggable={mayMove || member.id === state.me?.id} speaking={false} onMenu={ui.memberMenu} />)}
               </ul>
             </div>
           )}
@@ -369,7 +409,7 @@ export function VoiceMain({ ui }: { ui: VoiceUi }) {
     body = (
       <section class="pane voice" aria-label={serverLabel(state)}>
         {shown ? (
-          <ChannelPane key={shown.id} voice={voice} state={state} channel={shown} onJoin={() => ui.join(shown)} onConfirm={ui.setConfirm} />
+          <ChannelPane key={shown.id} voice={voice} state={state} channel={shown} onJoin={() => ui.join(shown)} onFiles={() => ui.openFiles(shown)} onConfirm={ui.setConfirm} />
         ) : (
           <div class="voice__main"><EmptyState icon="volume_up" title="No channels yet" sub="An admin can create the first one." /></div>
         )}
@@ -383,6 +423,8 @@ export function VoiceMain({ ui }: { ui: VoiceUi }) {
       {ui.ask?.kind === "text" && <TextDialog ask={ui.ask} onClose={() => ui.setAsk(null)} />}
       {ui.ask?.kind === "channel" && <ChannelDialog voice={voice} channel={ui.ask.channel} onClose={() => ui.setAsk(null)} />}
       {ui.ask?.kind === "settings" && <VoiceSettings voice={voice} onClose={() => ui.setAsk(null)} />}
+      {ui.ask?.kind === "info" && <ClientInfoDialog voice={voice} state={state} member={ui.ask.member} onClose={() => ui.setAsk(null)} />}
+      {ui.ask?.kind === "files" && <FilesDialog voice={voice} state={state} channelId={ui.ask.channelId} onConfirm={ui.setConfirm} onClose={() => ui.setAsk(null)} />}
       {ui.confirm && <ConfirmDialog confirm={ui.confirm} onClose={() => ui.setConfirm(null)} />}
       {ui.connecting && (
         <ConnectDialog voice={voice} bookmark={ui.connecting.bookmark} onClose={ui.closeConnect} onConnected={ui.closeConnect} />
@@ -391,7 +433,7 @@ export function VoiceMain({ ui }: { ui: VoiceUi }) {
   );
 }
 
-function MemberRow({ member, self, speaking, onMenu }: { member: Member; self: boolean; speaking: boolean; onMenu: (event: MouseEvent, member: Member) => void }) {
+function MemberRow({ member, self, draggable, speaking, onMenu }: { member: Member; self: boolean; draggable: boolean; speaking: boolean; onMenu: (event: MouseEvent, member: Member) => void }) {
   const status = [member.serverMuted && "muted by an admin", member.deafened && "deafened", member.muted && !member.deafened && "muted", speaking && "talking"].filter(Boolean).join(", ");
   return (
     <li>
@@ -399,6 +441,11 @@ function MemberRow({ member, self, speaking, onMenu }: { member: Member; self: b
         type="button"
         class={`member${speaking ? " is-speaking" : ""}`}
         aria-label={status ? `${member.username}, ${status}` : member.username}
+        draggable={draggable}
+        onDragStart={(event) => {
+          event.dataTransfer?.setData(MEMBER_DRAG, String(member.id));
+          if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+        }}
         onClick={(event) => onMenu(event, member)}
         onContextMenu={(event) => onMenu(event, member)}
       >
@@ -413,11 +460,12 @@ function MemberRow({ member, self, speaking, onMenu }: { member: Member; self: b
   );
 }
 
-function ChannelPane({ voice, state, channel, onJoin, onConfirm }: {
+function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
   voice: VoiceClient;
   state: VoiceState;
   channel: Channel;
   onJoin: () => void;
+  onFiles: () => void;
   onConfirm: (confirm: Confirm) => void;
 }) {
   const text = state.text[channel.id];
@@ -514,8 +562,9 @@ function ChannelPane({ voice, state, channel, onJoin, onConfirm }: {
       <div class="voice__channel-head">
         <div class="voice__channel-title">
           <strong><Icon name="volume_up" size={18} />{channel.name}</strong>
-          <small>{channel.topic || `${channel.bitrate / 1000} kbps Opus${channel.screenshare ? " · screen sharing up to 1080p" : ""}`}</small>
+          <small>{channel.topic && `${channel.topic} · `}{channel.bitrate / 1000} kbps Opus{channel.screenshare && " · screen sharing up to 1080p"}</small>
         </div>
+        <IconButton icon="folder" label={`Files in ${channel.name}`} size="md" onClick={onFiles} />
         {mine ? (
           <>
             <VoiceStatus state={state} />
@@ -706,7 +755,7 @@ function ChannelDialog({ voice, channel, onClose }: { voice: VoiceClient; channe
         <div class="field">
           <label for="voice-channel-quality">Voice quality: {form.kbps} kbps</label>
           <input id="voice-channel-quality" type="range" min={16} max={128} step={8} value={form.kbps} onInput={(event) => setForm({ ...form, kbps: Number(event.currentTarget.value) })} />
-          <small>Opus. 64 kbps suits speech; higher uses more bandwidth for everyone in the channel. Applies the next time someone joins.</small>
+          <small>Opus. 64 kbps suits speech; higher uses more bandwidth for everyone in the channel. Applies straight away to the people inside.</small>
         </div>
         <label class="switch">
           <input type="checkbox" role="switch" checked={form.screenshare} onChange={(event) => setForm({ ...form, screenshare: event.currentTarget.checked })} />
@@ -760,6 +809,217 @@ export function VoiceSettings({ voice, onClose }: { voice: VoiceClient; onClose:
         </div>
         {toggle("noiseSuppression", "Noise suppression", "Filters keyboard and background noise. Applies the next time you join a channel.")}
         {toggle("echoCancellation", "Echo cancellation", "Stops your speakers feeding back into your microphone.")}
+      </div>
+    </Dialog>
+  );
+}
+
+function bytes(count: number): string {
+  if (count < 1024) return `${Math.round(count)} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = count / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value >= 100 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
+}
+
+function duration(milliseconds: number): string {
+  const total = Math.max(0, Math.floor(milliseconds / 1000));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  if (hours) return `${hours}h ${String(minutes).padStart(2, "0")}m ${String(seconds).padStart(2, "0")}s`;
+  return minutes ? `${minutes}m ${String(seconds).padStart(2, "0")}s` : `${seconds}s`;
+}
+
+const percent = (value: number) => `${value < 10 ? value.toFixed(1) : Math.round(value)}%`;
+
+/** How often client info is asked for again while it is open. */
+const INFO_EVERY_MS = 1_000;
+
+/**
+ * A connected person's details, kept current while open. The connection
+ * figures come from their own app, a couple of seconds behind.
+ */
+function ClientInfoDialog({ voice, state, member, onClose }: { voice: VoiceClient; state: VoiceState; member: Member; onClose: () => void }) {
+  const [info, setInfo] = useState<MemberInfo | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let current = true;
+    const load = () => voice.memberInfo(member.id).then(
+      (loaded) => { if (current) { setInfo(loaded); setError(""); } },
+      (failure) => { if (current) setError(errorMessage(failure)); },
+    );
+    void load();
+    const timer = window.setInterval(() => void load(), INFO_EVERY_MS);
+    return () => {
+      current = false;
+      window.clearInterval(timer);
+    };
+  }, [member.id]);
+
+  const channel = state.channels.find((item) => item.id === info?.channelId);
+  const stats = info?.stats;
+  const none = "Not in a channel";
+  const rows: [string, string][] = info ? [
+    ["Username", info.username],
+    ["Role", info.admin ? "Admin" : "Member"],
+    ["Channel", channel?.name ?? "None"],
+    ["Connected for", duration(info.connectedMs)],
+    ["Idle for", duration(info.idleMs)],
+    ["Ping", info.ping === null ? "Measuring…" : `${info.ping} ms`],
+    ["Packet loss", stats ? `${percent(stats.lossSent)} sent · ${percent(stats.lossReceived)} received` : none],
+    ["Bytes sent", stats ? bytes(stats.bytesSent) : none],
+    ["Bytes received", stats ? bytes(stats.bytesReceived) : none],
+    ["Bandwidth, last second", stats ? `${bytes(stats.rateSent)}/s sent · ${bytes(stats.rateReceived)}/s received` : none],
+    ["Voice codec", stats ? (stats.voiceBitrate ? `Opus, up to ${Math.round(stats.voiceBitrate / 1000)} kbps` : "Opus, microphone closed") : none],
+  ] : [];
+
+  return (
+    <Dialog title={`Client info: ${member.username}`} onClose={onClose} footer={<button type="button" class="button button--primary" onClick={onClose}>Close</button>}>
+      {error && <div class="alert alert--danger" role="alert">{error}</div>}
+      {!info && !error && <Spinner label="Loading client info" />}
+      {info && (
+        <dl class="vinfo">
+          {rows.map(([label, value]) => (
+            <div key={label}><dt>{label}</dt><dd>{value}</dd></div>
+          ))}
+        </dl>
+      )}
+    </Dialog>
+  );
+}
+
+const DOWNLOAD_FRAME = "voice-download";
+
+interface Upload {
+  key: number;
+  name: string;
+  done: number;
+  cancel: AbortController;
+}
+
+/** A channel's files: upload, download and delete. Files can also be dropped onto it. */
+function FilesDialog({ voice, state, channelId, onConfirm, onClose }: {
+  voice: VoiceClient;
+  state: VoiceState;
+  channelId: string;
+  onConfirm: (confirm: Confirm) => void;
+  onClose: () => void;
+}) {
+  const channel = state.channels.find((item) => item.id === channelId);
+  const [files, setFiles] = useState<ChannelFile[] | null>(null);
+  const [error, setError] = useState("");
+  const [uploads, setUploads] = useState<Upload[]>([]);
+  const [over, setOver] = useState(false);
+  const picker = useRef<HTMLInputElement>(null);
+  const nextKey = useRef(1);
+  const changed = state.filesChanged[channelId] ?? 0;
+  const limit = state.fileLimit;
+
+  useEffect(() => {
+    let current = true;
+    voice.listFiles(channelId).then(
+      (loaded) => { if (current) { setFiles(loaded); setError(""); } },
+      (failure) => { if (current) setError(errorMessage(failure)); },
+    );
+    return () => { current = false; };
+  }, [channelId, changed]);
+  // The channel was deleted while its files were open.
+  useEffect(() => {
+    if (!channel) onClose();
+  }, [channel]);
+  useEffect(() => () => uploads.forEach((upload) => upload.cancel.abort()), []);
+
+  function send(list: FileList | File[] | null | undefined) {
+    for (const file of Array.from(list ?? [])) {
+      const upload: Upload = { key: nextKey.current++, name: file.name, done: 0, cancel: new AbortController() };
+      setUploads((current) => [...current, upload]);
+      voice.uploadFile(channelId, file, (done) => {
+        setUploads((current) => current.map((item) => (item.key === upload.key ? { ...item, done } : item)));
+      }, upload.cancel.signal).catch((failure) => {
+        if (!upload.cancel.signal.aborted) toastError(`Couldn't upload ${file.name}`, failure);
+      }).finally(() => setUploads((current) => current.filter((item) => item.key !== upload.key)));
+    }
+  }
+
+  const mayDelete = (file: ChannelFile) => file.uploader.id === state.me?.id || voice.can("file.manage");
+
+  return (
+    <Dialog
+      title={`Files in ${channel?.name ?? "channel"}`}
+      onClose={onClose}
+      footer={(
+        <>
+          <small class="vfiles__limit">{limit.enabled ? `Up to ${Math.floor(limit.maxBytes / 1048576)} MB a file. Everyone on the server can download them.` : "File transfer is switched off on this server."}</small>
+          <button type="button" class="button button--ghost" onClick={onClose}>Close</button>
+          <button type="button" class="button button--primary" disabled={!limit.enabled} onClick={() => picker.current?.click()}><Icon name="upload" size={18} />Upload</button>
+        </>
+      )}
+    >
+      <div
+        class={`vfiles${over ? " is-over" : ""}`}
+        onDragOver={(event) => {
+          if (!limit.enabled || !event.dataTransfer?.types.includes("Files")) return;
+          event.preventDefault();
+          setOver(true);
+        }}
+        onDragLeave={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setOver(false);
+        }}
+        onDrop={(event) => {
+          if (!limit.enabled || !event.dataTransfer?.files.length) return;
+          event.preventDefault();
+          setOver(false);
+          send(event.dataTransfer.files);
+        }}
+      >
+        <input ref={picker} type="file" multiple hidden aria-label="Choose files to upload" onChange={(event) => { send(event.currentTarget.files); event.currentTarget.value = ""; }} />
+        {/* Downloads load here, never in the app's own window: leaving the page would drop the voice connection. Nothing in it may run. */}
+        <iframe name={DOWNLOAD_FRAME} title="Downloads" sandbox="allow-downloads" hidden />
+        {error && <div class="alert alert--danger" role="alert">{error}</div>}
+        {!files && !error && <Spinner label="Loading files" />}
+        {uploads.map((upload) => (
+          <div class="vfile vfile--upload" key={upload.key}>
+            <Icon name="upload_file" />
+            <span class="vfile__text">
+              <strong>{upload.name}</strong>
+              <progress max={1} value={upload.done} aria-label={`Uploading ${upload.name}`} />
+            </span>
+            <small>{Math.round(upload.done * 100)}%</small>
+            <IconButton icon="close" label={`Cancel uploading ${upload.name}`} onClick={() => upload.cancel.abort()} />
+          </div>
+        ))}
+        {files?.length === 0 && uploads.length === 0 && (
+          <EmptyState icon="folder_open" title="No files here yet" sub={limit.enabled ? "Upload a file, or drop one here, to share it with the server." : "File transfer is switched off on this server."} />
+        )}
+        {files && files.length > 0 && (
+          <ul class="vfiles__list" aria-label="Files">
+            {files.map((file) => (
+              <li class="vfile" key={file.id}>
+                <Icon name="description" />
+                <span class="vfile__text">
+                  <strong title={file.name}>{file.name}</strong>
+                  <small>{bytes(file.size)} · {file.uploader.username} · {dayLabel(iso(file.createdAt))} {clockTime(iso(file.createdAt))}</small>
+                </span>
+                <a class="icon-button icon-button--md" href={voice.fileUrl(file)} target={DOWNLOAD_FRAME} aria-label={`Download ${file.name}`} title="Download">
+                  <Icon name="download" />
+                </a>
+                {mayDelete(file) && (
+                  <IconButton
+                    icon="delete"
+                    label={`Delete ${file.name}`}
+                    size="md"
+                    onClick={() => onConfirm({ title: "Delete file", body: `Delete ${file.name} for everyone on the server?`, label: "Delete", run: () => voice.deleteFile(file.id) })}
+                  />
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
       </div>
     </Dialog>
   );

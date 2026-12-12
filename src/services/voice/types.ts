@@ -46,6 +46,46 @@ export interface Me {
   permissions: string[];
 }
 
+/** A file kept in a channel for the people on the server. */
+export interface ChannelFile {
+  id: string;
+  channelId: string;
+  name: string;
+  size: number;
+  uploader: { id: number; username: string };
+  createdAt: number;
+}
+
+export interface FileLimit {
+  maxBytes: number;
+  enabled: boolean;
+}
+
+/** What the server knows about a connected person, as TeamSpeak's client info shows. */
+export interface MemberInfo {
+  id: number;
+  username: string;
+  admin: boolean;
+  channelId: string | null;
+  connectedMs: number;
+  idleMs: number;
+  /** The server's round trip to their app, in milliseconds. */
+  ping: number | null;
+  /** Their app's own media figures; null when they are not in a channel. */
+  stats: {
+    bytesSent: number;
+    bytesReceived: number;
+    /** Bytes a second, lately. */
+    rateSent: number;
+    rateReceived: number;
+    /** Percent of packets lost, lately. */
+    lossSent: number;
+    lossReceived: number;
+    /** What their microphone is encoded at, in bits a second. */
+    voiceBitrate: number;
+  } | null;
+}
+
 export interface TextMessage {
   id: number;
   channelId: string;
