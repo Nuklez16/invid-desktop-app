@@ -10,7 +10,7 @@ import { loadVoicePrefs, saveVoicePrefs, type Hotkey, type TransmitMode, type Vo
 import { useVoice, type VoiceClient } from "../../services/voice/client";
 import { HOTKEY_ACTIONS, isBareKey, keysLabel, keysOf } from "../../services/voice/hotkeys";
 import { decibels, rmsOf } from "../../services/voice/levels";
-import { BUILT_IN_PACKS, customPacks, importPack, playSound, removePack, SOUND_EVENTS, soundOff, type CustomPack } from "../../services/voice/sounds";
+import { BUILT_IN_PACKS, QUIET_BY_DEFAULT, customPacks, importPack, playSound, removePack, SOUND_EVENTS, soundOff, type CustomPack } from "../../services/voice/sounds";
 
 type Section = "capture" | "playback" | "sounds" | "hotkeys";
 const SECTIONS: { id: Section; label: string; icon: string }[] = [
@@ -328,12 +328,23 @@ function Sounds({ prefs, change }: SectionProps) {
     change({ soundPack: "tones" });
   }
 
+  const off = !prefs.soundsEnabled;
+  const allOn = SOUND_EVENTS.every((event) => !soundOff(prefs.soundsOff, event.id));
+  // Lists what differs from each event's default, as soundOff reads it.
+  const everyEvent = (on: boolean) => SOUND_EVENTS.filter((event) => QUIET_BY_DEFAULT.includes(event.id) === on).map((event) => event.id);
+
   return (
     <>
-      <div class="field">
+      <Switch
+        checked={prefs.soundsEnabled}
+        label="Play sounds"
+        hint="Off, the app makes no sound for voice events. You still hear the channel."
+        onChange={(soundsEnabled) => change({ soundsEnabled })}
+      />
+      <div class="field" aria-disabled={off}>
         <label for="voice-pack">Sound pack</label>
         <div class="vsettings__row">
-          <select id="voice-pack" class="input input--lg" value={prefs.soundPack} onChange={(event) => change({ soundPack: event.currentTarget.value })}>
+          <select id="voice-pack" class="input input--lg" disabled={off} value={prefs.soundPack} onChange={(event) => change({ soundPack: event.currentTarget.value })}>
             {BUILT_IN_PACKS.map((pack) => <option key={pack.id} value={pack.id}>{pack.name}</option>)}
             {packs.map((pack) => <option key={pack.id} value={`custom:${pack.id}`}>{pack.name}</option>)}
           </select>
@@ -355,18 +366,24 @@ function Sounds({ prefs, change }: SectionProps) {
         </small>
       </div>
 
-      <ul class="vsounds" aria-label="Sound events">
+      <div class="vsettings__row">
+        <span>Sound events</span>
+        <button type="button" class="button button--sm" disabled={off} onClick={() => change({ soundsOff: everyEvent(!allOn) })}>
+          {allOn ? "Switch all off" : "Switch all on"}
+        </button>
+      </div>
+      <ul class={`vsounds${off ? " is-off" : ""}`} aria-label="Sound events">
         {SOUND_EVENTS.map((event) => {
           const on = !soundOff(prefs.soundsOff, event.id);
           const toggled = prefs.soundsOff.includes(event.id) ? prefs.soundsOff.filter((id) => id !== event.id) : [...prefs.soundsOff, event.id];
           return (
             <li key={event.id}>
               <label class="switch">
-                <input type="checkbox" role="switch" checked={on} disabled={prefs.soundPack === "off"} onChange={() => change({ soundsOff: toggled })} />
+                <input type="checkbox" role="switch" checked={on && !off} disabled={off} onChange={() => change({ soundsOff: toggled })} />
                 <span class="switch__track" />
                 <span class="switch__text"><span>{event.label}</span><small><code>{event.id}</code></small></span>
               </label>
-              {prefs.soundPack !== "off" && <IconButton icon="play_arrow" label={`Play: ${event.label}`} size="md" onClick={() => playSound(event.id, true)} />}
+              {!off && <IconButton icon="play_arrow" label={`Play: ${event.label}`} size="md" onClick={() => playSound(event.id, true)} />}
             </li>
           );
         })}

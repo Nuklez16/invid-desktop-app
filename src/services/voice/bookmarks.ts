@@ -84,6 +84,8 @@ export interface VoicePrefs {
   pttReleaseMs: number;
   /** Everything heard from the channel, 0 to 1. */
   outputVolume: number;
+  /** Whether the app makes any sound for voice events at all. */
+  soundsEnabled: boolean;
   /** A built-in sound pack's id, or "custom:<id>" for an imported one. */
   soundPack: string;
   soundVolume: number;
@@ -109,6 +111,7 @@ export const DEFAULT_VOICE_PREFS: VoicePrefs = {
   sensitivity: -45,
   pttReleaseMs: 200,
   outputVolume: 1,
+  soundsEnabled: true,
   soundPack: "tones",
   soundVolume: 0.6,
   soundsOff: [],
@@ -123,6 +126,8 @@ export function loadVoicePrefs(): VoicePrefs {
     const stored = JSON.parse(localStorage.getItem(PREFS_KEY) || "{}") as Partial<VoicePrefs>;
     const prefs = { ...DEFAULT_VOICE_PREFS, ...stored };
     if (!Array.isArray(prefs.hotkeys)) prefs.hotkeys = [];
+    // "No sounds" was once a pack; it is now its own switch.
+    if (prefs.soundPack === "off") Object.assign(prefs, { soundPack: "tones", soundsEnabled: false });
     if (!Array.isArray(prefs.soundsOff)) prefs.soundsOff = [];
     if (!Array.isArray(prefs.mutedUsers)) prefs.mutedUsers = [];
     if (!prefs.userVolume || typeof prefs.userVolume !== "object") prefs.userVolume = {};

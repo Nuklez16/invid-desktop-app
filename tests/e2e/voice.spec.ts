@@ -60,6 +60,8 @@ test.use({
   ignoreHTTPSErrors: true,
   launchOptions: {
     executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    // Headless Chromium hides scrollbars; these screens should show them as the app does.
+    ignoreDefaultArgs: ["--hide-scrollbars"],
     // A beeping microphone and a screen to share, granted without a prompt.
     args: ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream", "--auto-select-desktop-capture-source=Entire screen"],
   },
@@ -518,6 +520,22 @@ test("voice settings: push to talk, hotkeys, the microphone test, sound packs an
   await shot(anaPage, "30-voice-settings-sounds");
   await settings.getByRole("button", { name: "Remove Tournament pack" }).click();
   await expect(settings.getByLabel("Sound pack", { exact: true })).toHaveValue("tones");
+  // The Sounds section is longer than the dialog, and scrolls.
+  expect(await settings.getByRole("tabpanel").evaluate((panel) => panel.scrollHeight > panel.clientHeight && getComputedStyle(panel).overflowY === "auto")).toBe(true);
+  // Every event can be switched off at once, or all sounds with one switch.
+  // A few events are quiet by default, so the button starts by switching them all on.
+  await settings.getByRole("button", { name: "Switch all on" }).click();
+  await expect(settings.getByRole("switch", { name: /Push-to-talk pressed/ })).toBeChecked();
+  await settings.getByRole("button", { name: "Switch all off" }).click();
+  await expect(settings.getByRole("switch", { name: /Microphone muted/ })).not.toBeChecked();
+  await expect(settings.getByRole("switch", { name: /Push-to-talk pressed/ })).not.toBeChecked();
+  await settings.getByText("Play sounds", { exact: true }).click();
+  await expect(settings.getByRole("switch", { name: /Play sounds/ })).not.toBeChecked();
+  await expect(settings.getByLabel("Sound pack", { exact: true })).toBeDisabled();
+  await expect(settings.getByRole("switch", { name: /Microphone muted/ })).toBeDisabled();
+  await settings.getByRole("tabpanel").evaluate((panel) => { panel.scrollTop = 0; });
+  await shot(anaPage, "33-voice-settings-sounds-off");
+  await settings.getByText("Play sounds", { exact: true }).click();
   await settings.getByLabel("Sound pack", { exact: true }).selectOption({ label: "Spoken (system voice)" });
   await settings.getByRole("tab", { name: "Playback" }).click();
   await settings.getByLabel(/^Voice volume/).fill("0.5");
