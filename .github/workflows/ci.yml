@@ -1,0 +1,75 @@
+name: CI
+
+# Checks a pull request without building the installer. The frontend is built
+# and browser-tested on every change. The native side is only compiled when it
+# changed, and only type-checked: the installer build stays in
+# windows-release.yml.
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      native: ${{ steps.changes.outputs.native }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+      - name: See whether the native side changed
+        id: changes
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          if git diff --quiet "origin/$BASE...HEAD" -- src-tauri setup/src-tauri .github/workflows/ci.yml; then
+            echo "native=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "native=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      # Type-checks and builds both frontends, then runs the browser suite.
+      # tests/e2e/voice.spec.ts skips itself: it needs a voice server checkout.
+      - run: npm run test:e2e
+
+  native:
+    needs: frontend
+    if: needs.frontend.outputs.native == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Install Rust target
+        run: |
+          rustup update stable --no-self-update
+          rustup override set stable
+          rustup target add x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          key: ci-x86_64-pc-windows-msvc
+      # Tauri embeds the built frontend at compile time; a check only needs the
+      # folder to be there.
+      - name: Stand in for the built frontend
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Set-Content dist/index.html '<!doctype html>'
+      - name: Type-check and test the app crate
+        working-directory: src-tauri
+        run: |
+          cargo check --locked --target x86_64-pc-windows-msvc
+          cargo test --locked --target x86_64-pc-windows-msvc
