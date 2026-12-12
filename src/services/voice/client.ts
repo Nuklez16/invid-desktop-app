@@ -1,0 +1,573 @@
+// The app's connection to one self-hosted voice server: the handshake, live
+// state over the WebSocket, text, admin requests, and the channel's media.
+// Screens read `state` through `useVoice` and call the methods here.
+
+import { useEffect, useState } from "preact/hooks";
+import type { Session } from "../api/auth";
+import { addressOf, saveBookmark, type Bookmark } from "./bookmarks";
+import { Media, type MediaStatus, type ScreenShare } from "./media";
+import { openTunnel, type Tunnel } from "./tunnel";
+import {
+  PasswordNeeded,
+  PROTOCOL,
+  VoiceError,
+  type Channel,
+  type Me,
+  type Member,
+  type ServerInfo,
+  type TextMessage,
+  type VoiceService,
+} from "./types";
+
+const REQUEST_TIMEOUT_MS = 10_000;
+const RETRY_MS = [2_000, 5_000, 10_000, 30_000];
+
+export interface ChannelText {
+  messages: TextMessage[];
+  hasMore: boolean;
+  loaded: boolean;
+  loading: boolean;
+}
+
+export interface VoiceState {
+  phase: "idle" | "connecting" | "connected" | "reconnecting";
+  /** The server being connected to or connected. */
+  address?: { host: string; port: number };
+  server?: { id: string; name: string; version: string };
+  me?: Me;
+  channels: Channel[];
+  members: Member[];
+  /** Whether the server's voice service is up. Text works without it. */
+  service: VoiceService;
+  /** The channel this person sits in. */
+  channelId: string | null;
+  media: MediaStatus;
+  mediaError: string;
+  muted: boolean;
+  deafened: boolean;
+  speaking: number[];
+  shares: ScreenShare[];
+  sharing: boolean;
+  text: Record<string, ChannelText>;
+  /** Unread text messages by channel, for channels not on screen. */
+  unread: Record<string, number>;
+  /** Why the connection ended (kicked, banned, server closed), until dismissed. */
+  notice: string;
+  messageLimit: number;
+}
+
+const IDLE: VoiceState = {
+  phase: "idle",
+  channels: [],
+  members: [],
+  service: "stopped",
+  channelId: null,
+  media: "off",
+  mediaError: "",
+  muted: false,
+  deafened: false,
+  speaking: [],
+  shares: [],
+  sharing: false,
+  text: {},
+  unread: {},
+  notice: "",
+  messageLimit: 2000,
+};
+
+const EMPTY_TEXT: ChannelText = { messages: [], hasMore: false, loaded: false, loading: false };
+
+type Frame = Record<string, unknown>;
+
+async function call<T>(url: string, body?: object): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: body ? "POST" : "GET",
+      headers: body ? { "Content-Type": "application/json" } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      credentials: "omit",
+    });
+  } catch {
+    throw new VoiceError("unreachable", "Could not reach that server.");
+  }
+  const data = await response.json().catch(() => undefined);
+  if (!response.ok || !data) {
+    throw new VoiceError(data?.error ?? "server_error", data?.message ?? `The server returned an error (${response.status}).`);
+  }
+  return data as T;
+}
+
+export class VoiceClient {
+  state: VoiceState = IDLE;
+  private readonly listeners = new Set<() => void>();
+  private readonly media: Media;
+  private tunnel?: Tunnel;
+  private socket?: WebSocket;
+  private readonly pending = new Map<number, { resolve: (value: Frame) => void; reject: (error: Error) => void; timer: number }>();
+  private nextId = 1;
+  /** What to reconnect to. The password is kept only while connected. */
+  private target?: { bookmark: Bookmark; password?: string };
+  private retryTimer?: number;
+  private retries = 0;
+  /** The channel whose text is on screen, so new messages there are read. */
+  private viewing: string | null = null;
+  /** Called with a short notice the shell shows as a toast. */
+  onNotice: (title: string, message: string) => void = () => undefined;
+
+  constructor(private readonly session: Session) {
+    this.media = new Media({
+      status: (media, detail) => this.set({ media, mediaError: media === "failed" ? detail ?? "" : "" }),
+      speaking: (speaking) => this.set({ speaking }),
+      shares: (shares) => this.set({ shares }),
+      sharing: (sharing) => this.set({ sharing }),
+      micUnavailable: (reason) => {
+        this.set({ muted: true });
+        this.report();
+        this.onNotice("Microphone unavailable", reason);
+      },
+    });
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => void this.listeners.delete(listener);
+  }
+
+  private set(change: Partial<VoiceState>): void {
+    this.state = { ...this.state, ...change };
+    for (const listener of this.listeners) listener();
+  }
+
+  get connected(): boolean {
+    return this.state.phase === "connected";
+  }
+
+  can(action: string): boolean {
+    const held = this.state.me?.permissions ?? [];
+    return held.includes("*") || held.includes(action);
+  }
+
+  // Connecting
+
+  /**
+   * Connects to a server. Rejects with TrustNeeded when its certificate has
+   * to be confirmed (connect again with the fingerprint as `pin`) and with
+   * PasswordNeeded when it wants a password.
+   */
+  async connect(bookmark: Bookmark, password?: string): Promise<void> {
+    await this.disconnect();
+    this.set({ ...IDLE, phase: "connecting", address: { host: bookmark.host, port: bookmark.port } });
+    try {
+      await this.handshake(bookmark, password);
+    } catch (failure) {
+      this.teardown();
+      this.set(IDLE);
+      throw failure;
+    }
+  }
+
+  private async handshake(bookmark: Bookmark, password?: string): Promise<void> {
+    const tunnel = (this.tunnel = await openTunnel(bookmark.host, bookmark.port, bookmark.pin));
+    const info = await call<ServerInfo>(`${tunnel.http}/api/info`);
+    if (info.protocol !== PROTOCOL) {
+      throw new VoiceError("protocol", info.protocol > PROTOCOL
+        ? "This server needs a newer version of Invid Desktop."
+        : "This server runs an older version that this app can no longer connect to.");
+    }
+    if (info.passwordRequired && !password) throw new PasswordNeeded(false);
+
+    const { pass } = await this.session.request<{ pass: string }>("/voice/pass", { body: { serverId: info.serverId } });
+    let token: string;
+    try {
+      ({ token } = await call<{ token: string }>(`${tunnel.http}/api/session`, { pass, password }));
+    } catch (failure) {
+      if (failure instanceof VoiceError && (failure.code === "wrong_password" || failure.code === "password_required")) {
+        throw new PasswordNeeded(failure.code === "wrong_password");
+      }
+      throw failure;
+    }
+
+    const hello = await this.open(`${tunnel.ws}/api/ws?token=${encodeURIComponent(token)}`);
+    const saved: Bookmark = { host: bookmark.host, port: bookmark.port, name: info.name, pin: tunnel.pin };
+    saveBookmark(saved);
+    this.target = { bookmark: saved, password };
+    this.retries = 0;
+    const limits = hello.limits as { message?: number } | undefined;
+    this.set({
+      phase: "connected",
+      server: hello.server as VoiceState["server"],
+      me: hello.me as Me,
+      channels: hello.channels as Channel[],
+      members: hello.members as Member[],
+      service: hello.voice as VoiceService,
+      messageLimit: limits?.message ?? IDLE.messageLimit,
+      notice: "",
+    });
+  }
+
+  /** Opens the live connection and resolves with the server's `hello`. */
+  private open(url: string): Promise<Frame> {
+    return new Promise((resolve, reject) => {
+      const socket = new WebSocket(url);
+      this.socket = socket;
+      let greeted = false;
+      const timer = window.setTimeout(() => {
+        if (!greeted) socket.close();
+      }, REQUEST_TIMEOUT_MS);
+      socket.onmessage = (event) => {
+        let frame: Frame;
+        try {
+          frame = JSON.parse(String(event.data)) as Frame;
+        } catch {
+          return;
+        }
+        if (!greeted && frame.event === "hello") {
+          greeted = true;
+          clearTimeout(timer);
+          resolve(frame);
+        } else if (greeted && this.socket === socket) {
+          this.receive(frame);
+        }
+      };
+      socket.onclose = () => {
+        clearTimeout(timer);
+        if (!greeted) reject(new VoiceError("unreachable", "The server closed the connection."));
+        else if (this.socket === socket) this.lost();
+      };
+    });
+  }
+
+  /** Ends the connection for good and forgets the server. */
+  async disconnect(): Promise<void> {
+    this.target = undefined;
+    clearTimeout(this.retryTimer);
+    this.teardown();
+    await this.media.leave();
+    if (this.state.phase !== "idle") this.set({ ...IDLE, notice: this.state.notice });
+  }
+
+  private teardown(): void {
+    const socket = this.socket;
+    this.socket = undefined;
+    socket?.close();
+    for (const { reject, timer } of this.pending.values()) {
+      clearTimeout(timer);
+      reject(new VoiceError("disconnected", "The connection to the server was lost."));
+    }
+    this.pending.clear();
+    this.tunnel?.close();
+    this.tunnel = undefined;
+  }
+
+  /** The connection dropped without anyone asking: keep trying to return. */
+  private lost(): void {
+    const target = this.target;
+    const channelId = this.state.channelId;
+    this.teardown();
+    void this.media.leave();
+    if (!target) return;
+    this.set({ phase: "reconnecting", channelId: null, speaking: [], members: [] });
+    const delay = RETRY_MS[Math.min(this.retries, RETRY_MS.length - 1)];
+    this.retries += 1;
+    this.retryTimer = window.setTimeout(() => {
+      this.handshake(target.bookmark, target.password).then(
+        () => (channelId ? this.join(channelId).catch(() => undefined) : undefined),
+        (failure) => {
+          this.teardown();
+          // A refusal will not change by asking again; anything else might.
+          if (failure instanceof VoiceError && failure.code !== "unreachable" && failure.code !== "server_error" && failure.code !== "full") {
+            this.end(failure.message);
+          } else if (this.target === target) {
+            this.lost();
+          }
+        },
+      );
+    }, delay);
+  }
+
+  /** The server ended the connection on purpose. */
+  private end(notice: string): void {
+    this.target = undefined;
+    clearTimeout(this.retryTimer);
+    this.teardown();
+    void this.media.leave();
+    this.set({ ...IDLE, notice });
+  }
+
+  // Requests and events
+
+  private request<T extends Frame = Frame>(op: string, data: Frame = {}): Promise<T> {
+    const socket = this.socket;
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new VoiceError("disconnected", "You are not connected to the server."));
+    }
+    const id = this.nextId++;
+    return new Promise<T>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        this.pending.delete(id);
+        reject(new VoiceError("timeout", "The server did not answer in time."));
+      }, REQUEST_TIMEOUT_MS);
+      this.pending.set(id, { resolve: resolve as (value: Frame) => void, reject, timer });
+      socket.send(JSON.stringify({ id, op, ...data }));
+    });
+  }
+
+  private receive(frame: Frame): void {
+    if (typeof frame.re === "number") {
+      const waiting = this.pending.get(frame.re);
+      if (!waiting) return;
+      this.pending.delete(frame.re);
+      clearTimeout(waiting.timer);
+      if (frame.ok) waiting.resolve(frame);
+      else waiting.reject(new VoiceError(String(frame.error ?? "server_error"), String(frame.message ?? "The server refused that.")));
+      return;
+    }
+    const reason = typeof frame.reason === "string" ? frame.reason : "";
+    switch (frame.event) {
+      case "channels": {
+        const channels = frame.channels as Channel[];
+        const known = new Set(channels.map((channel) => channel.id));
+        const keep = <T,>(record: Record<string, T>) => Object.fromEntries(Object.entries(record).filter(([id]) => known.has(id)));
+        this.set({ channels, text: keep(this.state.text), unread: keep(this.state.unread) });
+        break;
+      }
+      case "presence": {
+        const members = frame.members as Member[];
+        const mine = members.find((member) => member.id === this.state.me?.id);
+        this.set({ members, channelId: mine?.channelId ?? null });
+        break;
+      }
+      case "me": {
+        const me = frame.me as Me;
+        this.set({ me });
+        void this.media.setMayTalk(!me.serverMuted);
+        break;
+      }
+      case "message":
+        this.addMessage(frame.message as TextMessage);
+        break;
+      case "message.updated": {
+        const message = frame.message as TextMessage;
+        this.patchText(message.channelId, (text) => ({
+          ...text,
+          messages: text.messages.map((item) => (item.id === message.id ? message : item)),
+        }));
+        break;
+      }
+      case "moved": {
+        const channelId = typeof frame.channelId === "string" ? frame.channelId : null;
+        if (reason) this.onNotice(channelId ? "You were moved" : "You were removed from the channel", reason);
+        if (channelId && typeof frame.token === "string") void this.startMedia(channelId, frame.token);
+        else {
+          this.set({ channelId: null });
+          void this.media.leave();
+        }
+        break;
+      }
+      case "voice": {
+        const service = frame.voice as VoiceService;
+        const was = this.state.service;
+        this.set({ service });
+        if (service !== "running") {
+          this.set({ channelId: null });
+          void this.media.leave();
+          if (was === "running") this.onNotice("Voice is offline", "This server's voice service stopped. Text chat still works.");
+        }
+        break;
+      }
+      case "server":
+        this.set({ server: frame.server as VoiceState["server"] });
+        break;
+      case "kicked":
+        this.end(reason ? `You were kicked: ${reason}` : "You were kicked from the server.");
+        break;
+      case "banned":
+        this.end(reason ? `You were banned: ${reason}` : "You were banned from the server.");
+        break;
+      case "replaced":
+        this.end("You connected to this server from somewhere else.");
+        break;
+      default:
+        break;
+    }
+  }
+
+  // Voice
+
+  private async startMedia(channelId: string, token: string): Promise<void> {
+    const tunnel = this.tunnel;
+    const channel = this.state.channels.find((item) => item.id === channelId);
+    if (!tunnel || !channel) return;
+    this.set({ channelId });
+    await this.media.join({
+      url: tunnel.ws,
+      token,
+      bitrate: channel.bitrate,
+      muted: this.state.muted,
+      deafened: this.state.deafened,
+      mayTalk: !this.state.me?.serverMuted,
+    });
+  }
+
+  async join(channelId: string): Promise<void> {
+    if (channelId === this.state.channelId && this.state.media !== "failed" && this.state.media !== "off") return;
+    const { token } = await this.request<{ token: string }>("channel.join", { channelId });
+    await this.startMedia(channelId, token);
+  }
+
+  async leave(): Promise<void> {
+    this.set({ channelId: null });
+    await Promise.all([this.media.leave(), this.request("channel.leave").catch(() => undefined)]);
+  }
+
+  /** Tells the server what to show beside this person's name. */
+  private report(): void {
+    void this.request("voice.state", { muted: this.state.muted, deafened: this.state.deafened }).catch(() => undefined);
+  }
+
+  setMuted(muted: boolean): void {
+    // Unmuting while deafened would talk into a channel you cannot hear.
+    const deafened = muted ? this.state.deafened : false;
+    this.set({ muted, deafened });
+    void this.media.setDeafened(deafened).then(() => this.media.setMuted(muted));
+    this.report();
+  }
+
+  setDeafened(deafened: boolean): void {
+    this.set({ deafened });
+    void this.media.setDeafened(deafened);
+    this.report();
+  }
+
+  async setSharing(on: boolean): Promise<void> {
+    await this.media.setSharing(on);
+  }
+
+  useDevice(kind: "audioinput" | "audiooutput", deviceId: string): void {
+    void this.media.useDevice(kind, deviceId);
+  }
+
+  // Text
+
+  private patchText(channelId: string, change: (text: ChannelText) => ChannelText): void {
+    const current = this.state.text[channelId] ?? EMPTY_TEXT;
+    this.set({ text: { ...this.state.text, [channelId]: change(current) } });
+  }
+
+  private addMessage(message: TextMessage): void {
+    const current = this.state.text[message.channelId];
+    // History not loaded yet will include this message when it is.
+    if (current?.loaded && !current.messages.some((item) => item.id === message.id)) {
+      this.patchText(message.channelId, (text) => ({ ...text, messages: [...text.messages, message] }));
+    }
+    const seen = this.viewing === message.channelId && document.hasFocus();
+    if (!seen && message.author.id !== this.state.me?.id) {
+      this.set({ unread: { ...this.state.unread, [message.channelId]: (this.state.unread[message.channelId] ?? 0) + 1 } });
+    }
+  }
+
+  /** Marks a channel's text as on screen (or nothing, with null). */
+  view(channelId: string | null): void {
+    this.viewing = channelId;
+    if (channelId && this.state.unread[channelId]) {
+      const { [channelId]: _read, ...unread } = this.state.unread;
+      this.set({ unread });
+    }
+  }
+
+  /** Loads the newest page of a channel's text, or an earlier one. */
+  async loadText(channelId: string, earlier = false): Promise<void> {
+    const current = this.state.text[channelId] ?? EMPTY_TEXT;
+    if (current.loading || (current.loaded && !earlier) || (earlier && !current.hasMore)) return;
+    this.patchText(channelId, (text) => ({ ...text, loading: true }));
+    try {
+      const before = earlier ? current.messages[0]?.id : undefined;
+      const page = await this.request<{ messages: TextMessage[]; hasMore: boolean }>("text.history", { channelId, before });
+      this.patchText(channelId, (text) => {
+        const known = new Set(page.messages.map((message) => message.id));
+        return {
+          messages: [...page.messages, ...text.messages.filter((message) => !known.has(message.id))].sort((a, b) => a.id - b.id),
+          hasMore: page.hasMore,
+          loaded: true,
+          loading: false,
+        };
+      });
+    } catch (failure) {
+      this.patchText(channelId, (text) => ({ ...text, loading: false }));
+      throw failure;
+    }
+  }
+
+  async sendText(channelId: string, body: string): Promise<void> {
+    const { message } = await this.request<{ message: TextMessage }>("text.send", { channelId, body });
+    this.addMessage(message);
+  }
+
+  editText(messageId: number, body: string): Promise<unknown> {
+    return this.request("text.edit", { messageId, body });
+  }
+
+  deleteText(messageId: number): Promise<unknown> {
+    return this.request("text.delete", { messageId });
+  }
+
+  // Admin and roles. The server checks every one of these.
+
+  redeemKey(key: string): Promise<unknown> {
+    return this.request("key.redeem", { key });
+  }
+
+  createChannel(name: string): Promise<{ channel: Channel }> {
+    return this.request("channel.create", { name });
+  }
+
+  updateChannel(channelId: string, change: Partial<Pick<Channel, "name" | "topic" | "bitrate" | "screenshare">> & { isDefault?: true }): Promise<unknown> {
+    return this.request("channel.update", { channelId, ...change });
+  }
+
+  deleteChannel(channelId: string): Promise<unknown> {
+    return this.request("channel.delete", { channelId });
+  }
+
+  reorderChannels(ids: string[]): Promise<unknown> {
+    return this.request("channel.reorder", { ids });
+  }
+
+  kick(userId: number, reason: string): Promise<unknown> {
+    return this.request("member.kick", { userId, reason });
+  }
+
+  ban(userId: number, reason: string): Promise<unknown> {
+    return this.request("member.ban", { userId, reason });
+  }
+
+  move(userId: number, channelId: string | null): Promise<unknown> {
+    return this.request("member.move", { userId, channelId });
+  }
+
+  serverMute(userId: number, muted: boolean): Promise<unknown> {
+    return this.request("member.mute", { userId, muted });
+  }
+
+  setAdmin(userId: number, admin: boolean): Promise<unknown> {
+    return this.request("member.admin", { userId, admin });
+  }
+
+  dismissNotice(): void {
+    this.set({ notice: "" });
+  }
+}
+
+/** The client's state, re-rendering the component when it changes. */
+export function useVoice(client: VoiceClient): VoiceState {
+  const [state, setState] = useState(client.state);
+  useEffect(() => {
+    setState(client.state);
+    return client.subscribe(() => setState(client.state));
+  }, [client]);
+  return state;
+}
+
+export const serverLabel = (state: VoiceState) => state.server?.name ?? (state.address ? addressOf(state.address) : "Voice server");

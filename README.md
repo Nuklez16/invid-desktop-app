@@ -1,6 +1,6 @@
 # Invid Desktop
 
-Desktop messaging client for Invid.au, using Tauri 2, Rust, Preact, TypeScript and Vite. It covers sign-in with two-factor authentication, the direct-message inbox (conversations, replies, reactions, groups), friends and notifications. See the [architecture guide](docs/architecture.md) and the [frontend and design system docs](docs/frontend/README.md).
+Desktop messaging client for Invid.au, using Tauri 2, Rust, Preact, TypeScript and Vite. It covers sign-in with two-factor authentication, the direct-message inbox (conversations, replies, reactions, groups), friends and notifications, and connects to self-hosted voice servers (channels, voice, text and screen sharing) under Connections. See the [architecture guide](docs/architecture.md) and the [frontend and design system docs](docs/frontend/README.md).
 
 ## Local development
 

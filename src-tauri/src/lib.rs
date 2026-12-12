@@ -1,3 +1,5 @@
+mod tunnel;
+
 use std::process::Command;
 
 use tauri::image::Image;
@@ -89,6 +91,32 @@ fn tray_menu(app: AppHandle, action: String) {
         "quit" => request_quit(app),
         _ => {}
     }
+}
+
+/// Opens a loopback tunnel to a self-hosted voice server and returns its
+/// port. `pin` is the certificate fingerprint the person accepted earlier for
+/// a server with a self-signed certificate. See tunnel.rs.
+#[tauri::command]
+async fn voice_tunnel_open(
+    tunnels: tauri::State<'_, tunnel::Tunnels>,
+    host: String,
+    port: u16,
+    pin: Option<String>,
+) -> Result<tunnel::Opened, tunnel::Failure> {
+    // A host name or IP address only: no scheme, path, port or user part.
+    let plain = !host.is_empty()
+        && host.len() <= 253
+        && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'));
+    if !plain {
+        return Err(tunnel::Failure::Unreachable { message: "That address is not valid.".into() });
+    }
+    let pin = pin.filter(|text| !text.is_empty());
+    tunnels.open(&host, port, pin.as_deref()).await
+}
+
+#[tauri::command]
+fn voice_tunnel_close(tunnels: tauri::State<'_, tunnel::Tunnels>, port: u16) {
+    tunnels.close(port);
 }
 
 /// Opens a page of invid.au in the user's browser. The WebView only supplies
@@ -215,7 +243,17 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec![HIDDEN_ARG]),
         ))
-        .invoke_handler(tauri::generate_handler![open_site, set_unread, quit_app, request_quit, system_idle_ms, tray_menu])
+        .manage(tunnel::Tunnels::default())
+        .invoke_handler(tauri::generate_handler![
+            open_site,
+            set_unread,
+            quit_app,
+            request_quit,
+            system_idle_ms,
+            tray_menu,
+            voice_tunnel_open,
+            voice_tunnel_close
+        ])
         .setup(|app| {
             let tray = TrayIconBuilder::with_id(TRAY_ID)
                 .icon(tray_icon(false))

@@ -17,8 +17,20 @@ The reference checkout is `/srv/invid/app/current`. The desktop app talks only t
 | Notifications and unread badges | `notifications`, `notifications/:id/open`, `notifications/read-all`, `unread-summary` | `controllers/mobile/mobileNotificationController.js` |
 | Profile pictures | `/uploads/avatars/…` (site root, public) | `middlewares/avatarUploads.js` |
 | Presence | `presence/heartbeat`, `presence/offline` | `controllers/mobileAppController.js` |
+| Voice pass for a self-hosted voice server | `voice/pass` | `controllers/mobile/voice/mobileVoicePassController.js`, `services/voice/voicePassService.js` |
 
 The app polls: the open conversation every 5 seconds, the conversation list every 15, the unread summary every 20 and friends every 60. The site's Socket.IO server refuses a handshake from a WebView origin (`config/socket.js` `allowRequest`), so live events and typing indicators need either that origin allowed on the server or a native socket client here.
+
+## Voice servers
+
+Under **Connections** the app connects to self-hosted voice servers: the `invid-voice-server` package (its own repository, reference checkout `/srv/invid-voice-server`), which keeps channels, text history, roles and bans and runs LiveKit for media. Its `docs/protocol.md` is the contract between the two. Invid.au's only part is the voice pass.
+
+1. The native side opens a loopback tunnel to the server and checks its certificate ([ADR 0002](adr/0002-voice-servers-through-a-loopback-tunnel.md)).
+2. The page reads `/api/info`, asks Invid.au for a voice pass addressed to that server ([ADR 0003](adr/0003-voice-identity-by-a-signed-pass.md)) and trades it for a session.
+3. A WebSocket carries live state (channels, who is where, text, admin actions). Joining a channel returns a LiveKit token, and `livekit-client` connects its signalling through the same tunnel.
+4. Voice and screen shares flow directly between the WebView and the server over WebRTC (UDP 7882, or TCP 7881).
+
+The server decides everything about permissions; the app only hides what a person cannot do. Voice is Opus at the channel's bitrate. Screen shares are captured and sent at no more than 1920x1080 and 30 frames a second, a cap the app applies (`SCREEN_SHARE` in `src/services/voice/media.ts`).
 
 ## Top-level layout
 
@@ -34,6 +46,7 @@ src/
   components/                UI shared across features and the setup window
   features/                  Sign-in, messages and friends screens
   services/api/              HTTP transport, session and endpoint contracts
+  services/voice/            Voice server connection, media (LiveKit), saved servers
   styles/                    Design tokens, fonts and stylesheets
   setup/                     Invid.au Setup window (first installs on Windows)
 src-tauri/
@@ -42,6 +55,7 @@ src-tauri/
   capabilities/              Window permissions and the HTTP allow-list
   icons/                     Native app and installer icons
   src/lib.rs                 Tauri setup, tray icon and native commands
+  src/tunnel.rs              Loopback TLS tunnel to voice servers, certificate pinning
 setup/
   index.html, vite.config.ts Second Vite entry for the setup window, built to dist-setup/
   src-tauri/                 Setup's native crate: embeds and runs the NSIS installer
@@ -51,6 +65,7 @@ tests/e2e/                   Browser workflows against a mocked Invid API, and t
 ## Native boundary
 
 - **HTTP:** requests go through Tauri's Rust HTTP plugin. `src-tauri/capabilities/default.json` lists every allowed `https://invid.au/mobile/…` path; add an endpoint there only after checking its server contract.
+- **Voice tunnel:** `voice_tunnel_open` and `voice_tunnel_close` run `src-tauri/src/tunnel.rs`. The content security policy allows `http://127.0.0.1:*` and `ws://127.0.0.1:*` for it, and `mediastream:` for playback. The tunnel accepts a host name or IP only and forwards to that one server.
 - **Window:** the window has no system frame. The title bar is the drag region and draws the minimise, maximise and close controls, which need the `core:window` permissions in the same capability.
 - **Presence:** presence follows the person at the computer, never the window, so it is the same with the window open, minimised or in the tray (see `GLOSSARY.md` and `docs/adr/0001-idle-through-the-heartbeat.md`). `src/app/presence.ts` sends `presence/heartbeat` every 60 seconds with `active`, true when there was keyboard or mouse input anywhere on the computer since about the last heartbeat. `system_idle_ms` reads that from Windows (`GetLastInputInfo`); where the system gives no answer the window goes by its own input. The server keeps the person online on every heartbeat and turns them idle once its idle period passes without an active one, so that period is never set in the app. The app checks every 5 seconds and sends a heartbeat at once when the person comes back. Quit, from the tray or the account menu, goes through `request_quit`: the main window calls `presence/offline`, then exits, and the app exits anyway after 3 seconds. A crash or a sleeping computer is noticed by the server when the heartbeats stop, within two minutes.
 - **Tray and notifications:** closing the window hides it to the system tray so messages keep arriving; a left click on the tray icon reopens it. A right click opens the tray menu: Open, Mute notifications, Start with Windows, Check for updates and Quit. It is a second, frameless window (`tray-menu.html`, `src/tray/`) drawn with the app's tokens, because a native tray menu follows the system theme; `show_tray_menu` places it at the pointer inside the screen's work area and it hides when it loses focus. Its settings live in local storage, which it shares with the main window (`onPrefsChanged`), and "Check for updates" emits `check-updates` to the main window. Linux tray hosts report no clicks, so there the tray keeps a native Open and Quit menu. Starting the app again brings the running window forward (`tauri-plugin-single-instance`). `set_unread` puts a red dot on the tray icon and a count badge (1 to 9, then 9+) on the Windows taskbar button. When the unread count rises, `src/app/notify.ts` looks up the conversation behind it and, unless it is muted, plays the sound and, while the window is not in front, shows a desktop notification and flashes the taskbar button. Tray and badge pixels are raw 32x32 RGBA files under `src-tauri/icons/`.

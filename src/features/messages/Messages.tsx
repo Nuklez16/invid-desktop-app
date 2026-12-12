@@ -19,7 +19,10 @@ import {
   type ThreadState,
 } from "../../services/api/messages";
 import { listFriendRequests, listFriends, type FriendRequest } from "../../services/api/social";
+import type { VoiceClient } from "../../services/voice/client";
 import { Friends } from "../friends/Friends";
+import { VoiceBar } from "../voice/VoiceBar";
+import { VoiceView } from "../voice/VoiceView";
 import { Compose } from "./Compose";
 import { ThreadView } from "./Thread";
 
@@ -40,6 +43,7 @@ const EMPTY = {
 type View =
   | { kind: "messages" }
   | { kind: "friends" }
+  | { kind: "voice" }
   | { kind: "compose"; to: Person[]; addTo?: Thread };
 
 interface Props {
@@ -47,6 +51,9 @@ interface Props {
   hidden: boolean;
   /** Bumped when the brand or the inbox button in the title bar is pressed. */
   home: number;
+  /** The voice server connection, and a counter bumped to show the server. */
+  voice: VoiceClient;
+  voiceOpen: number;
   prefs: Prefs;
   onPrefs: (prefs: Prefs) => void;
   onReady: () => void;
@@ -54,7 +61,7 @@ interface Props {
   onSignOut: () => void;
 }
 
-export function Messages({ session, hidden, home, prefs, onPrefs, onReady, onUnreadChanged, onSignOut }: Props) {
+export function Messages({ session, hidden, home, voice, voiceOpen, prefs, onPrefs, onReady, onUnreadChanged, onSignOut }: Props) {
   const me = session.user;
   const [view, setView] = useState<View>({ kind: "messages" });
   const [filter, setFilter] = useState<Filter>("all");
@@ -149,6 +156,10 @@ export function Messages({ session, hidden, home, prefs, onPrefs, onReady, onUnr
     setFilter("all");
     setSearch("");
   }, [home]);
+
+  useEffect(() => {
+    if (voiceOpen) setView({ kind: "voice" });
+  }, [voiceOpen]);
 
   function changed() {
     void loadList();
@@ -380,6 +391,7 @@ export function Messages({ session, hidden, home, prefs, onPrefs, onReady, onUnr
           )}
         </div>
 
+        <VoiceBar voice={voice} onOpen={() => setView({ kind: "voice" })} />
         <div class="sidebar__account" data-popover>
           <button type="button" class={`account${accountMenu ? " is-open" : ""}`} aria-label="Account menu" aria-expanded={accountMenu} onClick={() => setAccountMenu(!accountMenu)}>
             <Avatar name={me.username} src={myAvatar} size={32} round presence="online" />
@@ -418,6 +430,7 @@ export function Messages({ session, hidden, home, prefs, onPrefs, onReady, onUnr
         </div>
       </aside>
 
+      {view.kind === "voice" && <VoiceView voice={voice} />}
       {view.kind === "friends" && (
         <Friends
           session={session}
