@@ -92,7 +92,11 @@ export function msgAad(channelId: string, epoch: number, authorUserId: number, d
   return utf8('invid-e2ee-msg-v1\0' + channelId + '\0' + epoch + '\0' + authorUserId + '\0' + device);
 }
 
-/** `attachments` must be passed exactly as it appears in the plaintext JSON (same key order). */
+/**
+ * `attachments` (and `mentions`) must be passed exactly as they appear in the plaintext JSON
+ * (same key order). Plaintext v1 has no `mentions` and signs `[body, attachments, sentAt]`;
+ * v2 signs `[body, attachments, sentAt, mentions]`.
+ */
 export async function msgSigInput(
   channelId: string,
   epoch: number,
@@ -101,8 +105,10 @@ export async function msgSigInput(
   body: string,
   attachments: unknown[],
   sentAt: number,
+  mentions?: unknown,
 ): Promise<Bytes> {
-  const digest = await sha256(utf8(JSON.stringify([body, attachments, sentAt])));
+  const signed = mentions === undefined ? [body, attachments, sentAt] : [body, attachments, sentAt, mentions];
+  const digest = await sha256(utf8(JSON.stringify(signed)));
   return concat(utf8('invid-e2ee-msg-sig-v1\0' + channelId + '\0' + epoch + '\0' + authorUserId + '\0' + uid + '\0'), digest);
 }
 

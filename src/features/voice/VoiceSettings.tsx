@@ -1,5 +1,6 @@
 // Voice settings, in the sections TeamSpeak's options have: Capture (the
-// microphone and when it transmits), Playback, Sounds (the sound pack) and
+// microphone and when it transmits), Playback, Sounds (the sound pack),
+// Notifications (the connected server's, and the mention sound) and
 // Hotkeys. Changes are saved as they are made and apply at once, in a
 // channel or out of one.
 
@@ -10,13 +11,17 @@ import { loadVoicePrefs, saveVoicePrefs, type Hotkey, type TransmitMode, type Vo
 import { useVoice, type VoiceClient } from "../../services/voice/client";
 import { HOTKEY_ACTIONS, isBareKey, keysLabel, keysOf } from "../../services/voice/hotkeys";
 import { decibels, rmsOf } from "../../services/voice/levels";
-import { BUILT_IN_PACKS, QUIET_BY_DEFAULT, customPacks, importPack, playSound, removePack, SOUND_EVENTS, soundOff, type CustomPack } from "../../services/voice/sounds";
+import {
+  loadServerNotifyPrefs, onServerNotifyPrefs, SERVER_NOTIFY_LEVELS, updateServerNotifyPrefs, type ServerNotifyLevel, type ServerNotifyPrefs,
+} from "../../services/voice/notifications";
+import { BUILT_IN_PACKS, QUIET_BY_DEFAULT, customPacks, importPack, playMentionSound, playSound, removePack, SOUND_EVENTS, soundOff, type CustomPack } from "../../services/voice/sounds";
 
-type Section = "capture" | "playback" | "sounds" | "hotkeys" | "away";
+type Section = "capture" | "playback" | "sounds" | "notifications" | "hotkeys" | "away";
 const SECTIONS: { id: Section; label: string; icon: string }[] = [
   { id: "capture", label: "Capture", icon: "mic" },
   { id: "playback", label: "Playback", icon: "volume_up" },
-  { id: "sounds", label: "Sounds", icon: "notifications" },
+  { id: "sounds", label: "Sounds", icon: "music_note" },
+  { id: "notifications", label: "Notifications", icon: "notifications" },
   { id: "hotkeys", label: "Hotkeys", icon: "keyboard" },
   { id: "away", label: "Away", icon: "schedule" },
 ];
@@ -73,6 +78,7 @@ export function VoiceSettings({ voice, onClose }: { voice: VoiceClient; onClose:
           {section === "capture" && <Capture {...shared} onHotkeys={() => setSection("hotkeys")} />}
           {section === "playback" && <Playback {...shared} />}
           {section === "sounds" && <Sounds {...shared} />}
+          {section === "notifications" && <Notifications {...shared} server={state.phase !== "idle" ? state.server : undefined} />}
           {section === "hotkeys" && <Hotkeys {...shared} failed={state.hotkeysFailed} connected={state.phase === "connected"} />}
           {section === "away" && <Away {...shared} />}
         </div>
@@ -387,6 +393,92 @@ function Sounds({ prefs, change }: SectionProps) {
           );
         })}
       </ul>
+    </>
+  );
+}
+
+const LEVEL_HINTS: Record<ServerNotifyLevel, string> = {
+  all: "A notification for every message in the channels you can see.",
+  mentions: "Only when someone mentions you, your role, @everyone or @here.",
+  nothing: "No notifications from this server.",
+};
+
+/**
+ * The connected server's notifications (services/voice/notifications.ts),
+ * kept apart from Invid.au's, and the voice mention sound. Channels are set
+ * from their context menu.
+ */
+function Notifications({ prefs, change, server }: SectionProps & { server?: { id: string; name: string } }) {
+  const serverId = server?.id;
+  const [notify, setNotify] = useState<ServerNotifyPrefs | null>(() => (serverId ? loadServerNotifyPrefs(serverId) : null));
+  useEffect(() => {
+    if (!serverId) return setNotify(null);
+    setNotify(loadServerNotifyPrefs(serverId));
+    return onServerNotifyPrefs((id, next) => { if (id === serverId) setNotify(next); });
+  }, [serverId]);
+  const update = (patch: Partial<Omit<ServerNotifyPrefs, "channels">>) => { if (serverId) updateServerNotifyPrefs(serverId, patch); };
+
+  return (
+    <>
+      {server && notify ? (
+        <>
+          <fieldset class="vsettings__group">
+            <legend>{server.name}</legend>
+            <div class="vmodes" role="radiogroup" aria-label={`Notifications for ${server.name}`}>
+              {SERVER_NOTIFY_LEVELS.map((level) => (
+                <label class={`vmode${notify.level === level.id ? " is-active" : ""}`} key={level.id}>
+                  <input type="radio" name="voice-notify-level" checked={notify.level === level.id} onChange={() => update({ level: level.id })} />
+                  <span><strong>{level.label}</strong><small>{LEVEL_HINTS[level.id]}</small></span>
+                </label>
+              ))}
+            </div>
+          </fieldset>
+          <Switch
+            checked={notify.suppressEveryone}
+            label="Suppress @everyone and @here"
+            hint="They no longer count as mentioning you."
+            onChange={(suppressEveryone) => update({ suppressEveryone })}
+          />
+          <Switch
+            checked={notify.suppressRoles}
+            label="Suppress role mentions"
+            hint="Mentions of your roles no longer count as mentioning you."
+            onChange={(suppressRoles) => update({ suppressRoles })}
+          />
+          <Switch
+            checked={notify.muted}
+            label="Mute this server"
+            hint="No notifications and no unread highlights. Channels can be set apart from their right-click menu."
+            onChange={(muted) => update({ muted })}
+          />
+        </>
+      ) : (
+        <p class="voice-form__hint">Connect to a server to change its notifications.</p>
+      )}
+      <p class="voice-form__hint">Voice server notifications are separate from Invid.au's messages. Mute notifications in the tray menu silences both.</p>
+
+      <Switch
+        checked={prefs.mentionSound}
+        label="Mention sound"
+        hint="Played when someone mentions you, whatever the sound pack."
+        onChange={(mentionSound) => change({ mentionSound })}
+      />
+      <div class="field">
+        <label for="voice-mention-volume">Mention sound volume</label>
+        <div class="vsettings__row">
+          <input
+            id="voice-mention-volume"
+            type="range"
+            min={0}
+            max={1}
+            step={0.05}
+            disabled={!prefs.mentionSound}
+            value={prefs.mentionVolume}
+            onInput={(event) => change({ mentionVolume: Number(event.currentTarget.value) })}
+          />
+          <button type="button" class="button button--sm" onClick={() => playMentionSound(true)}><Icon name="play_arrow" size={18} />Play</button>
+        </div>
+      </div>
     </>
   );
 }

@@ -29,6 +29,10 @@ export interface VoicePrefs {
   soundVolume: number;
   /** Sound events switched off. */
   soundsOff: string[];
+  /** The voice mention sound (sounds.ts `playMentionSound`), apart from the pack's event switches. */
+  mentionSound: boolean;
+  /** Its own volume, 0 to 1. */
+  mentionVolume: number;
   hotkeys: Hotkey[];
   /** Whether hotkeys work while another app has the focus. */
   globalHotkeys: boolean;
@@ -67,6 +71,8 @@ export const DEFAULT_VOICE_PREFS: VoicePrefs = {
   soundPack: "tones",
   soundVolume: 0.6,
   soundsOff: [],
+  mentionSound: true,
+  mentionVolume: 0.8,
   hotkeys: [],
   globalHotkeys: true,
   userVolume: {},
@@ -116,6 +122,7 @@ export function cleanVoicePrefs(stored: unknown): VoicePrefs {
   if (!["voice", "ptt", "continuous"].includes(prefs.transmit as string)) prefs.transmit = DEFAULT_VOICE_PREFS.transmit;
   prefs.outputVolume = Math.min(1, Math.max(0, prefs.outputVolume as number));
   prefs.soundVolume = Math.min(1, Math.max(0, prefs.soundVolume as number));
+  prefs.mentionVolume = Math.min(1, Math.max(0, prefs.mentionVolume as number));
   prefs.pttReleaseMs = Math.max(0, prefs.pttReleaseMs as number);
   prefs.autoAwayMinutes = Math.max(0, prefs.autoAwayMinutes as number);
   // A short-lived switch for sounds is now the "No sounds" pack.

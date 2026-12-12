@@ -4,7 +4,7 @@
 // phrases spoken by the system's voice); a person can also import a pack of
 // their own audio files, which is kept in the browser's database.
 
-import { loadVoicePrefs } from "./prefs";
+import { loadVoicePrefs } from "./prefs.ts";
 
 export interface SoundEvent {
   id: string;
@@ -35,6 +35,15 @@ export const SOUND_EVENTS: SoundEvent[] = [
   { id: "ptt_on", label: "Push-to-talk pressed", phrase: "", tones: [1175] },
   { id: "ptt_off", label: "Push-to-talk released", phrase: "", tones: [880] },
 ];
+
+/**
+ * The voice mention sound: someone mentioned you on a voice server
+ * (notifications.ts). Kept out of SOUND_EVENTS because it has its own switch
+ * and volume (`mentionSound`, `mentionVolume`) rather than the pack's; a
+ * custom pack may still carry it as `mention.wav` and the spoken pack says it.
+ * Separate from the Invid.au message sound.
+ */
+export const MENTION_SOUND: SoundEvent = { id: "mention", label: "You were mentioned", phrase: "You were mentioned", tones: [784, 1175, 1568] };
 
 /** Events that are quiet unless switched on: they would sound constantly. */
 export const QUIET_BY_DEFAULT = ["ptt_on", "ptt_off", "message"];
@@ -95,7 +104,7 @@ const PACK_MAX_BYTES = 20 * 1024 * 1024;
  * `mic_muted.wav` or `user_joined.mp3`. Files with other names are ignored.
  */
 export async function importPack(files: File[]): Promise<CustomPack> {
-  const known = new Set(SOUND_EVENTS.map((event) => event.id));
+  const known = new Set([...SOUND_EVENTS, MENTION_SOUND].map((event) => event.id));
   const found: Record<string, Blob> = {};
   let size = 0;
   for (const file of files) {
@@ -189,19 +198,35 @@ export function playSound(id: string, always = false): void {
   const event = SOUND_EVENTS.find((item) => item.id === id);
   if (!event || prefs.soundPack === "off") return;
   if (!always && soundOff(prefs.soundsOff, id)) return;
-  played.push(id);
+  playEvent(event, prefs.soundPack, prefs.soundVolume, prefs.outputId);
+}
+
+function playEvent(event: SoundEvent, pack: string, level: number, outputId: string): void {
+  played.push(event.id);
   if (played.length > 50) played.shift();
-  const volume = Math.min(1, Math.max(0, prefs.soundVolume));
-  if (prefs.soundPack === "spoken" && speak(event.phrase, volume)) return;
-  if (prefs.soundPack.startsWith("custom:")) {
+  const volume = Math.min(1, Math.max(0, level));
+  if (pack === "spoken" && speak(event.phrase, volume)) return;
+  if (pack.startsWith("custom:")) {
     void customPacks().then((all) => {
-      const file = all.find((pack) => `custom:${pack.id}` === prefs.soundPack)?.files[id];
-      if (file) void clip(file, volume, prefs.outputId);
-      else tone(event.tones, volume, prefs.outputId);
+      const file = all.find((item) => `custom:${item.id}` === pack)?.files[event.id];
+      if (file) void clip(file, volume, outputId);
+      else tone(event.tones, volume, outputId);
     });
     return;
   }
-  tone(event.tones, volume, prefs.outputId);
+  tone(event.tones, volume, outputId);
+}
+
+/**
+ * Plays the voice mention sound at its own volume, unless its own switch is
+ * off (`always` plays it anyway, for the preview button). It follows the
+ * chosen pack's style, and is a tone when the pack is "No sounds": that pack
+ * silences the voice events, not mentions.
+ */
+export function playMentionSound(always = false): void {
+  const prefs = loadVoicePrefs();
+  if (!always && !prefs.mentionSound) return;
+  playEvent(MENTION_SOUND, prefs.soundPack === "off" ? "tones" : prefs.soundPack, prefs.mentionVolume, prefs.outputId);
 }
 
 /**

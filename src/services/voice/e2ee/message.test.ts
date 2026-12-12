@@ -101,3 +101,83 @@ test('signature is invalid without, or with the wrong, sender bundle', async () 
 test('refuses to seal as another user', async () => {
   await assert.rejects(seal({ authorUserId: 99 }));
 });
+
+// Plaintext v2: mentions sealed inside the signature (community.md section 4).
+
+const mentions = { users: [7, 9], roles: ['mods'], everyone: false, here: true };
+
+test('without mentions the plaintext stays v1 and opens as before', async () => {
+  const { sealed } = await seal();
+  const raw = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(sealed.iv), additionalData: aadFor(4, sealed.device) }, textKey, unb64(sealed.ct)));
+  const plain = JSON.parse(fromUtf8(raw));
+  assert.equal(plain.v, 1);
+  assert.equal('mentions' in plain, false);
+  const m = await openMessage(sealed, openIn);
+  assert.equal(m.v, 1);
+  assert.equal(m.mentions, undefined);
+  assert.equal(m.signatureValid, true);
+});
+
+test('a v1 message with a stray mentions field still verifies and reports no mentions', async () => {
+  const { sealed } = await seal();
+  const stray = await reseal(sealed, textKey, 4, textKey, 4, (p) => { p.mentions = mentions; });
+  const m = await openMessage(stray, openIn);
+  assert.equal(m.signatureValid, true);
+  assert.equal(m.mentions, undefined);
+});
+
+test('mentions make a v2 plaintext that opens with them and a valid signature', async () => {
+  const { sealed } = await seal({ mentions });
+  const raw = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(sealed.iv), additionalData: aadFor(4, sealed.device) }, textKey, unb64(sealed.ct)));
+  const plain = JSON.parse(fromUtf8(raw));
+  assert.equal(plain.v, 2);
+  assert.deepEqual(Object.keys(plain.mentions), ['users', 'roles', 'everyone', 'here']);
+  const m = await openMessage(sealed, openIn);
+  assert.equal(m.v, 2);
+  assert.deepEqual(m.mentions, mentions);
+  assert.equal(m.body, 'hello');
+  assert.equal(m.signatureValid, true);
+});
+
+test('empty mentions are still v2', async () => {
+  const empty = { users: [], roles: [], everyone: false, here: false };
+  const m = await openMessage((await seal({ mentions: empty })).sealed, openIn);
+  assert.equal(m.v, 2);
+  assert.deepEqual(m.mentions, empty);
+  assert.equal(m.signatureValid, true);
+});
+
+test('tampered mentions give signatureValid false', async () => {
+  const { sealed } = await seal({ mentions });
+  const edits: ((p: Record<string, unknown>) => void)[] = [
+    (p) => { (p.mentions as typeof mentions).users = [7, 9, 10]; },
+    (p) => { (p.mentions as typeof mentions).roles = []; },
+    (p) => { (p.mentions as typeof mentions).everyone = true; },
+    (p) => { (p.mentions as typeof mentions).here = false; },
+  ];
+  for (const edit of edits) {
+    const forged = await reseal(sealed, textKey, 4, textKey, 4, edit);
+    const m = await openMessage(forged, openIn);
+    assert.equal(m.signatureValid, false);
+  }
+});
+
+test('stripping mentions to pass as v1 breaks the signature; v2 without mentions is malformed', async () => {
+  const { sealed } = await seal({ mentions });
+  const downgraded = await reseal(sealed, textKey, 4, textKey, 4, (p) => { p.v = 1; delete p.mentions; });
+  assert.equal((await openMessage(downgraded, openIn)).signatureValid, false);
+  const missing = await reseal(sealed, textKey, 4, textKey, 4, (p) => { delete p.mentions; });
+  await assert.rejects(openMessage(missing, openIn));
+  // Adding mentions to a v1 message and calling it v2 does not verify either.
+  const v1 = (await seal()).sealed;
+  const upgraded = await reseal(v1, textKey, 4, textKey, 4, (p) => { p.v = 2; p.mentions = mentions; });
+  assert.equal((await openMessage(upgraded, openIn)).signatureValid, false);
+});
+
+test('malformed mentions are refused when sealing and opening', async () => {
+  await assert.rejects(seal({ mentions: { users: ['7'], roles: [], everyone: false, here: false } as never }));
+  await assert.rejects(seal({ mentions: { users: [], roles: [], everyone: 'yes', here: false } as never }));
+  const { sealed } = await seal({ mentions });
+  const bad = await reseal(sealed, textKey, 4, textKey, 4, (p) => { p.mentions = { users: [-1], roles: [], everyone: false, here: false }; });
+  await assert.rejects(openMessage(bad, openIn));
+});
