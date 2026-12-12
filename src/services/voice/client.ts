@@ -407,13 +407,15 @@ export class VoiceClient {
 
   /** The server ended the connection on purpose, or reconnecting can't succeed. */
   private end(notice: string, code = "ended"): void {
-    // A connect in progress fails with the reason rather than as cancelled.
-    if (this.connecting) this.endedConnect = { attempt: this.connecting, error: new VoiceError(code, notice) };
+    // A connect in progress fails with the reason rather than as cancelled; the
+    // screen that asked to connect shows it, so there's no disconnect notice too.
+    const connecting = this.connecting;
+    if (connecting) this.endedConnect = { attempt: connecting, error: new VoiceError(code, notice) };
     this.target = undefined;
     this.connecting = undefined;
     this.teardown(true);
     void this.media.leave();
-    this.set({ ...IDLE, notice });
+    this.set({ ...IDLE, notice: connecting ? "" : notice });
   }
 
   // Voice

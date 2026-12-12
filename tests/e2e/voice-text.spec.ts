@@ -255,6 +255,7 @@ test("pins: pin from the menu, the list, jump, unpin, all live", async () => {
   const anaPins = anaPage.getByRole("complementary", { name: "Pinned messages" });
   await anaPins.getByRole("article").filter({ hasText: "msg 003" }).getByRole("button", { name: "Unpin" }).click();
   await expect(pins.getByRole("article")).toHaveCount(1);
+  await expect(anaPins.getByRole("article")).toHaveCount(1);
   await anaPins.getByRole("article").getByRole("button", { name: "Unpin" }).click();
   await expect(pins).toContainText("Nothing is pinned in #history yet.");
   await expect(benChat.getByRole("img", { name: /^Pinned by/ })).toHaveCount(0);
@@ -262,6 +263,47 @@ test("pins: pin from the menu, the list, jump, unpin, all live", async () => {
   await pins.getByRole("button", { name: "Close pinned messages" }).click();
   await toPresent(anaPage);
   await toPresent(benPage);
+});
+
+test("pins: a channel holds 50, the 51st says so, and unpinning makes room", async () => {
+  test.setTimeout(180_000);
+  const anaChat = chat(anaPage, "history");
+  // The present page shows msg 081 to msg 130: pin them all.
+  for (let n = 81; n <= 130; n++) {
+    await line(anaChat, `msg ${pad(n)}`).click({ button: "right" });
+    await anaPage.getByRole("menuitem", { name: "Pin message" }).click();
+    await expect(line(anaChat, `msg ${pad(n)}`).getByRole("img", { name: /^Pinned by ana/ })).toBeVisible();
+  }
+  await anaPage.getByRole("button", { name: "Pinned messages" }).click();
+  const pins = anaPage.getByRole("complementary", { name: "Pinned messages" });
+  await expect(pins.getByRole("article")).toHaveCount(50);
+
+  // The 51st is refused with the reason, and nothing changes.
+  await post(box(anaPage, "#history"), "one pin too many");
+  await line(anaChat, "one pin too many").click({ button: "right" });
+  await anaPage.getByRole("menuitem", { name: "Pin message" }).click();
+  const toast = anaPage.locator(".toast");
+  await expect(toast).toContainText("Couldn't pin the message");
+  await expect(toast).toContainText("A channel can have up to 50 pinned messages.");
+  await shot(anaPage, "68-voice-pins-full");
+  await expect(line(anaChat, "one pin too many").getByRole("img", { name: /^Pinned by/ })).toHaveCount(0);
+  await expect(pins.getByRole("article")).toHaveCount(50);
+
+  // Unpinning one makes room for it.
+  await pins.getByRole("article").filter({ hasText: "msg 081" }).getByRole("button", { name: "Unpin" }).click();
+  await expect(pins.getByRole("article")).toHaveCount(49);
+  await line(anaChat, "one pin too many").click({ button: "right" });
+  await anaPage.getByRole("menuitem", { name: "Pin message" }).click();
+  await expect(pins.getByRole("article")).toHaveCount(50);
+  await expect(pins.getByRole("article").first()).toContainText("one pin too many");
+
+  // Leave the channel as the later tests expect: nothing pinned.
+  while (await pins.getByRole("article").count()) {
+    const before = await pins.getByRole("article").count();
+    await pins.getByRole("article").first().getByRole("button", { name: "Unpin" }).click();
+    await expect(pins.getByRole("article")).toHaveCount(before - 1);
+  }
+  await pins.getByRole("button", { name: "Close pinned messages" }).click();
 });
 
 test("threads: start one from a message, post in it on both sides, list, archive and unarchive", async () => {

@@ -262,6 +262,52 @@ test("several devices: both get messages, and voice moves between them", async (
   await laptop.context().close();
 });
 
+test("a sixth device at once is turned away, and gets in once another leaves", async ({ browser }) => {
+  test.setTimeout(180_000);
+  // Ben is on his first computer; four more make five.
+  const more: Page[] = [];
+  for (let n = 2; n <= 5; n++) {
+    const page = await server.openApp(browser, ben, { profile: `ben-device-${n}` });
+    await connect(page, server.address);
+    more.push(page);
+  }
+  await openMenuOf(anaPage, "ben");
+  await anaPage.getByRole("menuitem", { name: "Client info" }).click();
+  const info = anaPage.getByRole("dialog", { name: "Client info: ben" });
+  await expect(info).toContainText("Connected on 5 devices");
+  await info.getByRole("button", { name: "Close" }).last().click();
+
+  // The sixth connects, is told why it can't stay, and is not left half-connected.
+  const sixth = await server.openApp(browser, ben, { profile: "ben-device-6" });
+  await sixth.getByRole("button", { name: "Voice", exact: true }).click();
+  await sixth.getByRole("button", { name: "Connect to a server", exact: true }).click();
+  const dialog = sixth.getByRole("dialog", { name: "Connect to a voice server" });
+  await dialog.getByLabel("Server address").fill(server.address);
+  await dialog.getByRole("button", { name: "Connect" }).click();
+  await expect(sixth.getByText("You can be connected from up to 5 devices at once. Disconnect one first.").first()).toBeVisible({ timeout: 20_000 });
+  await expect(sixth.getByRole("region", { name: "Friday Night Squad" })).toHaveCount(0);
+  await shot(sixth, "77-voice-too-many-devices");
+  // The other five are untouched.
+  for (const page of [benPage, ...more]) await expect(page.getByRole("region", { name: "Friday Night Squad" })).toBeVisible();
+
+  // One leaves; the sixth can now connect.
+  await more.pop()!.context().close();
+  await expect(async () => {
+    await openMenuOf(anaPage, "ben");
+    await anaPage.getByRole("menuitem", { name: "Client info" }).click();
+    const again = anaPage.getByRole("dialog", { name: "Client info: ben" });
+    try {
+      await expect(again).toContainText("Connected on 4 devices", { timeout: 1_000 });
+    } finally {
+      await again.getByRole("button", { name: "Close" }).last().click();
+    }
+  }).toPass({ timeout: 20_000 });
+  // The dialog is still open with the reason; trying again now gets in.
+  await dialog.getByRole("button", { name: "Connect" }).click();
+  await expect(sixth.getByRole("region", { name: "Friday Night Squad" })).toBeVisible({ timeout: 20_000 });
+  for (const page of [...more, sixth]) await page.context().close();
+});
+
 test("a mention notifies with the server and channel, apart from Invid.au", async ({ browser }) => {
   test.setTimeout(90_000);
   // A page that records desktop notifications and never polls Invid.au's unread summary on a timer,
