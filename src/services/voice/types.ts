@@ -98,15 +98,19 @@ export interface ChannelFile {
 export type OpenedFile =
   | { status: "ok"; name: string; type: string; key: string; iv: string; verified: boolean }
   | { status: "waiting" }
-  | { status: "failed" }
+  | { status: "failed"; reason?: "unshared" }
   | { status: "plain" };
+
+/** The words for a message or file whose keys were never shared with this device. */
+export const UNSHARED_TEXT = "The keys for this message were never shared with you";
 
 /** A message's text as this app reads it. */
 export type OpenedText =
   | { status: "ok"; body: string; uid: string; attachments: SealedAttachment[]; verified: boolean }
   /** The key for its epoch has not reached this device yet. */
   | { status: "waiting" }
-  | { status: "failed" }
+  /** `reason` "unshared": its key was asked for long enough and nobody shared it with this device. */
+  | { status: "failed"; reason?: "unshared" }
   /** Sent before encryption: the text is the message's `body`. */
   | { status: "plain" };
 
@@ -189,8 +193,11 @@ export type VoiceService = "running" | "starting" | "stopped" | "failed";
 
 /** A server refusal: `code` is stable, the message is written for people. */
 export class VoiceError extends Error {
-  constructor(public readonly code: string, message: string) {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
     super(message);
+    this.code = code;
   }
 }
 
@@ -199,13 +206,21 @@ export class VoiceError extends Error {
  * new (`changed` false), or not the one accepted before (`changed` true).
  */
 export class TrustNeeded extends Error {
-  constructor(public readonly fingerprint: string, public readonly changed: boolean) {
+  readonly fingerprint: string;
+  readonly changed: boolean;
+
+  constructor(fingerprint: string, changed: boolean) {
     super(changed ? "This server's identity has changed." : "This server's identity is not verified.");
+    this.fingerprint = fingerprint;
+    this.changed = changed;
   }
 }
 
 export class PasswordNeeded extends Error {
-  constructor(public readonly wrong: boolean) {
+  readonly wrong: boolean;
+
+  constructor(wrong: boolean) {
     super(wrong ? "That password is wrong." : "This server needs a password.");
+    this.wrong = wrong;
   }
 }

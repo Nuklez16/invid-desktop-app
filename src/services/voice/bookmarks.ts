@@ -1,5 +1,6 @@
 // Voice servers the person has connected to, kept in local storage like the
 // other preferences (src/app/prefs.ts). A server password is never saved.
+// Voice settings are in prefs.ts.
 
 import { DEFAULT_PORT } from "./types";
 
@@ -29,8 +30,10 @@ export const addressOf = ({ host, port }: { host: string; port: number }) => {
   return port === DEFAULT_PORT ? shown : `${shown}:${port}`;
 };
 
-const same = (a: { host: string; port: number }, b: { host: string; port: number }) =>
+/** Whether two addresses are the same server: host names compare without case. */
+export const sameAddress = (a: { host: string; port: number }, b: { host: string; port: number }) =>
   a.host.toLowerCase() === b.host.toLowerCase() && a.port === b.port;
+const same = sameAddress;
 
 /** Reads `host`, `host:port` or `[ipv6]:port`. Null when it is not an address. */
 export function parseAddress(text: string): { host: string; port: number } | null {
@@ -55,8 +58,9 @@ export function loadBookmarks(): Bookmark[] {
 export const findBookmark = (address: { host: string; port: number }) =>
   loadBookmarks().find((bookmark) => same(bookmark, address));
 
-/** Saves a server, most recent first. */
+/** Saves a server, most recent first, its host name in lower case. */
 export function saveBookmark(bookmark: Bookmark): void {
+  bookmark = { ...bookmark, host: bookmark.host.toLowerCase() };
   const rest = loadBookmarks().filter((item) => !same(item, bookmark));
   localStorage.setItem(KEY, JSON.stringify([bookmark, ...rest].slice(0, MAX)));
 }
@@ -65,115 +69,5 @@ export function removeBookmark(bookmark: { host: string; port: number }): void {
   localStorage.setItem(KEY, JSON.stringify(loadBookmarks().filter((item) => !same(item, bookmark))));
 }
 
-// Voice settings: devices, how the microphone opens, sounds and hotkeys.
-
-/** How the microphone decides to transmit. */
-export type TransmitMode = "voice" | "ptt" | "continuous";
-
-/** A key combination bound to an action (services/voice/hotkeys.ts). */
-export interface Hotkey {
-  action: string;
-  /** Modifiers then a key code, as in "Control+Shift+KeyM"; empty until set. */
-  keys: string;
-}
-
-export interface VoicePrefs {
-  inputId: string;
-  outputId: string;
-  noiseSuppression: boolean;
-  echoCancellation: boolean;
-  autoGainControl: boolean;
-  transmit: TransmitMode;
-  /** Voice activation opens the microphone above this level, in dBFS. */
-  sensitivity: number;
-  /** How long the microphone stays open after the push-to-talk key is let go. */
-  pttReleaseMs: number;
-  /** Everything heard from the channel, 0 to 1. */
-  outputVolume: number;
-  /** A built-in sound pack's id ("off" for no sounds), or "custom:<id>" for an imported one. */
-  soundPack: string;
-  soundVolume: number;
-  /** Sound events switched off. */
-  soundsOff: string[];
-  hotkeys: Hotkey[];
-  /** Whether hotkeys work while another app has the focus. */
-  globalHotkeys: boolean;
-  /** People this person has turned down or up, 0 to 2. */
-  userVolume: Record<string, number>;
-  /** People this person does not want to hear. */
-  mutedUsers: number[];
-  /** Whether mute and deafen are kept for the next connection, as TeamSpeak does. */
-  rememberMute: boolean;
-  muted: boolean;
-  deafened: boolean;
-  /** Minutes without input before going away; 0 never. */
-  autoAwayMinutes: number;
-  /** Mute and deafen while away, and undo it on return. */
-  awayMutes: boolean;
-  awayMessage: string;
-  /** Whether the server log panel is open beside the chat. */
-  showLog: boolean;
-  /** Kinds of server log entry hidden by its filters. */
-  logHidden: string[];
-  /** The server log's feed is muted: nothing new is added and nothing is counted. */
-  logMuted: boolean;
-}
-
-const PREFS_KEY = "invid.voice.prefs";
-export const DEFAULT_VOICE_PREFS: VoicePrefs = {
-  inputId: "",
-  outputId: "",
-  noiseSuppression: true,
-  echoCancellation: true,
-  autoGainControl: true,
-  transmit: "voice",
-  sensitivity: -45,
-  pttReleaseMs: 200,
-  outputVolume: 1,
-  soundPack: "tones",
-  soundVolume: 0.6,
-  soundsOff: [],
-  hotkeys: [],
-  globalHotkeys: true,
-  userVolume: {},
-  mutedUsers: [],
-  rememberMute: true,
-  muted: false,
-  deafened: false,
-  autoAwayMinutes: 10,
-  awayMutes: false,
-  awayMessage: "",
-  showLog: false,
-  logHidden: [],
-  logMuted: false,
-};
-
-export function loadVoicePrefs(): VoicePrefs {
-  try {
-    const stored = JSON.parse(localStorage.getItem(PREFS_KEY) || "{}") as Partial<VoicePrefs> & { soundsEnabled?: boolean };
-    // A short-lived switch for sounds is now the "No sounds" pack.
-    const { soundsEnabled, ...rest } = stored;
-    const prefs = { ...DEFAULT_VOICE_PREFS, ...rest };
-    if (soundsEnabled === false) prefs.soundPack = "off";
-    if (!Array.isArray(prefs.hotkeys)) prefs.hotkeys = [];
-    if (!Array.isArray(prefs.soundsOff)) prefs.soundsOff = [];
-    if (!Array.isArray(prefs.mutedUsers)) prefs.mutedUsers = [];
-    if (!prefs.userVolume || typeof prefs.userVolume !== "object") prefs.userVolume = {};
-    return prefs;
-  } catch {
-    return DEFAULT_VOICE_PREFS;
-  }
-}
-
-const prefsListeners = new Set<(prefs: VoicePrefs) => void>();
-
-/** Called with the new settings whenever they are saved. */
-export function onVoicePrefs(listener: (prefs: VoicePrefs) => void): () => void {
-  prefsListeners.add(listener);
-  return () => void prefsListeners.delete(listener);
-}
-
-export function saveVoicePrefs(prefs: VoicePrefs): void {
-  localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
-  for (const listener of prefsListeners) listener(prefs);
-}
+// Voice settings used to live here; screens still import them from this file.
+export * from "./prefs";

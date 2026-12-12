@@ -4,7 +4,7 @@
 // phrases spoken by the system's voice); a person can also import a pack of
 // their own audio files, which is kept in the browser's database.
 
-import { loadVoicePrefs } from "./bookmarks";
+import { loadVoicePrefs } from "./prefs";
 
 export interface SoundEvent {
   id: string;
@@ -166,7 +166,11 @@ function speak(phrase: string, volume: number): boolean {
 }
 
 async function clip(blob: Blob, volume: number, outputId: string): Promise<void> {
-  playing?.pause();
+  // Pausing does not fire `ended`, so the clip cut short lets go of its URL here.
+  if (playing) {
+    playing.pause();
+    URL.revokeObjectURL(playing.src);
+  }
   const element = new Audio(URL.createObjectURL(blob));
   playing = element;
   element.volume = volume;

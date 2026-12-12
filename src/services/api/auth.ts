@@ -113,16 +113,18 @@ export class Session {
     }
   }
 
+  /**
+   * Signs out on this computer whatever happens, then asks Invid.au to revoke
+   * the session as best it can: offline, the remembered token is still gone.
+   */
   async signOut(): Promise<void> {
     this.closing = true;
     try {
       // Wait for a rotating refresh token before asking the server to revoke it.
       await this.refresh?.catch(() => undefined);
-      await request("/auth/logout", {
-        token: this.tokens.accessToken,
-        body: { refreshToken: this.tokens.refreshToken },
-      });
+      const { accessToken, refreshToken } = this.tokens;
       this.clear();
+      await request("/auth/logout", { token: accessToken, body: { refreshToken } }).catch(() => undefined);
     } finally {
       this.closing = false;
     }

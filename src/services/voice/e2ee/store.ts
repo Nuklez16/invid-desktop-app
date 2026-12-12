@@ -19,8 +19,15 @@ export interface KvBackend {
   keys(store: StoreName, prefix: string): Promise<string[]>;
 }
 
-/** "host:port" of a server, the key everything is stored under. */
+/** "host:port" of a server, the key pins are stored under. */
 export const serverKeyOf = (host: string, port: number | string): string => `${host}:${port}`;
+
+/**
+ * One account on one server, the key this computer's device and the epoch
+ * secrets it was given are stored under: two accounts on the same computer
+ * get a device each and never read each other's keys.
+ */
+export const accountKeyOf = (server: string, userId: number): string => `${server}\0${userId}`;
 
 // --- IndexedDB backend ---
 
@@ -183,15 +190,42 @@ export class E2eeStore {
     } satisfies StoredDevice);
   }
 
-  /** This computer's device for a server, created on first use (or when the account changed). */
+  /**
+   * This computer's device for an account on a server, created on first use.
+   * A device stored by an older version under the server alone moves to the
+   * account it belongs to, with its epoch secrets, when that account first
+   * connects; one of another account is left where it is for that account.
+   */
   async deviceFor(server: string, userId: number): Promise<Device> {
-    const existing = await this.loadDevice(server);
+    const account = accountKeyOf(server, userId);
+    const existing = await this.loadDevice(account);
     if (existing && existing.bundle.userId === userId) return existing;
+    const legacy = await this.loadDevice(server).catch(() => null);
+    if (legacy && legacy.bundle.userId === userId) {
+      await this.saveDevice(account, legacy);
+      await this.migrateEpochs(server, account);
+      await this.backend.delete('devices', server);
+      return legacy;
+    }
     const device = createDevice(userId);
-    await this.saveDevice(server, device);
+    await this.saveDevice(account, device);
     return device;
   }
 
+  /** Moves epoch secrets stored under the server alone to an account's key. */
+  private async migrateEpochs(server: string, account: string): Promise<void> {
+    for (const scope of ['text', 'voice'] satisfies Scope[]) {
+      const prefix = `${server}\0${scope}\0`;
+      for (const key of await this.backend.keys('epochs', prefix)) {
+        const rest = key.slice(server.length + 1);
+        const value = await this.read<string>('epochs', key).catch(() => null);
+        if (value !== null) await this.write('epochs', `${account}\0${rest}`, value);
+        await this.backend.delete('epochs', key);
+      }
+    }
+  }
+
+  /** `account` is accountKeyOf(server, userId). */
   saveEpochSecret(server: string, scope: Scope, channelId: string, epoch: number, secret: Uint8Array): Promise<void> {
     return this.write('epochs', epochKey(server, scope, channelId, epoch), b64(secret));
   }

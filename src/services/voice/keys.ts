@@ -4,6 +4,7 @@
 // VoiceClient feeds it the server's events and asks it to seal and open text.
 
 import {
+  accountKeyOf,
   createCommit,
   createShare,
   deriveAesKey,
@@ -27,8 +28,8 @@ import {
   type Purpose,
   type Sealed,
   type SealedAttachment,
-} from "./e2ee";
-import { VoiceError, type OpenedFile, type OpenedText } from "./types";
+} from "./e2ee/index.ts";
+import { VoiceError, type OpenedFile, type OpenedText } from "./types.ts";
 
 /** A text epoch older than this is replaced by the next person to send. */
 const ROTATE_MS = 24 * 60 * 60 * 1000;
@@ -37,6 +38,12 @@ const SHARE_WAIT_MS = 5_000;
 /** How often a channel's keys are asked for again while a message waits for one. */
 const REFETCH_MS = 10_000;
 const OPENED_MAX = 4_000;
+/**
+ * How long a text epoch's key is asked for before a message sealed with it is
+ * given up on as never shared with this device (its sender may since have
+ * been banned, so nobody can vouch for it). Asked once more on reconnect.
+ */
+export const UNSHARED_AFTER_MS = 2 * 60 * 1000;
 
 export interface KeyHost {
   request<T>(op: string, data: Record<string, unknown>): Promise<T>;
@@ -50,6 +57,8 @@ export interface KeyHost {
   voiceChannel(): string | null;
   /** A voice key to use in the channel this person is in. */
   voiceKey(channelId: string, epoch: number, key: Bytes): void;
+  /** Devices new to this person's own account appeared on the server (each reported once). */
+  ownDevicesAdded(count: number): void;
 }
 
 /** One of this person's devices on the server. */
@@ -66,8 +75,9 @@ interface Reply {
 }
 
 export class KeyManager {
-  private readonly store = new E2eeStore();
   private server = "";
+  /** The server and account together, which device and epoch records are kept under. */
+  private account = "";
   private me = 0;
   private device?: Device;
   /** Verified bundles of every device of everyone not banned, by id, as the server last listed them. */
@@ -92,9 +102,20 @@ export class KeyManager {
   private opened = new Map<string, OpenedText>();
   /** Which message each uid was first seen in (replay protection). */
   private uids = new Map<string, number>();
+  /** When each missing text epoch was first needed, by channel and epoch. */
+  private wanted = new Map<string, number>();
   private generation = 0;
+  /** Bumped per `devices` list, so a slow older list never replaces a newer one. */
+  private devicesSeq = 0;
 
-  constructor(private readonly host: KeyHost) {}
+  private readonly host: KeyHost;
+  private readonly store: E2eeStore;
+
+  // Fields written out, not as parameter properties, so Node can run this file's unit tests.
+  constructor(host: KeyHost, store = new E2eeStore()) {
+    this.host = host;
+    this.store = store;
+  }
 
   /** Loads (or makes) this computer's device for the server and returns its bundle to register. */
   async start(host: string, port: number, userId: number): Promise<DeviceBundle> {
@@ -107,6 +128,7 @@ export class KeyManager {
       this.opened.clear();
       this.uids.clear();
       this.known.clear();
+      this.wanted.clear();
     }
     this.generation += 1;
     this.synced.clear();
@@ -114,8 +136,12 @@ export class KeyManager {
     this.creating.clear();
     this.voice = null;
     this.server = server;
+    this.account = accountKeyOf(server, userId);
     this.me = userId;
-    this.device = await this.store.deviceFor(server, userId);
+    const generation = this.generation;
+    const device = await this.store.deviceFor(server, userId);
+    if (generation !== this.generation) throw new VoiceError("cancelled", "The connection was cancelled.");
+    this.device = device;
     this.devices = new Map([[this.device.bundle.deviceId, this.device.bundle]]);
     this.known.set(this.device.bundle.deviceId, this.device.bundle);
     return this.device.bundle;
@@ -129,8 +155,27 @@ export class KeyManager {
     for (const wake of this.waiters) wake();
   }
 
-  get ready(): boolean {
-    return Boolean(this.device);
+  /**
+   * Forgets everything held in memory, zeroing the secrets: for when the
+   * person leaves the server or signs out. Stored keys stay on disk.
+   */
+  wipe(): void {
+    this.stop();
+    this.forgetVoice();
+    for (const epochs of this.text.values()) for (const secret of epochs.values()) secret.fill(0);
+    this.text.clear();
+    this.born.clear();
+    this.latest.clear();
+    this.aesKeys.clear();
+    this.opened.clear();
+    this.uids.clear();
+    this.known.clear();
+    this.wanted.clear();
+    this.devices = new Map();
+    this.history = null;
+    this.server = "";
+    this.account = "";
+    this.me = 0;
   }
 
   // Devices
@@ -138,21 +183,33 @@ export class KeyManager {
   /** The server's list of devices: checked, pinned, and any change for someone already pinned reported. */
   async setDevices(list: unknown): Promise<void> {
     if (!this.device || !Array.isArray(list)) return;
+    const seq = ++this.devicesSeq;
+    const generation = this.generation;
     const valid = list.filter((bundle): bundle is DeviceBundle => verifyBundle(bundle) && bundle.userId !== 0);
     const result = await this.store.pin(this.server, valid);
+    // Pins are kept whatever happens; who is reported and listed follows the newest list only.
+    if (seq !== this.devicesSeq || generation !== this.generation || !this.device) return;
     const devices = new Map(valid.map((bundle) => [bundle.deviceId, bundle]));
     devices.set(this.device.bundle.deviceId, this.device.bundle);
     this.devices = devices;
     for (const bundle of valid) this.known.set(bundle.deviceId, bundle);
     const others = result.changedUsers.filter((id) => id !== this.me);
     if (others.length) this.host.keysChanged(others);
+    // A device new to this person's own account, other than this computer's, once pinned before.
+    if (result.changedUsers.includes(this.me)) {
+      const current = this.device.bundle.deviceId;
+      const fresh = [...result.added, ...result.replaced].filter((bundle) => bundle.userId === this.me && bundle.deviceId !== current);
+      if (fresh.length) this.host.ownDevicesAdded(fresh.length);
+    }
   }
 
-  setHistory(bundle: unknown): void {
+  /** The server's history device, checked. Returns whether there is one. */
+  setHistory(bundle: unknown): boolean {
     const valid = bundle && verifyBundle(bundle) && bundle.userId === 0 ? bundle : null;
     const was = Boolean(this.history);
     this.history = valid;
     if (was !== Boolean(valid)) this.host.historyChanged(Boolean(valid));
+    return Boolean(valid);
   }
 
   /** The bundle a commit or share may be signed by: a listed device, or the history device. */
@@ -210,7 +267,7 @@ export class KeyManager {
     const held = this.text.get(channelId)?.get(epoch);
     if (held) return held;
     if (!this.server) return null;
-    const stored = await this.store.loadEpochSecret(this.server, "text", channelId, epoch).catch(() => null);
+    const stored = await this.store.loadEpochSecret(this.account, "text", channelId, epoch).catch(() => null);
     if (stored) this.textMap(channelId).set(epoch, stored);
     return stored;
   }
@@ -218,7 +275,8 @@ export class KeyManager {
   private async hold(channelId: string, epoch: number, secret: Bytes, createdAt?: number): Promise<void> {
     this.textMap(channelId).set(epoch, secret);
     this.noteEpoch(channelId, epoch, createdAt);
-    await this.store.saveEpochSecret(this.server, "text", channelId, epoch, secret).catch(() => undefined);
+    this.wanted.delete(`${channelId}\0${epoch}`);
+    await this.store.saveEpochSecret(this.account, "text", channelId, epoch, secret).catch(() => undefined);
     for (const wake of this.waiters) wake();
     this.host.textKeys(channelId);
   }
@@ -252,6 +310,20 @@ export class KeyManager {
       if (this.synced.get(channelId) === run) this.synced.delete(channelId);
     });
     return run;
+  }
+
+  /**
+   * Notes that an epoch's key is needed and not held. Returns true once it
+   * has been asked for long enough to give up on: it was never shared here.
+   */
+  private givenUp(channelId: string, epoch: number): boolean {
+    const id = `${channelId}\0${epoch}`;
+    const since = this.wanted.get(id);
+    if (since === undefined) {
+      this.wanted.set(id, Date.now());
+      return false;
+    }
+    return Date.now() - since >= UNSHARED_AFTER_MS;
   }
 
   /** Asks again for a channel's keys while something waits for one, at most every few seconds. */
@@ -419,6 +491,25 @@ export class KeyManager {
     if (this.host.voiceChannel() === channelId) this.host.voiceKey(channelId, epoch, key);
   }
 
+  /**
+   * Hands the voice keys held for a channel to media again, oldest first so
+   * the newest is the one sent with: for rejoining the same channel (after
+   * voice dropped, or being moved into it), where the server does not rekey
+   * because the people in it did not change.
+   */
+  async replayVoice(channelId: string): Promise<boolean> {
+    const voice = this.voice;
+    if (voice?.channelId !== channelId || voice.epochs.size === 0) return false;
+    for (const epoch of [...voice.epochs.keys()].sort((a, b) => a - b)) {
+      const secret = voice.epochs.get(epoch);
+      if (!secret) continue;
+      const key = await deriveKey(secret, "voice", channelId, epoch);
+      if (this.voice !== voice || this.host.voiceChannel() !== channelId) return false;
+      this.host.voiceKey(channelId, epoch, key);
+    }
+    return true;
+  }
+
   /** Forgets voice keys: they live only while this person is in the channel. */
   forgetVoice(): void {
     if (!this.voice) return;
@@ -448,6 +539,8 @@ export class KeyManager {
     if (!Number.isSafeInteger(sealed.epoch) || sealed.epoch < 1) return { status: "failed" };
     const textKey = await this.key(channelId, sealed.epoch, "text");
     if (!textKey) {
+      // Not cached, so a key that does arrive later (or on reconnect) still opens it.
+      if (this.givenUp(channelId, sealed.epoch)) return { status: "failed", reason: "unshared" };
       this.refetch(channelId);
       return { status: "waiting" };
     }
@@ -486,6 +579,7 @@ export class KeyManager {
     await this.sync(channelId).catch(() => undefined);
     const filesKey = await this.key(channelId, meta.epoch, "files");
     if (!filesKey) {
+      if (this.givenUp(channelId, meta.epoch)) return { status: "failed", reason: "unshared" };
       this.refetch(channelId);
       return { status: "waiting" };
     }

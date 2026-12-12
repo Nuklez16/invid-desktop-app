@@ -18,5 +18,5 @@ export { sealMessage, openMessage } from './message.ts';
 export type { SealMessageInput, OpenMessageInput, OpenedMessage } from './message.ts';
 export { encryptFile, decryptFile, sealFileMeta, openFileMeta } from './files.ts';
 export type { SealFileMetaInput, OpenFileMetaInput, OpenedFileMeta } from './files.ts';
-export { E2eeStore, indexedDbBackend, memoryBackend, serverKeyOf } from './store.ts';
+export { E2eeStore, indexedDbBackend, memoryBackend, serverKeyOf, accountKeyOf } from './store.ts';
 export type { KvBackend, PinResult, StoreName } from './store.ts';

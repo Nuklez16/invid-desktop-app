@@ -7,21 +7,23 @@
 //
 // Media is end-to-end encrypted with LiveKit's frame encryption (AES-256-GCM
 // in a worker). The keys come from the channel's voice epochs
-// (services/voice/keys.ts); the microphone stays closed until the first one.
+// (services/voice/keys.ts, held for the room by voiceKeys.ts); the microphone
+// stays closed until the first one. Screen shares are in screenShare.ts.
 
-import type { BaseKeyProvider, LocalAudioTrack, LocalTrack, LocalTrackPublication, RemoteParticipant, RemoteTrack, RemoteTrackPublication, Room } from "livekit-client";
-import { loadVoicePrefs, type VoicePrefs } from "./bookmarks";
+import type { LocalAudioTrack, LocalTrack, LocalTrackPublication, RemoteParticipant, RemoteTrack, RemoteTrackPublication, Room } from "livekit-client";
+import { loadVoicePrefs, type VoicePrefs } from "./prefs";
 import { Gate } from "./gate";
 import { decibels, Levels, THRESHOLD, type Voices } from "./levels";
 import { prepareRnnoise, RNNOISE_SAMPLE_RATE, rnnoiseReady } from "./rnnoise";
+import { SCREEN_SHARE, ScreenShares, shareScreen, type ScreenShare } from "./screenShare";
+import { VoiceKeys } from "./voiceKeys";
+
+export { SCREEN_SHARE, type ScreenShare };
 
 /** How long voice activation keeps the microphone open after the level drops, to bridge the gaps between words. */
 const VOICE_HOLD_MS = 350;
 /** How long the talking indicator stays on after the level drops while the microphone is held open. */
 const TALK_HOLD_MS = 220;
-
-/** The most a screen share is captured and sent at. */
-export const SCREEN_SHARE = { width: 1920, height: 1080, frameRate: 30, maxBitrate: 4_000_000 };
 
 /** Cumulative figures for the media connection since the channel was joined. */
 export interface MediaCounters {
@@ -40,35 +42,6 @@ export type MediaStatus = "off" | "connecting" | "on" | "reconnecting" | "failed
 
 /** Why a channel can't be joined here. */
 export const NO_VOICE_ENCRYPTION = "Your system can't encrypt voice, so it can't join.";
-
-/** LiveKit's key provider, given the channel's voice keys by epoch. */
-interface VoiceKeyProvider extends BaseKeyProvider {
-  use(key: Uint8Array, index: number): Promise<void>;
-}
-
-function voiceKeyProvider(Base: typeof BaseKeyProvider): VoiceKeyProvider {
-  return new (class extends Base {
-    constructor() {
-      // One key for everyone in the channel, never ratcheted: a new epoch replaces it.
-      super({ sharedKey: true, ratchetWindowSize: 0, failureTolerance: -1, keySize: 256 });
-    }
-
-    async use(key: Uint8Array, index: number): Promise<void> {
-      // LiveKit derives its AES-256-GCM frame key from this with HKDF.
-      const material = await crypto.subtle.importKey("raw", key as Uint8Array<ArrayBuffer>, "HKDF", false, ["deriveBits", "deriveKey"]);
-      this.onSetEncryptionKey(material, undefined, index);
-    }
-  })();
-}
-
-/** Someone's screen in the channel. Attach it to a <video> to watch. */
-export interface ScreenShare {
-  userId: number;
-  username: string;
-  /** Whether this person has silenced the share's sound for themselves. */
-  muted: boolean;
-  attach(element: HTMLVideoElement): () => void;
-}
 
 /** Something heard from the channel: a person's voice, or the sound of their screen share. */
 interface Heard {
@@ -112,10 +85,7 @@ export class Media {
   private room?: Room;
   /** Remote audio being played, so deafen and the output device reach it. */
   private readonly audio = new Map<string, Heard>();
-  private readonly screens = new Map<string, Omit<ScreenShare, "muted">>();
-  /** People whose screen share sound is silenced here, until the app closes. */
-  private readonly quietStreams = new Set<number>();
-  private allStreamsQuiet = false;
+  private readonly screens: ScreenShares;
   private prefs: VoicePrefs = loadVoicePrefs();
   /** What the microphone is sent through, and the audio context it runs in. */
   private gateNode?: Gate;
@@ -133,16 +103,16 @@ export class Media {
   private mayTalk = true;
   /** Bumped on every join and leave; a slow join that lost the race stops. */
   private generation = 0;
-  private keyProvider?: VoiceKeyProvider;
-  /** The newest voice key, kept until the key provider exists. */
-  private pendingKey?: { key: Uint8Array; index: number };
-  private secured = false;
+  private readonly keys: VoiceKeys;
 
   private readonly levels = new Levels();
   /** What the microphone is to be encoded at, in bits a second. */
   private bitrate = 0;
 
-  constructor(private readonly events: MediaEvents) {}
+  constructor(private readonly events: MediaEvents) {
+    this.screens = new ScreenShares((shares) => events.shares(shares));
+    this.keys = new VoiceKeys((on) => events.secured(on));
+  }
 
   /** Whether this system can encrypt voice frames (insertable streams or RTCRtpScriptTransform). */
   async canEncrypt(): Promise<boolean> {
@@ -156,18 +126,9 @@ export class Media {
 
   /** Uses a voice epoch's key from now on, for sending and to read frames marked with its index. */
   async setKey(key: Uint8Array, index: number): Promise<void> {
-    const provider = this.keyProvider;
-    if (!provider) {
-      this.pendingKey = { key, index };
-      return;
-    }
-    await provider.use(key, index);
-    if (!this.secured && this.keyProvider === provider) {
-      this.secured = true;
-      this.events.secured(true);
-      await this.applyMicrophone();
-    }
+    if (await this.keys.set(key, index)) await this.applyMicrophone();
   }
+
   async join(options: JoinOptions): Promise<void> {
     await this.leave();
     const generation = ++this.generation;
@@ -185,8 +146,7 @@ export class Media {
       if (!isE2EESupported()) throw new Error(NO_VOICE_ENCRYPTION);
       const { default: E2eeWorker } = await import("livekit-client/e2ee-worker?worker");
       if (generation !== this.generation) return;
-      const keyProvider = voiceKeyProvider(BaseKeyProvider);
-      this.keyProvider = keyProvider;
+      const keyProvider = this.keys.create(BaseKeyProvider);
       const room = new Room({
         encryption: { keyProvider, worker: new E2eeWorker() },
         adaptiveStream: true,
@@ -235,7 +195,7 @@ export class Media {
             this.audio.set(key(publication, who), heard);
             this.applyHeard(heard);
           } else if (publication.source === Track.Source.ScreenShare) {
-            this.screens.set(key(publication, who), {
+            this.screens.add(key(publication, who), {
               userId: Number(who.identity),
               username: who.name || "Someone",
               attach: (element) => {
@@ -243,13 +203,12 @@ export class Media {
                 return () => void track.detach(element);
               },
             });
-            this.emitShares();
           }
         })
         .on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack, publication, who) => {
           track.detach().forEach((element) => element.remove());
           this.audio.delete(key(publication, who));
-          if (this.screens.delete(key(publication, who))) this.emitShares();
+          this.screens.remove(key(publication, who));
         })
         .on(RoomEvent.LocalTrackUnpublished, (publication: LocalTrackPublication) => {
           // The system's own "Stop sharing" button ends a share from outside the app.
@@ -261,15 +220,15 @@ export class Media {
           if (this.room !== room) return;
           this.clear();
           this.events.status("off");
+          // Disposing ends the room's encryption worker and the keys it holds.
+          void room.dispose().catch(() => undefined);
         });
 
       await room.setE2EEEnabled(true);
-      const pending = this.pendingKey;
-      this.pendingKey = undefined;
-      if (pending) await this.setKey(pending.key, pending.index);
+      if (await this.keys.applyPending()) await this.applyMicrophone();
       await room.connect(options.url, options.token);
       if (generation !== this.generation) {
-        void room.disconnect();
+        void room.dispose().catch(() => undefined);
         return;
       }
       await room.startAudio().catch(() => undefined);
@@ -280,13 +239,11 @@ export class Media {
       await this.applyMicrophone();
     } catch (failure) {
       if (generation !== this.generation) return;
+      const room = this.room;
       this.clear();
+      void room?.dispose().catch(() => undefined);
       this.events.status("failed", failure instanceof Error ? failure.message : "Voice could not connect.");
     }
-  }
-
-  private emitShares(): void {
-    this.events.shares([...this.screens.values()].map((share) => ({ ...share, muted: this.allStreamsQuiet || this.quietStreams.has(share.userId) })));
   }
 
   /** Sets one thing heard to the volume and silence the settings ask for. */
@@ -295,7 +252,7 @@ export class Media {
     element.volume = Math.min(1, Math.max(0, this.prefs.outputVolume * own));
     element.muted = this.deafened
       || this.prefs.mutedUsers.includes(userId)
-      || (stream && (this.allStreamsQuiet || this.quietStreams.has(userId)));
+      || (stream && this.screens.isQuiet(userId));
   }
 
   private applyAllHeard(): void {
@@ -304,19 +261,15 @@ export class Media {
 
   /** Silences or restores the sound of one person's screen share, for this person only. */
   setStreamMuted(userId: number, muted: boolean): void {
-    if (muted) this.quietStreams.add(userId);
-    else this.quietStreams.delete(userId);
+    this.screens.setMuted(userId, muted);
     this.applyAllHeard();
-    this.emitShares();
   }
 
-  /** Silences or restores the sound of every screen share. Resolves the new state. */
+  /** Silences or restores the sound of every screen share. Returns the new state. */
   toggleStreamsMuted(): boolean {
-    this.allStreamsQuiet = !this.allStreamsQuiet;
-    if (!this.allStreamsQuiet) this.quietStreams.clear();
+    const quiet = this.screens.toggleAll();
     this.applyAllHeard();
-    this.emitShares();
-    return this.allStreamsQuiet;
+    return quiet;
   }
 
   /** Puts the gate on the microphone track once there is one and audio can run. */
@@ -438,7 +391,7 @@ export class Media {
     const room = this.room;
     if (!room) return;
     // Nothing is sent before there is a key to encrypt it with.
-    const open = this.secured && !this.muted && !this.deafened && this.mayTalk;
+    const open = this.keys.isSecured && !this.muted && !this.deafened && this.mayTalk;
     try {
       await room.localParticipant.setMicrophoneEnabled(open);
     } catch (failure) {
@@ -529,30 +482,7 @@ export class Media {
   async setSharing(on: boolean): Promise<boolean> {
     const room = this.room;
     if (!room) return false;
-    if (!on) {
-      await room.localParticipant.setScreenShareEnabled(false);
-      this.events.sharing(false);
-      return false;
-    }
-    const { width, height, frameRate, maxBitrate } = SCREEN_SHARE;
-    let publication: LocalTrackPublication | undefined;
-    try {
-      publication = await room.localParticipant.setScreenShareEnabled(
-        true,
-        { audio: true, resolution: { width, height, frameRate }, contentHint: "detail", selfBrowserSurface: "exclude" },
-        { screenShareEncoding: { maxBitrate, maxFramerate: frameRate }, simulcast: false },
-      );
-    } catch (failure) {
-      // Closing the picker is not an error.
-      if ((failure as DOMException)?.name === "NotAllowedError") return false;
-      throw failure;
-    }
-    // The capture size above is a preference; this makes 1080p the ceiling
-    // for a larger display.
-    await publication?.track?.mediaStreamTrack
-      .applyConstraints({ width: { max: width }, height: { max: height }, frameRate: { max: frameRate } })
-      .catch(() => undefined);
-    const sharing = Boolean(publication);
+    const sharing = await shareScreen(room, on);
     this.events.sharing(sharing);
     return sharing;
   }
@@ -572,12 +502,7 @@ export class Media {
     this.pttHeld = false;
     this.pushMuted = false;
     this.room = undefined;
-    this.keyProvider = undefined;
-    this.pendingKey = undefined;
-    if (this.secured) {
-      this.secured = false;
-      this.events.secured(false);
-    }
+    this.keys.clear();
     this.events.speaking([]);
     this.events.shares([]);
     this.events.sharing(false);
@@ -588,7 +513,8 @@ export class Media {
     const room = this.room;
     this.clear();
     this.events.status("off");
-    await room?.disconnect().catch(() => undefined);
+    // Disposing, not just disconnecting, ends the room's encryption worker and the keys it holds.
+    await room?.dispose().catch(() => undefined);
   }
 }
 
