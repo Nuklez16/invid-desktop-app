@@ -3,6 +3,7 @@ import { relativeTime } from "../components/time";
 import { toastError } from "../components/toast";
 import { Icon, isAbort, useDismiss } from "../components/ui";
 import { BrandMark, WindowControls } from "../components/window";
+import { Connections, voiceSupported } from "../features/voice/Connections";
 import type { Session } from "../services/api/auth";
 import {
   listNotifications,
@@ -11,6 +12,7 @@ import {
   type Notification,
   type UnreadSummary,
 } from "../services/api/social";
+import type { VoiceClient } from "../services/voice/client";
 import { openSite, sitePath } from "./native";
 
 interface Props {
@@ -19,11 +21,14 @@ interface Props {
   summary?: UnreadSummary;
   onHome?: () => void;
   onSummaryChanged?: () => void;
+  /** The voice server connection, where the WebView can do voice. */
+  voice?: VoiceClient;
+  onOpenVoice?: () => void;
 }
 
 const badge = (count: number) => (count > 99 ? "99+" : String(count));
 
-export function TitleBar({ session, summary, onHome, onSummaryChanged }: Props) {
+export function TitleBar({ session, summary, onHome, onSummaryChanged, voice, onOpenVoice }: Props) {
   return (
     <nav class="titlebar" aria-label="Main" data-tauri-drag-region>
       <button type="button" class="titlebar__brand" aria-label="Invid.au home" onClick={onHome}>
@@ -36,6 +41,7 @@ export function TitleBar({ session, summary, onHome, onSummaryChanged }: Props) 
             <Icon name="chat_bubble" />
             {summary.messagesUnread > 0 && <span class="tool__badge">{badge(summary.messagesUnread)}</span>}
           </button>
+          {voice && voiceSupported && <Connections voice={voice} onOpen={onOpenVoice!} />}
           <Notifications session={session} unread={summary.notificationsUnread} onChanged={onSummaryChanged!} />
         </div>
       )}

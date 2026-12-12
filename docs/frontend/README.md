@@ -19,6 +19,12 @@ Invid Desktop uses a local Preact and TypeScript UI built by Vite and displayed 
 | Conversation, composer, details panel | `src/features/messages/Thread.tsx` |
 | New message and "Add people" | `src/features/messages/Compose.tsx` |
 | Friends and friend requests | `src/features/friends/Friends.tsx` |
+| Connections menu, connect dialog, fingerprint check | `src/features/voice/Connections.tsx` |
+| Voice server: channels, people, channel text, screen shares, admin menus, voice settings | `src/features/voice/VoiceView.tsx` |
+| Mute, deafen, share and disconnect above the account | `src/features/voice/VoiceBar.tsx` |
+| Voice server connection and state (`VoiceClient`, `useVoice`) | `src/services/voice/client.ts` |
+| Microphone, playback and screen share on LiveKit | `src/services/voice/media.ts` |
+| Saved servers, device choices; the tunnel bridge | `src/services/voice/bookmarks.ts`, `src/services/voice/tunnel.ts` |
 | Icons, avatars, dialogs, toasts, time labels, brand mark and window controls | `src/components/` |
 | HTTP transport, session rotation and endpoint types | `src/services/api/` |
 
@@ -31,6 +37,7 @@ Components render server text as text nodes; nothing from the API is parsed as m
 - **Messages** lists conversations with search, the All, Unread, Groups and Archived filters, pinned and muted markers, drafts, mentions and unread counts. A conversation shows history with earlier pages, replies, edits, deletes, reactions, mentions, photos, a "New messages" line and seen state. The header searches the loaded messages and holds pin, mute, archive, add people, block and leave. The details panel lists members and shared photos.
 - **Friends** lists friends by presence with Online, All and Pending tabs, accepts or declines requests, and starts a direct or group message from a selection.
 - **New message** picks recipients from friends or a player search and sends the first message. The same screen adds people to a group you own.
+- **Connections** in the title bar connects to a self-hosted voice server by address, lists saved servers and disconnects. A server reached by IP shows its fingerprint to confirm once, and warns if it later changes. The server view lists channels with the people in them (a ring marks who is talking) beside the selected channel's text chat; double-click a channel to join it. Screen shares in your channel appear above the chat. Admins get channel and member actions on right-click, and anyone can enter a privilege key from the server menu. The voice bar stays above the account on every screen while connected. Shown only where the WebView has WebRTC.
 - **Notifications** in the title bar lists recent notifications, marks them read, and opens their target on the site.
 - **Setup** (`setup/`, its own window) installs the app: options (folder, open at sign-in, desktop shortcut), install progress, then finish, closed or error. An existing install is updated in place.
 
@@ -46,4 +53,4 @@ npx playwright install chromium
 npm run test:e2e
 ```
 
-Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE` to the path to a system Chromium to use it for the browser suite, and `SCREENSHOT_DIR` to a folder to save a screenshot of each screen. The suite builds both production frontends (the setup one is served on port 4174) and covers sign-in errors, two-factor, a remembered session, reading and replying, reactions, pinning, search, friends, a new message, notifications, settings and sign-out, plus every setup state with the native commands stubbed at `window.__TAURI_INTERNALS__`. Browser tests use fixtures for credentials and messages. Native endpoint access, the frameless window and packaging need a host with the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
+Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE` to the path to a system Chromium to use it for the browser suite, and `SCREENSHOT_DIR` to a folder to save a screenshot of each screen. The suite builds both production frontends (the setup one is served on port 4174) and covers sign-in errors, two-factor, a remembered session, reading and replying, reactions, pinning, search, friends, a new message, notifications, settings and sign-out, plus every setup state with the native commands stubbed at `window.__TAURI_INTERNALS__`. `tests/e2e/voice.spec.ts` runs two signed-in windows against a real voice server and `livekit-server` from the checkout beside this one (`INVID_VOICE_SERVER_DIR` to point elsewhere; run `npm ci && npm run fetch:livekit` there first), with Chromium's fake microphone and screen: voice, mute and deafen, text, a screen share no larger than 1080p, a privilege key, and moving, muting and kicking. It is skipped when that checkout is missing. Browser tests use fixtures for credentials and messages. Native endpoint access, the frameless window and packaging need a host with the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).

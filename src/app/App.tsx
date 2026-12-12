@@ -1,6 +1,6 @@
 import { isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import logo from "../assets/brand/logo.svg";
 import { ContextMenuHost } from "../components/contextMenu";
 import { toast, Toasts, toastError } from "../components/toast";
@@ -9,6 +9,7 @@ import { Login } from "../features/auth/Login";
 import { Messages } from "../features/messages/Messages";
 import { Session, type SignedIn } from "../services/api/auth";
 import { goOffline, unreadSummary, type UnreadSummary } from "../services/api/social";
+import { useVoice, VoiceClient } from "../services/voice/client";
 import { Boot, type BootState } from "./Boot";
 import { onQuitRequested, quitApp, setUnreadBadge } from "./native";
 import { announceNewMessage } from "./notify";
@@ -116,6 +117,11 @@ function Workspace({ session, onSignedOut }: { session: Session; onSignedOut: ()
   const [ready, setReady] = useState(false);
   const [prefs, setPrefs] = useState<Prefs>(loadPrefs);
   const [home, setHome] = useState(0);
+  // The voice server connection belongs to the signed-in session and outlives
+  // whichever screen is showing.
+  const voice = useMemo(() => new VoiceClient(session), [session]);
+  const voiceNotice = useVoice(voice).notice;
+  const [voiceOpen, setVoiceOpen] = useState(0);
   const prefsRef = useRef(prefs);
   prefsRef.current = prefs;
   const seen = useRef<number | null>(null);
@@ -145,9 +151,22 @@ function Workspace({ session, onSignedOut }: { session: Session; onSignedOut: ()
     };
   }, [session]);
 
+  useEffect(() => {
+    voice.onNotice = (title, message) => toast(title, message);
+    return () => void voice.disconnect();
+  }, [voice]);
+
+  // Being kicked, banned or replaced ends the connection with a reason.
+  useEffect(() => {
+    if (!voiceNotice) return;
+    toast("Disconnected from the voice server", voiceNotice, true);
+    voice.dismissNotice();
+  }, [voiceNotice]);
+
   // Quit drops the person offline straight away. A crash or a sleeping
   // computer leaves the platform to notice the heartbeats have stopped.
   useEffect(() => onQuitRequested(() => {
+    void voice.disconnect();
     void goOffline(session, QUIT_OFFLINE_MS).catch(() => undefined).then(quitApp);
   }), [session]);
 
@@ -158,6 +177,7 @@ function Workspace({ session, onSignedOut }: { session: Session; onSignedOut: ()
 
   async function signOut() {
     try {
+      await voice.disconnect();
       await goOffline(session).catch(() => undefined);
       await session.signOut();
       onSignedOut();
@@ -173,12 +193,16 @@ function Workspace({ session, onSignedOut }: { session: Session; onSignedOut: ()
         summary={summary}
         onHome={() => setHome(home + 1)}
         onSummaryChanged={() => refresh.current()}
+        voice={voice}
+        onOpenVoice={() => setVoiceOpen(voiceOpen + 1)}
       />
       {!ready && <Splash label="Loading messages" />}
       <Messages
         session={session}
         hidden={!ready}
         home={home}
+        voice={voice}
+        voiceOpen={voiceOpen}
         prefs={prefs}
         onPrefs={(next) => { setPrefs(next); savePrefs(next); }}
         onReady={() => setReady(true)}

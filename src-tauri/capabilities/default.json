@@ -55,6 +55,9 @@
           "url": "https://invid.au/mobile/presence/offline"
         },
         {
+          "url": "https://invid.au/mobile/voice/pass"
+        },
+        {
           "url": "https://invid.au/mobile/user/:username/friends"
         },
         {
