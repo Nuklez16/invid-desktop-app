@@ -5,7 +5,8 @@ import { copyText, editEntries, openMenu, type MenuEntry } from "../../component
 import { clockTime, dayLabel, sameDay } from "../../components/time";
 import { toast, toastError } from "../../components/toast";
 import { Avatar, Dialog, EmptyState, errorMessage, Icon, IconButton, Spinner, useDismiss } from "../../components/ui";
-import { addressOf, loadBookmarks, loadVoicePrefs, removeBookmark, saveVoicePrefs, type Bookmark, type VoicePrefs } from "../../services/voice/bookmarks";
+import { addressOf, loadBookmarks, loadVoicePrefs, removeBookmark, saveVoicePrefs, type Bookmark } from "../../services/voice/bookmarks";
+import { VoiceSettings } from "./VoiceSettings";
 import { serverLabel, useVoice, type VoiceClient, type VoiceState } from "../../services/voice/client";
 import type { ScreenShare } from "../../services/voice/media";
 import type { Channel, ChannelFile, Member, MemberInfo, TextMessage } from "../../services/voice/types";
@@ -37,6 +38,7 @@ type Ask =
   | { kind: "channel"; channel: Channel }
   | { kind: "settings" }
   | { kind: "info"; member: Member }
+  | { kind: "volume"; member: Member }
   | { kind: "files"; channelId: string };
 
 /** What Voice mode is showing, shared by the sidebar and the main area. */
@@ -110,6 +112,11 @@ export function useVoiceUi(voice: VoiceClient): VoiceUi {
   const me = state.me;
   const manage = voice.can("channel.manage");
   const join = (channel: Channel) => act("Couldn't join the channel", voice.join(channel.id));
+  /** Silences or restores one person for this person alone. */
+  const hear = (userId: number, muted: boolean) => {
+    const prefs = loadVoicePrefs();
+    saveVoicePrefs({ ...prefs, mutedUsers: muted ? [...prefs.mutedUsers, userId] : prefs.mutedUsers.filter((id) => id !== userId) });
+  };
   const createChannel = () => setAsk({ kind: "text", title: "Create channel", label: "Channel name", action: "Create", maxLength: 40, run: (name) => voice.createChannel(name) });
 
   function channelMenu(event: MouseEvent, channel: Channel) {
@@ -150,6 +157,10 @@ export function useVoiceUi(voice: VoiceClient): VoiceUi {
     openMenu(event, [
       { icon: "info", label: "Client info", run: () => setAsk({ kind: "info", member }) },
       { icon: "person", label: "View profile", run: () => openSite(profilePath(member.id)) },
+      member.id !== me?.id && (loadVoicePrefs().mutedUsers.includes(member.id)
+        ? { icon: "volume_up", label: "Unmute for me", run: () => hear(member.id, false) }
+        : { icon: "volume_off", label: "Mute for me", run: () => hear(member.id, true) }),
+      member.id !== me?.id && { icon: "tune", label: "Volume", run: () => setAsk({ kind: "volume", member }) },
       "rule",
       !self && voice.can("member.move") && Boolean(state.channelId) && member.channelId !== state.channelId && {
         icon: "swap_horiz", label: "Move to my channel", run: () => act("Couldn't move them", voice.move(member.id, state.channelId)),
@@ -282,6 +293,7 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
             <small>{sub}</small>
           </span>
         </button>
+        <IconButton icon="settings" label="Voice settings" size="md" onClick={() => ui.setAsk({ kind: "settings" })} />
         {connected && <IconButton icon="more_horiz" label="Server menu" size="md" onClick={ui.serverMenu} />}
         {switcher && (
           <div class="popover vswitcher" role="menu" aria-label="Voice servers">
@@ -423,6 +435,7 @@ export function VoiceMain({ ui }: { ui: VoiceUi }) {
       {ui.ask?.kind === "text" && <TextDialog ask={ui.ask} onClose={() => ui.setAsk(null)} />}
       {ui.ask?.kind === "channel" && <ChannelDialog voice={voice} channel={ui.ask.channel} onClose={() => ui.setAsk(null)} />}
       {ui.ask?.kind === "settings" && <VoiceSettings voice={voice} onClose={() => ui.setAsk(null)} />}
+      {ui.ask?.kind === "volume" && <VolumeDialog member={ui.ask.member} onClose={() => ui.setAsk(null)} />}
       {ui.ask?.kind === "info" && <ClientInfoDialog voice={voice} state={state} member={ui.ask.member} onClose={() => ui.setAsk(null)} />}
       {ui.ask?.kind === "files" && <FilesDialog voice={voice} state={state} channelId={ui.ask.channelId} onConfirm={ui.setConfirm} onClose={() => ui.setAsk(null)} />}
       {ui.confirm && <ConfirmDialog confirm={ui.confirm} onClose={() => ui.setConfirm(null)} />}
@@ -579,7 +592,7 @@ function ChannelPane({ voice, state, channel, onJoin, onFiles, onConfirm }: {
 
       {shares.length > 0 && (
         <div class="stage" aria-label="Screen shares">
-          {shares.map((share) => <ShareTile key={share.userId} share={share} />)}
+          {shares.map((share) => <ShareTile key={share.userId} share={share} onMute={(muted) => voice.setStreamMuted(share.userId, muted)} />)}
         </div>
       )}
 
@@ -664,14 +677,24 @@ function VoiceStatus({ state }: { state: VoiceState }) {
   );
 }
 
-function ShareTile({ share }: { share: ScreenShare }) {
+function ShareTile({ share, onMute }: { share: ScreenShare; onMute: (muted: boolean) => void }) {
   const video = useRef<HTMLVideoElement>(null);
-  useEffect(() => (video.current ? share.attach(video.current) : undefined), [share]);
+  useEffect(() => (video.current ? share.attach(video.current) : undefined), [share.attach]);
   return (
     <figure class="stage__tile">
       <video ref={video} autoplay playsInline muted />
       <figcaption>
         <Icon name="cast" size={16} />{share.username}'s screen
+        <button
+          type="button"
+          class={`icon-button${share.muted ? " is-off" : ""}`}
+          aria-pressed={share.muted}
+          aria-label={share.muted ? `Unmute ${share.username}'s stream` : `Mute ${share.username}'s stream`}
+          title={share.muted ? "Unmute this stream's sound" : "Mute this stream's sound, for you only"}
+          onClick={() => onMute(!share.muted)}
+        >
+          <Icon name={share.muted ? "volume_off" : "volume_up"} />
+        </button>
         <IconButton icon="fullscreen" label={`Watch ${share.username}'s screen full screen`} onClick={() => void video.current?.requestFullscreen().catch(() => undefined)} />
       </figcaption>
     </figure>
@@ -769,50 +792,6 @@ function ChannelDialog({ voice, channel, onClose }: { voice: VoiceClient; channe
 }
 
 /** Microphone and speaker choices. Device names appear once the microphone has been allowed. */
-export function VoiceSettings({ voice, onClose }: { voice: VoiceClient; onClose: () => void }) {
-  const [prefs, setPrefs] = useState<VoicePrefs>(loadVoicePrefs);
-  const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
-  useEffect(() => {
-    const load = () => void navigator.mediaDevices?.enumerateDevices().then(setDevices, () => undefined);
-    load();
-    navigator.mediaDevices?.addEventListener("devicechange", load);
-    return () => navigator.mediaDevices?.removeEventListener("devicechange", load);
-  }, []);
-  const change = (next: VoicePrefs) => {
-    setPrefs(next);
-    saveVoicePrefs(next);
-  };
-  const options = (kind: MediaDeviceKind) => devices.filter((device) => device.kind === kind && device.deviceId && device.deviceId !== "default");
-  const toggle = (key: "noiseSuppression" | "echoCancellation", label: string, hint: string) => (
-    <label class="switch">
-      <input type="checkbox" role="switch" checked={prefs[key]} onChange={(event) => change({ ...prefs, [key]: event.currentTarget.checked })} />
-      <span class="switch__track" />
-      <span class="switch__text"><span>{label}</span><small>{hint}</small></span>
-    </label>
-  );
-  return (
-    <Dialog title="Voice settings" onClose={onClose} footer={<button type="button" class="button button--primary" onClick={onClose}>Done</button>}>
-      <div class="voice-form">
-        <div class="field">
-          <label for="voice-input">Microphone</label>
-          <select id="voice-input" class="input input--lg" value={prefs.inputId} onChange={(event) => { change({ ...prefs, inputId: event.currentTarget.value }); voice.useDevice("audioinput", event.currentTarget.value); }}>
-            <option value="">System default</option>
-            {options("audioinput").map((device, index) => <option key={device.deviceId} value={device.deviceId}>{device.label || `Microphone ${index + 1}`}</option>)}
-          </select>
-        </div>
-        <div class="field">
-          <label for="voice-output">Speakers</label>
-          <select id="voice-output" class="input input--lg" value={prefs.outputId} onChange={(event) => { change({ ...prefs, outputId: event.currentTarget.value }); voice.useDevice("audiooutput", event.currentTarget.value); }}>
-            <option value="">System default</option>
-            {options("audiooutput").map((device, index) => <option key={device.deviceId} value={device.deviceId}>{device.label || `Speakers ${index + 1}`}</option>)}
-          </select>
-        </div>
-        {toggle("noiseSuppression", "Noise suppression", "Filters keyboard and background noise. Applies the next time you join a channel.")}
-        {toggle("echoCancellation", "Echo cancellation", "Stops your speakers feeding back into your microphone.")}
-      </div>
-    </Dialog>
-  );
-}
 
 function bytes(count: number): string {
   if (count < 1024) return `${Math.round(count)} B`;
@@ -1020,6 +999,27 @@ function FilesDialog({ voice, state, channelId, onConfirm, onClose }: {
             ))}
           </ul>
         )}
+      </div>
+    </Dialog>
+  );
+}
+
+/** How loud one person is for this person, and nobody else. */
+function VolumeDialog({ member, onClose }: { member: Member; onClose: () => void }) {
+  const [volume, setVolume] = useState(() => loadVoicePrefs().userVolume[String(member.id)] ?? 1);
+  const change = (value: number) => {
+    setVolume(value);
+    const prefs = loadVoicePrefs();
+    saveVoicePrefs({ ...prefs, userVolume: { ...prefs.userVolume, [String(member.id)]: value } });
+  };
+  return (
+    <Dialog title={`Volume: ${member.username}`} onClose={onClose} footer={<button type="button" class="button button--primary" onClick={onClose}>Done</button>}>
+      <div class="voice-form">
+        <div class="field">
+          <label for="voice-user-volume">{member.username}'s volume: {Math.round(volume * 100)}%</label>
+          <input id="voice-user-volume" type="range" min={0} max={1} step={0.05} value={volume} onInput={(event) => change(Number(event.currentTarget.value))} />
+          <small class="voice-form__hint">Only changes how loud they are for you.</small>
+        </div>
       </div>
     </Dialog>
   );

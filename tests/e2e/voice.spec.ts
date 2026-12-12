@@ -11,7 +11,7 @@
 import { readFileSync } from "node:fs";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -60,6 +60,8 @@ test.use({
   ignoreHTTPSErrors: true,
   launchOptions: {
     executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+    // Headless Chromium hides scrollbars; these screens should show them as the app does.
+    ignoreDefaultArgs: ["--hide-scrollbars"],
     // A beeping microphone and a screen to share, granted without a prompt.
     args: ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream", "--auto-select-desktop-capture-source=Entire screen"],
   },
@@ -117,6 +119,12 @@ async function openApp(browser: Browser, user: typeof ana): Promise<Page> {
   const page = await context.newPage();
   await page.addInitScript((account) => {
     localStorage.setItem("invid.session", JSON.stringify({ refreshToken: "refresh", user: account }));
+    // Chromium's fake microphone beeps steadily, which noise suppression and
+    // automatic gain learn to fade out as background noise. Off, the beep
+    // stays a voice for as long as the test runs.
+    if (!localStorage.getItem("invid.voice.prefs")) {
+      localStorage.setItem("invid.voice.prefs", JSON.stringify({ noiseSuppression: false, autoGainControl: false }));
+    }
   }, user);
   await page.route("**/uploads/avatars/**", (route) => route.fulfill({ status: 404 }));
   await page.route("**/mobile/**", async (route) => {
@@ -162,6 +170,36 @@ const shot = async (page: Page, name: string) => {
 };
 
 const channels = (page: Page) => page.getByRole("navigation", { name: "Channels" });
+// Whether someone shows as talking. Chromium's fake microphone beeps once a
+// second and the indicator follows each beep, so these watch every frame:
+// a check made once a second can land in the gap between beeps every time.
+async function talks(page: Page, name: string, timeout = 20_000) {
+  await page.waitForFunction((who) => {
+    const row = [...document.querySelectorAll('nav[aria-label="Channels"] button.member')].find((item) => item.getAttribute("aria-label")?.split(",")[0] === who);
+    return Boolean(row?.getAttribute("aria-label")?.includes("talking"));
+  }, name, { timeout, polling: "raf" }).catch(() => {
+    throw new Error(`${name} never showed as talking`);
+  });
+}
+/** Passes when the person does not show as talking at any point in two and a half seconds. */
+async function silent(page: Page, name: string, timeout = 8_000) {
+  const until = Date.now() + timeout;
+  for (;;) {
+    const heard = await page.evaluate((who) => new Promise<boolean>((resolve) => {
+      const started = performance.now();
+      const look = () => {
+        const row = [...document.querySelectorAll('nav[aria-label="Channels"] button.member')].find((item) => item.getAttribute("aria-label")?.split(",")[0] === who);
+        if (row?.getAttribute("aria-label")?.includes("talking")) resolve(true);
+        else if (performance.now() - started > 2_500) resolve(false);
+        else requestAnimationFrame(look);
+      };
+      look();
+    }), name);
+    if (!heard) return;
+    if (Date.now() > until) throw new Error(`${name} kept showing as talking`);
+  }
+}
+
 const person = (page: Page, name: string) => channels(page).getByRole("button", { name: new RegExp(`^${name}\\b`) });
 
 test("two people connect, hear each other, chat, share a screen and an admin moderates", async ({ browser }) => {
@@ -199,10 +237,10 @@ test("two people connect, hear each other, chat, share a screen and an admin mod
 
   // Audio really flows through LiveKit: the fake microphone's beeps light up
   // the other person as talking.
-  await expect(person(anaPage, "ben")).toHaveAccessibleName(/talking/, { timeout: 20_000 });
+  await talks(anaPage, "ben", 20_000);
   // Talking is measured in the app from the audio, so a person's own
   // indicator lights too, and it goes out promptly when the voice stops.
-  await expect(person(anaPage, "ana")).toHaveAccessibleName(/talking/, { timeout: 20_000 });
+  await talks(anaPage, "ana", 20_000);
 
   // Muting shows to everyone, and a muted microphone stops registering.
   await benPage.getByRole("button", { name: "Mute microphone" }).click();
@@ -280,7 +318,7 @@ test("two people connect, hear each other, chat, share a screen and an admin mod
   await shot(anaPage, "26-voice-files");
   // Downloading does not leave the page, so her voice stays up.
   await expect(anaPage.getByRole("status").filter({ hasText: "Voice connected" })).toBeVisible();
-  await expect(person(benPage, "ana")).toHaveAccessibleName(/talking/, { timeout: 10_000 });
+  await talks(benPage, "ana", 10_000);
 
   // The open list follows the server: Ben deletes the file and it leaves Ana's.
   await benFiles.getByRole("button", { name: "Delete tuesday demo.txt" }).click();
@@ -394,4 +432,139 @@ test("two people connect, hear each other, chat, share a screen and an admin mod
   await expect(anaPage.getByRole("group", { name: "Voice" })).toHaveCount(0);
   await expect(anaPage.getByText("Not connected")).toBeVisible();
   await expect(person(benPage, "ana")).toHaveCount(0);
+});
+
+test("voice settings: push to talk, hotkeys, the microphone test, sound packs and muting a stream", async ({ browser }) => {
+  test.setTimeout(120_000);
+  const anaPage = await openApp(browser, ana);
+  const benPage = await openApp(browser, ben);
+  await connect(anaPage);
+  await expect(anaPage.getByRole("status").filter({ hasText: "Voice connected" })).toBeVisible({ timeout: 20_000 });
+  await connect(benPage);
+  await expect(benPage.getByRole("status").filter({ hasText: "Voice connected" })).toBeVisible({ timeout: 20_000 });
+  // Voice activation is the default: the fake microphone's beeps open it.
+  await talks(benPage, "ana", 20_000);
+
+  // Settings are one click away in Voice mode, in TeamSpeak's sections.
+  await anaPage.getByRole("button", { name: "Voice settings" }).click();
+  const settings = anaPage.getByRole("dialog", { name: "Voice settings" });
+  await expect(settings.getByRole("tab")).toHaveText([/Capture$/, /Playback$/, /Sounds$/, /Hotkeys$/]);
+  await expect(settings.getByRole("tab", { name: "Capture" })).toHaveAttribute("aria-selected", "true");
+  // Changing how the microphone is captured reopens it without leaving the channel.
+  await expect(settings.getByRole("switch", { name: /Echo cancellation/ })).toBeChecked();
+  await settings.getByText("Echo cancellation", { exact: true }).click();
+  await expect(settings.getByRole("switch", { name: /Echo cancellation/ })).not.toBeChecked();
+  await expect(settings.getByRole("switch", { name: /Remove background noise/ })).not.toBeChecked();
+  await talks(benPage, "ana", 10_000);
+
+  // The test shows the level against the activation marker, live.
+  await settings.getByRole("button", { name: "Begin test" }).click();
+  const meter = settings.getByRole("meter", { name: "Microphone level" });
+  await expect(meter).toHaveAttribute("aria-valuetext", /^-?\d+ dB$/);
+  await expect(settings.getByText("Transmitting: you should hear yourself")).toBeVisible({ timeout: 10_000 });
+  await shot(anaPage, "28-voice-settings-capture");
+  // With the level set above anything the microphone produces, nothing transmits:
+  // not in the test, and not in the channel.
+  await settings.getByLabel(/^Voice activation level/).fill("0");
+  await expect(settings.getByText("Not transmitting")).toBeVisible({ timeout: 5_000 });
+  await silent(benPage, "ana");
+  await settings.getByLabel(/^Voice activation level/).fill("-45");
+  await talks(benPage, "ana", 10_000);
+  await settings.getByRole("button", { name: "Stop test" }).click();
+
+  // Push to talk: silent until a key is bound and held.
+  await settings.getByRole("radio", { name: /Push to talk/ }).check();
+  await expect(settings.getByText("Nobody will hear you until a push-to-talk key is set.")).toBeVisible();
+  await silent(benPage, "ana");
+  await settings.getByRole("button", { name: "Set a key in Hotkeys" }).click();
+  await expect(settings.getByRole("tab", { name: "Hotkeys" })).toHaveAttribute("aria-selected", "true");
+  await settings.getByRole("button", { name: "Add hotkey" }).click();
+  await settings.getByRole("button", { name: "Keys for Push to talk: Not set" }).click();
+  await anaPage.keyboard.press("F8");
+  await expect(settings.getByRole("button", { name: "Keys for Push to talk: F8" })).toBeVisible();
+  await settings.getByRole("button", { name: "Add hotkey" }).click();
+  await settings.getByLabel("Action for hotkey 2").selectOption({ label: "Mute or unmute microphone" });
+  await settings.getByRole("button", { name: "Keys for Mute or unmute microphone: Not set" }).click();
+  await anaPage.keyboard.press("Control+Shift+KeyM");
+  await expect(settings.getByRole("button", { name: "Keys for Mute or unmute microphone: Ctrl + Shift + M" })).toBeVisible();
+  await shot(anaPage, "29-voice-settings-hotkeys");
+  await settings.getByRole("button", { name: "Done" }).click();
+
+  await anaPage.keyboard.down("F8");
+  await talks(benPage, "ana", 10_000);
+  await talks(anaPage, "ana", 10_000);
+  await anaPage.keyboard.up("F8");
+  await silent(benPage, "ana");
+
+  // The mute hotkey works from anywhere in the app, and typing does not set off a plain key.
+  await anaPage.keyboard.press("Control+Shift+KeyM");
+  await expect(person(benPage, "ana")).toHaveAccessibleName("ana, muted");
+  await anaPage.keyboard.press("Control+Shift+KeyM");
+  await expect(person(benPage, "ana")).not.toHaveAccessibleName(/muted/);
+
+  // Sound packs: the built-in ones, and a folder of the person's own clips.
+  await anaPage.getByRole("button", { name: "Voice settings" }).click();
+  await settings.getByRole("tab", { name: "Sounds" }).click();
+  await expect(settings.getByLabel("Sound pack", { exact: true })).toHaveValue("tones");
+  await expect(settings.getByRole("switch", { name: /Microphone muted/ })).toBeChecked();
+  await expect(settings.getByRole("switch", { name: /Push-to-talk pressed/ })).not.toBeChecked();
+  await settings.getByRole("button", { name: "Play: Microphone muted" }).click();
+  const pack = join(mkdtempSync(join(dataDir, "pack-")), "Tournament pack");
+  mkdirSync(pack);
+  writeFileSync(join(pack, "mic_muted.wav"), Buffer.from("RIFF"));
+  writeFileSync(join(pack, "User Joined.mp3"), Buffer.from("ID3"));
+  writeFileSync(join(pack, "readme.txt"), "not a sound");
+  await settings.getByLabel("Choose a sound pack folder").setInputFiles(pack);
+  await expect(settings.getByLabel("Sound pack", { exact: true }).locator("option:checked")).toHaveText("Tournament pack");
+  await shot(anaPage, "30-voice-settings-sounds");
+  await settings.getByRole("button", { name: "Remove Tournament pack" }).click();
+  await expect(settings.getByLabel("Sound pack", { exact: true })).toHaveValue("tones");
+  // The Sounds section is longer than the dialog, and scrolls.
+  expect(await settings.getByRole("tabpanel").evaluate((panel) => panel.scrollHeight > panel.clientHeight && getComputedStyle(panel).overflowY === "auto")).toBe(true);
+  // Every event can be switched off at once, or every sound with the "No sounds" pack.
+  // A few events are quiet by default, so the button starts by switching them all on.
+  await settings.getByRole("button", { name: "Switch all on" }).click();
+  await expect(settings.getByRole("switch", { name: /Push-to-talk pressed/ })).toBeChecked();
+  await settings.getByRole("button", { name: "Switch all off" }).click();
+  await expect(settings.getByRole("switch", { name: /Microphone muted/ })).not.toBeChecked();
+  await expect(settings.getByRole("switch", { name: /Push-to-talk pressed/ })).not.toBeChecked();
+  await settings.getByLabel("Sound pack", { exact: true }).selectOption({ label: "No sounds" });
+  await expect(settings.getByRole("switch", { name: /Microphone muted/ })).toBeDisabled();
+  await expect(settings.getByRole("button", { name: /^Switch all/ })).toBeDisabled();
+  await expect(settings.getByRole("button", { name: "Play: Microphone muted" })).toHaveCount(0);
+  await settings.getByRole("tabpanel").evaluate((panel) => { panel.scrollTop = 0; });
+  await shot(anaPage, "33-voice-settings-sounds-off");
+  await settings.getByLabel("Sound pack", { exact: true }).selectOption({ label: "Spoken (system voice)" });
+  await settings.getByRole("tab", { name: "Playback" }).click();
+  await settings.getByLabel(/^Voice volume/).fill("0.5");
+  await expect(settings.getByText("Voice volume: 50%")).toBeVisible();
+  await settings.getByRole("button", { name: "Play test sound" }).click();
+  await shot(anaPage, "31-voice-settings-playback");
+  // The choices are kept.
+  await settings.getByRole("button", { name: "Done" }).click();
+  await anaPage.getByRole("button", { name: "Voice settings" }).click();
+  await expect(settings.getByRole("radio", { name: /Push to talk/ })).toBeChecked();
+  await settings.getByRole("radio", { name: /Voice activation/ }).check();
+  await settings.getByRole("button", { name: "Done" }).click();
+
+  // A stream's sound can be muted by whoever is watching, for themselves.
+  await anaPage.getByRole("button", { name: "Share your screen" }).click();
+  await expect(benPage.getByLabel("Screen shares")).toContainText("ana's screen", { timeout: 20_000 });
+  await benPage.getByRole("button", { name: "Mute ana's stream" }).click();
+  await expect(benPage.getByRole("button", { name: "Unmute ana's stream" })).toHaveAttribute("aria-pressed", "true");
+  await expect(benPage.getByLabel("Screen shares").locator("video")).toBeVisible();
+  await shot(benPage, "32-voice-stream-muted");
+  await benPage.getByRole("button", { name: "Unmute ana's stream" }).click();
+  await expect(benPage.getByRole("button", { name: "Mute ana's stream" })).toHaveAttribute("aria-pressed", "false");
+  await anaPage.getByRole("button", { name: "Stop sharing your screen" }).click();
+
+  // So can a person, and how loud they are.
+  await person(anaPage, "ben").click({ button: "right" });
+  await anaPage.getByRole("menuitem", { name: "Mute for me" }).click();
+  await person(anaPage, "ben").click({ button: "right" });
+  await expect(anaPage.getByRole("menuitem", { name: "Unmute for me" })).toBeVisible();
+  await anaPage.getByRole("menuitem", { name: "Volume" }).click();
+  await anaPage.getByLabel(/^ben's volume/).fill("0.4");
+  await expect(anaPage.getByText("ben's volume: 40%")).toBeVisible();
+  await anaPage.getByRole("button", { name: "Done" }).click();
 });
