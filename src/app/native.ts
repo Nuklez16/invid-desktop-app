@@ -1,4 +1,5 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { disable as disableAutostart, enable as enableAutostart, isEnabled as isAutostart } from "@tauri-apps/plugin-autostart";
 import { SITE } from "../services/api/client";
 
@@ -34,8 +35,25 @@ export const openAtSignIn = {
   set: (on: boolean) => (on ? enableAutostart() : disableAutostart()),
 };
 
-/** Closing the window only hides it to the tray; this exits the app. */
+/** Closing the window only hides it to the tray; Quit exits the app. */
 export const canQuit = isTauri();
+
+/** Asks to quit. The app goes offline first, then exits (see onQuitRequested). */
+export function requestQuit(): void {
+  void invoke("request_quit").catch(() => undefined);
+}
+
+/** Exits now. */
 export function quitApp(): void {
   void invoke("quit_app").catch(() => undefined);
+}
+
+/**
+ * Runs `handler` when Quit is picked, here or in the tray menu. The handler
+ * ends by calling quitApp; the app exits on its own if it takes too long.
+ */
+export function onQuitRequested(handler: () => void): () => void {
+  if (!isTauri()) return () => undefined;
+  const off = listen("quit-requested", handler);
+  return () => void off.then((unlisten) => unlisten(), () => undefined);
 }

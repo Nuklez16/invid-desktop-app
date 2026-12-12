@@ -79,10 +79,14 @@ export function unreadSummary(session: Session, signal: AbortSignal) {
   return session.request<UnreadSummary>("/unread-summary", { signal });
 }
 
-export function heartbeat(session: Session) {
-  return session.request("/presence/heartbeat", { method: "POST" });
+/**
+ * Keeps the person online. `active` says whether they are using the computer;
+ * the platform turns them idle once it has gone its idle period without one.
+ */
+export function heartbeat(session: Session, active: boolean) {
+  return session.request("/presence/heartbeat", { method: "POST", body: { active } });
 }
 
-export function goOffline(session: Session) {
-  return session.request("/presence/offline", { method: "POST" });
+export function goOffline(session: Session, timeout?: number) {
+  return session.request("/presence/offline", { method: "POST", timeout });
 }

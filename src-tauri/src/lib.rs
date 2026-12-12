@@ -7,6 +7,8 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WindowEvent};
 
 const TRAY_ID: &str = "main";
+/// How long Quit waits for the main window to go offline before exiting.
+const QUIT_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 /// The tray icon's right-click menu: a small window drawn in the app's
 /// colours (tray-menu.html), where a native menu would follow the system theme.
 const TRAY_MENU: &str = "tray-menu";
@@ -84,7 +86,7 @@ fn tray_menu(app: AppHandle, action: String) {
             show_main_window(&app);
             let _ = app.emit_to("main", "check-updates", ());
         }
-        "quit" => app.exit(0),
+        "quit" => request_quit(app),
         _ => {}
     }
 }
@@ -151,6 +153,57 @@ fn quit_app(app: AppHandle) {
     app.exit(0);
 }
 
+/// Quit, from the tray or the account menu. The main window holds the
+/// session, so it is asked to tell Invid.au the person has gone offline and
+/// then calls quit_app. The app exits regardless once QUIT_GRACE has passed.
+#[tauri::command]
+fn request_quit(app: AppHandle) {
+    if app.emit_to("main", "quit-requested", ()).is_err() {
+        return app.exit(0);
+    }
+    std::thread::spawn(move || {
+        std::thread::sleep(QUIT_GRACE);
+        app.exit(0);
+    });
+}
+
+/// Milliseconds since the last keyboard or mouse input anywhere on the
+/// computer, which is what presence follows. None where the system gives no
+/// answer; the window then goes by the input it sees itself.
+#[tauri::command]
+fn system_idle_ms() -> Option<u64> {
+    idle_ms()
+}
+
+#[cfg(windows)]
+fn idle_ms() -> Option<u64> {
+    #[repr(C)]
+    struct LastInputInfo {
+        size: u32,
+        time: u32,
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetLastInputInfo(info: *mut LastInputInfo) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetTickCount() -> u32;
+    }
+    let mut info = LastInputInfo { size: std::mem::size_of::<LastInputInfo>() as u32, time: 0 };
+    // SAFETY: `info` is a valid LASTINPUTINFO with its size set, as the call
+    // requires, and GetTickCount takes no arguments.
+    let known = unsafe { GetLastInputInfo(&mut info) } != 0;
+    let now = unsafe { GetTickCount() };
+    // Both are 32-bit tick counts that wrap together every 49 days.
+    known.then(|| u64::from(now.wrapping_sub(info.time)))
+}
+
+#[cfg(not(windows))]
+fn idle_ms() -> Option<u64> {
+    None
+}
+
 pub fn run() {
     let builder = tauri::Builder::default()
         // Must be the first plugin. Starting the app again while it sits in
@@ -162,7 +215,7 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec![HIDDEN_ARG]),
         ))
-        .invoke_handler(tauri::generate_handler![open_site, set_unread, quit_app, tray_menu])
+        .invoke_handler(tauri::generate_handler![open_site, set_unread, quit_app, request_quit, system_idle_ms, tray_menu])
         .setup(|app| {
             let tray = TrayIconBuilder::with_id(TRAY_ID)
                 .icon(tray_icon(false))
@@ -190,7 +243,7 @@ pub fn run() {
                 tray.menu(&Menu::with_items(app, &[&open, &rule, &quit])?)
                     .on_menu_event(|app, event| match event.id.as_ref() {
                         "open" => show_main_window(app),
-                        "quit" => app.exit(0),
+                        "quit" => request_quit(app.clone()),
                         _ => {}
                     })
             };

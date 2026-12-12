@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { canQuit, openAtSignIn, openSite, profilePath, quitApp } from "../../app/native";
+import { canQuit, openAtSignIn, openSite, profilePath, requestQuit } from "../../app/native";
 import type { Prefs } from "../../app/prefs";
 import { ConfirmDialog, type Confirm } from "../../components/confirm";
 import { openMenu } from "../../components/contextMenu";
@@ -408,7 +408,7 @@ export function Messages({ session, hidden, home, prefs, onPrefs, onReady, onUnr
                   <Icon name="logout" size={18} fill />Sign Out
                 </button>
                 {canQuit && (
-                  <button type="button" class="menu__item" onClick={quitApp}>
+                  <button type="button" class="menu__item" onClick={requestQuit}>
                     <Icon name="close" size={18} />Quit Invid Desktop
                   </button>
                 )}
