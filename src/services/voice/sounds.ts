@@ -42,6 +42,7 @@ export const QUIET_BY_DEFAULT = ["ptt_on", "ptt_off", "message"];
 export const BUILT_IN_PACKS = [
   { id: "tones", name: "Tones" },
   { id: "spoken", name: "Spoken (system voice)" },
+  { id: "off", name: "No sounds" },
 ];
 
 export interface CustomPack {
@@ -182,8 +183,8 @@ async function clip(blob: Blob, volume: number, outputId: string): Promise<void>
 export function playSound(id: string, always = false): void {
   const prefs = loadVoicePrefs();
   const event = SOUND_EVENTS.find((item) => item.id === id);
-  if (!event) return;
-  if (!always && (!prefs.soundsEnabled || soundOff(prefs.soundsOff, id))) return;
+  if (!event || prefs.soundPack === "off") return;
+  if (!always && soundOff(prefs.soundsOff, id)) return;
   played.push(id);
   if (played.length > 50) played.shift();
   const volume = Math.min(1, Math.max(0, prefs.soundVolume));

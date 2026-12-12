@@ -834,8 +834,7 @@
   background: var(--ui-text-3);
 }
 
-.vsounds.is-off,
-.field[aria-disabled="true"] {
+.vsounds.is-off {
   opacity: 0.5;
 }
 

@@ -328,23 +328,17 @@ function Sounds({ prefs, change }: SectionProps) {
     change({ soundPack: "tones" });
   }
 
-  const off = !prefs.soundsEnabled;
+  const off = prefs.soundPack === "off";
   const allOn = SOUND_EVENTS.every((event) => !soundOff(prefs.soundsOff, event.id));
   // Lists what differs from each event's default, as soundOff reads it.
   const everyEvent = (on: boolean) => SOUND_EVENTS.filter((event) => QUIET_BY_DEFAULT.includes(event.id) === on).map((event) => event.id);
 
   return (
     <>
-      <Switch
-        checked={prefs.soundsEnabled}
-        label="Play sounds"
-        hint="Off, the app makes no sound for voice events. You still hear the channel."
-        onChange={(soundsEnabled) => change({ soundsEnabled })}
-      />
-      <div class="field" aria-disabled={off}>
+      <div class="field">
         <label for="voice-pack">Sound pack</label>
         <div class="vsettings__row">
-          <select id="voice-pack" class="input input--lg" disabled={off} value={prefs.soundPack} onChange={(event) => change({ soundPack: event.currentTarget.value })}>
+          <select id="voice-pack" class="input input--lg" value={prefs.soundPack} onChange={(event) => change({ soundPack: event.currentTarget.value })}>
             {BUILT_IN_PACKS.map((pack) => <option key={pack.id} value={pack.id}>{pack.name}</option>)}
             {packs.map((pack) => <option key={pack.id} value={`custom:${pack.id}`}>{pack.name}</option>)}
           </select>
@@ -361,7 +355,7 @@ function Sounds({ prefs, change }: SectionProps) {
           onChange={(event) => { void add(event.currentTarget.files); event.currentTarget.value = ""; }}
         />
         <small class="voice-form__hint">
-          A pack is a folder of audio files named after the events below, such as <code>mic_muted.wav</code> and <code>user_joined.mp3</code>. Events without a file use the tone.
+          {off ? "The app makes no sound for voice events. You still hear the channel. " : ""}A pack is a folder of audio files named after the events below, such as <code>mic_muted.wav</code> and <code>user_joined.mp3</code>. Events without a file use the tone.
           {custom && ` ${custom.name} has ${Object.keys(custom.files).length} of ${SOUND_EVENTS.length} sounds.`}
         </small>
       </div>

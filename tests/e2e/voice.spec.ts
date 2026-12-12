@@ -522,20 +522,20 @@ test("voice settings: push to talk, hotkeys, the microphone test, sound packs an
   await expect(settings.getByLabel("Sound pack", { exact: true })).toHaveValue("tones");
   // The Sounds section is longer than the dialog, and scrolls.
   expect(await settings.getByRole("tabpanel").evaluate((panel) => panel.scrollHeight > panel.clientHeight && getComputedStyle(panel).overflowY === "auto")).toBe(true);
-  // Every event can be switched off at once, or all sounds with one switch.
+  // Every event can be switched off at once, or every sound with the "No sounds" pack.
   // A few events are quiet by default, so the button starts by switching them all on.
   await settings.getByRole("button", { name: "Switch all on" }).click();
   await expect(settings.getByRole("switch", { name: /Push-to-talk pressed/ })).toBeChecked();
   await settings.getByRole("button", { name: "Switch all off" }).click();
   await expect(settings.getByRole("switch", { name: /Microphone muted/ })).not.toBeChecked();
   await expect(settings.getByRole("switch", { name: /Push-to-talk pressed/ })).not.toBeChecked();
-  await settings.getByText("Play sounds", { exact: true }).click();
-  await expect(settings.getByRole("switch", { name: /Play sounds/ })).not.toBeChecked();
-  await expect(settings.getByLabel("Sound pack", { exact: true })).toBeDisabled();
+  await settings.getByLabel("Sound pack", { exact: true }).selectOption({ label: "No sounds" });
+  await expect(settings).toContainText("The app makes no sound for voice events.");
   await expect(settings.getByRole("switch", { name: /Microphone muted/ })).toBeDisabled();
+  await expect(settings.getByRole("button", { name: /^Switch all/ })).toBeDisabled();
+  await expect(settings.getByRole("button", { name: "Play: Microphone muted" })).toHaveCount(0);
   await settings.getByRole("tabpanel").evaluate((panel) => { panel.scrollTop = 0; });
   await shot(anaPage, "33-voice-settings-sounds-off");
-  await settings.getByText("Play sounds", { exact: true }).click();
   await settings.getByLabel("Sound pack", { exact: true }).selectOption({ label: "Spoken (system voice)" });
   await settings.getByRole("tab", { name: "Playback" }).click();
   await settings.getByLabel(/^Voice volume/).fill("0.5");
