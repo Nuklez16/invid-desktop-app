@@ -11,7 +11,8 @@
     "preview": "vite preview",
     "preview:setup": "vite preview --config setup/vite.config.ts",
     "tauri": "tauri",
-    "test:e2e": "npm run build && npm run build:setup && playwright test"
+    "test:e2e": "npm run build && npm run build:setup && playwright test",
+    "test:unit": "node --test \"src/services/voice/e2ee/*.test.ts\""
   },
   "devDependencies": {
     "@playwright/test": "^1.65.2",

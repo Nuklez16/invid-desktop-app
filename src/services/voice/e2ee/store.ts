@@ -1,0 +1,262 @@
+// Local persistence: this device's keys (per server), epoch secrets and pinned devices. Values are
+// sealed with AES-256-GCM under a non-extractable CryptoKey kept in the same database, so raw keys
+// never sit in storage as plain bytes. The slot name is the AAD, so records cannot be swapped.
+import { b64, fromUtf8, unb64, utf8 } from './codec.ts';
+import { createDevice, sameDeviceKeys, verifyBundle } from './device.ts';
+import { aesDecrypt, aesEncrypt, randomBytes } from './primitives.ts';
+import type { Bytes, Device, DeviceBundle, Scope } from './types.ts';
+
+export type StoreName = 'meta' | 'devices' | 'epochs' | 'pins';
+const STORES: StoreName[] = ['meta', 'devices', 'epochs', 'pins'];
+
+/** Minimal key-value interface so tests can run without IndexedDB. Values must be structured-cloneable. */
+export interface KvBackend {
+  get(store: StoreName, key: string): Promise<unknown>;
+  put(store: StoreName, key: string, value: unknown): Promise<void>;
+  /** Stores `value` unless the key exists; returns whichever value is now stored. */
+  putIfAbsent(store: StoreName, key: string, value: unknown): Promise<unknown>;
+  delete(store: StoreName, key: string): Promise<void>;
+  keys(store: StoreName, prefix: string): Promise<string[]>;
+}
+
+/** "host:port" of a server, the key everything is stored under. */
+export const serverKeyOf = (host: string, port: number | string): string => `${host}:${port}`;
+
+// --- IndexedDB backend ---
+
+const req = <T>(r: IDBRequest<T>): Promise<T> =>
+  new Promise((resolve, reject) => {
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+  });
+
+const done = (tx: IDBTransaction): Promise<void> =>
+  new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error ?? new Error('transaction aborted'));
+  });
+
+export function indexedDbBackend(name = 'invid-e2ee', factory: IDBFactory = globalThis.indexedDB): KvBackend {
+  let dbp: Promise<IDBDatabase> | undefined;
+  const db = () =>
+    (dbp ??= new Promise((resolve, reject) => {
+      const open = factory.open(name, 1);
+      open.onupgradeneeded = () => {
+        for (const s of STORES) if (!open.result.objectStoreNames.contains(s)) open.result.createObjectStore(s);
+      };
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    }));
+
+  return {
+    async get(store, key) {
+      return req((await db()).transaction(store, 'readonly').objectStore(store).get(key));
+    },
+    async put(store, key, value) {
+      const tx = (await db()).transaction(store, 'readwrite');
+      tx.objectStore(store).put(value, key);
+      await done(tx);
+    },
+    async putIfAbsent(store, key, value) {
+      // Read and write in one transaction so two windows cannot both create the value.
+      const tx = (await db()).transaction(store, 'readwrite');
+      const os = tx.objectStore(store);
+      let result: unknown = value;
+      const get = os.get(key);
+      get.onsuccess = () => {
+        if (get.result !== undefined) result = get.result;
+        else os.put(value, key);
+      };
+      await done(tx);
+      return result;
+    },
+    async delete(store, key) {
+      const tx = (await db()).transaction(store, 'readwrite');
+      tx.objectStore(store).delete(key);
+      await done(tx);
+    },
+    async keys(store, prefix) {
+      const range = IDBKeyRange.bound(prefix, prefix + '￿');
+      const keys = await req((await db()).transaction(store, 'readonly').objectStore(store).getAllKeys(range));
+      return keys.map(String);
+    },
+  };
+}
+
+// --- In-memory backend (tests, or a browser without IndexedDB) ---
+
+export function memoryBackend(): KvBackend {
+  const maps = new Map<StoreName, Map<string, unknown>>(STORES.map((s) => [s, new Map()]));
+  const m = (s: StoreName) => maps.get(s)!;
+  return {
+    async get(s, k) {
+      return m(s).get(k);
+    },
+    async put(s, k, v) {
+      m(s).set(k, v);
+    },
+    async putIfAbsent(s, k, v) {
+      if (!m(s).has(k)) m(s).set(k, v);
+      return m(s).get(k);
+    },
+    async delete(s, k) {
+      m(s).delete(k);
+    },
+    async keys(s, prefix) {
+      return [...m(s).keys()].filter((k) => k.startsWith(prefix)).sort();
+    },
+  };
+}
+
+// --- Encrypted store ---
+
+interface SealedValue {
+  iv: Uint8Array;
+  ct: Uint8Array;
+}
+
+interface StoredDevice {
+  bundle: DeviceBundle;
+  secrets: { x25519: string; mlkem: string; ed25519: string };
+}
+
+export interface PinResult {
+  /** Devices pinned by this call (first sight of the person, or a new device of someone pinned). */
+  added: DeviceBundle[];
+  /** Already pinned deviceIds whose keys changed; the new keys are now pinned. */
+  replaced: DeviceBundle[];
+  /** True when someone who was already pinned gained a device or changed one: tell the user. */
+  changed: boolean;
+  /** userIds affected by `changed`. */
+  changedUsers: number[];
+  /** Bundles ignored because their signature or shape did not verify. */
+  invalid: number;
+}
+
+const epochKey = (server: string, scope: Scope, channelId: string, epoch: number) =>
+  `${server}\0${scope}\0${channelId}\0${String(epoch).padStart(12, '0')}`;
+
+export class E2eeStore {
+  private wrapKey?: Promise<CryptoKey>;
+  private pinQueue: Promise<unknown> = Promise.resolve();
+  private readonly backend: KvBackend;
+
+  constructor(backend?: KvBackend) {
+    this.backend = backend ?? indexedDbBackend();
+  }
+
+  private key(): Promise<CryptoKey> {
+    return (this.wrapKey ??= (async () => {
+      const fresh = await globalThis.crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+      return (await this.backend.putIfAbsent('meta', 'wrap-key', fresh)) as CryptoKey;
+    })());
+  }
+
+  private async write(store: StoreName, key: string, value: unknown): Promise<void> {
+    const iv = randomBytes(12);
+    const ct = await aesEncrypt(await this.key(), iv, utf8(JSON.stringify(value)), utf8(store + '\0' + key));
+    await this.backend.put(store, key, { iv, ct } satisfies SealedValue);
+  }
+
+  private async read<T>(store: StoreName, key: string): Promise<T | null> {
+    const v = (await this.backend.get(store, key)) as SealedValue | undefined;
+    if (!v) return null;
+    const plain = await aesDecrypt(await this.key(), v.iv, v.ct, utf8(store + '\0' + key));
+    return JSON.parse(fromUtf8(plain)) as T;
+  }
+
+  async loadDevice(server: string): Promise<Device | null> {
+    const d = await this.read<StoredDevice>('devices', server);
+    if (!d) return null;
+    return {
+      bundle: d.bundle,
+      secrets: { x25519: unb64(d.secrets.x25519, 32), mlkem: unb64(d.secrets.mlkem, 2400), ed25519: unb64(d.secrets.ed25519, 32) },
+    };
+  }
+
+  async saveDevice(server: string, device: Device): Promise<void> {
+    const { x25519, mlkem, ed25519 } = device.secrets;
+    await this.write('devices', server, {
+      bundle: device.bundle,
+      secrets: { x25519: b64(x25519), mlkem: b64(mlkem), ed25519: b64(ed25519) },
+    } satisfies StoredDevice);
+  }
+
+  /** This computer's device for a server, created on first use (or when the account changed). */
+  async deviceFor(server: string, userId: number): Promise<Device> {
+    const existing = await this.loadDevice(server);
+    if (existing && existing.bundle.userId === userId) return existing;
+    const device = createDevice(userId);
+    await this.saveDevice(server, device);
+    return device;
+  }
+
+  saveEpochSecret(server: string, scope: Scope, channelId: string, epoch: number, secret: Uint8Array): Promise<void> {
+    return this.write('epochs', epochKey(server, scope, channelId, epoch), b64(secret));
+  }
+
+  async loadEpochSecret(server: string, scope: Scope, channelId: string, epoch: number): Promise<Bytes | null> {
+    const s = await this.read<string>('epochs', epochKey(server, scope, channelId, epoch));
+    return s === null ? null : unb64(s, 32);
+  }
+
+  /** Epoch numbers held for a channel, ascending. */
+  async listEpochs(server: string, scope: Scope, channelId: string): Promise<number[]> {
+    const prefix = `${server}\0${scope}\0${channelId}\0`;
+    const keys = await this.backend.keys('epochs', prefix);
+    return keys.map((k) => Number(k.slice(prefix.length))).filter(Number.isSafeInteger).sort((a, b) => a - b);
+  }
+
+  async pinned(server: string, userId: number): Promise<DeviceBundle[]> {
+    return (await this.read<DeviceBundle[]>('pins', `${server}\0${userId}`)) ?? [];
+  }
+
+  /**
+   * Trust on first use. Bundles may belong to several people. A person seen for the first time is
+   * pinned silently; a new or re-keyed device for someone already pinned sets `changed`. Pins are
+   * never removed here (a device missing from the list is not a security event).
+   */
+  pin(server: string, bundles: DeviceBundle[]): Promise<PinResult> {
+    // Serialised: pin is read-modify-write per person.
+    const run = this.pinQueue.then(() => this.pinNow(server, bundles));
+    this.pinQueue = run.catch(() => undefined);
+    return run;
+  }
+
+  private async pinNow(server: string, bundles: DeviceBundle[]): Promise<PinResult> {
+    const result: PinResult = { added: [], replaced: [], changed: false, changedUsers: [], invalid: 0 };
+    const byUser = new Map<number, DeviceBundle[]>();
+    for (const b of bundles) {
+      if (!verifyBundle(b)) {
+        result.invalid++;
+        continue;
+      }
+      byUser.set(b.userId, [...(byUser.get(b.userId) ?? []), b]);
+    }
+    for (const [userId, incoming] of byUser) {
+      const pins = await this.pinned(server, userId);
+      const firstSight = pins.length === 0;
+      let touched = false;
+      for (const b of incoming) {
+        const i = pins.findIndex((p) => p.deviceId === b.deviceId);
+        if (i < 0) {
+          pins.push(b);
+          result.added.push(b);
+          touched = true;
+        } else if (!sameDeviceKeys(pins[i], b)) {
+          pins[i] = b;
+          result.replaced.push(b);
+          touched = true;
+        }
+      }
+      if (!touched) continue;
+      await this.write('pins', `${server}\0${userId}`, pins);
+      if (!firstSight) {
+        result.changed = true;
+        result.changedUsers.push(userId);
+      }
+    }
+    return result;
+  }
+}
