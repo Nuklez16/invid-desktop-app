@@ -7,6 +7,7 @@ import type { ComponentChildren } from "preact";
 import { createPortal } from "preact/compat";
 import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { clockTime, dayLabel, sameDay } from "../../components/time";
+import { openMenu } from "../../components/contextMenu";
 import { Avatar, Icon, IconButton, useDismiss } from "../../components/ui";
 import { loadVoicePrefs, saveVoicePrefs } from "../../services/voice/bookmarks";
 import type { LogEntry, LogKind, VoiceClient, VoiceState } from "../../services/voice/client";
@@ -410,6 +411,11 @@ const LOG_FILTERS: { kind: LogKind; label: string; icon: string }[] = [
  */
 export function ServerLogPanel({ state, voice, onClose }: { state: VoiceState; voice: VoiceClient; onClose: () => void }) {
   const [hidden, setHidden] = useState<string[]>(() => loadVoicePrefs().logHidden);
+  const [muted, setMuted] = useState(() => loadVoicePrefs().logMuted);
+  const mute = (on: boolean) => {
+    setMuted(on);
+    saveVoicePrefs({ ...loadVoicePrefs(), logMuted: on });
+  };
   const list = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   const shown = state.log.filter((entry) => !hidden.includes(entry.kind));
@@ -430,9 +436,26 @@ export function ServerLogPanel({ state, voice, onClose }: { state: VoiceState; v
       <header class="vlogpanel__head">
         <Icon name="history" size={18} />
         <strong>Server log</strong>
-        <IconButton icon="delete_sweep" label="Clear the server log" onClick={() => voice.clearLog()} />
+        {muted && <span class="vlogpanel__muted" title="The feed is muted"><Icon name="notifications_off" size={16} /></span>}
+        <IconButton
+          icon="more_horiz"
+          label="Server log options"
+          onClick={(event) => openMenu(event, [
+            muted
+              ? { icon: "notifications", label: "Unmute the feed", run: () => mute(false) }
+              : { icon: "notifications_off", label: "Mute the feed", run: () => mute(true) },
+            { icon: "delete_sweep", label: "Clear the log", run: () => voice.clearLog() },
+          ])}
+        />
         <IconButton icon="close" label="Close the server log" onClick={onClose} />
       </header>
+      {muted && (
+        <div class="vlogpanel__notice" role="status">
+          <Icon name="notifications_off" size={16} />
+          <span>The feed is muted. New events aren't added or counted.</span>
+          <button type="button" class="link" onClick={() => mute(false)}>Unmute</button>
+        </div>
+      )}
       <div class="vlogpanel__filters" role="group" aria-label="Show in the log">
         {LOG_FILTERS.map((filter) => (
           <button type="button" key={filter.kind} class={`vchip vchip--${filter.kind}`} aria-pressed={!hidden.includes(filter.kind)} onClick={() => toggle(filter.kind)}>

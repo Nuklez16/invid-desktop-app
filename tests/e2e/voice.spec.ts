@@ -863,7 +863,8 @@ test("chat: reactions, replies, editing and deleting, a gallery of images, and t
   await expect(panel).not.toContainText("Connected to Friday Night Squad");
   await panel.getByRole("button", { name: "People" }).click();
   await shot(benPage, "42-voice-server-log");
-  await panel.getByRole("button", { name: "Clear the server log" }).click();
+  await panel.getByRole("button", { name: "Server log options" }).click();
+  await benPage.getByRole("menuitem", { name: "Clear the log" }).click();
   await expect(panel).toContainText("Nothing has happened since you connected.");
   await panel.getByRole("button", { name: "Close the server log" }).click();
   await expect(panel).toHaveCount(0);
@@ -877,6 +878,20 @@ test("chat: reactions, replies, editing and deleting, a gallery of images, and t
   await benPage.getByRole("button", { name: "Show the server log, 2 new" }).click();
   await expect(panel.locator(".vlogline")).toHaveText([/ana is away/, /ana is back/]);
   await expect(benPage.getByRole("button", { name: "Hide the server log" })).toBeVisible();
+  // Muting the feed stops new entries and the count until it is unmuted.
+  await panel.getByRole("button", { name: "Server log options" }).click();
+  await benPage.getByRole("menuitem", { name: "Mute the feed" }).click();
+  await expect(panel.getByRole("status")).toContainText("The feed is muted");
+  await panel.getByRole("button", { name: "Close the server log" }).click();
+  await person(anaPage, "ana").click();
+  await anaPage.getByRole("menuitem", { name: "Set away" }).click();
+  await anaPage.getByRole("dialog").getByRole("button", { name: "Go away" }).click();
+  await expect(person(benPage, "ana")).toHaveAttribute("aria-label", /away/);
+  await expect(benPage.getByRole("button", { name: "Show the server log" })).toBeVisible();
+  await benPage.getByRole("button", { name: "Show the server log" }).click();
+  await expect(panel.locator(".vlogline")).toHaveCount(2);
+  await panel.getByRole("button", { name: "Unmute" }).click();
+  await expect(panel.getByRole("status")).toHaveCount(0);
 
   await anaPage.context().close();
   await benPage.context().close();

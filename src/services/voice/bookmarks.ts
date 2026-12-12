@@ -109,6 +109,8 @@ export interface VoicePrefs {
   showLog: boolean;
   /** Kinds of server log entry hidden by its filters. */
   logHidden: string[];
+  /** The server log's feed is muted: nothing new is added and nothing is counted. */
+  logMuted: boolean;
 }
 
 const PREFS_KEY = "invid.voice.prefs";
@@ -137,6 +139,7 @@ export const DEFAULT_VOICE_PREFS: VoicePrefs = {
   awayMessage: "",
   showLog: false,
   logHidden: [],
+  logMuted: false,
 };
 
 export function loadVoicePrefs(): VoicePrefs {

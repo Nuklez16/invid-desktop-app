@@ -387,6 +387,7 @@ export class VoiceClient {
   private logSeq = 0;
 
   private logEvent(kind: LogKind, icon: string, text: string, who?: Member): void {
+    if (loadVoicePrefs().logMuted) return;
     const entry: LogEntry = { seq: ++this.logSeq, at: Date.now(), kind, icon, text, who: who && { id: who.id, name: who.username } };
     this.set({ log: [...this.state.log, entry].slice(-LOG_MAX) });
   }

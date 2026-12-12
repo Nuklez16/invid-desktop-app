@@ -524,6 +524,26 @@
   font-size: 14px;
 }
 
+.vlogpanel__muted {
+  display: inline-flex;
+  color: var(--ui-text-3);
+}
+
+.vlogpanel__notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--ui-border);
+  background: var(--ui-raised);
+  color: var(--ui-text-2);
+  font-size: 12px;
+}
+
+.vlogpanel__notice span {
+  flex: 1;
+}
+
 .vlogpanel__filters {
   display: flex;
   flex-wrap: wrap;
