@@ -5,9 +5,15 @@
 // livekit-client is loaded when a channel is first joined, so the messaging
 // screens do not carry it.
 
-import type { LocalTrack, LocalTrackPublication, RemoteParticipant, RemoteTrack, RemoteTrackPublication, Room } from "livekit-client";
-import { loadVoicePrefs } from "./bookmarks";
-import { Levels, type Voices } from "./levels";
+import type { LocalAudioTrack, LocalTrack, LocalTrackPublication, RemoteParticipant, RemoteTrack, RemoteTrackPublication, Room } from "livekit-client";
+import { loadVoicePrefs, type VoicePrefs } from "./bookmarks";
+import { Gate } from "./gate";
+import { decibels, Levels, THRESHOLD, type Voices } from "./levels";
+
+/** How long voice activation keeps the microphone open after the level drops, to bridge the gaps between words. */
+const VOICE_HOLD_MS = 350;
+/** How long the talking indicator stays on after the level drops while the microphone is held open. */
+const TALK_HOLD_MS = 220;
 
 /** The most a screen share is captured and sent at. */
 export const SCREEN_SHARE = { width: 1920, height: 1080, frameRate: 30, maxBitrate: 4_000_000 };
@@ -31,7 +37,16 @@ export type MediaStatus = "off" | "connecting" | "on" | "reconnecting" | "failed
 export interface ScreenShare {
   userId: number;
   username: string;
+  /** Whether this person has silenced the share's sound for themselves. */
+  muted: boolean;
   attach(element: HTMLVideoElement): () => void;
+}
+
+/** Something heard from the channel: a person's voice, or the sound of their screen share. */
+interface Heard {
+  element: HTMLMediaElement;
+  userId: number;
+  stream: boolean;
 }
 
 export interface MediaEvents {
@@ -66,8 +81,21 @@ const micReason = (failure: unknown) => {
 export class Media {
   private room?: Room;
   /** Remote audio being played, so deafen and the output device reach it. */
-  private readonly audio = new Map<string, HTMLMediaElement>();
-  private readonly screens = new Map<string, ScreenShare>();
+  private readonly audio = new Map<string, Heard>();
+  private readonly screens = new Map<string, Omit<ScreenShare, "muted">>();
+  /** People whose screen share sound is silenced here, until the app closes. */
+  private readonly quietStreams = new Set<number>();
+  private allStreamsQuiet = false;
+  private prefs: VoicePrefs = loadVoicePrefs();
+  /** What the microphone is sent through, and the audio context it runs in. */
+  private gateNode?: Gate;
+  private context?: AudioContext;
+  private installing = false;
+  private pttHeld = false;
+  private pttReleasedAt = -Infinity;
+  private pushMuted = false;
+  private voiceAt = -Infinity;
+  private loudAt = -Infinity;
   private deafened = false;
   private muted = false;
   private mayTalk = true;
@@ -84,7 +112,7 @@ export class Media {
     await this.leave();
     const generation = ++this.generation;
     this.events.status("connecting");
-    const prefs = loadVoicePrefs();
+    const prefs = (this.prefs = loadVoicePrefs());
     this.muted = options.muted;
     this.deafened = options.deafened;
     this.mayTalk = options.mayTalk;
@@ -100,7 +128,7 @@ export class Media {
           deviceId: prefs.inputId || undefined,
           echoCancellation: prefs.echoCancellation,
           noiseSuppression: prefs.noiseSuppression,
-          autoGainControl: true,
+          autoGainControl: prefs.autoGainControl,
         },
         audioOutput: { deviceId: prefs.outputId || undefined },
         publishDefaults: {
@@ -118,14 +146,22 @@ export class Media {
       // server a few times a second, is the fallback.
       const voices = () => {
         const found: Voices = new Map();
-        for (const who of [room.localParticipant, ...room.remoteParticipants.values()]) {
+        for (const who of room.remoteParticipants.values()) {
           const track = who.getTrackPublication(Track.Source.Microphone)?.track?.mediaStreamTrack;
           const id = Number(who.identity);
           if (track && Number.isFinite(id)) found.set(id, track);
         }
         return found;
       };
-      const measured = this.levels.start(voices, (ids) => this.events.speaking(ids));
+      try {
+        this.context = new AudioContext({ latencyHint: "interactive" });
+      } catch {
+        // Without Web Audio the microphone is sent as it is, always open.
+      }
+      const measured = this.levels.start(voices, (ids) => this.events.speaking(ids), {
+        id: () => Number(room.localParticipant.identity),
+        gate: (now) => this.gate(now),
+      });
       const talkers = () => {
         if (!measured) this.events.speaking(room.activeSpeakers.map((who) => Number(who.identity)).filter(Number.isFinite));
       };
@@ -134,9 +170,9 @@ export class Media {
         .on(RoomEvent.ActiveSpeakersChanged, talkers)
         .on(RoomEvent.TrackSubscribed, (track: RemoteTrack, publication, who) => {
           if (track.kind === Track.Kind.Audio) {
-            const element = track.attach();
-            element.muted = this.deafened;
-            this.audio.set(key(publication, who), element);
+            const heard = { element: track.attach(), userId: Number(who.identity), stream: publication.source === Track.Source.ScreenShareAudio };
+            this.audio.set(key(publication, who), heard);
+            this.applyHeard(heard);
           } else if (publication.source === Track.Source.ScreenShare) {
             this.screens.set(key(publication, who), {
               userId: Number(who.identity),
@@ -146,13 +182,13 @@ export class Media {
                 return () => void track.detach(element);
               },
             });
-            this.events.shares([...this.screens.values()]);
+            this.emitShares();
           }
         })
         .on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack, publication, who) => {
           track.detach().forEach((element) => element.remove());
           this.audio.delete(key(publication, who));
-          if (this.screens.delete(key(publication, who))) this.events.shares([...this.screens.values()]);
+          if (this.screens.delete(key(publication, who))) this.emitShares();
         })
         .on(RoomEvent.LocalTrackUnpublished, (publication: LocalTrackPublication) => {
           // The system's own "Stop sharing" button ends a share from outside the app.
@@ -181,6 +217,122 @@ export class Media {
     }
   }
 
+  private emitShares(): void {
+    this.events.shares([...this.screens.values()].map((share) => ({ ...share, muted: this.allStreamsQuiet || this.quietStreams.has(share.userId) })));
+  }
+
+  /** Sets one thing heard to the volume and silence the settings ask for. */
+  private applyHeard({ element, userId, stream }: Heard): void {
+    const own = this.prefs.userVolume[String(userId)] ?? 1;
+    element.volume = Math.min(1, Math.max(0, this.prefs.outputVolume * own));
+    element.muted = this.deafened
+      || this.prefs.mutedUsers.includes(userId)
+      || (stream && (this.allStreamsQuiet || this.quietStreams.has(userId)));
+  }
+
+  private applyAllHeard(): void {
+    for (const heard of this.audio.values()) this.applyHeard(heard);
+  }
+
+  /** Silences or restores the sound of one person's screen share, for this person only. */
+  setStreamMuted(userId: number, muted: boolean): void {
+    if (muted) this.quietStreams.add(userId);
+    else this.quietStreams.delete(userId);
+    this.applyAllHeard();
+    this.emitShares();
+  }
+
+  /** Silences or restores the sound of every screen share. Resolves the new state. */
+  toggleStreamsMuted(): boolean {
+    this.allStreamsQuiet = !this.allStreamsQuiet;
+    if (!this.allStreamsQuiet) this.quietStreams.clear();
+    this.applyAllHeard();
+    this.emitShares();
+    return this.allStreamsQuiet;
+  }
+
+  /** Puts the gate on the microphone track once there is one and audio can run. */
+  private async installGate(): Promise<void> {
+    const track = this.microphone() as LocalAudioTrack | undefined;
+    const context = this.context;
+    if (!track || !context || this.installing) return;
+    if (context.state !== "running") {
+      // Created before a click in some cases; it can only run after one.
+      // Until then the microphone is sent ungated rather than not at all.
+      void context.resume().catch(() => undefined);
+      return;
+    }
+    this.installing = true;
+    try {
+      const gate = new Gate();
+      await track.setAudioContext(context);
+      await track.setProcessor(gate as unknown as Parameters<LocalAudioTrack["setProcessor"]>[0]);
+      this.gateNode = gate;
+    } catch {
+      // Left ungated: heard all the time, which beats not being heard.
+    } finally {
+      this.installing = false;
+    }
+  }
+
+  /**
+   * Decides, from the microphone's level, whether it transmits right now, and
+   * opens or shuts the gate. Returns whether the person counts as talking.
+   */
+  private gate(now: number): boolean {
+    const track = this.microphone();
+    if (!track || track.isMuted) return false;
+    const gate = this.gateNode;
+    if (!gate || track.getProcessor() !== (gate as unknown)) {
+      void this.installGate();
+      return false;
+    }
+    const rms = gate.level();
+    const { transmit, sensitivity, pttReleaseMs } = this.prefs;
+    if (rms > THRESHOLD) this.loudAt = now;
+    let open: boolean;
+    if (transmit === "continuous") open = true;
+    else if (transmit === "ptt") open = this.pttHeld || now - this.pttReleasedAt < pttReleaseMs;
+    else {
+      if (decibels(rms) >= sensitivity) this.voiceAt = now;
+      open = now - this.voiceAt < VOICE_HOLD_MS;
+    }
+    if (this.pushMuted) open = false;
+    gate.setOpen(open);
+    return open && (transmit === "voice" || now - this.loudAt < TALK_HOLD_MS);
+  }
+
+  /** The push-to-talk key went down or up. */
+  setTalkKey(held: boolean): void {
+    if (this.pttHeld && !held) this.pttReleasedAt = performance.now();
+    this.pttHeld = held;
+  }
+
+  /** The push-to-mute key went down or up. */
+  setMuteKey(held: boolean): void {
+    this.pushMuted = held;
+  }
+
+  /** Takes up changed settings in the current channel, reopening the microphone if how it is captured changed. */
+  async applyPrefs(next: VoicePrefs): Promise<void> {
+    const before = this.prefs;
+    this.prefs = next;
+    this.applyAllHeard();
+    if (next.outputId !== before.outputId) await this.room?.switchActiveDevice("audiooutput", next.outputId || "default").catch(() => undefined);
+    const capture = (prefs: VoicePrefs) => [prefs.inputId, prefs.noiseSuppression, prefs.echoCancellation, prefs.autoGainControl].join("|");
+    if (capture(next) === capture(before)) return;
+    const room = this.room;
+    if (!room) return;
+    const options = {
+      deviceId: next.inputId || undefined,
+      echoCancellation: next.echoCancellation,
+      noiseSuppression: next.noiseSuppression,
+      autoGainControl: next.autoGainControl,
+    };
+    room.options.audioCaptureDefaults = { ...room.options.audioCaptureDefaults, ...options };
+    await (this.microphone() as LocalAudioTrack | undefined)?.restartTrack(options).catch(() => undefined);
+  }
+
   /** Opens or closes the microphone to match mute, deafen and a server mute. */
   private async applyMicrophone(): Promise<void> {
     const room = this.room;
@@ -188,10 +340,13 @@ export class Media {
     const open = !this.muted && !this.deafened && this.mayTalk;
     try {
       await room.localParticipant.setMicrophoneEnabled(open);
-      if (open) await this.applyBitrate();
     } catch (failure) {
-      if (open) this.events.micUnavailable(micReason(failure));
+      // Leaving the channel while the microphone opens is not a microphone fault.
+      if (open && this.room === room) this.events.micUnavailable(micReason(failure));
+      return;
     }
+    // Not part of opening the microphone: a failure here must not mute the person.
+    if (open) await this.applyBitrate().catch(() => undefined);
   }
 
   /** Holds the microphone's encoder to the channel's bitrate. */
@@ -260,7 +415,7 @@ export class Media {
   /** Deafened people hear nothing and are not heard, as in TeamSpeak. */
   async setDeafened(deafened: boolean): Promise<void> {
     this.deafened = deafened;
-    for (const element of this.audio.values()) element.muted = deafened;
+    this.applyAllHeard();
     await this.applyMicrophone();
   }
 
@@ -301,19 +456,19 @@ export class Media {
     return sharing;
   }
 
-  /** Switches the microphone or speakers in the current channel. */
-  async useDevice(kind: "audioinput" | "audiooutput", deviceId: string): Promise<void> {
-    await this.room?.switchActiveDevice(kind, deviceId || "default").catch(() => undefined);
-  }
-
   private clear(): void {
-    for (const element of this.audio.values()) {
+    for (const { element } of this.audio.values()) {
       element.pause();
       element.remove();
     }
     this.audio.clear();
     this.screens.clear();
     this.levels.stop();
+    this.gateNode = undefined;
+    void this.context?.close().catch(() => undefined);
+    this.context = undefined;
+    this.pttHeld = false;
+    this.pushMuted = false;
     this.room = undefined;
     this.events.speaking([]);
     this.events.shares([]);

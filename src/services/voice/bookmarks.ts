@@ -59,25 +59,88 @@ export function removeBookmark(bookmark: { host: string; port: number }): void {
   localStorage.setItem(KEY, JSON.stringify(loadBookmarks().filter((item) => !same(item, bookmark))));
 }
 
-// Microphone and speaker choices.
+// Voice settings: devices, how the microphone opens, sounds and hotkeys.
+
+/** How the microphone decides to transmit. */
+export type TransmitMode = "voice" | "ptt" | "continuous";
+
+/** A key combination bound to an action (services/voice/hotkeys.ts). */
+export interface Hotkey {
+  action: string;
+  /** Modifiers then a key code, as in "Control+Shift+KeyM"; empty until set. */
+  keys: string;
+}
+
 export interface VoicePrefs {
   inputId: string;
   outputId: string;
   noiseSuppression: boolean;
   echoCancellation: boolean;
+  autoGainControl: boolean;
+  transmit: TransmitMode;
+  /** Voice activation opens the microphone above this level, in dBFS. */
+  sensitivity: number;
+  /** How long the microphone stays open after the push-to-talk key is let go. */
+  pttReleaseMs: number;
+  /** Everything heard from the channel, 0 to 1. */
+  outputVolume: number;
+  /** A built-in sound pack's id, or "custom:<id>" for an imported one. */
+  soundPack: string;
+  soundVolume: number;
+  /** Sound events switched off. */
+  soundsOff: string[];
+  hotkeys: Hotkey[];
+  /** Whether hotkeys work while another app has the focus. */
+  globalHotkeys: boolean;
+  /** People this person has turned down or up, 0 to 2. */
+  userVolume: Record<string, number>;
+  /** People this person does not want to hear. */
+  mutedUsers: number[];
 }
 
 const PREFS_KEY = "invid.voice.prefs";
-const defaults: VoicePrefs = { inputId: "", outputId: "", noiseSuppression: true, echoCancellation: true };
+export const DEFAULT_VOICE_PREFS: VoicePrefs = {
+  inputId: "",
+  outputId: "",
+  noiseSuppression: true,
+  echoCancellation: true,
+  autoGainControl: true,
+  transmit: "voice",
+  sensitivity: -45,
+  pttReleaseMs: 200,
+  outputVolume: 1,
+  soundPack: "tones",
+  soundVolume: 0.6,
+  soundsOff: [],
+  hotkeys: [],
+  globalHotkeys: true,
+  userVolume: {},
+  mutedUsers: [],
+};
 
 export function loadVoicePrefs(): VoicePrefs {
   try {
-    return { ...defaults, ...JSON.parse(localStorage.getItem(PREFS_KEY) || "{}") };
+    const stored = JSON.parse(localStorage.getItem(PREFS_KEY) || "{}") as Partial<VoicePrefs>;
+    const prefs = { ...DEFAULT_VOICE_PREFS, ...stored };
+    if (!Array.isArray(prefs.hotkeys)) prefs.hotkeys = [];
+    if (!Array.isArray(prefs.soundsOff)) prefs.soundsOff = [];
+    if (!Array.isArray(prefs.mutedUsers)) prefs.mutedUsers = [];
+    if (!prefs.userVolume || typeof prefs.userVolume !== "object") prefs.userVolume = {};
+    return prefs;
   } catch {
-    return defaults;
+    return DEFAULT_VOICE_PREFS;
   }
+}
+
+const prefsListeners = new Set<(prefs: VoicePrefs) => void>();
+
+/** Called with the new settings whenever they are saved. */
+export function onVoicePrefs(listener: (prefs: VoicePrefs) => void): () => void {
+  prefsListeners.add(listener);
+  return () => void prefsListeners.delete(listener);
 }
 
 export function saveVoicePrefs(prefs: VoicePrefs): void {
   localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+  for (const listener of prefsListeners) listener(prefs);
 }

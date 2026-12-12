@@ -6,9 +6,31 @@
 export type Voices = Map<number, MediaStreamTrack>;
 
 /** How often the levels are read. */
-const INTERVAL_MS = 40;
+const INTERVAL_MS = 20;
 /** RMS above which someone counts as talking: about -40 dBFS. */
-const THRESHOLD = 0.01;
+export const THRESHOLD = 0.01;
+
+/** A level as decibels below full scale, as the sensitivity setting is given. */
+export const decibels = (rms: number) => (rms > 0.00001 ? 20 * Math.log10(rms) : -100);
+
+/** The level of the samples an analyser holds right now. */
+export function rmsOf(analyser: AnalyserNode, samples: Float32Array<ArrayBuffer>): number {
+  analyser.getFloatTimeDomainData(samples);
+  let sum = 0;
+  for (const sample of samples) sum += sample * sample;
+  return Math.sqrt(sum / samples.length);
+}
+
+/**
+ * This person's own microphone, which is measured where it is gated
+ * (services/voice/gate.ts) rather than here. `gate` is called on every tick,
+ * decides whether the microphone transmits, and answers whether the person
+ * counts as talking.
+ */
+export interface LocalVoice {
+  id(): number | undefined;
+  gate(now: number): boolean;
+}
 /** How long the indicator stays on after the level drops, to bridge the gaps between words. */
 const HOLD_MS = 220;
 
@@ -23,14 +45,14 @@ export class Levels {
   private context: AudioContext | undefined;
   private timer: number | undefined;
   private readonly meters = new Map<number, Meter>();
-  private readonly samples = new Float32Array(1024);
+  private readonly samples = new Float32Array(new ArrayBuffer(1024 * 4));
   private talking = "";
 
   /**
    * `voices` is asked on every tick, since tracks come and go as people join,
    * leave and mute. Returns false where the WebView cannot analyse audio.
    */
-  start(voices: () => Voices, changed: (ids: number[]) => void): boolean {
+  start(voices: () => Voices, changed: (ids: number[]) => void, local?: LocalVoice): boolean {
     this.stop();
     try {
       this.context = new AudioContext({ latencyHint: "interactive" });
@@ -47,13 +69,12 @@ export class Levels {
         if (current.get(id) !== meter.track) this.drop(id);
       }
       const ids: number[] = [];
+      const me = local?.id();
+      if (local && me !== undefined && local.gate(now)) ids.push(me);
       for (const [id, track] of current) {
         const meter = this.meters.get(id) ?? this.watch(context, id, track);
         if (track.enabled && !track.muted && track.readyState === "live") {
-          meter.analyser.getFloatTimeDomainData(this.samples);
-          let sum = 0;
-          for (const sample of this.samples) sum += sample * sample;
-          if (Math.sqrt(sum / this.samples.length) > THRESHOLD) meter.lastLoud = now;
+          if (rmsOf(meter.analyser, this.samples) > THRESHOLD) meter.lastLoud = now;
         } else {
           meter.lastLoud = -Infinity;
         }

@@ -4,7 +4,9 @@
 
 import { useEffect, useState } from "preact/hooks";
 import type { Session } from "../api/auth";
-import { addressOf, saveBookmark, type Bookmark } from "./bookmarks";
+import { addressOf, loadVoicePrefs, onVoicePrefs, saveBookmark, saveVoicePrefs, type Bookmark, type VoicePrefs } from "./bookmarks";
+import { Hotkeys } from "./hotkeys";
+import { playSound } from "./sounds";
 import { Media, type MediaCounters, type MediaStatus, type ScreenShare } from "./media";
 import { openTunnel, type Tunnel } from "./tunnel";
 import {
@@ -65,6 +67,8 @@ export interface VoiceState {
   fileLimit: FileLimit;
   /** Bumped per channel when its files change, so an open list reloads. */
   filesChanged: Record<string, number>;
+  /** Hotkeys the system would not register, usually because another app holds them. */
+  hotkeysFailed: string[];
 }
 
 const IDLE: VoiceState = {
@@ -86,6 +90,7 @@ const IDLE: VoiceState = {
   messageLimit: 2000,
   fileLimit: { maxBytes: 0, enabled: false },
   filesChanged: {},
+  hotkeysFailed: [],
 };
 
 const EMPTY_TEXT: ChannelText = { messages: [], hasMore: false, loaded: false, loading: false };
@@ -116,6 +121,7 @@ export class VoiceClient {
   state: VoiceState = IDLE;
   private readonly listeners = new Set<() => void>();
   private readonly media: Media;
+  private readonly hotkeys: Hotkeys;
   private tunnel?: Tunnel;
   private socket?: WebSocket;
   private readonly pending = new Map<number, { resolve: (value: Frame) => void; reject: (error: Error) => void; timer: number }>();
@@ -146,7 +152,10 @@ export class VoiceClient {
           this.request("activity").catch(() => undefined);
         }
       },
-      shares: (shares) => this.set({ shares }),
+      shares: (shares) => {
+        if (shares.length > this.state.shares.length) playSound("share_started");
+        this.set({ shares });
+      },
       sharing: (sharing) => this.set({ sharing }),
       micUnavailable: (reason) => {
         this.set({ muted: true });
@@ -154,6 +163,76 @@ export class VoiceClient {
         this.onNotice("Microphone unavailable", reason);
       },
     });
+    this.hotkeys = new Hotkeys((action, down) => this.hotkey(action, down));
+    // Settings saved anywhere in the app take effect at once.
+    onVoicePrefs((prefs) => {
+      void this.media.applyPrefs(prefs);
+      if (this.state.phase === "connected") this.bindHotkeys(prefs);
+    });
+  }
+
+  private bindHotkeys(prefs: VoicePrefs = loadVoicePrefs()): void {
+    void this.hotkeys.bind(prefs.hotkeys, prefs.globalHotkeys).then(() => {
+      if (this.hotkeys.failed.length === this.state.hotkeysFailed.length && this.hotkeys.failed.every((keys) => this.state.hotkeysFailed.includes(keys))) return;
+      this.set({ hotkeysFailed: [...this.hotkeys.failed] });
+    });
+  }
+
+  /** A bound key was pressed, or let go for the actions that are held. */
+  private hotkey(action: string, down: boolean): void {
+    const prefs = loadVoicePrefs();
+    const cycle = async (kind: "audioinput" | "audiooutput", key: "inputId" | "outputId", what: string) => {
+      const devices = (await navigator.mediaDevices?.enumerateDevices().catch(() => []) ?? [])
+        .filter((device) => device.kind === kind && device.deviceId && device.deviceId !== "default" && device.deviceId !== "communications");
+      if (devices.length === 0) return;
+      const next = devices[(devices.findIndex((device) => device.deviceId === prefs[key]) + 1) % devices.length];
+      saveVoicePrefs({ ...prefs, [key]: next.deviceId });
+      this.onNotice(what, next.label || "Switched");
+    };
+    switch (action) {
+      case "ptt":
+        this.media.setTalkKey(down);
+        if (prefs.transmit === "ptt" && !this.state.muted) playSound(down ? "ptt_on" : "ptt_off");
+        break;
+      case "push_mute":
+        this.media.setMuteKey(down);
+        break;
+      case "toggle_mute":
+        if (!this.state.me?.serverMuted) this.setMuted(!this.state.muted);
+        break;
+      case "toggle_deafen":
+        this.setDeafened(!this.state.deafened);
+        break;
+      case "next_input":
+        void cycle("audioinput", "inputId", "Microphone");
+        break;
+      case "next_output":
+        void cycle("audiooutput", "outputId", "Speakers");
+        break;
+      case "toggle_transmit": {
+        const transmit = prefs.transmit === "ptt" ? "voice" : "ptt";
+        saveVoicePrefs({ ...prefs, transmit });
+        this.onNotice("Microphone", transmit === "ptt" ? "Push to talk" : "Voice activation");
+        break;
+      }
+      case "toggle_streams":
+        this.onNotice("Screen shares", this.media.toggleStreamsMuted() ? "Sound muted" : "Sound on");
+        break;
+      case "volume_up":
+      case "volume_down": {
+        const outputVolume = Math.min(1, Math.max(0, Math.round((prefs.outputVolume + (action === "volume_up" ? 0.1 : -0.1)) * 10) / 10));
+        saveVoicePrefs({ ...prefs, outputVolume });
+        break;
+      }
+      case "toggle_share":
+        if (this.state.media === "on") void this.setSharing(!this.state.sharing).catch(() => undefined);
+        break;
+      case "disconnect":
+        void this.disconnect();
+        break;
+      default:
+        break;
+    }
   }
 
   subscribe(listener: () => void): () => void {
@@ -235,6 +314,8 @@ export class VoiceClient {
       fileLimit: limits?.file ?? IDLE.fileLimit,
       notice: "",
     });
+    this.bindHotkeys();
+    playSound("connected");
   }
 
   /** Opens the live connection and resolves with the server's `hello`. */
@@ -273,6 +354,7 @@ export class VoiceClient {
   async disconnect(): Promise<void> {
     this.target = undefined;
     clearTimeout(this.retryTimer);
+    if (this.state.phase === "connected") playSound("disconnected");
     this.teardown();
     await this.media.leave();
     if (this.state.phase !== "idle") this.set({ ...IDLE, notice: this.state.notice });
@@ -290,6 +372,7 @@ export class VoiceClient {
     window.clearInterval(this.statsTimer);
     this.statsTimer = undefined;
     this.lastCounters = undefined;
+    this.hotkeys.stop();
     this.token = "";
     this.tunnel?.close();
     this.tunnel = undefined;
@@ -299,6 +382,7 @@ export class VoiceClient {
   private lost(): void {
     const target = this.target;
     const channelId = this.state.channelId;
+    if (this.state.phase === "connected") playSound("connection_lost");
     this.teardown();
     void this.media.leave();
     if (!target) return;
@@ -380,11 +464,21 @@ export class VoiceClient {
       case "presence": {
         const members = frame.members as Member[];
         const mine = members.find((member) => member.id === this.state.me?.id);
+        // People arriving in or leaving the channel this person stays in.
+        const here = this.state.channelId;
+        if (here && mine?.channelId === here) {
+          const inside = (list: Member[]) => new Set(list.filter((member) => member.channelId === here && member.id !== mine.id).map((member) => member.id));
+          const before = inside(this.state.members);
+          const after = inside(members);
+          if ([...after].some((id) => !before.has(id))) playSound("user_joined");
+          else if ([...before].some((id) => !after.has(id))) playSound("user_left");
+        }
         this.set({ members, channelId: mine?.channelId ?? null });
         break;
       }
       case "me": {
         const me = frame.me as Me;
+        if (me.serverMuted && !this.state.me?.serverMuted) playSound("server_muted");
         this.set({ me });
         void this.media.setMayTalk(!me.serverMuted);
         break;
@@ -403,6 +497,7 @@ export class VoiceClient {
       case "moved": {
         const channelId = typeof frame.channelId === "string" ? frame.channelId : null;
         if (reason) this.onNotice(channelId ? "You were moved" : "You were removed from the channel", reason);
+        playSound("moved");
         if (channelId && typeof frame.token === "string") void this.startMedia(channelId, frame.token);
         else {
           this.set({ channelId: null });
@@ -425,6 +520,7 @@ export class VoiceClient {
         this.set({ server: frame.server as VoiceState["server"] });
         break;
       case "kicked":
+        playSound("kicked");
         this.end(reason ? `You were kicked: ${reason}` : "You were kicked from the server.");
         break;
       case "banned":
@@ -458,6 +554,7 @@ export class VoiceClient {
   async join(channelId: string): Promise<void> {
     if (channelId === this.state.channelId && this.state.media !== "failed" && this.state.media !== "off") return;
     const { token } = await this.request<{ token: string }>("channel.join", { channelId });
+    if (this.state.channelId && this.state.channelId !== channelId) playSound("channel_switched");
     await this.startMedia(channelId, token);
   }
 
@@ -474,12 +571,15 @@ export class VoiceClient {
   setMuted(muted: boolean): void {
     // Unmuting while deafened would talk into a channel you cannot hear.
     const deafened = muted ? this.state.deafened : false;
+    if (muted !== this.state.muted) playSound(muted ? "mic_muted" : "mic_unmuted");
+    else if (deafened !== this.state.deafened) playSound("sound_unmuted");
     this.set({ muted, deafened });
     void this.media.setDeafened(deafened).then(() => this.media.setMuted(muted));
     this.report();
   }
 
   setDeafened(deafened: boolean): void {
+    if (deafened !== this.state.deafened) playSound(deafened ? "sound_muted" : "sound_unmuted");
     this.set({ deafened });
     void this.media.setDeafened(deafened);
     this.report();
@@ -489,8 +589,9 @@ export class VoiceClient {
     await this.media.setSharing(on);
   }
 
-  useDevice(kind: "audioinput" | "audiooutput", deviceId: string): void {
-    void this.media.useDevice(kind, deviceId);
+  /** Silences or restores the sound of one person's screen share, for this person only. */
+  setStreamMuted(userId: number, muted: boolean): void {
+    this.media.setStreamMuted(userId, muted);
   }
 
   // Text
@@ -507,6 +608,7 @@ export class VoiceClient {
       this.patchText(message.channelId, (text) => ({ ...text, messages: [...text.messages, message] }));
     }
     const seen = this.viewing === message.channelId && document.hasFocus();
+    if (message.author.id !== this.state.me?.id && message.channelId === this.state.channelId) playSound("message");
     if (!seen && message.author.id !== this.state.me?.id) {
       this.set({ unread: { ...this.state.unread, [message.channelId]: (this.state.unread[message.channelId] ?? 0) + 1 } });
     }
