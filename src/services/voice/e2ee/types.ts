@@ -33,7 +33,8 @@ export interface Device {
 }
 
 export interface WrapContext {
-  scope: Scope;
+  /** `poke` wraps only ever seal a poke's note (poke.ts); commits stay text or voice. */
+  scope: Scope | 'poke';
   channelId: string;
   epoch: number;
   senderDeviceId: string;

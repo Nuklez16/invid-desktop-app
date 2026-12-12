@@ -11,7 +11,7 @@ export const SECRET_BYTES = 32;
 const IV_BYTES = 12;
 
 function checkCtx(ctx: WrapContext): void {
-  if (ctx.scope !== 'text' && ctx.scope !== 'voice') throw new Error('invalid scope');
+  if (ctx.scope !== 'text' && ctx.scope !== 'voice' && ctx.scope !== 'poke') throw new Error('invalid scope');
   if (typeof ctx.channelId !== 'string' || !ctx.channelId) throw new Error('invalid channelId');
   assertEpoch(ctx.epoch);
   if (typeof ctx.senderDeviceId !== 'string' || !ctx.senderDeviceId) throw new Error('invalid sender device');

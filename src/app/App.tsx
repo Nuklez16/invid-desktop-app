@@ -11,6 +11,7 @@ import { Session, type SignedIn } from "../services/api/auth";
 import { goOffline, unreadSummary, type UnreadSummary } from "../services/api/social";
 import { useVoice, VoiceClient } from "../services/voice/client";
 import { watchVoiceNotifications } from "../services/voice/notifier";
+import { PokePopup } from "../features/voice/PokePopup";
 import { requestVoiceJump } from "../features/voice/useVoiceUi";
 import { Boot, type BootState } from "./Boot";
 import { onQuitRequested, quitApp, setUnreadBadge } from "./native";
@@ -221,6 +222,7 @@ function Workspace({ session, onSignedOut }: { session: Session; onSignedOut: ()
         onUnreadChanged={() => refresh.current()}
         onSignOut={signOut}
       />
+      <PokePopup voice={voice} />
     </>
   );
 }

@@ -361,3 +361,52 @@ test("a mention notifies with the server and channel, apart from Invid.au", asyn
   await expect(benPage.getByRole("button", { name: "Voice", exact: true })).toHaveAttribute("aria-current", "page");
   await expect(channel(benPage, "general")).toHaveAttribute("aria-current", "true");
 });
+
+test("pokes: a note pops up wherever Ben is, he pokes back, and Poke people is a role permission", async () => {
+  test.setTimeout(90_000);
+  // Ben is in Messages mode: the poke shows there as well.
+  await openMenuOf(anaPage, "ben");
+  await anaPage.getByRole("menuitem", { name: "Poke…" }).click();
+  const ask = anaPage.getByRole("dialog", { name: "Poke ben" });
+  await ask.getByLabel("Note (optional)").fill("raid in 5, get on");
+  await ask.getByRole("button", { name: "Poke", exact: true }).click();
+  await expect(ask).toHaveCount(0);
+  const popup = benPage.getByRole("dialog", { name: "ana poked you" });
+  await expect(popup).toContainText("raid in 5, get on", { timeout: 20_000 });
+  await shot(benPage, "78-voice-poke");
+
+  // Poke back: a plain poke, which Ana sees.
+  await popup.getByRole("button", { name: "Poke ana back" }).click();
+  await expect(popup.getByRole("button", { name: "Poke ana back" })).toHaveText("Poked");
+  const back = anaPage.getByRole("dialog", { name: "ben poked you" });
+  await expect(back).toContainText("Poked you", { timeout: 20_000 });
+  await back.getByRole("button", { name: "Close" }).last().click();
+  await expect(back).toHaveCount(0);
+  await popup.getByRole("button", { name: "Close" }).last().click();
+  await expect(popup).toHaveCount(0);
+
+  // Ana takes Poke people from @everyone: Ben no longer has Poke…; Ana, an Admin, keeps it.
+  await anaPage.getByRole("button", { name: "Server menu" }).click();
+  await anaPage.getByRole("menuitem", { name: "Roles" }).click();
+  const roles = anaPage.getByRole("dialog", { name: "Roles" });
+  await roles.getByRole("list", { name: "Roles, highest first" }).getByRole("button", { name: /@everyone/ }).click();
+  const edit = roles.getByRole("form", { name: "Edit @everyone" });
+  await expect(edit.getByRole("checkbox", { name: /^Poke people/ })).toBeChecked();
+  await edit.getByRole("checkbox", { name: /^Poke people/ }).uncheck({ force: true });
+  await edit.getByRole("button", { name: "Save changes" }).click();
+  await expect(edit.getByRole("button", { name: "Save changes" })).toBeDisabled();
+  await roles.getByRole("button", { name: "Close" }).last().click();
+  await benPage.getByRole("button", { name: "Voice", exact: true }).click();
+  await expect(async () => {
+    await openMenuOf(benPage, "ana");
+    try {
+      await expect(benPage.getByRole("menuitem", { name: "Client info" })).toBeVisible({ timeout: 1_000 });
+      await expect(benPage.getByRole("menuitem", { name: "Poke…" })).toHaveCount(0, { timeout: 1_000 });
+    } finally {
+      await benPage.keyboard.press("Escape");
+    }
+  }).toPass({ timeout: 15_000 });
+  await openMenuOf(anaPage, "ben");
+  await expect(anaPage.getByRole("menuitem", { name: "Poke…" })).toBeVisible();
+  await anaPage.keyboard.press("Escape");
+});

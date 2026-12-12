@@ -10,6 +10,7 @@ import {
   CHANNEL_NOTIFY_LEVELS, channelNotifyPrefs, loadServerNotifyPrefs, updateChannelNotifyPrefs, updateServerNotifyPrefs,
 } from "../../services/voice/notifications";
 import { canServer, isAdmin, outranks, untilLabel } from "../../services/voice/permissions";
+import { POKE_TEXT_MAX } from "../../services/voice/e2ee";
 import type { Channel, ChannelKind, Member } from "../../services/voice/types";
 import type { Ask } from "./useVoiceUi";
 import { act } from "./util";
@@ -135,6 +136,17 @@ export function memberMenu(context: MenuContext, event: MouseEvent, member: Memb
       ? { icon: "volume_up", label: "Unmute for me", run: () => hear(member.id, false) }
       : { icon: "volume_off", label: "Mute for me", run: () => hear(member.id, true) }),
     !self && { icon: "tune", label: "Volume", run: () => setAsk({ kind: "volume", member }) },
+    !self && voice.can("member.poke") && {
+      icon: "notifications_active",
+      label: "Poke…",
+      run: () => setAsk({
+        kind: "text", title: `Poke ${member.username}`, label: "Note (optional)", action: "Poke", optional: true, maxLength: POKE_TEXT_MAX,
+        run: async (note) => {
+          await voice.poke(member.id, note);
+          toast("Poked", `${member.username} gets your poke.`);
+        },
+      }),
+    },
     self && (state.away
       ? { icon: "schedule", label: "Come back", run: () => voice.setAway(false) }
       : { icon: "schedule", label: "Set away", run: () => setAsk({ kind: "text", title: "Set away", label: "Away message (optional)", action: "Go away", optional: true, maxLength: 80, run: async (message) => voice.setAway(true, message) }) }),

@@ -111,12 +111,26 @@ export interface VoiceState {
   slowUntil: Record<string, number>;
   /** The latest request to show a message in another channel or thread; the screen selecting channels follows it. */
   jump: JumpRequest | null;
+  /** Pokes waiting to be closed, oldest first. */
+  pokes: ReceivedPoke[];
 }
 
 /** The newest message read in a channel, and how many messages after it mention this person (server's count). */
 export interface ReadMarker {
   lastReadId: number;
   mentions: number;
+}
+
+/** A poke someone sent this person, shown until they close it. */
+export interface ReceivedPoke {
+  /** Increasing, for keys. */
+  id: number;
+  from: { id: number; name: string };
+  at: number;
+  /** The note, opened; null when there was none. */
+  note: string | null;
+  /** A note came but this device couldn't open it or check who signed it. */
+  unreadable: boolean;
 }
 
 /** What a server log entry is about, for filtering. */
@@ -175,6 +189,7 @@ export const IDLE: VoiceState = {
   pinsChanged: {},
   slowUntil: {},
   jump: null,
+  pokes: [],
 };
 
 export const EMPTY_TEXT: ChannelText = {

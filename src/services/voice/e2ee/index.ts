@@ -20,3 +20,5 @@ export { encryptFile, decryptFile, sealFileMeta, openFileMeta } from './files.ts
 export type { SealFileMetaInput, OpenFileMetaInput, OpenedFileMeta } from './files.ts';
 export { E2eeStore, indexedDbBackend, memoryBackend, serverKeyOf, accountKeyOf } from './store.ts';
 export type { KvBackend, PinResult, StoreName } from './store.ts';
+export { sealPoke, openPoke, POKE_TEXT_MAX } from './poke.ts';
+export type { SealedPoke, SealPokeInput, OpenPokeInput } from './poke.ts';

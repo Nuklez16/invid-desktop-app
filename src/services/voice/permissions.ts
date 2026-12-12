@@ -16,7 +16,7 @@ export const ADMIN_ROLE = "admin";
 export type ChannelKey =
   | "channel.view" | "voice.connect" | "voice.speak" | "voice.screenshare"
   | "text.send" | "text.attach" | "text.react" | "text.mentionEveryone" | "text.manage" | "text.bypassSlowmode" | "thread.create";
-export type ServerKey = "channel.manage" | "member.kick" | "member.move" | "member.mute" | "member.ban" | "role.manage" | "server.manage";
+export type ServerKey = "channel.manage" | "member.poke" | "member.kick" | "member.move" | "member.mute" | "member.ban" | "role.manage" | "server.manage";
 export type PermissionKey = ChannelKey | ServerKey;
 
 export interface PermissionInfo {
@@ -67,6 +67,7 @@ export const SERVER_GROUPS: PermissionGroup[] = [
       { key: "channel.manage", label: "Manage channels", hint: "Create, edit, reorder and delete channels, set their permissions and slow mode." },
       { key: "role.manage", label: "Manage roles", hint: "Create, edit and reorder roles below their own highest role, and give them to people." },
       { key: "server.manage", label: "Manage the server", hint: "Change the server's anti-spam settings." },
+      { key: "member.poke", label: "Poke people", hint: "Send someone a pop-up with a sound and an optional short note. Everyone can by default." },
     ],
   },
   {

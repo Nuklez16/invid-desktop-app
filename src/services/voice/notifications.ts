@@ -329,39 +329,70 @@ async function allowed(): Promise<boolean> {
  */
 export async function notifyVoice(notification: VoiceNotification): Promise<void> {
   if (notification.mentioned) playMentionSound();
-  const title = voiceNotificationTitle(notification.serverName, notification.channelName);
-  const body = voiceNotificationBody(notification.author, notification.text);
+  await showVoiceNotification({
+    title: voiceNotificationTitle(notification.serverName, notification.channelName),
+    body: voiceNotificationBody(notification.author, notification.text),
+    serverId: notification.serverId,
+    tag: String(notification.messageId),
+    extra: { channelId: notification.channelId, messageId: notification.messageId },
+    onOpen: notification.onOpen,
+  });
+}
+
+/**
+ * The desktop notification for a poke, while the app isn't in front: "ana
+ * poked you" and the note. The poke's own sound and pop-up are the app's
+ * (pokes.ts); the app's Do Not Disturb holds this back as it does messages.
+ */
+export async function notifyPoke(poke: { serverId: string; serverName: string; from: string; note: string | null; onOpen?: () => void }): Promise<void> {
+  if (appDoNotDisturb()) return;
+  const note = poke.note === null ? "" : Array.from(poke.note.replace(/\s+/g, " ").trim()).slice(0, NOTIFY_BODY_MAX).join("");
+  await showVoiceNotification({
+    title: `${poke.from} poked you`,
+    body: note ? `${note}\n${poke.serverName}` : poke.serverName,
+    serverId: poke.serverId,
+    tag: `poke:${Date.now()}`,
+    extra: { poke: true },
+    onOpen: poke.onOpen,
+  });
+}
+
+interface Shown {
+  title: string;
+  body: string;
+  serverId: string;
+  /** Unique within the server's group. */
+  tag: string;
+  extra: Record<string, unknown>;
+  onOpen?: () => void;
+}
+
+/**
+ * Shows a voice-server notification through the same plugin as
+ * src/app/notify.ts, under its own ids and group; never calls Invid.au or
+ * changes its counts.
+ */
+async function showVoiceNotification({ title, body, serverId, tag, extra, onOpen }: Shown): Promise<void> {
   try {
     if (isTauri()) {
       await listenForClicks();
       if (!(await allowed())) return;
       nextId = nextId >= 0x7ffffff0 ? 0x5e000000 : nextId + 1;
       const id = nextId;
-      if (notification.onOpen) {
-        opens.set(id, notification.onOpen);
+      if (onOpen) {
+        opens.set(id, onOpen);
         if (opens.size > OPENS_KEPT) opens.delete(opens.keys().next().value!);
       }
-      sendNotification({
-        id,
-        title,
-        body,
-        group: voiceNotificationGroup(notification.serverId),
-        extra: {
-          invidVoice: true,
-          serverId: notification.serverId,
-          channelId: notification.channelId,
-          messageId: notification.messageId,
-        },
-      });
+      sendNotification({ id, title, body, group: voiceNotificationGroup(serverId), extra: { invidVoice: true, serverId, ...extra } });
       return;
     }
     // In a browser (development and tests): the web notification, if allowed.
     if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
-    const shown = new Notification(title, { body, tag: `${voiceNotificationGroup(notification.serverId)}:${notification.messageId}` });
+    const shown = new Notification(title, { body, tag: `${voiceNotificationGroup(serverId)}:${tag}` });
     shown.onclick = () => {
       window.focus();
       shown.close();
-      notification.onOpen?.();
+      onOpen?.();
     };
   } catch {
     // A notification that cannot be shown is not worth an error.

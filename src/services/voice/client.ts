@@ -20,6 +20,7 @@ import { applyEvent, type EventHost } from "./events";
 import { HotkeyActions } from "./hotkeyActions";
 import { KeyManager } from "./keys";
 import { Media, NO_VOICE_ENCRYPTION } from "./media";
+import { Pokes } from "./pokes";
 import { loadVoicePrefs, onVoicePrefs, saveVoicePrefs } from "./prefs";
 import { ServerLog } from "./serverLog";
 import { playSound } from "./sounds";
@@ -82,6 +83,7 @@ export class VoiceClient {
   private readonly transfers: Transfers;
   private readonly away: Away;
   private readonly typingNotes: Typing;
+  private readonly pokes: Pokes;
   private readonly stats: StatsReporter;
   private readonly hotkeys: HotkeyActions;
   private readonly events: EventHost;
@@ -154,6 +156,7 @@ export class VoiceClient {
       bypassesSlowmode: (channelId) => this.canIn(this.parentOf(channelId), "text.bypassSlowmode"),
     });
     this.threads = new Threads({ store, request, forget: (threadId) => this.text.forget(threadId) });
+    this.pokes = new Pokes({ store, keys: this.keys, log: this.log, request });
     this.search = new Search({
       channels: () => this.state.channels.map((channel) => ({ id: channel.id, name: channel.name })),
       threads: (channelId, archived) => this.threads.list(channelId, archived),
@@ -192,6 +195,7 @@ export class VoiceClient {
       text: this.text,
       threads: this.threads,
       typing: this.typingNotes,
+      pokes: this.pokes,
       notice: (title, message) => this.onNotice(title, message),
       end: (notice, code) => this.end(notice, code),
       startMedia: (channelId, token) => this.startMedia(channelId, token),
@@ -709,6 +713,17 @@ export class VoiceClient {
 
   reorderChannels(ids: string[]): Promise<unknown> {
     return this.request("channel.reorder", { ids });
+  }
+
+  /** Pokes someone, with an optional note only their devices can read. */
+  poke(userId: number, note = ""): Promise<void> {
+    return this.pokes.send(userId, note);
+  }
+
+  /** Closes a poke on screen, or all of them. */
+  dismissPoke(id?: number): void {
+    if (id === undefined) this.pokes.dismissAll();
+    else this.pokes.dismiss(id);
   }
 
   kick(userId: number, reason: string): Promise<unknown> {

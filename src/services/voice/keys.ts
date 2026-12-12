@@ -14,7 +14,9 @@ import {
   openCommit,
   openFileMeta,
   openMessage,
+  openPoke,
   sealFileMeta,
+  sealPoke,
   sealMessage,
   securityCode,
   serverKeyOf,
@@ -29,6 +31,7 @@ import {
   type Purpose,
   type Sealed,
   type SealedAttachment,
+  type SealedPoke,
 } from "./e2ee/index.ts";
 import { VoiceError, type OpenedFile, type OpenedText } from "./types.ts";
 
@@ -555,6 +558,27 @@ export class KeyManager {
     if (!textKey) throw new VoiceError("no_key", "This channel's keys haven't reached you yet. Try again in a moment.");
     const { sealed } = await sealMessage({ channelId, epoch, authorUserId: this.me, device, textKey, body, attachments, uid, ...(mentions ? { mentions } : {}) });
     return sealed;
+  }
+
+  /** Seals a poke's note for `userId`'s devices, as the server lists them. */
+  async sealPoke(userId: number, text: string): Promise<SealedPoke> {
+    const device = this.device;
+    if (!device) throw new VoiceError("disconnected", "You are not connected to the server.");
+    const recipients = [...this.devices.values()].filter((bundle) => bundle.userId === userId);
+    if (!recipients.length) throw new VoiceError("no_key", "They have no device that can read a note yet. Poke them without one.");
+    return sealPoke({ text, device, to: userId, recipients });
+  }
+
+  /** A poke's note, or null when it isn't for this device or isn't signed by a pinned device of `from`'s. */
+  async openPoke(from: number, sealed: unknown): Promise<string | null> {
+    const device = this.device;
+    const poke = sealed as SealedPoke;
+    if (!device || !poke || typeof poke !== "object" || poke.from !== from || typeof poke.device !== "string") return null;
+    try {
+      return (await openPoke(poke, { me: device, senderBundle: await this.senderBundle(poke.device, from) })).text;
+    } catch {
+      return null;
+    }
   }
 
   /** Opens a message's sealed text. Cached by message and IV, so an edit opens afresh. */

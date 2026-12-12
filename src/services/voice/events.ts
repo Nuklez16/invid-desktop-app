@@ -6,6 +6,7 @@ import type { Frame } from "./connection";
 import type { Commit } from "./e2ee";
 import type { KeyManager } from "./keys";
 import type { Media } from "./media";
+import type { Pokes } from "./pokes";
 import type { ServerLog } from "./serverLog";
 import { playSound } from "./sounds";
 import type { StateStore, VoiceState } from "./state";
@@ -21,6 +22,7 @@ export interface EventHost {
   readonly text: TextChannels;
   readonly threads: Threads;
   readonly typing: Typing;
+  readonly pokes: Pokes;
   notice(title: string, message: string): void;
   /** The server ended the connection on purpose; `notice` says why, `code` names it for a connect in progress. */
   end(notice: string, code?: string): void;
@@ -135,6 +137,9 @@ export function applyEvent(host: EventHost, frame: Frame): void {
       void media.setMayTalk(!me.serverMuted).catch(() => undefined);
       break;
     }
+    case "poke":
+      void host.pokes.received(frame);
+      break;
     case "message": {
       const message = frame.message as TextMessage;
       host.typing.stopped(message.channelId, message.author.id);

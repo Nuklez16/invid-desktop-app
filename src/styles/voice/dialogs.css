@@ -490,6 +490,62 @@
   overflow-wrap: anywhere;
 }
 
+/* Pokes */
+.vpokes {
+  display: grid;
+  gap: 2px;
+  min-width: min(420px, 80vw);
+  max-height: 60vh;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.vpoke {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 10px;
+  border-radius: var(--ui-radius-control);
+}
+
+.vpoke__text {
+  display: grid;
+  flex: 1;
+  gap: 4px;
+  min-width: 0;
+}
+
+.vpoke__head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.vpoke__head time {
+  color: var(--ui-text-3);
+  font-size: 12px;
+}
+
+.vpoke__note {
+  color: var(--ui-text);
+  font-size: 15px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.vpoke__none {
+  color: var(--ui-text-2);
+  font-size: 13px;
+}
+
+.vpoke__actions {
+  display: flex;
+  flex-shrink: 0;
+  gap: 4px;
+}
+
 /* Role badges in client info */
 .vinfo__roles {
   display: inline-flex;
