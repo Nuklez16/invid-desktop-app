@@ -15,10 +15,11 @@ import { loadVoicePrefs, type VoicePrefs } from "./prefs";
 import { Gate } from "./gate";
 import { decibels, Levels, THRESHOLD, type Voices } from "./levels";
 import { prepareRnnoise, RNNOISE_SAMPLE_RATE, rnnoiseReady } from "./rnnoise";
-import { SCREEN_SHARE, ScreenShares, shareScreen, type ScreenShare } from "./screenShare";
+import { DEFAULT_SHARE_SETTINGS, shareBitrate } from "./captureWire";
+import { OwnShare, ScreenShares, type ScreenShare, type ShareChoice, type ShareInfo } from "./screenShare";
 import { VoiceKeys } from "./voiceKeys";
 
-export { SCREEN_SHARE, type ScreenShare };
+export type { ScreenShare, ShareChoice, ShareInfo };
 
 /** How long voice activation keeps the microphone open after the level drops, to bridge the gaps between words. */
 const VOICE_HOLD_MS = 350;
@@ -55,8 +56,8 @@ export interface MediaEvents {
   /** Ids of the people talking right now. */
   speaking(ids: number[]): void;
   shares(shares: ScreenShare[]): void;
-  /** Whether this app is sharing its screen. */
-  sharing(on: boolean): void;
+  /** This app's own screen share, or null when not sharing; `ended` says why it stopped by itself. */
+  share(info: ShareInfo | null, ended?: string): void;
   /** The microphone could not be opened; the person is left muted. */
   micUnavailable(reason: string): void;
   /** Whether a voice key is in place, so media is encrypted and the microphone may open. */
@@ -86,6 +87,8 @@ export class Media {
   /** Remote audio being played, so deafen and the output device reach it. */
   private readonly audio = new Map<string, Heard>();
   private readonly screens: ScreenShares;
+  /** Sharing this app's screen, in the room joined. */
+  private share?: OwnShare;
   private prefs: VoicePrefs = loadVoicePrefs();
   /** What the microphone is sent through, and the audio context it runs in. */
   private gateNode?: Gate;
@@ -157,11 +160,12 @@ export class Media {
           audioPreset: { maxBitrate: options.bitrate },
           dtx: true,
           red: true,
-          screenShareEncoding: { maxBitrate: SCREEN_SHARE.maxBitrate, maxFramerate: SCREEN_SHARE.frameRate },
+          screenShareEncoding: { maxBitrate: shareBitrate(DEFAULT_SHARE_SETTINGS.height, DEFAULT_SHARE_SETTINGS.fps), maxFramerate: DEFAULT_SHARE_SETTINGS.fps },
           screenShareSimulcastLayers: [],
         },
       });
       this.room = room;
+      this.share = new OwnShare(room, (info, ended) => this.events.share(info, ended));
 
       // Talking is measured here from each microphone track, so the indicator
       // follows the voice at once. LiveKit's own report, which arrives from the
@@ -212,7 +216,7 @@ export class Media {
         })
         .on(RoomEvent.LocalTrackUnpublished, (publication: LocalTrackPublication) => {
           // The system's own "Stop sharing" button ends a share from outside the app.
-          if (publication.source === Track.Source.ScreenShare) this.events.sharing(false);
+          if (publication.source === Track.Source.ScreenShare) this.share?.unpublished();
         })
         .on(RoomEvent.Reconnecting, () => this.events.status("reconnecting"))
         .on(RoomEvent.Reconnected, () => this.events.status("on"))
@@ -478,13 +482,19 @@ export class Media {
     await this.applyMicrophone();
   }
 
-  /** Starts or stops sharing the screen. Resolves whether it is now shared. */
-  async setSharing(on: boolean): Promise<boolean> {
-    const room = this.room;
-    if (!room) return false;
-    const sharing = await shareScreen(room, on);
-    this.events.sharing(sharing);
-    return sharing;
+  /** Starts sharing the screen, or switches what is shared. Resolves null when the system's picker was closed. */
+  async startShare(choice: ShareChoice): Promise<ShareInfo | null> {
+    if (!this.share) throw new Error("Join a voice channel first.");
+    return this.share.start(choice);
+  }
+
+  async stopShare(): Promise<void> {
+    await this.share?.stop();
+  }
+
+  /** The picture this app's share sends, for its preview. */
+  shareTrack(): MediaStreamTrack | undefined {
+    return this.share?.track;
   }
 
   private clear(): void {
@@ -494,6 +504,8 @@ export class Media {
     }
     this.audio.clear();
     this.screens.clear();
+    this.share?.dispose();
+    this.share = undefined;
     this.levels.stop();
     this.gateNode = undefined;
     this.gateFailed = false;
@@ -505,7 +517,7 @@ export class Media {
     this.keys.clear();
     this.events.speaking([]);
     this.events.shares([]);
-    this.events.sharing(false);
+    this.events.share(null);
   }
 
   async leave(): Promise<void> {

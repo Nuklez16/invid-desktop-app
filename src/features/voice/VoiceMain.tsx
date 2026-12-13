@@ -12,7 +12,6 @@ import { FilesDialog } from "./FilesDialog";
 import { MemberRolesDialog, RolesDialog } from "./RolesDialog";
 import type { VoiceUi } from "./useVoiceUi";
 import { serverInitials, serverName } from "./util";
-import { VoiceSettings } from "./VoiceSettings";
 
 /** Voice mode's main area: the selected channel's text, or a way to connect. */
 export function VoiceMain({ ui }: { ui: VoiceUi }) {
@@ -72,16 +71,18 @@ export function VoiceMain({ ui }: { ui: VoiceUi }) {
     <>
       {body}
       {ui.ask?.kind === "text" && <TextDialog ask={ui.ask} onClose={close} />}
-      {ui.ask?.kind === "channel" && <ChannelDialog voice={voice} channel={ui.ask.channel} onClose={close} />}
+      {ui.ask?.kind === "channel" && <ChannelDialog voice={voice} state={state} channel={ui.ask.channel} onClose={close} />}
+      {ui.ask?.kind === "category" && <ChannelDialog voice={voice} state={state} category={ui.ask.category} onClose={close} />}
       {ui.ask?.kind === "newChannel" && (
         <ChannelDialog
           voice={voice}
+          state={state}
           kind={ui.ask.channelKind}
+          categoryId={ui.ask.categoryId}
           onClose={close}
           onCreated={(channel) => { if (channel.kind === "text") ui.select(channel.id); }}
         />
       )}
-      {ui.ask?.kind === "settings" && <VoiceSettings voice={voice} onClose={close} />}
       {ui.ask?.kind === "volume" && <VolumeDialog member={ui.ask.member} onClose={close} />}
       {ui.ask?.kind === "info" && <ClientInfoDialog voice={voice} state={state} member={ui.ask.member} onConfirm={ui.setConfirm} onClose={close} />}
       {ui.ask?.kind === "files" && <FilesDialog voice={voice} state={state} channelId={ui.ask.channelId} onConfirm={ui.setConfirm} onClose={close} />}

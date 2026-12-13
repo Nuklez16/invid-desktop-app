@@ -262,7 +262,6 @@
   display: flex;
   flex: none;
   align-items: center;
-  gap: 4px;
   height: 56px;
   padding: 0 8px;
   border-top: 1px solid var(--ui-border);
@@ -960,7 +959,7 @@ button.attachment:hover {
 
 .composer__hint {
   margin-top: 8px;
-  color: var(--ui-disabled);
+  color: var(--ui-text-3);
   font-size: 12px;
 }
 

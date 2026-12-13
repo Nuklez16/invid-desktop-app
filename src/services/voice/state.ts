@@ -4,7 +4,7 @@
 import { useEffect, useState } from "preact/hooks";
 import { addressOf } from "./bookmarks";
 import type { OwnDevice } from "./keys";
-import type { MediaStatus, ScreenShare } from "./media";
+import type { MediaStatus, ScreenShare, ShareInfo } from "./media";
 import type { Attachment, Ban, Category, Channel, CustomEmoji, Feature, FileLimit, Me, Member, Override, Quality, Role, TextMessage, Thread, VoiceService } from "./types";
 
 /**
@@ -57,7 +57,11 @@ export interface VoiceState {
   deafened: boolean;
   speaking: number[];
   shares: ScreenShare[];
+  /** Whether this app is sharing its screen; `share` is what and how, while it is. */
   sharing: boolean;
+  share: ShareInfo | null;
+  /** Bumped to open the screen share popover (the toggle_share hotkey). */
+  sharePrompt: number;
   text: Record<string, ChannelText>;
   /** Unread text messages by channel, for channels not on screen. */
   unread: Record<string, number>;
@@ -166,6 +170,8 @@ export const IDLE: VoiceState = {
   speaking: [],
   shares: [],
   sharing: false,
+  share: null,
+  sharePrompt: 0,
   text: {},
   unread: {},
   notice: "",

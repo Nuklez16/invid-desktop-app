@@ -1,5 +1,5 @@
-import { useEffect, useRef } from "preact/hooks";
-import { Icon, IconButton } from "../../components/ui";
+import { useEffect, useRef, useState } from "preact/hooks";
+import { Icon, IconButton, useDismiss } from "../../components/ui";
 import type { VoiceClient, VoiceState } from "../../services/voice/client";
 import type { ScreenShare } from "../../services/voice/media";
 import type { Channel } from "../../services/voice/types";
@@ -32,75 +32,109 @@ export function slowmodeLabel(seconds: number): string {
   return parts.filter(([value]) => value > 0).map(([value, unit]) => `${value}${unit}`).join(" ") || "Off";
 }
 
-/** Which panel beside the chat is open. */
-export type SidePanel = "search" | "pins" | "threads" | null;
+/** Which panel beside the chat is open; one at a time. */
+export type SidePanel = "search" | "pins" | "threads" | "log" | "info" | null;
 
 /**
- * A channel's name and topic, slow mode, threads, pins, search and the log,
- * and joining or leaving its voice. Files are in the channel's right-click menu.
+ * A channel's name, lock, slow mode and topic; search, Channel info, a menu
+ * for threads, pins and the server log; and joining or leaving its voice.
+ * Files are in the channel's right-click menu.
  */
-export function ChannelHeader({ voice, state, channel, showLog, newInLog, onLog, onJoin, panel, onPanel }: {
+export function ChannelHeader({ voice, state, channel, newInLog, onJoin, panel, onPanel }: {
   voice: VoiceClient;
   state: VoiceState;
   channel: Channel;
-  showLog: boolean;
   /** Log entries since it was last open, for the badge. */
   newInLog: number;
-  onLog: (open: boolean) => void;
   onJoin: () => void;
   panel: SidePanel;
   onPanel: (panel: SidePanel) => void;
 }) {
+  const [menu, setMenu] = useState(false);
+  const menuRoot = useRef<HTMLDivElement>(null);
+  useDismiss(menu, () => setMenu(false), menuRoot);
   const voiced = channel.kind === "voice";
   const mine = state.channelId === channel.id;
   const offline = state.service !== "running";
+  const locked = !voice.canIn(channel.id, "voice.connect");
   const slow = channel.slowmode ?? 0;
   const bypass = slow > 0 && voice.canIn(channel.id, "text.bypassSlowmode");
+  const newCount = newInLog > 99 ? "99+" : String(newInLog);
+  const pick = (next: SidePanel) => {
+    setMenu(false);
+    onPanel(next);
+  };
   return (
     <div class="voice__channel-head">
-      {voiced ? (
-        <div class="voice__channel-title">
-          <strong><Icon name="volume_up" size={18} />{channel.name}<Sealing history={state.history} /></strong>
-          {channel.topic && <small>{channel.topic}</small>}
-        </div>
-      ) : (
-        <div class="voice__channel-title">
-          <strong><Icon name="tag" size={18} />{channel.name}<Sealing history={state.history} /></strong>
-          {channel.topic && <small>{channel.topic}</small>}
-        </div>
-      )}
-      {slow > 0 && (
-        <span
-          class="vslowmode"
-          role="img"
-          aria-label={`Slow mode: ${slowmodeLabel(slow)}`}
-          title={`Slow mode: ${slowmodeLabel(slow)}. Each person can send one message every ${slowmodeLabel(slow)}.${bypass ? " You aren't limited by it." : ""}`}
+      <div class="voice__channel-title">
+        <strong><Icon name={voiced ? "volume_up" : "tag"} size={18} /><span>{channel.name}</span></strong>
+        <small>
+          <Sealing history={state.history} />
+          {slow > 0 && (
+            <span
+              class="vslowmode"
+              role="img"
+              aria-label={`Slow mode: ${slowmodeLabel(slow)}`}
+              title={`Slow mode: ${slowmodeLabel(slow)}. Each person can send one message every ${slowmodeLabel(slow)}.${bypass ? " You aren't limited by it." : ""}`}
+            >
+              <Icon name="timer" size={13} />{slowmodeLabel(slow)}
+            </span>
+          )}
+          {channel.topic && <><span aria-hidden="true">·</span><span class="voice__channel-topic">{channel.topic}</span></>}
+        </small>
+      </div>
+      <div class="voice__channel-tools">
+        <SearchBox voice={voice} onOpen={() => onPanel("search")} />
+        <button
+          type="button"
+          class={`icon-button${panel === "info" ? " is-active" : ""}`}
+          aria-pressed={panel === "info"}
+          aria-label="Channel info"
+          title="Channel info"
+          onClick={() => pick(panel === "info" ? null : "info")}
         >
-          <Icon name="timer" size={16} />{slowmodeLabel(slow)}
-        </span>
-      )}
-      <IconButton icon="forum" label={panel === "threads" ? "Hide threads" : "Threads"} size="md" active={panel === "threads"} onClick={() => onPanel(panel === "threads" ? null : "threads")} />
-      <IconButton icon="push_pin" label={panel === "pins" ? "Hide pinned messages" : "Pinned messages"} size="md" active={panel === "pins"} onClick={() => onPanel(panel === "pins" ? null : "pins")} />
-      <SearchBox voice={voice} onOpen={() => onPanel("search")} />
-      <span class="vbadged">
-        <IconButton
-          icon="history"
-          label={showLog ? "Hide the server log" : newInLog ? `Show the server log, ${newInLog} new` : "Show the server log"}
-          size="md"
-          active={showLog}
-          onClick={() => onLog(!showLog)}
-        />
-        {!showLog && newInLog > 0 && <span class="vbadge" aria-hidden="true">{newInLog > 99 ? "99+" : newInLog}</span>}
-      </span>
-      {!voiced ? null : mine ? (
-        <>
-          <VoiceStatus state={state} />
-          <button type="button" class="button button--sm" onClick={() => act("Couldn't leave the channel", voice.leave())}>Leave</button>
-        </>
-      ) : (
-        <button type="button" class="button button--primary button--sm" disabled={offline} title={offline ? "Voice is offline on this server" : undefined} onClick={onJoin}>
-          <Icon name="volume_up" size={16} />Join voice
+          <Icon name="info" />
         </button>
+        <div class="popover-anchor vbadged" ref={menuRoot}>
+          <button
+            type="button"
+            class="icon-button icon-button--outlined"
+            aria-haspopup="menu"
+            aria-expanded={menu}
+            aria-label={newInLog ? `More channel actions, ${newInLog} new in the server log` : "More channel actions"}
+            title="More channel actions"
+            onClick={() => setMenu(!menu)}
+          >
+            <Icon name="more_horiz" />
+          </button>
+          {newInLog > 0 && <span class="vbadge" aria-hidden="true">{newCount}</span>}
+          {menu && (
+            <div class="popover menu voice__channel-menu" role="menu" aria-label="Channel actions">
+              <button type="button" role="menuitem" class="menu__item" onClick={() => pick("threads")}><Icon name="forum" size={18} />Threads</button>
+              <button type="button" role="menuitem" class="menu__item" onClick={() => pick("pins")}><Icon name="push_pin" size={18} />Pinned messages</button>
+              <button type="button" role="menuitem" class="menu__item" aria-label={newInLog ? `Server log, ${newInLog} new` : undefined} onClick={() => pick("log")}>
+                <Icon name="history" size={18} /><span class="voice__channel-menu-label">Server log</span>
+                {newInLog > 0 && <span class="count">{newCount}</span>}
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+      {voiced && (mine || !locked) && (
+        <div class="voice__channel-voice">
+          {mine ? (
+            <>
+              <VoiceStatus state={state} />
+              <button type="button" class="button button--sm" onClick={() => act("Couldn't leave the channel", voice.leave())}>
+                <Icon name="call_end" size={16} class="voice__leave-icon" />Leave voice
+              </button>
+            </>
+          ) : (
+            <button type="button" class="button button--primary button--sm" disabled={offline} title={offline ? "Voice is offline on this server" : undefined} onClick={onJoin}>
+              <Icon name="volume_up" size={16} />Join voice
+            </button>
+          )}
+        </div>
       )}
     </div>
   );
@@ -113,7 +147,7 @@ export function voiceStatusLabel(state: Pick<VoiceState, "media" | "voiceSecured
   return { off: "Not connected", connecting: "Connecting voice", on: "Voice connected", reconnecting: "Reconnecting voice", failed: "Voice failed" }[state.media];
 }
 
-/** Shown beside Leave only while voice isn't simply working; the voice bar's dot says it is. */
+/** Shown beside Leave voice only while voice isn't simply working; the voice bar's dot says it is. */
 function VoiceStatus({ state }: { state: VoiceState }) {
   const securing = state.media === "on" && !state.voiceSecured;
   if (state.media === "on" && !securing) return null;
@@ -125,14 +159,14 @@ function VoiceStatus({ state }: { state: VoiceState }) {
   );
 }
 
-/** The lock beside a channel's name, and the history notice when the operator can read text history. */
+/** The lock under a channel's name, and the history notice when the operator can read text history. */
 function Sealing({ history }: { history: boolean }) {
   return (
     <>
-      <span class="vseal" role="img" aria-label="End-to-end encrypted" title="End-to-end encrypted"><Icon name="lock" size={15} /></span>
+      <span class="vseal" role="img" aria-label="End-to-end encrypted" title="End-to-end encrypted"><Icon name="lock" size={13} /></span>
       {history && (
         <span class="vseal vseal--history" role="img" aria-label="History on this server can be read by its operator" title="History on this server can be read by its operator. Its operator lets newcomers read text history straight away, so the server holds a key to it.">
-          <Icon name="visibility" size={15} />
+          <Icon name="visibility" size={13} />
         </span>
       )}
     </>

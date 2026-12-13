@@ -3,19 +3,21 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { Confirm } from "../../components/confirm";
 import { clockTime, dayLabel } from "../../components/time";
-import { toastError } from "../../components/toast";
 import { Dialog, EmptyState, errorMessage, Icon, IconButton, Spinner } from "../../components/ui";
 import type { VoiceClient, VoiceState } from "../../services/voice/client";
 import { timedOut } from "../../services/voice/permissions";
-import { UNSHARED_TEXT, type ChannelFile } from "../../services/voice/types";
+import { describeUpload, uploadRefusal, type UploadFailure } from "../../services/voice/uploadFailure";
+import { UNSHARED_TEXT, VoiceError, type ChannelFile } from "../../services/voice/types";
 import { WAITING_TEXT } from "./Chat";
 import { act, formatBytes, iso } from "./util";
 
 interface Upload {
   key: number;
-  name: string;
+  file: File;
   done: number;
   cancel: AbortController;
+  /** Set once it has failed; the row stays until it is dismissed or retried. */
+  failure?: UploadFailure;
 }
 
 /**
@@ -58,17 +60,37 @@ export function FilesDialog({ voice, state, channelId, onConfirm, onClose }: {
   }, [channel]);
   useEffect(() => () => uploadsRef.current.forEach((upload) => upload.cancel.abort()), []);
 
+  const update = (key: number, change: Partial<Upload>) => setUploads((current) => current.map((item) => (item.key === key ? { ...item, ...change } : item)));
+  const fail = (upload: Upload, code: string, message: string) => {
+    const failure = describeUpload(code, message, formatBytes(upload.file.size), limit);
+    // A cancelled upload just goes.
+    if (failure) update(upload.key, { failure });
+    else setUploads((current) => current.filter((item) => item.key !== upload.key));
+  };
+
+  /** Starts an upload, or shows why the file can't go up. A finished one leaves; the list refreshes on its own. */
+  function start(upload: Upload) {
+    upload.cancel = new AbortController();
+    const fresh = { ...upload, done: 0, failure: undefined };
+    setUploads((current) => (current.some((item) => item.key === upload.key)
+      ? current.map((item) => (item.key === upload.key ? fresh : item))
+      : [...current, fresh]));
+    const refusal = uploadRefusal(upload.file.size, limit);
+    if (refusal) return fail(upload, refusal, "");
+    voice.uploadFile(channelId, upload.file, (done) => update(upload.key, { done }), upload.cancel.signal).then(
+      () => setUploads((current) => current.filter((item) => item.key !== upload.key)),
+      (failure) => fail(upload, failure instanceof VoiceError ? failure.code : "", errorMessage(failure)),
+    );
+  }
+
   function send(list: FileList | File[] | null | undefined) {
     for (const file of Array.from(list ?? [])) {
-      const upload: Upload = { key: nextKey.current++, name: file.name, done: 0, cancel: new AbortController() };
-      setUploads((current) => [...current, upload]);
-      voice.uploadFile(channelId, file, (done) => {
-        setUploads((current) => current.map((item) => (item.key === upload.key ? { ...item, done } : item)));
-      }, upload.cancel.signal).catch((failure) => {
-        if (!upload.cancel.signal.aborted) toastError(`Couldn't upload ${file.name}`, failure);
-      }).finally(() => setUploads((current) => current.filter((item) => item.key !== upload.key)));
+      const upload: Upload = { key: nextKey.current++, file, done: 0, cancel: new AbortController() };
+      start(upload);
     }
   }
+
+  const dismiss = (upload: Upload) => setUploads((current) => current.filter((item) => item.key !== upload.key));
 
   const mayDelete = (file: ChannelFile) => file.uploader.id === state.me?.id || voice.canIn(channelId, "text.manage");
   // Uploading needs text.attach here, and is refused while timed out.
@@ -80,7 +102,7 @@ export function FilesDialog({ voice, state, channelId, onConfirm, onClose }: {
       onClose={onClose}
       footer={(
         <>
-          <small class="vfiles__limit">{limit.enabled ? `Up to ${Math.floor(limit.maxBytes / 1048576)} MB a file. Everyone on the server can download them.` : "File transfer is switched off on this server."}</small>
+          {!limit.enabled && <small class="vfiles__limit">File transfer is switched off on this server.</small>}
           <button type="button" class="button button--ghost" onClick={onClose}>Close</button>
           <button type="button" class="button button--primary" disabled={!mayUpload} onClick={() => picker.current?.click()}><Icon name="upload" size={18} />Upload</button>
         </>
@@ -106,19 +128,39 @@ export function FilesDialog({ voice, state, channelId, onConfirm, onClose }: {
         <input ref={picker} type="file" multiple hidden aria-label="Choose files to upload" onChange={(event) => { send(event.currentTarget.files); event.currentTarget.value = ""; }} />
         {error && <div class="alert alert--danger" role="alert">{error}</div>}
         {!files && !error && <Spinner label="Loading files" />}
-        {uploads.map((upload) => (
-          <div class="vfile vfile--upload" key={upload.key}>
-            <Icon name="upload_file" />
-            <span class="vfile__text">
-              <strong>{upload.name}</strong>
-              <progress max={1} value={upload.done} aria-label={`Uploading ${upload.name}`} />
-            </span>
-            <small>{Math.round(upload.done * 100)}%</small>
-            <IconButton icon="close" label={`Cancel uploading ${upload.name}`} onClick={() => upload.cancel.abort()} />
-          </div>
-        ))}
+        {uploads.length > 0 && (
+          <ul class="vfiles__uploads" aria-label="Uploads">
+            {uploads.map((upload) => {
+              const { file, failure } = upload;
+              const percent = Math.round(upload.done * 100);
+              return (
+                <li class={`vfile vfile--upload${failure ? " is-failed" : ""}`} key={upload.key}>
+                  <Icon name={failure ? "error" : "upload"} />
+                  <span class="vfile__text">
+                    <strong title={file.name}>{file.name}</strong>
+                    {failure
+                      ? <small class="vfile__error" role="alert">{failure.line}</small>
+                      : (
+                        <>
+                          <progress max={100} value={percent} aria-label={`Uploading ${file.name}`} />
+                          <small>{percent}% · {formatBytes(upload.done * file.size)} of {formatBytes(file.size)}</small>
+                        </>
+                      )}
+                  </span>
+                  {failure?.retry && <IconButton icon="refresh" label={`Retry ${file.name}`} size="md" onClick={() => start(upload)} />}
+                  <IconButton
+                    icon="close"
+                    label={failure ? `Dismiss ${file.name}` : `Cancel uploading ${file.name}`}
+                    size="md"
+                    onClick={() => (failure ? dismiss(upload) : upload.cancel.abort())}
+                  />
+                </li>
+              );
+            })}
+          </ul>
+        )}
         {files?.length === 0 && uploads.length === 0 && (
-          <EmptyState icon="folder_open" title="No files here yet" sub={limit.enabled ? "Upload a file, or drop one here, to share it with the server." : "File transfer is switched off on this server."} />
+          <EmptyState icon="folder_open" title="No files here yet" sub={limit.enabled ? "Upload a file or drop it here to share it with the server." : "File transfer is switched off on this server."} />
         )}
         {files && files.length > 0 && (
           <ul class="vfiles__list" aria-label="Files">

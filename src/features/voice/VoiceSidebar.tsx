@@ -1,15 +1,19 @@
-import { useRef, useState } from "preact/hooks";
-import { openMenu } from "../../components/contextMenu";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { toast } from "../../components/toast";
 import { Avatar, Icon, IconButton, OffIcon, useDismiss } from "../../components/ui";
-import { addressOf } from "../../services/voice/bookmarks";
+import { addressOf, type Bookmark } from "../../services/voice/bookmarks";
+import { groupChannels, loadCollapsed, nudgedIds, saveCollapsed } from "../../services/voice/channelList";
 import { serverLabel, type VoiceState } from "../../services/voice/client";
 import { isChannelMuted } from "../../services/voice/notifications";
 import { memberColour, outranks, rolesOf, untilLabel } from "../../services/voice/permissions";
+import { hasFeature } from "../../services/voice/state";
 import type { Channel, Member, Role } from "../../services/voice/types";
 import { Signal } from "./Chat";
+import { categoryIcon } from "./dialogs";
+import { CHANNEL_ATTR, useChannelDrag } from "./useChannelDrag";
 import type { VoiceUi } from "./useVoiceUi";
 import { DROP_ATTR, HeldMember, useMemberDrag, type MemberDrag } from "./useMemberDrag";
-import { sameAddress, serverInitials, serverName } from "./util";
+import { act, sameAddress, serverInitials, serverName } from "./util";
 
 /** Voice mode's sidebar: the server on screen, a switcher for saved servers, and its channels and people. */
 export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
@@ -21,13 +25,38 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
   const name = here ? serverLabel(state) : viewed ? serverName(viewed) : "Voice servers";
   const address = viewed ? addressOf(viewed) : "";
   const sub = !viewed ? "No saved servers yet"
-    : connected ? `${state.members.length} online${state.service !== "running" ? " · voice is offline" : ""} · ${address}`
+    : connected ? `${state.members.length} online${state.service !== "running" ? " · voice is offline" : ""}`
       : here ? `${state.phase === "reconnecting" ? "Reconnecting…" : "Connecting…"} · ${address}`
         : `Saved server · ${address}`;
   const pick = (action: () => void) => () => {
     setSwitcher(false);
     action();
   };
+  const isLive = (server: Bookmark) => state.phase !== "idle" && sameAddress(server, state.address);
+  const remove = (server: Bookmark) => ui.setConfirm({
+    title: "Remove saved server",
+    body: `Remove ${serverName(server)} (${addressOf(server)}) from your saved servers?${isLive(server) ? " You're connected to it now, so you'll be disconnected first." : ""} You can add it again any time with Connect to a server.`,
+    label: "Remove",
+    run: () => ui.forget(server),
+  });
+  // What moved here from the old server menu, for the server on screen while connected to it.
+  const me = state.me;
+  const manageServer = connected ? [
+    voice.can("role.manage") && { icon: "shield_person", label: "Roles", run: () => ui.setAsk({ kind: "roles" }) },
+    voice.can("member.ban") && { icon: "gavel", label: "Bans", run: () => ui.setAsk({ kind: "bans" }) },
+    me && !me.admin && {
+      icon: "verified_user",
+      label: "Use privilege key",
+      run: () => ui.setAsk({
+        kind: "text", title: "Use privilege key", label: "Privilege key", action: "Redeem", maxLength: 64,
+        run: async (key) => {
+          await voice.redeemKey(key);
+          toast("You're an admin", `You can now manage ${serverLabel(state)}.`);
+        },
+      }),
+    },
+  ].filter((item) => Boolean(item)) as { icon: string; label: string; run: () => void }[] : [];
+
   const outside = connected ? state.members.filter((member) => !member.channelId) : [];
   // People in a voice channel this person can't view: listed, but not where.
   const unseen = connected ? state.members.filter((member) => member.channelId && !state.channels.some((channel) => channel.id === member.channelId)) : [];
@@ -53,10 +82,50 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
   const badge = ({ unread, mentions }: ReturnType<typeof marks>) => (mentions > 0
     ? <span class="count count--mention" aria-label={`${mentions} ${mentions === 1 ? "mention" : "mentions"}`}>@{mentions > 99 ? "99+" : mentions}</span>
     : unread > 0 ? <span class="count count--square" aria-label={`${unread} unread`}>{unread > 99 ? "99+" : unread}</span> : null);
-  // Discord's layout: text channels first, then voice channels with their people.
-  const textChannels = state.channels.filter((channel) => channel.kind === "text");
-  const voiceChannels = state.channels.filter((channel) => channel.kind === "voice");
+  // Discord's layout: text channels first, then voice channels with their people; then each category.
+  const categories = hasFeature(state, "categories") ? state.categories : [];
+  const list = groupChannels(state.channels, categories);
   const manage = voice.can("channel.manage");
+
+  // Folded categories, remembered per server.
+  const serverId = state.server?.id;
+  const [collapsed, setCollapsed] = useState<string[]>([]);
+  useEffect(() => setCollapsed(serverId ? loadCollapsed(serverId) : []), [serverId]);
+  const fold = (categoryId: string) => {
+    const next = collapsed.includes(categoryId) ? collapsed.filter((id) => id !== categoryId) : [...collapsed, categoryId];
+    setCollapsed(next);
+    if (serverId) saveCollapsed(serverId, next);
+  };
+
+  // Dragging a channel row, or Alt+Up/Down on it, reorders it within its group.
+  const reorder = (ids: string[]) => act("Couldn't move the channel", voice.reorderChannels(ids));
+  const channelDrag = useChannelDrag(state.channels, categories, reorder);
+  /** The row Alt+Arrow moved, to focus again once the new order arrives and the row is redrawn. */
+  const refocus = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (!refocus.current) return;
+    document.querySelector<HTMLElement>(`[${CHANNEL_ATTR}="${CSS.escape(refocus.current)}"] .channel__row`)?.focus();
+    refocus.current = null;
+  }, [state.channels]);
+  const nudge = (event: KeyboardEvent, channel: Channel) => {
+    if (!manage || !event.altKey || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
+    event.preventDefault();
+    const ids = nudgedIds(state.channels, categories, channel.id, event.key === "ArrowUp" ? -1 : 1);
+    if (!ids) return;
+    refocus.current = channel.id;
+    reorder(ids);
+  };
+  /** Classes for a channel's block while channels are being dragged. */
+  const dragClass = (channel: Channel) => (channelDrag.dragging === channel.id ? " is-dragged" : "")
+    + (channelDrag.drop?.id === channel.id ? ` is-${channelDrag.drop.edge}` : "");
+  const rowProps = (channel: Channel) => ({
+    onPointerDown: manage ? (event: PointerEvent) => channelDrag.press(event, channel) : undefined,
+    onClick: () => { if (!channelDrag.swallowClick()) ui.select(channel.id); },
+    onKeyDown: (event: KeyboardEvent) => nudge(event, channel),
+    onContextMenu: (event: MouseEvent) => ui.channelMenu(event, channel),
+    "aria-keyshortcuts": manage ? "Alt+ArrowUp Alt+ArrowDown" : undefined,
+  });
+
   // Holding someone and letting go over a voice channel moves them there (TeamSpeak's way):
   // people this person may move, never themselves.
   const mayMove = voice.can("member.move");
@@ -77,118 +146,161 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
     />
   );
 
+  const textRow = (channel: Channel) => {
+    const mark = marks(channel);
+    // No drop target for people: nobody can be put in a channel without voice.
+    return (
+      <div class={`channel${dragClass(channel)}`} key={channel.id} {...{ [CHANNEL_ATTR]: channel.id }}>
+        <button
+          type="button"
+          class={`channel__row${shown?.id === channel.id ? " is-selected" : ""}${mark.unread > 0 || mark.mentions > 0 ? " is-unread" : ""}${mark.muted ? " is-muted" : ""}`}
+          aria-current={shown?.id === channel.id ? "true" : undefined}
+          title={channel.topic ? `${channel.name}: ${channel.topic}` : channel.name}
+          {...rowProps(channel)}
+        >
+          <Icon name="tag" size={18} />
+          <span class="channel__name">{channel.name}</span>
+          {mark.muted && <span class="channel__muted" title="Muted"><Icon name="notifications_off" size={14} /></span>}
+          {badge(mark)}
+        </button>
+      </div>
+    );
+  };
+  const voiceRow = (channel: Channel) => {
+    const inside = state.members.filter((member) => member.channelId === channel.id);
+    const mine = state.channelId === channel.id;
+    const mark = marks(channel);
+    // Visible but not joinable: a lock, and double-click does nothing.
+    const locked = !voice.canIn(channel.id, "voice.connect");
+    const limit = hasFeature(state, "channel.limit") ? channel.userLimit ?? 0 : 0;
+    return (
+      <div class={`channel${drag.over === channel.id ? " is-drop" : ""}${dragClass(channel)}`} key={channel.id} {...{ [DROP_ATTR]: channel.id, [CHANNEL_ATTR]: channel.id }}>
+        <button
+          type="button"
+          class={`channel__row${shown?.id === channel.id ? " is-selected" : ""}${mine ? " is-mine" : ""}${mark.unread > 0 || mark.mentions > 0 ? " is-unread" : ""}${mark.muted ? " is-muted" : ""}`}
+          aria-current={shown?.id === channel.id ? "true" : undefined}
+          title={mine ? channel.name : locked ? `${channel.name}: you can't join this channel` : `${channel.name}: double-click to join`}
+          onDblClick={() => { if (!mine && !locked) ui.join(channel); }}
+          {...rowProps(channel)}
+        >
+          <Icon name="volume_up" size={18} />
+          <span class="channel__name">{channel.name}</span>
+          {locked && <span class="channel__lock" title="You can't join this channel" aria-label="locked"><Icon name="lock" size={14} /></span>}
+          {channel.isDefault && <span class="channel__default" title="Default channel"><Icon name="star" size={14} /></span>}
+          {mark.muted && <span class="channel__muted" title="Muted"><Icon name="notifications_off" size={14} /></span>}
+          {limit > 0 && <span class="channel__limit" aria-label={`${inside.length} of ${limit} places taken`}>{inside.length}/{limit}</span>}
+          {badge(mark)}
+        </button>
+        {inside.length > 0 && (
+          <ul class="channel__members">
+            {inside.map((member) => row(member, mine && state.speaking.includes(member.id)))}
+          </ul>
+        )}
+      </div>
+    );
+  };
+
+  const looseText = list.loose.text.length > 0 || manage;
+  const looseVoice = list.loose.voice.length > 0 || manage || list.categories.length === 0;
   return (
     <>
       <header class="vserver" ref={head}>
         <button type="button" class="vserver__switch" aria-expanded={switcher} aria-haspopup="menu" title="Switch server" onClick={() => setSwitcher(!switcher)}>
-          <span class="vtile">
-            {viewed ? serverInitials(name) : <Icon name="lan" size={18} />}
-            {here && <span class={`vtile__dot${connected ? "" : " is-waiting"}`} />}
-          </span>
           <span class="vserver__text">
-            <span class="vserver__name"><strong>{name}</strong><Icon name="unfold_more" size={18} /></span>
+            <span class="vserver__name">
+              {connected && <span class="vserver__dot" role="img" aria-label="Connected" title="Connected" />}
+              <strong>{name}</strong>
+            </span>
             <small>{sub}</small>
           </span>
+          <Icon name="unfold_more" size={20} class="vserver__unfold" />
         </button>
-        <IconButton icon="settings" label="Voice settings" size="md" onClick={() => ui.setAsk({ kind: "settings" })} />
-        {connected && <IconButton icon="more_horiz" label="Server menu" size="md" onClick={ui.serverMenu} />}
         {switcher && (
           <div class="popover vswitcher" role="menu" aria-label="Voice servers">
             {ui.saved.length > 0 && <p class="vswitcher__label overline">Saved servers</p>}
-            {ui.saved.map((server) => {
-              const isLive = state.phase !== "idle" && sameAddress(server, state.address);
-              return (
-                <button
-                  type="button"
-                  role="menuitem"
-                  key={addressOf(server)}
-                  class="vswitcher__server"
-                  onClick={pick(() => ui.view(server))}
-                  onContextMenu={(event) => openMenu(event, [{
-                    icon: "delete",
-                    label: "Remove from saved servers",
-                    danger: true,
-                    disabled: isLive,
-                    run: () => ui.forget(server),
-                  }])}
-                >
+            {ui.saved.map((server) => (
+              <div class="vswitcher__row" key={addressOf(server)}>
+                <button type="button" role="menuitem" class="vswitcher__server" onClick={pick(() => ui.view(server))}>
                   <span class="vtile vtile--sm">{serverInitials(serverName(server))}</span>
                   <span class="vswitcher__text"><strong>{serverName(server)}</strong><small>{addressOf(server)}</small></span>
-                  {isLive && <span class="vswitcher__live">{state.phase === "connected" ? "Connected" : "Connecting"}</span>}
+                  {isLive(server) && <span class="vswitcher__live">{state.phase === "connected" ? "Connected" : "Connecting"}</span>}
                   {sameAddress(server, viewed) && <Icon name="check" size={16} class="vswitcher__check" />}
                 </button>
-              );
-            })}
+                {ui.saved.length > 1 && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="vswitcher__remove"
+                    aria-label={`Remove ${serverName(server)} from saved servers`}
+                    title={`Remove ${serverName(server)} from saved servers`}
+                    onClick={pick(() => remove(server))}
+                  >
+                    <Icon name="bookmark_remove" size={18} />
+                  </button>
+                )}
+              </div>
+            ))}
             {ui.saved.length > 0 && <span class="menu__rule" />}
             <button type="button" role="menuitem" class="menu__item" onClick={pick(() => ui.connect())}>
               <Icon name="add" size={18} />Connect to a server…
             </button>
+            {manageServer.length > 0 && (
+              <>
+                <span class="menu__rule" />
+                <p class="vswitcher__label overline">Manage this server</p>
+                {manageServer.map((item) => (
+                  <button type="button" role="menuitem" class="menu__item" key={item.label} onClick={pick(item.run)}>
+                    <Icon name={item.icon} size={18} />{item.label}
+                  </button>
+                ))}
+              </>
+            )}
           </div>
         )}
       </header>
 
       {connected ? (
         <nav class="vchannels" aria-label="Channels">
-          {(textChannels.length > 0 || manage) && (
+          {looseText && (
             <div class="vchannels__head">
               <span class="overline">Text channels</span>
               {manage && <IconButton icon="add" label="Create text channel" iconSize={18} onClick={() => ui.createChannel("text")} />}
             </div>
           )}
-          {textChannels.map((channel) => {
-            const mark = marks(channel);
-            // No drop target: nobody can be put in a channel without voice.
+          {list.loose.text.map(textRow)}
+          {looseVoice && (
+            <div class={`vchannels__head${looseText ? " vchannels__head--next" : ""}`}>
+              <span class="overline">Voice channels</span>
+              {manage && <IconButton icon="add" label="Create voice channel" iconSize={18} onClick={() => ui.createChannel("voice")} />}
+            </div>
+          )}
+          {list.loose.voice.map(voiceRow)}
+          {list.categories.map(({ category, text, voice: voiced }) => {
+            const empty = text.length === 0 && voiced.length === 0;
+            // Without channel.manage an empty category is just a heading over nothing.
+            if (empty && !manage) return null;
+            const open = !collapsed.includes(category.id);
+            // Folded, it still shows the voice channel you are in and channels that mention you.
+            const keep = (channel: Channel) => open || state.channelId === channel.id || (state.reads[channel.id]?.mentions ?? 0) > 0;
             return (
-              <div class="channel" key={channel.id}>
-                <button
-                  type="button"
-                  class={`channel__row${shown?.id === channel.id ? " is-selected" : ""}${mark.unread > 0 || mark.mentions > 0 ? " is-unread" : ""}${mark.muted ? " is-muted" : ""}`}
-                  aria-current={shown?.id === channel.id ? "true" : undefined}
-                  title={channel.topic ? `${channel.name}: ${channel.topic}` : channel.name}
-                  onClick={() => ui.select(channel.id)}
-                  onContextMenu={(event) => ui.channelMenu(event, channel)}
-                >
-                  <Icon name="tag" size={18} />
-                  <span class="channel__name">{channel.name}</span>
-                  {mark.muted && <span class="channel__muted" title="Muted"><Icon name="notifications_off" size={14} /></span>}
-                  {badge(mark)}
-                </button>
-              </div>
-            );
-          })}
-          <div class={`vchannels__head${textChannels.length > 0 || manage ? " vchannels__head--next" : ""}`}>
-            <span class="overline">Voice channels</span>
-            {manage && <IconButton icon="add" label="Create voice channel" iconSize={18} onClick={() => ui.createChannel("voice")} />}
-          </div>
-          {voiceChannels.map((channel) => {
-            const inside = state.members.filter((member) => member.channelId === channel.id);
-            const mine = state.channelId === channel.id;
-            const mark = marks(channel);
-            // Visible but not joinable: a lock, and double-click does nothing.
-            const locked = !voice.canIn(channel.id, "voice.connect");
-            return (
-              <div class={`channel${drag.over === channel.id ? " is-drop" : ""}`} key={channel.id} {...{ [DROP_ATTR]: channel.id }}>
-                <button
-                  type="button"
-                  class={`channel__row${shown?.id === channel.id ? " is-selected" : ""}${mine ? " is-mine" : ""}${mark.unread > 0 || mark.mentions > 0 ? " is-unread" : ""}${mark.muted ? " is-muted" : ""}`}
-                  aria-current={shown?.id === channel.id ? "true" : undefined}
-                  title={mine ? channel.name : locked ? `${channel.name}: you can't join this channel` : `${channel.name}: double-click to join`}
-                  onClick={() => ui.select(channel.id)}
-                  onDblClick={() => { if (!mine && !locked) ui.join(channel); }}
-                  onContextMenu={(event) => ui.channelMenu(event, channel)}
-                >
-                  <Icon name="volume_up" size={18} />
-                  <span class="channel__name">{channel.name}</span>
-                  {locked && <span class="channel__lock" title="You can't join this channel" aria-label="locked"><Icon name="lock" size={14} /></span>}
-                  {channel.isDefault && <span class="channel__default" title="Default channel"><Icon name="star" size={14} /></span>}
-                  {mark.muted && <span class="channel__muted" title="Muted"><Icon name="notifications_off" size={14} /></span>}
-                  {badge(mark)}
-                </button>
-                {inside.length > 0 && (
-                  <ul class="channel__members">
-                    {inside.map((member) => row(member, mine && state.speaking.includes(member.id)))}
-                  </ul>
-                )}
+              <div class="vcategory" key={category.id}>
+                <div class="vchannels__head vcategory__head">
+                  <button
+                    type="button"
+                    class="vcategory__toggle"
+                    aria-expanded={open}
+                    onClick={() => fold(category.id)}
+                    onContextMenu={manage ? (event) => ui.categoryMenu(event, category) : undefined}
+                  >
+                    <Icon name={categoryIcon(category.icon)} size={16} />
+                    <span class="vcategory__name">{category.name}</span>
+                    <Icon name={open ? "expand_more" : "chevron_right"} size={16} />
+                  </button>
+                  {manage && <IconButton icon="add" label={`Create channel in ${category.name}`} iconSize={18} onClick={() => ui.createChannel("text", category.id)} />}
+                </div>
+                {open && empty && <p class="vcategory__empty">No channels yet. Use + to add one.</p>}
+                {text.filter(keep).map(textRow)}
+                {voiced.filter(keep).map(voiceRow)}
               </div>
             );
           })}

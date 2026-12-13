@@ -1,4 +1,4 @@
-/* The server log, a panel beside the chat. */
+/* The server log, a panel beside the chat, and the chips the thread tabs use. */
 
 /* Server log, beside the chat */
 
@@ -14,8 +14,9 @@
 
 .vlogpanel__head {
   display: flex;
+  flex: none;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   height: 48px;
   padding: 0 8px 0 16px;
   border-bottom: 1px solid var(--ui-border);
@@ -24,6 +25,7 @@
 
 .vlogpanel__head strong {
   flex: 1;
+  min-width: 0;
   color: var(--ui-text);
   font-size: 14px;
 }
@@ -33,29 +35,48 @@
   color: var(--ui-text-3);
 }
 
-.vlogpanel__notice {
+.vlogpanel__menu {
+  top: calc(100% + 6px);
+  right: 0;
+  width: 220px;
+}
+
+.vlogpanel__menu .menu__item > .icon {
+  color: var(--ui-text-3);
+}
+
+.vlogpanel__menu .menu__item[aria-checked="true"] > .icon {
+  color: var(--ui-text);
+}
+
+/* "Showing People, Moves" while a filter is off */
+.vlogpanel__filtered {
   display: flex;
+  flex: none;
   align-items: center;
-  gap: 8px;
-  padding: 8px 12px;
+  gap: 6px;
+  padding: 6px 16px;
   border-bottom: 1px solid var(--ui-border);
-  background: var(--ui-raised);
-  color: var(--ui-text-2);
+  color: var(--ui-text-3);
   font-size: 12px;
 }
 
-.vlogpanel__notice span {
+.vlogpanel__filtered span {
   flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.vlogpanel__filters {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--ui-border);
+.vlogpanel__filtered .link {
+  flex: none;
+  color: var(--ui-accent-text);
+  font-size: 12px;
+  font-weight: 600;
 }
 
+/* Thread tabs (ThreadPanel) */
 .vchip {
   display: inline-flex;
   align-items: center;
@@ -76,21 +97,18 @@
   color: var(--ui-text);
 }
 
-.vchip--people, .vlogline--people { --chip: var(--ui-online); }
-.vchip--moves, .vlogline--moves { --chip: #5b8def; }
-.vchip--status, .vlogline--status { --chip: #f0a73a; }
-.vchip--files, .vlogline--files { --chip: #a77bf3; }
+.vlogline--people { --chip: var(--ui-online); }
+.vlogline--moves { --chip: #5b8def; }
+.vlogline--status { --chip: #f0a73a; }
+.vlogline--files { --chip: #a77bf3; }
 
 .vlogpanel__list {
   flex: 1;
-  padding: 4px 8px 12px;
+  min-height: 0;
+  padding: 6px 8px 12px;
   overflow-y: auto;
   scrollbar-color: var(--ui-text-3) transparent;
   user-select: text;
-}
-
-.vlogpanel__day {
-  margin: 12px 8px 4px;
 }
 
 .vlogpanel__empty {
@@ -100,49 +118,44 @@
   text-align: center;
 }
 
+/* One event a line: time, icon in the kind's colour, who, what. */
 .vlogline {
   display: flex;
-  align-items: flex-start;
+  align-items: baseline;
   gap: 8px;
   margin: 0;
-  padding: 6px 8px;
+  padding: 4px 8px;
   border-radius: var(--ui-radius-control);
-  color: var(--ui-text-2);
+  color: var(--ui-text-3);
   font-size: 13px;
-  line-height: 1.35;
+  line-height: 1.4;
 }
 
 .vlogline:hover {
-  background: var(--ui-raised);
+  background: var(--ui-surface);
+}
+
+.vlogline__time {
+  flex: none;
+  width: 52px;
+  color: var(--ui-text-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
 }
 
 .vlogline__icon {
-  display: inline-flex;
   flex: none;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
-  background: color-mix(in srgb, var(--chip) 18%, transparent);
+  align-self: center;
   color: var(--chip);
 }
 
 .vlogline__text {
   flex: 1;
   min-width: 0;
-  padding-top: 2px;
   overflow-wrap: anywhere;
 }
 
 .vlogline__text strong {
+  color: var(--ui-text);
   font-weight: 600;
-}
-
-.vlogline small {
-  flex: none;
-  padding-top: 3px;
-  color: var(--ui-text-3);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
 }

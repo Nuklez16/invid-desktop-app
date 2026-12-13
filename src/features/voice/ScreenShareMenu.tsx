@@ -1,0 +1,312 @@
+import { useEffect, useRef, useState } from "preact/hooks";
+import { toastError } from "../../components/toast";
+import { Icon, Spinner, Switch, useDismiss } from "../../components/ui";
+import { canCaptureNatively, listCaptureSources, type CaptureSource } from "../../services/voice/capture";
+import { SHARE_FRAME_RATES, SHARE_HEIGHTS, shareSummary, type ShareSettings } from "../../services/voice/captureWire";
+import type { VoiceClient } from "../../services/voice/client";
+import { loadVoicePrefs } from "../../services/voice/prefs";
+import type { VoiceState } from "../../services/voice/state";
+
+/** How often the thumbnails are taken again while the picker is open. */
+const REFRESH_MS = 3000;
+
+type Kind = CaptureSource["kind"];
+
+interface Tile extends CaptureSource {
+  /** The thumbnail as an object URL. */
+  picture: string | null;
+}
+
+/**
+ * The screen share popover above the voice bar. Before sharing it picks a
+ * screen or window and how to share it; while sharing it shows what is sent,
+ * and can switch the source or stop. Where the app can't list sources itself
+ * it offers only the quality, and the system's picker asks what to share.
+ */
+export function ScreenShareMenu({ voice, state, onClose, anchor }: {
+  voice: VoiceClient;
+  state: VoiceState;
+  onClose: () => void;
+  /** The button that opens the popover's menu, so clicking it is not an outside click. */
+  anchor: { current: Element | null };
+}) {
+  const box = useRef<HTMLDivElement>(null);
+  useDismiss(true, onClose, box, anchor);
+  const [view, setView] = useState<"pick" | "live">(state.sharing ? "live" : "pick");
+  const [settings, setSettings] = useState<ShareSettings>(() => {
+    const prefs = loadVoicePrefs();
+    return { height: prefs.shareHeight, fps: prefs.shareFps, audio: prefs.shareAudio };
+  });
+  const [native] = useState(canCaptureNatively);
+  const sources = useSources(native && view === "pick");
+  const [kind, setKind] = useState<Kind>("screen");
+  const [picked, setPicked] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  // A share that ends (by itself, or by the system's own button) leaves the live view.
+  useEffect(() => {
+    if (!state.sharing && view === "live") setView("pick");
+  }, [state.sharing]);
+
+  useEffect(() => {
+    box.current?.querySelector<HTMLElement>("[data-autofocus], button:not(:disabled)")?.focus();
+  }, [view]);
+
+  // Listing failed: the system picker it is, as without native capture.
+  const picking = native && !sources.failed;
+  const shown = sources.list?.sources.filter((source) => source.kind === kind) ?? [];
+  const chosen = shown.find((source) => source.id === picked) ?? shown[0];
+  const audioAvailable = !picking || Boolean(sources.list?.audio);
+  const share = state.share;
+
+  const go = async () => {
+    if (picking && !chosen) return;
+    setBusy(true);
+    try {
+      const shared = await voice.startShare({ ...settings, audio: settings.audio && audioAvailable, source: picking ? chosen : null });
+      if (shared) onClose();
+    } catch (failure) {
+      toastError(state.sharing ? "Couldn't switch source" : "Couldn't share your screen", failure);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const changeSource = () => {
+    if (share) setSettings({ height: share.height, fps: share.fps, audio: share.audio || settings.audio });
+    setView("pick");
+  };
+
+  const heading = view === "live" ? "You're sharing" : state.sharing ? "Change source" : "Share your screen";
+
+  return (
+    <div ref={box} class="popover vshare" role="dialog" aria-label={heading}>
+      <div class="vshare__head">
+        <strong>{heading}</strong>
+        <button type="button" class="icon-button icon-button--sm" aria-label="Close" title="Close" onClick={onClose}>
+          <Icon name="close" size={18} />
+        </button>
+      </div>
+
+      {view === "live" && share ? (
+        <>
+          <div class="vshare__body">
+            <LivePreview track={voice.shareTrack()} />
+            <span class="vshare__current">
+              <strong>{share.name}</strong>
+              <small>{shareSummary(share)}</small>
+            </span>
+          </div>
+          <div class="vshare__foot">
+            <button type="button" class="button button--sm" onClick={changeSource}>Change source</button>
+            <button
+              type="button"
+              class="button button--sm is-danger"
+              onClick={() => {
+                onClose();
+                void voice.stopShare().catch((failure) => toastError("Couldn't stop sharing", failure));
+              }}
+            >
+              <Icon name="cancel" size={16} />Stop sharing
+            </button>
+          </div>
+        </>
+      ) : (
+        <>
+          <div class="vshare__body">
+            {picking ? (
+              <>
+                <Segmented
+                  label="Source type"
+                  options={[["screen", "Screens"], ["window", "Windows"]] as const}
+                  value={kind}
+                  onChange={(next) => {
+                    setKind(next);
+                    setPicked(null);
+                  }}
+                />
+                <Sources tiles={shown} loading={!sources.list} kind={kind} chosen={chosen?.id ?? null} onPick={setPicked} />
+              </>
+            ) : (
+              <p class="vshare__note"><Icon name="info" size={16} />Windows will ask what to share.</p>
+            )}
+            <div class="vshare__quality">
+              <div class="vshare__option">
+                <span class="overline">Resolution</span>
+                <Segmented
+                  label="Resolution"
+                  options={SHARE_HEIGHTS.map((height) => [height, `${height}p`] as const)}
+                  value={settings.height}
+                  onChange={(height) => setSettings({ ...settings, height })}
+                />
+              </div>
+              <div class="vshare__option">
+                <span class="overline">Frame rate</span>
+                <Segmented
+                  label="Frame rate"
+                  options={SHARE_FRAME_RATES.map((fps) => [fps, String(fps), `${fps} frames per second`] as const)}
+                  value={settings.fps}
+                  onChange={(fps) => setSettings({ ...settings, fps })}
+                />
+              </div>
+            </div>
+            <Switch
+              checked={settings.audio && audioAvailable}
+              disabled={!audioAvailable}
+              label="Share audio"
+              hint={audioAvailable ? undefined : "Not available on this version of Windows"}
+              onChange={(audio) => setSettings({ ...settings, audio })}
+            />
+          </div>
+          <div class="vshare__foot">
+            <button type="button" class="button button--sm" onClick={() => (state.sharing ? setView("live") : onClose())}>Cancel</button>
+            <button type="button" class="button button--sm button--primary" disabled={busy || (picking && !chosen)} onClick={() => void go()}>
+              <Icon name="cast" size={16} />{state.sharing ? "Switch source" : "Go live"}
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+/** A row of mutually exclusive buttons, each pressed or not. */
+function Segmented<T extends string | number>({ label, options, value, onChange }: {
+  label: string;
+  /** Value, text, and an accessible name where the text is too terse. */
+  options: readonly (readonly [T, string, string?])[];
+  value: T;
+  onChange: (value: T) => void;
+}) {
+  return (
+    <div class="vsegmented" role="group" aria-label={label}>
+      {options.map(([option, text, name]) => (
+        <button type="button" key={option} aria-pressed={option === value} aria-label={name} onClick={() => onChange(option)}>{text}</button>
+      ))}
+    </div>
+  );
+}
+
+/** The screens or windows to pick from, as a radio group of thumbnails. */
+function Sources({ tiles, loading, kind, chosen, onPick }: {
+  tiles: Tile[];
+  loading: boolean;
+  kind: Kind;
+  chosen: string | null;
+  onPick: (id: string) => void;
+}) {
+  const list = useRef<HTMLDivElement>(null);
+  if (loading) return <div class="vshare__sources is-empty"><Spinner label="Finding screens and windows" /></div>;
+  if (tiles.length === 0) {
+    return <p class="vshare__sources is-empty">{kind === "screen" ? "No screens to share." : "No windows to share. Open the app you want to share first."}</p>;
+  }
+  // Arrow keys move the choice, as in any radio group.
+  const onKey = (event: KeyboardEvent) => {
+    const step = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 0;
+    if (!step) return;
+    event.preventDefault();
+    const at = tiles.findIndex((tile) => tile.id === chosen);
+    const next = tiles[(at + step + tiles.length) % tiles.length];
+    onPick(next.id);
+    list.current?.querySelector<HTMLElement>(`[data-id="${CSS.escape(next.id)}"]`)?.focus();
+  };
+  return (
+    <div ref={list} class="vshare__sources" role="radiogroup" aria-label={kind === "screen" ? "Screens" : "Windows"} onKeyDown={onKey}>
+      {tiles.map((tile) => {
+        const on = tile.id === chosen;
+        return (
+          <button
+            type="button"
+            key={tile.id}
+            data-id={tile.id}
+            class="vsource"
+            role="radio"
+            aria-checked={on}
+            tabIndex={on ? 0 : -1}
+            title={tile.name}
+            onClick={() => onPick(tile.id)}
+          >
+            <span class="vsource__thumb">
+              {tile.picture ? <img src={tile.picture} alt="" /> : <Icon name={tile.kind === "screen" ? "desktop_windows" : "tab"} size={22} />}
+            </span>
+            <span class="vsource__text">
+              <strong>{tile.name}</strong>
+              {tile.detail && <small>{tile.detail}</small>}
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/** The picture being sent, live. */
+function LivePreview({ track }: { track: MediaStreamTrack | undefined }) {
+  const video = useRef<HTMLVideoElement>(null);
+  useEffect(() => {
+    const element = video.current;
+    if (!element) return undefined;
+    element.srcObject = track ? new MediaStream([track]) : null;
+    return () => {
+      element.srcObject = null;
+    };
+  }, [track]);
+  return (
+    <span class="vshare__preview">
+      <video ref={video} muted autoPlay playsInline aria-label="Preview of your screen share" />
+      <span class="vshare__live">Live</span>
+    </span>
+  );
+}
+
+/**
+ * The screens and windows to share, listed again every few seconds while
+ * `active` so the thumbnails stay current. `failed` once listing is refused.
+ */
+function useSources(active: boolean): { list: { sources: Tile[]; audio: boolean } | null; failed: boolean } {
+  const [list, setList] = useState<{ sources: Tile[]; audio: boolean } | null>(null);
+  const [failed, setFailed] = useState(false);
+  const pictures = useRef<string[]>([]);
+  const listed = useRef(false);
+
+  useEffect(() => {
+    if (!active || failed) return undefined;
+    let current = true;
+    let loading = false;
+    const load = async () => {
+      if (loading) return;
+      loading = true;
+      try {
+        const found = await listCaptureSources();
+        if (!current) return;
+        const urls: string[] = [];
+        const sources = found.sources.map((source) => {
+          const picture = source.thumbnail ? URL.createObjectURL(new Blob([source.thumbnail as BlobPart], { type: "image/jpeg" })) : null;
+          if (picture) urls.push(picture);
+          return { ...source, picture };
+        });
+        for (const url of pictures.current) URL.revokeObjectURL(url);
+        pictures.current = urls;
+        listed.current = true;
+        setList({ sources, audio: found.audio });
+      } catch {
+        // Once a list was shown, a failed refresh keeps it; a first failure means no listing here.
+        if (current && !listed.current) setFailed(true);
+      } finally {
+        loading = false;
+      }
+    };
+    void load();
+    const timer = setInterval(() => void load(), REFRESH_MS);
+    return () => {
+      current = false;
+      clearInterval(timer);
+    };
+  }, [active, failed]);
+
+  useEffect(() => () => {
+    for (const url of pictures.current) URL.revokeObjectURL(url);
+  }, []);
+
+  return { list, failed };
+}

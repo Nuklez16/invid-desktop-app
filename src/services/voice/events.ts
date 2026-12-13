@@ -83,7 +83,7 @@ export function applyEvent(host: EventHost, frame: Frame): void {
       // Voice moved to another of this person's devices; this one is out of it.
       const channelId = typeof frame.channelId === "string" ? frame.channelId : null;
       log.add("moves", "devices", "Voice moved to your other device");
-      store.set({ channelId: null, voiceElsewhere: channelId, speaking: [], shares: [], sharing: false });
+      store.set({ channelId: null, voiceElsewhere: channelId, speaking: [], shares: [], sharing: false, share: null });
       keys.forgetVoice();
       void media.leave();
       break;

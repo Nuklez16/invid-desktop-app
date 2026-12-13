@@ -1,6 +1,8 @@
 // Voice settings: devices, how the microphone opens, sounds and hotkeys. Kept
 // in local storage like the app's other preferences (src/app/prefs.ts).
 
+import { DEFAULT_SHARE_SETTINGS, SHARE_FRAME_RATES, SHARE_HEIGHTS, type ShareFrameRate, type ShareHeight } from "./captureWire.ts";
+
 /** How the microphone decides to transmit. */
 export type TransmitMode = "voice" | "ptt" | "continuous";
 
@@ -55,6 +57,10 @@ export interface VoicePrefs {
   logHidden: string[];
   /** The server log's feed is muted: nothing new is added and nothing is counted. */
   logMuted: boolean;
+  /** How the screen was last shared, offered again in the screen share popover. */
+  shareHeight: ShareHeight;
+  shareFps: ShareFrameRate;
+  shareAudio: boolean;
 }
 
 const PREFS_KEY = "invid.voice.prefs";
@@ -86,6 +92,9 @@ export const DEFAULT_VOICE_PREFS: VoicePrefs = {
   showLog: false,
   logHidden: [],
   logMuted: false,
+  shareHeight: DEFAULT_SHARE_SETTINGS.height,
+  shareFps: DEFAULT_SHARE_SETTINGS.fps,
+  shareAudio: DEFAULT_SHARE_SETTINGS.audio,
 };
 
 const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
@@ -125,6 +134,8 @@ export function cleanVoicePrefs(stored: unknown): VoicePrefs {
   prefs.mentionVolume = Math.min(1, Math.max(0, prefs.mentionVolume as number));
   prefs.pttReleaseMs = Math.max(0, prefs.pttReleaseMs as number);
   prefs.autoAwayMinutes = Math.max(0, prefs.autoAwayMinutes as number);
+  if (!(SHARE_HEIGHTS as readonly number[]).includes(prefs.shareHeight as number)) prefs.shareHeight = DEFAULT_VOICE_PREFS.shareHeight;
+  if (!(SHARE_FRAME_RATES as readonly number[]).includes(prefs.shareFps as number)) prefs.shareFps = DEFAULT_VOICE_PREFS.shareFps;
   // A short-lived switch for sounds is now the "No sounds" pack.
   if (raw.soundsEnabled === false) prefs.soundPack = "off";
   return prefs as unknown as VoicePrefs;

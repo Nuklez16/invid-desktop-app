@@ -8,6 +8,7 @@ import type { Channel, TextMessage, Thread, ThreadRef } from "../../services/voi
 import { qualityText, ServerLogPanel, signalLevel, unseen } from "./Chat";
 import { ChannelComposer, useAttachments } from "./ChannelComposer";
 import { ChannelHeader, Stage, type SidePanel } from "./ChannelHeader";
+import { ChannelInfo } from "./ChannelInfo";
 import { ChannelMessages } from "./ChannelMessages";
 import { PinsPanel } from "./PinsPanel";
 import { SEARCH_BOX_ID, SearchPanel } from "./SearchPanel";
@@ -20,9 +21,9 @@ const keptPanel = new WeakMap<VoiceClient, SidePanel>();
 
 /**
  * One channel on screen: its header, screen shares, chat and message box, an
- * open thread beside them, and search, pins, threads or the server log
- * beside that. Replies, edits in place, reactions and deletes are handled by
- * useConversation.
+ * open thread beside them, and one of search, pins, threads, the server log
+ * or Channel info beside that. Replies, edits in place, reactions and deletes
+ * are handled by useConversation.
  */
 export function ChannelPane({ voice, state, channel, draft, onDraft, onJoin, onConfirm }: {
   voice: VoiceClient;
@@ -36,8 +37,7 @@ export function ChannelPane({ voice, state, channel, draft, onDraft, onJoin, onC
   const mine = state.channelId === channel.id;
   /** The last log entry seen with the log open, for the badge on its button. */
   const [seenSeq, setSeenSeq] = useState(0);
-  const [showLog, setShowLog] = useState(() => loadVoicePrefs().showLog);
-  const [panel, setPanelState] = useState<SidePanel>(() => (keptPanel.get(voice) === "search" ? "search" : null));
+  const [panel, setPanelState] = useState<SidePanel>(() => (keptPanel.get(voice) === "search" ? "search" : loadVoicePrefs().showLog ? "log" : null));
   /** The thread open beside the chat. */
   const [threadId, setThreadId] = useState<string | null>(null);
   /** "Create thread": from a message, or (null) in the channel. */
@@ -48,6 +48,8 @@ export function ChannelPane({ voice, state, channel, draft, onDraft, onJoin, onC
   const setPanel = (next: SidePanel) => {
     setPanelState(next);
     keptPanel.set(voice, next);
+    // The log, left open, opens again with the next channel and next time.
+    if ((next === "log") !== (panel === "log")) saveVoicePrefs({ ...loadVoicePrefs(), showLog: next === "log" });
   };
 
   function openThread(ref: Pick<ThreadRef, "id"> | Thread) {
@@ -116,18 +118,11 @@ export function ChannelPane({ voice, state, channel, draft, onDraft, onJoin, onC
   const shaky = mine && state.media === "on" && signalLevel(myQuality) === 1;
   const lastSeq = state.log.at(-1)?.seq ?? 0;
   // While the log is open everything in it counts as seen.
-  const logShown = showLog && !panel;
+  const logShown = panel === "log";
   useEffect(() => {
     if (logShown) setSeenSeq(lastSeq);
   }, [logShown, lastSeq]);
   const newInLog = logShown ? 0 : unseen(state.log, seenSeq);
-
-  function toggleLog(open: boolean) {
-    // The log and the other side panels share the place beside the chat.
-    if (open) setPanel(null);
-    setShowLog(open);
-    saveVoicePrefs({ ...loadVoicePrefs(), showLog: open });
-  }
 
   /** Shows a message from search or pins: here, in a thread of this channel, or (via state.jump) elsewhere. */
   function jumpTo(channelId: string, messageId: number) {
@@ -142,9 +137,7 @@ export function ChannelPane({ voice, state, channel, draft, onDraft, onJoin, onC
         voice={voice}
         state={state}
         channel={channel}
-        showLog={logShown}
         newInLog={newInLog}
-        onLog={toggleLog}
         onJoin={onJoin}
         panel={panel}
         onPanel={setPanel}
@@ -195,7 +188,8 @@ export function ChannelPane({ voice, state, channel, draft, onDraft, onJoin, onC
         {panel === "threads" && (
           <ThreadsPanel voice={voice} state={state} channel={channel} onOpen={openThread} onCreate={() => setCreating({ message: null })} onClose={() => setPanel(null)} />
         )}
-        {logShown && <ServerLogPanel state={state} voice={voice} onClose={() => toggleLog(false)} />}
+        {logShown && <ServerLogPanel state={state} voice={voice} onClose={() => setPanel(null)} />}
+        {panel === "info" && <ChannelInfo voice={voice} state={state} channel={channel} label={label} onClose={() => setPanel(null)} />}
       </div>
       {conversation.overlays}
       {creating && (

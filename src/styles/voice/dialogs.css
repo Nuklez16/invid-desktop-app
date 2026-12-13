@@ -1,4 +1,4 @@
-/* Client info and a channel's files. */
+/* Client info, a channel's files, roles, and the channel and category dialog. */
 
 /* Client info */
 .vinfo {
@@ -40,8 +40,8 @@
   gap: 4px;
   min-height: 180px;
   max-height: min(52vh, 440px);
-  margin: -4px;
-  padding: 4px;
+  margin: -8px;
+  padding: 8px;
   overflow-y: auto;
   border: 1px dashed transparent;
   border-radius: var(--ui-radius-panel);
@@ -49,7 +49,7 @@
 }
 
 .vfiles.is-over {
-  border-color: var(--ui-accent-line);
+  border-color: var(--ui-accent);
   background: var(--ui-accent-tint);
 }
 
@@ -59,12 +59,18 @@
   align-self: center;
 }
 
-.vfiles__list {
+.vfiles__list,
+.vfiles__uploads {
   display: grid;
   gap: 4px;
   margin: 0;
   padding: 0;
   list-style: none;
+}
+
+.vfiles__uploads {
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--ui-border);
 }
 
 .vfile {
@@ -111,15 +117,17 @@
 .vfile progress {
   width: 100%;
   height: 4px;
-  margin-top: 6px;
+  margin: 6px 0 4px;
   accent-color: var(--ui-accent);
 }
 
-.vfile a.icon-button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--ui-text-2);
+.vfile.is-failed > .icon,
+.vfile .vfile__error {
+  color: var(--ui-danger-text);
+}
+
+.vfile .vfile__error {
+  white-space: normal;
 }
 
 .vfiles__limit {
@@ -572,4 +580,93 @@
 .vrole-badge .vrole-dot {
   width: 8px;
   height: 8px;
+}
+
+/* Create or edit a channel or category */
+.dialog:has(.vchannel-form) .dialog__foot {
+  padding-top: 16px;
+  border-top: 1px solid var(--ui-border);
+}
+
+/* The name field, led by the icon the channel or category will have. */
+.vname {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--ui-control-border);
+  border-radius: var(--ui-radius-control);
+  background: var(--ui-sunken);
+}
+
+.vname:focus-within {
+  border-color: var(--ui-accent);
+  box-shadow: var(--ui-focus-ring);
+}
+
+.vname > .icon {
+  flex: none;
+  color: var(--ui-text-3);
+}
+
+.vname input {
+  flex: 1;
+  min-width: 0;
+  height: 42px;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--ui-text);
+  font-size: 14px;
+}
+
+/* Labels a group of controls the way .field labels a field. */
+.vchannel-form__label {
+  color: var(--ui-text-2);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.vchannel-form__description {
+  min-height: 112px;
+  resize: vertical;
+}
+
+.vchannel-form__limit {
+  width: 120px;
+}
+
+/* A category's icon, picked from a grid of the icons the server takes. */
+.vicons {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.vicon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 40px;
+  border: 1px solid var(--ui-control-border);
+  border-radius: var(--ui-radius-control);
+  color: var(--ui-text-2);
+  cursor: pointer;
+}
+
+.vicon:hover {
+  background: var(--ui-raised);
+  color: var(--ui-text);
+}
+
+.vicon.is-active {
+  border-color: var(--ui-accent);
+  background: var(--ui-accent-tint);
+  color: var(--ui-accent-text);
+}
+
+.vicon:has(input:focus-visible) {
+  box-shadow: var(--ui-focus-ring);
 }

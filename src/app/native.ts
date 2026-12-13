@@ -10,6 +10,16 @@ export function openSite(path: string): void {
   else window.open(`${SITE}${path}`, "_blank", "noopener");
 }
 
+/**
+ * Opens a web link (http or https, already checked with `safeUrl` from
+ * services/voice/links.ts) in the user's browser. The desktop app checks it
+ * again before handing it to the system.
+ */
+export function openExternal(url: string): void {
+  if (isTauri()) void invoke("open_external", { url }).catch(() => undefined);
+  else window.open(url, "_blank", "noopener,noreferrer");
+}
+
 /** A notification link from the server: root-relative, or absolute on the site. */
 export function sitePath(link: string | null | undefined): string | null {
   if (!link) return null;

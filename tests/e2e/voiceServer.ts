@@ -244,7 +244,7 @@ export const person = (page: Page, name: string) => channels(page).getByRole("bu
 
 /** Makes `page`'s user an admin with the server's privilege key. */
 export async function redeemAdmin(page: Page, key: string) {
-  await page.getByRole("button", { name: "Server menu" }).click();
+  await page.getByTitle("Switch server").click();
   await page.getByRole("menuitem", { name: "Use privilege key" }).click();
   await page.getByRole("textbox", { name: "Privilege key" }).fill(key);
   await page.getByRole("button", { name: "Redeem" }).click();

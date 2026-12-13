@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { canQuit, openAtSignIn, openSite, profilePath, requestQuit } from "../../app/native";
+import { canQuit, openSite, profilePath, requestQuit } from "../../app/native";
 import type { Prefs } from "../../app/prefs";
+import { Settings, type SettingsTab } from "../../app/Settings";
 import { ConfirmDialog, type Confirm } from "../../components/confirm";
 import { openMenu } from "../../components/contextMenu";
 import { shortTime } from "../../components/time";
 import { toast, toastError } from "../../components/toast";
-import { Avatar, Dialog, EmptyState, errorMessage, Icon, IconButton, isAbort, Switch, useDismiss } from "../../components/ui";
+import { Avatar, EmptyState, errorMessage, Icon, isAbort, OffIcon, useDismiss } from "../../components/ui";
 import type { Session } from "../../services/api/auth";
 import {
   leaveConversation,
@@ -86,12 +87,9 @@ export function Messages({ session, hidden, home, voice, voiceOpen, onMode, pref
   };
   const [filterMenu, setFilterMenu] = useState(false);
   const [accountMenu, setAccountMenu] = useState(false);
-  const [settings, setSettings] = useState(false);
-  const [atSignIn, setAtSignIn] = useState(false);
+  /** The tab Settings is open on, or null while it is closed. */
+  const [settings, setSettings] = useState<SettingsTab | null>(null);
   const [confirm, setConfirm] = useState<Confirm | null>(null);
-  useEffect(() => {
-    if (settings && openAtSignIn.available) void openAtSignIn.get().then(setAtSignIn, () => undefined);
-  }, [settings]);
   const drafts = useRef(new Map<string, string>());
   const unreadAtOpen = useRef(0);
   const query = useRef({ filter, q, pages: 1 });
@@ -175,6 +173,8 @@ export function Messages({ session, hidden, home, voice, voiceOpen, onMode, pref
     if (voiceOpen) openVoice();
   }, [voiceOpen]);
   useEffect(() => onMode(voiceMode ? "voice" : "messages"), [voiceMode]);
+  /** Opens Settings on a tab, by default the one for the mode on screen. */
+  const openSettings = (tab: SettingsTab = voiceMode ? "audio" : "messages") => setSettings(tab);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || hidden) return;
@@ -324,6 +324,15 @@ export function Messages({ session, hidden, home, voice, voiceOpen, onMode, pref
           <span class="overline">Messages</span>
           <button
             type="button"
+            class="icon-button"
+            aria-label={prefs.sound ? "Turn message sounds off" : "Turn message sounds on"}
+            title={prefs.sound ? "Turn message sounds off" : "Turn message sounds on"}
+            onClick={() => onPrefs({ ...prefs, sound: !prefs.sound })}
+          >
+            {prefs.sound ? <Icon name="music_note" size={18} /> : <OffIcon name="music_note" size={18} />}
+          </button>
+          <button
+            type="button"
             class={`filter${filter !== "all" || filterMenu ? " is-active" : ""}`}
             aria-haspopup="listbox"
             aria-expanded={filterMenu}
@@ -423,18 +432,11 @@ export function Messages({ session, hidden, home, voice, voiceOpen, onMode, pref
 
         <VoiceBar voice={voice} onOpen={openVoice} />
         <div class="sidebar__account" ref={accountRoot}>
-          <button type="button" class={`account${accountMenu ? " is-open" : ""}`} aria-label="Account menu" aria-expanded={accountMenu} onClick={() => setAccountMenu(!accountMenu)}>
+          <button type="button" class={`account${accountMenu ? " is-open" : ""}`} aria-label="Account menu" aria-haspopup="menu" aria-expanded={accountMenu} onClick={() => setAccountMenu(!accountMenu)}>
             <Avatar name={me.username} src={myAvatar} size={32} round presence="online" />
             <span class="account__text"><strong>{me.username}</strong><small>Online</small></span>
             <Icon name={accountMenu ? "expand_more" : "expand_less"} size={18} />
           </button>
-          <IconButton icon="settings" label="Message settings" iconSize={18} onClick={() => setSettings(true)} />
-          <IconButton
-            icon={prefs.sound ? "volume_up" : "volume_off"}
-            label={prefs.sound ? "Turn message sounds off" : "Turn message sounds on"}
-            iconSize={18}
-            onClick={() => onPrefs({ ...prefs, sound: !prefs.sound })}
-          />
           {accountMenu && (
             <div class="popover account-menu">
               <button type="button" class="account-menu__profile" onClick={() => { setAccountMenu(false); openSite(profilePath(me.id)); }}>
@@ -442,15 +444,15 @@ export function Messages({ session, hidden, home, voice, voiceOpen, onMode, pref
                 <span><strong>{me.username}</strong><small>View profile</small></span>
               </button>
               <div class="menu">
-                <button type="button" class="menu__item" onClick={() => { setAccountMenu(false); setSettings(true); }}>
-                  <Icon name="settings" size={18} fill />Message settings
+                <button type="button" class="menu__item" onClick={() => { setAccountMenu(false); openSettings(); }}>
+                  <Icon name="settings" size={18} fill />Settings
                 </button>
                 <span class="menu__rule" />
                 <button type="button" class="menu__item" onClick={() => { setAccountMenu(false); onSignOut(); }}>
                   <Icon name="logout" size={18} fill />Sign out
                 </button>
                 {canQuit && (
-                  <button type="button" class="menu__item" onClick={requestQuit}>
+                  <button type="button" class="menu__item" onClick={() => { setAccountMenu(false); requestQuit(); }}>
                     <Icon name="close" size={18} />Quit Invid Desktop
                   </button>
                 )}
@@ -504,65 +506,7 @@ export function Messages({ session, hidden, home, voice, voiceOpen, onMode, pref
       ))}
 
       {settings && (
-        <Dialog
-          title="Message settings"
-          onClose={() => setSettings(false)}
-          footer={<button type="button" class="button button--primary" onClick={() => setSettings(false)}>Done</button>}
-        >
-          <section class="settings">
-            <h3><Icon name="notifications_off" size={18} />Notifications</h3>
-            <Switch
-              label="Mute all notifications"
-              hint="Silences sounds, desktop notifications and taskbar flashes. Also in the tray menu."
-              checked={prefs.muted}
-              onChange={(muted) => onPrefs({ ...prefs, muted })}
-            />
-          </section>
-          <section class="settings">
-            <h3><Icon name="volume_up" size={18} />Sounds</h3>
-            <Switch
-              label="Message sounds"
-              hint="Play a sound when a message arrives"
-              checked={prefs.sound}
-              onChange={(sound) => onPrefs({ ...prefs, sound })}
-            />
-            <Switch
-              label="Play while Invid Desktop is in front"
-              hint="Off means sounds only play when you are in another window"
-              checked={prefs.soundFocused}
-              onChange={(soundFocused) => onPrefs({ ...prefs, soundFocused })}
-            />
-          </section>
-          {openAtSignIn.available && (
-            <section class="settings">
-              <h3><Icon name="notifications" size={18} />Desktop</h3>
-              <Switch
-                label="Desktop notifications"
-                hint="Show who wrote and what they said when Invid Desktop is not in front"
-                checked={prefs.desktop}
-                onChange={(desktop) => onPrefs({ ...prefs, desktop })}
-              />
-              <Switch
-                label="Flash the taskbar button"
-                hint="Until you come back to the window"
-                checked={prefs.flash}
-                onChange={(flash) => onPrefs({ ...prefs, flash })}
-              />
-              <Switch
-                label="Open Invid Desktop when I sign in to my computer"
-                hint="Starts in the tray so you don't miss messages"
-                checked={atSignIn}
-                onChange={(on) => {
-                  setAtSignIn(on);
-                  openAtSignIn.set(on).catch((failure) => {
-                    setAtSignIn(!on);
-                    toastError("Couldn't change the start-up setting", failure);
-                  });
-                }}
-              />
-            </section>
-          )}
-        </Dialog>
+        <Settings tab={settings} prefs={prefs} onPrefs={onPrefs} voice={voice} onConfirm={setConfirm} onClose={() => setSettings(null)} />
       )}
       {confirm && <ConfirmDialog confirm={confirm} onClose={() => setConfirm(null)} />}
     </div>

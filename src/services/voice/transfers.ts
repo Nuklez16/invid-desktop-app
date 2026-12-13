@@ -7,10 +7,9 @@ import { b64, decryptFile, encryptFile, utf8 } from "./e2ee";
 import { ATTACHMENT_KINDS, blobType, EXTENSION_TYPES, looksLike } from "./fileTypes";
 import type { KeyManager } from "./keys";
 import type { StateStore } from "./state";
+import { TAG_BYTES, uploadRefusal } from "./uploadFailure";
 import { VoiceError, type Attachment, type ChannelFile, type FileLimit, type MediaItem, type SealedAttachment } from "./types";
 
-/** Bytes an encrypted file has beyond the file itself: AES-GCM's tag. */
-const TAG_BYTES = 16;
 /** Decrypted attachments kept as blob: URLs, beyond those on screen. */
 const BLOBS_KEPT = 48;
 
@@ -196,10 +195,9 @@ export class Transfers {
     if (!this.connected) throw notConnected();
     const limit = this.host.store.state.fileLimit;
     if (!limit.enabled) throw new VoiceError("files_off", "File transfer is switched off on this server.");
-    if (file.size === 0) throw new VoiceError("invalid", `${file.name} is empty.`);
-    if (file.size + TAG_BYTES > limit.maxBytes) {
-      throw new VoiceError("too_large", `${file.name} is too large. Files can be up to ${Math.floor(limit.maxBytes / 1048576)} MB on this server.`);
-    }
+    const refusal = uploadRefusal(file.size, limit);
+    if (refusal === "empty") throw new VoiceError("empty", `${file.name} is empty.`);
+    if (refusal === "too_large") throw new VoiceError("too_large", `${file.name} is too large. Files can be up to ${Math.floor(limit.maxBytes / 1048576)} MB on this server.`);
     const { ciphertext, key, iv } = await encryptFile(new Uint8Array(await file.arrayBuffer()));
     const meta = await this.host.keys.sealFile(channelId, { name: file.name.slice(0, 255), type: file.type || "application/octet-stream", key: b64(key), iv: b64(iv) });
     const query = new URLSearchParams({ channel: channelId });

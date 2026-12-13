@@ -19,7 +19,7 @@ import { givenUp, retryable, ServerConnection, type Attempt, type Frame } from "
 import { applyEvent, type EventHost } from "./events";
 import { HotkeyActions } from "./hotkeyActions";
 import { KeyManager } from "./keys";
-import { Media, NO_VOICE_ENCRYPTION } from "./media";
+import { Media, NO_VOICE_ENCRYPTION, type ShareChoice } from "./media";
 import { Pokes } from "./pokes";
 import { loadVoicePrefs, onVoicePrefs, saveVoicePrefs } from "./prefs";
 import { ServerLog } from "./serverLog";
@@ -119,7 +119,10 @@ export class VoiceClient {
         if (shares.length > this.state.shares.length) playSound("share_started");
         this.set({ shares });
       },
-      sharing: (sharing) => this.set({ sharing }),
+      share: (share, ended) => {
+        this.set({ share, sharing: Boolean(share) });
+        if (ended) this.onNotice("Screen share ended", ended);
+      },
       micUnavailable: (reason) => {
         this.set({ muted: true });
         this.report();
@@ -183,7 +186,8 @@ export class VoiceClient {
       media: this.media,
       setMuted: (muted) => this.setMuted(muted),
       setDeafened: (deafened) => this.setDeafened(deafened),
-      setSharing: (on) => this.setSharing(on),
+      stopShare: () => this.stopShare(),
+      openShareMenu: () => this.openShareMenu(),
       setAway: (away, message) => this.setAway(away, message),
       disconnect: () => this.disconnect(),
       notice: (title, message) => this.onNotice(title, message),
@@ -497,8 +501,29 @@ export class VoiceClient {
     this.report();
   }
 
-  async setSharing(on: boolean): Promise<void> {
-    await this.media.setSharing(on);
+  /**
+   * Starts sharing the screen, or switches what is shared, and remembers how
+   * for next time. Resolves whether it is shared: not when the system's
+   * picker was closed.
+   */
+  async startShare(choice: ShareChoice): Promise<boolean> {
+    const { height, fps, audio } = choice;
+    saveVoicePrefs({ ...loadVoicePrefs(), shareHeight: height, shareFps: fps, shareAudio: audio });
+    return Boolean(await this.media.startShare(choice));
+  }
+
+  async stopShare(): Promise<void> {
+    await this.media.stopShare();
+  }
+
+  /** Asks the voice bar to open the screen share popover. */
+  openShareMenu(): void {
+    this.set({ sharePrompt: this.state.sharePrompt + 1 });
+  }
+
+  /** The picture this app's share sends, for its preview. */
+  shareTrack(): MediaStreamTrack | undefined {
+    return this.media.shareTrack();
   }
 
   /** Silences or restores the sound of one person's screen share, for this person only. */

@@ -1,0 +1,86 @@
+// The voice sidebar's channel list: channels grouped under the categories, the
+// order a drag or Alt+Arrow makes, and which categories are folded away.
+// Plain functions, so they can be tested without the screen.
+
+import type { Category, Channel, ChannelKind } from "./types";
+
+/** A run of channels the sidebar lists together: one kind, one category (null for none). */
+export interface ChannelGroup {
+  text: Channel[];
+  voice: Channel[];
+}
+
+export interface ChannelList {
+  /** Channels under no category, listed under "Text channels" and "Voice channels". */
+  loose: ChannelGroup;
+  /** Each category in position order, with its text channels and then its voice channels. */
+  categories: (ChannelGroup & { category: Category })[];
+}
+
+/** The category a channel is listed under, or null for none; a category the server no longer has counts as none. */
+export function categoryOf(channel: Channel, categories: Category[]): string | null {
+  const id = channel.categoryId ?? null;
+  return id && categories.some((category) => category.id === id) ? id : null;
+}
+
+/** Sorts channels into the sidebar's groups, keeping their order within each. */
+export function groupChannels(channels: Channel[], categories: Category[]): ChannelList {
+  const byKind = (list: Channel[], kind: ChannelKind) => list.filter((channel) => channel.kind === kind);
+  const under = (id: string | null) => channels.filter((channel) => categoryOf(channel, categories) === id);
+  const loose = under(null);
+  return {
+    loose: { text: byKind(loose, "text"), voice: byKind(loose, "voice") },
+    categories: [...categories].sort((a, b) => a.position - b.position).map((category) => {
+      const inside = under(category.id);
+      return { category, text: byKind(inside, "text"), voice: byKind(inside, "voice") };
+    }),
+  };
+}
+
+/** Whether two channels sit in the same group, so one can be moved among the other's neighbours. */
+export function sameGroup(a: Channel, b: Channel, categories: Category[]): boolean {
+  return a.kind === b.kind && categoryOf(a, categories) === categoryOf(b, categories);
+}
+
+/**
+ * The full id list after putting `movingId` just before or after `targetId`,
+ * for `channel.reorder`. Null when the two are in different groups or nothing
+ * would change.
+ */
+export function reorderedIds(channels: Channel[], categories: Category[], movingId: string, targetId: string, edge: "before" | "after"): string[] | null {
+  const moving = channels.find((channel) => channel.id === movingId);
+  const target = channels.find((channel) => channel.id === targetId);
+  if (!moving || !target || moving === target || !sameGroup(moving, target, categories)) return null;
+  const ids = channels.map((channel) => channel.id).filter((id) => id !== movingId);
+  const at = ids.indexOf(targetId) + (edge === "after" ? 1 : 0);
+  ids.splice(at, 0, movingId);
+  // Only the order within the group shows in the sidebar.
+  const group = (list: string[]) => list.filter((id) => sameGroup(channels.find((channel) => channel.id === id)!, moving, categories));
+  const was = group(channels.map((channel) => channel.id));
+  return group(ids).every((id, index) => id === was[index]) ? null : ids;
+}
+
+/** The full id list after moving a channel one place up (-1) or down (1) within its group; null at the group's end. */
+export function nudgedIds(channels: Channel[], categories: Category[], channelId: string, by: -1 | 1): string[] | null {
+  const channel = channels.find((item) => item.id === channelId);
+  if (!channel) return null;
+  const group = channels.filter((item) => sameGroup(item, channel, categories));
+  const neighbour = group[group.indexOf(channel) + by];
+  return neighbour ? reorderedIds(channels, categories, channelId, neighbour.id, by < 0 ? "before" : "after") : null;
+}
+
+/** Folded categories are remembered per server, in local storage like the notification settings. */
+export const collapsedKey = (serverId: string) => `invid.voice.collapsed.${serverId}`;
+
+export function loadCollapsed(serverId: string): string[] {
+  try {
+    const stored: unknown = JSON.parse(localStorage.getItem(collapsedKey(serverId)) || "[]");
+    return Array.isArray(stored) ? stored.filter((id): id is string => typeof id === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveCollapsed(serverId: string, ids: string[]): void {
+  localStorage.setItem(collapsedKey(serverId), JSON.stringify(ids));
+}
