@@ -32,9 +32,12 @@ tauri-plugin-single-instance = "2"
 # rustls's aws_lc_rs feature turns on aws-lc-sys's prebuilt-nasm, so Windows
 # builds need neither NASM nor CMake; aws-lc-rs is named here for hashing.
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+# The screen share socket's WebSocket handshake (src/capture/socket.rs).
+base64 = "0.22"
+httparse = "1"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false }
 webpki-roots = "1"
 
@@ -42,6 +45,29 @@ webpki-roots = "1"
 # Tauri generate_context! serialises Windows plugin configuration.
 serde_json = "1"
 tauri-plugin-updater = "2"
+# Screen sharing (src/capture): Windows Graphics Capture for the picture,
+# WASAPI process loopback for the sound, scaling and BGRA to I420 for the
+# frames, GDI and JPEG for the picker's thumbnails. All pure Rust on the
+# same `windows` crate as Tauri.
+fast_image_resize = "6"
+jpeg-encoder = "0.7"
+wasapi = "0.28"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-capture = "2"
+yuv = "0.8"
+
+[dev-dependencies]
+# The frame conversion in src/capture/convert.rs is tested everywhere.
+fast_image_resize = "6"
+yuv = "0.8"
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]
