@@ -87,7 +87,7 @@ export function ConnectDialog({ voice, bookmark, auth, onClose, onConnected }: {
           <>
             <button type="button" class="button button--ghost" onClick={onClose}>Cancel</button>
             <button type="button" class="button button--primary" disabled={busy} onClick={() => void connect(trust.fingerprint)}>
-              {trust.changed ? "Trust the new identity" : "Trust and connect"}
+              Trust and connect
             </button>
           </>
         )}

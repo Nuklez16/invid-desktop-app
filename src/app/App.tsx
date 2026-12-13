@@ -9,7 +9,7 @@ import { Login } from "../features/auth/Login";
 import { Messages } from "../features/messages/Messages";
 import { Session, type SignedIn } from "../services/api/auth";
 import { goOffline, unreadSummary, type UnreadSummary } from "../services/api/social";
-import { VoiceClient } from "../services/voice/client";
+import { endSentence, VoiceClient } from "../services/voice/client";
 import { watchVoiceNotifications } from "../services/voice/notifier";
 import { PokePopup } from "../features/voice/PokePopup";
 import { requestVoiceJump } from "../features/voice/useVoiceUi";
@@ -124,6 +124,8 @@ function Workspace({ session, onSignedOut }: { session: Session; onSignedOut: ()
   const [mode, setMode] = useState<"messages" | "voice">("messages");
   const prefsRef = useRef(prefs);
   prefsRef.current = prefs;
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
   const seen = useRef<number | null>(null);
   useEffect(() => onPrefsChanged(setPrefs), []);
   const refresh = useRef<() => void>(() => undefined);
@@ -157,6 +159,19 @@ function Workspace({ session, onSignedOut }: { session: Session; onSignedOut: ()
       void voice.disconnect();
       void voice.dispose();
     };
+  }, [voice]);
+
+  // A connection that ends for good (kicked, banned, given up…) while Voice
+  // mode is out of sight is said in a toast too; the server's page keeps it.
+  // Watched here rather than through useVoice, so the workspace doesn't
+  // re-render on every voice change.
+  useEffect(() => {
+    let was = voice.state.ended;
+    return voice.subscribe(() => {
+      const ended = voice.state.ended;
+      if (ended && !was && modeRef.current !== "voice") toast(ended.server.name || "Voice server", endSentence(ended), true);
+      was = ended;
+    });
   }, [voice]);
 
   // Voice-server notifications: their own settings, sound and click-through,

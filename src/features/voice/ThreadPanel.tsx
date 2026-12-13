@@ -5,7 +5,7 @@
 
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { Confirm } from "../../components/confirm";
-import { relativeTime } from "../../components/time";
+import { relativeTimeInline } from "../../components/time";
 import { Dialog, errorMessage, Icon, IconButton, Spinner } from "../../components/ui";
 import type { VoiceClient, VoiceState } from "../../services/voice/client";
 import { byActivity } from "../../services/voice/threads";
@@ -30,7 +30,7 @@ export function threadNameFrom(body: string, fallback = "New thread"): string {
 }
 
 const activity = (thread: Pick<Thread, "count" | "lastAt">) =>
-  `${thread.count} ${thread.count === 1 ? "message" : "messages"}${thread.lastAt ? ` · last ${relativeTime(iso(thread.lastAt))}` : ""}`;
+  `${thread.count} ${thread.count === 1 ? "message" : "messages"}${thread.lastAt ? ` · last ${relativeTimeInline(iso(thread.lastAt))}` : ""}`;
 
 /** Asks for a new thread's name; from a message, its first words to start with. */
 export function CreateThreadDialog({ voice, channel, message, onCreated, onClose }: {

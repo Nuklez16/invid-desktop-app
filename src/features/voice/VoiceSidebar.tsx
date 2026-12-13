@@ -25,12 +25,12 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
   const name = here ? serverLabel(state) : viewed ? serverName(viewed) : "Voice servers";
   const address = viewed ? addressOf(viewed) : "";
   // Connecting, reconnecting or ended: the connection pane's state, in brief.
+  // On the live server it is never null unless connected, so `here` needs no case of its own below.
   const brief = !connected && (here || ended) ? connectionView(state, ended, name, address) : null;
   const sub = !viewed ? "No saved servers yet"
     : connected ? `${state.members.length} online${state.service !== "running" ? " · voice is offline" : ""}`
       : brief ? brief.sub
-        : here ? `Connecting… · ${address}`
-          : `Saved server · ${address}`;
+        : `Saved server · ${address}`;
   const pick = (action: () => void) => () => {
     setSwitcher(false);
     action();
@@ -347,7 +347,7 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
         </div>
       ) : (
         <div class="vchannels vchannels--empty">
-          <span class="overline">{here ? "Connecting" : "Not connected"}</span>
+          <span class="overline">Not connected</span>
           <span>Channels and people show once you connect.</span>
         </div>
       )}

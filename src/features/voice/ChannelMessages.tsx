@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { DELETED_TEXT } from "../../components/confirm";
-import { clockTime, dayLabel, relativeTime, sameDay } from "../../components/time";
+import { clockTime, dayLabel, relativeTimeInline, sameDay } from "../../components/time";
 import { toastError } from "../../components/toast";
 import { Avatar, EmptyState, Icon, Spinner } from "../../components/ui";
 import type { VoiceClient, VoiceState } from "../../services/voice/client";
@@ -276,7 +276,7 @@ function topOnScreen(list: HTMLElement | null): { id: number; top: number } | nu
 /** "3 messages · last 5 minutes ago" for a thread chip. */
 function threadSummary(thread: ThreadRef): string {
   const count = `${thread.count} ${thread.count === 1 ? "message" : "messages"}`;
-  return thread.lastAt ? `${count} · last ${relativeTime(iso(thread.lastAt))}` : count;
+  return thread.lastAt ? `${count} · last ${relativeTimeInline(iso(thread.lastAt))}` : count;
 }
 
 /**

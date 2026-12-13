@@ -170,7 +170,7 @@
 }
 
 .vstate__tick.is-used {
-  background: rgb(251 191 36 / 45%);
+  background: color-mix(in srgb, var(--ui-warn) 45%, transparent);
 }
 
 .vstate__tick.is-current {
@@ -178,7 +178,7 @@
 }
 
 .vstate__ticks.is-spent .vstate__tick {
-  background: rgb(255 138 158 / 55%);
+  background: color-mix(in srgb, var(--ui-danger-text) 55%, transparent);
 }
 
 .vstate__quote {

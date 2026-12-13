@@ -13,8 +13,8 @@ import { playSound } from "./sounds";
 import type { Ended, StateStore, VoiceState } from "./state";
 import type { TextChannels } from "./text";
 import type { Threads } from "./threads";
-import { cleanKnownMember, withKnownMember } from "./userList";
-import type { Ban, Category, Channel, CustomEmoji, Me, Member, Override, Quality, Role, TextMessage, Thread, VoiceService } from "./types";
+import { cleanKnownMember, withKnownMember, withLeavers } from "./userList";
+import type { Ban, Category, Channel, CustomEmoji, KnownMember, Me, Member, Override, Quality, Role, TextMessage, Thread, VoiceService } from "./types";
 
 export interface EventHost {
   readonly store: StateStore;
@@ -33,6 +33,10 @@ export interface EventHost {
   end(kind: Ended["kind"], message: string, code?: string): void;
   /** The server said it is closing (restarting or shutting down), with its message or "". */
   closing(message: string): void;
+  /** Keeps a change to the known members to apply over a `member.list` being fetched, if one is. */
+  holdKnownChange(change: (known: KnownMember[]) => KnownMember[]): void;
+  /** Fetches the known members again from the start, when the server says too much changed to send one by one. */
+  refreshKnown(): void;
   /** Joins a channel's media with a token the server gave. */
   startMedia(channelId: string, token: string): Promise<void>;
 }
@@ -84,16 +88,27 @@ export function applyEvent(host: EventHost, frame: Frame): void {
       break;
     }
     case "member.known": {
-      // Until the User List has loaded the list, its fetch brings this person too.
+      // Until the User List has loaded the list, its fetch brings this person
+      // too; one arriving during the fetch is applied over it.
       const member = cleanKnownMember(frame.member);
-      if (member && state.knownMembers) store.set({ knownMembers: withKnownMember(state.knownMembers, member) });
+      if (!member) break;
+      const change = (known: KnownMember[]) => withKnownMember(known, member);
+      host.holdKnownChange(change);
+      if (state.knownMembers) store.set({ knownMembers: change(state.knownMembers) });
       break;
     }
-    case "member.forgotten":
+    case "member.forgotten": {
       // Someone was banned: they are no longer among the people the server knows.
-      if (state.knownMembers && typeof frame.userId === "number") {
-        store.set({ knownMembers: state.knownMembers.filter((member) => member.userId !== frame.userId) });
-      }
+      const userId = frame.userId;
+      if (typeof userId !== "number") break;
+      const change = (known: KnownMember[]) => known.filter((member) => member.userId !== userId);
+      host.holdKnownChange(change);
+      if (state.knownMembers) store.set({ knownMembers: change(state.knownMembers) });
+      break;
+    }
+    case "member.refresh":
+      // Many people's roles changed at once: the server asks for the list to be fetched again.
+      if (state.knownMembers) host.refreshKnown();
       break;
     case "read":
       if (typeof frame.channelId === "string") {
@@ -153,7 +168,9 @@ export function applyEvent(host: EventHost, frame: Frame): void {
       // takes this one out of voice; joining, moves and voice.elsewhere put it in.
       if (!mine?.channelId) keys.forgetVoice();
       const elsewhere = state.voiceElsewhere && mine?.channelId && mine.channelId !== state.channelId ? mine.channelId : null;
-      store.set({ members, channelId: mine?.channelId ? state.channelId : null, voiceElsewhere: elsewhere });
+      // Whoever just disconnected was last seen now; the server sends no `member.known` for that.
+      const knownMembers = state.knownMembers && withLeavers(state.knownMembers, state.members, members, Date.now());
+      store.set({ members, knownMembers, channelId: mine?.channelId ? state.channelId : null, voiceElsewhere: elsewhere });
       break;
     }
     case "me": {

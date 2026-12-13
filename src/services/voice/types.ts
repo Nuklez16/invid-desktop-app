@@ -129,6 +129,8 @@ export interface KnownMember {
   roleIds: string[];
   /** When they were last connected (ms), or null. */
   lastSeen: number | null;
+  /** When their time-out ends (ms), when the app knows: carried from the live member who left. */
+  timeoutUntil?: number | null;
 }
 
 /** How good someone's connection is: ping in milliseconds, loss in percent (null outside a channel). */

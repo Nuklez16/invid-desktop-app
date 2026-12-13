@@ -19,10 +19,13 @@ export const REQUEST_TIMEOUT_MS = 10_000;
  * How long the server may say nothing before it is asked whether it is still
  * there. A connection whose network went away stays open, with nothing coming
  * through, until TCP gives up, which can take many minutes, and in the app
- * the loopback tunnel keeps the page's side open for as long. So a request
- * that goes unanswered for REQUEST_TIMEOUT_MS counts as the connection lost.
+ * the loopback tunnel keeps the page's side open for as long. So a probe
+ * that goes unanswered for PROBE_TIMEOUT_MS counts as the connection lost.
+ * Bytes moving through an upload or download count as hearing from it (`heard`).
  */
 export const PROBE_AFTER_MS = 10_000;
+/** How long the probe waits for its reply; longer than a request, as a busy link may be slow to answer. */
+export const PROBE_TIMEOUT_MS = 20_000;
 
 export type Frame = Record<string, unknown>;
 
@@ -214,7 +217,12 @@ export class ServerConnection {
     });
   }
 
-  request<T extends Frame = Frame>(op: string, data: Frame = {}): Promise<T> {
+  /** Something came from the server outside the socket (an upload or download moving): no need to ask whether it is there. */
+  heard(): void {
+    this.heardAt = performance.now();
+  }
+
+  request<T extends Frame = Frame>(op: string, data: Frame = {}, timeout = REQUEST_TIMEOUT_MS): Promise<T> {
     const socket = this.socket;
     if (!socket || socket.readyState !== WebSocket.OPEN) {
       return Promise.reject(new VoiceError("disconnected", "You are not connected to the server."));
@@ -224,7 +232,7 @@ export class ServerConnection {
       const timer = window.setTimeout(() => {
         this.pending.delete(id);
         reject(new VoiceError("timeout", "The server did not answer in time."));
-      }, REQUEST_TIMEOUT_MS);
+      }, timeout);
       this.pending.set(id, { resolve: resolve as (value: Frame) => void, reject, timer });
       // The envelope goes last, so no field of `data` can stand in for the request id.
       socket.send(JSON.stringify({ ...data, id, op }));
@@ -246,8 +254,9 @@ export class ServerConnection {
 
   /**
    * Every few seconds, while the connection is quiet, asks the server
-   * something small. A reply of any kind, or any other frame, shows it is
-   * there; no reply in time means the connection is lost, though the socket
+   * something small. A reply of any kind, any other frame, or an upload or
+   * download moving shows it is there; no reply within PROBE_TIMEOUT_MS means
+   * the connection is lost, though the socket
    * still looks open. `member.info` about oneself changes nothing on the
    * server and does not count as activity there.
    */
@@ -258,7 +267,7 @@ export class ServerConnection {
     this.watchdog = window.setInterval(() => {
       if (this.socket !== socket || this.probing || performance.now() - this.heardAt < PROBE_AFTER_MS) return;
       this.probing = true;
-      this.request("member.info", { userId: this.selfId }).catch((failure) => {
+      this.request("member.info", { userId: this.selfId }, PROBE_TIMEOUT_MS).catch((failure) => {
         if (failure instanceof VoiceError && failure.code === "timeout") this.drop(socket);
       }).finally(() => {
         this.probing = false;

@@ -46,6 +46,11 @@
   color: var(--ui-warn);
 }
 
+/* Reconnecting gave up: the bar stays until Disconnect or the pane is closed. */
+.voicebar__icon.is-lost {
+  color: var(--ui-danger-text);
+}
+
 .voicebar__name {
   flex: 1;
   min-width: 0;

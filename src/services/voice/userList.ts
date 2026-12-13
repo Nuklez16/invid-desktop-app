@@ -18,7 +18,35 @@ export function cleanKnownMember(raw: unknown): KnownMember | null {
   if (!Number.isSafeInteger(entry.userId) || typeof entry.name !== "string") return null;
   const roleIds = Array.isArray(entry.roleIds) ? entry.roleIds.filter((id): id is string => typeof id === "string") : [];
   const lastSeen = typeof entry.lastSeen === "number" && Number.isFinite(entry.lastSeen) ? entry.lastSeen : null;
-  return { userId: entry.userId as number, name: entry.name.slice(0, NAME_MAX), roleIds, lastSeen };
+  const member: KnownMember = { userId: entry.userId as number, name: entry.name.slice(0, NAME_MAX), roleIds, lastSeen };
+  if (typeof entry.timeoutUntil === "number" && Number.isFinite(entry.timeoutUntil)) member.timeoutUntil = entry.timeoutUntil;
+  return member;
+}
+
+/**
+ * The known list after a `presence`: everyone connected before and not now
+ * was last seen `now` (the server sends no `member.known` for leaving), and
+ * keeps the time-out the live member had. Someone not yet known is added
+ * from their live member. The same list back when nobody left.
+ */
+export function withLeavers(known: KnownMember[], before: readonly Member[], after: readonly Member[], now: number): KnownMember[] {
+  const present = new Set(after.map((member) => member.id));
+  const gone = new Map(before.filter((member) => !present.has(member.id)).map((member) => [member.id, member]));
+  if (!gone.size) return known;
+  const left = (member: Member, entry?: KnownMember): KnownMember => {
+    const next: KnownMember = entry
+      ? { ...entry, lastSeen: now }
+      : { userId: member.id, name: member.username, roleIds: [...(member.roles ?? []), ...(member.admin ? [ADMIN_ROLE] : [])], lastSeen: now };
+    if (typeof member.timeoutUntil === "number") next.timeoutUntil = member.timeoutUntil;
+    return next;
+  };
+  const next = known.map((entry) => {
+    const member = gone.get(entry.userId);
+    return member ? left(member, entry) : entry;
+  });
+  const listed = new Set(known.map((entry) => entry.userId));
+  for (const member of gone.values()) if (!listed.has(member.id)) next.push(left(member));
+  return next;
 }
 
 /** The known list with one person added or replaced (`member.known`). */
@@ -44,6 +72,8 @@ export function knownAsMember(known: KnownMember): Member {
     away: false,
     awayMessage: "",
     roles: known.roleIds.filter((id) => id !== ADMIN_ROLE),
+    // For the offline menu's "Time out (until …)…".
+    timeoutUntil: known.timeoutUntil ?? null,
   };
 }
 

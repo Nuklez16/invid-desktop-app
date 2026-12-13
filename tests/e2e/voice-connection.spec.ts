@@ -303,7 +303,7 @@ test("a connection that goes silent is noticed and reconnecting starts, without 
   // Before the fix this never came: the page went on showing a live server
   // that answered nothing. A request goes out after 10 s of quiet and is
   // given 10 s more.
-  await expect(page.getByText(RECONNECTING).first()).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByText(RECONNECTING).first()).toBeVisible({ timeout: 45_000 });
   expect((await readStalls(page)).worstTimer).toBeLessThan(1_000);
   const done = since(watch, before);
   expect(done.requests).toBeLessThan(30);
@@ -503,7 +503,14 @@ test("giving up: fifteen failed attempts end in Couldn't reconnect, and Try agai
   await expect(gaveUp).toContainText(`${SERVER} may be offline, or your internet connection may be down.`);
   await expect(gaveUp.locator(".vstate__ticks.is-spent .vstate__tick.is-used")).toHaveCount(15);
   await expect(gaveUp.locator(".vstate__countdown")).toHaveCount(0);
-  await expect(gaveUp.getByRole("button", { name: "Disconnect" })).toBeVisible();
+  await expect(gaveUp.getByRole("button", { name: "Close" })).toBeVisible();
+  await expect(gaveUp.getByRole("button", { name: "Disconnect" })).toHaveCount(0);
+  // The voice bar stays, saying the connection is lost, with Mute and Deafen off.
+  await expect(voiceBar(page)).toContainText("Connection lost");
+  await expect(voiceBar(page).getByRole("button", { name: /^(Mute|Unmute)/ })).toBeDisabled();
+  await expect(voiceBar(page).getByRole("button", { name: /^(Deafen|Undeafen)/ })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Voice", exact: true })).toHaveAttribute("title", /connection lost/);
+  await expect(page.locator(".tool__dot--danger")).toBeVisible();
   await expect(sidebar(page)).toContainText("Connection lost");
   await expect(sidebar(page).getByRole("img", { name: "Connection lost" })).toBeVisible();
   await shot(page, "92-vstate-gave-up");

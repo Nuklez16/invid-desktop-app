@@ -1,9 +1,10 @@
 // The counting and timing of reconnect attempts after a lost connection,
 // apart from what an attempt does (client.ts runs it). Attempts are numbered
 // from 1; before each one there is a wait from RETRY_MS. Reconnecting stops
-// after RETRY_LIMIT failed attempts. While the computer is offline nothing is
-// scheduled and failures are not counted, and when it is back the waiting
-// attempt runs at once.
+// after RETRY_LIMIT failed attempts. While the computer is offline failures
+// are not counted and an uncounted attempt runs every OFFLINE_RETRY_MS (the
+// computer's word on being offline can be wrong), and when it is back the
+// waiting attempt runs at once.
 
 import type { Reconnect } from "./state.ts";
 
@@ -11,6 +12,8 @@ import type { Reconnect } from "./state.ts";
 export const RETRY_LIMIT = 15;
 /** Waits before attempts 1, 2, 3 and so on; the last repeats. */
 export const RETRY_MS = [2_000, 5_000, 10_000, 30_000];
+/** While offline, how often an uncounted attempt runs anyway. */
+export const OFFLINE_RETRY_MS = RETRY_MS.at(-1)!;
 
 /** What the attempts look like, for `Reconnect` in the state. */
 export type RetryStatus = Pick<Reconnect, "attempt" | "trying" | "nextAt" | "waitMs" | "offline">;
@@ -57,7 +60,7 @@ export class Retries {
   begin(offline: boolean): void {
     this.cancel();
     this.status = { attempt: 1, trying: false, nextAt: null, waitMs: null, offline };
-    if (offline) this.emit();
+    if (offline) this.waitOffline();
     else this.wait();
   }
 
@@ -74,7 +77,7 @@ export class Retries {
       return false;
     }
     this.status = { ...status, attempt: counted ? status.attempt + 1 : status.attempt, trying: false, nextAt: null, waitMs: null };
-    if (status.offline) this.emit();
+    if (status.offline) this.waitOffline();
     else this.wait();
     return true;
   }
@@ -86,15 +89,16 @@ export class Retries {
     this.run(!status.offline);
   }
 
-  /** The computer went offline (pause) or came back (the waiting attempt runs now). */
+  /** The computer went offline (uncounted attempts only) or came back (the waiting attempt runs now). */
   setOffline(offline: boolean): void {
     const status = this.status;
     if (!status || status.offline === offline) return;
     this.cancel();
     this.status = { ...status, offline, nextAt: null, waitMs: null };
     // An attempt running when the connection went keeps running; if it fails, it isn't counted.
-    if (!offline && !status.trying) this.run(true);
-    else this.emit();
+    if (status.trying) this.emit();
+    else if (offline) this.waitOffline();
+    else this.run(true);
   }
 
   /** Reconnecting is over: connected, given up, or disconnected. */
@@ -113,6 +117,15 @@ export class Retries {
       this.timer = undefined;
       this.run(true);
     }, waitMs);
+    this.emit();
+  }
+
+  /** Offline: the next attempt, uncounted, after OFFLINE_RETRY_MS. No countdown is shown. */
+  private waitOffline(): void {
+    this.timer = this.clock.setTimeout(() => {
+      this.timer = undefined;
+      this.run(false);
+    }, OFFLINE_RETRY_MS);
     this.emit();
   }
 

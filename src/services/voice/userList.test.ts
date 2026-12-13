@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { KnownMember, Member, Role } from './types.ts';
-import { cleanKnownMember, groupUsers, knownAsMember, lastSeenLabel, withKnownMember } from './userList.ts';
+import { cleanKnownMember, groupUsers, knownAsMember, lastSeenLabel, withKnownMember, withLeavers } from './userList.ts';
 
 const role = (id: string, position: number, colour: string | null = null): Role => ({
   id, name: id, colour, position, permissions: [], mentionable: false, hoist: false,
@@ -101,4 +101,26 @@ test('last seen reads as relative time', () => {
   assert.equal(lastSeenLabel(now - 4 * day, now), 'Last seen 4 days ago');
   assert.equal(lastSeenLabel(now - 65 * day, now), 'Last seen 2 months ago');
   assert.equal(lastSeenLabel(now - 400 * day, now), 'Last seen over a year ago');
+});
+
+test('people who left are last seen now, keep their time-out, and are added when not yet known', () => {
+  const list = [known(1, 'ana', [], 5), known(2, 'bo', [], 5)];
+  const before = [live(1, 'ana', { timeoutUntil: 9_000 }), live(2, 'bo'), live(3, 'cy', { roles: ['mod'], admin: true })];
+  const after = [live(2, 'bo')];
+  const next = withLeavers(list, before, after, 7_000);
+  assert.deepEqual(next, [
+    { userId: 1, name: 'ana', roleIds: [], lastSeen: 7_000, timeoutUntil: 9_000 },
+    { userId: 2, name: 'bo', roleIds: [], lastSeen: 5 },
+    { userId: 3, name: 'cy', roleIds: ['mod', 'admin'], lastSeen: 7_000 },
+  ]);
+  // Nobody left: the same list.
+  assert.equal(withLeavers(list, after, after, 7_000), list);
+  // The offline menu sees the time-out.
+  assert.equal(knownAsMember(next[0]).timeoutUntil, 9_000);
+  assert.equal(knownAsMember(next[1]).timeoutUntil, null);
+});
+
+test('a time-out sent with a known member is kept', () => {
+  assert.equal(cleanKnownMember({ userId: 4, name: 'di', roleIds: [], lastSeen: null, timeoutUntil: 123 })?.timeoutUntil, 123);
+  assert.equal(cleanKnownMember({ userId: 4, name: 'di', roleIds: [], lastSeen: null, timeoutUntil: 'x' })?.timeoutUntil, undefined);
 });

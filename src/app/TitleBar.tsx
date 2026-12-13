@@ -70,11 +70,13 @@ function VoiceTool({ voice, active, onOpen }: { voice: VoiceClient; active: bool
   const mentions = phase === "connected" ? voiceMentions(state.reads) : 0;
   // Amber while connecting or winning a lost connection back, grey while the computer is offline; said in the tooltip too.
   const offline = Boolean(state.reconnect?.offline);
-  const status = phase === "reconnecting" ? (offline ? " · waiting for internet" : " · reconnecting") : phase === "connecting" ? " · connecting" : "";
+  // Red once reconnecting gave up, until that is closed.
+  const lost = phase === "idle" && state.ended?.kind === "gave_up";
+  const status = lost ? " · connection lost" : phase === "reconnecting" ? (offline ? " · waiting for internet" : " · reconnecting") : phase === "connecting" ? " · connecting" : "";
   return (
     <button
       type="button"
-      class={`tool${active ? " is-active" : ""}${phase !== "idle" ? " is-live" : ""}`}
+      class={`tool${active ? " is-active" : ""}${phase !== "idle" || lost ? " is-live" : ""}`}
       aria-label="Voice"
       aria-current={active ? "page" : undefined}
       title={mentions ? `Voice (Ctrl+2): ${mentions} unread ${mentions === 1 ? "mention" : "mentions"}` : `Voice (Ctrl+2)${status}`}
@@ -83,7 +85,7 @@ function VoiceTool({ voice, active, onOpen }: { voice: VoiceClient; active: bool
       <Icon name="lan" />
       {mentions > 0
         ? <span class="tool__badge tool__badge--voice" data-voice-mentions={mentions}>{badge(mentions)}</span>
-        : phase !== "idle" && <span class={`tool__dot${phase === "connected" ? "" : offline ? " tool__dot--offline" : " tool__dot--waiting"}`} />}
+        : (phase !== "idle" || lost) && <span class={`tool__dot${lost ? " tool__dot--danger" : phase === "connected" ? "" : offline ? " tool__dot--offline" : " tool__dot--waiting"}`} />}
     </button>
   );
 }

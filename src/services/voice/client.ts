@@ -87,13 +87,18 @@ function refusal(failure: unknown): Omit<Ended, "server"> {
   return { kind: "gave_up", message: failure instanceof Error && failure.message ? failure.message : "The server refused the connection." };
 }
 
-/** An end as a sentence, for the connect dialog that was waiting when it came. */
-function endSentence({ kind, message }: Pick<Ended, "kind" | "message">): string {
+/** An end as a sentence, for the connect dialog that was waiting when it came, or a toast outside Voice mode. */
+export function endSentence({ kind, message }: Pick<Ended, "kind" | "message">): string {
   if (kind === "kicked") return message ? `You were kicked: ${message}` : "You were kicked from the server.";
   if (kind === "banned") return message ? `You were banned: ${message}` : "You were banned from the server.";
   if (kind === "replaced") return "This device connected to the server again from another window, so this one was disconnected.";
+  if (kind === "certificate") return "The server's certificate changed. Open Voice to check it and connect again.";
+  if (kind === "password") return "The server's password changed. Open Voice to enter the new one.";
   return message || "The connection to the server was lost.";
 }
+
+/** How long a `closing` from the server is kept waiting for the loss it announced. */
+const RESTARTING_FORGET_MS = 30_000;
 
 export { hasFeature, serverLabel, useVoice, type ChannelText, type LogEntry, type LogKind, type VoiceState } from "./state";
 
@@ -134,6 +139,10 @@ export class VoiceClient {
   private stopPrefs?: () => void;
   /** The `member.list` request in flight, shared by everyone asking meanwhile. */
   private listingMembers: Promise<KnownMember[]> | null = null;
+  /** `member.known` and `member.forgotten` that came while `member.list` was being fetched, applied over its answer. */
+  private knownChanges: ((known: KnownMember[]) => KnownMember[])[] | null = null;
+  /** Forgets a `closing` that no lost connection followed. */
+  private restartingTimer?: number;
   /** The channel whose text is on screen (`view`), or null. */
   viewing: string | null = null;
   /** Called with a short notice the shell shows as a toast. */
@@ -244,7 +253,16 @@ export class VoiceClient {
       pokes: this.pokes,
       notice: (title, message) => this.onNotice(title, message),
       end: (kind, message, code) => this.end({ kind, message }, code),
-      closing: (message) => void (this.restarting = message),
+      closing: (message) => {
+        this.restarting = message;
+        // The server may say it is closing and then stay up: the next loss, much later, isn't a restart.
+        clearTimeout(this.restartingTimer);
+        this.restartingTimer = window.setTimeout(() => {
+          if (this.state.phase === "connected") this.restarting = null;
+        }, RESTARTING_FORGET_MS);
+      },
+      holdKnownChange: (change) => void this.knownChanges?.push(change),
+      refreshKnown: () => void this.listMembers().catch(() => undefined),
       startMedia: (channelId, token) => this.startMedia(channelId, token),
     };
   }
@@ -960,8 +978,9 @@ export class VoiceClient {
   listMembers(): Promise<KnownMember[]> {
     const serverId = this.state.server?.id;
     this.listingMembers ??= (async () => {
+      this.knownChanges = [];
       // The server answers in pages by user id, with `more` while there are others.
-      const known: KnownMember[] = [];
+      let known: KnownMember[] = [];
       let after: number | null = null;
       for (let page = 0; page < MEMBER_PAGES_MAX; page += 1) {
         const reply: { members: unknown; more?: unknown } = await this.request("member.list", after === null ? {} : { after });
@@ -972,10 +991,15 @@ export class VoiceClient {
         if (reply.more !== true || last === undefined || (after !== null && last <= after)) break;
         after = last;
       }
+      // Changes that came meanwhile may be newer than the pages they were in.
+      known = this.knownChanges.reduce((list, change) => change(list), known);
       // Another server's answer, after a disconnect and a new connect, is dropped.
       if (this.state.phase !== "idle" && this.state.server?.id === serverId) this.set({ knownMembers: known });
       return known;
-    })().finally(() => { this.listingMembers = null; });
+    })().finally(() => {
+      this.listingMembers = null;
+      this.knownChanges = null;
+    });
     return this.listingMembers;
   }
 

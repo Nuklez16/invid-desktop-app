@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Retries, RETRY_LIMIT, RETRY_MS, type Clock, type RetryStatus } from "./reconnect.ts";
+import { OFFLINE_RETRY_MS, Retries, RETRY_LIMIT, RETRY_MS, type Clock, type RetryStatus } from "./reconnect.ts";
 
 /** A clock whose timers run only when the test moves time on. */
 function fakeClock() {
@@ -100,7 +100,7 @@ test("retry now starts the waiting attempt at once and cancels its timer; it doe
   assert.equal(run.retries.current!.waitMs, RETRY_MS[1]);
 });
 
-test("offline pauses the attempts without counting them, and coming online runs the same attempt at once", () => {
+test("offline runs an uncounted attempt every 30 s, and coming online runs the same attempt at once", () => {
   const run = setup();
   run.time.advance(2_000);
   run.retries.failed();
@@ -108,22 +108,37 @@ test("offline pauses the attempts without counting them, and coming online runs 
 
   run.retries.setOffline(true);
   assert.deepEqual(run.retries.current, { attempt: 2, trying: false, nextAt: null, waitMs: null, offline: true });
-  assert.equal(run.time.pending, 0);
-  run.time.advance(10 * 60_000);
+  assert.equal(OFFLINE_RETRY_MS, 30_000);
+  run.time.advance(OFFLINE_RETRY_MS - 1);
   assert.equal(run.attempts, 1);
+  run.time.advance(1);
+  assert.equal(run.attempts, 2);
+  assert.equal(run.retries.current!.trying, true);
+  // Many failures offline, and the count stays where it was.
+  for (let index = 0; index < RETRY_LIMIT + 5; index++) {
+    assert.equal(run.retries.failed(), true);
+    assert.deepEqual(run.retries.current, { attempt: 2, trying: false, nextAt: null, waitMs: null, offline: true });
+    run.time.advance(OFFLINE_RETRY_MS);
+  }
+  assert.equal(run.attempts, RETRY_LIMIT + 7);
+  run.retries.failed();
 
   run.retries.setOffline(false);
-  assert.equal(run.attempts, 2);
+  assert.equal(run.attempts, RETRY_LIMIT + 8);
   assert.deepEqual(run.retries.current, { attempt: 2, trying: true, nextAt: null, waitMs: null, offline: false });
 });
 
-test("a connection lost while offline starts paused at attempt 1", () => {
+test("a connection lost while offline waits at attempt 1, trying uncounted every 30 s", () => {
   const run = setup(true);
   assert.deepEqual(run.retries.current, { attempt: 1, trying: false, nextAt: null, waitMs: null, offline: true });
-  run.time.advance(60_000);
+  run.time.advance(OFFLINE_RETRY_MS - 1);
   assert.equal(run.attempts, 0);
-  run.retries.setOffline(false);
+  run.time.advance(1);
   assert.equal(run.attempts, 1);
+  run.retries.failed();
+  assert.equal(run.retries.current!.attempt, 1);
+  run.retries.setOffline(false);
+  assert.equal(run.attempts, 2);
   assert.equal(run.retries.current!.attempt, 1);
 });
 
@@ -136,7 +151,7 @@ test("trying now while offline runs an attempt that does not count when it fails
   }
   assert.equal(run.attempts, RETRY_LIMIT + 5);
   assert.deepEqual(run.retries.current, { attempt: 1, trying: false, nextAt: null, waitMs: null, offline: true });
-  assert.equal(run.time.pending, 0);
+  assert.equal(run.time.pending, 1);
 });
 
 test("an attempt running when the computer goes offline is not counted when it fails", () => {

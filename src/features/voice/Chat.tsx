@@ -310,12 +310,35 @@ export function ReplyPreview({ reply, original, avatar, voice, me, onJump }: {
       {!reply.deleted && <strong style={{ color: nameColor(reply.author.id, me) }}>{reply.author.username}</strong>}
       {!reply.deleted && reply.attachments > 0 && (
         <span class="line__reply-thumb" aria-hidden="true">
-          {first?.kind === "image" ? <MediaImage voice={voice} item={first} alt="" /> : <Icon name={first?.kind === "video" ? "movie" : "attach_file"} size={14} />}
+          {first?.kind === "image" ? <ReplyThumb voice={voice} item={first} /> : <Icon name={first?.kind === "video" ? "movie" : "attach_file"} size={14} />}
         </span>
       )}
       <span class={`line__reply-text${read.state === "waiting" || read.state === "failed" ? " is-sealed" : ""}`}>{text}</span>
     </button>
   );
+}
+
+/**
+ * A reply's picture, downloaded and decrypted only once it scrolls into view,
+ * so a long history of replies doesn't fetch every original at once.
+ */
+function ReplyThumb({ voice, item }: { voice: VoiceClient; item: MediaItem }) {
+  const box = useRef<HTMLSpanElement>(null);
+  const [seen, setSeen] = useState(false);
+  useEffect(() => {
+    const element = box.current;
+    if (seen || !element) return undefined;
+    if (typeof IntersectionObserver === "undefined") {
+      setSeen(true);
+      return undefined;
+    }
+    const watcher = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) setSeen(true);
+    }, { rootMargin: "200px" });
+    watcher.observe(element);
+    return () => watcher.disconnect();
+  }, [seen]);
+  return seen ? <MediaImage voice={voice} item={item} alt="" loading="lazy" /> : <span ref={box} class="vmedia-loading" />;
 }
 
 /**

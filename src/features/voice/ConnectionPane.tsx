@@ -150,10 +150,9 @@ export function ConnectionPane({ ui }: { ui: VoiceUi }) {
     secondary = { label: "Close", icon: "close", run: close };
     switch (ended.kind) {
       case "gave_up":
-        // "Disconnect" as in the reconnecting pane it was: nothing is connected now, so it closes this.
-        secondary = { label: "Disconnect", icon: "link_off", danger: true, run: close };
-        primary = { label: "Try again", icon: "refresh", run: () => voice.tryAgain() };
-        note = ended.message ? "You can try again, or close this and connect later." : `${name} may be offline, or your internet connection may be down.`;
+        // Nothing is connected now, so "Close" only closes this. A refusal (a message) won't change by asking again.
+        if (!ended.message) primary = { label: "Try again", icon: "refresh", run: () => voice.tryAgain() };
+        note = ended.message ? "You can close this and connect again later." : `${name} may be offline, or your internet connection may be down.`;
         ticks = !ended.message;
         break;
       case "kicked":
@@ -185,7 +184,7 @@ export function ConnectionPane({ ui }: { ui: VoiceUi }) {
   } else {
     secondary = { label: "Disconnect", icon: "link_off", danger: true, run: disconnect };
     if (reconnect.offline) {
-      note = `Invid Desktop can't reach the internet, so it isn't trying ${name} yet. It reconnects as soon as your connection is back. Your mute and deafen stay as they were.`;
+      note = `Invid Desktop can't reach the internet, so it only tries ${name} every 30 seconds. It reconnects as soon as your connection is back. Your mute and deafen stay as they were.`;
       primary = { label: "Try now", icon: "refresh", run: () => voice.retryNow() };
     } else if (reconnect.restarting !== null) {
       reason = reconnect.restarting ? { label: "Message from the server", text: reconnect.restarting } : null;
@@ -200,7 +199,7 @@ export function ConnectionPane({ ui }: { ui: VoiceUi }) {
   const counting = reconnect && !reconnect.offline && (reconnect.restarting === null || reconnect.attempt > 1) ? reconnect : null;
 
   return (
-    <section class="thread thread--empty vstate-pane" role="region" aria-label={view.title}>
+    <section class="thread thread--empty" role="region" aria-label={view.title}>
       <div class={`vstate vstate--${view.tone}`}>
         <span class="vstate__tile">
           <Ring view={view} reconnect={reconnect} />

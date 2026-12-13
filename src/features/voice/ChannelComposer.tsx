@@ -4,6 +4,7 @@ import { toast, toastError } from "../../components/toast";
 import { Icon, IconButton, useDismiss } from "../../components/ui";
 import type { VoiceClient, VoiceState } from "../../services/voice/client";
 import { extractMentions, mentionLimitError, needsMentionEveryone } from "../../services/voice/mentions";
+import { WAIT_CODES } from "../../services/voice/text";
 import { VoiceError, type TextMessage } from "../../services/voice/types";
 import { EmojiPicker, emojiMatches, nameColor, PendingTray, TypingLine, type Pending } from "./Chat";
 import { useMentionPicker, useMentionSources } from "./MentionPicker";
@@ -76,9 +77,6 @@ export function useAttachments(voice: VoiceClient, channelId: string): Attachmen
 
   return { pending, uploading: pending.some((item) => !item.attachment), attach, remove, clear };
 }
-
-/** The refusals that say when to try again (protocol.md, Slow mode and anti-spam). */
-const WAIT_CODES = new Set(["slow_mode", "slow_down", "timed_out"]);
 
 /** "27s", "4m 05s", "1h 02m": how long until something, for a countdown. */
 export function waitLabel(ms: number): string {
