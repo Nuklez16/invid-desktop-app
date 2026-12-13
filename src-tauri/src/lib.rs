@@ -364,7 +364,7 @@ pub fn run() {
             _ => {}
         });
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
 
     builder
