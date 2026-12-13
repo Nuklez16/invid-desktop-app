@@ -22,6 +22,27 @@ openmls_basic_credential = { version = "=0.7.0-rc.2", features = ["draft-ietf-ml
 zeroize = "1"
 ed25519-dalek = "3"
 
+[features]
+# Hooks for tests/e2e_server.rs on Linux: a plain signing seed in place of the
+# Windows-protected credential, and audio blocks in place of a capture device.
+# Never enabled by the app.
+testing = []
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "io-util", "macros", "time", "sync"] }
+
+[[test]]
+name = "e2e_server"
+required-features = ["testing"]
+
+[[test]]
+name = "e2e_rotation"
+required-features = ["testing"]
+
+[[test]]
+name = "e2e_text"
+required-features = ["testing"]
+
 [target.'cfg(windows)'.dependencies]
 invid-devices = { path = "devices" }
 getrandom = "0.4"

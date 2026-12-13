@@ -107,3 +107,45 @@ test('pinning: first use is silent, new or changed devices are flagged', async (
   assert.equal(bad.invalid, 1);
   assert.equal((await store.pinned(server, 5)).length, 2);
 });
+
+test('forgetting an account after leaving deletes only its device and epoch secrets', async () => {
+  const store = new E2eeStore(memoryBackend());
+  const mine = await store.deviceFor(server, 1);
+  const neighbour = await store.deviceFor(server, 12);
+  const elsewhere = await store.deviceFor(serverKeyOf('other.example', 7000), 1);
+  for (const account of [accountKeyOf(server, 1), accountKeyOf(server, 12)]) {
+    await store.saveEpochSecret(account, 'text', 'ch_x', 1, newEpochSecret());
+  }
+  await store.forgetAccount(server, 1);
+  assert.equal(await store.loadDevice(accountKeyOf(server, 1)), null);
+  assert.equal(await store.loadEpochSecret(accountKeyOf(server, 1), 'text', 'ch_x', 1), null);
+  // User 12 on the same server, and user 1 on another server, keep theirs.
+  assert.deepEqual(await store.deviceFor(server, 12), neighbour);
+  assert.ok(await store.loadEpochSecret(accountKeyOf(server, 12), 'text', 'ch_x', 1));
+  assert.deepEqual(await store.deviceFor(serverKeyOf('other.example', 7000), 1), elsewhere);
+  // Coming back makes a new device.
+  assert.notEqual((await store.deviceFor(server, 1)).bundle.deviceId, mine.bundle.deviceId);
+});
+
+test('a reset finds the old device ID without its keys, and forgetting also clears a legacy record of that account', async () => {
+  const backend = memoryBackend();
+  const store = new E2eeStore(backend);
+  const mine = await store.deviceFor(server, 1);
+  assert.equal(await store.storedDeviceId(server, 1), mine.bundle.deviceId);
+  assert.equal(await store.storedDeviceId(server, 2), null);
+  // A damaged record reads as none, rather than failing the reset.
+  await backend.put('devices', accountKeyOf(server, 3), { iv: new Uint8Array(12), ct: new Uint8Array(40) });
+  assert.equal(await store.storedDeviceId(server, 3), null);
+  // A legacy record (under the server alone) of this account is found, and goes with the account.
+  const other = serverKeyOf('legacy.example', 7000);
+  const legacy = createDevice(5);
+  await store.saveDevice(other, legacy);
+  assert.equal(await store.storedDeviceId(other, 5), legacy.bundle.deviceId);
+  await store.forgetAccount(other, 5);
+  assert.equal(await store.loadDevice(other), null);
+  // One of another account stays.
+  const theirs = createDevice(6);
+  await store.saveDevice(other, theirs);
+  await store.forgetAccount(other, 5);
+  assert.deepEqual(await store.loadDevice(other), theirs);
+});

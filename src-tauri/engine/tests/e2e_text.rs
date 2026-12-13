@@ -1,0 +1,507 @@
+//! Live text groups against the real Invid Voice Server: a reader whose key
+//! package is bad is named by the leader with `text.reject`, left out of the
+//! retry, and the others still form the group and exchange authenticated
+//! text, while the rejected reader stays connected. The text group driver
+//! here plays nativeText.ts's part, including its `rejected` handling.
+//!
+//! Needs Node 24 and the server checkout (INVID_VOICE_SERVER_DIR, or
+//! ../invid-voice-server beside this repo) with bin/invid-relay built
+//! (`npm ci && npm run build:relay` there). Skips, passing, without them.
+//! Run: cargo test --features testing --test e2e_text
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use ed25519_dalek::{Signer, SigningKey};
+use invid_engine::{
+    groups::Result,
+    session::{self, Input, Queues},
+    text::Groups,
+};
+use rustls::{
+    DigitallySignedStruct, SignatureScheme,
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject},
+};
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader, Write},
+    path::PathBuf,
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
+
+const WAIT: Duration = Duration::from_secs(20);
+
+fn server_dir() -> PathBuf {
+    std::env::var_os("INVID_VOICE_SERVER_DIR").map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../invid-voice-server")
+    })
+}
+
+/// The real server, started by tests/e2e/server.ts.
+struct Server {
+    child: Child,
+    io: Mutex<(ChildStdin, BufReader<ChildStdout>)>,
+    next: AtomicU64,
+    id: String,
+    cert: CertificateDer<'static>,
+    #[allow(dead_code)]
+    initial_key: String,
+}
+
+impl Server {
+    /// None, with a note, when the server checkout or relay is missing.
+    fn start() -> Option<Self> {
+        let dir = server_dir();
+        if !dir.join("src/app.ts").exists() || !dir.join("bin/invid-relay").exists() {
+            eprintln!("skipped: no voice server with bin/invid-relay at {}", dir.display());
+            return None;
+        }
+        let mut child = Command::new("node")
+            .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/e2e/server.ts"))
+            .env("INVID_VOICE_SERVER_DIR", &dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("node");
+        let stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        stdout.read_line(&mut line).expect("server output");
+        let ready: Value = serde_json::from_str(&line).expect("server ready");
+        Some(Self {
+            child,
+            io: Mutex::new((stdin, stdout)),
+            next: AtomicU64::new(1),
+            id: ready["serverId"].as_str().unwrap().into(),
+            cert: CertificateDer::from_pem_slice(ready["cert"].as_str().unwrap().as_bytes())
+                .unwrap()
+                .into_owned(),
+            initial_key: ready["initialKey"].as_str().unwrap().into(),
+        })
+    }
+
+    fn ask(&self, mut command: Value) -> Value {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        command["id"] = json!(id);
+        let mut io = self.io.lock().unwrap();
+        writeln!(io.0, "{command}").unwrap();
+        loop {
+            let mut line = String::new();
+            io.1.read_line(&mut line).unwrap();
+            let reply: Value = serde_json::from_str(&line).expect("server reply");
+            if reply["re"] == id {
+                assert!(reply.get("error").is_none(), "{reply}");
+                return reply;
+            }
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        // Closing stdin stops the server and its relay.
+        drop(self.io.lock().map(|mut io| io.0.flush()));
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Trusts exactly the server's certificate, as the app's tunnel pins it.
+#[derive(Debug)]
+struct Pinned(CertificateDer<'static>);
+impl ServerCertVerifier for Pinned {
+    fn verify_server_cert(
+        &self,
+        cert: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        if cert.as_ref() == self.0.as_ref() {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General("certificate changed".into()))
+        }
+    }
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("TLS 1.3 only".into()))
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
+        )
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        rustls::crypto::aws_lc_rs::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// How a client answers a voice roster, as its WebView would.
+#[derive(Clone, Copy, PartialEq)]
+enum Voice {
+    /// Approves it and hands it to the engine.
+    Honest,
+    /// A modified app: answers with a key package that is not one.
+    Corrupt,
+}
+
+struct Client {
+    #[allow(dead_code)]
+    user: u64,
+    device: String,
+    seed: String,
+    server: String,
+    local: mpsc::Sender<Input>,
+    control: mpsc::Sender<String>,
+    text: mpsc::Sender<String>,
+    events: mpsc::UnboundedReceiver<Value>,
+    seen: Vec<Value>,
+    counter: u64,
+    groups: Groups,
+    task: JoinHandle<Result<()>>,
+    /// The first channel in this connection's hello.
+    lobby: String,
+    /// Devices this client named with `text.reject`.
+    rejected: Vec<String>,
+}
+
+impl Client {
+    async fn connect(server: &Server, user: u64, name: &str, voice: Voice) -> Self {
+        let session = server.ask(json!({"op":"session","user":{"id":user,"name":name}}));
+        let device = session["deviceId"].as_str().unwrap().to_owned();
+        let seed = session["seed"].as_str().unwrap().to_owned();
+        let (local, local_rx) = mpsc::channel(1024);
+        let (control, control_rx) = mpsc::channel(256);
+        let (text, text_rx) = mpsc::channel(256);
+        let (_capture, capture_rx) = mpsc::channel(8);
+        let (tx, events) = mpsc::unbounded_channel();
+        // The WebView's answer to a voice roster: approve it and give it to
+        // the engine with this device's key, or (corrupt) a junk package.
+        let answer = {
+            let (local, control) = (local.clone(), control.clone());
+            let (server, device, seed) = (server.id.clone(), device.clone(), seed.clone());
+            move |frame: &Value| {
+                if frame["event"] != "voice.roster" {
+                    return;
+                }
+                let (channel, generation) = (&frame["channelId"], &frame["generation"]);
+                if voice == Voice::Corrupt {
+                    let junk = json!({"op":"voice.package","id":"native","channelId":channel,
+                        "generation":generation,"package":B64.encode([0u8; 48])});
+                    let _ = control.try_send(junk.to_string());
+                } else {
+                    let roster = json!({"op":"local.roster","server":server,"channelId":channel,
+                        "generation":generation,"roster":frame["roster"],"device":device,"testSeed":seed});
+                    let _ = local.try_send(Input::Local(roster.to_string()));
+                }
+            }
+        };
+        let events_tx = move |data: String| -> Result<()> {
+            let frame: Value = serde_json::from_str(&data)?;
+            answer(&frame);
+            tx.send(frame).map_err(|_| "test ended".into())
+        };
+        let queues = Queues {
+            local: local.clone(),
+            local_rx,
+            capture_rx,
+            control: control.clone(),
+            control_rx,
+            text_rx,
+        };
+        let verifier = Arc::new(Pinned(server.cert.clone()));
+        let ticket = session["ticket"].as_str().unwrap().to_owned();
+        let port = session["port"].as_u64().unwrap() as u16;
+        let task = tokio::spawn(async move {
+            session::connect(
+                ([127, 0, 0, 1], port).into(),
+                "localhost",
+                verifier,
+                ticket.into(),
+                queues,
+                events_tx,
+            )
+            .await
+        });
+        let mut client = Self {
+            user,
+            device,
+            seed,
+            server: server.id.clone(),
+            local,
+            control,
+            text,
+            events,
+            seen: Vec::new(),
+            counter: 0,
+            groups: Groups::default(),
+            task,
+            lobby: String::new(),
+            rejected: Vec::new(),
+        };
+        // Device proof, as the app sends on every connect.
+        let hello = client.next(|f| f["event"] == "hello").await;
+        client.lobby = hello["channels"][0]["id"].as_str().expect("a channel").to_owned();
+        let key = SigningKey::from_bytes(&B64.decode(&client.seed).unwrap().try_into().unwrap());
+        let signed = format!(
+            "invid-device-proof-v2\n{}",
+            serde_json::to_string(&[&client.device, hello["challenge"].as_str().unwrap()]).unwrap()
+        );
+        let proof = B64.encode(key.sign(signed.as_bytes()).to_bytes());
+        let registered = client
+            .ask(json!({"op":"device.register","proof":proof,"bundle":session["bundle"]}))
+            .await;
+        assert_eq!(registered["ok"], true, "{registered}");
+        client
+    }
+
+    /// Takes the first event, already seen or still to come, that matches.
+    async fn next(&mut self, check: impl Fn(&Value) -> bool) -> Value {
+        if let Some(i) = self.seen.iter().position(&check) {
+            return self.seen.remove(i);
+        }
+        timeout(WAIT, async {
+            loop {
+                let frame = self.events.recv().await.expect("connection ended");
+                if check(&frame) {
+                    return frame;
+                }
+                self.seen.push(frame);
+            }
+        })
+        .await
+        .expect("timed out waiting for an event")
+    }
+
+    async fn ask(&mut self, mut request: Value) -> Value {
+        self.counter += 1;
+        let id = self.counter;
+        request["id"] = json!(id);
+        let queue = if request["op"].as_str().unwrap().starts_with("text.") {
+            &self.text
+        } else {
+            &self.control
+        };
+        queue.send(request.to_string()).await.unwrap();
+        self.next(|f| f["re"] == id).await
+    }
+
+    async fn join(&mut self, channel: &str) {
+        let joined = self.ask(json!({"op":"channel.join","channelId":channel})).await;
+        assert_eq!(joined["ok"], true, "{joined}");
+        // Settings as the WebView sends them: an open microphone, no filters.
+        let config = json!({"op":"local.config","channelId":channel,"muted":false,"deafened":false,
+            "mayTalk":true,"held":false,"pushMuted":false,"transmit":"continuous","sensitivity":-50,
+            "voiceReleaseMs":300,"pttReleaseMs":100,"noiseSuppression":false,"echoCancellation":false,
+            "autoGainControl":false,"outputVolume":1.0,"userVolume":{},"mutedUsers":[],"quietShares":[],
+            "quietAll":false,"inputId":"","outputId":""});
+        self.local.send(Input::Local(config.to_string())).await.unwrap();
+    }
+
+    /// Waits until the engine holds a confirmed voice group with media keys.
+    async fn secured(&mut self) {
+        self.next(|f| f["event"] == "native.secured" && f["active"] == true).await;
+    }
+
+    /// A tone into the microphone for a while, in 5 ms blocks.
+    fn speak(&self, millis: u64) -> JoinHandle<()> {
+        let local = self.local.clone();
+        tokio::spawn(async move {
+            let mut clock = 0f32;
+            let mut tick = tokio::time::interval(Duration::from_millis(5));
+            for _ in 0..millis / 5 {
+                tick.tick().await;
+                let block: [f32; 240] = std::array::from_fn(|_| {
+                    clock += 1.;
+                    (clock * 440. * std::f32::consts::TAU / 48000.).sin() * 0.3
+                });
+                if local.send(Input::TestCapture(block)).await.is_err() {
+                    return;
+                }
+            }
+        })
+    }
+
+    /// Waits until this engine has decrypted and played speech from `user`.
+    async fn hears(&mut self, user: u64) {
+        self.next(|f| f["event"] == "native.speech" && f["user"] == user && f["speaking"] == true)
+            .await;
+    }
+
+    /// A modified app's answer to a text roster: a key package that is not one.
+    async fn corrupt_text_package(&mut self, channel: &str) {
+        let frame = self.next(|f| f["event"] == "text.roster" && f["channelId"] == channel).await;
+        let junk = json!({"op":"text.package","channelId":channel,"generation":frame["generation"],
+            "package":B64.encode([0u8; 48])});
+        let sent = self.ask(junk).await;
+        assert_eq!(sent["ok"], true, "{sent}");
+    }
+
+    /// Answers this client's text group events, as nativeText.ts does, until
+    /// the channel's group is ready. Returns the ready generation.
+    async fn text_group(&mut self, channel: &str) -> String {
+        loop {
+            let frame = self
+                .next(|f| {
+                    f["channelId"] == channel
+                        && matches!(
+                            f["event"].as_str(),
+                            Some("text.roster" | "text.packages" | "text.welcome" | "text.ready" | "text.failed")
+                        )
+                })
+                .await;
+            let event = frame["event"].as_str().unwrap();
+            let generation = frame["generation"].clone();
+            let context = json!({"channelId":channel,"generation":generation});
+            match event {
+                "text.ready" => return generation.as_str().unwrap().to_owned(),
+                "text.failed" => panic!("text group failed: {frame}"),
+                "text.roster" => {
+                    let reply = self
+                        .groups
+                        .handle(json!({"op":"roster","channelId":channel,"generation":generation,
+                            "server":self.server,"roster":frame["roster"],"device":self.device,"testSeed":self.seed}))
+                        .unwrap();
+                    let sent = self
+                        .ask(json!({"op":"text.package","package":reply["package"]}).merged(&context))
+                        .await;
+                    assert_eq!(sent["ok"], true, "{sent}");
+                    if !reply["confirmation"].is_null() {
+                        let sent = self
+                            .ask(json!({"op":"text.confirm","confirmation":reply["confirmation"]}).merged(&context))
+                            .await;
+                        assert_eq!(sent["ok"], true, "{sent}");
+                    }
+                }
+                _ => {
+                    let reply = self
+                        .groups
+                        .handle(json!({"op":&event[5..],"channelId":channel,"generation":generation,
+                            "packages":frame["packages"],"welcome":frame["welcome"]}))
+                        .unwrap();
+                    // As leader, a reader's package failed: name it, as
+                    // nativeText.ts does, and wait for the retry's roster.
+                    if let Some(device) = reply["rejected"].as_str() {
+                        let sent = self
+                            .ask(json!({"op":"text.reject","device":device}).merged(&context))
+                            .await;
+                        assert_eq!(sent["ok"], true, "{sent}");
+                        self.rejected.push(device.to_owned());
+                        continue;
+                    }
+                    if !reply["welcome"].is_null() {
+                        let sent = self
+                            .ask(json!({"op":"text.welcome","welcome":reply["welcome"]}).merged(&context))
+                            .await;
+                        assert_eq!(sent["ok"], true, "{sent}");
+                    }
+                    let sent = self
+                        .ask(json!({"op":"text.confirm","confirmation":reply["confirmation"]}).merged(&context))
+                        .await;
+                    assert_eq!(sent["ok"], true, "{sent}");
+                }
+            }
+        }
+    }
+}
+
+trait Merge {
+    fn merged(self, other: &Value) -> Value;
+}
+impl Merge for Value {
+    fn merged(mut self, other: &Value) -> Value {
+        for (key, value) in other.as_object().unwrap() {
+            self[key] = value.clone();
+        }
+        self
+    }
+}
+
+/// A connected, registered client and the server's first channel.
+async fn connected(server: &Server, user: u64, name: &str, voice: Voice) -> (Client, String) {
+    let client = Client::connect(server, user, name, voice).await;
+    let lobby = client.lobby.clone();
+    (client, lobby)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bad_text_key_package_is_rejected_by_name_and_the_others_still_text() {
+    let Some(server) = Server::start() else { return };
+    // Ana connects first, so she leads the channel's text group.
+    let (mut ana, lobby) = connected(&server, 1, "ana", Voice::Honest).await;
+    let (mut ben, _) = connected(&server, 2, "ben", Voice::Honest).await;
+    let (mut mal, _) = connected(&server, 3, "mal", Voice::Honest).await;
+
+    // The archive epoch the live message is sealed under (the app's AES layer).
+    let devices = ana.next(|f| f["event"] == "devices" && f["devices"].as_array().is_some_and(|d| d.len() == 3)).await;
+    let recipients: Vec<Value> = devices["devices"].as_array().unwrap().iter().map(|d| d["deviceId"].clone()).collect();
+    let commit = server.ask(json!({"op":"commit","device":ana.device,"channelId":lobby,"epoch":1,"recipients":recipients}));
+    let made = ana.ask(json!({"op":"e2ee.commit","commit":commit["commit"]})).await;
+    assert_eq!(made["ok"], true, "{made}");
+
+    let prepared = ana.ask(json!({"op":"text.prepare","channelId":lobby})).await;
+    assert_eq!(prepared["ok"], true, "{prepared}");
+    // Mal answers with junk; ana names mal's device and the server retries
+    // with ana and ben only, who form the group.
+    let ((a, b), ()) = tokio::join!(
+        async { tokio::join!(ana.text_group(&lobby), ben.text_group(&lobby)) },
+        mal.corrupt_text_package(&lobby)
+    );
+    assert_eq!(a, b);
+    assert_eq!(ana.rejected, vec![mal.device.clone()]);
+    let generation = a;
+
+    // Ana and ben exchange authenticated live text in the new group.
+    let body = B64.encode(b"still talking");
+    let mls = ana
+        .groups
+        .handle(json!({"op":"seal","channelId":lobby,"generation":generation,"epoch":1,"body":body}))
+        .unwrap()["mls"]
+        .clone();
+    let mut sealed = server.ask(json!({"op":"sealed","device":ana.device,"epoch":1}))["sealed"].clone();
+    sealed["v"] = json!(2);
+    sealed["generation"] = json!(generation);
+    sealed["mls"] = mls;
+    let sent = ana.ask(json!({"op":"text.send","channelId":lobby,"sealed":sealed})).await;
+    assert_eq!(sent["ok"], true, "{sent}");
+    let id = sent["message"]["id"].clone();
+    let got = ben.next(|f| f["event"] == "message" && f["message"]["id"] == id).await["message"]["sealed"].clone();
+    let opened = ben
+        .groups
+        .handle(json!({"op":"open","channelId":lobby,"generation":got["generation"],
+            "device":got["device"],"epoch":got["epoch"],"mls":got["mls"]}))
+        .unwrap();
+    assert_eq!(opened["body"], body);
+
+    // Mal is not in the group, but stays connected: voice with ana still works.
+    assert!(!mal.task.is_finished() && !ana.task.is_finished() && !ben.task.is_finished());
+    ana.join(&lobby).await;
+    ana.secured().await;
+    mal.join(&lobby).await;
+    mal.secured().await;
+    let speaking = (ana.speak(3000), mal.speak(3000));
+    ana.hears(3).await;
+    mal.hears(1).await;
+    speaking.0.abort();
+    speaking.1.abort();
+}

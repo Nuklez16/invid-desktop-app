@@ -7,10 +7,11 @@
 
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { Confirm } from "../../components/confirm";
-import { toastError } from "../../components/toast";
+import { toast, toastError } from "../../components/toast";
 import { Icon, IconButton, Switch } from "../../components/ui";
 import { loadVoicePrefs, saveVoicePrefs, type Hotkey, type TransmitMode, type VoicePrefs } from "../../services/voice/bookmarks";
-import type { VoiceClient, VoiceState } from "../../services/voice/client";
+import { serverLabel, type VoiceClient, type VoiceState } from "../../services/voice/client";
+import { resetConfirmText } from "../../services/voice/deviceReset";
 import { Hotkeys as TestKeys, HOTKEY_ACTIONS, isBareKey, keysLabel, keysOf } from "../../services/voice/hotkeys";
 import { voiceDevices, type VoiceDevice } from "../../services/voice/audioDevices";
 import { captureKey, Gate, micReason } from "../../services/voice/gate";
@@ -21,6 +22,7 @@ import {
 } from "../../services/voice/notifications";
 import { BUILT_IN_PACKS, QUIET_BY_DEFAULT, customPacks, importPack, playMentionSound, playSound, removePack, SOUND_EVENTS, soundOff, type CustomPack } from "../../services/voice/sounds";
 import { OwnDevices, SecurityCode } from "./ClientInfo";
+import { copyDiagnostics } from "./copyDiagnostics";
 
 /** The quietest and loudest levels the meter and the sensitivity slider span, in dBFS. */
 const METER_MIN = -70;
@@ -265,6 +267,20 @@ export function VoiceAudio({ prefs, change, onHotkeys, voice }: VoicePrefsProps 
         <div class="vsettings__row">
           <span>Check that the speakers above are the ones you hear.</span>
           <button type="button" class="button button--sm" onClick={() => playSound("connected", true)}><Icon name="volume_up" size={18} />Play test sound</button>
+        </div>
+      </fieldset>
+      <fieldset class="vsettings__group">
+        <legend>Troubleshooting</legend>
+        <div class="vsettings__row">
+          <span>Copy a report of the app, the connection, your audio devices and recent errors, to paste into a bug report. It leaves out messages, people's names, keys and file names.</span>
+          <button
+            type="button"
+            class="button button--sm"
+            onClick={() => void copyDiagnostics(voice).then(
+              (copied) => toast(copied ? "Diagnostics copied" : "Couldn't copy diagnostics", copied ? "Paste them into your bug report." : "", !copied),
+              (failure) => toastError("Couldn't copy diagnostics", failure),
+            )}
+          ><Icon name="content_copy" size={18} />Copy diagnostics</button>
         </div>
       </fieldset>
     </>
@@ -556,6 +572,20 @@ export function Security({ voice, state, onConfirm }: { voice: VoiceClient; stat
       <SecurityCode voice={voice} state={state} member={me} />
       {state.server && <p class="voice-form__hint">Encryption keys are per server: this is {state.server.name}.</p>}
       <OwnDevices voice={voice} state={state} onConfirm={onConfirm} />
+      {state.address && (
+        <div class="vcode">
+          <h3 class="vcode__title"><Icon name="key" size={16} />Reset keys for this server</h3>
+          <p class="voice-form__hint">If this computer's keys for {serverLabel(state)} stop working (after a Windows profile change or a reinstall), give it a new device here. You are reconnected.</p>
+          <button
+            type="button"
+            class="button button--sm"
+            onClick={() => {
+              const address = state.address!;
+              onConfirm({ ...resetConfirmText(serverLabel(state)), run: () => voice.resetDeviceKeys({ ...address, name: state.server?.name ?? "" }) });
+            }}
+          >Reset keys for this server</button>
+        </div>
+      )}
     </>
   );
 }

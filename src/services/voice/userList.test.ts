@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { KnownMember, Member, Role } from './types.ts';
-import { cleanKnownMember, groupUsers, knownAsMember, lastSeenLabel, withKnownMember, withLeavers } from './userList.ts';
+import { cleanKnownMember, groupUsers, knownAsMember, lastSeenLabel, withKnownMember, withLeavers, withoutKnownMember } from './userList.ts';
 
 const role = (id: string, position: number, colour: string | null = null): Role => ({
   id, name: id, colour, position, permissions: [], mentionable: false, hoist: false,
@@ -123,4 +123,11 @@ test('people who left are last seen now, keep their time-out, and are added when
 test('a time-out sent with a known member is kept', () => {
   assert.equal(cleanKnownMember({ userId: 4, name: 'di', roleIds: [], lastSeen: null, timeoutUntil: 123 })?.timeoutUntil, 123);
   assert.equal(cleanKnownMember({ userId: 4, name: 'di', roleIds: [], lastSeen: null, timeoutUntil: 'x' })?.timeoutUntil, undefined);
+});
+
+test('member.forgotten takes someone who left or was banned off the list, and nobody else', () => {
+  const list = [known(1, 'ana'), known(2, 'ben'), known(3, 'cy')];
+  assert.deepEqual(withoutKnownMember(list, 2).map((member) => member.userId), [1, 3]);
+  assert.deepEqual(withoutKnownMember(list, 9), list);
+  assert.equal(list.length, 3, 'the list given is not changed');
 });

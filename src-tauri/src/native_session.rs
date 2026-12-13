@@ -1,10 +1,7 @@
 //! The TLS probe owns the QUIC destination and certificate. Closing its
 //! loopback tunnel cancels pending handshakes and every stream it owns.
 use crate::tunnel::Tunnels;
-use invid_engine::{
-    session::{self, Input},
-    transport::Transport,
-};
+use invid_engine::session::{self, Input};
 use tauri::async_runtime::JoinHandle;
 use tauri::ipc::Channel;
 use tokio::sync::mpsc;
@@ -66,41 +63,23 @@ impl Session {
         let (text, text_rx) = mpsc::channel(256);
         let (local, rx) = mpsc::channel(1024);
         let (_capture, frames) = mpsc::channel(8);
-        let queue = local.clone();
-        let outbound = control.clone();
+        let queues = session::Queues {
+            local: local.clone(),
+            local_rx: rx,
+            capture_rx: frames,
+            control: control.clone(),
+            control_rx,
+            text_rx,
+        };
         let task = tauri::async_runtime::spawn(async move {
-            let result: invid_engine::groups::Result<()> = async {
-                let mut link = Transport::open(addr, &host, verifier, ticket.into()).await?;
-                let receive = |data: String| -> invid_engine::groups::Result<()> {
-                    let value: serde_json::Value = serde_json::from_str(&data)?;
-                    let event = value["event"].as_str().unwrap_or("");
-                    if event.starts_with("native.") {
-                        return Err("reserved event".into());
-                    }
-                    // A refused group request fails only that generation; the
-                    // server retries with a fresh roster.
-                    if value["re"] == "native" {
-                        return Ok(())
-                    }
-                    if matches!(event, "transport.stats" | "voice.roster" | "voice.grant" | "voice.welcome" | "voice.packages") {
-                        // A stalled worker misses this record; the server's
-                        // stage timeout then retries the group.
-                        if let Err(mpsc::error::TrySendError::Closed(_)) = queue.try_send(Input::Server(value)) {
-                            return Err("voice worker stopped".into());
-                        }
-                    }
-                    Ok(events.send(Some(data))?)
-                };
-                let activity = events.clone();
-                let voice = session::run(link.connection.clone(), rx, frames, queue.clone(), outbound, move |value| {
-                    let _ = activity.send(Some(value.to_string()));
-                });
-                tokio::select! {
-                    result = voice => result,
-                    result = Transport::records(&mut link.send, &mut link.recv, control_rx, receive) => result,
-                    result = Transport::records(&mut link.text_send, &mut link.text_recv, text_rx, receive) => result,
-                }
-            }.await;
+            // The engine owns the protocol: what reaches the voice worker,
+            // which refusals are harmless, and ending only once both streams
+            // have delivered their last records (such as a kick's reason).
+            let forward = events.clone();
+            let result = session::connect(addr, &host, verifier, ticket.into(), queues, move |data| {
+                Ok(forward.send(Some(data))?)
+            })
+            .await;
             drop(result);
             let _ = events.send(None);
         });

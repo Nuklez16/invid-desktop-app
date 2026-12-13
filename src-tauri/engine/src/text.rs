@@ -59,8 +59,19 @@ impl Groups {
         match op.as_str() {
             "packages" => {
                 let packages: Vec<String> = serde_json::from_value(cmd["packages"].take())?;
-                let (welcome, confirmation) = room.welcome(&packages)?;
-                Ok(json!({"welcome":welcome,"confirmation":confirmation}))
+                match room.welcome(&packages) {
+                    Ok((welcome, confirmation)) => {
+                        Ok(json!({"welcome":welcome,"confirmation":confirmation}))
+                    }
+                    // Packages are checked one by one: name the device whose
+                    // package failed, for `text.reject`, so the server leaves
+                    // that reader out of the retry instead of the whole
+                    // channel's text failing on one bad device.
+                    Err(error) => match error.downcast_ref::<crate::room::Rejected>() {
+                        Some(rejected) => Ok(json!({"rejected":rejected.0})),
+                        None => Err(error),
+                    },
+                }
             }
             "welcome" => Ok(
                 json!({"confirmation":room.accept(cmd["welcome"].as_str().ok_or("missing welcome")?)?}),

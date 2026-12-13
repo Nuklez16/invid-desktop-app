@@ -42,3 +42,28 @@ test('only authenticated live bodies and exact local echoes reach message handli
   assert.equal(reads, 1);
   text.close();
 });
+
+test("a reader's bad key package is rejected by name: no welcome, no confirm, no failure notice", async () => {
+  const link = {
+    async text(command: { op: string }) {
+      if (command.op === 'packages') return { rejected: 'their-device' };
+      return {};
+    },
+  } as unknown as NativeConnection;
+  const keys = { approveRoster: async () => ({ device: 'mine' }), trustsRoster: () => true } as unknown as KeyManager;
+  const requests: { op: string; data: Record<string, unknown> }[] = [];
+  const text = new NativeText(link, 'server', keys, async (op, data) => {
+    requests.push({ op, data });
+    return {};
+  });
+  const context = { channelId: 'channel', generation: 'g1' };
+  let failed = 0;
+  await new Promise<void>((resolve) => {
+    text.handle({ event: 'text.packages', ...context, packages: ['bad'] }, () => {}, () => failed++);
+    // The chain settles after the request; a later event on the channel runs after it.
+    text.handle({ event: 'other', ...context }, resolve, resolve);
+  });
+  assert.equal(failed, 0);
+  assert.deepEqual(requests, [{ op: 'text.reject', data: { ...context, device: 'their-device' } }]);
+  text.close();
+});

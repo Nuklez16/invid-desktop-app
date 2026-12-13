@@ -29,7 +29,7 @@ const keptSeenSeq = new WeakMap<VoiceClient, number>();
  * the User List or Channel info beside that. Replies, edits in place, reactions and deletes
  * are handled by useConversation.
  */
-export function ChannelPane({ voice, state, channel, draft, onDraft, onJoin, onConfirm, onMemberMenu }: {
+export function ChannelPane({ voice, state, channel, draft, onDraft, onJoin, onConfirm, onMemberMenu, onLeaveServer }: {
   voice: VoiceClient;
   state: VoiceState;
   channel: Channel;
@@ -39,6 +39,8 @@ export function ChannelPane({ voice, state, channel, draft, onDraft, onJoin, onC
   onConfirm: (confirm: Confirm) => void;
   /** A person's right-click menu; `offline` for someone known but not connected. */
   onMemberMenu: (event: MouseEvent, member: Member, offline?: boolean) => void;
+  /** Asks to leave the server for good. */
+  onLeaveServer: () => void;
 }) {
   const mine = state.channelId === channel.id;
   /** The last log entry seen with the log open (or muted), for the badge on its button. */
@@ -157,6 +159,7 @@ export function ChannelPane({ voice, state, channel, draft, onDraft, onJoin, onC
         onJoin={onJoin}
         panel={panel}
         onPanel={setPanel}
+        onLeaveServer={onLeaveServer}
       />
 
       {state.service !== "running" && (

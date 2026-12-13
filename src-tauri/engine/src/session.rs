@@ -21,6 +21,9 @@ pub enum Input {
     Local(String),
     Server(Value),
     Failed(bool, u64),
+    /// Test builds only: a 5 ms microphone block, in place of a capture device.
+    #[cfg(feature = "testing")]
+    TestCapture(crate::voice::Block),
 }
 
 #[derive(Deserialize)]
@@ -62,12 +65,29 @@ struct Audio {
     output: Option<invid_devices::Stream>,
 }
 
+/// Make-before-break: the last secured generation, kept while the next one
+/// is negotiated so voice continues without a gap. It sends and plays until
+/// the next generation's grant arrives, then only plays for `GRACE`, for
+/// frames peers sealed before they switched too.
+struct Previous {
+    generation: String,
+    room: Room,
+    audio: Audio,
+    until: Instant,
+}
+/// The server holds the previous generation for at most 20 s.
+const HOLD: Duration = Duration::from_secs(20);
+/// After switching, peers that have not switched yet still seal with the
+/// previous keys for a moment.
+const GRACE: Duration = Duration::from_secs(1);
+
 #[derive(Default)]
 struct State {
     generation: String,
     channel: String,
     room: Option<Room>,
     audio: Option<Audio>,
+    previous: Option<Previous>,
     config: Option<Config>,
     serial: u64,
     retries: [u8; 2],
@@ -79,15 +99,32 @@ struct State {
 
 impl State {
     fn secured(&self) -> bool {
-        self.audio.is_some()
+        (self.audio.is_some() || self.previous.is_some())
             && self
                 .config
                 .as_ref()
                 .is_some_and(|config| config.channel_id == self.channel)
     }
+    /// The media that captures and sends: the current generation once
+    /// granted, else the previous one while the next is negotiated.
+    fn sending(&mut self) -> Option<(&mut Audio, &Room)> {
+        match (&mut self.audio, &self.room, &mut self.previous) {
+            (Some(audio), Some(room), _) => Some((audio, room)),
+            (_, _, Some(previous)) => Some((&mut previous.audio, &previous.room)),
+            _ => None,
+        }
+    }
+    /// Drops the previous generation once its time is up. Its group, media
+    /// keys and leases go with it (zeroized on drop).
+    fn expire_previous(&mut self, now: Instant) {
+        if self.previous.as_ref().is_some_and(|p| p.until <= now) {
+            self.previous = None;
+        }
+    }
     fn clear(&mut self) {
         self.room = None;
         self.audio = None;
+        self.previous = None;
         self.generation.clear();
         self.retries = [0; 2];
         self.retry_at = [None; 2];
@@ -99,6 +136,7 @@ impl State {
     fn abandon(&mut self) {
         self.room = None;
         self.audio = None;
+        self.previous = None;
         self.retries = [0; 2];
         self.retry_at = [None; 2];
         self.serial = self.serial.wrapping_add(1);
@@ -157,7 +195,7 @@ impl State {
                         self.retry_at = [None; 2];
                         self.serial = self.serial.wrapping_add(1);
                         #[cfg(windows)]
-                        if let Some(audio) = self.audio.as_mut() {
+                        if let Some((audio, _)) = self.sending() {
                             audio.mic.authorise(Permission::default())?;
                             audio.input = None;
                             audio.output = None;
@@ -167,9 +205,27 @@ impl State {
                 self.config = Some(config);
             }
             "voice.roster" if !local => {
-                self.clear();
-                self.generation = serde_json::from_value(frame["generation"].take())?;
-                self.channel = serde_json::from_value(frame["channelId"].take())?;
+                let generation: String = serde_json::from_value(frame["generation"].take())?;
+                let channel: String = serde_json::from_value(frame["channelId"].take())?;
+                if channel == self.channel && !self.channel.is_empty() {
+                    // Same channel, new roster: keep the secured generation
+                    // talking while this one is negotiated. If it was not
+                    // secured yet, an earlier held generation stays.
+                    if let (Some(room), Some(audio)) = (self.room.take(), self.audio.take()) {
+                        self.previous = Some(Previous {
+                            generation: std::mem::take(&mut self.generation),
+                            room,
+                            audio,
+                            until: Instant::now() + HOLD,
+                        });
+                    }
+                    self.room = None;
+                    self.audio = None;
+                } else {
+                    self.clear();
+                }
+                self.generation = generation;
+                self.channel = channel;
             }
             "local.roster"
                 if local
@@ -218,15 +274,30 @@ impl State {
             }
             "voice.grant" if !local => {
                 if frame["epoch"] == 1 && frame["room"] != self.generation {
+                    // Permissions for the held generation still apply to it.
+                    if let Some(previous) = self.previous.as_mut()
+                        && frame["room"] == previous.generation
+                    {
+                        previous.audio.shares.allowed = frame["screenshare"] == true;
+                        previous.audio.allowed = frame["microphone"] == true;
+                    }
                     return Ok(());
                 }
                 if frame["epoch"] != 1 {
-                    if let Some(expired) = frame["expired"].as_str()
-                        && expired != self.generation
-                    {
-                        return Ok(());
+                    match frame["expired"].as_str() {
+                        // The held generation ended (its 20 s are up, or we
+                        // left): stop it, keep negotiating the next one.
+                        Some(expired)
+                            if self
+                                .previous
+                                .as_ref()
+                                .is_some_and(|p| p.generation == expired) =>
+                        {
+                            self.previous = None;
+                        }
+                        Some(expired) if expired != self.generation => {}
+                        _ => self.clear(),
                     }
-                    self.clear();
                     return Ok(());
                 }
                 let Some(room) = self.room.as_mut() else {
@@ -246,7 +317,8 @@ impl State {
                         Some(10) => FrameSize::Ten,
                         _ => return Err("unsupported Opus duration".into()),
                     };
-                    self.audio = Some(Audio {
+                    #[allow(unused_mut)]
+                    let mut audio = Audio {
                         shares: crate::share::Shares::new(group, device, local, &members)?,
                         mic: Microphone::new(group, device, local, size, bitrate)?,
                         mixer: Mixer::new(group, device, &peers, size)?,
@@ -257,7 +329,22 @@ impl State {
                         input: None,
                         #[cfg(windows)]
                         output: None,
-                    });
+                    };
+                    // Switch: from here on only this generation captures and
+                    // sends. The previous one stops sending now and only
+                    // plays frames peers sealed before they switched.
+                    if let Some(previous) = self.previous.as_mut() {
+                        previous.audio.mic.authorise(Permission::default())?;
+                        previous.until = previous.until.min(Instant::now() + GRACE);
+                        audio.local = previous.audio.local;
+                        // The open devices carry over: no reopen, no gap.
+                        #[cfg(windows)]
+                        {
+                            audio.input = previous.audio.input.take();
+                            audio.output = previous.audio.output.take();
+                        }
+                    }
+                    self.audio = Some(audio);
                 }
                 let audio = self.audio.as_mut().unwrap();
                 audio.shares.allowed = frame["screenshare"] == true;
@@ -269,8 +356,20 @@ impl State {
         Ok(())
     }
     fn configure(&mut self, #[allow(unused_variables)] queue: &mpsc::Sender<Input>) -> Result<()> {
-        let (Some(audio), Some(config), Some(room)) = (&mut self.audio, &self.config, &self.room)
-        else {
+        // After a switch the previous generation only plays: it takes
+        // volumes, never permission to capture.
+        if self.audio.is_some()
+            && let (Some(previous), Some(config)) = (&mut self.previous, &self.config)
+        {
+            volumes(&mut previous.audio.mixer, &previous.room, config);
+        }
+        let config = self.config.as_ref();
+        let (audio, room) = match (&mut self.audio, &self.room, &mut self.previous) {
+            (Some(audio), Some(room), _) => (audio, room),
+            (_, _, Some(previous)) => (&mut previous.audio, &previous.room),
+            _ => return Ok(()),
+        };
+        let Some(config) = config else {
             return Ok(());
         };
         let joined = config.channel_id == self.channel;
@@ -302,27 +401,7 @@ impl State {
             config.auto_gain_control,
             audio.bitrate,
         )?;
-        for (&sender, &user) in &room.peers {
-            let volume = if config.muted_users.contains(&user) {
-                0.
-            } else {
-                config
-                    .user_volume
-                    .get(&user.to_string())
-                    .copied()
-                    .unwrap_or(1.)
-            };
-            audio.mixer.volume(sender, false, volume);
-            audio.mixer.volume(
-                sender,
-                true,
-                if config.quiet_all || config.quiet_shares.contains(&user) {
-                    0.
-                } else {
-                    volume
-                },
-            );
-        }
+        volumes(&mut audio.mixer, room, config);
         let _capture = match audio.mic.authorise(permission) {
             Ok(capture) => capture,
             Err(_) => {
@@ -370,11 +449,32 @@ impl State {
         #[allow(unused_variables)] connection: &Connection,
         emit: &impl Fn(Value),
     ) -> Result<()> {
+        self.expire_previous(Instant::now());
         if !self.secured() {
             return Ok(());
         }
-        let (Some(audio), Some(room), Some(config)) = (&mut self.audio, &self.room, &self.config)
-        else {
+        // Frames peers sealed before they switched play from the previous
+        // generation's mixer. It only reports speech ending: the current
+        // mixer reports who is speaking.
+        let late = match (&self.audio, &mut self.previous) {
+            (Some(_), Some(previous)) => {
+                let peers = &previous.room.peers;
+                let gain = self.config.as_ref().map_or(1., |c| c.output_volume);
+                Some(previous.audio.mixer.render(Instant::now(), gain, |sender, speaking| {
+                    if !speaking {
+                        emit(json!({"event":"native.speech","user":peers[&sender],"speaking":false,"channelId":self.channel}));
+                    }
+                }))
+            }
+            _ => None,
+        };
+        let config = self.config.as_ref();
+        let (audio, room) = match (&mut self.audio, &self.room, &mut self.previous) {
+            (Some(audio), Some(room), _) => (audio, &*room),
+            (_, _, Some(previous)) => (&mut previous.audio, &previous.room),
+            _ => return Ok(()),
+        };
+        let Some(config) = config else {
             return Ok(());
         };
         #[cfg(windows)]
@@ -410,9 +510,14 @@ impl State {
                 json!({"event":"native.speech","local":true,"speaking":speaking,"channelId":self.channel}),
             );
         }
-        let _pcm=audio.mixer.render(Instant::now(),config.output_volume,|sender,speaking|{
+        let mut _pcm=audio.mixer.render(Instant::now(),config.output_volume,|sender,speaking|{
             emit(json!({"event":"native.speech","user":room.peers[&sender],"speaking":speaking,"channelId":self.channel}));
         });
+        if let Some(late) = late {
+            for (out, sample) in _pcm.iter_mut().zip(late) {
+                *out = (*out + sample).clamp(-1., 1.);
+            }
+        }
         if audio
             .mic
             .render(std::array::from_fn(|i| {
@@ -432,6 +537,30 @@ impl State {
             output.write(_pcm)
         }
         Ok(())
+    }
+}
+
+fn volumes(mixer: &mut Mixer, room: &Room, config: &Config) {
+    for (&sender, &user) in &room.peers {
+        let volume = if config.muted_users.contains(&user) {
+            0.
+        } else {
+            config
+                .user_volume
+                .get(&user.to_string())
+                .copied()
+                .unwrap_or(1.)
+        };
+        mixer.volume(sender, false, volume);
+        mixer.volume(
+            sender,
+            true,
+            if config.quiet_all || config.quiet_shares.contains(&user) {
+                0.
+            } else {
+                volume
+            },
+        );
     }
 }
 
@@ -464,7 +593,15 @@ pub async fn run(
                         biased;
                         _ = &mut cancelled => return Ok(()),
                         command = rx.recv() => {
-                            state.command(command.ok_or("session ended")?, &queue, &control, &emit)?;
+                            match command.ok_or("session ended")? {
+                                #[cfg(feature = "testing")]
+                                Input::TestCapture(block) => {
+                                    if state.secured() && let Some((audio, _)) = state.sending() {
+                                        audio.mic.capture(block, &connection, || true)?;
+                                    }
+                                }
+                                command => state.command(command, &queue, &control, &emit)?,
+                            }
                         }
                         _ = stats.tick(), if state.secured() => {
                             state.stats(&connection, &emit);
@@ -480,7 +617,7 @@ pub async fn run(
                         },
                         Some(frame) = capture.recv() => {
                             if frame.channel == state.channel && state.secured()
-                                && let Some(audio) = state.audio.as_mut() {
+                                && let Some((audio, _)) = state.sending() {
                                 audio.shares.send(frame, &connection)?;
                             }
                         }
@@ -507,7 +644,7 @@ impl State {
         match command {
             #[cfg(windows)]
             Input::Surface(user, rect) => {
-                if let Some(audio) = self.audio.as_mut() {
+                if let Some((audio, _)) = self.sending() {
                     audio.shares.display(user, rect)
                 }
                 return Ok(());
@@ -523,11 +660,18 @@ impl State {
                     return Ok(());
                 }
             }
+            #[cfg(feature = "testing")]
+            Input::TestCapture(_) => return Ok(()),
             Input::Failed(input, serial) => {
                 if self.serial != serial {
                     return Ok(());
                 }
-                if let Some(audio) = &mut self.audio {
+                let target = match (&mut self.audio, &mut self.previous) {
+                    (Some(audio), _) => Some(audio),
+                    (None, Some(previous)) => Some(&mut previous.audio),
+                    _ => None,
+                };
+                if let Some(audio) = target {
                     let attempts = &mut self.retries[input as usize];
                     *attempts = attempts.saturating_add(1);
                     if input {
@@ -570,8 +714,10 @@ impl State {
     }
 
     fn stats(&mut self, connection: &Connection, emit: &impl Fn(Value)) {
-        let Some(audio) = self.audio.as_mut() else {
-            return;
+        let audio = match (&mut self.audio, &mut self.previous) {
+            (Some(audio), _) => audio,
+            (None, Some(previous)) => &mut previous.audio,
+            _ => return,
         };
         let totals = connection.stats();
         let current = (totals.path.sent_packets, totals.path.lost_packets);
@@ -615,15 +761,106 @@ impl State {
         if !self.secured() {
             return;
         }
-        let Some(audio) = &mut self.audio else { return };
-        // A missing fragment or authentication failure drops only this frame.
-        if packet.first() == Some(&3) {
-            let _ = audio.shares.receive(packet, Instant::now(), &|mut event| {
-                event["channelId"] = json!(self.channel);
-                emit(event)
-            });
-        } else {
-            let _ = audio.mixer.receive(packet, Instant::now());
+        let now = Instant::now();
+        let channel = &self.channel;
+        let notify = |mut event: Value| {
+            event["channelId"] = json!(channel);
+            emit(event)
+        };
+        // Both generations use epoch 1 and the same sender IDs, so a frame
+        // goes to whichever generation's keys authenticate it: the current
+        // one first, then the previous. Authentication failures do not
+        // touch replay state, and each generation has its own playout, so a
+        // frame is never played twice.
+        let take = |audio: &mut Audio| -> bool {
+            // A missing fragment or authentication failure drops only this frame.
+            if packet.first() == Some(&3) {
+                audio.shares.receive(packet, now, &notify).is_ok()
+            } else {
+                audio.mixer.receive(packet, now).is_ok()
+            }
+        };
+        let current = self.audio.as_mut().is_some_and(|audio| take(audio));
+        #[allow(unused_variables)]
+        let late = !current && self.previous.as_mut().is_some_and(|p| take(&mut p.audio));
+        // Test builds only: each authenticated speech frame, for gap checks.
+        #[cfg(feature = "testing")]
+        if (current || late) && packet.first() == Some(&1) {
+            let sender = u64::from_be_bytes(packet[8..16].try_into().unwrap_or_default());
+            let room = if current { self.room.as_ref() } else { self.previous.as_ref().map(|p| &p.room) };
+            if let Some(user) = room.and_then(|room| room.peers.get(&sender)) {
+                let at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64);
+                emit(json!({"event":"native.test.frame","user":user,"previous":late,"at":at}));
+            }
         }
+    }
+}
+
+/// The worker's ends of a connection's queues. The WebView side keeps the
+/// matching senders: `local` for local records, `control` and `text` for
+/// requests on the two reliable streams, and capture frames for sharing.
+pub struct Queues {
+    pub local: mpsc::Sender<Input>,
+    pub local_rx: mpsc::Receiver<Input>,
+    pub capture_rx: mpsc::Receiver<crate::share::Capture>,
+    pub control: mpsc::Sender<String>,
+    pub control_rx: mpsc::Receiver<String>,
+    pub text_rx: mpsc::Receiver<String>,
+}
+
+/// One protocol 2 connection: the QUIC transport, both reliable streams and
+/// the voice worker. `events` gets every server record for the WebView and
+/// the worker's own `native.*` events; an error from it ends the connection.
+/// Ends when the connection fails, or once the server has finished both
+/// streams (a kick or ban) and every record before the finish was delivered.
+pub async fn connect(
+    addr: std::net::SocketAddr,
+    host: &str,
+    verifier: std::sync::Arc<dyn rustls::client::danger::ServerCertVerifier>,
+    ticket: zeroize::Zeroizing<String>,
+    queues: Queues,
+    events: impl Fn(String) -> Result<()> + Clone + Send + Sync + 'static,
+) -> Result<()> {
+    let Queues { local, local_rx, capture_rx, control, control_rx, text_rx } = queues;
+    let mut link = crate::transport::Transport::open(addr, host, verifier, ticket).await?;
+    let forward = events.clone();
+    let receive = |data: String| -> Result<()> {
+        let value: Value = serde_json::from_str(&data)?;
+        let event = value["event"].as_str().unwrap_or("");
+        if event.starts_with("native.") {
+            return Err("reserved event".into());
+        }
+        // A refused group request fails only that generation; the server
+        // retries with a fresh roster.
+        if value["re"] == "native" {
+            return Ok(());
+        }
+        if matches!(event, "transport.stats" | "voice.roster" | "voice.grant" | "voice.welcome" | "voice.packages") {
+            // A stalled worker misses this record; the server's stage
+            // timeout then retries the group.
+            if let Err(mpsc::error::TrySendError::Closed(_)) = local.try_send(Input::Server(value)) {
+                return Err("voice worker stopped".into());
+            }
+        }
+        forward(data)
+    };
+    let activity = events.clone();
+    let voice = run(link.connection.clone(), local_rx, capture_rx, local.clone(), control, move |value| {
+        let _ = activity(value.to_string());
+    });
+    // A stream the server finished ends on its own; the other may still be
+    // delivering, such as the reason for a kick.
+    let streams = async {
+        tokio::try_join!(
+            crate::transport::Transport::records(&mut link.send, &mut link.recv, control_rx, &receive),
+            crate::transport::Transport::records(&mut link.text_send, &mut link.text_recv, text_rx, &receive),
+        )
+        .map(|_| ())
+    };
+    tokio::select! {
+        result = voice => result,
+        result = streams => result,
     }
 }

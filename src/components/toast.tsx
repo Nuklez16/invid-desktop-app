@@ -1,4 +1,5 @@
 import { useEffect, useState } from "preact/hooks";
+import { recordDiagnostic } from "../services/diagnostics";
 import { errorMessage, Icon } from "./ui";
 
 interface Toast {
@@ -11,6 +12,8 @@ let show: (toast: Toast | null) => void = () => undefined;
 let timer: ReturnType<typeof setTimeout> | undefined;
 
 export function toast(title: string, message = "", danger = false): void {
+  // Kept for Copy diagnostics, which redacts it again when the report is made.
+  recordDiagnostic(danger ? "error" : "toast", message ? `${title}: ${message}` : title);
   clearTimeout(timer);
   show({ title, message, danger });
   timer = setTimeout(() => show(null), 5_000);

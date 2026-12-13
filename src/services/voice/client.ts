@@ -17,7 +17,9 @@ import { NativeText } from "./nativeText";
 import { showWindow } from "../../app/native";
 import type { Session } from "../api/auth";
 import { Away, Typing } from "./away";
-import { saveBookmark, type Bookmark } from "./bookmarks";
+import { findBookmark, saveBookmark, type Bookmark } from "./bookmarks";
+import { resetDeviceKeys } from "./deviceReset";
+import { recordDiagnostic } from "../diagnostics";
 import { retryable, ServerConnection, type Attempt, type Frame } from "./connection";
 import { applyEvent, list, strings, type EventHost } from "./events";
 import { HotkeyActions } from "./hotkeyActions";
@@ -85,7 +87,11 @@ function refusal(failure: unknown): Omit<Ended, "server"> {
   if (failure instanceof TrustNeeded) return { kind: "certificate", message: "", fingerprint: failure.fingerprint };
   if (failure instanceof PasswordNeeded) return { kind: "password", message: "", wrong: failure.wrong };
   if (failure instanceof VoiceError && failure.code === "banned") return { kind: "banned", message: failure.message };
-  return { kind: "gave_up", message: failure instanceof Error && failure.message ? failure.message : "The server refused the connection." };
+  return {
+    kind: "gave_up",
+    message: failure instanceof Error && failure.message ? failure.message : "The server refused the connection.",
+    ...(failure instanceof VoiceError && { code: failure.code }),
+  };
 }
 
 /** An end as a sentence, for the connect dialog that was waiting when it came, or a toast outside Voice mode. */
@@ -298,6 +304,7 @@ export class VoiceClient {
           if (this.state.phase === "connected") this.restarting = null;
         }, RESTARTING_FORGET_MS);
       },
+      left: () => this.forgetTarget(),
       holdKnownChange: (change) => void this.knownChanges?.push(change),
       refreshKnown: () => void this.listMembers().catch(() => undefined),
       startMedia: (channelId) => this.startMedia(channelId),
@@ -313,7 +320,30 @@ export class VoiceClient {
   }
 
   private set(change: Partial<VoiceState>): void {
+    // Connection and media changes, for Copy diagnostics.
+    if (change.phase && change.phase !== this.state.phase) recordDiagnostic("connection", `phase ${change.phase}`);
+    if (change.media && change.media !== this.state.media) recordDiagnostic("connection", `media ${change.media}`);
     this.store.set(change);
+  }
+
+  /** Recent media figures for Copy diagnostics: numbers only, null before any arrive. */
+  async mediaFigures(): Promise<Record<string, number> | null> {
+    const counters = await this.media.counters().catch(() => null);
+    if (!counters) return null;
+    const { diagnostics, lostSent, lostReceived, packetsSent, packetsReceived, voiceBitrate } = counters;
+    return { packetsSent, packetsReceived, lostSent, lostReceived, voiceBitrate, ...diagnostics };
+  }
+
+  /** What Copy diagnostics reports of this connection: no names, keys or tokens. */
+  diagnostics(): { server: { host: string; port: number; protocol: number | null; features: string[] } | null; phase: string; media: string; native: string } {
+    const { address, phase, media, features } = this.state;
+    const native = this.connection.native;
+    return {
+      server: address ? { host: address.host, port: address.port, protocol: native ? 2 : null, features: [...features] } : null,
+      phase,
+      media: String(media),
+      native: native ? (native.open ? "open" : "closed") : "none",
+    };
   }
 
   get connected(): boolean {
@@ -358,6 +388,7 @@ export class VoiceClient {
         throw ended;
       }
       if (this.connecting !== attempt) throw failure;
+      recordDiagnostic("error", `connect failed: ${failure instanceof VoiceError ? failure.code : failure instanceof Error ? failure.name : "unknown"}`);
       this.connecting = undefined;
       this.teardown(true);
       this.set(IDLE);
@@ -559,6 +590,7 @@ export class VoiceClient {
     } catch (failure) {
       // Overtaken (disconnected, a new connect, or the attempt's connection closed): that owns what happens next.
       if (!attempt.live || this.target !== target) return;
+      recordDiagnostic("error", `reconnect failed: ${failure instanceof VoiceError ? failure.code : failure instanceof Error ? failure.name : "unknown"}`);
       this.teardown(false);
       if (retryable(failure)) this.attemptFailed();
       else this.end(refusal(failure));
@@ -585,6 +617,8 @@ export class VoiceClient {
    * "Try again" can start over.
    */
   private end(reason: Omit<Ended, "server">, code = "ended"): void {
+    // The kind and code only: a reason is someone else's words.
+    recordDiagnostic("error", `connection ended: ${reason.kind}${reason.code ? ` (${reason.code})` : ""}`);
     // A connect in progress fails with the reason rather than as cancelled; the
     // screen that asked to connect shows it, so there's no ended page too.
     const connecting = this.connecting;
@@ -964,6 +998,43 @@ export class VoiceClient {
   dismissPoke(id?: number): void {
     if (id === undefined) this.pokes.dismissAll();
     else this.pokes.dismiss(id);
+  }
+
+  /**
+   * Leaves this server for good (member.leave): the server drops this
+   * person's roles and devices and closes the connection. Here, the reconnect
+   * target goes the moment the server agrees, so its closing never starts a
+   * reconnect; then this computer's device and keys for the account are
+   * deleted and the connection is ended. A refusal changes nothing.
+   */
+  async leaveServer(): Promise<void> {
+    await this.request("member.leave");
+    this.forgetTarget();
+    await this.keys.forgetAccount().catch(() => undefined);
+    await this.disconnect();
+  }
+
+  /**
+   * Gives this computer a new device on a server whose stored keys can't be
+   * used (see deviceReset.ts): forgets the old device and keys, connects
+   * again so a new one registers, then removes the old one from the server
+   * when its ID could be read. The password and trusted certificate of the
+   * current or saved connection are kept.
+   */
+  async resetDeviceKeys(bookmark: Bookmark): Promise<void> {
+    const userId = this.session.user.id;
+    const live = this.target && this.target.bookmark.host === bookmark.host && this.target.bookmark.port === bookmark.port;
+    const password = live ? this.target?.password : undefined;
+    const saved = findBookmark(bookmark) ?? bookmark;
+    await resetDeviceKeys({
+      oldDeviceId: () => this.keys.storedDeviceId(bookmark.host, bookmark.port, userId),
+      forget: async () => {
+        await this.disconnect();
+        await this.keys.forgetDevice(bookmark.host, bookmark.port, userId);
+      },
+      reconnect: () => this.connect(saved, password),
+      removeDevice: (deviceId) => this.removeDevice(deviceId),
+    });
   }
 
   kick(userId: number, reason: string): Promise<unknown> {

@@ -55,6 +55,7 @@ export function VoiceMain({ ui }: { ui: VoiceUi }) {
             onJoin={() => ui.join(shown)}
             onConfirm={ui.setConfirm}
             onMemberMenu={ui.memberMenu}
+            onLeaveServer={ui.askLeave}
           />
         ) : (
           <div class="voice__main"><EmptyState icon="volume_up" title="No channels yet" sub="An admin can create the first one." /></div>

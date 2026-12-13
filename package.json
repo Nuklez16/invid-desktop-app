@@ -1,7 +1,7 @@
 {
   "name": "invid-desktop-app",
   "private": true,
-  "version": "0.6.0",
+  "version": "0.6.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -12,7 +12,7 @@
     "preview:setup": "vite preview --config setup/vite.config.ts",
     "tauri": "tauri",
     "test:e2e": "npm run build && npm run build:setup && playwright test",
-    "test:unit": "node --test \"src/services/voice/*.test.ts\" \"src/services/voice/e2ee/*.test.ts\""
+    "test:unit": "node --test \"src/services/*.test.ts\" \"src/services/voice/*.test.ts\" \"src/services/voice/e2ee/*.test.ts\""
   },
   "devDependencies": {
     "@playwright/test": "^1.65.2",
