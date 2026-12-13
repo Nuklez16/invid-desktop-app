@@ -1,5 +1,5 @@
 //! WASAPI endpoints. Open and operate COM objects only on their own thread.
-//! Queues carry 5 ms of mono PCM at a time with the current authorisation era.
+//! Queues carry 5 ms of mono capture or interleaved stereo PCM at a time with the current authorisation era.
 use crossbeam_queue::ArrayQueue;
 use std::{
     sync::{
@@ -53,7 +53,7 @@ pub fn endpoints() -> Result<Vec<Endpoint>> {
 struct Audio {
     stop: AtomicBool,
     era: AtomicU64,
-    queue: ArrayQueue<(u64, Block)>,
+    queue: ArrayQueue<(u64, [f32; 480])>,
 }
 impl Default for Audio {
     fn default() -> Self {
@@ -65,7 +65,7 @@ impl Default for Audio {
     }
 }
 impl Audio {
-    fn take(&self) -> Option<(u64, Block)> {
+    fn take(&self) -> Option<(u64, [f32; 480])> {
         while let Some((era, block)) = self.queue.pop() {
             if era & 1 == 1 && era == self.era.load(Ordering::Acquire) {
                 return Some((era, block));
@@ -73,7 +73,7 @@ impl Audio {
         }
         None
     }
-    fn enqueue(&self, era: u64, block: Block) {
+    fn enqueue(&self, era: u64, block: [f32; 480]) {
         if era & 1 == 1 && era == self.era.load(Ordering::Acquire) {
             self.queue.force_push((era, block));
         }
@@ -81,6 +81,7 @@ impl Audio {
 }
 
 pub struct Stream {
+    started: std::time::Instant,
     audio: Arc<Audio>,
     thread: Option<JoinHandle<()>>,
     capture: bool,
@@ -112,6 +113,7 @@ impl Stream {
         Ok(Self {
             audio,
             thread: Some(handle),
+            started: std::time::Instant::now(),
             capture,
         })
     }
@@ -126,17 +128,22 @@ impl Stream {
     }
     pub fn read(&self) -> Option<(u64, Block)> {
         if self.capture {
-            self.audio.take()
+            self.audio
+                .take()
+                .map(|(era, pcm)| (era, pcm[..240].try_into().unwrap()))
         } else {
             None
         }
+    }
+    pub fn stable(&self) -> bool {
+        self.started.elapsed() > Duration::from_secs(5) && !self.audio.stop.load(Ordering::Acquire)
     }
     pub fn current(&self, era: u64) -> bool {
         era & 1 == 1
             && self.audio.era.load(Ordering::Acquire) == era
             && !self.audio.stop.load(Ordering::Acquire)
     }
-    pub fn write(&self, pcm: Block) {
+    pub fn write(&self, pcm: [f32; 480]) {
         if !self.capture {
             self.audio
                 .enqueue(self.audio.era.load(Ordering::Acquire), pcm)
@@ -171,7 +178,14 @@ fn run(id: &str, capture: bool, audio: &Audio) -> Result<()> {
     }
     let selected = device.get_id()?;
     let mut client = device.get_iaudioclient()?;
-    let format = WaveFormat::new(32, 32, SampleType::Float, 48000, 1, None);
+    let format = WaveFormat::new(
+        32,
+        32,
+        SampleType::Float,
+        48000,
+        if capture { 1 } else { 2 },
+        None,
+    );
     client.initialize_client(
         &format,
         direction,
@@ -182,7 +196,7 @@ fn run(id: &str, capture: bool, audio: &Audio) -> Result<()> {
         None,
     )?;
     let event = client.set_get_eventhandle()?;
-    let mut bytes = vec![0; client.get_buffer_size()? as usize * 4];
+    let mut bytes = vec![0; client.get_buffer_size()? as usize * 8];
     let input = if capture {
         Some(client.get_audiocaptureclient()?)
     } else {
@@ -194,7 +208,7 @@ fn run(id: &str, capture: bool, audio: &Audio) -> Result<()> {
         Some(client.get_audiorenderclient()?)
     };
     let mut era = 0;
-    let mut block = [0.; 240];
+    let mut block = [0.; 480];
     let mut index = 0;
     let mut checked = std::time::Instant::now();
     client.start_stream()?;
@@ -229,7 +243,7 @@ fn run(id: &str, capture: bool, audio: &Audio) -> Result<()> {
                         f32::from_le_bytes(chunk.try_into()?)
                     };
                     index += 1;
-                    if index == block.len() {
+                    if index == 240 {
                         audio.enqueue(era, block);
                         index = 0;
                     }
@@ -237,11 +251,11 @@ fn run(id: &str, capture: bool, audio: &Audio) -> Result<()> {
             }
         }
         if let Some(output) = &output {
-            let size = client.get_available_space_in_frames()? as usize * 4;
+            let size = client.get_available_space_in_frames()? as usize * 8;
             if size == 0 {
                 continue;
             }
-            for chunk in bytes[..size].chunks_exact_mut(4) {
+            for chunk in bytes[..size].chunks_exact_mut(8) {
                 if era != audio.era.load(Ordering::Acquire) {
                     index = 0;
                 }
@@ -254,8 +268,9 @@ fn run(id: &str, capture: bool, audio: &Audio) -> Result<()> {
                         continue;
                     }
                 }
-                chunk.copy_from_slice(&block[index].to_le_bytes());
-                index = (index + 1) % block.len();
+                chunk[..4].copy_from_slice(&block[index].to_le_bytes());
+                chunk[4..].copy_from_slice(&block[index + 1].to_le_bytes());
+                index = (index + 2) % block.len();
             }
             output.write_to_device(&bytes[..size], None)?;
         }
@@ -263,4 +278,5 @@ fn run(id: &str, capture: bool, audio: &Audio) -> Result<()> {
     client.stop_stream()?;
     Ok(())
 }
+pub mod protection;
 pub mod video;

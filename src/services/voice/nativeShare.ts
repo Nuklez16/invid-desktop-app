@@ -48,6 +48,12 @@ export class NativeShare {
     if (previous) await invoke("capture_stop", { url: previous.url });
   }
 
+  private readonly surfaces = new Set<() => void>();
+
+  restore(): void {
+    for (const refresh of this.surfaces) refresh();
+  }
+
   attach(user: number, element: HTMLVideoElement): () => void {
     let last = "";
     const show = (rect: number[] | null) => {
@@ -64,6 +70,18 @@ export class NativeShare {
         ? [left, top, width, height - caption].map((n) => Math.round(n * devicePixelRatio))
         : null);
     };
+    const refresh = () => {
+      last = "";
+      update();
+    };
+    this.surfaces.add(refresh);
+    let density: MediaQueryList;
+    const watchDensity = () => {
+      density = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+      density.addEventListener("change", watchDensity, { once: true });
+      update();
+    };
+    watchDensity();
     const resize = new ResizeObserver(update);
     resize.observe(element);
     const changes = new MutationObserver(update);
@@ -73,6 +91,8 @@ export class NativeShare {
     window.addEventListener("resize", update);
     window.addEventListener("scroll", update, true);
     return () => {
+      this.surfaces.delete(refresh);
+      density.removeEventListener("change", watchDensity);
       resize.disconnect();
       changes.disconnect();
       document.removeEventListener("visibilitychange", update);

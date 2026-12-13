@@ -2,6 +2,7 @@
 // sealed with AES-256-GCM under a non-extractable CryptoKey kept in the same database, so raw keys
 // never sit in storage as plain bytes. The slot name is the AAD, so records cannot be swapped.
 import { b64, fromUtf8, unb64, utf8 } from './codec.ts';
+import { nativeKeys, protectedDevice } from './nativeDevice.ts';
 import { createDevice, sameDeviceKeys, verifyBundle } from './device.ts';
 import { aesDecrypt, aesEncrypt, randomBytes } from './primitives.ts';
 import type { Bytes, Device, DeviceBundle, Scope } from './types.ts';
@@ -174,8 +175,17 @@ export class E2eeStore {
   }
 
   async loadDevice(server: string): Promise<Device | null> {
-    const d = await this.read<StoredDevice>('devices', server);
+    const d = await this.read<StoredDevice | {bundle: DeviceBundle; credential: string}>('devices', server);
     if (!d) return null;
+    if ('credential' in d) {
+      if (!nativeKeys || !verifyBundle(d.bundle)) throw new Error('Protected identity unavailable.');
+      return d;
+    }
+    if (nativeKeys) {
+      const device = await protectedDevice(d.bundle.userId, d);
+      await this.saveDevice(server, device);
+      return device;
+    }
     return {
       bundle: d.bundle,
       secrets: { x25519: unb64(d.secrets.x25519, 32), mlkem: unb64(d.secrets.mlkem, 2400), ed25519: unb64(d.secrets.ed25519, 32) },
@@ -183,6 +193,7 @@ export class E2eeStore {
   }
 
   async saveDevice(server: string, device: Device): Promise<void> {
+    if (!device.secrets) return this.write('devices', server, device);
     const { x25519, mlkem, ed25519 } = device.secrets;
     await this.write('devices', server, {
       bundle: device.bundle,
@@ -200,14 +211,14 @@ export class E2eeStore {
     const account = accountKeyOf(server, userId);
     const existing = await this.loadDevice(account);
     if (existing && existing.bundle.userId === userId) return existing;
-    const legacy = await this.loadDevice(server).catch(() => null);
+    const legacy = await this.loadDevice(server);
     if (legacy && legacy.bundle.userId === userId) {
       await this.saveDevice(account, legacy);
       await this.migrateEpochs(server, account);
       await this.backend.delete('devices', server);
       return legacy;
     }
-    const device = createDevice(userId);
+    const device = nativeKeys ? await protectedDevice(userId) : createDevice(userId);
     await this.saveDevice(account, device);
     return device;
   }

@@ -34,6 +34,8 @@ struct Config {
     push_muted: bool,
     transmit: String,
     sensitivity: i16,
+    #[serde(default)]
+    auto_sensitivity: bool,
     voice_release_ms: u16,
     ptt_release_ms: u16,
     noise_suppression: bool,
@@ -68,6 +70,10 @@ struct State {
     audio: Option<Audio>,
     config: Option<Config>,
     serial: u64,
+    retries: [u8; 2],
+    retry_at: [Option<Instant>; 2],
+    processing_us: u128,
+    uplink: (u64, u64),
     downlink: (u64, u64),
 }
 
@@ -83,6 +89,8 @@ impl State {
         self.room = None;
         self.audio = None;
         self.generation.clear();
+        self.retries = [0; 2];
+        self.retry_at = [None; 2];
         self.serial = self.serial.wrapping_add(1);
     }
     fn request(&self, tx: &mpsc::Sender<String>, mut data: Value) -> Result<()> {
@@ -110,7 +118,13 @@ impl State {
             "local.config" if local => {
                 let config: Config = serde_json::from_value(frame)?;
                 if let Some(old) = &self.config {
+                    if old.muted && !config.muted {
+                        self.retries[1] = 0;
+                        self.retry_at[1] = None;
+                    }
                     if old.input_id != config.input_id || old.output_id != config.output_id {
+                        self.retries = [0; 2];
+                        self.retry_at = [None; 2];
                         self.serial = self.serial.wrapping_add(1);
                         #[cfg(windows)]
                         if let Some(audio) = self.audio.as_mut() {
@@ -133,7 +147,7 @@ impl State {
                     && frame["channelId"] == self.channel
                     && self.room.is_none() =>
             {
-                let secret = serde_json::from_value(frame["secret"].take())?;
+                let secret = crate::identity::signing_seed(&frame)?;
                 let roster = serde_json::from_value(frame["roster"].take())?;
                 let mut room = Room::new(
                     crate::groups::Scope::Voice,
@@ -173,7 +187,15 @@ impl State {
                 )?;
             }
             "voice.grant" if !local => {
-                if frame["epoch"] != 1 || frame["room"] != self.generation {
+                if frame["epoch"] == 1 && frame["room"] != self.generation {
+                    return Ok(());
+                }
+                if frame["epoch"] != 1 {
+                    if let Some(expired) = frame["expired"].as_str()
+                        && expired != self.generation
+                    {
+                        return Ok(());
+                    }
                     self.clear();
                     return Ok(());
                 }
@@ -241,6 +263,7 @@ impl State {
             Settings {
                 mode,
                 db: config.sensitivity,
+                automatic: config.auto_sensitivity,
                 release_ms: config.voice_release_ms,
                 push_release_ms: config.ptt_release_ms,
             },
@@ -290,7 +313,13 @@ impl State {
                     joined && !config.deafened,
                 ),
             ] {
-                if enable && slot.is_none() {
+                let index = input as usize;
+                if enable
+                    && slot.is_none()
+                    && self.retries[index] <= 3
+                    && self.retry_at[index].is_none_or(|t| Instant::now() >= t)
+                {
+                    self.retry_at[index] = None;
                     let notify = queue.clone();
                     match invid_devices::Stream::start(id.clone(), input, move |_| {
                         let _ = notify.try_send(Input::Failed(input, serial));
@@ -340,7 +369,7 @@ impl State {
                 }
             }
         }
-        audio.shares.expire(&|mut event| {
+        audio.shares.expire(&audio.mixer, &|mut event| {
             event["channelId"] = json!(self.channel);
             emit(event)
         });
@@ -354,7 +383,13 @@ impl State {
         let _pcm=audio.mixer.render(Instant::now(),config.output_volume,|sender,speaking|{
             emit(json!({"event":"native.speech","user":room.peers[&sender],"speaking":speaking,"channelId":self.channel}));
         });
-        if audio.mic.render(_pcm).is_err() {
+        if audio
+            .mic
+            .render(std::array::from_fn(|i| {
+                (_pcm[2 * i] + _pcm[2 * i + 1]) * 0.5
+            }))
+            .is_err()
+        {
             #[cfg(windows)]
             if let Some(input) = &audio.input {
                 input.authorise(false);
@@ -401,8 +436,18 @@ pub async fn run(
                         command = rx.recv() => {
                             state.command(command.ok_or("session ended")?, &queue, &control, &emit)?;
                         }
-                        _ = stats.tick(), if state.secured() => state.stats(&connection, &emit),
-                        _ = timer.tick(), if state.secured() => state.tick(&connection, &emit)?,
+                        _ = stats.tick(), if state.secured() => {
+                            state.stats(&connection, &emit);
+                            state.processing_us=0;
+                            if state.retry_at.iter().flatten().any(|t|Instant::now()>=*t){
+                                state.configure(&queue)?;
+                            }
+                        },
+                        _ = timer.tick(), if state.secured() => {
+                            let start=Instant::now();
+                            state.tick(&connection,&emit)?;
+                            state.processing_us=state.processing_us.max(start.elapsed().as_micros());
+                        },
                         Some(frame) = capture.recv() => {
                             if frame.channel == state.channel && state.secured()
                                 && let Some(audio) = state.audio.as_mut() {
@@ -450,8 +495,12 @@ impl State {
                     return Ok(());
                 }
                 if let Some(audio) = &mut self.audio {
+                    let attempts = &mut self.retries[input as usize];
+                    *attempts = attempts.saturating_add(1);
                     if input {
-                        if let Some(config) = &mut self.config {
+                        if *attempts > 3
+                            && let Some(config) = &mut self.config
+                        {
                             config.muted = true;
                         }
                         audio.mic.authorise(Permission::default())?;
@@ -465,7 +514,15 @@ impl State {
                             audio.output = None;
                         }
                     }
-                    emit(json!({"event":"native.failure","channelId":self.channel,"input":input}));
+                    if *attempts <= 3 {
+                        self.retry_at[input as usize] =
+                            Some(Instant::now() + Duration::from_millis(500 << (*attempts - 1)));
+                    }
+                    if *attempts > 3 {
+                        emit(
+                            json!({"event":"native.failure","channelId":self.channel,"input":input}),
+                        );
+                    }
                 }
                 return Ok(());
             }
@@ -477,19 +534,46 @@ impl State {
         Ok(())
     }
 
-    fn stats(&self, connection: &Connection, emit: &impl Fn(Value)) {
-        let Some(audio) = self.audio.as_ref() else {
+    fn stats(&mut self, connection: &Connection, emit: &impl Fn(Value)) {
+        let Some(audio) = self.audio.as_mut() else {
             return;
         };
         let totals = connection.stats();
-        emit(
-            json!({"event":"native.stats","channelId":self.channel,"counters":{
-                "bytesSent":totals.udp_tx.bytes,"bytesReceived":totals.udp_rx.bytes,
-                "packetsSent":totals.path.sent_packets,"lostSent":totals.path.lost_packets,
-                "packetsReceived":self.downlink.0,"lostReceived":self.downlink.1,
-                "voiceBitrate":if audio.mic.activity().open {audio.bitrate}else{0}
-            }}),
+        let current = (totals.path.sent_packets, totals.path.lost_packets);
+        let sent = current.0.saturating_sub(self.uplink.0);
+        let lost = current.1.saturating_sub(self.uplink.1);
+        self.uplink = current;
+        audio.shares.adapt(
+            sent,
+            lost,
+            connection.datagram_send_buffer_space() < 512 * 1024,
         );
+        if sent >= 20 {
+            audio
+                .mic
+                .loss((lost.saturating_mul(100) / sent).min(30) as i32);
+        }
+        #[cfg(windows)]
+        for (i, stream) in [audio.output.as_ref(), audio.input.as_ref()]
+            .into_iter()
+            .enumerate()
+        {
+            if stream.is_some_and(|s| s.stable()) {
+                self.retries[i] = 0;
+            }
+        }
+        let mut counters = json!({
+            "bytesSent":totals.udp_tx.bytes,"bytesReceived":totals.udp_rx.bytes,
+            "packetsSent":current.0,"lostSent":current.1,
+            "packetsReceived":self.downlink.0,"lostReceived":self.downlink.1,
+            "voiceBitrate":if audio.mic.activity().open {audio.bitrate}else{0}
+        });
+        if cfg!(debug_assertions) {
+            let (target, concealed) = audio.mixer.diagnostics();
+            counters["diagnostics"] = json!({"maxAudioTickUs":self.processing_us,"jitterTargetMs":target,
+                "concealmentRequests":concealed,"rttMs":totals.path.rtt.as_millis()});
+        }
+        emit(json!({"event":"native.stats","channelId":self.channel,"counters":counters}));
     }
 
     fn receive(&mut self, packet: &[u8], emit: &impl Fn(Value)) {

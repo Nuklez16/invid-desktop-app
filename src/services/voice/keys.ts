@@ -3,9 +3,9 @@
 // on first sight), and the epoch secrets of each channel's text and voice.
 // VoiceClient feeds it the server's events and asks it to seal and open text.
 
-import { ed25519 } from "@noble/curves/ed25519.js";
+import { signDevice } from "./e2ee/nativeDevice.ts";
 import {
-  b64, utf8, accountKeyOf,
+  utf8, accountKeyOf,
   createCommit,
   createShare,
   deriveAesKey,
@@ -193,15 +193,15 @@ export class KeyManager {
     return this.pinning;
   }
 
-  deviceProof(challenge: unknown): string {
+  async deviceProof(challenge: unknown): Promise<string> {
     if (!this.device || typeof challenge !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(challenge)) {
       throw new VoiceError("identity", "The server did not provide a valid device challenge.");
     }
     const data = utf8("invid-device-proof-v2\n" + JSON.stringify([this.device.bundle.deviceId, challenge]));
-    return b64(ed25519.sign(data, this.device.secrets.ed25519));
+    return signDevice(this.device, data);
   }
 
-  async approveRoster(roster: unknown): Promise<{ device: string; secret: number[] }> {
+  async approveRoster(roster: unknown): Promise<{ device: string; credential?: string }> {
     // A text roster can overtake the signed device list on the control
     // stream. Only wait for missing pins, never accept a mismatched key.
     const generation = this.generation;
@@ -226,7 +226,7 @@ export class KeyManager {
       const bundle = this.devices.get(member?.device);
       return bundle && bundle.userId === member.user && bundle.ed25519 === member.signingKey;
     })) throw new VoiceError("identity", "A voice device could not be verified.");
-    return { device: this.device.bundle.deviceId, secret: Array.from(this.device.secrets.ed25519) };
+    return { device: this.device.bundle.deviceId, credential: this.device.credential };
   }
 
   private async pinDevices(list: unknown): Promise<void> {

@@ -445,6 +445,7 @@ impl Encoder {
     pub fn start(
         fps: u32,
         bitrate: u32,
+        quality: Arc<std::sync::atomic::AtomicU32>,
         mut output: impl FnMut(Result<Frame>) -> bool + Send + 'static,
     ) -> Result<Self> {
         let (tx, rx) = sync_channel::<(Arc<Vec<u8>>, u32)>(1);
@@ -462,7 +463,11 @@ impl Encoder {
                     if encoder.as_ref().is_none_or(|(size, _, born)| {
                         *size != (w, h) || born.elapsed() >= Duration::from_secs(2)
                     }) {
-                        match Codec::new(true, w, h, fps, bitrate) {
+                        let percent = quality
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            .clamp(20, 100);
+                        let limit = bitrate.min(6_000_000) * percent / 100;
+                        match Codec::new(true, w, h, fps, limit) {
                             Ok(codec) => encoder = Some(((w, h), codec, Instant::now())),
                             Err(error) => {
                                 output(Err(error));

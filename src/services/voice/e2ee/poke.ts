@@ -2,6 +2,7 @@
 // Pokes). A fresh 32-byte secret is wrapped (hybrid, scope `poke`) for each of their devices; the
 // note is AES-GCM under a key derived from it, with the outside (who, to whom, device, time) as AAD.
 // Inside, an Ed25519 signature by the sender's device proves who wrote it, as with messages.
+import { signDevice } from './nativeDevice.ts';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { b64, concat, fromUtf8, unb64, utf8 } from './codec.ts';
 import { ED25519_PUB_BYTES, SIG_BYTES } from './device.ts';
@@ -56,7 +57,7 @@ export async function sealPoke(input: SealPokeInput): Promise<SealedPoke> {
   const outside = { from: device.bundle.userId, to, device: device.bundle.deviceId, sentAt };
   const secret = randomBytes(32);
   const wraps = await Promise.all(recipients.map((bundle) => wrapSecret(secret, bundle, context(to, outside.device))));
-  const sig = b64(ed25519.sign(sigInput(outside, text), device.secrets.ed25519));
+  const sig = await signDevice(device, sigInput(outside, text));
   const iv = randomBytes(IV_BYTES);
   const ct = await aesEncrypt(await noteKey(secret), iv, utf8(JSON.stringify({ text, sig })), aad(outside));
   secret.fill(0);

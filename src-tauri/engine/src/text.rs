@@ -15,7 +15,13 @@ impl Groups {
         let channel: String = serde_json::from_value(cmd["channelId"].take())?;
         let op: String = serde_json::from_value(cmd["op"].take())?;
         if op == "expire" {
-            self.0.remove(&channel);
+            if self
+                .0
+                .get(&channel)
+                .is_some_and(|room| cmd["generation"] == room.generation)
+            {
+                self.0.remove(&channel);
+            }
             return Ok(Value::Null);
         }
         let generation: String = serde_json::from_value(cmd["generation"].take())?;
@@ -25,7 +31,7 @@ impl Groups {
                 return Err("too many text groups".into());
             }
             let roster = serde_json::from_value(cmd["roster"].take())?;
-            let secret = serde_json::from_value(cmd["secret"].take())?;
+            let secret = crate::identity::signing_seed(&cmd)?;
             let mut room = Room::new(
                 Scope::Text,
                 cmd["server"].as_str().ok_or("missing server")?,

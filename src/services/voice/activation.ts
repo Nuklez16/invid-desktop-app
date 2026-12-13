@@ -3,7 +3,7 @@ import type { VoicePrefs } from "./prefs";
 export const SPEAKING_MS = 150;
 export const SPEECH_LEVEL = 0.01;
 
-export type ActivationConfig = Pick<VoicePrefs, "transmit" | "sensitivity" | "voiceReleaseMs" | "pttReleaseMs"> & {
+export type ActivationConfig = { autoSensitivity?: boolean } & Pick<VoicePrefs, "transmit" | "sensitivity" | "voiceReleaseMs" | "pttReleaseMs"> & {
   allowed: boolean;
   held: boolean;
 };
@@ -19,6 +19,9 @@ export class Activation {
   private released = Infinity;
   private config?: ActivationConfig;
   private threshold = 0;
+  private floor = 0;
+  private minimum = Infinity;
+  private windows = 0;
   private release = 0;
   private talkRelease = 0;
   private readonly visual: number;
@@ -39,7 +42,7 @@ export class Activation {
 
   configure(next: ActivationConfig): void {
     const old = this.config;
-    if (!next.allowed || old?.transmit !== next.transmit) {
+    if (!next.allowed || old?.transmit !== next.transmit || old?.autoSensitivity !== next.autoSensitivity) {
       this.reset();
       this.released = Infinity;
     } else if (old.allowed && old.held && !next.held) {
@@ -53,8 +56,10 @@ export class Activation {
   }
 
   private reset(): void {
+    this.floor = this.windows = 0;
+    this.minimum = Infinity;
     this.energy.fill(0);
-    this.total = this.gain = 0;
+    this.index = this.total = this.gain = 0;
     this.quiet = Infinity;
     this.open = this.high = this.speaking = false;
   }
@@ -83,8 +88,16 @@ export class Activation {
       this.total += square - this.energy[this.index];
       this.energy[this.index] = square;
       if (++this.index === this.energy.length) this.index = 0;
+      if (config.autoSensitivity && config.transmit === "voice" && this.index === 0) {
+        this.minimum = Math.min(this.minimum, this.total);
+        if (++this.windows * this.energy.length >= this.rate) {
+          this.floor = Math.min(this.minimum * 4, this.energy.length * 0.001);
+          this.minimum = Infinity;
+          this.windows = 0;
+        }
+      }
       // Half energy is approximately 3 dB below the opening level.
-      this.high = this.total > 0 && this.total >= this.threshold * (this.high ? 0.5 : 1);
+      this.high = this.total > 0 && this.total >= Math.max(this.threshold, this.floor) * (this.high ? 0.5 : 1);
       this.quiet = this.high ? 0 : this.quiet + 1;
       this.open = config.transmit !== "voice" || this.quiet < this.release;
       this.speaking = this.open && this.quiet < this.visual;

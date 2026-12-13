@@ -9,8 +9,17 @@ import { VoiceError } from "./types";
 export class NativeText {
   private chain = Promise.resolve();
   private readonly ready = new Map<string, string>();
-  private readonly pending = new Set<() => void>();
+  private readonly pending = new Set<(channel?: string) => void>();
   private device = "";
+  private closed = false;
+  private readonly generations = new Map<string, string>();
+
+  close(): void {
+    this.closed = true;
+    for (const wake of this.pending) wake();
+    this.ready.clear();
+    this.generations.clear();
+  }
 
   constructor(
     private readonly link: NativeConnection,
@@ -21,6 +30,7 @@ export class NativeText {
 
   handle(frame: Frame, apply: () => void, failed: () => void): void {
     this.chain = this.chain.then(async () => {
+      if (this.closed) return;
       const event = String(frame.event);
       if (event === "message" || event === "message.updated") {
         const message = frame.message as TextMessage;
@@ -40,13 +50,17 @@ export class NativeText {
       const generation = String(frame.generation);
       const context = { channelId, generation };
       if (event === "text.expired") {
+        if (this.generations.get(channelId) !== generation) return;
         this.ready.delete(channelId);
-        await this.link.text({ op: "expire", channelId });
+        this.generations.delete(channelId);
+        await this.link.text({ op: "expire", ...context });
       } else if (event === "text.ready") {
+        if (this.generations.get(channelId) !== generation) return;
         this.ready.set(channelId, generation);
-        for (const wake of this.pending) wake();
+        for (const wake of this.pending) wake(channelId);
       } else if (event === "text.roster") {
         this.ready.delete(channelId);
+        this.generations.set(channelId, generation);
         const identity = await this.keys.approveRoster(frame.roster);
         this.device = identity.device;
         const response = await this.link.text({ op: "roster", ...context, server: this.server, roster: frame.roster, ...identity });
@@ -57,22 +71,30 @@ export class NativeText {
         if (response.welcome) await this.request("text.welcome", { ...context, welcome: response.welcome });
         await this.request("text.confirm", { ...context, confirmation: response.confirmation });
       } else apply();
-    }).catch(failed);
+    }).catch((error) => {
+      // The next ordered roster supersedes replies to an expired exchange.
+      if (!(error instanceof VoiceError && error.code === "stale")) failed();
+    });
   }
 
   async seal(channelId: string, epoch: number, body: string): Promise<{ generation: string; mls: string }> {
     const response = await this.request("text.prepare", { channelId });
-    const generation = String(response.generation);
+    if (this.closed) throw new VoiceError("closed", "The connection has closed.");
+    let generation = String(response.generation);
     if (this.ready.get(channelId) !== generation) {
       await new Promise<void>((resolve, reject) => {
         const timer = window.setTimeout(() => {
           this.pending.delete(wake);
           reject(new VoiceError("timeout", "The channel's devices haven't confirmed encryption yet."));
-        }, 10_000);
-        const wake = () => {
-          if (this.ready.get(channelId) !== generation) return;
+        }, 55_000);
+        const wake = (channel?: string) => {
+          if (!this.closed && channel !== channelId) return;
+          const current = this.ready.get(channelId);
+          if (!this.closed && !current) return;
           this.pending.delete(wake);
           clearTimeout(timer);
+          if (this.closed || !current) return reject(new VoiceError("closed", "The connection has closed."));
+          generation = current;
           resolve();
         };
         this.pending.add(wake);

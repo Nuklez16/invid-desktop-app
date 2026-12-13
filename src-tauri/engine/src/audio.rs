@@ -18,6 +18,7 @@ pub enum Mode {
 pub struct Settings {
     pub mode: Mode,
     pub db: i16,
+    pub automatic: bool,
     pub release_ms: u16,
     pub push_release_ms: u16,
 }
@@ -26,6 +27,7 @@ impl Default for Settings {
         Self {
             mode: Mode::Activation,
             db: -45,
+            automatic: false,
             release_ms: 225,
             push_release_ms: 200,
         }
@@ -40,6 +42,9 @@ pub struct Activity {
 pub struct Gate {
     settings: Settings,
     threshold: f64,
+    floor: f64,
+    minimum: f64,
+    windows: usize,
     allowed: bool,
     pressed: bool,
     remaining: usize,
@@ -56,6 +61,9 @@ impl Default for Gate {
         let mut gate = Self {
             settings: Settings::default(),
             threshold: 0.,
+            floor: 0.,
+            minimum: f64::INFINITY,
+            windows: 0,
             allowed: false,
             pressed: false,
             remaining: 0,
@@ -72,7 +80,7 @@ impl Default for Gate {
 }
 impl Gate {
     pub fn configure(&mut self, settings: Settings) {
-        if self.settings.mode != settings.mode {
+        if self.settings.mode != settings.mode || self.settings.automatic != settings.automatic {
             self.reset();
         }
         self.settings = settings;
@@ -86,6 +94,10 @@ impl Gate {
     fn reset(&mut self) {
         self.remaining = 0;
         self.squares.fill(0.);
+        self.floor = 0.;
+        self.minimum = f64::INFINITY;
+        self.windows = 0;
+        self.cursor = 0;
         self.sum = 0.;
         self.quiet = usize::MAX;
         self.gain = 0.;
@@ -133,11 +145,18 @@ impl Gate {
             self.sum += sq - self.squares[self.cursor];
             self.squares[self.cursor] = sq;
             self.cursor = (self.cursor + 1) % WINDOW;
-            let threshold = if self.quiet == 0 {
-                self.threshold * 0.5
-            } else {
-                self.threshold
-            };
+            // A one-second minimum rejects brief peaks in the noise estimate.
+            // Limit adaptation to -30 dBFS and retain the user's minimum.
+            if self.settings.automatic && mode == Mode::Activation && self.cursor == 0 {
+                self.minimum = self.minimum.min(self.sum);
+                self.windows += 1;
+                if self.windows * WINDOW >= RATE as usize {
+                    self.floor = (4. * self.minimum).min(0.001 * WINDOW as f64);
+                    self.minimum = f64::INFINITY;
+                    self.windows = 0;
+                }
+            }
+            let threshold = self.threshold.max(self.floor) * if self.quiet == 0 { 0.5 } else { 1. };
             self.quiet = if self.sum >= threshold {
                 0
             } else {
@@ -208,6 +227,11 @@ impl VoiceEncoder {
     pub fn reset(&mut self) -> opus::Result<()> {
         self.encoder.reset_state()
     }
+    pub fn loss(&mut self, percent: i32) {
+        if matches!(self.size, FrameSize::Ten) {
+            let _ = self.encoder.set_packet_loss_perc(percent.clamp(5, 30));
+        }
+    }
     pub fn bitrate(&mut self, bitrate: u32) -> opus::Result<()> {
         self.encoder
             .set_bitrate(Bitrate::Bits(bitrate.clamp(16000, 128000) as i32))
@@ -225,7 +249,10 @@ impl VoiceEncoder {
 pub struct Playout {
     decoder: Decoder,
     size: FrameSize,
-    queued: BTreeMap<u64, Vec<u8>>,
+    queued: BTreeMap<u64, (u32, Vec<u8>)>,
+    channels: usize,
+    pub played: Option<(u32, Instant)>,
+    pub concealed: u64,
     next: Option<u64>,
     start: Option<Instant>,
     last: Option<(u64, Instant, u32)>,
@@ -233,9 +260,19 @@ pub struct Playout {
     missing: usize,
 }
 impl Playout {
-    pub fn new(size: FrameSize) -> opus::Result<Self> {
+    pub fn new(size: FrameSize, stereo: bool) -> opus::Result<Self> {
         Ok(Self {
-            decoder: Decoder::new(RATE, Channels::Mono)?,
+            decoder: Decoder::new(
+                RATE,
+                if stereo {
+                    Channels::Stereo
+                } else {
+                    Channels::Mono
+                },
+            )?,
+            channels: if stereo { 2 } else { 1 },
+            played: None,
+            concealed: 0,
             size,
             queued: BTreeMap::new(),
             next: None,
@@ -248,7 +285,7 @@ impl Playout {
     pub fn target(&self) -> Duration {
         Duration::from_secs_f64((0.025 + 4. * self.jitter).clamp(0.02, 0.12))
     }
-    pub fn push(&mut self, seq: u64, timestamp: u32, packet: &[u8], now: Instant) {
+    pub fn push(&mut self, seq: u64, timestamp: u32, packet: Vec<u8>, now: Instant) {
         if packet.is_empty() || packet.len() > 1120 {
             return;
         }
@@ -281,14 +318,14 @@ impl Playout {
         if self.start.is_none() {
             self.start = Some(now + self.target());
         }
-        self.queued.insert(seq, packet.to_vec());
+        self.queued.insert(seq, (timestamp, packet));
         while self.queued.len() > 32 {
             self.queued.pop_first();
         }
     }
     pub fn pull(&mut self, now: Instant, out: &mut [f32]) -> opus::Result<usize> {
         out.fill(0.);
-        if out.len() != self.size.samples() || self.start.is_none_or(|t| now < t) {
+        if out.len() != self.size.samples() * self.channels || self.start.is_none_or(|t| now < t) {
             return Ok(0);
         }
         let target = (self.target().as_millis() / self.size.duration().as_millis()) as usize;
@@ -300,11 +337,13 @@ impl Playout {
             return Ok(0);
         };
         self.next = seq.checked_add(1);
-        if let Some(packet) = self.queued.remove(&seq) {
+        if let Some((stamp, packet)) = self.queued.remove(&seq) {
+            self.played = Some((stamp, now));
             self.missing = 0;
             return self.decoder.decode_float(&packet, out, false);
         }
         self.missing += 1;
+        self.concealed += 1;
         if self.missing > 6 {
             self.next = None;
             self.start = self.queued.first_key_value().map(|_| now + self.target());
@@ -312,7 +351,7 @@ impl Playout {
             self.decoder.reset_state()?;
             return Ok(0);
         }
-        if let Some(next) = self.next.and_then(|n| self.queued.get(&n)) {
+        if let Some((_, next)) = self.next.and_then(|n| self.queued.get(&n)) {
             return self.decoder.decode_float(next, out, true);
         }
         self.decoder.decode_float(&[], out, false)

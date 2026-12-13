@@ -282,6 +282,7 @@ where
 }
 
 struct OpenTunnel {
+    peer: std::net::SocketAddr,
     task: JoinHandle<()>,
     target: Arc<Target>,
     fingerprint: Fingerprint,
@@ -309,8 +310,8 @@ impl Tunnels {
         // traffic is sent and to give a clear reason when it is refused.
         let probe = target.connect().await;
         let seen = *target.checker.seen.lock().unwrap();
-        let seen = match (probe, seen) {
-            (Ok(_), Some(seen)) => seen,
+        let (seen, peer) = match (probe, seen) {
+            (Ok(stream), Some(seen)) => (seen, stream.get_ref().0.peer_addr().map_err(|e| unreachable(e.to_string()))?),
             (Err(_), Some(seen)) if pin.is_some() && pin != Some(seen.fingerprint) => {
                 return Err(Failure::Changed { fingerprint: format_fingerprint(&seen.fingerprint) });
             }
@@ -331,6 +332,7 @@ impl Tunnels {
         let target = Arc::new(target);
         let task = tokio::spawn(forward(accept, target.clone()));
         self.open.lock().unwrap().insert(local, OpenTunnel {
+            peer,
             task,
             target,
             fingerprint: seen.fingerprint,
@@ -350,7 +352,7 @@ impl Tunnels {
         let verifier = Target::new(&target.host, target.port, Some(fingerprint))?.checker;
         tunnel.native = Some(crate::native_session::Session::start(
             target.host.clone(),
-            target.port,
+            tunnel.peer,
             verifier,
             ticket,
             events,

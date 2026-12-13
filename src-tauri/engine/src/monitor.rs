@@ -21,6 +21,8 @@ pub struct Options {
     auto_gain_control: bool,
     noise_suppression: bool,
     sensitivity: i16,
+    #[serde(default)]
+    auto_sensitivity: bool,
     voice_release_ms: u16,
     ptt_release_ms: u16,
     transmit: String,
@@ -60,6 +62,7 @@ pub fn run(
             gate.configure(Settings {
                 mode,
                 db: options.sensitivity,
+                automatic: options.auto_sensitivity,
                 release_ms: options.voice_release_ms,
                 push_release_ms: options.ptt_release_ms,
             });
@@ -105,7 +108,7 @@ pub fn run(
                     if let Some(filter) = &mut duplex {
                         filter.render(audio)?
                     }
-                    output.write(audio);
+                    output.write(std::array::from_fn(|i| audio[i / 2]));
                 }
                 report += 1;
                 if report == 4 {

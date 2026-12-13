@@ -128,6 +128,9 @@ impl Microphone {
         Ok(true)
     }
 
+    pub fn loss(&mut self, percent: i32) {
+        self.encoder.loss(percent)
+    }
     pub fn capturing(&self) -> bool {
         self.capturing
     }
@@ -205,7 +208,7 @@ struct Incoming {
     audio: Playout,
     volume: f32,
     meter: Option<Gate>,
-    second: Option<Block>,
+    second: Option<[f32; 480]>,
     speaking: bool,
 }
 
@@ -232,7 +235,10 @@ impl Mixer {
                     (peer, kind),
                     Incoming {
                         receiver: Receiver::new(group, device, peer, kind)?,
-                        audio: Playout::new(if kind == 2 { FrameSize::Ten } else { size })?,
+                        audio: Playout::new(
+                            if kind == 2 { FrameSize::Ten } else { size },
+                            kind == 2,
+                        )?,
                         volume: 1.,
                         meter,
                         second: None,
@@ -265,17 +271,31 @@ impl Mixer {
         if let Some(frame) = stream.receiver.receive(packet, now)? {
             stream
                 .audio
-                .push(frame.sequence, frame.timestamp, &frame.payload, now);
+                .push(frame.sequence, frame.timestamp, frame.payload, now);
         }
         Ok(())
+    }
+    pub fn timing(&self, peer: u64) -> Option<(u32, Instant)> {
+        self.streams.get(&(peer, 2))?.audio.played
+    }
+    pub fn diagnostics(&self) -> (u128, u64) {
+        self.streams
+            .values()
+            .filter(|s| s.audio.played.is_some())
+            .fold((0, 0), |(delay, lost), s| {
+                (
+                    delay.max(s.audio.target().as_millis()),
+                    lost + s.audio.concealed,
+                )
+            })
     }
     pub fn render(
         &mut self,
         now: Instant,
         gain: f32,
         mut activity: impl FnMut(u64, bool),
-    ) -> Block {
-        let mut out = [0.; 240];
+    ) -> [f32; 480] {
+        let mut out = [0.; 480];
         let active = self.active.strong_count() > 0;
         for (&(peer, kind), stream) in &mut self.streams {
             if !active {
@@ -285,22 +305,26 @@ impl Mixer {
                 }
                 continue;
             }
-            let mut block = stream.second.take().unwrap_or_else(|| {
-                let mut pcm = [0.; 480];
+            let block = stream.second.take().unwrap_or_else(|| {
+                let mut pcm = [0.; 960];
+                let channels = if kind == 2 { 2 } else { 1 };
                 let len = if kind == 2 { 480 } else { self.size.samples() };
-                if stream.audio.pull(now, &mut pcm[..len]).ok() != Some(len) {
+                if stream.audio.pull(now, &mut pcm[..len * channels]).ok() != Some(len) {
                     pcm.fill(0.)
                 }
                 if len == 480 {
-                    stream.second = Some(pcm[240..].try_into().unwrap())
+                    stream.second = Some(std::array::from_fn(|i| {
+                        pcm[240 * channels + i * channels / 2]
+                    }))
                 }
-                pcm[..240].try_into().unwrap()
+                std::array::from_fn(|i| pcm[i * channels / 2])
             });
             for (out, sample) in out.iter_mut().zip(block) {
                 *out += sample * stream.volume
             }
             if let Some(meter) = &mut stream.meter {
-                meter.process(&mut block);
+                let mut mono: [f32; 240] = std::array::from_fn(|i| block[i * 2]);
+                meter.process(&mut mono);
                 if stream.speaking != meter.activity.speaking {
                     stream.speaking = meter.activity.speaking;
                     activity(peer, stream.speaking);

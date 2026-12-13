@@ -2,6 +2,7 @@
 // ciphertext to channel, epoch, author and device; the inner Ed25519 signature proves which
 // device wrote it (any member holds key(text), so the AAD alone does not authenticate the author).
 // Plaintext v1 has no mentions; v2 (community.md section 4) adds `mentions` inside the signature.
+import { signDevice } from './nativeDevice.ts';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { assertEpoch, b64, fromUtf8, msgAad, msgSigInput, unb64, utf8 } from './codec.ts';
 import { ED25519_PUB_BYTES, SIG_BYTES } from './device.ts';
@@ -106,7 +107,7 @@ export async function sealMessage(input: SealMessageInput): Promise<{ sealed: Se
   if (!Number.isSafeInteger(sentAt)) throw new Error('invalid sentAt');
   const mentions = input.mentions === undefined ? undefined : checkMentions(input.mentions);
   const sigInput = await msgSigInput(channelId, epoch, authorUserId, uid, body, attachments, sentAt, mentions);
-  const sig = b64(ed25519.sign(sigInput, device.secrets.ed25519));
+  const sig = await signDevice(device, sigInput);
   const plaintext = utf8(JSON.stringify(
     mentions ? { v: 2, uid, body, sentAt, attachments, mentions, sig } : { v: 1, uid, body, sentAt, attachments, sig },
   ));

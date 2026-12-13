@@ -17,3 +17,11 @@ A native LiveKit client would keep a second transport during the migration and w
 ## Consequences
 
 Protocol 2 supersedes the media portions of ADRs 0005 and 0007 for protocol 2. Keep certificate pinning, signed passes, user settings and independent unread and voice tray indicators. Do not reuse a key and counter on restart. Refuse incompatible peers before publication. Back up data and device state before cutover. Roll back both binaries and matching snapshots together, retaining newer encrypted data separately.
+
+## Recovery and device ownership
+
+Use the successful pinned TLS probe address for QUIC, including IPv6. Rotate online groups every 30 minutes for voice and 60 minutes for text. Stalled exchanges get one fresh roster before the server removes stalled sessions. Disagreement after a retry closes the affected sessions. A replacement group always needs fresh confirmations.
+
+The main window requests domain-specific signatures and hybrid wrap derivation from Rust. Protect the device credential using the current Windows profile and the device ID. A legacy record is replaced only after the protected credential reproduces its signed public bundle. Keep an original-profile backup before migration. An older client cannot read the new credential. A compromised main window can still request operations and read displayed history.
+
+Use 48 kHz shared-audio timestamps and 90 kHz video timestamps from the same capture clock. Bound each video reorder queue to six frames and 120 ms of waiting. Use a short video-only delay when there is no current audio clock. Reduce encoding bitrate at keyframes under uplink pressure, reserve queue space for speech and update 10 ms Opus loss estimates from QUIC. These are initial tuning values pending Windows measurements. Verify under load, during device removal and tray operation, and across monitors with different scaling.

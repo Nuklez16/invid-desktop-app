@@ -49,7 +49,7 @@ In this repository the work is split by role:
 - **The connection client** sends and receives the `device.*` and `e2ee.*` operations and decrypts attachments into `blob:` URLs.
 - **The native engine** verifies membership against pinned device credentials. It binds each media key to a sender, media kind and MLS epoch. New text records bind the MLS bytes to the signed archive through authenticated data.
 
-Device private keys and epoch secrets are kept in IndexedDB, encrypted with AES-256-GCM under a non-extractable WebCrypto key. The server sees ciphertext, public device keys and wrapped keys. It also sees metadata: who is on the server, who sent a message and when, which channel it went to, sizes, reactions and typing. Text keys rotate on ban, kick, device removal and daily. Voice keys rotate whenever the people in a channel change and exist only in memory.
+On Windows, Rust generates and uses device private keys. IndexedDB holds a current-user DPAPI credential, pins and archive epoch secrets under the existing non-extractable WebCrypto AES-GCM key. The first load imports a legacy identity and verifies its public keys and deterministic bundle signature before replacing the encrypted record. A different Windows profile cannot silently replace a protected identity. The WebView still handles archive plaintext and derived wrapping keys. The server sees ciphertext, public device keys and wrapped keys. It also sees metadata: who is on the server, who sent a message and when, which channel it went to, sizes, reactions and typing. Text keys rotate on ban, kick, device removal and daily. Live voice and text groups rotate with membership and after 30 and 60 minutes respectively. Voice keys exist only in memory.
 
 ### Transport security
 

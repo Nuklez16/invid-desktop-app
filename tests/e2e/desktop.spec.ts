@@ -670,7 +670,7 @@ test("Settings opens from the account menu, with tabs the arrow keys move betwee
   const dialog = page.getByRole("dialog", { name: "Settings" });
   await openSettings(page);
   await expect(dialog).toBeVisible();
-  // The test browser has WebRTC, so every tab is offered (the icon ligatures lead each label).
+  // The browser preview offers all settings tabs (the icon ligatures lead each label).
   const tabs = dialog.getByRole("tablist", { name: "Settings sections" }).getByRole("tab");
   await expect(tabs).toHaveText([/Messages$/, /Voice audio$/, /Voice sounds$/, /Hotkeys$/, /Away$/, /Notifications$/, /Security$/]);
   const first = tabs.first();

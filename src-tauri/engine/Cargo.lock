@@ -1032,7 +1032,9 @@ dependencies = [
  "crossbeam-queue",
  "wasapi",
  "windows",
+ "windows-sys 0.61.2",
  "yuv",
+ "zeroize",
 ]
 
 [[package]]
@@ -1041,7 +1043,11 @@ version = "0.1.0"
 dependencies = [
  "aec3",
  "base64",
+ "ed25519-dalek",
+ "getrandom 0.4.4",
+ "hkdf",
  "invid-devices",
+ "libcrux-ml-kem",
  "nnnoiseless",
  "openmls",
  "openmls_basic_credential",
@@ -1052,7 +1058,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sframe",
+ "sha2",
  "tokio",
+ "x25519-dalek",
  "zeroize",
 ]
 

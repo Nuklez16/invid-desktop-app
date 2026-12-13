@@ -22,6 +22,7 @@ export interface VoicePrefs {
   transmit: TransmitMode;
   /** Voice activation opens the microphone above this level, in dBFS. */
   sensitivity: number;
+  autoSensitivity: boolean;
   voiceReleaseMs: number;
   /** How long the microphone stays open after the push-to-talk key is let go. */
   pttReleaseMs: number;
@@ -75,6 +76,7 @@ export const DEFAULT_VOICE_PREFS: VoicePrefs = {
   autoGainControl: true,
   transmit: "voice",
   sensitivity: -45,
+  autoSensitivity: false,
   voiceReleaseMs: 225,
   pttReleaseMs: 200,
   outputVolume: 1,

@@ -1,5 +1,6 @@
 // Commits: a signed set of wraps that starts an epoch (or shares an existing one). The signature
 // covers a hash of every wrap, so the server cannot swap, add or drop wraps unnoticed.
+import { signDevice } from './nativeDevice.ts';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { assertEpoch, b64, commitSigInput, compareIds, concat, unb64 } from './codec.ts';
 import { ED25519_PUB_BYTES, SIG_BYTES } from './device.ts';
@@ -52,7 +53,7 @@ export async function createCommit(input: CreateCommitInput): Promise<Commit> {
   const wraps = await Promise.all(recipients.map((r) => wrapSecret(secret, r, ctx)));
   const pairs = await commitPairs(wraps);
   const msg = commitSigInput(scope, channelId, epoch, ctx.senderDeviceId, createdAt, pairs);
-  const sig = b64(ed25519.sign(msg, sender.secrets.ed25519));
+  const sig = await signDevice(sender, msg);
   return { scope, channelId, epoch, sender: ctx.senderDeviceId, createdAt, pairs, wraps, sig };
 }
 

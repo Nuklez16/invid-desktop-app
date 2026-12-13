@@ -19,6 +19,8 @@ export interface MediaCounters {
   lostReceived: number;
   /** The most the microphone encoder may use, in bits a second; 0 while it is closed. */
   voiceBitrate: number;
+  /** Debug builds only. Local to the native session, excluded from stats.report. */
+  diagnostics?: { maxAudioTickUs: number; jitterTargetMs: number; concealmentRequests: number; rttMs: number };
 }
 
 export type MediaStatus = "off" | "connecting" | "on" | "reconnecting" | "failed";
@@ -121,7 +123,8 @@ export class Media {
     if (frame.channelId !== this.native.channelId) return;
     if (frame.event === "native.secured") {
       this.events.secured(frame.active === true);
-      if (!frame.active) {
+      if (frame.active) this.native.share.restore();
+      else {
         this.screens.clear();
         this.events.shares([]);
       }
@@ -141,10 +144,10 @@ export class Media {
   private configure(): void {
     this.test?.configure(this.prefs, this.pttHeld, !this.pushMuted);
     if (this.native) {
-      const { inputId, outputId, transmit, sensitivity, voiceReleaseMs, pttReleaseMs, noiseSuppression, echoCancellation, autoGainControl, outputVolume, userVolume, mutedUsers } = this.prefs;
+      const { inputId, outputId, transmit, sensitivity, autoSensitivity, voiceReleaseMs, pttReleaseMs, noiseSuppression, echoCancellation, autoGainControl, outputVolume, userVolume, mutedUsers } = this.prefs;
       this.native.link.configure({ op: "local.config", ...this.screens.soundSettings(), channelId: this.native.channelId,
         muted: this.muted || !!this.test, deafened: this.deafened, mayTalk: this.mayTalk,
-        held: this.pttHeld, pushMuted: this.pushMuted, transmit, sensitivity,
+        held: this.pttHeld, pushMuted: this.pushMuted, transmit, sensitivity, autoSensitivity,
         voiceReleaseMs, pttReleaseMs, noiseSuppression, echoCancellation, autoGainControl, outputVolume, userVolume, mutedUsers }, inputId, outputId);
       if (this.muted || this.deafened || !this.mayTalk || this.test || this.pushMuted) this.local(false);
       return;

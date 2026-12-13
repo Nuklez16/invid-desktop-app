@@ -120,8 +120,9 @@ export class VoiceClient {
   private readonly stats: StatsReporter;
   private readonly hotkeys: HotkeyActions;
   private readonly events: EventHost;
-  /** What to reconnect to. Kept while connected, reconnecting, and after giving up for "Try again". */
   private nativeText?: NativeText;
+  private voiceGeneration?: string;
+  /** What to reconnect to, retained for "Try again". */
   private target?: { bookmark: Bookmark; password?: string };
   /** Counts and times the attempts while reconnecting. */
   private readonly retries: Retries;
@@ -164,12 +165,13 @@ export class VoiceClient {
           });
         } else if (native && frame.event === "voice.roster") {
           const { roster, generation, channelId } = frame;
+          this.voiceGeneration = String(generation);
           void this.keys.approveRoster(roster).then((identity) => {
-            if (this.connection.native === native) native.local({
+            if (this.connection.native === native && generation === this.voiceGeneration) native.local({
               op: "local.roster", server: this.target?.bookmark.serverId, channelId, generation, roster, ...identity,
             });
           }).catch(() => {
-            if (this.connection.native !== native) return;
+            if (this.connection.native !== native || generation !== this.voiceGeneration) return;
             void this.leave();
             this.onNotice("Voice unavailable", "A voice device could not be verified.");
           });
@@ -409,7 +411,8 @@ export class VoiceClient {
     await this.keys.setDevices(hello.devices);
     attempt.check();
     this.set({ myDevices: this.keys.ownDevices(), history: this.keys.setHistory(hello.history ?? null) });
-    const proof = link ? this.keys.deviceProof(hello.challenge) : undefined;
+    const proof = link ? await this.keys.deviceProof(hello.challenge) : undefined;
+    attempt.check();
     await this.connection.request("device.register", { bundle, proof }).catch((failure) => {
       if (link) throw failure;
       if (attempt.live) this.onNotice("Encryption isn't ready", failure instanceof Error ? failure.message : "This device could not be registered with the server.");
@@ -485,6 +488,8 @@ export class VoiceClient {
    * held in memory and the decrypted attachments.
    */
   private teardown(forget: boolean): void {
+    this.voiceGeneration = undefined;
+    this.nativeText?.close();
     this.nativeText = undefined;
     this.connection.close();
     this.stats.stop();

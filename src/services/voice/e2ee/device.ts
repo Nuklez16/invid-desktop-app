@@ -4,7 +4,7 @@ import { ed25519, x25519 } from '@noble/curves/ed25519.js';
 import { ml_kem768 } from '@noble/post-quantum/ml-kem.js';
 import { b64, compareIds, concat, deviceSigInput, unb64 } from './codec.ts';
 import { randomBytes, sha384 } from './primitives.ts';
-import type { Device, DeviceBundle } from './types.ts';
+import type { Device, DeviceBundle, DeviceSecrets } from './types.ts';
 
 export const DEVICE_ID_BYTES = 16;
 export const X25519_PUB_BYTES = 32;
@@ -14,7 +14,7 @@ export const ED25519_PUB_BYTES = 32;
 export const SIG_BYTES = 64;
 
 /** userId 0 is the server's history device (docs/e2ee.md, "History for newcomers"). */
-export function createDevice(userId: number, createdAt = Date.now()): Device {
+export function createDevice(userId: number, createdAt = Date.now()): Device & { secrets: DeviceSecrets } {
   if (!Number.isSafeInteger(userId) || userId < 0) throw new Error('invalid userId');
   const x = x25519.keygen();
   const kem = ml_kem768.keygen();

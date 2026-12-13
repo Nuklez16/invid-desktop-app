@@ -13,5 +13,6 @@ pub mod share;
 pub mod text;
 #[cfg(windows)]
 pub use invid_devices::video;
+pub mod identity;
 #[cfg(windows)]
 pub mod monitor;

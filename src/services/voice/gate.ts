@@ -28,8 +28,8 @@ export class Gate {
   private id?: string;
   private devices?: { inputId: string; outputId: string };
   private options(prefs: VoicePrefs, held: boolean, allowed: boolean) {
-    const { transmit, sensitivity, voiceReleaseMs, pttReleaseMs, outputVolume, echoCancellation, autoGainControl, noiseSuppression } = prefs;
-    return { ...this.devices, transmit, sensitivity, voiceReleaseMs, pttReleaseMs, outputVolume, echoCancellation, autoGainControl, noiseSuppression, held, allowed };
+    const { transmit, sensitivity, autoSensitivity, voiceReleaseMs, pttReleaseMs, outputVolume, echoCancellation, autoGainControl, noiseSuppression } = prefs;
+    return { ...this.devices, transmit, sensitivity, autoSensitivity, voiceReleaseMs, pttReleaseMs, outputVolume, echoCancellation, autoGainControl, noiseSuppression, held, allowed };
   }
   private context?: AudioContext;
   private raw?: MediaStreamTrack;
@@ -121,9 +121,9 @@ export class Gate {
     }
     if (!this.node) return;
     if (this.monitor) this.monitor.gain.value = prefs.outputVolume;
-    const { transmit, sensitivity, voiceReleaseMs, pttReleaseMs } = prefs;
+    const { transmit, sensitivity, autoSensitivity, voiceReleaseMs, pttReleaseMs } = prefs;
     this.node.port.postMessage({
-      transmit, sensitivity, voiceReleaseMs, pttReleaseMs, held, allowed,
+      transmit, sensitivity, autoSensitivity, voiceReleaseMs, pttReleaseMs, held, allowed,
       revision: ++this.revision, meter: !!this.monitor,
     });
   }

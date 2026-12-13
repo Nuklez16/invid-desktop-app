@@ -34,7 +34,9 @@ impl Session {
         let frame: serde_json::Value =
             serde_json::from_str(&record).map_err(|_| "Invalid command")?;
         let op = frame["op"].as_str().ok_or("Missing operation")?;
-        if local != op.starts_with("local.") || (!local && frame.get("secret").is_some()) {
+        if local != op.starts_with("local.")
+            || (!local && (frame.get("secret").is_some() || frame.get("credential").is_some()))
+        {
             return Err("Invalid command destination".into());
         }
         if local {
@@ -50,7 +52,7 @@ impl Session {
 
     pub fn start(
         host: String,
-        port: u16,
+        addr: std::net::SocketAddr,
         verifier: std::sync::Arc<dyn rustls::client::danger::ServerCertVerifier>,
         ticket: String,
         events: Channel<Option<String>>,
@@ -63,8 +65,6 @@ impl Session {
         let outbound = control.clone();
         let task = tauri::async_runtime::spawn(async move {
             let result: invid_engine::groups::Result<()> = async {
-                let addr = tokio::net::lookup_host((host.as_str(), port)).await?
-                    .find(|addr| addr.is_ipv4()).ok_or("No IPv4 address")?;
                 let mut link = Transport::open(addr, &host, verifier, ticket.into()).await?;
                 let receive = |data: String| -> invid_engine::groups::Result<()> {
                     let value: serde_json::Value = serde_json::from_str(&data)?;
@@ -273,4 +273,27 @@ pub fn voice_monitor(
         }
     }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn voice_identity(
+    window: tauri::WebviewWindow,
+    request: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    if window.label() != "main" {
+        return Err("Only the main window can access device keys".into());
+    }
+    #[cfg(windows)]
+    return tauri::async_runtime::spawn_blocking(move || {
+        invid_engine::identity::handle(request).map_err(|_| {
+            "Cannot access this device key. Sign in with the original Windows profile.".to_string()
+        })
+    })
+    .await
+    .map_err(|_| "Device operation failed".to_string())?;
+    #[cfg(not(windows))]
+    {
+        let _ = request;
+        Err("Windows profile required".into())
+    }
 }

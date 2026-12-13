@@ -86,6 +86,9 @@ jobs:
       - name: Type-check the app crate
         working-directory: src-tauri
         run: cargo check --locked --target x86_64-pc-windows-msvc
+      - name: Test native voice, text and device protection
+        working-directory: src-tauri/engine
+        run: cargo test --locked --target x86_64-pc-windows-msvc
       - name: Test the app crate
         working-directory: src-tauri
         run: cargo test --locked --target x86_64-pc-windows-msvc

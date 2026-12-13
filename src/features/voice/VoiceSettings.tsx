@@ -238,6 +238,9 @@ export function VoiceAudio({ prefs, change, onHotkeys, voice }: VoicePrefsProps 
         <legend>Processing</legend>
         <Switch checked={prefs.noiseSuppression} label="Remove background noise" hint="Uses RNNoise to filter out keyboards, fans and other background noise." onChange={(noiseSuppression) => change({ noiseSuppression })} />
         <Switch checked={prefs.echoCancellation} label="Echo cancellation" hint="Stops your speakers feeding back into your microphone." onChange={(echoCancellation) => change({ echoCancellation })} />
+        {prefs.transmit === "voice" && (
+          <Switch checked={prefs.autoSensitivity} label="Automatic sensitivity" hint="Raise the activation level above steady background noise. The slider sets the lowest level." onChange={(autoSensitivity) => change({ autoSensitivity })} />
+        )}
         <Switch checked={prefs.autoGainControl} label="Automatic gain" hint="Evens out your volume as you move closer to or further from the microphone." onChange={(autoGainControl) => change({ autoGainControl })} />
       </fieldset>
 

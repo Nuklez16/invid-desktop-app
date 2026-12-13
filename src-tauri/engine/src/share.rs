@@ -21,6 +21,7 @@ use std::{
 pub struct Capture {
     pub channel: String,
     pub active: Weak<AtomicBool>,
+    pub quality: std::sync::Arc<std::sync::atomic::AtomicU32>,
     pub time: u32,
     pub keyframe: bool,
     pub video: bool,
@@ -37,6 +38,7 @@ struct Remote {
     user: u64,
     rx: Receiver,
     last: Option<Instant>,
+    pending: std::collections::BTreeMap<u64, (Instant, crate::media::Decoded)>,
     #[cfg(windows)]
     viewer: Option<Viewer>,
 }
@@ -51,6 +53,8 @@ pub struct Shares {
     #[cfg(windows)]
     sequence: u64,
     pub allowed: bool,
+    quality: u32,
+    need_keyframe: bool,
 }
 impl Shares {
     pub fn new(
@@ -67,6 +71,7 @@ impl Shares {
                     user,
                     rx: Receiver::new(group, device, handle, 3)?,
                     last: None,
+                    pending: Default::default(),
                     #[cfg(windows)]
                     viewer: None,
                 },
@@ -85,9 +90,19 @@ impl Shares {
             #[cfg(windows)]
             sequence: 0,
             allowed: false,
+            quality: 100,
+            need_keyframe: true,
         })
     }
 
+    // Adjust at the next IDR, never interrupt a chain of predicted frames.
+    pub fn adapt(&mut self, sent: u64, lost: u64, queued: bool) {
+        if queued || (sent >= 20 && lost.saturating_mul(100) > sent.saturating_mul(3)) {
+            self.quality = (self.quality * 3 / 4).max(20);
+        } else if lost == 0 && sent > 0 {
+            self.quality = (self.quality + 5).min(100);
+        }
+    }
     pub fn send(&mut self, frame: Capture, connection: &Connection) -> Result<()> {
         if !self.allowed || !frame.valid() {
             return Ok(());
@@ -95,6 +110,7 @@ impl Shares {
         if !self.source.ptr_eq(&frame.active) {
             self.encoder.reset_state()?;
             self.source = frame.active.clone();
+            self.need_keyframe = true;
         }
         let transmit = |bytes: &[u8]| -> Result<()> {
             if frame.valid() {
@@ -103,9 +119,14 @@ impl Shares {
             Ok(())
         };
         if frame.video {
+            frame.quality.store(self.quality, Ordering::Relaxed);
+            if self.need_keyframe && !frame.keyframe {
+                return Ok(());
+            }
             if frame.data.len() < 2048 * 1120 - 64
-                && connection.datagram_send_buffer_space() > frame.data.len() * 105 / 100 + 128
+                && connection.datagram_send_buffer_space() > frame.data.len() * 110 / 100 + 65536
             {
+                self.need_keyframe = false;
                 self.video
                     .seal(&frame.data, frame.time, frame.keyframe, transmit)?;
                 #[cfg(windows)]
@@ -113,8 +134,10 @@ impl Shares {
                     viewer.frame(self.sequence, frame.time, frame.keyframe, frame.data);
                     self.sequence = self.sequence.wrapping_add(1);
                 }
+            } else {
+                self.need_keyframe = true;
             }
-        } else if frame.data.len() == 960 * 4 {
+        } else if frame.data.len() == 960 * 4 && connection.datagram_send_buffer_space() > 16384 {
             let mut samples = [0.; 960];
             for (sample, bytes) in samples.iter_mut().zip(frame.data.chunks_exact(4)) {
                 let value = f32::from_le_bytes(bytes.try_into()?);
@@ -135,20 +158,47 @@ impl Shares {
             if remote.last.replace(now).is_none() {
                 emit(json!({"event":"native.share","user":remote.user,"active":true}));
             }
-            #[cfg(windows)]
-            if let Some(viewer) = &remote.viewer {
-                viewer.frame(
-                    _frame.sequence,
-                    _frame.timestamp,
-                    _frame.keyframe,
-                    _frame.payload,
-                )
+            remote.pending.insert(_frame.sequence, (now, _frame));
+            while remote.pending.len() > 6 {
+                remote.pending.pop_first();
             }
         }
         Ok(())
     }
-    pub fn expire(&mut self, emit: &impl Fn(Value)) {
-        for remote in self.peers.values_mut() {
+    pub fn expire(&mut self, mixer: &crate::voice::Mixer, emit: &impl Fn(Value)) {
+        let now = Instant::now();
+        for (&id, remote) in &mut self.peers {
+            while let Some((_, (arrival, frame))) = remote.pending.first_key_value() {
+                let age = now.saturating_duration_since(*arrival);
+                // Align with the actual Opus playout clock. Fall back to a short
+                // reorder window when sharing video without system sound.
+                let wait = mixer
+                    .timing(id)
+                    .and_then(|(stamp, played)| {
+                        let elapsed = now.saturating_duration_since(played);
+                        if elapsed > Duration::from_millis(150) {
+                            return None;
+                        }
+                        let audio90 = (u64::from(stamp) * 90 / 48) as u32;
+                        let delta = frame.timestamp.wrapping_sub(audio90) as i32;
+                        (delta.unsigned_abs() < 45000)
+                            .then_some(i64::from(delta) > elapsed.as_micros() as i64 * 90 / 1000)
+                    })
+                    .unwrap_or(age < Duration::from_millis(25));
+                if wait && age < Duration::from_millis(120) {
+                    break;
+                }
+                let (_, (_, _frame)) = remote.pending.pop_first().unwrap();
+                #[cfg(windows)]
+                if let Some(viewer) = &remote.viewer {
+                    viewer.frame(
+                        _frame.sequence,
+                        _frame.timestamp,
+                        _frame.keyframe,
+                        _frame.payload,
+                    )
+                }
+            }
             if remote
                 .last
                 .is_some_and(|t| t.elapsed() > Duration::from_secs(3))

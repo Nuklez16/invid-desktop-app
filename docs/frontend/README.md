@@ -163,6 +163,12 @@ Protocol 2 separates live MLS groups from durable encrypted history. The pinned 
 
 Connection figures include control and text traffic. Quinn supplies byte and packet counters. The relay reports its outbound loss and round trip every two seconds. These figures do not measure microphone-to-listener latency.
 
+Automatic sensitivity is off by default. In voice activation mode it raises the manual threshold to 6 dB above the quietest window each second, capped at −30 dBFS unless the manual threshold is higher. The marker shows the manual minimum. RNNoise remains independent. There is no pre-roll.
+
+The native engine plays mono speech in both ears and preserves stereo system audio. When an endpoint fails, capture closes and the engine retries the selected endpoint three times with increasing delays. A default selection follows Windows. A missing explicit selection never switches to another microphone. After repeated failures, select an available device in Voice audio.
+
+Debug builds expose the peak audio tick duration in microseconds over the last reporting interval, jitter target and QUIC round trip in milliseconds, and cumulative concealment requests in `native.stats` under `counters.diagnostics`. These stay local. They exclude device and display latency. No audio is logged.
+
 ### Historical WebView timing check
 
 These measurements predate the native engine. Native latency, load and background behaviour still need Windows measurements with synthetic audio.
@@ -176,7 +182,7 @@ A Linux headless Chromium run used 32 bursts at amplitude 0.08, each 1,440 sampl
 | Remote reference | 26.1 ms | 41.9 ms | 42.9 ms |
 | Remote worklet notification | 19.0 ms | 36.9 ms | 39.9 ms |
 
-A 512-sample analyser at 10 ms missed one burst in a separate trial. The shared remote context avoids polling. Main-thread delivery can still lag behind the audio decision. This check excludes physical capture, noise suppression, network, rendering and playback. In a separate encrypted loopback call with Chromium's fake audio, WebRTC reported Opus with outbound DTX and in-band FEC, and about 52 ms cumulative mean inbound jitter buffer delay. The 10 ms minimum packet time does not establish actual packet duration. The measurements do not establish Windows or end-to-end latency.
+A 512-sample analyser at 10 ms missed one burst in a separate trial. The historical shared remote context avoided polling. Main-thread delivery can still lag behind the audio decision. This check excludes physical capture, noise suppression, network, rendering and playback. In a separate encrypted loopback call with Chromium's fake audio, WebRTC reported Opus with outbound DTX and in-band FEC, and about 52 ms cumulative mean inbound jitter buffer delay. The 10 ms minimum packet time does not establish actual packet duration. The measurements do not establish Windows or end-to-end latency.
 
 ## Running and testing
 
@@ -193,6 +199,6 @@ npm run test:e2e
 
 `npm run test:e2e` builds both production frontends (the setup one is served on port 4174) and runs Playwright. Preview servers already running on ports 4173 and 4174 are reused rather than started, so several specs can run at once against one build. Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE` to the path to a system Chromium to use it, and `SCREENSHOT_DIR` to a folder to save a screenshot of each screen. `tests/e2e/desktop.spec.ts` covers sign-in errors, two-factor, a remembered session, reading and replying, right-click menus, photo attachments, editing with the draft put aside, keyboard access to messages, dialog focus and closing, the window's drop guard, friends, a new message, notifications, the tray menu, presence and sign-out, with fixtures for credentials and messages. `tests/e2e/setup.spec.ts` covers every setup state with the native commands stubbed at `window.__TAURI_INTERNALS__`.
 
-The older voice Playwright fixtures target the former browser transport. A Windows native session is required to verify protocol 2, system audio, tray icons and device switching.
+The older voice Playwright fixtures target the former browser transport. Native engine regression coverage lives in `src-tauri/engine/tests/communications.rs`. Run `cargo test --locked --manifest-path src-tauri/engine/Cargo.toml` for synthetic two-peer groups, media, playout and gate checks. The Windows build also exercises DPAPI. A Windows native session is required to verify protocol 2, system audio, tray icons and device switching.
 
-Every pull request runs `.github/workflows/ci.yml`: the unit tests and the browser suite (where the voice specs skip themselves) on Ubuntu, then, only when `src-tauri`, `setup/src-tauri` or the workflow changed, `cargo check` and `cargo test` for the app crate and the Invid.au Setup crate on Windows. The installer is built only by `windows-release.yml` and `windows-update.yml`, which run the unit tests and the app crate's Rust tests before building and signing. Native endpoint access, the frameless window and packaging need a host with the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
+Every pull request runs `.github/workflows/ci.yml`: the unit tests and the browser suite (where the voice specs skip themselves) on Ubuntu, then, only when `src-tauri`, `setup/src-tauri` or the workflow changed, `cargo check` and `cargo test` for the app crate, voice engine and Invid.au Setup crate on Windows. The installer is built only by `windows-release.yml` and `windows-update.yml`, which run the unit tests and the app crate's Rust tests before building and signing. Native endpoint access, the frameless window and packaging need a host with the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).

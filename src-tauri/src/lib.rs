@@ -275,6 +275,7 @@ pub fn run() {
             voice_tunnel_open,
             voice_tunnel_close,
             native_session::voice_native_open,
+            native_session::voice_identity,
             native_session::voice_native_send,
             native_session::voice_native_text,
             #[cfg(windows)]

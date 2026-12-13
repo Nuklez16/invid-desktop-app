@@ -68,14 +68,14 @@ async function startServer(): Promise<void> {
   });
 }
 
-/** Stops the server: SIGTERM lets it say it is closing; SIGKILL takes it and its the native relay down at once, as a crash would. */
+/** Stops the server: SIGTERM lets it say it is closing; SIGKILL takes it and its native relay down at once, as a crash would. */
 async function stopServer(signal: "SIGTERM" | "SIGKILL"): Promise<void> {
   const running = daemon;
   daemon = undefined;
   if (!running || running.exitCode !== null) return;
   running.removeAllListeners("exit");
   const gone = new Promise((done) => running.once("exit", done));
-  // The whole group, so a killed server leaves no the native relay holding its ports.
+  // The whole group, so a killed server leaves no native relay holding its ports.
   process.kill(-running.pid!, signal);
   await gone;
   if (signal === "SIGKILL") await new Promise((done) => setTimeout(done, 500));

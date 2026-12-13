@@ -1,6 +1,7 @@
 // Attachments and channel files: each file gets its own random key, and channel-file metadata
 // (name, type, key, IV), signed by the uploading device, is sealed under key(files) of the
 // current text epoch.
+import { signDevice } from './nativeDevice.ts';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { assertEpoch, b64, fileAad, fileSigInput, fromUtf8, unb64, utf8 } from './codec.ts';
 import { ED25519_PUB_BYTES, SIG_BYTES } from './device.ts';
@@ -63,7 +64,7 @@ export async function sealFileMeta(input: SealFileMetaInput): Promise<Sealed> {
   assertEpoch(epoch);
   const record = checkRecord(input.record);
   // The AES key proves channel membership only; the signature proves which device made the record.
-  const sig = b64(ed25519.sign(await fileSigInput(channelId, epoch, record), device.secrets.ed25519));
+  const sig = await signDevice(device, await fileSigInput(channelId, epoch, record));
   const iv = randomBytes(IV_BYTES);
   const aad = fileAad(channelId, epoch, device.bundle.deviceId);
   const ct = await aesEncrypt(await asAesKey(input.filesKey), iv, utf8(JSON.stringify({ ...record, sig })), aad);
