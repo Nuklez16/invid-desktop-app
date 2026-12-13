@@ -160,3 +160,50 @@ fn protected_device_opens_only_with_matching_id() -> Result<()> {
     assert!(signing_seed(&req).is_err());
     Ok(())
 }
+
+#[test]
+fn three_devices_rotate_to_a_new_roster_without_the_departing_device() -> Result<()> {
+    // Two devices share an account, but each has a separate sender and credential.
+    let make = |device: u8, generation: u8, members: &[u8]| {
+        let roster = members
+            .iter()
+            .map(|&id| {
+                let key = SigningKey::from_bytes(&[id; 32]);
+                serde_json::json!({"device":B64.encode([id;16]),"user":if id==3 {2}else{id},
+                "sender":id,"signingKey":B64.encode(key.verifying_key().as_bytes())})
+            })
+            .collect::<Vec<_>>();
+        Room::new(
+            Scope::Text,
+            "server",
+            "channel",
+            B64.encode([generation; 32]),
+            serde_json::from_value(serde_json::json!(roster))?,
+            &B64.encode([device; 16]),
+            vec![device; 32],
+        )
+    };
+    let members = &[1, 2, 3];
+    let mut creator = make(1, 10, members)?;
+    let mut phone = make(2, 10, members)?;
+    let mut laptop = make(3, 10, members)?;
+    let (welcome, expected) =
+        creator.welcome(&[phone.package()?.unwrap(), laptop.package()?.unwrap()])?;
+    assert_eq!(phone.accept(&welcome)?, expected);
+    assert_eq!(laptop.accept(&welcome)?, expected);
+    let (group, device) = creator.keys()?;
+    let before = group.send(device, b"before")?;
+    assert_eq!(phone.open(&before)?.1, b"before");
+    assert_eq!(laptop.open(&before)?.1, b"before");
+    let mut next = make(1, 11, &[1, 3])?;
+    let mut remaining = make(3, 11, &[1, 3])?;
+    let (welcome, confirmation) = next.welcome(&[remaining.package()?.unwrap()])?;
+    assert_ne!(confirmation, expected);
+    assert_eq!(remaining.accept(&welcome)?, confirmation);
+    let (group, device) = next.keys()?;
+    let after = group.send(device, b"after")?;
+    assert!(phone.open(&after).is_err());
+    assert!(remaining.open(&before).is_err());
+    assert_eq!(remaining.open(&after)?.1, b"after");
+    Ok(())
+}

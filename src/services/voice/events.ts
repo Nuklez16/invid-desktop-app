@@ -191,7 +191,7 @@ export function applyEvent(host: EventHost, frame: Frame): void {
       if (typeof frame.threadId === "string") host.threads.deleted(frame.threadId);
       break;
     case "message.updated":
-      host.text.updated(frame.message as TextMessage);
+      host.text.updated(frame.message as TextMessage, frame.edited === true);
       break;
     case "devices":
       void keys.setDevices(frame.devices).then(() => {

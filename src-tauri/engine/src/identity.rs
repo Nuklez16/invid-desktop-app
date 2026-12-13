@@ -18,7 +18,7 @@ mod windows {
     use libcrux_ml_kem::mlkem768;
     use serde_json::json;
     use x25519_dalek::{X25519_BASEPOINT_BYTES, x25519};
-    use zeroize::Zeroizing;
+    use zeroize::{Zeroize, Zeroizing};
 
     fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
         v[k].as_str().ok_or_else(|| "missing identity field".into())
@@ -48,7 +48,18 @@ mod windows {
         Ok(open(v)?[..32].to_vec())
     }
 
-    pub fn handle(v: Value) -> Result<Value> {
+    pub fn handle(mut v: Value) -> Result<Value> {
+        let result = operate(&v);
+        if let Some(keys) = v.get_mut("secrets").and_then(Value::as_object_mut) {
+            for key in keys.values_mut() {
+                if let Value::String(bytes) = key {
+                    bytes.zeroize()
+                }
+            }
+        }
+        result
+    }
+    fn operate(v: &Value) -> Result<Value> {
         let id = field(&v, "device")?;
         let op = field(&v, "op")?;
         if op == "create" || op == "import" {
@@ -114,7 +125,7 @@ mod windows {
                 hkdf::Hkdf::<sha2::Sha384>::new(None, &*shared)
                     .expand(&input, &mut *out)
                     .map_err(|_| "invalid output")?;
-                Ok(json!(B64.encode(*out)))
+                Ok(json!(B64.encode(&*out)))
             }
             _ => Err("unsupported device operation".into()),
         }

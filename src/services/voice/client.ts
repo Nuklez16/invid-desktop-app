@@ -122,6 +122,7 @@ export class VoiceClient {
   private readonly events: EventHost;
   private nativeText?: NativeText;
   private voiceGeneration?: string;
+  private voiceRoster?: unknown;
   /** What to reconnect to, retained for "Try again". */
   private target?: { bookmark: Bookmark; password?: string };
   /** Counts and times the attempts while reconnecting. */
@@ -157,7 +158,8 @@ export class VoiceClient {
     this.connection = new ServerConnection({
       event: (frame) => {
         const native = this.connection.native;
-        if (native && this.nativeText && (String(frame.event).startsWith("text.") || ["message", "message.updated"].includes(String(frame.event)))) {
+        if (native && (String(frame.event).startsWith("text.") || ["message", "message.updated"].includes(String(frame.event)))) {
+          if (!this.nativeText) return;
           this.nativeText.handle(frame, () => {
             if (this.connection.native === native) applyEvent(this.events, frame);
           }, () => {
@@ -165,6 +167,7 @@ export class VoiceClient {
           });
         } else if (native && frame.event === "voice.roster") {
           const { roster, generation, channelId } = frame;
+          this.voiceRoster = roster;
           this.voiceGeneration = String(generation);
           void this.keys.approveRoster(roster).then((identity) => {
             if (this.connection.native === native && generation === this.voiceGeneration) native.local({
@@ -216,6 +219,9 @@ export class VoiceClient {
       nativeText: () => this.connection.native ? this.nativeText : undefined,
       request: <T,>(op: string, data: Record<string, unknown>) => request(op, data) as unknown as Promise<T>,
       keysChanged: (ids) => {
+        if (this.voiceRoster && !this.keys.trustsRoster(this.voiceRoster)) {
+          void this.leave().catch(() => undefined);
+        }
         for (const id of ids) {
           const member = this.state.members.find((item) => item.id === id);
           this.log.add("people", "warning", member ? "'s security keys changed. Check their security code." : "Someone's security keys changed. Check their security code.", member);
@@ -488,6 +494,7 @@ export class VoiceClient {
    * held in memory and the decrypted attachments.
    */
   private teardown(forget: boolean): void {
+    this.voiceRoster = undefined;
     this.voiceGeneration = undefined;
     this.nativeText?.close();
     this.nativeText = undefined;
@@ -649,6 +656,8 @@ export class VoiceClient {
   }
 
   async leave(): Promise<void> {
+    this.voiceGeneration = undefined;
+    this.voiceRoster = undefined;
     this.set({ channelId: null });
     await Promise.all([this.media.leave(), this.connection.request("channel.leave").catch(() => undefined)]);
   }
@@ -1066,8 +1075,14 @@ export class VoiceClient {
     return this.request("device.remove", { deviceId });
   }
 
-  /** This person has seen that someone's keys changed. */
-  acknowledgeKeys(userId: number): void {
+  deviceTrust(userId: number) {
+    return this.keys.trust(userId);
+  }
+
+  async confirmCode(userId: number, code: string): Promise<void> {
+    await this.keys.confirmCode(userId, code);
+    this.text.devicesChanged();
+    this.set({ myDevices: this.keys.ownDevices() });
     if (this.state.keysChanged.includes(userId)) this.set({ keysChanged: this.state.keysChanged.filter((id) => id !== userId) });
   }
 }

@@ -132,7 +132,7 @@ export interface VoiceState {
   log: LogEntry[];
   /** Whether the server's operator keeps a history device, which can read text history. */
   history: boolean;
-  /** People whose security keys changed since this person last looked at their client info. */
+  /** People whose security keys changed since the last explicit security code confirmation. */
   keysChanged: number[];
   /** This person's devices on the server, oldest first. */
   myDevices: OwnDevice[];

@@ -11,6 +11,7 @@ use std::{
     collections::{HashMap, HashSet},
     error::Error,
 };
+use zeroize::Zeroize;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const SUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519;
@@ -32,6 +33,22 @@ pub struct Device {
     provider: Provider,
     signing: SignatureKeyPair,
     credential: CredentialWithKey,
+}
+// Each device owns one ephemeral provider. Wipe records still held by its
+// memory store when the roster is retired, including failed handshakes.
+impl Drop for Device {
+    fn drop(&mut self) {
+        let mut records = self
+            .provider
+            .storage()
+            .values
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        for (mut key, mut value) in records.drain() {
+            key.zeroize();
+            value.zeroize();
+        }
+    }
 }
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Scope {
@@ -135,7 +152,9 @@ impl Group {
         let mut seen = HashSet::new();
         for member in self.group.members() {
             let identity = member.credential.serialized_content();
-            if !seen.insert(identity.to_vec()) || pins.get(identity) != Some(&member.signature_key)
+            if member.credential.credential_type() != CredentialType::Basic
+                || !seen.insert(identity.to_vec())
+                || pins.get(identity) != Some(&member.signature_key)
             {
                 return Err("unverified member".into());
             }
@@ -157,6 +176,7 @@ impl Group {
                 .validate(device.provider.crypto(), ProtocolVersion::Mls10)?;
             let leaf = pkg.leaf_node();
             if pkg.ciphersuite() != SUITE
+                || leaf.credential().credential_type() != CredentialType::Basic
                 || pins
                     .get(leaf.credential().serialized_content())
                     .map(Vec::as_slice)

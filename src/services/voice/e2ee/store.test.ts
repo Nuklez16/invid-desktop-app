@@ -100,6 +100,7 @@ test('pinning: first use is silent, new or changed devices are flagged', async (
   const rekeyed = signBundle({ ...evil.bundle, deviceId: b1.bundle.deviceId }, evil.secrets.ed25519);
   const r = await store.pin(server, [rekeyed]);
   assert.deepEqual(r.replaced, [rekeyed]);
+  assert.deepEqual(await store.pinned(server, 6), [b1.bundle]);
   assert.equal(r.changed, true);
 
   const bad = await store.pin(server, [{ ...createDevice(7).bundle, userId: 8 }]);

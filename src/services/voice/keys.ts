@@ -18,7 +18,7 @@ import {
   sealFileMeta,
   sealPoke,
   sealMessage,
-  securityCode,
+  securityCode, sameDeviceKeys,
   serverKeyOf,
   verifyBundle,
   verifyCommit,
@@ -41,7 +41,6 @@ const ROTATE_MS = 24 * 60 * 60 * 1000;
 const SHARE_WAIT_MS = 5_000;
 /** How often a channel's keys are asked for again while a message waits for one. */
 const REFETCH_MS = 10_000;
-const OPENED_MAX = 4_000;
 /**
  * How long a text epoch's key is asked for before a message sealed with it is
  * given up on as never shared with this device (its sender may since have
@@ -90,6 +89,9 @@ export class KeyManager {
   private device?: Device;
   /** Verified bundles of every device of everyone not banned, by id, as the server last listed them. */
   private devices = new Map<string, DeviceBundle>();
+  private directory = new Map<string, DeviceBundle>();
+  private verified = new Set<number>();
+  private blocked = new Set<number>();
   /** Every pinned bundle seen, including people since banned, for checking old messages. */
   private readonly known = new Map<string, DeviceBundle>();
   private history: DeviceBundle | null = null;
@@ -104,9 +106,8 @@ export class KeyManager {
   private aesKeys = new Map<string, Promise<CryptoKey>>();
   private creating = new Map<string, Promise<void>>();
   private waiters = new Set<() => void>();
-  /** What each sealed text opened to, by message id and IV. */
-  private readonly live = new WeakMap<Sealed, string>();
-  private opened = new Map<string, OpenedText>();
+  /** Bind the authenticated MLS plaintext to this envelope until archive decryption. */
+  private live = new WeakMap<Sealed, Uint8Array>();
   /** Which message each uid was first seen in (replay protection). */
   private uids = new Map<string, number>();
   /** When each missing text epoch was first needed, by channel and epoch. */
@@ -130,15 +131,17 @@ export class KeyManager {
   async start(host: string, port: number, userId: number): Promise<DeviceBundle> {
     const server = serverKeyOf(host.toLowerCase(), port);
     if (server !== this.server || userId !== this.me) {
-      this.text.clear();
+      this.clearSecrets();
       this.born.clear();
       this.latest.clear();
-      this.aesKeys.clear();
-      this.opened.clear();
+      this.live = new WeakMap();
       this.uids.clear();
       this.known.clear();
       this.wanted.clear();
     }
+    this.directory.clear();
+    this.verified.clear();
+    this.blocked.clear();
     this.generation += 1;
     this.synced.clear();
     this.fetchedAt.clear();
@@ -151,15 +154,24 @@ export class KeyManager {
     if (generation !== this.generation) throw new VoiceError("cancelled", "The connection was cancelled.");
     this.device = device;
     this.devices = new Map([[this.device.bundle.deviceId, this.device.bundle]]);
+    this.directory = new Map(this.devices);
     this.known.set(this.device.bundle.deviceId, this.device.bundle);
     return this.device.bundle;
   }
 
   stop(): void {
     this.generation += 1;
+    if (this.device?.secrets) for (const bytes of Object.values(this.device.secrets)) bytes.fill(0);
     this.device = undefined;
+    this.clearSecrets();
     this.synced.clear();
     for (const wake of this.waiters) wake();
+  }
+
+  private clearSecrets(): void {
+    for (const epochs of this.text.values()) for (const secret of epochs.values()) secret.fill(0);
+    this.text.clear();
+    this.aesKeys.clear();
   }
 
   /**
@@ -168,12 +180,12 @@ export class KeyManager {
    */
   wipe(): void {
     this.stop();
-    for (const epochs of this.text.values()) for (const secret of epochs.values()) secret.fill(0);
-    this.text.clear();
+    this.directory.clear();
+    this.verified.clear();
+    this.blocked.clear();
     this.born.clear();
     this.latest.clear();
-    this.aesKeys.clear();
-    this.opened.clear();
+    this.live = new WeakMap();
     this.uids.clear();
     this.known.clear();
     this.wanted.clear();
@@ -210,7 +222,7 @@ export class KeyManager {
       const pending = this.pinning;
       await pending;
       if (generation !== this.generation || !Array.isArray(roster) || performance.now() >= until ||
-          roster.every((member) => this.devices.has(member?.device))) break;
+          roster.every((member) => this.directory.has(member?.device))) break;
       if (pending !== this.pinning) continue;
       await new Promise<void>((resolve) => {
         const wake = () => {
@@ -222,11 +234,18 @@ export class KeyManager {
         this.rosterWaiters.add(wake);
       });
     }
-    if (generation !== this.generation || !this.device || !Array.isArray(roster) || !roster.every((member) => {
-      const bundle = this.devices.get(member?.device);
-      return bundle && bundle.userId === member.user && bundle.ed25519 === member.signingKey;
-    })) throw new VoiceError("identity", "A voice device could not be verified.");
+    if (generation !== this.generation || !this.device || !this.trustsRoster(roster)) {
+      throw new VoiceError("identity", "Check the device security codes before joining this group.");
+    }
     return { device: this.device.bundle.deviceId, credential: this.device.credential };
+  }
+
+  trustsRoster(roster: unknown): boolean {
+    return !!this.device && Array.isArray(roster) && roster.some(member => member?.device === this.device?.bundle.deviceId) &&
+      roster.every((member) => {
+        const bundle = this.devices.get(member?.device);
+        return bundle && bundle.userId === member.user && bundle.ed25519 === member.signingKey;
+      });
   }
 
   private async pinDevices(list: unknown): Promise<void> {
@@ -234,14 +253,35 @@ export class KeyManager {
     const seq = ++this.devicesSeq;
     const generation = this.generation;
     const valid = list.filter((bundle): bundle is DeviceBundle => verifyBundle(bundle) && bundle.userId !== 0);
-    const result = await this.store.pin(this.server, valid);
-    // Pins are kept whatever happens; who is reported and listed follows the newest list only.
+    const directory = new Map(valid.map(bundle => [bundle.deviceId, bundle]));
+    if (directory.size !== valid.length) throw new VoiceError("identity", "Duplicate device identity.");
+    directory.set(this.device.bundle.deviceId, this.device.bundle);
+    const account = this.account;
+    const server = this.server;
+    const codes = await this.store.verifications(account);
+    const verified = new Set<number>();
+    const blocked = new Set<number>();
+    for (const [id, code] of Object.entries(codes)) {
+      const user = Number(id);
+      const bundles = [...directory.values()].filter(bundle => bundle.userId === user);
+      if (!bundles.length) continue;
+      if (await securityCode(bundles) === code) verified.add(user);
+      else blocked.add(user);
+    }
+    if (seq !== this.devicesSeq || generation !== this.generation) return;
+    const result = await this.store.pin(server, valid.filter(bundle => !blocked.has(bundle.userId)));
+    for (const bundle of result.replaced) if (!verified.has(bundle.userId)) blocked.add(bundle.userId);
     if (seq !== this.devicesSeq || generation !== this.generation || !this.device) return;
-    const devices = new Map(valid.map((bundle) => [bundle.deviceId, bundle]));
-    devices.set(this.device.bundle.deviceId, this.device.bundle);
-    this.devices = devices;
-    for (const bundle of valid) this.known.set(bundle.deviceId, bundle);
-    const others = result.changedUsers.filter((id) => id !== this.me);
+    const others = [...new Set([
+      ...result.changedUsers.filter(id => id !== this.me && !verified.has(id)),
+      ...[...blocked].filter(id => !this.blocked.has(id)),
+    ])];
+    this.directory = directory;
+    this.verified = verified;
+    this.blocked = blocked;
+    this.devices = new Map([...directory].filter(([, bundle]) => !blocked.has(bundle.userId)));
+    this.devices.set(this.device.bundle.deviceId, this.device.bundle);
+    for (const bundle of this.devices.values()) this.known.set(bundle.deviceId, bundle);
     if (others.length) this.host.keysChanged(others);
     // A device new to this person's own account, other than this computer's, once pinned before.
     if (result.changedUsers.includes(this.me)) {
@@ -266,11 +306,19 @@ export class KeyManager {
     return this.devices.get(deviceId);
   }
 
+  private matchesSigner(bundle: DeviceBundle): boolean {
+    const signer = this.signer(bundle.deviceId, true);
+    return !!signer && signer.userId === bundle.userId && sameDeviceKeys(signer, bundle);
+  }
+
   /** The pinned bundle of a device that sealed something, if it is `userId`'s. */
   private async senderBundle(deviceId: string, userId: number): Promise<DeviceBundle | undefined> {
     let found = this.known.get(deviceId);
     if (!found) {
-      for (const bundle of await this.store.pinned(this.server, userId)) this.known.set(bundle.deviceId, bundle);
+      const generation = this.generation;
+      const pins = await this.store.pinned(this.server, userId);
+      if (generation !== this.generation) return undefined;
+      for (const bundle of pins) if (!this.known.has(bundle.deviceId)) this.known.set(bundle.deviceId, bundle);
       found = this.known.get(deviceId);
     }
     return found && found.userId === userId ? found : undefined;
@@ -279,19 +327,33 @@ export class KeyManager {
   /** This person's devices as the server lists them, oldest first, marking the one on this computer. */
   ownDevices(): OwnDevice[] {
     const mine = this.device?.bundle.deviceId;
-    return [...this.devices.values()]
+    return [...this.directory.values()]
       .filter((bundle) => bundle.userId === this.me)
       .sort((left, right) => left.createdAt - right.createdAt)
       .map((bundle) => ({ deviceId: bundle.deviceId, createdAt: bundle.createdAt, current: bundle.deviceId === mine }));
   }
 
-  /** The security code of a person's devices: their pinned devices, or this person's own as the server lists them. */
   async securityCode(userId: number): Promise<string | null> {
     if (!this.device) return null;
-    const bundles = userId === this.me
-      ? [...this.devices.values()].filter((bundle) => bundle.userId === this.me)
-      : await this.store.pinned(this.server, userId);
+    const bundles = [...this.directory.values()].filter(bundle => bundle.userId === userId);
     return bundles.length ? securityCode(bundles) : null;
+  }
+
+  trust(userId: number): "verified" | "changed" | "unverified" {
+    return this.blocked.has(userId) ? "changed" : this.verified.has(userId) ? "verified" : "unverified";
+  }
+
+  async confirmCode(userId: number, code: string): Promise<void> {
+    const generation = this.generation;
+    const revision = this.devicesSeq;
+    const changed = () => generation !== this.generation || revision !== this.devicesSeq || !this.device;
+    const stale = new VoiceError("identity", "The device list changed. Compare the new security code.");
+    await this.pinning;
+    if (await this.securityCode(userId) !== code || changed()) throw stale;
+    await this.store.verifyCode(this.account, userId, code);
+    if (changed()) throw stale;
+    await this.setDevices([...this.directory.values()]);
+    if (generation !== this.generation || !this.verified.has(userId)) throw stale;
   }
 
   // Text epochs
@@ -314,8 +376,13 @@ export class KeyManager {
   private async secret(channelId: string, epoch: number): Promise<Bytes | null> {
     const held = this.text.get(channelId)?.get(epoch);
     if (held) return held;
-    if (!this.server) return null;
+    if (!this.server || !this.device) return null;
+    const generation = this.generation;
     const stored = await this.store.loadEpochSecret(this.account, "text", channelId, epoch).catch(() => null);
+    if (generation !== this.generation) {
+      stored?.fill(0);
+      return null;
+    }
     if (stored) this.textMap(channelId).set(epoch, stored);
     return stored;
   }
@@ -333,8 +400,9 @@ export class KeyManager {
     const id = `${channelId}\0${epoch}\0${purpose}`;
     const cached = this.aesKeys.get(id);
     if (cached) return cached;
+    const generation = this.generation;
     return this.secret(channelId, epoch).then((secret) => {
-      if (!secret) return null;
+      if (!secret || generation !== this.generation) return null;
       const made = deriveAesKey(secret, purpose, channelId, epoch);
       this.aesKeys.set(id, made);
       return made;
@@ -383,13 +451,18 @@ export class KeyManager {
   /** A text commit (new epoch or share) delivered to this device: checked, opened and kept. */
   private async acceptText(commit: Commit): Promise<boolean> {
     if (!this.device || commit?.scope !== "text" || typeof commit.channelId !== "string") return false;
+    const device = this.device;
     const sender = this.signer(commit.sender, true);
     if (!sender || !(await verifyCommit(commit, sender))) return false;
     this.noteEpoch(commit.channelId, commit.epoch, commit.createdAt);
     if (await this.secret(commit.channelId, commit.epoch)) return true;
     let secret: Bytes;
     try {
-      secret = await openCommit(commit, this.device);
+      secret = await openCommit(commit, device);
+      if (device !== this.device || sender !== this.signer(commit.sender, true)) {
+        secret.fill(0);
+        return false;
+      }
     } catch {
       return false;
     }
@@ -436,32 +509,32 @@ export class KeyManager {
       const device = this.device;
       if (!device) throw new VoiceError("disconnected", "You are not connected to the server.");
       const secret = newEpochSecret();
-      let commit = await createCommit({ scope: "text", channelId, epoch, secret, sender: device, recipients });
-      let reply: Reply;
+      const publish = async (targets: DeviceBundle[]) => {
+        const commit = await createCommit({ scope: "text", channelId, epoch, secret, sender: device, recipients: targets });
+        if (this.device !== device || targets.some(bundle => !this.matchesSigner(bundle))) {
+          throw new VoiceError("identity", "The list of trusted devices changed. Retry sending.");
+        }
+        const reply = await this.host.request<Reply & Record<string, unknown>>("e2ee.commit", { commit });
+        return { reply, createdAt: commit.createdAt };
+      };
       try {
-        try {
-          reply = await this.host.request<Reply & Record<string, unknown>>("e2ee.commit", { commit });
-        } catch (failure) {
-          // Wrapped for someone who can't view the channel (the guess about
-          // people offline was wrong): again, for those known to view it.
-          if (!(failure instanceof VoiceError && failure.code === "invalid" && fallback)) throw failure;
-          commit = await createCommit({ scope: "text", channelId, epoch, secret, sender: device, recipients: fallback() });
-          reply = await this.host.request<Reply & Record<string, unknown>>("e2ee.commit", { commit });
+        const { reply, createdAt } = await publish(recipients).catch(failure => {
+          if (failure instanceof VoiceError && failure.code === "invalid" && fallback) return publish(fallback());
+          throw failure;
+        });
+        if (this.device !== device) return;
+        if (reply.created) {
+          await this.hold(channelId, epoch, secret.slice(), createdAt);
+        } else {
+          this.noteEpoch(channelId, epoch);
+          if (!(await this.waitFor(async () => Boolean(await this.secret(channelId, epoch)), 3_000))) await this.sync(channelId, true);
         }
       } catch (failure) {
-        if (failure instanceof VoiceError && failure.code === "stale") {
-          await this.sync(channelId, true);
-          return;
-        }
-        throw failure;
-      }
-      if (reply.created) {
-        await this.hold(channelId, epoch, secret, commit.createdAt);
-      } else {
+        if (this.device !== device) return;
+        if (!(failure instanceof VoiceError && failure.code === "stale")) throw failure;
+        await this.sync(channelId, true);
+      } finally {
         secret.fill(0);
-        this.noteEpoch(channelId, epoch);
-        // The winner's commit comes as an event; ask for it if it doesn't.
-        if (!(await this.waitFor(async () => Boolean(await this.secret(channelId, epoch)), 3_000))) await this.sync(channelId, true);
       }
     })();
     this.creating.set(channelId, run);
@@ -506,6 +579,7 @@ export class KeyManager {
       const secret = Number.isSafeInteger(epoch) ? await this.secret(channelId, epoch) : null;
       if (!secret) continue;
       const commit = await createShare({ scope: "text", channelId, epoch, secret, sender: device, recipient });
+      if (device !== this.device || !this.matchesSigner(recipient)) return;
       await this.host.request("e2ee.commit", { commit: { ...commit, share: true } }).catch(() => undefined);
     }
   }
@@ -539,6 +613,7 @@ export class KeyManager {
     const textKey = await this.key(channelId, epoch, "text");
     if (!textKey) throw new VoiceError("no_key", "This channel's keys haven't reached you yet. Try again in a moment.");
     const native = this.host.nativeText?.();
+    if (this.host.nativeText && !native) throw new VoiceError("disconnected", "Live encryption is unavailable.");
     const live = native ? (payload: string) => native.seal(channelId, epoch, payload) : undefined;
     const { sealed } = await sealMessage({ channelId, epoch, live, authorUserId: this.me, device, textKey, body, attachments, uid, ...(mentions ? { mentions } : {}) });
     return sealed;
@@ -565,16 +640,15 @@ export class KeyManager {
     }
   }
 
-  liveMessage(sealed: Sealed, signed: string): void {
-    this.live.set(sealed, signed);
+  liveMessage(sealed: Sealed, digest: Uint8Array): void {
+    this.live.set(sealed, digest);
   }
 
-  /** Opens a message's sealed text. Cached by message and IV, so an edit opens afresh. */
+  /** Always authenticate the exact envelope, including on edits and history refresh. */
   async open(channelId: string, messageId: number, authorId: number, sealed: Sealed | null): Promise<OpenedText> {
     if (!sealed) return { status: "plain" };
-    const id = `${messageId}\0${sealed.iv}`;
-    const cached = this.opened.get(id);
-    if (cached) return cached;
+    const generation = this.generation;
+    const live = this.live.get(sealed);
     if (!Number.isSafeInteger(sealed.epoch) || sealed.epoch < 1) return { status: "failed" };
     const textKey = await this.key(channelId, sealed.epoch, "text");
     if (!textKey) {
@@ -585,7 +659,13 @@ export class KeyManager {
     }
     let result: OpenedText;
     try {
-      const message = await openMessage(sealed, { channelId, live: this.live.get(sealed), authorUserId: authorId, textKey, senderBundle: await this.senderBundle(sealed.device, authorId) });
+      const senderBundle = live === undefined ? await this.senderBundle(sealed.device, authorId) : this.devices.get(sealed.device);
+      const message = await openMessage(sealed, { channelId, liveDigest: live, authorUserId: authorId, textKey, senderBundle });
+      // A missing historical key is distinct from a known key with an invalid signature.
+      if (generation !== this.generation || (live !== undefined && (!senderBundle || !this.matchesSigner(senderBundle))) ||
+          (!message.signatureValid && (live !== undefined || senderBundle || this.known.has(sealed.device)))) {
+        return { status: "failed" };
+      }
       const first = this.uids.get(message.uid);
       if (first !== undefined && first !== messageId) {
         // The same text shown again under another message: a replay.
@@ -594,14 +674,12 @@ export class KeyManager {
         this.uids.set(message.uid, messageId);
         result = {
           status: "ok", body: message.body, uid: message.uid, attachments: message.attachments, verified: message.signatureValid,
-          ...(message.mentions ? { mentions: message.mentions } : {}),
+          ...(message.signatureValid && message.mentions ? { mentions: message.mentions } : {}),
         };
       }
     } catch {
       result = { status: "failed" };
     }
-    if (this.opened.size > OPENED_MAX) this.opened.clear();
-    this.opened.set(id, result);
     return result;
   }
 

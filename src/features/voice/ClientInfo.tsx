@@ -130,14 +130,28 @@ export function OwnDevices({ voice, state, onConfirm }: { voice: VoiceClient; st
 export function SecurityCode({ voice, state, member }: { voice: VoiceClient; state: VoiceState; member: Pick<Member, "id" | "username"> }) {
   const self = member.id === state.me?.id;
   const [code, setCode] = useState<string | null | undefined>(undefined);
-  const changed = state.keysChanged.includes(member.id);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const trust = voice.deviceTrust(member.id);
+  const changed = trust === "changed" || state.keysChanged.includes(member.id);
   useEffect(() => {
     let current = true;
+    setCode(undefined);
     voice.securityCode(member.id).then((made) => { if (current) setCode(made); }, () => { if (current) setCode(null); });
     return () => { current = false; };
-  }, [member.id, state.keysChanged.length]);
-  // Looking here is how the change is checked.
-  useEffect(() => () => voice.acknowledgeKeys(member.id), [member.id]);
+  }, [voice, member.id, state.myDevices, state.keysChanged]);
+  async function confirmCode() {
+    if (!code || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await voice.confirmCode(member.id, code);
+    } catch (failure) {
+      setError(errorMessage(failure));
+    } finally {
+      setBusy(false);
+    }
+  }
   const groups = code ? code.split(" ") : [];
   return (
     <section class="vcode" aria-label={self ? "Your security code" : `${member.username}'s security code`}>
@@ -154,9 +168,14 @@ export function SecurityCode({ voice, state, member }: { voice: VoiceClient; sta
       )}
       <small class="vcode__hint">
         {self
-          ? "Others see this code for you in your Client info. If theirs matches, your conversations are end-to-end encrypted."
-          : `Compare this with what ${member.username} sees as their own code in their Client info. If it matches, your conversation is end-to-end encrypted.`}
+          ? "Check your device list and compare this code with another trusted device before confirming."
+          : `Compare this code with ${member.username} over a separate trusted channel before confirming.`}
       </small>
+      {trust === "changed" && <p class="alert" role="alert">Device keys changed. Confirm the new code before using these devices for encrypted conversations.</p>}
+      {error && <p class="alert" role="alert">{error}</p>}
+      {trust === "verified" ? <p class="muted">Security code verified</p> : code && (
+        <button class="button button--sm" type="button" disabled={busy} onClick={confirmCode}>I compared the code and it matches</button>
+      )}
     </section>
   );
 }

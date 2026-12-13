@@ -4,9 +4,9 @@
 // Plaintext v1 has no mentions; v2 (community.md section 4) adds `mentions` inside the signature.
 import { signDevice } from './nativeDevice.ts';
 import { ed25519 } from '@noble/curves/ed25519.js';
-import { assertEpoch, b64, fromUtf8, msgAad, msgSigInput, unb64, utf8 } from './codec.ts';
+import { assertEpoch, b64, bytesEqual, fromUtf8, msgAad, msgSigInput, unb64, utf8 } from './codec.ts';
 import { ED25519_PUB_BYTES, SIG_BYTES } from './device.ts';
-import { aesDecrypt, aesEncrypt, asAesKey, randomBytes } from './primitives.ts';
+import { aesDecrypt, aesEncrypt, asAesKey, randomBytes, sha384 } from './primitives.ts';
 import type { AttachmentKind, Device, DeviceBundle, SealedAttachment, Sealed } from './types.ts';
 
 const IV_BYTES = 12;
@@ -39,7 +39,7 @@ export interface SealMessageInput {
 }
 
 export interface OpenMessageInput {
-  live?: string;
+  liveDigest?: Uint8Array;
   channelId: string;
   authorUserId: number;
   /** key(text) of `sealed.epoch`. */
@@ -127,8 +127,13 @@ export async function openMessage(sealed: Sealed, input: OpenMessageInput): Prom
   const key = await asAesKey(input.textKey);
   const aad = archiveAad(channelId, authorUserId, sealed);
   const plain = await aesDecrypt(key, unb64(sealed.iv, IV_BYTES), unb64(sealed.ct), aad);
-  if (input.live !== undefined && b64(plain) !== input.live) throw new Error("live message and archive differ");
-  const m = JSON.parse(fromUtf8(plain)) as Record<string, unknown>;
+  let m: Record<string, unknown>;
+  try {
+    if (input.liveDigest && !bytesEqual(await sha384(plain), input.liveDigest)) throw new Error("live message and archive differ");
+    m = JSON.parse(fromUtf8(plain)) as Record<string, unknown>;
+  } finally {
+    plain.fill(0);
+  }
   if ((m.v !== 1 && m.v !== 2) || typeof m.uid !== 'string' || typeof m.body !== 'string' || !Number.isSafeInteger(m.sentAt)) {
     throw new Error('malformed message');
   }

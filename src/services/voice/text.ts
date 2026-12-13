@@ -51,7 +51,7 @@ export class TextChannels {
   private reopenTimers = new Map<string, number>();
   private retryTimer?: number;
   /** Edits, deletes and reactions that came while a page loaded, to apply over it. */
-  private updatedWhileLoading = new Map<string, Map<number, TextMessage>>();
+  private updatedWhileLoading = new Map<string, Map<number, Partial<TextMessage>>>();
   /** Live messages that came while a page that replaces the window loaded. */
   private arrivedWhileLoading = new Map<string, TextMessage[]>();
   /** The newest load per channel: an older one finishing late is dropped. */
@@ -141,14 +141,24 @@ export class TextChannels {
     this.inOrder(async () => {
       const opened = await this.openMessage(message);
       this.add(opened);
-      const status = opened.plain?.status;
-      emitIncoming({ message: opened, opened: status === "ok" || status === "plain", serverId: this.state.server?.id });
+      if (opened.plain?.status === "ok" && opened.plain.verified) {
+        emitIncoming({ message: opened, opened: true, serverId: this.state.server?.id });
+      }
     });
   }
 
   /** A message was edited, deleted, reacted to, pinned or had its thread change. */
-  updated(message: TextMessage): void {
-    this.inOrder(async () => this.update(await this.openMessage(message)));
+  updated(message: TextMessage, edited: boolean): void {
+    this.inOrder(async () => {
+      if (edited || message.deleted) return this.update(await this.openMessage(message));
+      // Reactions, pins and thread summaries cannot replace authenticated content.
+      const { channelId, id, reactions, pinnedAt, pinnedBy, thread } = message;
+      const metadata = { reactions, pinnedAt, pinnedBy, thread };
+      const updates = this.updatedWhileLoading.get(channelId);
+      updates?.set(id, { ...updates.get(id), ...metadata });
+      const existing = this.state.text[channelId]?.messages.find(item => item.id === id);
+      if (existing) this.update({ ...existing, ...metadata });
+    });
   }
 
   private add(message: TextMessage): void {
@@ -303,7 +313,7 @@ export class TextChannels {
           this.updatedWhileLoading.delete(channelId);
           this.arrivedWhileLoading.delete(channelId);
           this.patch(channelId, (text) => {
-            let next = apply(text, { ...page, messages: page.messages.map((message) => updates?.get(message.id) ?? message) });
+            let next = apply(text, { ...page, messages: page.messages.map((message) => ({ ...message, ...updates?.get(message.id) })) });
             // Messages that came while a window at the present was asked for belong at its end.
             for (const message of arrived) {
               const { window, added } = withLive({ messages: next.messages, hasBefore: next.hasMore, hasAfter: next.hasAfter }, message);
@@ -502,6 +512,11 @@ export class TextChannels {
       this.refused(channelId, failure);
       throw failure;
     }
+    const returned = message.sealed;
+    if (message.channelId !== channelId || message.author.id !== this.state.me?.id || !returned ||
+        returned.v !== sealed.v || returned.generation !== sealed.generation || returned.mls !== sealed.mls ||
+        returned.device !== sealed.device || returned.epoch !== sealed.epoch || returned.iv !== sealed.iv ||
+        returned.ct !== sealed.ct || message.body !== "") throw new VoiceError("identity", "The server returned a different message.");
     this.host.sent();
     const seconds = this.slowmode(channelId);
     if (seconds > 0 && !this.host.bypassesSlowmode(channelId)) this.waitUntil(channelId, Date.now() + seconds * 1000);

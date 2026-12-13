@@ -20,7 +20,7 @@ Protocol 2 supersedes the media portions of ADRs 0005 and 0007 for protocol 2. K
 
 ## Recovery and device ownership
 
-Use the successful pinned TLS probe address for QUIC, including IPv6. Rotate online groups every 30 minutes for voice and 60 minutes for text. Stalled exchanges get one fresh roster before the server removes stalled sessions. Disagreement after a retry closes the affected sessions. A replacement group always needs fresh confirmations.
+Use the successful pinned TLS probe address for QUIC, including IPv6. Rotate online groups every 30 minutes for voice and 60 minutes for text. Stalled exchanges get one fresh roster before the server releases affected voice seats or expires the failed text group. Other channels remain available. See the [security review](../openmls-review.md). A replacement group always needs fresh confirmations.
 
 The main window requests domain-specific signatures and hybrid wrap derivation from Rust. Protect the device credential using the current Windows profile and the device ID. A legacy record is replaced only after the protected credential reproduces its signed public bundle. Keep an original-profile backup before migration. An older client cannot read the new credential. A compromised main window can still request operations and read displayed history.
 

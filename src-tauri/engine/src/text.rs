@@ -7,6 +7,7 @@ use crate::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use zeroize::Zeroizing;
 
 #[derive(Default)]
 pub struct Groups(HashMap<String, Room>);
@@ -66,17 +67,18 @@ impl Groups {
             ),
             "seal" => {
                 let (group, device) = room.keys()?;
-                let body = cmd["body"].as_str().ok_or("missing text")?;
+                let body = Zeroizing::new(serde_json::from_value::<String>(cmd["body"].take())?);
                 if body.len() > 32768 {
                     return Err("text too large".into());
                 }
-                let payload = serde_json::to_vec(&(&cmd["epoch"], body))?;
+                let payload = Zeroizing::new(serde_json::to_vec(&(&cmd["epoch"], body.as_str()))?);
                 Ok(json!({"mls":B64.encode(group.send(device,&payload)?)}))
             }
             "open" => {
                 let packet = B64.decode(cmd["mls"].as_str().ok_or("missing message")?)?;
                 let (sender, plaintext) = room.open(&packet)?;
-                let (epoch, body): (u64, String) = serde_json::from_slice(&plaintext)?;
+                let plaintext = Zeroizing::new(plaintext);
+                let (epoch, body): (u64, &str) = serde_json::from_slice(&plaintext)?;
                 if cmd["device"] != sender || cmd["epoch"] != epoch {
                     return Err("wrong sender or archive epoch".into());
                 }

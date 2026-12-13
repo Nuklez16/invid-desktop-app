@@ -132,7 +132,7 @@ interface StoredDevice {
 export interface PinResult {
   /** Devices pinned by this call (first sight of the person, or a new device of someone pinned). */
   added: DeviceBundle[];
-  /** Already pinned deviceIds whose keys changed; the new keys are now pinned. */
+  /** Already pinned deviceIds whose keys changed; the old pins stay intact until verification. */
   replaced: DeviceBundle[];
   /** True when someone who was already pinned gained a device or changed one: tell the user. */
   changed: boolean;
@@ -163,7 +163,13 @@ export class E2eeStore {
 
   private async write(store: StoreName, key: string, value: unknown): Promise<void> {
     const iv = randomBytes(12);
-    const ct = await aesEncrypt(await this.key(), iv, utf8(JSON.stringify(value)), utf8(store + '\0' + key));
+    const plain = utf8(JSON.stringify(value));
+    let ct: Bytes;
+    try {
+      ct = await aesEncrypt(await this.key(), iv, plain, utf8(store + '\0' + key));
+    } finally {
+      plain.fill(0);
+    }
     await this.backend.put(store, key, { iv, ct } satisfies SealedValue);
   }
 
@@ -171,7 +177,11 @@ export class E2eeStore {
     const v = (await this.backend.get(store, key)) as SealedValue | undefined;
     if (!v) return null;
     const plain = await aesDecrypt(await this.key(), v.iv, v.ct, utf8(store + '\0' + key));
-    return JSON.parse(fromUtf8(plain)) as T;
+    try {
+      return JSON.parse(fromUtf8(plain)) as T;
+    } finally {
+      plain.fill(0);
+    }
   }
 
   async loadDevice(server: string): Promise<Device | null> {
@@ -253,6 +263,19 @@ export class E2eeStore {
     return keys.map((k) => Number(k.slice(prefix.length))).filter(Number.isSafeInteger).sort((a, b) => a - b);
   }
 
+  async verifications(account: string): Promise<Record<string, string>> {
+    return (await this.read<Record<string, string>>('pins', account + '\0verified')) ?? {};
+  }
+
+  verifyCode(account: string, user: number, code: string): Promise<void> {
+    const run = this.pinQueue.then(async () => {
+      const codes = await this.verifications(account);
+      await this.write('pins', account + '\0verified', { ...codes, [user]: code });
+    });
+    this.pinQueue = run.catch(() => undefined);
+    return run;
+  }
+
   async pinned(server: string, userId: number): Promise<DeviceBundle[]> {
     return (await this.read<DeviceBundle[]>('pins', `${server}\0${userId}`)) ?? [];
   }
@@ -290,13 +313,11 @@ export class E2eeStore {
           result.added.push(b);
           touched = true;
         } else if (!sameDeviceKeys(pins[i], b)) {
-          pins[i] = b;
           result.replaced.push(b);
-          touched = true;
         }
       }
-      if (!touched) continue;
-      await this.write('pins', `${server}\0${userId}`, pins);
+      if (!touched && !result.replaced.some(b => b.userId === userId)) continue;
+      if (touched) await this.write('pins', `${server}\0${userId}`, pins);
       if (!firstSight) {
         result.changed = true;
         result.changedUsers.push(userId);
