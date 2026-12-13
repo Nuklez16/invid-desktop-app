@@ -46,12 +46,16 @@ export function VoiceBar({ voice, onOpen }: { voice: VoiceClient; onOpen: () => 
   if (state.phase === "idle") return null;
 
   const inVoice = Boolean(channel);
-  const waiting = state.phase !== "connected" || state.media === "connecting" || state.media === "reconnecting";
+  // Connected, but the server's voice service is down: text still works.
+  const voiceOff = state.phase === "connected" && state.service !== "running";
+  const waiting = state.phase !== "connected" || voiceOff || state.media === "connecting" || state.media === "reconnecting";
   // Voice went to another of this person's devices (voice.elsewhere).
   const elsewhere = !channel && state.phase === "connected" ? state.channels.find((item) => item.id === state.voiceElsewhere) : undefined;
-  const where = state.phase === "reconnecting" ? "Reconnecting…"
+  const reconnect = state.reconnect;
+  const where = reconnect ? (reconnect.offline ? "No internet" : reconnect.restarting !== null && reconnect.attempt === 1 ? "Restarting…" : "Reconnecting…")
     : state.phase === "connecting" ? "Connecting…"
-      : channel ? channel.name : elsewhere ? "Voice is on your other device" : "Not in a channel";
+      : voiceOff ? "Voice is offline"
+        : channel ? channel.name : elsewhere ? "Voice is on your other device" : "Not in a channel";
   const serverMuted = Boolean(state.me?.serverMuted);
   const server = serverLabel(state);
 

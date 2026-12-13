@@ -232,6 +232,31 @@
   padding: 10px 14px;
 }
 
+/* The server's voice service is down (connected, text still works). */
+.vvoice-off {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 20px 0;
+  padding: 8px 12px;
+  border: 1px solid rgb(251 191 36 / 35%);
+  border-radius: var(--ui-radius-panel);
+  background: var(--ui-warn-tint);
+  color: var(--ui-text-2);
+  font-size: 13px;
+}
+
+.vvoice-off > .icon-off {
+  flex: none;
+  color: var(--ui-warn);
+}
+
+.vvoice-off strong {
+  color: var(--ui-text);
+  font-weight: 600;
+}
+
 /* Header: slow mode and the search box (community.md sections 8 and 10) */
 
 .vslowmode {

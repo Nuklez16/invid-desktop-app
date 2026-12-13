@@ -537,17 +537,18 @@ test("two people connect, hear each other, chat, share a screen and an admin mod
   await anaPage.getByRole("menuitem", { name: "Kick" }).click();
   await anaPage.getByLabel("Reason (optional)").fill("afk");
   await anaPage.getByRole("button", { name: "Kick" }).click();
-  await expect(benPage.getByText("You were kicked: afk")).toBeVisible();
+  const kicked = benPage.getByRole("region", { name: "Kicked" });
+  await expect(kicked).toBeVisible();
+  await expect(kicked.getByRole("status")).toHaveText("You were kicked from Friday Night Squad");
+  await expect(kicked.locator(".vstate__quote")).toContainText("afk");
   await expect(benPage.getByRole("group", { name: "Voice" })).toHaveCount(0);
   await expect(person(anaPage, "ben")).toHaveCount(0);
 
   // The server is remembered, and the text is still there when Ben returns.
-  // He is left looking at the saved server, with a way back in.
-  await expect(benPage.getByRole("complementary", { name: "Voice server" })).toContainText("Saved server");
-  await benPage.getByTitle("Switch server").click();
-  await shot(benPage, "25-voice-switcher");
-  await benPage.getByRole("menuitem", { name: /Friday Night Squad/ }).click();
-  await benPage.getByRole("button", { name: "Connect", exact: true }).click();
+  // He is left on the Kicked card, with a way back in.
+  await expect(benPage.getByRole("complementary", { name: "Voice server" })).toContainText("Disconnected · kicked");
+  await shot(benPage, "25-voice-kicked");
+  await kicked.getByRole("button", { name: "Connect again" }).click();
   await expect(benPage.getByRole("region", { name: "Friday Night Squad" })).toBeVisible();
   await expect(benPage.getByRole("log", { name: "Lobby text chat" })).toContainText("where did you go");
 

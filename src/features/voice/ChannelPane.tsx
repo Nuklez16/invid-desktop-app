@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { Confirm } from "../../components/confirm";
 import { toastError } from "../../components/toast";
-import { Icon } from "../../components/ui";
+import { Icon, OffIcon } from "../../components/ui";
 import { loadVoicePrefs, saveVoicePrefs } from "../../services/voice/bookmarks";
 import type { VoiceClient, VoiceState } from "../../services/voice/client";
 import type { Channel, TextMessage, Thread, ThreadRef } from "../../services/voice/types";
@@ -142,6 +142,13 @@ export function ChannelPane({ voice, state, channel, draft, onDraft, onJoin, onC
         panel={panel}
         onPanel={setPanel}
       />
+
+      {state.service !== "running" && (
+        <div class="vvoice-off" role="status">
+          <OffIcon name="mic" size={18} />
+          <span><strong>Voice is offline on this server.</strong> Text channels still work. You can join voice again once the server's voice service is back.</span>
+        </div>
+      )}
 
       {shaky && myQuality && (
         <div class="alert alert--danger vshaky" role="alert">

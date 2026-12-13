@@ -177,7 +177,7 @@ test("cancelling a slow connect stops it: the app does not connect anyway once t
   release();
   await page.waitForTimeout(3_000);
   await expect(page.getByRole("region", { name: "Sweep Server" })).toBeHidden();
-  await expect(page.getByText(/Connecting to|Reconnecting to/)).toBeHidden();
+  await expect(page.getByText(/Connecting to|Awaiting connect retry|Reconnecting… attempt/)).toBeHidden();
   // The cancelled connect saved nothing, and a new connect works as usual.
   expect(JSON.parse(await page.evaluate(() => localStorage.getItem("invid.voice.servers") || "[]"))).toEqual([]);
   await page.unroute("**/api/info");
@@ -212,7 +212,9 @@ test("a dropped connection comes back still muted, with the text sent while it w
   await anaPage.evaluate(() => {
     for (const socket of (window as unknown as { sockets: WebSocket[] }).sockets) if (socket.url.includes("/api/ws")) socket.close();
   });
-  await expect(anaPage.getByText(/Reconnecting to/)).toBeVisible();
+  const pane = anaPage.getByRole("region", { name: "Server disconnected" });
+  await expect(pane).toBeVisible();
+  await expect(pane.getByRole("status")).toHaveText(/Awaiting connect retry \d+ of 15|Reconnecting… attempt \d+ of 15/);
 
   await benBox.fill("sent while you were gone");
   await benBox.press("Enter");

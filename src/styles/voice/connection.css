@@ -1,0 +1,294 @@
+/* The connection pane: Voice mode's main area while the server on screen is
+   connecting, reconnecting, waiting, or ended (ConnectionPane.tsx). The card
+   is the Connect card's, its top border and ring in the state's tone. */
+
+.vstate {
+  --vstate-tone: var(--ui-warn);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  width: min(380px, 100%);
+  padding: 32px 28px;
+  border: 1px solid var(--ui-control-border);
+  border-top: 3px solid var(--vstate-tone);
+  border-radius: var(--ui-radius-panel);
+  background: var(--ui-surface);
+  text-align: center;
+}
+
+.vstate--danger {
+  --vstate-tone: var(--ui-danger-text);
+}
+
+.vstate--idle {
+  --vstate-tone: var(--ui-text-3);
+}
+
+.vstate p {
+  margin: 0;
+}
+
+.vstate__tile {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 72px;
+  height: 72px;
+}
+
+.vstate__ring {
+  position: absolute;
+  inset: 0;
+  transform: rotate(-90deg);
+}
+
+.vstate__track,
+.vstate__arc {
+  fill: none;
+  stroke-width: 3;
+}
+
+.vstate__track {
+  stroke: var(--ui-border);
+}
+
+.vstate__arc {
+  stroke: var(--vstate-tone);
+  stroke-linecap: round;
+}
+
+/* While an attempt runs: an arc that turns, growing and shrinking. */
+.vstate__arc--spin {
+  transform-origin: 50% 50%;
+  animation: vstate-spin 1.6s linear infinite, vstate-arc 1.6s ease-in-out infinite;
+}
+
+/* During the wait: the ring empties over it (duration and start set inline). */
+.vstate__arc--drain {
+  animation-name: vstate-drain;
+  animation-timing-function: linear;
+  animation-fill-mode: forwards;
+}
+
+.vstate__initials {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  background: var(--ui-muted-fill);
+  color: var(--ui-text);
+  font: 700 20px / 1 var(--ui-font-display);
+  letter-spacing: 0.04em;
+}
+
+.vstate__badge {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 2px solid var(--ui-surface);
+  border-radius: 50%;
+  background: var(--vstate-tone);
+  color: var(--ui-canvas);
+}
+
+.vstate__head {
+  display: grid;
+  gap: 4px;
+}
+
+.vstate__title {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: var(--vstate-tone);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.vstate__head strong {
+  font: 700 24px / 1.1 var(--ui-font-display);
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  overflow-wrap: anywhere;
+}
+
+.vstate__head small {
+  color: var(--ui-text-3);
+  font: 12px var(--ui-font-mono);
+}
+
+.vstate__progress {
+  display: grid;
+  gap: 8px;
+  width: 100%;
+}
+
+.vstate__status {
+  display: grid;
+  gap: 4px;
+  color: var(--ui-text);
+  font-size: 14px;
+  font-weight: 600;
+  text-wrap: pretty;
+}
+
+.vstate__attempt {
+  color: var(--ui-text-2);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.vstate__countdown {
+  color: var(--ui-text-3);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.vstate__ticks {
+  display: grid;
+  grid-template-columns: repeat(15, minmax(0, 1fr));
+  gap: 3px;
+  margin-top: 4px;
+}
+
+.vstate__tick {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--ui-border);
+}
+
+.vstate__tick.is-used {
+  background: rgb(251 191 36 / 45%);
+}
+
+.vstate__tick.is-current {
+  background: var(--ui-warn);
+}
+
+.vstate__ticks.is-spent .vstate__tick {
+  background: rgb(255 138 158 / 55%);
+}
+
+.vstate__quote {
+  width: 100%;
+  padding: 8px 12px;
+  border-left: 2px solid var(--vstate-tone);
+  border-radius: 0 var(--ui-radius-control) var(--ui-radius-control) 0;
+  background: var(--ui-sunken);
+  color: var(--ui-text-2);
+  font-size: 13px;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.vstate__quote-label {
+  display: block;
+  margin-bottom: 2px;
+  color: var(--ui-text-3);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.vstate .vstate__fingerprint {
+  width: 100%;
+  margin: 0;
+  padding: 8px 12px;
+  color: var(--ui-text);
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: left;
+}
+
+.vstate__field {
+  width: 100%;
+  text-align: left;
+}
+
+.vstate__note {
+  color: var(--ui-text-3);
+  font-size: 13px;
+  text-wrap: pretty;
+}
+
+.vstate__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+}
+
+/* Labels stay on one line; a long one (Remove from saved servers) takes a row of its own. */
+.vstate__actions .button {
+  flex: 1 1 auto;
+  white-space: nowrap;
+}
+
+.vstate__danger {
+  color: var(--ui-danger-text);
+}
+
+.vstate__pulse {
+  animation: vstate-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes vstate-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes vstate-arc {
+  0% {
+    stroke-dasharray: 1 202;
+    stroke-dashoffset: 0;
+  }
+
+  50% {
+    stroke-dasharray: 100 202;
+    stroke-dashoffset: -35;
+  }
+
+  100% {
+    stroke-dasharray: 100 202;
+    stroke-dashoffset: -200;
+  }
+}
+
+@keyframes vstate-drain {
+  from {
+    stroke-dashoffset: 0;
+  }
+
+  to {
+    stroke-dashoffset: 201.06;
+  }
+}
+
+@keyframes vstate-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+/* No motion: the ring stays full (or a still arc while trying) and the text says the rest. */
+@media (prefers-reduced-motion: reduce) {
+  .vstate__arc--spin,
+  .vstate__arc--drain,
+  .vstate__pulse {
+    animation: none;
+  }
+}

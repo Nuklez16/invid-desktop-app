@@ -2,11 +2,12 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import type { Confirm } from "../../components/confirm";
 import { addressOf, loadBookmarks, removeBookmark, type Bookmark } from "../../services/voice/bookmarks";
 import { useVoice, type VoiceClient, type VoiceState } from "../../services/voice/client";
+import type { Ended } from "../../services/voice/state";
 import { jumpTo } from "../../services/voice/incoming";
 import { loadServerNotifyPrefs, onServerNotifyPrefs, type ServerNotifyPrefs } from "../../services/voice/notifications";
 import type { Category, Channel, ChannelKind, Member } from "../../services/voice/types";
 import { categoryMenu, channelMenu, memberMenu } from "./menus";
-import { act, sameAddress, type Address } from "./util";
+import { act, sameAddress, serverName, type Address } from "./util";
 
 /** A notification asked to open this message; taken by the next `showConnected`. */
 let wantedMessage: { channelId: string; messageId: number } | null = null;
@@ -31,6 +32,12 @@ export type Ask =
   | { kind: "permissions"; channel: Channel }
   | { kind: "bans" };
 
+/** What a saved server's connect starts with: a new certificate the person trusted, or a password they typed. */
+export interface ConnectAuth {
+  pin?: string;
+  password?: string;
+}
+
 /** What Voice mode is showing, shared by the sidebar and the main area. */
 export interface VoiceUi {
   voice: VoiceClient;
@@ -40,6 +47,8 @@ export interface VoiceUi {
   viewed: Bookmark | null;
   /** Whether the server on screen is the one the app is connected or connecting to. */
   here: boolean;
+  /** Why the connection to the server on screen ended, until closed; null when it didn't, or it is live again. */
+  ended: Ended | null;
   /** The channel whose text is shown. */
   shown: Channel | undefined;
   view(server: Address): void;
@@ -48,13 +57,15 @@ export interface VoiceUi {
   select(channelId: string): void;
   /** Removes a saved server, disconnecting first when it is the live one; the view moves to the connected or first saved server. */
   forget(server: Bookmark): Promise<void>;
-  /** Opens the connect dialog: for a new address, or for a saved server. */
-  connect(bookmark?: Bookmark): void;
+  /** Asks to remove a saved server (a confirmation), then removes it with `forget`. */
+  askRemove(server: Bookmark): void;
+  /** Opens the connect dialog: for a new address, or for a saved server, optionally with a certificate to trust or a password. */
+  connect(bookmark?: Bookmark, auth?: ConnectAuth): void;
   ask: Ask | null;
   setAsk(ask: Ask | null): void;
   confirm: Confirm | null;
   setConfirm(confirm: Confirm | null): void;
-  connecting: { bookmark?: Bookmark } | null;
+  connecting: { bookmark?: Bookmark; auth?: ConnectAuth } | null;
   closeConnect(): void;
   /** Joins a voice channel; text channels have no voice to join. */
   join(channel: Channel): void;
@@ -78,7 +89,7 @@ export function useVoiceUi(voice: VoiceClient): VoiceUi {
   const [selected, setSelected] = useState<string | null>(null);
   const [ask, setAsk] = useState<Ask | null>(null);
   const [confirm, setConfirm] = useState<Confirm | null>(null);
-  const [connecting, setConnecting] = useState<{ bookmark?: Bookmark } | null>(null);
+  const [connecting, setConnecting] = useState<{ bookmark?: Bookmark; auth?: ConnectAuth } | null>(null);
   const drafts = useRef(new Map<string, string>());
   const serverId = state.server?.id;
   const [notify, setNotify] = useState<ServerNotifyPrefs | null>(null);
@@ -112,10 +123,12 @@ export function useVoiceUi(voice: VoiceClient): VoiceUi {
   useEffect(() => drafts.current.clear(), [addressKey]);
 
   const live = state.phase !== "idle";
-  const target = viewedAddress ?? (live ? state.address : undefined) ?? saved[0] ?? null;
+  const target = viewedAddress ?? (live ? state.address : undefined) ?? state.ended?.server ?? saved[0] ?? null;
   const here = live && sameAddress(target, state.address);
+  // An ended connection stays on its server's page; other servers show as usual.
+  const ended = !here && state.ended && sameAddress(state.ended.server, target) ? state.ended : null;
   const viewed: Bookmark | null = target
-    ? saved.find((item) => sameAddress(item, target)) ?? { host: target.host, port: target.port, name: here ? state.server?.name ?? "" : "" }
+    ? saved.find((item) => sameAddress(item, target)) ?? { host: target.host, port: target.port, name: here ? state.server?.name ?? "" : ended?.server.name ?? "" }
     : null;
   const shown = !here ? undefined
     : state.channels.find((channel) => channel.id === selected)
@@ -129,9 +142,18 @@ export function useVoiceUi(voice: VoiceClient): VoiceUi {
   };
   const createChannel = (kind: ChannelKind | "category", categoryId?: string | null) => setAsk({ kind: "newChannel", channelKind: kind, categoryId });
   const menus = { voice, state, join, setAsk, setConfirm };
+  const forget = async (server: Bookmark) => {
+    if (live && sameAddress(server, state.address)) await voice.disconnect();
+    // Its ended page goes with it.
+    if (state.ended && sameAddress(server, state.ended.server)) voice.dismissEnded();
+    removeBookmark(server);
+    setSaved(loadBookmarks());
+    // With no address chosen the view falls back to the connected server, else the first saved one.
+    if (sameAddress(server, target)) setViewedAddress(null);
+  };
 
   return {
-    voice, state, saved, viewed, here, shown,
+    voice, state, saved, viewed, here, ended, shown,
     view: (server) => {
       setViewedAddress({ host: server.host, port: server.port });
       if (sameAddress(server, state.address) && state.channelId) setSelected(state.channelId);
@@ -149,14 +171,17 @@ export function useVoiceUi(voice: VoiceClient): VoiceUi {
       } else if (state.channelId) setSelected(state.channelId);
     },
     select: setSelected,
-    forget: async (server) => {
-      if (live && sameAddress(server, state.address)) await voice.disconnect();
-      removeBookmark(server);
-      setSaved(loadBookmarks());
-      // With no address chosen the view falls back to the connected server, else the first saved one.
-      if (sameAddress(server, target)) setViewedAddress(null);
+    forget,
+    askRemove: (server) => {
+      const isLive = live && sameAddress(server, state.address);
+      setConfirm({
+        title: "Remove saved server",
+        body: `Remove ${serverName(server)} (${addressOf(server)}) from your saved servers?${isLive ? " You're connected to it now, so you'll be disconnected first." : ""} You can add it again any time with Connect to a server.`,
+        label: "Remove",
+        run: () => forget(server),
+      });
     },
-    connect: (bookmark) => setConnecting({ bookmark }),
+    connect: (bookmark, auth) => setConnecting({ bookmark, auth }),
     ask, setAsk, confirm, setConfirm,
     connecting, closeConnect: () => setConnecting(null),
     join, createChannel,

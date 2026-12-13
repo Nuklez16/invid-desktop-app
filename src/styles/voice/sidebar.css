@@ -96,6 +96,27 @@
   background: var(--ui-online);
 }
 
+/* Not connected yet or any more: the connection pane's tone, pulsing while it tries. */
+.vserver__dot--warn {
+  background: var(--ui-warn);
+}
+
+.vserver__dot--idle {
+  background: var(--ui-text-3);
+}
+
+.vserver__dot--danger {
+  background: var(--ui-danger-text);
+}
+
+.vserver__dot.is-pulsing {
+  animation: vstate-pulse 1.2s ease-in-out infinite; /* keyframes in connection.css */
+}
+
+.vserver__text .vserver__sub--danger {
+  color: var(--ui-danger-text);
+}
+
 .vserver__unfold {
   flex: none;
   color: var(--ui-text-3);
@@ -199,6 +220,10 @@
   font-weight: 600;
 }
 
+.vswitcher__live.is-waiting {
+  color: var(--ui-warn);
+}
+
 .vswitcher__check {
   flex: none;
   color: var(--ui-accent);
@@ -284,6 +309,14 @@
   padding: 24px 20px;
   color: var(--ui-text-3);
   font-size: 13px;
+}
+
+.vchannels__state--warn {
+  color: var(--ui-warn);
+}
+
+.vchannels__state--danger {
+  color: var(--ui-danger-text);
 }
 
 .count--square {
@@ -526,6 +559,10 @@
 @media (prefers-reduced-motion: reduce) {
   .vmember .avatar__face {
     transition: none;
+  }
+
+  .vserver__dot.is-pulsing {
+    animation: none;
   }
 }
 

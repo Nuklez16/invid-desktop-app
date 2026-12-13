@@ -10,7 +10,7 @@ import type { Pokes } from "./pokes";
 import type { ServerLog } from "./serverLog";
 import { safeRole } from "./permissions";
 import { playSound } from "./sounds";
-import type { StateStore, VoiceState } from "./state";
+import type { Ended, StateStore, VoiceState } from "./state";
 import type { TextChannels } from "./text";
 import type { Threads } from "./threads";
 import type { Ban, Category, Channel, CustomEmoji, Me, Member, Override, Quality, Role, TextMessage, Thread, VoiceService } from "./types";
@@ -25,8 +25,13 @@ export interface EventHost {
   readonly typing: Typing;
   readonly pokes: Pokes;
   notice(title: string, message: string): void;
-  /** The server ended the connection on purpose; `notice` says why, `code` names it for a connect in progress. */
-  end(notice: string, code?: string): void;
+  /**
+   * The server ended the connection on purpose. `message` is the reason given
+   * (or what was refused, for "gave_up"); `code` names it for a connect in progress.
+   */
+  end(kind: Ended["kind"], message: string, code?: string): void;
+  /** The server said it is closing (restarting or shutting down), with its message or "". */
+  closing(message: string): void;
   /** Joins a channel's media with a token the server gave. */
   startMedia(channelId: string, token: string): Promise<void>;
 }
@@ -95,7 +100,7 @@ export function applyEvent(host: EventHost, frame: Frame): void {
       const message = typeof frame.message === "string" && frame.message
         ? frame.message
         : `You can be connected from up to ${Number(frame.max) || 5} devices at once. Disconnect one first.`;
-      host.end(message, "too_many_devices");
+      host.end("gave_up", message, "too_many_devices");
       break;
     }
     case "typing":
@@ -205,7 +210,7 @@ export function applyEvent(host: EventHost, frame: Frame): void {
         store.set({ channelId: null });
         keys.forgetVoice();
         void media.leave();
-        if (was === "running") host.notice("Voice is offline", "This server's voice service stopped. Text chat still works.");
+        if (was === "running") log.add("status", "volume_off", "The server's voice service stopped. Text chat still works.");
       }
       break;
     }
@@ -215,18 +220,18 @@ export function applyEvent(host: EventHost, frame: Frame): void {
     case "closing":
       // The socket closes next, and the app reconnects as for any lost connection.
       log.add("people", "link_off", reason ? `The server is closing: ${reason}` : "The server is closing");
-      host.notice("The server is restarting", reason || "It is shutting down or restarting. The app will reconnect.");
+      host.closing(reason);
       break;
     case "kicked":
       playSound("kicked");
-      host.end(reason ? `You were kicked: ${reason}` : "You were kicked from the server.");
+      host.end("kicked", reason);
       break;
     case "banned":
-      host.end(reason ? `You were banned: ${reason}` : "You were banned from the server.");
+      host.end("banned", reason);
       break;
     case "replaced":
       // Only a connection of the same device (another window, or a reconnect elsewhere) replaces this one.
-      host.end("This device connected to the server again from another window, so this one was disconnected.");
+      host.end("replaced", "");
       break;
     default:
       break;

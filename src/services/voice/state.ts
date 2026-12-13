@@ -35,9 +35,51 @@ export interface JumpRequest {
   seq: number;
 }
 
+export { RETRY_LIMIT } from "./reconnect";
+
+/** A lost connection being won back (phase "reconnecting"). */
+export interface Reconnect {
+  /** The attempt that is waiting or running, from 1. */
+  attempt: number;
+  /** Whether that attempt is running now; otherwise it is waiting for `nextAt`. */
+  trying: boolean;
+  /** When the waiting attempt starts (Date.now() ms) and how long the wait is in all; null while trying or offline. */
+  nextAt: number | null;
+  waitMs: number | null;
+  /** The computer has no internet connection: attempts are paused and not counted. */
+  offline: boolean;
+  /** The server said it was closing (restart or shutdown) before the connection dropped; its message, "" for none. */
+  restarting: string | null;
+  /** The voice channel to rejoin, by name; null when the person was in none. */
+  rejoin: string | null;
+}
+
+/**
+ * Why a connection ended and stayed ended, shown on the server's page until
+ * closed. "gave_up" is also used for a reconnect refused for a reason that
+ * will not pass by retrying and has no kind of its own (a protocol mismatch,
+ * a changed server identity, a full device list): `message` then says why,
+ * and is "" when the attempts simply ran out.
+ */
+export interface Ended {
+  kind: "gave_up" | "kicked" | "banned" | "replaced" | "certificate" | "password";
+  /** The server it was, to offer connecting again. */
+  server: { name: string; host: string; port: number };
+  /** The reason someone gave (kick, ban), why a reconnect was refused, or "". */
+  message: string;
+  /** For "certificate": the fingerprint the server shows now. */
+  fingerprint?: string;
+  /** For "password": whether a password was tried and refused. */
+  wrong?: boolean;
+}
+
 export interface VoiceState {
   phase: "idle" | "connecting" | "connected" | "reconnecting";
-  /** The server being connected to or connected. */
+  /** Set exactly while `phase` is "reconnecting". */
+  reconnect: Reconnect | null;
+  /** Why the last connection ended for good, until dismissed (`dismissEnded`). */
+  ended: Ended | null;
+  /** The server being connected to, connected, or reconnected to. */
   address?: { host: string; port: number };
   server?: { id: string; name: string; version: string };
   me?: Me;
@@ -64,8 +106,6 @@ export interface VoiceState {
   text: Record<string, ChannelText>;
   /** Unread text messages by channel, for channels not on screen. */
   unread: Record<string, number>;
-  /** Why the connection ended (kicked, banned, server closed), until dismissed. */
-  notice: string;
   messageLimit: number;
   /** Whether channels take files here, and how large. */
   fileLimit: FileLimit;
@@ -156,6 +196,8 @@ export interface LogEntry {
 
 export const IDLE: VoiceState = {
   phase: "idle",
+  reconnect: null,
+  ended: null,
   channels: [],
   categories: [],
   features: [],
@@ -172,7 +214,6 @@ export const IDLE: VoiceState = {
   sharePrompt: 0,
   text: {},
   unread: {},
-  notice: "",
   messageLimit: 2000,
   fileLimit: { maxBytes: 0, enabled: false },
   filesChanged: {},

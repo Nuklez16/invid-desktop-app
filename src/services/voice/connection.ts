@@ -1,6 +1,7 @@
 // The connection to one voice server: the tunnel, the HTTP steps that get a
 // session (docs/protocol.md in the voice server), the WebSocket with its
-// requests and replies, and the timing of reconnects.
+// requests and replies, and noticing when the server has gone quiet.
+// Reconnecting is timed by reconnect.ts and run by client.ts.
 //
 // Every connect or reconnect is an attempt with a generation. Closing the
 // connection (disconnect, cancel, a new connect) ends every attempt before it,
@@ -14,8 +15,14 @@ import { openTunnel, type Tunnel } from "./tunnel";
 import { PasswordNeeded, PROTOCOL, TrustNeeded, VoiceError, type ServerInfo } from "./types";
 
 export const REQUEST_TIMEOUT_MS = 10_000;
-/** Waits between reconnect attempts; the last repeats. */
-export const RETRY_MS = [2_000, 5_000, 10_000, 30_000];
+/**
+ * How long the server may say nothing before it is asked whether it is still
+ * there. A connection whose network went away stays open, with nothing coming
+ * through, until TCP gives up, which can take many minutes, and in the app
+ * the loopback tunnel keeps the page's side open for as long. So a request
+ * that goes unanswered for REQUEST_TIMEOUT_MS counts as the connection lost.
+ */
+export const PROBE_AFTER_MS = 10_000;
 
 export type Frame = Record<string, unknown>;
 
@@ -57,17 +64,6 @@ export function retryable(failure: unknown): boolean {
   return false;
 }
 
-/** What the person is told when reconnecting stops for good. */
-export function givenUp(failure: unknown): string {
-  if (failure instanceof TrustNeeded) {
-    return failure.changed
-      ? "This server's certificate changed since you last connected. Connect again to check it before trusting it."
-      : "This server's certificate needs your approval. Connect again to check it.";
-  }
-  if (failure instanceof PasswordNeeded) return "This server's password changed. Connect again to enter it.";
-  return failure instanceof Error && failure.message ? failure.message : "The connection to the server was lost.";
-}
-
 /** One connect or reconnect. `live` turns false once it has been overtaken. */
 export interface Attempt {
   readonly live: boolean;
@@ -97,8 +93,12 @@ export class ServerConnection {
   private readonly pending = new Map<number, { resolve: (value: Frame) => void; reject: (error: Error) => void; timer: number }>();
   private nextId = 1;
   private generation = 0;
-  private retryTimer?: number;
-  private retries = 0;
+  /** When anything last came from the server (performance.now()), and the check that asks when it has been quiet. */
+  private heardAt = 0;
+  private watchdog?: number;
+  private probing = false;
+  /** This person's id on the server, for the request that checks the server is there. */
+  private selfId = 0;
 
   constructor(private readonly events: ConnectionEvents) {}
 
@@ -169,6 +169,8 @@ export class ServerConnection {
       this.tunnel = tunnel;
       this.socket = socket;
       this.token = token;
+      this.selfId = Number((opened.hello.me as { id?: unknown } | undefined)?.id) || 0;
+      this.watch(socket);
       return { hello: opened.hello, info, tunnel };
     } catch (failure) {
       if (socket) {
@@ -189,6 +191,7 @@ export class ServerConnection {
         if (!greeted) socket.close();
       }, REQUEST_TIMEOUT_MS);
       socket.onmessage = (event) => {
+        this.heardAt = performance.now();
         let frame: Frame;
         try {
           frame = JSON.parse(String(event.data)) as Frame;
@@ -242,13 +245,44 @@ export class ServerConnection {
   }
 
   /**
-   * Closes the connection and ends every attempt in progress, including a
-   * reconnect that is waiting to run.
+   * Every few seconds, while the connection is quiet, asks the server
+   * something small. A reply of any kind, or any other frame, shows it is
+   * there; no reply in time means the connection is lost, though the socket
+   * still looks open. `member.info` about oneself changes nothing on the
+   * server and does not count as activity there.
    */
+  private watch(socket: WebSocket): void {
+    clearInterval(this.watchdog);
+    this.heardAt = performance.now();
+    this.probing = false;
+    this.watchdog = window.setInterval(() => {
+      if (this.socket !== socket || this.probing || performance.now() - this.heardAt < PROBE_AFTER_MS) return;
+      this.probing = true;
+      this.request("member.info", { userId: this.selfId }).catch((failure) => {
+        if (failure instanceof VoiceError && failure.code === "timeout") this.drop(socket);
+      }).finally(() => {
+        this.probing = false;
+      });
+    }, PROBE_AFTER_MS / 2);
+  }
+
+  /**
+   * Gives up on a socket that stopped answering. Closing it would wait for a
+   * closing handshake the server cannot answer, so it is let go of and the
+   * loss reported now.
+   */
+  private drop(socket: WebSocket): void {
+    if (this.socket !== socket) return;
+    socket.onclose = null;
+    socket.onmessage = null;
+    this.events.lost();
+  }
+
+  /** Closes the connection and ends every attempt in progress. */
   close(): void {
     this.generation += 1;
-    clearTimeout(this.retryTimer);
-    this.retryTimer = undefined;
+    clearInterval(this.watchdog);
+    this.watchdog = undefined;
     const socket = this.socket;
     this.socket = undefined;
     socket?.close();
@@ -260,26 +294,5 @@ export class ServerConnection {
     this.token = "";
     this.tunnel?.close();
     this.tunnel = undefined;
-  }
-
-  /** Runs `work` after the next wait in the reconnect backoff. */
-  retryLater(work: () => void): void {
-    clearTimeout(this.retryTimer);
-    const delay = RETRY_MS[Math.min(this.retries, RETRY_MS.length - 1)];
-    this.retries += 1;
-    this.retryTimer = window.setTimeout(() => {
-      this.retryTimer = undefined;
-      work();
-    }, delay);
-  }
-
-  /** A connection was made: the next loss starts the backoff from the beginning. */
-  connected(): void {
-    this.retries = 0;
-  }
-
-  /** Forgets the backoff, for a connection the person starts. */
-  resetRetries(): void {
-    this.retries = 0;
   }
 }

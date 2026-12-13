@@ -9,7 +9,7 @@ import { Login } from "../features/auth/Login";
 import { Messages } from "../features/messages/Messages";
 import { Session, type SignedIn } from "../services/api/auth";
 import { goOffline, unreadSummary, type UnreadSummary } from "../services/api/social";
-import { useVoice, VoiceClient } from "../services/voice/client";
+import { VoiceClient } from "../services/voice/client";
 import { watchVoiceNotifications } from "../services/voice/notifier";
 import { PokePopup } from "../features/voice/PokePopup";
 import { requestVoiceJump } from "../features/voice/useVoiceUi";
@@ -120,7 +120,6 @@ function Workspace({ session, onSignedOut }: { session: Session; onSignedOut: ()
   // The voice server connection belongs to the signed-in session and outlives
   // whichever screen is showing.
   const voice = useMemo(() => new VoiceClient(session), [session]);
-  const voiceNotice = useVoice(voice).notice;
   const [voiceOpen, setVoiceOpen] = useState(0);
   const [mode, setMode] = useState<"messages" | "voice">("messages");
   const prefsRef = useRef(prefs);
@@ -166,13 +165,6 @@ function Workspace({ session, onSignedOut }: { session: Session; onSignedOut: ()
     requestVoiceJump(channelId, messageId);
     setVoiceOpen((count) => count + 1);
   }), [voice]);
-
-  // Being kicked, banned or replaced ends the connection with a reason.
-  useEffect(() => {
-    if (!voiceNotice) return;
-    toast("Disconnected from the voice server", voiceNotice, true);
-    voice.dismissNotice();
-  }, [voiceNotice]);
 
   // Quit drops the person offline straight away. A crash or a sleeping
   // computer leaves the platform to notice the heartbeats have stopped.
