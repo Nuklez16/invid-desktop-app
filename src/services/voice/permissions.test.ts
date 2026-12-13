@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  can, canGrant, canServer, canTouchRole, memberCanView, memberColour, outranks, rolesOf, safeRole, sendBlockReason, timedOut, type PermissionState,
+  can, canGrant, canServer, canTouchRole, memberCanView, memberColour, nameColour, outranks, rolesOf, safeRole, sendBlockReason, timedOut, type PermissionState,
 } from './permissions.ts';
-import type { Role } from './types.ts';
+import type { Member, Role } from './types.ts';
 
 const role = (id: string, position: number, extra: Partial<Role> = {}): Role => ({
   id, name: id, colour: null, position, permissions: [], mentionable: false, hoist: false, ...extra,
@@ -109,4 +109,24 @@ test('safeRole keeps #rrggbb colours and drops anything else', () => {
   assert.equal(safeRole(role('a', 1, { colour: 7 as unknown as string })).colour, null);
   const kept = role('b', 2, { colour: '#000000' });
   assert.equal(safeRole(kept), kept);
+});
+
+test('a name in chat takes its highest coloured role, then the server default, then the theme', () => {
+  const roles = [role('everyone', 0), role('plain', 1), role('mod', 2, { colour: '#3e63dd' }), role('dj', 3, { colour: '#d97706' })];
+  const member = (id: number, memberRoles: string[]) => ({ id, username: `u${id}`, roles: memberRoles, admin: false }) as unknown as Member;
+  const state = {
+    roles,
+    members: [member(1, ['mod', 'dj']), member(2, ['plain']), member(3, [])],
+    knownMembers: [{ userId: 4, roleIds: ['mod'] }],
+    server: { nameColour: '#99aab5' as string | null },
+  };
+  assert.equal(nameColour(state, 1), '#d97706');
+  assert.equal(nameColour(state, 2), '#99aab5');
+  assert.equal(nameColour(state, 3), '#99aab5');
+  // Offline, from the known list; unknown, the default.
+  assert.equal(nameColour(state, 4), '#3e63dd');
+  assert.equal(nameColour(state, 99), '#99aab5');
+  // No default: the theme's colour. Anything but #rrggbb is ignored.
+  assert.equal(nameColour({ ...state, server: { nameColour: null } }, 3), undefined);
+  assert.equal(nameColour({ ...state, server: { nameColour: 'red;background:url(x)' } }, 3), undefined);
 });

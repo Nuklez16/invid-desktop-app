@@ -159,6 +159,23 @@ export function memberColour(roles: readonly Role[], member: Pick<Member, "roles
 const HEX_COLOUR = /^#[0-9a-f]{6}$/i;
 
 /**
+ * A name's colour in chat, the same for everyone including you: the
+ * person's highest role with a colour (live, or from the known list for
+ * someone offline), else the server's default name colour, else undefined
+ * for the theme's text colour.
+ */
+export function nameColour(
+  state: { roles: readonly Role[]; members: readonly Member[]; knownMembers: readonly { userId: number; roleIds: string[] }[] | null; server?: { nameColour?: string | null } },
+  userId: number,
+): string | undefined {
+  const live = state.members.find((member) => member.id === userId);
+  const known = live ? undefined : state.knownMembers?.find((member) => member.userId === userId);
+  const holder = live ?? (known ? { roles: known.roleIds, admin: false } : undefined);
+  const fallback = state.server?.nameColour;
+  return memberColour(state.roles, holder) ?? (typeof fallback === "string" && HEX_COLOUR.test(fallback) ? fallback : undefined);
+}
+
+/**
  * `role` with its colour kept only when it is `#rrggbb`. Colours go into
  * style attributes, so a modified server must not be able to send other CSS.
  */

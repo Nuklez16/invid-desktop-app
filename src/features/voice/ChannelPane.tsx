@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "preact/hooks";
+import { nameColour } from "../../services/voice/permissions";
 import type { Confirm } from "../../components/confirm";
 import { toastError } from "../../components/toast";
 import { Icon, OffIcon } from "../../components/ui";
@@ -206,7 +207,7 @@ export function ChannelPane({ voice, state, channel, draft, onDraft, onJoin, onC
           ? <ThreadPanel key={thread.id} voice={voice} state={state} channel={channel} thread={thread} onConfirm={onConfirm} onClose={() => setThreadId(null)} />
           : <ThreadLoading onClose={() => setThreadId(null)} />)}
         {panel === "search" && (
-          <SearchPanel voice={voice} me={state.me?.id} onJump={(result) => jumpTo(result.channelId, result.id)} onClose={() => setPanel(null)} />
+          <SearchPanel voice={voice} colourOf={(id) => nameColour(state, id)} onJump={(result) => jumpTo(result.channelId, result.id)} onClose={() => setPanel(null)} />
         )}
         {panel === "pins" && (
           <PinsPanel voice={voice} state={state} channelId={channel.id} name={label} onJump={(message) => jumpTo(message.channelId, message.id)} onClose={() => setPanel(null)} />

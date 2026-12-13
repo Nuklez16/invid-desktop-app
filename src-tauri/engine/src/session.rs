@@ -1022,8 +1022,18 @@ pub async fn connect(
         )
         .map(|_| ())
     };
+    tokio::pin!(streams);
     tokio::select! {
-        result = voice => result,
-        result = streams => result,
+        result = voice => {
+            // The voice worker ends as soon as the connection closes, which
+            // can be before the streams have handed over records already
+            // received: "left", or a kick's reason. Let them finish (QUIC
+            // still yields buffered data), and take their outcome if they do.
+            match tokio::time::timeout(Duration::from_millis(500), &mut streams).await {
+                Ok(streams) => streams,
+                Err(_) => result,
+            }
+        }
+        result = &mut streams => result,
     }
 }

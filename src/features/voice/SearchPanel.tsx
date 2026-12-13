@@ -8,7 +8,6 @@ import { clockTime } from "../../components/time";
 import { Icon, IconButton } from "../../components/ui";
 import type { VoiceClient } from "../../services/voice/client";
 import type { SearchResult, SearchStatus } from "../../services/voice/search";
-import { nameColor } from "./Chat";
 import { iso } from "./util";
 
 /** The id of the header's search box, for Ctrl+F. */
@@ -115,9 +114,10 @@ function Snippet({ snippet }: { snippet: SearchResult["snippet"] }) {
 }
 
 /** The results beside the chat, newest first, with the search's progress and Stop. */
-export function SearchPanel({ voice, me, onJump, onClose }: {
+export function SearchPanel({ voice, colourOf, onJump, onClose }: {
   voice: VoiceClient;
-  me: number | undefined;
+  /** A name's colour, undefined for the theme's (nameColour). */
+  colourOf: (userId: number) => string | undefined;
   onJump: (result: SearchResult) => void;
   onClose: () => void;
 }) {
@@ -158,7 +158,7 @@ export function SearchPanel({ voice, me, onJump, onClose }: {
               {result.pinned && <Icon name="push_pin" size={14} />}
             </span>
             <span class="vresult__meta">
-              <strong style={{ color: nameColor(result.author.id, me) }}>{result.author.username}</strong>
+              <strong style={{ color: colourOf(result.author.id) }}>{result.author.username}</strong>
               <small title={new Date(result.createdAt).toLocaleString()}>{new Date(result.createdAt).toLocaleDateString()} {clockTime(iso(result.createdAt))}</small>
             </span>
             {result.snippet.text
