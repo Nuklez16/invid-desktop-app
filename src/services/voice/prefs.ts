@@ -59,6 +59,8 @@ export interface VoicePrefs {
   showUsers: boolean;
   /** How the Members panel groups people. */
   membersGroup: "status" | "role";
+  /** Developer statistics: the engine's timing figures, shown in Settings and added to Copy diagnostics. */
+  developerStats: boolean;
   /** Kinds of server log entry hidden by its filters. */
   logHidden: string[];
   /** The server log's feed is muted: nothing new is added and nothing is counted. */
@@ -100,6 +102,7 @@ export const DEFAULT_VOICE_PREFS: VoicePrefs = {
   showLog: false,
   showUsers: false,
   membersGroup: "status",
+  developerStats: false,
   logHidden: [],
   logMuted: false,
   shareHeight: DEFAULT_SHARE_SETTINGS.height,

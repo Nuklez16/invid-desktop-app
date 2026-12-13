@@ -27,6 +27,9 @@ impl TimerResolution {
         // TIMERR_NOERROR is 0.
         Self(unsafe { windows::Win32::Media::timeBeginPeriod(1) } == 0)
     }
+    pub fn active(&self) -> bool {
+        self.0
+    }
 }
 impl Default for TimerResolution {
     fn default() -> Self {
@@ -53,6 +56,9 @@ impl AudioPriority {
         let mut index = 0u32;
         let task = if pro { windows::core::w!("Pro Audio") } else { windows::core::w!("Audio") };
         Self(unsafe { windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW(task, &mut index) }.ok())
+    }
+    pub fn active(&self) -> bool {
+        self.0.is_some()
     }
 }
 impl Drop for AudioPriority {

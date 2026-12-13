@@ -1,6 +1,6 @@
 [package]
 name = "invid-setup"
-version = "0.6.2"
+version = "0.6.3"
 description = "First-install setup for Invid Desktop on Windows"
 edition = "2024"
 

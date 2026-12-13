@@ -128,6 +128,10 @@ impl Microphone {
         Ok(true)
     }
 
+    /// Packet length in milliseconds.
+    pub fn frame_ms(&self) -> usize {
+        self.size.samples() / 48
+    }
     pub fn loss(&mut self, percent: i32) {
         self.encoder.loss(percent)
     }

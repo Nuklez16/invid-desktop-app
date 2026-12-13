@@ -562,6 +562,13 @@ async fn moving_to_another_voice_channel_keeps_everyone_hearing_each_other() {
     let to = now_ms();
     let (a, b) = (ana.longest_gap(2, both + 500, to), ben.longest_gap(1, both + 500, to));
     assert!(a <= MAX_GAP_MS && b <= MAX_GAP_MS, "gaps in the new channel: ana {a} ms, ben {b} ms (moved at {moved})");
+    // Developer statistics come with the stats each second.
+    let stats = ana.stats.lock().unwrap().clone();
+    let figures = &stats["diagnostics"];
+    assert_eq!(figures["frameMs"], 10, "{stats}");
+    for key in ["maxAudioTickUs", "jitterTargetMs", "lateTicks", "mostBlocksPerTick", "fecLossPercent", "rttMs"] {
+        assert!(figures[key].is_number(), "{key} missing: {stats}");
+    }
     for task in speaking {
         task.abort();
     }

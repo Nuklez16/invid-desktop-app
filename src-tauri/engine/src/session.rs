@@ -51,6 +51,9 @@ struct Config {
     quiet_all: bool,
     input_id: String,
     output_id: String,
+    /// Developer statistics: timing figures in native.stats in release builds too.
+    #[serde(default)]
+    debug: bool,
 }
 struct Audio {
     shares: crate::share::Shares,
@@ -97,6 +100,13 @@ struct State {
     downlink: (u64, u64),
     /// Smoothed upload loss in percent, for the encoder's in-band FEC.
     loss: f64,
+    /// Ticks this second that ran more than one block (the timer was late),
+    /// and the most blocks one tick ran.
+    late_ticks: u32,
+    most_blocks: u32,
+    /// Windows: whether 1 ms timers and MMCSS priority were granted.
+    timer_1ms: Option<bool>,
+    audio_priority: Option<bool>,
     /// Test builds only: whether the last mixed block was audible, to report onsets.
     #[cfg(feature = "testing")]
     test_loud: bool,
@@ -705,8 +715,15 @@ pub async fn run(
             let _resolution = invid_devices::TimerResolution::new();
             #[cfg(windows)]
             let _priority = invid_devices::AudioPriority::new(false);
+            #[cfg(windows)]
+            let granted = (_resolution.active(), _priority.active());
             let work = async move {
                 let mut state = State::default();
+                #[cfg(windows)]
+                {
+                    state.timer_1ms = Some(granted.0);
+                    state.audio_priority = Some(granted.1);
+                }
                 let mut pacer = Pacer::new();
                 // Test builds only: another tick period (INVID_TEST_TICK_US) and
                 // one block a tick (INVID_TEST_ONE_BLOCK), to compare timer behaviour.
@@ -740,6 +757,8 @@ pub async fn run(
                         _ = stats.tick(), if state.secured() => {
                             state.stats(&connection, &emit);
                             state.processing_us=0;
+                            state.late_ticks=0;
+                            state.most_blocks=0;
                             if state.retry_at.iter().flatten().any(|t|Instant::now()>=*t){
                                 let _ = state.configure(&queue);
                             }
@@ -747,6 +766,10 @@ pub async fn run(
                         _ = timer.tick(), if state.secured() => {
                             let start=Instant::now();
                             let due = if one_block { 1 } else { pacer.due(start) };
+                            if due > 1 {
+                                state.late_ticks += 1;
+                            }
+                            state.most_blocks = state.most_blocks.max(due);
                             for _ in 0..due {
                                 state.tick(&connection,&emit)?;
                             }
@@ -885,10 +908,14 @@ impl State {
             "packetsReceived":self.downlink.0,"lostReceived":self.downlink.1,
             "voiceBitrate":if audio.mic.activity().open {audio.bitrate}else{0}
         });
-        if cfg!(debug_assertions) {
+        // Developer statistics (or any debug build): local only, never sent on.
+        if cfg!(debug_assertions) || self.config.as_ref().is_some_and(|c| c.debug) {
             let (target, concealed) = audio.mixer.diagnostics();
             counters["diagnostics"] = json!({"maxAudioTickUs":self.processing_us,"jitterTargetMs":target,
-                "concealmentRequests":concealed,"rttMs":totals.path.rtt.as_millis()});
+                "concealmentRequests":concealed,"rttMs":totals.path.rtt.as_millis(),
+                "lateTicks":self.late_ticks,"mostBlocksPerTick":self.most_blocks,
+                "fecLossPercent":(self.loss * 10.).round() / 10.,"frameMs":audio.mic.frame_ms(),
+                "timer1ms":self.timer_1ms,"audioPriority":self.audio_priority});
         }
         emit(json!({"event":"native.stats","channelId":self.channel,"counters":counters}));
     }

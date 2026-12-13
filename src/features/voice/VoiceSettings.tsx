@@ -23,6 +23,7 @@ import {
 import { BUILT_IN_PACKS, QUIET_BY_DEFAULT, customPacks, importPack, playMentionSound, playSound, removePack, SOUND_EVENTS, soundOff, type CustomPack } from "../../services/voice/sounds";
 import { OwnDevices, SecurityCode } from "./ClientInfo";
 import { copyDiagnostics } from "./copyDiagnostics";
+import { DeveloperStats } from "./DeveloperStats";
 
 /** The quietest and loudest levels the meter and the sensitivity slider span, in dBFS. */
 const METER_MIN = -70;
@@ -282,6 +283,13 @@ export function VoiceAudio({ prefs, change, onHotkeys, voice }: VoicePrefsProps 
             )}
           ><Icon name="content_copy" size={18} />Copy diagnostics</button>
         </div>
+        <Switch
+          checked={prefs.developerStats}
+          label="Developer statistics"
+          hint="Timing and connection figures from the voice engine, shown here while you're in voice and added to Copy diagnostics. They stay on this computer."
+          onChange={(developerStats) => change({ developerStats })}
+        />
+        {prefs.developerStats && <DeveloperStats voice={voice} />}
       </fieldset>
     </>
   );

@@ -581,3 +581,27 @@ dl.vinfo dd {
   width: 8px;
   height: 8px;
 }
+
+/* Developer statistics, in Settings › Voice audio › Troubleshooting. */
+dl.vstats {
+  padding: 4px 12px;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-panel);
+  background: var(--ui-sunken);
+}
+
+dl.vstats > div {
+  cursor: help;
+}
+
+dl.vstats dd.vstats__warn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--ui-warn);
+}
+
+.vstats__empty {
+  color: var(--ui-text-3);
+  font-size: 13px;
+}
