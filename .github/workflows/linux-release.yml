@@ -6,10 +6,18 @@ name: Linux x64 packages
 # go on the GitHub release, and Linux users update by installing a newer one.
 # Voice is Windows-only for now, so the Linux app has messages without voice.
 
+# Release pull requests (into master) build and install-test the packages
+# before they merge, as this workflow can't be run by hand until it is there.
 on:
+  pull_request:
+    branches: [master]
   push:
     branches: [master]
   workflow_dispatch:
+
+concurrency:
+  group: linux-release-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
