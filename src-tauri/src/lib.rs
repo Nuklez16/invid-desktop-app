@@ -82,6 +82,15 @@ fn show_tray_menu(app: &AppHandle, cursor: PhysicalPosition<f64>) {
 }
 
 /// An item picked in the tray menu window. The menu hides first.
+/// Starts the updated app once an update is installed. The Windows installer
+/// restarts the app itself; on Linux the new AppImage or package is in place
+/// and this process is still the old version. An AppImage restarts from its
+/// own file (APPIMAGE), not from its mount.
+#[tauri::command]
+fn restart_after_update(app: AppHandle) {
+    app.restart();
+}
+
 #[tauri::command]
 fn tray_menu(app: AppHandle, action: String) {
     if let Some(menu) = app.get_webview_window(TRAY_MENU) {
@@ -272,6 +281,7 @@ pub fn run() {
             request_quit,
             system_idle_ms,
             tray_menu,
+            restart_after_update,
             voice_tunnel_open,
             voice_tunnel_close,
             native_session::voice_native_open,
@@ -313,11 +323,16 @@ pub fn run() {
             #[cfg(target_os = "linux")]
             let tray = {
                 let open = MenuItem::with_id(app, "open", "Open Invid Desktop", true, None::<&str>)?;
+                let updates = MenuItem::with_id(app, "updates", "Check for updates…", true, None::<&str>)?;
                 let quit = MenuItem::with_id(app, "quit", "Quit Invid Desktop", true, None::<&str>)?;
                 let rule = PredefinedMenuItem::separator(app)?;
-                tray.menu(&Menu::with_items(app, &[&open, &rule, &quit])?)
+                tray.menu(&Menu::with_items(app, &[&open, &updates, &rule, &quit])?)
                     .on_menu_event(|app, event| match event.id.as_ref() {
                         "open" => show_main_window(app),
+                        "updates" => {
+                            show_main_window(app);
+                            let _ = app.emit_to("main", "check-updates", ());
+                        }
                         "quit" => request_quit(app.clone()),
                         _ => {}
                     })

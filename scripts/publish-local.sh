@@ -1,17 +1,21 @@
 #!/usr/bin/env bash
-# Publishes a Windows build to the update feed from this machine, not from
-# GitHub Actions. GitHub still builds and signs the installer, which needs
-# Windows and the Tauri signing key; this downloads that build and runs
-# publish-windows-update.sh with the R2 keys from the release env file.
+# Publishes a build to the update feeds from this machine, not from GitHub
+# Actions. GitHub still builds and signs the packages, which needs Windows and
+# the Tauri signing key; this downloads that build and publishes it with the
+# R2 keys from the release env file:
 #
-#   scripts/publish-local.sh <run id of a "Windows x64 installer" run on master>
+#   scripts/publish-local.sh <run id>
+#
+# A "Windows x64 installer" run goes to windows-x64/latest.json
+# (publish-windows-update.sh), a "Linux x64 packages" run to
+# linux-x64/latest.json (publish-linux-update.sh).
 #
 # The env file (INVID_RELEASE_ENV, by default /root/.config/invid/release.env)
 # must be readable only by its owner and set R2_ACCOUNT_ID, AWS_ACCESS_KEY_ID
 # and AWS_SECRET_ACCESS_KEY. It is read, never sourced, so it runs nothing.
 set -euo pipefail
 
-run_id=${1:?Give the run id of a Windows x64 installer run on master}
+run_id=${1:?Give the run id of a Windows x64 installer or Linux x64 packages run on master}
 env_file=${INVID_RELEASE_ENV:-/root/.config/invid/release.env}
 repo=Nuklez16/invid-desktop-app
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -34,7 +38,11 @@ export AWS_DEFAULT_REGION=auto AWS_REQUEST_CHECKSUM_CALCULATION=WHEN_REQUIRED AW
 # Only a finished, successful build of master's current commit.
 read -r branch conclusion sha workflow < <(gh run view "$run_id" --repo "$repo" --json headBranch,conclusion,headSha,workflowName \
   -q '"\(.headBranch) \(.conclusion) \(.headSha) \(.workflowName | gsub(" "; "_"))"')
-[[ $workflow == Windows_x64_installer || $workflow == Windows_x64_update ]] || { printf 'Run %s is "%s", not a Windows build.\n' "$run_id" "${workflow//_/ }" >&2; exit 1; }
+case $workflow in
+  Windows_x64_installer | Windows_x64_update) artifact=invid-desktop-windows-x64 publish=scripts/publish-windows-update.sh ;;
+  Linux_x64_packages) artifact=invid-desktop-linux-x64 publish=scripts/publish-linux-update.sh ;;
+  *) printf 'Run %s is "%s", not a Windows or Linux build.\n' "$run_id" "${workflow//_/ }" >&2; exit 1 ;;
+esac
 [[ $branch == master && $conclusion == success ]] || { printf 'Run %s is on %s and ended %s; publish only a successful master build.\n' "$run_id" "$branch" "$conclusion" >&2; exit 1; }
 git -C "$here" fetch -q origin master
 master=$(git -C "$here" rev-parse origin/master)
@@ -46,6 +54,7 @@ scratch=$(mktemp -d -p "${TMPDIR:-/var/tmp}")
 cleanup() { git -C "$here" worktree remove --force "$scratch/source" 2>/dev/null || true; rm -rf "$scratch"; }
 trap cleanup EXIT
 git -C "$here" worktree add -q --detach "$scratch/source" "$sha"
-gh run download "$run_id" --repo "$repo" --name invid-desktop-windows-x64 --dir "$scratch/artifact"
+gh run download "$run_id" --repo "$repo" --name "$artifact" --dir "$scratch/artifact"
 cd "$scratch/source"
-bash scripts/publish-windows-update.sh "$scratch/artifact"
+[[ -f $publish ]] || { printf '%s built %s, which has no %s.\n' "$run_id" "${sha:0:7}" "$publish" >&2; exit 1; }
+bash "$publish" "$scratch/artifact"

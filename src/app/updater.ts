@@ -1,4 +1,4 @@
-import { isTauri } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 
 export type UpdateState =
@@ -7,8 +7,13 @@ export type UpdateState =
   | { phase: "installing"; from: string; to: string }
   | { phase: "error"; stage: "check" | "download" };
 
-/** Updates are published for the Windows installer only. */
-export const updatesSupported = isTauri() && navigator.userAgent.includes("Windows");
+const windows = navigator.userAgent.includes("Windows");
+
+/**
+ * Updates are published for the Windows installer and for the Linux AppImage,
+ * .deb and .rpm. A .deb or .rpm asks for an administrator password to install.
+ */
+export const updatesSupported = isTauri() && (windows || navigator.userAgent.includes("Linux"));
 
 /**
  * Checks the update feed and installs what it finds. Resolves "current" when
@@ -41,10 +46,20 @@ export async function runStartupUpdate(report: (state: UpdateState) => void): Pr
         report({ phase: "installing", from, to });
       }
     }, { timeout: 120_000 });
-    return "restarting";
   } catch {
     await update.close().catch(() => undefined);
     report({ phase: "error", stage: "download" });
     return "failed";
   }
+  // The Windows installer closes and restarts the app; on Linux the new
+  // version is in place and this one restarts into it.
+  if (!windows) {
+    try {
+      await invoke("restart_after_update");
+    } catch {
+      report({ phase: "error", stage: "download" });
+      return "failed";
+    }
+  }
+  return "restarting";
 }

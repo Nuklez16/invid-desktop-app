@@ -23,9 +23,11 @@ dist-ssr
 *.sln
 *.sw?
 
-# Local environment
+# Local environment, and release credentials (release.env holds the R2 keys
+# and update signing keys: keep it outside the repo, in ~/.config/invid/)
 .env
 .env.*
+*.env
 !.env.example
 
 # Playwright output

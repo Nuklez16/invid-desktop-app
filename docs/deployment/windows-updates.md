@@ -40,12 +40,16 @@ The updater downloads over HTTPS with rustls. The app installs aws-lc-rs as the 
 3. The publishing job verifies the installer checksum, uploads the installer, then publishes the manifest, reading each back through the R2 API. It then requests the public feed and raises a warning, without failing, if the hostname refuses the runner (bot protection can answer 403 to CI addresses). Publication rejects older versions and any different installer for an already published version.
 4. Download `Invid.au-Setup-<version>.exe` from the `invid-desktop-windows-x64-setup` artifact of a **Windows x64 installer** run for new users (see [Installers](#installers)). Verify the first rollout on Windows with an older updater-enabled version installed.
 
+### Linux
+
+The Linux app updates the same way, from `linux-x64/latest.json` in the same bucket (`src-tauri/tauri.linux.conf.json`). **Linux x64 packages** signs the AppImage, .deb and .rpm with the same Tauri key (`TAURI_SIGNING_PRIVATE_KEY`). Its artifact carries a `.sig` beside each package. The feed lists them as `linux-x86_64-appimage`, `linux-x86_64-deb` and `linux-x86_64-rpm`, and the updater picks the kind it was installed as. There is no plain `linux-x86_64` entry, so a build that can't tell how it was installed gets no update rather than the wrong kind. A .deb or .rpm update runs `pkexec dpkg -i` or `pkexec rpm -U`, which asks for an administrator password. Then the app restarts into the new version (`restart_after_update`), which on Windows the installer does instead. Only `scripts/publish-local.sh` publishes this feed: no workflow does.
+
 ### Publish from this machine
 
 The release machine publishes the feed itself, so GitHub only builds and signs. It needs the AWS CLI and the release env file, by default `/root/.config/invid/release.env` (or `INVID_RELEASE_ENV`), readable only by its owner, with `R2_ACCOUNT_ID`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` for a bucket-scoped R2 token. The same file holds the Invid Voice Server update key, which publishes to `voice-server/` in the same bucket.
 
 1. Run **Windows x64 installer** from `master` with publishing off. A push to `master` already starts one.
-2. `scripts/publish-local.sh <run id>`. It accepts only a successful run of the commit `master` is on now. It checks that commit out into a scratch worktree, so your checkout stays as it is, downloads the signed installer and runs `publish-windows-update.sh` with the keys from the env file, with all of that script's checks and read-backs.
+2. `scripts/publish-local.sh <run id>`, once for the Windows run and once for the Linux run (**Linux x64 packages** on `master`, which goes to `linux-x64/`). It accepts only a successful run of the commit `master` is on now. It checks that commit out into a scratch worktree, so your checkout stays as it is, downloads the signed installer and runs `publish-windows-update.sh` with the keys from the env file, with all of that script's checks and read-backs.
 
 The env file is read, never sourced. The workflow's own publish job still works when the `UPDATE_R2_*` secrets are set.
 
