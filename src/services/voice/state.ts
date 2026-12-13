@@ -5,7 +5,7 @@ import { useEffect, useState } from "preact/hooks";
 import { addressOf } from "./bookmarks";
 import type { OwnDevice } from "./keys";
 import type { MediaStatus, ScreenShare } from "./media";
-import type { Attachment, Ban, Channel, CustomEmoji, FileLimit, Me, Member, Override, Quality, Role, TextMessage, Thread, VoiceService } from "./types";
+import type { Attachment, Ban, Category, Channel, CustomEmoji, Feature, FileLimit, Me, Member, Override, Quality, Role, TextMessage, Thread, VoiceService } from "./types";
 
 /**
  * A channel's or thread's text: a window of its history (paging.ts), not all
@@ -42,6 +42,10 @@ export interface VoiceState {
   server?: { id: string; name: string; version: string };
   me?: Me;
   channels: Channel[];
+  /** Channel categories, in list order; empty on servers without them. */
+  categories: Category[];
+  /** What the server can do beyond protocol 1 (see `hasFeature`). */
+  features: string[];
   members: Member[];
   /** Whether the server's voice service is up. Text works without it. */
   service: VoiceService;
@@ -150,6 +154,8 @@ export interface LogEntry {
 export const IDLE: VoiceState = {
   phase: "idle",
   channels: [],
+  categories: [],
+  features: [],
   members: [],
   service: "stopped",
   channelId: null,
@@ -227,5 +233,8 @@ export function useVoice(client: VoiceSource): VoiceState {
   }, [client]);
   return state;
 }
+
+/** Whether the connected server has an optional ability; screens hide what it lacks. */
+export const hasFeature = (state: VoiceState, feature: Feature) => state.features.includes(feature);
 
 export const serverLabel = (state: VoiceState) => state.server?.name ?? (state.address ? addressOf(state.address) : "Voice server");

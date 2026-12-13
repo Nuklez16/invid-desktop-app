@@ -6,7 +6,7 @@
 
 import { useEffect, useRef, useState } from "preact/hooks";
 import { toastError } from "../../components/toast";
-import { Dialog, Icon, IconButton } from "../../components/ui";
+import { Dialog, Icon, IconButton, Switch } from "../../components/ui";
 import { loadVoicePrefs, saveVoicePrefs, type Hotkey, type TransmitMode, type VoicePrefs } from "../../services/voice/bookmarks";
 import { useVoice, type VoiceClient } from "../../services/voice/client";
 import { HOTKEY_ACTIONS, isBareKey, keysLabel, keysOf } from "../../services/voice/hotkeys";
@@ -96,16 +96,6 @@ interface SectionProps {
 const deviceOptions = (devices: MediaDeviceInfo[], kind: MediaDeviceKind, fallback: string) => devices
   .filter((device) => device.kind === kind && device.deviceId && device.deviceId !== "default" && device.deviceId !== "communications")
   .map((device, index) => <option key={device.deviceId} value={device.deviceId}>{device.label || `${fallback} ${index + 1}`}</option>);
-
-function Switch({ checked, label, hint, onChange }: { checked: boolean; label: string; hint?: string; onChange: (checked: boolean) => void }) {
-  return (
-    <label class="switch">
-      <input type="checkbox" role="switch" checked={checked} onChange={(event) => onChange(event.currentTarget.checked)} />
-      <span class="switch__track" />
-      <span class="switch__text"><span>{label}</span>{hint && <small>{hint}</small>}</span>
-    </label>
-  );
-}
 
 /**
  * The microphone, opened here for the test: its level for the meter, and

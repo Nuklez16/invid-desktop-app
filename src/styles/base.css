@@ -73,6 +73,17 @@ small {
   font-variation-settings: "FILL" 1;
 }
 
+/* Icons drawn in components/glyphs.tsx: sized by font-size like the font's. */
+.glyph {
+  width: 1em;
+  height: 1em;
+  fill: none;
+  stroke: currentcolor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
 .is-accent {
   color: var(--ui-accent);
 }

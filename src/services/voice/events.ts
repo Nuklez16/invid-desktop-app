@@ -12,7 +12,7 @@ import { playSound } from "./sounds";
 import type { StateStore, VoiceState } from "./state";
 import type { TextChannels } from "./text";
 import type { Threads } from "./threads";
-import type { Ban, Channel, CustomEmoji, Me, Member, Override, Quality, Role, TextMessage, Thread, VoiceService } from "./types";
+import type { Ban, Category, Channel, CustomEmoji, Me, Member, Override, Quality, Role, TextMessage, Thread, VoiceService } from "./types";
 
 export interface EventHost {
   readonly store: StateStore;
@@ -49,6 +49,11 @@ export function applyEvent(host: EventHost, frame: Frame): void {
       const after = channels.find((channel) => channel.id === mine)?.bitrate;
       if (after !== undefined && after !== before) void media.setBitrate(after).catch(() => undefined);
       store.set({ channels, text: keep(state.text), unread: keep(state.unread), overrides: keep(state.overrides) });
+      break;
+    }
+    case "categories": {
+      const categories = list<Category>(frame.categories);
+      if (categories) store.set({ categories });
       break;
     }
     case "roles": {

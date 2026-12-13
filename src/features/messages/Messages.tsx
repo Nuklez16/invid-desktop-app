@@ -5,7 +5,7 @@ import { ConfirmDialog, type Confirm } from "../../components/confirm";
 import { openMenu } from "../../components/contextMenu";
 import { shortTime } from "../../components/time";
 import { toast, toastError } from "../../components/toast";
-import { Avatar, Dialog, EmptyState, errorMessage, Icon, IconButton, isAbort, useDismiss } from "../../components/ui";
+import { Avatar, Dialog, EmptyState, errorMessage, Icon, IconButton, isAbort, Switch, useDismiss } from "../../components/ui";
 import type { Session } from "../../services/api/auth";
 import {
   leaveConversation,
@@ -514,7 +514,7 @@ export function Messages({ session, hidden, home, voice, voiceOpen, onMode, pref
             <Switch
               label="Mute all notifications"
               hint="Silences sounds, desktop notifications and taskbar flashes. Also in the tray menu."
-              on={prefs.muted}
+              checked={prefs.muted}
               onChange={(muted) => onPrefs({ ...prefs, muted })}
             />
           </section>
@@ -523,13 +523,13 @@ export function Messages({ session, hidden, home, voice, voiceOpen, onMode, pref
             <Switch
               label="Message sounds"
               hint="Play a sound when a message arrives"
-              on={prefs.sound}
+              checked={prefs.sound}
               onChange={(sound) => onPrefs({ ...prefs, sound })}
             />
             <Switch
               label="Play while Invid Desktop is in front"
               hint="Off means sounds only play when you are in another window"
-              on={prefs.soundFocused}
+              checked={prefs.soundFocused}
               onChange={(soundFocused) => onPrefs({ ...prefs, soundFocused })}
             />
           </section>
@@ -539,19 +539,19 @@ export function Messages({ session, hidden, home, voice, voiceOpen, onMode, pref
               <Switch
                 label="Desktop notifications"
                 hint="Show who wrote and what they said when Invid Desktop is not in front"
-                on={prefs.desktop}
+                checked={prefs.desktop}
                 onChange={(desktop) => onPrefs({ ...prefs, desktop })}
               />
               <Switch
                 label="Flash the taskbar button"
                 hint="Until you come back to the window"
-                on={prefs.flash}
+                checked={prefs.flash}
                 onChange={(flash) => onPrefs({ ...prefs, flash })}
               />
               <Switch
                 label="Open Invid Desktop when I sign in to my computer"
                 hint="Starts in the tray so you don't miss messages"
-                on={atSignIn}
+                checked={atSignIn}
                 onChange={(on) => {
                   setAtSignIn(on);
                   openAtSignIn.set(on).catch((failure) => {
@@ -566,15 +566,5 @@ export function Messages({ session, hidden, home, voice, voiceOpen, onMode, pref
       )}
       {confirm && <ConfirmDialog confirm={confirm} onClose={() => setConfirm(null)} />}
     </div>
-  );
-}
-
-function Switch({ label, hint, on, onChange }: { label: string; hint: string; on: boolean; onChange: (on: boolean) => void }) {
-  return (
-    <label class="switch">
-      <input type="checkbox" role="switch" checked={on} onChange={(event) => onChange(event.currentTarget.checked)} />
-      <span class="switch__track" />
-      <span class="switch__text"><span>{label}</span><small>{hint}</small></span>
-    </label>
   );
 }

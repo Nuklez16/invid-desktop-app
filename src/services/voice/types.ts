@@ -16,7 +16,31 @@ export interface ServerInfo {
   online: number;
   maxUsers: number;
   version: string;
+  /** What the server can do beyond protocol 1; missing on servers older than 0.3.0. */
+  features?: string[];
 }
+
+/** Optional server abilities, named in `features` of `/api/info` and `hello`. */
+export type Feature = "categories" | "channel.description" | "channel.limit";
+
+/** The icons a category can carry: Material Symbols names the server accepts. */
+export const CATEGORY_ICONS = [
+  "folder", "sports_esports", "emoji_events", "campaign", "groups", "shield", "school", "videocam",
+  "mic", "star", "bolt", "local_fire_department", "military_tech", "calendar_month", "coffee", "lock",
+] as const;
+
+/** A heading that groups channels in the channel list. */
+export interface Category {
+  id: string;
+  name: string;
+  /** One of CATEGORY_ICONS. */
+  icon: string;
+  position: number;
+}
+
+/** The longest channel description and the highest user limit the server takes. */
+export const DESCRIPTION_MAX = 2000;
+export const USER_LIMIT_MAX = 99;
 
 /** Voice channels are joined to talk and keep a chat; text channels only chat, as in Discord. */
 export type ChannelKind = "voice" | "text";
@@ -36,6 +60,12 @@ export interface Channel {
   slowmode?: number;
   /** Null except on threads. */
   parentId?: string | null;
+  /** The category it is listed under; null or missing for none. */
+  categoryId?: string | null;
+  /** Longer text shown in Channel info; links and image links are shown as such. Missing on older servers. */
+  description?: string;
+  /** How many people a voice channel holds; 0 or missing is no limit. */
+  userLimit?: number;
 }
 
 /**

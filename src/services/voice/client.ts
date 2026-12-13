@@ -34,6 +34,7 @@ import { Threads, type ThreadChange } from "./threads";
 import { Transfers } from "./transfers";
 import {
   VoiceError,
+  type Category,
   type Channel,
   type ChannelFile,
   type CustomEmoji,
@@ -290,6 +291,8 @@ export class VoiceClient {
       server: hello.server as VoiceState["server"],
       me,
       channels: hello.channels as Channel[],
+      categories: (hello.categories as Category[] | undefined) ?? [],
+      features: (hello.features as string[] | undefined) ?? [],
       members: hello.members as Member[],
       service: hello.voice as VoiceService,
       messageLimit: limits?.message ?? IDLE.messageLimit,
@@ -699,11 +702,11 @@ export class VoiceClient {
     return this.request("key.redeem", { key });
   }
 
-  createChannel(input: Pick<Channel, "name" | "kind" | "topic"> & Partial<Pick<Channel, "bitrate" | "screenshare" | "slowmode">>): Promise<{ channel: Channel }> {
+  createChannel(input: Pick<Channel, "name" | "kind" | "topic"> & Partial<Pick<Channel, "bitrate" | "screenshare" | "slowmode" | "categoryId" | "description" | "userLimit">>): Promise<{ channel: Channel }> {
     return this.request("channel.create", input);
   }
 
-  updateChannel(channelId: string, change: Partial<Pick<Channel, "name" | "topic" | "bitrate" | "screenshare" | "slowmode">> & { isDefault?: true }): Promise<unknown> {
+  updateChannel(channelId: string, change: Partial<Pick<Channel, "name" | "topic" | "bitrate" | "screenshare" | "slowmode" | "categoryId" | "description" | "userLimit">> & { isDefault?: true }): Promise<unknown> {
     return this.request("channel.update", { channelId, ...change });
   }
 
@@ -713,6 +716,19 @@ export class VoiceClient {
 
   reorderChannels(ids: string[]): Promise<unknown> {
     return this.request("channel.reorder", { ids });
+  }
+
+  createCategory(input: Pick<Category, "name" | "icon">): Promise<{ category: Category }> {
+    return this.request("category.create", input);
+  }
+
+  updateCategory(id: string, change: Partial<Pick<Category, "name" | "icon">>): Promise<unknown> {
+    return this.request("category.update", { id, ...change });
+  }
+
+  /** Deletes a category; its channels stay, under no category. */
+  deleteCategory(id: string): Promise<unknown> {
+    return this.request("category.delete", { id });
   }
 
   /** Pokes someone, with an optional note only their devices can read. */
