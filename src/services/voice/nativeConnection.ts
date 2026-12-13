@@ -14,6 +14,8 @@ export class NativeConnection {
   }
   onmessage: ((event: MessageEvent<string>) => void) | null = null;
   onclose: (() => void) | null = null;
+  /** Why it never opened, from the engine ("unreachable", "certificate", "incompatible", "refused"), if it said. */
+  closeReason: string | null = null;
   readonly port: number;
   private readonly devices = new DeviceSelection(resolveAudio, (command) => this.local(command), (input) => this.failure(input));
   private readonly devicesChanged = () => this.devices.devicesChanged();
@@ -24,6 +26,19 @@ export class NativeConnection {
     events.onmessage = (record) => {
       if (this.status === "closed") return;
       if (record === null) return this.close();
+      // The engine's own word on why it could not open: comes before the close, and opens nothing.
+      if (this.status === "connecting" && record.includes('"native.closed"')) {
+        let closing: { event?: unknown; reason?: unknown } | null = null;
+        try {
+          closing = JSON.parse(record) as { event?: unknown; reason?: unknown };
+        } catch {
+          // Not JSON: handled as any other record below.
+        }
+        if (closing?.event === "native.closed") {
+          if (typeof closing.reason === "string") this.closeReason = closing.reason;
+          return;
+        }
+      }
       this.status = "open";
       this.onmessage?.(new MessageEvent("message", { data: record }));
     };

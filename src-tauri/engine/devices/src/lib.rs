@@ -18,6 +18,29 @@ pub struct Endpoint {
     pub label: String,
     pub capture: bool,
 }
+/// Wakes this process's timers every millisecond while held, instead of on
+/// Windows' 15.6 ms clock, so a 5 ms audio tick comes on time. Since Windows
+/// 10 2004 this applies to this process only; it ends when dropped.
+pub struct TimerResolution(bool);
+impl TimerResolution {
+    pub fn new() -> Self {
+        // TIMERR_NOERROR is 0.
+        Self(unsafe { windows::Win32::Media::timeBeginPeriod(1) } == 0)
+    }
+}
+impl Default for TimerResolution {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl Drop for TimerResolution {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::Media::timeEndPeriod(1) };
+        }
+    }
+}
+
 struct Apartment;
 impl Apartment {
     fn open() -> Result<Self> {

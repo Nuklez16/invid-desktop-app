@@ -1,8 +1,8 @@
-// The User List: everyone the server has seen, grouped by whether they are
+// The Members panel: everyone the server has seen, grouped by whether they are
 // connected now. `member.list` says who is known; the live members say who
 // is online or away, so presence never comes from the list itself.
 
-import { ADMIN_ROLE, highestPosition, memberColour } from "./permissions.ts";
+import { ADMIN_ROLE, highestPosition, memberColour, rolesOf } from "./permissions.ts";
 import type { KnownMember, Member, Role } from "./types.ts";
 
 /** Longest name kept from the server, as a modified one could send any length. */
@@ -159,4 +159,68 @@ export function lastSeenLabel(at: number, now = Date.now()): string {
   const months = Math.floor(days / 30);
   if (months < 12) return `Last seen ${plural(months, "month")}`;
   return "Last seen over a year ago";
+}
+
+/** How the Members panel groups people: by presence, or by their highest role. */
+export type MemberGrouping = "status" | "role";
+
+export interface MemberSection {
+  key: string;
+  label: string;
+  /** A role's `#rrggbb`, for its dot; null for a presence group or a role without one. */
+  colour: string | null;
+  /** The presence a status group shows, for its dot. */
+  presence?: Presence;
+  entries: UserListEntry[];
+}
+
+const STATUS_SECTIONS: { presence: Presence; label: string }[] = [
+  { presence: "online", label: "Online" },
+  { presence: "away", label: "Idle" },
+  { presence: "offline", label: "Offline" },
+];
+
+/** Whether a name has the search in it, ignoring case and accents. */
+export function nameMatches(name: string, query: string): boolean {
+  const needle = query.trim();
+  if (!needle) return true;
+  const fold = (text: string) => text.normalize("NFD").replace(/\p{M}/gu, "").toLocaleLowerCase();
+  return fold(name).includes(fold(needle));
+}
+
+/**
+ * The Members panel's sections: the groups from `groupUsers` with only the
+ * names that match `query`, by presence (Online, Idle, Offline) or by each
+ * person's highest role, highest role first and "No role" last; online before
+ * idle before offline within a role. Empty sections are left out.
+ */
+export function memberSections(groups: UserListGroups, roles: readonly Role[], by: MemberGrouping, query = ""): MemberSection[] {
+  const keep = (entries: UserListEntry[]) => entries.filter((entry) => nameMatches(entry.name, query));
+  if (by === "status") {
+    return STATUS_SECTIONS
+      .map(({ presence, label }) => ({ key: presence, label, colour: null, presence, entries: keep(groups[presence]) }))
+      .filter((section) => section.entries.length > 0);
+  }
+  const byRole = new Map<string, MemberSection>();
+  const none: MemberSection = { key: "none", label: "No role", colour: null, entries: [] };
+  for (const entry of keep([...groups.online, ...groups.away, ...groups.offline])) {
+    const top = rolesOf(roles, entry.live ?? entry.member)[0];
+    if (!top) {
+      none.entries.push(entry);
+      continue;
+    }
+    if (!byRole.has(top.id)) byRole.set(top.id, { key: `role-${top.id}`, label: top.name, colour: top.colour, entries: [] });
+    byRole.get(top.id)!.entries.push(entry);
+  }
+  const ranked = [...byRole.entries()]
+    .sort(([a], [b]) => (roles.find((role) => role.id === b)?.position ?? 0) - (roles.find((role) => role.id === a)?.position ?? 0))
+    .map(([, section]) => section);
+  return [...ranked, none].filter((section) => section.entries.length > 0);
+}
+
+/** "3 online · 12 members", or only who is online until the known list has loaded. */
+export function memberSummary(groups: UserListGroups, loaded: boolean): string {
+  const online = groups.online.length + groups.away.length;
+  const total = online + groups.offline.length;
+  return loaded ? `${online} online · ${total} ${total === 1 ? "member" : "members"}` : `${online} online`;
 }

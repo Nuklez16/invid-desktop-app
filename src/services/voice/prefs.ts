@@ -55,8 +55,10 @@ export interface VoicePrefs {
   awayMessage: string;
   /** Whether the server log panel is open beside the chat. */
   showLog: boolean;
-  /** Whether the User List is open beside the chat. */
+  /** Whether the Members panel is open beside the chat. */
   showUsers: boolean;
+  /** How the Members panel groups people. */
+  membersGroup: "status" | "role";
   /** Kinds of server log entry hidden by its filters. */
   logHidden: string[];
   /** The server log's feed is muted: nothing new is added and nothing is counted. */
@@ -97,6 +99,7 @@ export const DEFAULT_VOICE_PREFS: VoicePrefs = {
   awayMessage: "",
   showLog: false,
   showUsers: false,
+  membersGroup: "status",
   logHidden: [],
   logMuted: false,
   shareHeight: DEFAULT_SHARE_SETTINGS.height,
@@ -136,6 +139,7 @@ export function cleanVoicePrefs(stored: unknown): VoicePrefs {
   }
   prefs.userVolume = volumes;
   if (!["voice", "ptt", "continuous"].includes(prefs.transmit as string)) prefs.transmit = DEFAULT_VOICE_PREFS.transmit;
+  if (!["status", "role"].includes(prefs.membersGroup as string)) prefs.membersGroup = DEFAULT_VOICE_PREFS.membersGroup;
   prefs.outputVolume = Math.min(1, Math.max(0, prefs.outputVolume as number));
   prefs.soundVolume = Math.min(1, Math.max(0, prefs.soundVolume as number));
   prefs.mentionVolume = Math.min(1, Math.max(0, prefs.mentionVolume as number));

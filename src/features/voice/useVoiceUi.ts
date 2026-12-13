@@ -79,7 +79,7 @@ export interface VoiceUi {
   /** Puts a person held and dropped (useMemberDrag) in a channel, or out of voice with null. Moving yourself is joining. */
   drop(memberId: number, channelId: string | null): void;
   channelMenu(event: MouseEvent, channel: Channel): void;
-  /** A person's menu; `offline` for someone known but not connected (the User List), with what works on them. */
+  /** A person's menu; `offline` for someone known but not connected (the Members panel), with what works on them. */
   memberMenu(event: MouseEvent, member: Member, offline?: boolean): void;
   categoryMenu(event: MouseEvent, category: Category): void;
   /** Unsent text in each channel's message box, kept while switching channels or modes. */

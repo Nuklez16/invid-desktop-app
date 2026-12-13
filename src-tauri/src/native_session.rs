@@ -80,7 +80,14 @@ impl Session {
                 Ok(forward.send(Some(data))?)
             })
             .await;
-            drop(result);
+            // Why it could not open, for the app's message; never the error
+            // itself, which can name addresses.
+            if let Err(error) = result {
+                if let Some(failure) = error.downcast_ref::<invid_engine::transport::OpenFailure>() {
+                    let reason = serde_json::json!({ "event": "native.closed", "reason": failure.code() });
+                    let _ = events.send(Some(reason.to_string()));
+                }
+            }
             let _ = events.send(None);
         });
         Self {

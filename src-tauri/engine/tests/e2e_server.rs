@@ -579,3 +579,32 @@ async fn leaving_the_server_drops_roles_and_the_list_entry_then_ends_the_connect
     let again = list["members"].as_array().unwrap().iter().find(|m| m["userId"] == 2).cloned().expect("listed again");
     assert_eq!(again["roleIds"], json!([]), "{again}");
 }
+
+/// Why opening failed, as the app gets it.
+async fn open_failure(port: u16, verifier: Arc<dyn ServerCertVerifier>, ticket: &str) -> invid_engine::transport::OpenFailure {
+    let opened = invid_engine::transport::Transport::open(([127, 0, 0, 1], port).into(), "localhost", verifier, ticket.to_owned().into()).await;
+    let error = opened.err().expect("the connection should not open");
+    *error.downcast_ref::<invid_engine::transport::OpenFailure>().unwrap_or_else(|| panic!("unclassified: {error}"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connection_that_cannot_open_says_why() {
+    use invid_engine::transport::OpenFailure;
+    let Some(server) = Server::start() else { return };
+    let session = server.ask(json!({"op":"session","user":{"id":71,"name":"why"}}));
+    let port = session["port"].as_u64().unwrap() as u16;
+    let pinned: Arc<dyn ServerCertVerifier> = Arc::new(Pinned(server.cert.clone()));
+
+    // A ticket the relay never issued: the server drops it.
+    assert_eq!(open_failure(port, pinned.clone(), &"ab".repeat(32)).await, OpenFailure::Refused);
+
+    // A certificate other than the one confirmed: refused before any ticket is sent.
+    let other: Arc<dyn ServerCertVerifier> = Arc::new(Pinned(CertificateDer::from(vec![0u8; 8])));
+    assert_eq!(open_failure(port, other, session["ticket"].as_str().unwrap()).await, OpenFailure::Certificate);
+
+    // Nothing answers over UDP (only TCP forwarded, or a firewall): unreachable.
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let silent_port = silent.local_addr().unwrap().port();
+    assert_eq!(open_failure(silent_port, pinned, &"cd".repeat(32)).await, OpenFailure::Unreachable);
+    drop(silent);
+}

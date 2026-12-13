@@ -8,6 +8,7 @@
 // so a slow attempt that finishes afterwards closes what it opened and stops,
 // rather than bringing back a connection nobody wants or tearing down a newer one.
 
+import { openFailure } from "./openFailure";
 import { NativeConnection } from "./nativeConnection";
 import type { Session } from "../api/auth";
 import { ApiError } from "../api/client";
@@ -54,7 +55,7 @@ export async function call<T>(url: string, body?: object): Promise<T> {
 }
 
 /** Codes of failures that may go away by trying again. */
-const PASSING = new Set(["unreachable", "server_error", "full", "slow_down", "timeout", "disconnected", "voice_offline"]);
+const PASSING = new Set(["unreachable", "udp_unreachable", "server_error", "full", "slow_down", "timeout", "disconnected", "voice_offline"]);
 
 /**
  * Whether a reconnect that failed this way is worth trying again. A changed
@@ -181,7 +182,7 @@ export class ServerConnection {
         throw failure;
       }
       attempt.check();
-      const opened = await this.openSocket(new NativeConnection(tunnel, ticket));
+      const opened = await this.openSocket(new NativeConnection(tunnel, ticket), bookmark.port);
       socket = opened.socket;
       attempt.check();
       if (opened.hello.protocol !== protocol || (opened.hello.me as { id?: number })?.id !== session.user.id) {
@@ -204,7 +205,7 @@ export class ServerConnection {
   }
 
   /** Waits for the server’s `hello`. */
-  private openSocket(socket: NativeConnection): Promise<{ socket: NativeConnection; hello: Frame }> {
+  private openSocket(socket: NativeConnection, serverPort: number): Promise<{ socket: NativeConnection; hello: Frame }> {
     return new Promise((resolve, reject) => {
       let greeted = false;
       const timer = window.setTimeout(() => {
@@ -228,7 +229,7 @@ export class ServerConnection {
       };
       socket.onclose = () => {
         clearTimeout(timer);
-        if (!greeted) reject(new VoiceError("unreachable", "The server closed the connection."));
+        if (!greeted) reject(openFailure(socket.closeReason, serverPort));
         else if (this.socket === socket) this.events.lost();
       };
     });
@@ -322,3 +323,4 @@ export class ServerConnection {
     this.tunnel = undefined;
   }
 }
+

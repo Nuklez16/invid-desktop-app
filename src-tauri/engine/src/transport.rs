@@ -8,6 +8,47 @@ use tokio::{
 };
 use zeroize::Zeroizing;
 
+/// How long each step of opening a connection may take.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// TLS alerts are carried as QUIC transport error codes 0x100 to 0x1ff.
+fn is_crypto(code: u64) -> bool {
+    (0x100..0x200).contains(&code)
+}
+
+/// Why a connection could not be opened, for the app to explain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenFailure {
+    /// No answer over UDP: the port is closed or only TCP is forwarded.
+    Unreachable,
+    /// The server's certificate is not the one confirmed for it.
+    Certificate,
+    /// The server answered but speaks something this app can't.
+    Incompatible,
+    /// The server dropped the session's ticket.
+    Refused,
+}
+
+impl OpenFailure {
+    /// The stable name the app shows its own message for.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Unreachable => "unreachable",
+            Self::Certificate => "certificate",
+            Self::Incompatible => "incompatible",
+            Self::Refused => "refused",
+        }
+    }
+}
+
+impl std::fmt::Display for OpenFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl std::error::Error for OpenFailure {}
+
 /// TLS 1.3 with X25519MLKEM768 only. The suites are listed in preference
 /// order. rustls refuses QUIC unless TLS13_AES_128_GCM_SHA256 is also
 /// offered, because RFC 9001 protects Initial packets with it, so it goes
@@ -72,31 +113,52 @@ impl Transport {
             .parse()?,
         )?;
         endpoint.set_default_client_config(config);
-        timeout(Duration::from_secs(10), async {
-            let connection = endpoint.connect(addr, host)?.await?;
-            if connection.max_datagram_size().unwrap_or(0) < 1152 {
-                return Err("datagram support required".into());
+        // The handshake: no answer at all is almost always UDP blocked on the
+        // way (only TCP forwarded), as the sign-in before it worked over TCP.
+        let connection = match timeout(OPEN_TIMEOUT, endpoint.connect(addr, host)?).await {
+            Err(_) | Ok(Err(quinn::ConnectionError::TimedOut)) => return Err(OpenFailure::Unreachable.into()),
+            Ok(Err(quinn::ConnectionError::TransportError(error))) if is_crypto(error.code.into()) => {
+                // This side refused the server's certificate.
+                return Err(OpenFailure::Certificate.into());
             }
+            Ok(Err(quinn::ConnectionError::ConnectionClosed(close))) if is_crypto(close.error_code.into()) => {
+                // The server refused this side's TLS: no suite or group in common.
+                return Err(OpenFailure::Incompatible.into());
+            }
+            Ok(result) => result?,
+        };
+        if connection.max_datagram_size().unwrap_or(0) < 1152 {
+            return Err(OpenFailure::Incompatible.into());
+        }
+        // The ticket: a server that drops the connection here did not know it
+        // (expired, or its relay restarted since it was issued).
+        let streams = timeout(OPEN_TIMEOUT, async {
             let (mut send, mut recv) = connection.open_bi().await?;
             send.write_all(ticket.as_bytes()).await?;
             if recv.read_u8().await? != 2 {
-                return Err("protocol mismatch".into());
+                return Ok(Err(OpenFailure::Incompatible));
             }
             let (mut text_send, mut text_recv) = connection.open_bi().await?;
             text_send.write_all(b"T").await?;
             if text_recv.read_u8().await? != 2 {
-                return Err("text protocol mismatch".into());
+                return Ok(Err(OpenFailure::Incompatible));
             }
-            Ok(Self {
-                _endpoint: endpoint,
-                connection,
-                send,
-                recv,
-                text_send,
-                text_recv,
-            })
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Ok((send, recv, text_send, text_recv)))
         })
-        .await?
+        .await;
+        let (send, recv, text_send, text_recv) = match streams {
+            Ok(Ok(Ok(streams))) => streams,
+            Ok(Ok(Err(failure))) => return Err(failure.into()),
+            Err(_) | Ok(Err(_)) => return Err(OpenFailure::Refused.into()),
+        };
+        Ok(Self {
+            _endpoint: endpoint,
+            connection,
+            send,
+            recv,
+            text_send,
+            text_recv,
+        })
     }
     /// Ends with Ok once the server finishes its side of the stream (after a
     /// kick or ban), having delivered every record before the finish.

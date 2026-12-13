@@ -564,6 +564,75 @@ fn volumes(mixer: &mut Mixer, room: &Room, config: &Config) {
     }
 }
 
+/// One audio block's time.
+const BLOCK: Duration = Duration::from_millis(5);
+/// The most blocks one late tick catches up; further behind, it starts over.
+const CATCH_UP: u32 = 8;
+
+/// Keeps audio at real time whatever the timer does. A tick may come late:
+/// Windows wakes threads on a 15.6 ms clock unless asked for better, so a
+/// 5 ms timer fires about every third block. Each tick runs every block
+/// that is due, so playback gets 200 blocks a second, not a third of them.
+struct Pacer {
+    next: Option<Instant>,
+}
+impl Pacer {
+    fn new() -> Self {
+        Self { next: None }
+    }
+    /// How many blocks are due at `now`: none for an early tick, several for
+    /// a late one. A long stall (media paused, the machine slept, the thread
+    /// starved) starts over with one block rather than rushing out a backlog
+    /// no one will hear in time.
+    fn due(&mut self, now: Instant) -> u32 {
+        let next = self.next.get_or_insert(now);
+        if now.saturating_duration_since(*next) >= BLOCK * CATCH_UP {
+            *next = now + BLOCK;
+            return 1;
+        }
+        let mut count = 0;
+        while *next <= now {
+            *next += BLOCK;
+            count += 1;
+        }
+        count
+    }
+}
+
+#[cfg(test)]
+mod pacer_tests {
+    use super::*;
+
+    #[test]
+    fn a_timer_on_the_windows_clock_still_gets_every_block() {
+        let start = Instant::now();
+        let mut pacer = Pacer::new();
+        // Ticks every 15.625 ms through one second: every 5 ms block up to
+        // the last tick runs (201, from 0 ms to 1000 ms), not one a tick (65).
+        let blocks: u32 = (0..=64).map(|i| pacer.due(start + Duration::from_micros(15_625 * i))).sum();
+        assert_eq!(blocks, 201);
+    }
+
+    #[test]
+    fn an_on_time_timer_gets_one_block_a_tick_and_an_early_one_none() {
+        let start = Instant::now();
+        let mut pacer = Pacer::new();
+        assert_eq!(pacer.due(start), 1);
+        assert_eq!(pacer.due(start + Duration::from_millis(5)), 1);
+        assert_eq!(pacer.due(start + Duration::from_micros(9_900)), 0);
+        assert_eq!(pacer.due(start + Duration::from_millis(15)), 2);
+    }
+
+    #[test]
+    fn a_long_stall_starts_over_instead_of_rushing_a_backlog() {
+        let start = Instant::now();
+        let mut pacer = Pacer::new();
+        pacer.due(start);
+        assert_eq!(pacer.due(start + Duration::from_secs(2)), 1);
+        assert_eq!(pacer.due(start + Duration::from_secs(2) + Duration::from_millis(5)), 1);
+    }
+}
+
 /// AEC3's graph owns thread-local packet buffers. Keep it and all codecs
 /// on a dedicated worker, away from device callbacks and the QUIC driver.
 pub async fn run(
@@ -581,9 +650,13 @@ pub async fn run(
         .name("invid-voice".into())
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
+            // Ask Windows to wake this process on time while it handles voice.
+            #[cfg(windows)]
+            let _resolution = invid_devices::TimerResolution::new();
             let work = async move {
                 let mut state = State::default();
-                let mut timer = tokio::time::interval(Duration::from_millis(5));
+                let mut pacer = Pacer::new();
+                let mut timer = tokio::time::interval(BLOCK);
                 let mut stats = tokio::time::interval(Duration::from_secs(1));
                 stats.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -612,7 +685,9 @@ pub async fn run(
                         },
                         _ = timer.tick(), if state.secured() => {
                             let start=Instant::now();
-                            state.tick(&connection,&emit)?;
+                            for _ in 0..pacer.due(start) {
+                                state.tick(&connection,&emit)?;
+                            }
                             state.processing_us=state.processing_us.max(start.elapsed().as_micros());
                         },
                         Some(frame) = capture.recv() => {

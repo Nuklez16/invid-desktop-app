@@ -15,7 +15,7 @@ import { PinsPanel } from "./PinsPanel";
 import { SEARCH_BOX_ID, SearchPanel } from "./SearchPanel";
 import { CreateThreadDialog, ThreadLoading, ThreadPanel, ThreadsPanel } from "./ThreadPanel";
 import { useConversation } from "./useConversation";
-import { UserList } from "./UserList";
+import { MembersPanel } from "./MembersPanel";
 import { act } from "./util";
 
 /** The search results stay open from one channel to the next, as Discord keeps them. */
@@ -26,7 +26,7 @@ const keptSeenSeq = new WeakMap<VoiceClient, number>();
 /**
  * One channel on screen: its header, screen shares, chat and message box, an
  * open thread beside them, and one of search, pins, threads, the server log,
- * the User List or Channel info beside that. Replies, edits in place, reactions and deletes
+ * the Members panel or Channel info beside that. Replies, edits in place, reactions and deletes
  * are handled by useConversation.
  */
 export function ChannelPane({ voice, state, channel, draft, onDraft, onJoin, onConfirm, onMemberMenu, onLeaveServer }: {
@@ -61,7 +61,7 @@ export function ChannelPane({ voice, state, channel, draft, onDraft, onJoin, onC
   const setPanel = (next: SidePanel) => {
     setPanelState(next);
     keptPanel.set(voice, next);
-    // The log or the User List, left open, opens again with the next channel and next time.
+    // The log or the Members panel, left open, opens again with the next channel and next time.
     if ((next === "log") !== (panel === "log") || (next === "users") !== (panel === "users")) {
       saveVoicePrefs({ ...loadVoicePrefs(), showLog: next === "log", showUsers: next === "users" });
     }
@@ -216,7 +216,7 @@ export function ChannelPane({ voice, state, channel, draft, onDraft, onJoin, onC
         )}
         {logShown && <ServerLogPanel state={state} voice={voice} onClose={() => setPanel(null)} />}
         {panel === "users" && hasFeature(state, "members.list") && (
-          <UserList state={state} onMemberMenu={onMemberMenu} onLoad={() => voice.listMembers()} onClose={() => setPanel(null)} />
+          <MembersPanel state={state} onMemberMenu={onMemberMenu} onLoad={() => voice.listMembers()} onClose={() => setPanel(null)} />
         )}
         {panel === "info" && <ChannelInfo voice={voice} state={state} channel={channel} label={label} onClose={() => setPanel(null)} />}
       </div>
