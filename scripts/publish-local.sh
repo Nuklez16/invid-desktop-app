@@ -12,7 +12,8 @@
 #
 # The env file (INVID_RELEASE_ENV, by default /root/.config/invid/release.env)
 # must be readable only by its owner and set R2_ACCOUNT_ID, AWS_ACCESS_KEY_ID
-# and AWS_SECRET_ACCESS_KEY. It is read, never sourced, so it runs nothing.
+# and AWS_SECRET_ACCESS_KEY (or UPDATE_R2_ACCOUNT_ID, UPDATE_R2_ACCESS_KEY_ID
+# and UPDATE_R2_SECRET_ACCESS_KEY, as in GitHub). It is read, never sourced, so it runs nothing.
 set -euo pipefail
 
 run_id=${1:?Give the run id of a Windows x64 installer or Linux x64 packages run on master}
@@ -26,9 +27,10 @@ if [[ $(stat -c '%a' "$env_file") != 600 && $(stat -c '%a' "$env_file") != 400 ]
   exit 1
 fi
 value() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$env_file" | tail -n1 | sed -e 's/[[:space:]]*$//' -e "s/^\(['\"]\)\(.*\)\1$/\2/"; }
-R2_ACCOUNT_ID=$(value R2_ACCOUNT_ID)
-AWS_ACCESS_KEY_ID=$(value AWS_ACCESS_KEY_ID)
-AWS_SECRET_ACCESS_KEY=$(value AWS_SECRET_ACCESS_KEY)
+# The GitHub secrets' names (UPDATE_R2_*) work too.
+R2_ACCOUNT_ID=$(value R2_ACCOUNT_ID); [[ -n $R2_ACCOUNT_ID ]] || R2_ACCOUNT_ID=$(value UPDATE_R2_ACCOUNT_ID)
+AWS_ACCESS_KEY_ID=$(value AWS_ACCESS_KEY_ID); [[ -n $AWS_ACCESS_KEY_ID ]] || AWS_ACCESS_KEY_ID=$(value UPDATE_R2_ACCESS_KEY_ID)
+AWS_SECRET_ACCESS_KEY=$(value AWS_SECRET_ACCESS_KEY); [[ -n $AWS_SECRET_ACCESS_KEY ]] || AWS_SECRET_ACCESS_KEY=$(value UPDATE_R2_SECRET_ACCESS_KEY)
 for name in R2_ACCOUNT_ID AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
   [[ -n ${!name} ]] || { printf '%s is empty in %s.\n' "$name" "$env_file" >&2; exit 1; }
 done
