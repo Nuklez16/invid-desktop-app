@@ -14,6 +14,18 @@ use std::{
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const SUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519;
+// OpenMLS validates explicit capabilities strictly. Both leaf builders
+// must advertise the credential used to bind the pinned Ed25519 key.
+fn capabilities() -> Capabilities {
+    Capabilities::new(
+        None,
+        Some(&[SUITE]),
+        None,
+        None,
+        Some(&[CredentialType::Basic]),
+    )
+}
+
 pub type Roster = HashMap<Vec<u8>, Vec<u8>>;
 
 pub struct Device {
@@ -61,7 +73,7 @@ impl Device {
     }
     pub fn package(&self) -> Result<Vec<u8>> {
         let bundle = KeyPackage::builder()
-            .leaf_node_capabilities(Capabilities::new(None, Some(&[SUITE]), None, None, None))
+            .leaf_node_capabilities(capabilities())
             .build(
                 SUITE,
                 &self.provider,
@@ -73,7 +85,7 @@ impl Device {
     pub fn create(&self, scope: Scope, id: &[u8]) -> Result<Group> {
         let id = scope.id(id);
         let config = MlsGroupCreateConfig::builder()
-            .capabilities(Capabilities::new(None, Some(&[SUITE]), None, None, None))
+            .capabilities(capabilities())
             .ciphersuite(SUITE)
             .use_ratchet_tree_extension(true)
             .build();
