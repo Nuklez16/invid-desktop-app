@@ -20,20 +20,20 @@ The visual baseline is Invid.au's public graphite kit in `/srv/invid/app/current
 | Success tint (setup's finished check) | `--ui-online-tint` | `#4ADE80` at 12% |
 | Informational | `--ui-info` | `#7FB0F0` |
 
-Layouts sit on a 4px grid. Controls use a 4px radius, panels and dialogs 6px, counts and presence dots are fully rounded. Controls are 28px (compact), 36px (default) and 44px (auth and recipient fields). The title bar is 64px and pane headers 72px.
+Layouts sit on a 4px grid. Controls use a 4px radius, panels and dialogs 6px, counts and presence dots are fully rounded. Controls are 28px (compact), 36px (default) and 44px (auth and recipient fields). The title bar is 64px, its window controls 36x36, and pane headers 72px.
 
 ## Typography, icons and brand
 
 Paths, file names and versions use `--ui-font-mono` (the system monospace). Inter Variable is the UI and reading face at 14px, with 13px for secondary controls and 12px for metadata. Saira Condensed 700, uppercase, is used for screen and dialog titles (20px) and the log-in heading (28px). Overlines are 11px, 600 weight, uppercase with 0.1em tracking. The "Invid.au" wordmark in the title bar is Causten Bold.
 
-Icons are Material Symbols Outlined ligatures from the site's subset font (`config/iconFontManifest.json` in the web checkout); an icon name outside that subset renders as text, so add it to the site subset and re-copy the font first. All fonts, the brand mark and the message sound are bundled under `src/assets/` from the web checkout's `static/` folder.
+Icons are Material Symbols Outlined ligatures from the site's subset font (`config/iconFontManifest.json` in the web checkout); an icon name outside that subset renders as text. Either add it to the site subset and re-copy the font, or draw it as an outline on the same 24-unit grid in `src/components/glyphs.tsx`: `Icon` draws a name found there as inline SVG, so call sites do not change. Window controls are line glyphs too, drawn inline in `src/components/window.tsx`. All fonts, the brand mark and the message sound are bundled under `src/assets/` from the web checkout's `static/` folder.
 
 ## Component patterns
 
 | Pattern | Class | Notes |
 | --- | --- | --- |
 | Buttons | `.button`, `--primary`, `--ghost`, `--sm`, `--lg`, `.icon-button` | Secondary by default. One primary action per view. |
-| Inputs | `.input`, `.field`, `.search`, `.check`, `.switch`, `.chips` | Accent border and focus ring on focus. Labels are always visible. |
+| Inputs | `.input`, `.field`, `.search`, `.check`, `.switch` (`Switch`), `.chips` | Accent border and focus ring on focus. Labels are always visible. `Switch` is the on/off row with an optional hint line. |
 | Avatars | `.avatar` (`Avatar` component) | The site's default picture (`src/assets/brand/default-avatar.png`) until the account's own one loads. Pictures are fetched through `loadAvatar`, because the site serves them with a same-site resource policy that an `<img>` in the WebView cannot pass. Square in lists, round for message authors and the account. The presence dot takes its ring colour from `--surface`, set by the container it sits on. |
 | Popovers and menus | `.popover`, `.menu`, `.menu__item` | Close on Escape (when they are the topmost layer) or an outside click (`useDismiss`). |
 | Right-click menu | `.context-menu` (`openMenu`, `ContextMenuHost`) | Opened at the pointer, or by the context-menu key or Shift+F10 on a focused row. Arrow keys, Home and End move through it; Escape or Tab closes it. Editable fields get Cut, Copy, Paste and Select all; selected text gets Copy. |
@@ -44,9 +44,12 @@ Icons are Material Symbols Outlined ligatures from the site's subset font (`conf
 | Setup | `.setup`, `.setup__card` | 560px card with the accent top rule, a three-step bar, and the options, progress and outcome bodies. |
 | Conversation list | `.sidebar`, `.row` | 300px. Selected row is raised with an accent edge. |
 | Conversation | `.thread`, `.message`, `.composer`, `.details` | Each message takes focus with Tab. Its actions appear on hover or while focus is anywhere inside it (`:focus-within`), and the context-menu key or Shift+F10 opens its menu. Below 1100px the details panel floats over the conversation. |
-| Voice sidebar | `.vserver`, `.channel__row`, `.vmember` | Server tile and switcher, text channels with unread counts, voice channels with the people in them, their signal bars and flags (away, muted, keys changed). |
+| Voice sidebar | `.vserver`, `.vcategory`, `.channel__row`, `.vmember` | Server header and switcher, collapsible categories, text channels with unread counts, voice channels with the people in them and a places-taken count, their signal bars and flags (away, muted, keys changed). |
 | Channel chat | `.chat`, `.line`, `.line__tools` | Same focus behaviour as `.message`: `.line` is focusable and its toolbar shows on hover, `:focus-within` or while its picker is open (`.is-active`). |
-| Voice bar | `.voicebar` | Above the account on every screen while connected. |
+| Voice bar | `.voicebar` | Above the account on every screen while connected: channel name, Live tag, Mute, Deafen and a More menu. |
+| Screen share popover | `.vshare`, `.vsource`, `.vsegmented` | Opens above the voice bar. Screens and Windows as a radio group of thumbnails, segmented buttons for resolution and frame rate, a switch for audio. |
+| Settings | `.vsettings`, `.vsettings__tabs` | One dialog with a vertical tab list and a panel. |
+| Channel info | `.vinfo` | The details panel's layout, beside channel chat. |
 | Panes | `.pane`, `.tabs`, `.friend`, `.suggestions` | Friends and New message share the pane header. |
 
 ## Stacking
@@ -68,4 +71,4 @@ Dialogs, viewers and popovers register with `useLayer` (`src/components/layers.t
 
 ## Where styles go
 
-Put reusable components in `src/components/` and their styles in `src/styles/base.css`. Keep layout rules in `shell.css` (title bar, log-in, loading, the update overlay), `messages.css` (inbox, friends, compose), `setup.css` (the setup window) or `tray.css` (the tray menu window). Voice mode's styles are in `src/styles/voice/`, loaded after `messages.css` through `index.css` in this order: `forms.css` (dialog forms, the certificate fingerprint), `sidebar.css` (server tile and switcher, channels, people, drag targets), `main.css` (connect card, channel layout and header), `log.css` (the server log panel), `stage.css` (screen shares), `chat.css` (messages, toolbar, editing, reactions, reply bar, message box), `emoji.css` (emoji, picker, suggestions, typing), `media.css` (image gallery, attachments, pending tray, viewer, decrypting placeholders), `voicebar.css`, `settings.css` (Voice settings), `dialogs.css` (Client info, channel files) and `e2ee.css` (sealed text, flags, the channel lock, security codes and devices).
+Put reusable components in `src/components/` and their styles in `src/styles/base.css`. Keep layout rules in `shell.css` (title bar, log-in, loading, the update overlay), `messages.css` (inbox, friends, compose), `setup.css` (the setup window) or `tray.css` (the tray menu window). Voice mode's styles are in `src/styles/voice/`, loaded after `messages.css` through `index.css` in this order: `forms.css` (dialog forms, the certificate fingerprint), `sidebar.css` (server header and switcher, categories, channels, people, drag targets), `main.css` (connect card, channel layout and header, Channel info), `log.css` (the server log panel), `stage.css` (screen shares), `chat.css` (messages, toolbar, editing, reactions, reply bar, message box), `emoji.css` (emoji, picker, suggestions, typing), `media.css` (image gallery, attachments, pending tray, viewer, decrypting placeholders), `voicebar.css` (the voice bar and the screen share popover), `settings.css` (the tabs of Settings), `dialogs.css` (Client info, channel files and upload rows) and `e2ee.css` (sealed text, flags, the channel lock, security codes and devices).

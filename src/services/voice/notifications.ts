@@ -4,7 +4,7 @@
 // and never touch the Invid.au unread summary, the bell, DM counts or the
 // tray/taskbar badge (native `set_unread`). Invid.au's own notification
 // settings do not change them, with one exception: the app-wide "Mute
-// notifications" switch (tray menu and Message settings) is the app's Do Not
+// notifications" switch (tray menu and Settings → Messages) is the app's Do Not
 // Disturb, and silences these too (`appDoNotDisturb`).
 //
 // Settings are kept per server in local storage under `invid.voice.notify.<serverId>`,
@@ -160,7 +160,7 @@ export function isChannelMuted(prefs: ServerNotifyPrefs, channelId: string): boo
 
 /**
  * The app's own Do Not Disturb: the "Mute notifications" switch in the tray
- * menu and Message settings (`muted` in src/app/prefs.ts, key `invid.prefs`).
+ * menu and Settings → Messages (`muted` in src/app/prefs.ts, key `invid.prefs`).
  * Only read here, never written. Read from storage directly so this module
  * does not load the Invid.au message sound.
  */

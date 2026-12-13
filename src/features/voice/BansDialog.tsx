@@ -1,4 +1,4 @@
-// Server menu → Bans (member.ban): who is banned, by whom, why and when, with
+// Server switcher → Bans (member.ban): who is banned, by whom, why and when, with
 // Unban. The list is loaded on opening and kept current by the `bans` event.
 
 import { useEffect, useState } from "preact/hooks";

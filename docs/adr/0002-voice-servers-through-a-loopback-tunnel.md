@@ -14,4 +14,4 @@ Everything the page sends to the voice server over HTTP or WebSocket goes throug
 
 - Any program on the same computer can connect to the loopback port while a tunnel is open. It reaches only that one server, which still asks for a session.
 - A reinstalled server presents a new certificate. The app says its identity changed and asks before trusting it. Once a public authority vouches for a server's certificate, the app drops the pin.
-- Voice needs WebRTC in the WebView. Windows (WebView2) has it and Linux (WebKitGTK) doesn't, so Connections is hidden where it is missing.
+- Voice needs WebRTC in the WebView. Windows (WebView2) has it and Linux (WebKitGTK) doesn't, so Voice mode is hidden where it is missing.
