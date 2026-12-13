@@ -73,7 +73,8 @@ export interface VoiceUi {
   /** Puts a person held and dropped (useMemberDrag) in a channel, or out of voice with null. Moving yourself is joining. */
   drop(memberId: number, channelId: string | null): void;
   channelMenu(event: MouseEvent, channel: Channel): void;
-  memberMenu(event: MouseEvent, member: Member): void;
+  /** A person's menu; `offline` for someone known but not connected (the User List), with what works on them. */
+  memberMenu(event: MouseEvent, member: Member, offline?: boolean): void;
   categoryMenu(event: MouseEvent, category: Category): void;
   /** Unsent text in each channel's message box, kept while switching channels or modes. */
   drafts: Map<string, string>;
@@ -186,7 +187,7 @@ export function useVoiceUi(voice: VoiceClient): VoiceUi {
     connecting, closeConnect: () => setConnecting(null),
     join, createChannel,
     channelMenu: (event, channel) => channelMenu(menus, event, channel),
-    memberMenu: (event, member) => memberMenu(menus, event, member),
+    memberMenu: (event, member, offline) => memberMenu(menus, event, member, offline),
     categoryMenu: (event, category) => categoryMenu(menus, event, category),
     drop: (memberId, channelId) => {
       const member = state.members.find((item) => item.id === memberId);

@@ -5,7 +5,7 @@ import { useEffect, useState } from "preact/hooks";
 import { addressOf } from "./bookmarks";
 import type { OwnDevice } from "./keys";
 import type { MediaStatus, ScreenShare, ShareInfo } from "./media";
-import type { Attachment, Ban, Category, Channel, CustomEmoji, Feature, FileLimit, Me, Member, Override, Quality, Role, TextMessage, Thread, VoiceService } from "./types";
+import type { Attachment, Ban, Category, Channel, CustomEmoji, Feature, FileLimit, KnownMember, Me, Member, Override, Quality, Role, TextMessage, Thread, VoiceService } from "./types";
 
 /**
  * A channel's or thread's text: a window of its history (paging.ts), not all
@@ -89,6 +89,8 @@ export interface VoiceState {
   /** What the server can do beyond protocol 1 (see `hasFeature`). */
   features: string[];
   members: Member[];
+  /** Everyone the server has seen, for the User List, once loaded (`listMembers`); null until then. */
+  knownMembers: KnownMember[] | null;
   /** Whether the server's voice service is up. Text works without it. */
   service: VoiceService;
   /** The channel this person sits in. */
@@ -202,6 +204,7 @@ export const IDLE: VoiceState = {
   categories: [],
   features: [],
   members: [],
+  knownMembers: null,
   service: "stopped",
   channelId: null,
   media: "off",

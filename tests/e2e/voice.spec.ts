@@ -754,14 +754,13 @@ test("chat: custom emoji from the panel, shortcuts, uploads, typing, away, the s
   const anaBox = anaPage.getByRole("textbox", { name: "Message Lobby" });
   const benBox = benPage.getByRole("textbox", { name: "Message Lobby" });
 
-  // Typing shows to the other person in their colour, and to yourself in red.
+  // Typing shows to the other person in their colour, and never to the typist.
   await benBox.pressSequentially("gg ", { delay: 30 });
   const anaTyping = anaPage.locator(".vtyping");
   await expect(anaTyping).toContainText("ben is typing…");
   const benColour = await anaTyping.locator("strong").evaluate((name) => getComputedStyle(name).color);
   expect(benColour).not.toBe(OWN_RED);
-  await expect(benPage.locator(".vtyping")).toContainText("You are typing…");
-  expect(await benPage.locator(".vtyping strong").evaluate((name) => getComputedStyle(name).color)).toBe(OWN_RED);
+  await expect(benPage.locator(".vtyping")).toBeEmpty();
 
   // A shortcut being typed offers emoji, the server's own first.
   await benBox.pressSequentially(":po");

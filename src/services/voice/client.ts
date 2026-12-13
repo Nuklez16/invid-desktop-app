@@ -27,7 +27,7 @@ import { loadVoicePrefs, onVoicePrefs, saveVoicePrefs } from "./prefs";
 import { ServerLog } from "./serverLog";
 import { Retries, type RetryStatus } from "./reconnect";
 import { playSound } from "./sounds";
-import { IDLE, StateStore, type Ended, type VoiceState } from "./state";
+import { hasFeature, IDLE, StateStore, type Ended, type VoiceState } from "./state";
 import { StatsReporter } from "./stats";
 import { can, canServer, memberCanView, safeRole, sendBlockReason } from "./permissions";
 import { setJumpHandler } from "./incoming";
@@ -35,6 +35,7 @@ import { Search } from "./search";
 import { TextChannels } from "./text";
 import { Threads, type ThreadChange } from "./threads";
 import { Transfers } from "./transfers";
+import { cleanKnownMember } from "./userList";
 import {
   PasswordNeeded,
   TrustNeeded,
@@ -44,6 +45,7 @@ import {
   type ChannelFile,
   type CustomEmoji,
   type FileLimit,
+  type KnownMember,
   type Me,
   type Member,
   type MemberInfo,
@@ -57,6 +59,9 @@ import {
   type Thread,
   type VoiceService,
 } from "./types";
+
+/** At most this many `member.list` pages are asked for (the server sends up to 1000 people a page). */
+const MEMBER_PAGES_MAX = 100;
 
 /** hello.overrides (a flat list) by channel. */
 function groupOverrides(value: unknown): Record<string, Override[]> {
@@ -127,6 +132,8 @@ export class VoiceClient {
   private endedConnect?: { attempt: Attempt; error: VoiceError };
   /** Stops taking up saved settings; set while connected. */
   private stopPrefs?: () => void;
+  /** The `member.list` request in flight, shared by everyone asking meanwhile. */
+  private listingMembers: Promise<KnownMember[]> | null = null;
   /** The channel whose text is on screen (`view`), or null. */
   viewing: string | null = null;
   /** Called with a short notice the shell shows as a toast. */
@@ -377,6 +384,11 @@ export class VoiceClient {
     this.report();
     this.away.watch();
     if (reconnect) this.text.reloadAll();
+    // People who came or changed during the drop: a loaded User List is fetched again.
+    if (reconnect && this.state.knownMembers) {
+      if (hasFeature(this.state, "members.list")) void this.listMembers().catch(() => undefined);
+      else this.set({ knownMembers: null });
+    }
     this.log.add("people", "link", `Connected to ${this.state.server?.name ?? "the server"}`);
     playSound("connected");
   }
@@ -793,6 +805,11 @@ export class VoiceClient {
     return this.transfers.mediaUrl(kind, id);
   }
 
+  /** Where a category's custom icon is shown from, or null if its path is not one. Not for sharing either. */
+  categoryImageUrl(image: string): string | null {
+    return this.transfers.categoryImageUrl(image);
+  }
+
   /**
    * A blob: URL of an attachment, decrypted here. Release it when it is off
    * screen; the last few stay decrypted for a while.
@@ -934,6 +951,32 @@ export class VoiceClient {
   /** Stops someone posting for `minutes` (up to 10080); 0 lifts it. */
   timeout(userId: number, minutes: number): Promise<unknown> {
     return this.request("member.timeout", { userId, minutes });
+  }
+
+  /**
+   * Loads everyone the server has seen into `state.knownMembers` (servers with
+   * `members.list`); `member.known` events keep it current. One request at a time.
+   */
+  listMembers(): Promise<KnownMember[]> {
+    const serverId = this.state.server?.id;
+    this.listingMembers ??= (async () => {
+      // The server answers in pages by user id, with `more` while there are others.
+      const known: KnownMember[] = [];
+      let after: number | null = null;
+      for (let page = 0; page < MEMBER_PAGES_MAX; page += 1) {
+        const reply: { members: unknown; more?: unknown } = await this.request("member.list", after === null ? {} : { after });
+        const members = (list<unknown>(reply.members) ?? []).map(cleanKnownMember).filter((item): item is KnownMember => item !== null);
+        known.push(...members);
+        const last = members.at(-1)?.userId;
+        // A page that doesn't move on would ask for the same one forever.
+        if (reply.more !== true || last === undefined || (after !== null && last <= after)) break;
+        after = last;
+      }
+      // Another server's answer, after a disconnect and a new connect, is dropped.
+      if (this.state.phase !== "idle" && this.state.server?.id === serverId) this.set({ knownMembers: known });
+      return known;
+    })().finally(() => { this.listingMembers = null; });
+    return this.listingMembers;
   }
 
   /** Loads the ban list into `state.bans`; the `bans` event keeps it current. */

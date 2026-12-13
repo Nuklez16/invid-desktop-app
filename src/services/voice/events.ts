@@ -13,6 +13,7 @@ import { playSound } from "./sounds";
 import type { Ended, StateStore, VoiceState } from "./state";
 import type { TextChannels } from "./text";
 import type { Threads } from "./threads";
+import { cleanKnownMember, withKnownMember } from "./userList";
 import type { Ban, Category, Channel, CustomEmoji, Me, Member, Override, Quality, Role, TextMessage, Thread, VoiceService } from "./types";
 
 export interface EventHost {
@@ -82,6 +83,18 @@ export function applyEvent(host: EventHost, frame: Frame): void {
       if (bans) store.set({ bans });
       break;
     }
+    case "member.known": {
+      // Until the User List has loaded the list, its fetch brings this person too.
+      const member = cleanKnownMember(frame.member);
+      if (member && state.knownMembers) store.set({ knownMembers: withKnownMember(state.knownMembers, member) });
+      break;
+    }
+    case "member.forgotten":
+      // Someone was banned: they are no longer among the people the server knows.
+      if (state.knownMembers && typeof frame.userId === "number") {
+        store.set({ knownMembers: state.knownMembers.filter((member) => member.userId !== frame.userId) });
+      }
+      break;
     case "read":
       if (typeof frame.channelId === "string") {
         store.set({ reads: { ...state.reads, [frame.channelId]: { lastReadId: Number(frame.lastReadId) || 0, mentions: Number(frame.mentions) || 0 } } });

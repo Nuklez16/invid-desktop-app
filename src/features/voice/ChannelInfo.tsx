@@ -1,13 +1,10 @@
 import { useEffect, useMemo, useState } from "preact/hooks";
 import { loadImage, openExternal } from "../../app/native";
 import { Icon, IconButton } from "../../components/ui";
-import { SHARE_FRAME_RATES, SHARE_HEIGHTS } from "../../services/voice/captureWire";
 import { hasFeature, serverLabel, type VoiceClient, type VoiceState } from "../../services/voice/client";
 import { parseLinks } from "../../services/voice/links";
 import { DESCRIPTION_MAX, type Channel } from "../../services/voice/types";
 
-/** The best a share can be, from what the screen share popover offers. */
-const SHARE_BEST = `Up to ${Math.max(...SHARE_HEIGHTS)}p at ${Math.max(...SHARE_FRAME_RATES)} fps`;
 /** At most this many pictures are offered, whatever the server sends. */
 const IMAGES_MAX = 8;
 
@@ -29,7 +26,7 @@ export function ChannelInfo({ voice, state, channel, label, onClose }: {
   const occupancy = limit > 0 ? `${people} of ${limit} people in this channel` : `${people} ${people === 1 ? "person" : "people"} in this channel`;
   const rows: [string, string][] = voiced
     ? [
-      ["Screen sharing", channel.screenshare ? SHARE_BEST : "Off"],
+      ["Screen sharing", channel.screenshare ? "On" : "Off"],
       ["Access", voice.canIn(channel.id, "voice.connect") ? "Open" : "Locked"],
       ["Encryption", "End-to-end"],
       ...(channel.isDefault ? [["Default channel", "Yes"] as [string, string]] : []),

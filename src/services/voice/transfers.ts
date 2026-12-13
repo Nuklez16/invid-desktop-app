@@ -43,6 +43,17 @@ export class Transfers {
     return `${tunnel?.http ?? ""}/api/${kind}/${encodeURIComponent(id)}?token=${encodeURIComponent(token)}`;
   }
 
+  /**
+   * Where a category's custom icon (its `image` path) is shown from, carrying
+   * the session like an emoji; null for a path that is not one, so a hostile
+   * server can't point the session at another host.
+   */
+  categoryImageUrl(image: string): string | null {
+    if (!/^\/api\/category-icons\/[\w-]+(\?v=\d+)?$/.test(image)) return null;
+    const { tunnel, token } = this.host.connection;
+    return `${tunnel?.http ?? ""}${image}${image.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}`;
+  }
+
   /** Fetches something from the server with the session in a header, not the address. */
   private async download(path: string): Promise<Uint8Array<ArrayBuffer>> {
     const { tunnel, token } = this.host.connection;

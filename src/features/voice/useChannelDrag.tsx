@@ -1,13 +1,14 @@
 // Reordering channels by dragging their rows, for people with channel.manage:
-// press on a channel and move, and a line above or below the row under the
-// pointer (by its midpoint) shows where it lands; let go to put it there. A
-// channel lands only among channels of its own kind and category. Escape,
+// press on a channel and move, and a line between two channels of its group
+// shows where it lands (by the middle of each channel's own row, not its people);
+// let go to put it there. A channel lands only among channels of its own kind
+// and category, so only their rows count, gaps and headings between included. Escape,
 // leaving the window or letting go elsewhere cancels. Pointer events as in
 // useMemberDrag, which it lives beside: a press on a person never starts a
 // channel drag, since only the channel's own row starts one.
 
 import { useEffect, useRef, useState } from "preact/hooks";
-import { reorderedIds } from "../../services/voice/channelList";
+import { dropSlot, reorderedIds, sameGroup } from "../../services/voice/channelList";
 import type { Category, Channel } from "../../services/voice/types";
 
 /** How far the pointer moves, in pixels, before a press becomes a drag. */
@@ -46,13 +47,23 @@ export function useChannelDrag(channels: Channel[], categories: Category[], reor
     let active = false;
     let landing: ChannelDrop | null = null;
     const landingAt = (x: number, y: number): ChannelDrop | null => {
-      const element = document.elementFromPoint(x, y)?.closest(`[${CHANNEL_ATTR}]`);
-      const id = element?.getAttribute(CHANNEL_ATTR);
-      if (!element || !id) return null;
-      const box = element.getBoundingClientRect();
-      const edge = y < box.top + box.height / 2 ? "before" : "after";
       const { channels, categories } = latest.current;
-      return reorderedIds(channels, categories, channel.id, id, edge) ? { id, edge } : null;
+      const moving = channels.find((item) => item.id === channel.id);
+      if (!moving) return null;
+      // The rows of the dragged channel's group, measured now: the list may have scrolled or changed.
+      const blocks = [...document.querySelectorAll<HTMLElement>(`[${CHANNEL_ATTR}]`)].filter((element) => {
+        const other = channels.find((item) => item.id === element.getAttribute(CHANNEL_ATTR));
+        return other && sameGroup(other, moving, categories);
+      });
+      const area = blocks[0]?.getBoundingClientRect();
+      if (!area || x < area.left || x > area.right) return null;
+      const rows = blocks.map((element) => {
+        const box = element.getBoundingClientRect();
+        const row = (element.querySelector(".channel__row") ?? element).getBoundingClientRect();
+        return { id: element.getAttribute(CHANNEL_ATTR)!, top: box.top, middle: row.top + row.height / 2, bottom: box.bottom };
+      });
+      const at = dropSlot(rows, y);
+      return at && reorderedIds(channels, categories, channel.id, at.id, at.edge) ? at : null;
     };
     const move = (event: PointerEvent) => {
       if (event.pointerId !== pointerId) return;

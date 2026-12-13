@@ -302,7 +302,7 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
                     onClick={() => fold(category.id)}
                     onContextMenu={manage ? (event) => ui.categoryMenu(event, category) : undefined}
                   >
-                    <Icon name={categoryIcon(category.icon)} size={16} />
+                    <CategoryGlyph image={category.image ? voice.categoryImageUrl(category.image) : null} icon={category.icon} />
                     <span class="vcategory__name">{category.name}</span>
                     <Icon name={open ? "expand_more" : "chevron_right"} size={16} />
                   </button>
@@ -353,6 +353,13 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
       )}
     </>
   );
+}
+
+/** A category's custom icon from the server's panel, or its Material Symbol when it has none or the image won't load. */
+function CategoryGlyph({ image, icon }: { image: string | null; icon: string }) {
+  const [failed, setFailed] = useState<string | null>(null);
+  if (!image || failed === image) return <Icon name={categoryIcon(icon)} size={16} />;
+  return <img class="vcategory__image" src={image} alt="" draggable={false} onError={() => setFailed(image)} />;
 }
 
 function MemberRow({ member, self, movable, drag, held, speaking, quality, keysChanged, colour, onMenu }: {

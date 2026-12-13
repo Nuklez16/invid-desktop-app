@@ -130,14 +130,11 @@ export function nameColor(userId: number, me: number | undefined): string {
 
 // Typing
 
-/** "ana is typing…", with names in their colours and yours in red, as Discord shows it. */
-export function TypingLine({ state, channelId, selfTyping }: { state: VoiceState; channelId: string; selfTyping: boolean }) {
+/** "ana is typing…", with names in their colours, as Discord shows it. Never this person: they know they are typing. */
+export function TypingLine({ state, channelId }: { state: VoiceState; channelId: string }) {
   const me = state.me?.id;
-  const others = Object.keys(state.typing[channelId] ?? {}).map(Number).filter((id) => id !== me);
-  const people = [
-    ...(selfTyping && me !== undefined ? [{ id: me, name: "You" }] : []),
-    ...others.map((id) => ({ id, name: state.members.find((member) => member.id === id)?.username ?? "Someone" })),
-  ];
+  const people = Object.keys(state.typing[channelId] ?? {}).map(Number).filter((id) => id !== me)
+    .map((id) => ({ id, name: state.members.find((member) => member.id === id)?.username ?? "Someone" }));
   if (people.length === 0) return <div class="vtyping" aria-live="polite" />;
   const names = people.slice(0, 3).map((person, index) => (
     <>
@@ -145,11 +142,10 @@ export function TypingLine({ state, channelId, selfTyping }: { state: VoiceState
       <strong style={{ color: nameColor(person.id, me) }}>{person.name}</strong>
     </>
   ));
-  const verb = people.length === 1 && people[0].id !== me ? "is typing" : "are typing";
   return (
     <div class="vtyping" aria-live="polite">
       <span class="vtyping__dots" aria-hidden="true"><i /><i /><i /></span>
-      {people.length > 3 ? <span>Several people are typing…</span> : <span>{names} {verb}…</span>}
+      {people.length > 3 ? <span>Several people are typing…</span> : <span>{names} {people.length === 1 ? "is typing" : "are typing"}…</span>}
     </div>
   );
 }
@@ -294,18 +290,43 @@ export function sealedText(read: { state: string; unshared?: boolean }): string 
 // Replies and reactions
 
 /** The line above a reply that says what it answers. */
-export function ReplyPreview({ reply, me, onJump }: { reply: Reply; me: number | undefined; onJump: (id: number) => void }) {
+export function ReplyPreview({ reply, original, avatar, voice, me, onJump }: {
+  reply: Reply;
+  /** The message replied to, when it is loaded here. */
+  original: TextMessage | undefined;
+  avatar: string | null;
+  voice: VoiceClient;
+  me: number | undefined;
+  onJump: (id: number) => void;
+}) {
   const read = textOf(reply.body, reply.plain);
   const body = read.state === "waiting" || read.state === "failed" ? sealedText(read) : read.body.slice(0, 160);
   const text = reply.deleted ? DELETED_REPLY_TEXT : body || (reply.attachments ? `${reply.attachments === 1 ? "An attachment" : `${reply.attachments} attachments`}` : "");
+  const first = reply.deleted || reply.attachments === 0 ? undefined : replyAttachment(reply, original);
   return (
     <button type="button" class={`line__reply${reply.deleted ? " is-gone" : ""}`} aria-label={reply.deleted ? "Replying to a deleted message" : `Replying to ${reply.author.username}: ${text}`} disabled={reply.deleted} onClick={() => onJump(reply.id)}>
       <span class="line__reply-curve" aria-hidden="true" />
-      {!reply.deleted && <Avatar name={reply.author.username} size={16} round />}
+      {!reply.deleted && <Avatar name={reply.author.username} src={avatar} size={16} round />}
       {!reply.deleted && <strong style={{ color: nameColor(reply.author.id, me) }}>{reply.author.username}</strong>}
-      <span class={`line__reply-text${read.state === "waiting" || read.state === "failed" ? " is-sealed" : ""}`}>{reply.attachments > 0 && !body && !reply.deleted && <Icon name="image" size={14} />}{text}</span>
+      {!reply.deleted && reply.attachments > 0 && (
+        <span class="line__reply-thumb" aria-hidden="true">
+          {first?.kind === "image" ? <MediaImage voice={voice} item={first} alt="" /> : <Icon name={first?.kind === "video" ? "movie" : "attach_file"} size={14} />}
+        </span>
+      )}
+      <span class={`line__reply-text${read.state === "waiting" || read.state === "failed" ? " is-sealed" : ""}`}>{text}</span>
     </button>
   );
+}
+
+/**
+ * The first attachment of the message replied to, to show small: from the
+ * message itself when it is loaded, otherwise from the reply's sealed text,
+ * which carries the keys. Undefined when neither says (an old plain message
+ * not loaded, or text not yet opened).
+ */
+function replyAttachment(reply: Reply, original: TextMessage | undefined): MediaItem | undefined {
+  if (original) return shownAttachments(original)[0];
+  return reply.plain?.status === "ok" ? reply.plain.attachments[0] : undefined;
 }
 
 function emojiLabel(emoji: string): string {
@@ -600,10 +621,5 @@ function LogLine({ entry, me }: { entry: LogEntry; me: number | undefined }) {
 /** "is away" reads "are away" after "You". */
 function youVerb(text: string): string {
   return text.replace(/^is /, "are ").replace(/^was /, "were ");
-}
-
-/** How many log entries arrived since `seenSeq`, for the badge on the log button. */
-export function unseen(log: LogEntry[], seenSeq: number): number {
-  return log.filter((entry) => entry.seq > seenSeq).length;
 }
 

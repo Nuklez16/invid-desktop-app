@@ -186,6 +186,8 @@ export function ChannelDialog({ voice, state, channel, category, kind: initialKi
               ))}
             </div>
             <small>Everyone on {serverLabel(state)} sees this category. Add channels to it with its + button.</small>
+            {/* Set only in the panel; the icon chosen here shows wherever the image can't. */}
+            {category?.image && <small>This category uses a custom icon set in the server's panel.</small>}
           </div>
         ) : (
           <>

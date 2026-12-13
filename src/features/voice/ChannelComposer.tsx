@@ -138,9 +138,6 @@ export function ChannelComposer({ voice, state, place, field, draft: initialDraf
   const [picker, setPicker] = useState(false);
   /** The emoji shortcut being typed, and the highlighted suggestion. */
   const [suggest, setSuggest] = useState<{ prefix: string; index: number } | null>(null);
-  /** When this person last typed here, for their own line in the typing notice. */
-  const [typedAt, setTypedAt] = useState(0);
-  const [, setTick] = useState(0);
   const attachPicker = useRef<HTMLInputElement>(null);
   const pickerBox = useRef<HTMLDivElement>(null);
   const pickerToggle = useRef<HTMLSpanElement>(null);
@@ -168,13 +165,6 @@ export function ChannelComposer({ voice, state, place, field, draft: initialDraf
     setDraftState(text);
     onDraft(text);
   };
-
-  // The typing notice for yourself fades as it does for others.
-  useEffect(() => {
-    if (!typedAt) return undefined;
-    const timer = window.setTimeout(() => setTick((tick) => tick + 1), 6_050);
-    return () => window.clearTimeout(timer);
-  }, [typedAt]);
 
   /** Puts text where the caret is, replacing `replace` characters before it. */
   function insert(text: string, replace = 0) {
@@ -205,7 +195,6 @@ export function ChannelComposer({ voice, state, place, field, draft: initialDraf
     try {
       await voice.sendText(channelId, body, ready, replying?.id ?? null);
       setDraft("");
-      setTypedAt(0);
       attachments.clear();
       onSent();
     } catch (failure) {
@@ -216,11 +205,9 @@ export function ChannelComposer({ voice, state, place, field, draft: initialDraf
     }
   }
 
-  const selfTyping = Boolean(draft.trim()) && Date.now() - typedAt < 6_000;
-
   return (
     <>
-      <TypingLine state={state} channelId={channelId} selfTyping={selfTyping} />
+      <TypingLine state={state} channelId={channelId} />
       <div class="chat__composer">
         {mentions.popover}
         {waiting && !blocked && (
@@ -270,10 +257,7 @@ export function ChannelComposer({ voice, state, place, field, draft: initialDraf
             onInput={(event) => {
               const box = event.currentTarget;
               setDraft(box.value);
-              if (box.value.trim()) {
-                setTypedAt(Date.now());
-                voice.typing(channelId);
-              }
+              if (box.value.trim()) voice.typing(channelId);
               const typed = /(?:^|\s):([a-z0-9_]{2,32})$/i.exec(box.value.slice(0, box.selectionStart));
               setSuggest(typed ? { prefix: typed[1].toLowerCase(), index: 0 } : null);
             }}

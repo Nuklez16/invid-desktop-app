@@ -359,7 +359,7 @@ test("channel info: toggles beside the chat, swaps with the other panels, and sh
   await expect(info).toContainText(`Voice channel · ${SERVER}`);
   await expect(info).toContainText("64 kbps Opus");
   await expect(info.getByRole("img", { name: "2 people in this channel" })).toBeVisible();
-  for (const [name, value] of [["Screen sharing", "Up to 1080p"], ["Access", "Open"], ["Encryption", "End-to-end"], ["Default channel", "Yes"]]) {
+  for (const [name, value] of [["Screen sharing", "On"], ["Access", "Open"], ["Encryption", "End-to-end"], ["Default channel", "Yes"]]) {
     await expect(info.locator(".vinfo__row").filter({ hasText: name })).toContainText(value);
   }
   await shot(anaPage, "94-voice-channel-info");

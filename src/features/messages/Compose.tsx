@@ -192,7 +192,6 @@ export function Compose({ session, friends, to, addTo, existing, onClose, onDone
                 </button>
               </div>
             </div>
-            <p class="composer__hint">Enter to send · Shift + Enter for a new line</p>
           </>
         )}
       </div>
