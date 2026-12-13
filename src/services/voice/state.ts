@@ -71,6 +71,8 @@ export interface Ended {
   fingerprint?: string;
   /** For "password": whether a password was tried and refused. */
   wrong?: boolean;
+  /** For "gave_up" after a refusal: its VoiceError code ("device_keys" offers a key reset). */
+  code?: string;
 }
 
 export interface VoiceState {

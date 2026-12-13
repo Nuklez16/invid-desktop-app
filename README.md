@@ -14,6 +14,10 @@ Further reading:
 - [Windows updates and installers](docs/deployment/windows-updates.md): release flow, the update feed and Invid.au Setup.
 - [Decision records](docs/adr/) and the [glossary](GLOSSARY.md).
 
+## Security
+
+**Trust model.** Who can join a server is decided by the server: its password, if it has one, and its bans. Encryption devices are trusted on first use. A new device for anyone, yourself included, joins voice and text groups straight away, with a "security keys changed" notice; people who want certainty compare security codes. There is no step where someone approves a new device. That is a deliberate choice, to keep joining and adding a computer easy; the cost is that a server that adds a device for someone is only caught by comparing codes. The MLS suite has not had an independent cryptographic audit (see above). If this computer's keys for a server stop working, after a Windows profile change or a reinstall, **Reset keys for this server** (offered where the connection fails, and in Settings, Security) gives it a new device.
+
 ## Repository layout
 
 | Path | What it is |
@@ -52,9 +56,10 @@ npm run tauri dev
 
 | Layer | Command | Covers | Runs in CI |
 | --- | --- | --- | --- |
-| Unit | `npm run test:unit` | The end-to-end encryption library (`src/services/voice/e2ee/*.test.ts`): key wraps, signatures, tamper rejection, pinning, sealed messages and file records. Also the plain modules in `src/services/voice/*.test.ts`: the key manager, permissions, paging, search, mentions, notifications, preferences, file types, links in descriptions, the channel list and its reordering, the User List and the server log's new count, the screen capture wire format and upload failure wording and the timing of reconnect attempts. Runs under Node's test runner, with no browser. | Every pull request, and before signing in both release workflows |
+| Unit | `npm run test:unit` | The end-to-end encryption library (`src/services/voice/e2ee/*.test.ts`): key wraps, signatures, tamper rejection, pinning, sealed messages and file records. Also the plain modules in `src/services/voice/*.test.ts`: the key manager, permissions, paging, search, mentions, notifications, preferences, file types, links in descriptions, the channel list and its reordering, the User List and the server log's new count, the screen capture wire format and upload failure wording, the timing of reconnect attempts and resetting a server's device keys. And `src/services/*.test.ts`: the diagnostics report and its redaction. Runs under Node's test runner, with no browser. | Every pull request, and before signing in both release workflows |
 | Browser | `npm run test:e2e` | Builds both frontends, then runs Playwright against them with a mocked Invid.au API: sign-in, messages, friends, notifications, settings, and every state of the setup window | Every pull request |
-| Voice | Windows development build | Use a matching protocol 2 server. Playwright alone cannot exercise WASAPI, native capture or QUIC. | No |
+| Voice, end to end | `cd src-tauri/engine && cargo test --features testing --test e2e_server` | The engine against the real voice server and QUIC relay (`../invid-voice-server`, or `INVID_VOICE_SERVER_DIR`, after `npm ci && npm run build:relay` there; needs Node 24). Through `session::connect`, the code the app runs: HTTPS session, QUIC with a pinned certificate, device proof, MLS voice groups, SFrame audio heard both ways, live text through the MLS text group (authenticated, replay and tampering refused), a corrupt key package releasing only its sender, and a kicked member getting the reason before the connection ends. The `testing` feature swaps the Windows-protected credential and the microphone for a plain seed and a test tone; the app never enables it. Skips, passing, without the server. Runs on Linux. | No: the server repository is private. A CI job needs a token that can read it |
+| Voice, devices | Windows development build | Use a matching protocol 2 server. WASAPI, native capture and screen sharing need Windows. | No |
 | Rust, app | `cd src-tauri && cargo test` | The voice tunnel: fingerprints, the TLS 1.3 / X25519MLKEM768-only policy against test servers, refusing an out-of-date server, and surviving a failed accept. Link validation for `open_external`, and the screen capture framing (frame conversion, and the loopback socket's handshake, origin check and messages). | Pull requests that change native code, and before signing in both release workflows |
 | Rust, setup | `cargo test --manifest-path setup/src-tauri/Cargo.toml` (needs the variables below) | Version comparison for existing installs | Pull requests that change native code |
 

@@ -1,5 +1,6 @@
 // Media controls for the signed-in session. Rust owns the devices,
 // encryption, codecs, playout and transport.
+import { recordDiagnostic } from "../diagnostics";
 import { loadVoicePrefs, type VoicePrefs } from "./prefs";
 import type { Gate } from "./gate";
 import type { NativeConnection } from "./nativeConnection";
@@ -116,6 +117,7 @@ export class Media {
       return;
     }
     if (frame.event === "native.failure") {
+      recordDiagnostic("native", frame.group ? "voice group failed; the server retries it" : frame.input ? "microphone unavailable" : "playback device unavailable");
       // A voice group that failed to form: the server retries it, and
       // native.secured already reports that media is paused.
       if (frame.group) return;

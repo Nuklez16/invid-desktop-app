@@ -235,6 +235,35 @@ export class E2eeStore {
     return device;
   }
 
+  /**
+   * After leaving a server (member.leave): deletes this computer's device for
+   * the account and every epoch secret it held. Other accounts and servers,
+   * pins and verified security codes stay, so a later return is a new device
+   * that still recognises the people it knew.
+   */
+  async forgetAccount(server: string, userId: number): Promise<void> {
+    const account = accountKeyOf(server, userId);
+    for (const key of await this.backend.keys('epochs', `${account}\0`)) await this.backend.delete('epochs', key);
+    await this.backend.delete('devices', account);
+    // A record an older version kept under the server alone, for this account,
+    // would otherwise be moved back on the next connect.
+    const legacy = await this.read<{bundle?: DeviceBundle}>('devices', server).catch(() => null);
+    if (legacy?.bundle?.userId === userId) await this.backend.delete('devices', server);
+  }
+
+  /**
+   * The ID of this computer's device for an account on a server, read without
+   * using its keys (so it works while the protected identity can't), or null
+   * when there is none or the record can't be read.
+   */
+  async storedDeviceId(server: string, userId: number): Promise<string | null> {
+    for (const key of [accountKeyOf(server, userId), server]) {
+      const record = await this.read<{bundle?: DeviceBundle}>('devices', key).catch(() => null);
+      if (record?.bundle?.userId === userId && typeof record.bundle.deviceId === 'string') return record.bundle.deviceId;
+    }
+    return null;
+  }
+
   /** Moves epoch secrets stored under the server alone to an account's key. */
   private async migrateEpochs(server: string, account: string): Promise<void> {
     for (const scope of ['text', 'voice'] satisfies Scope[]) {

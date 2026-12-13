@@ -37,10 +37,11 @@ export type SidePanel = "search" | "pins" | "threads" | "log" | "users" | "info"
 
 /**
  * A channel's name, lock, slow mode and topic; search, Channel info, a menu
- * for threads, pins, the User List and the server log; and joining or leaving its voice.
+ * for threads, pins, the User List, the server log and leaving the server;
+ * and joining or leaving its voice.
  * Files are in the channel's right-click menu.
  */
-export function ChannelHeader({ voice, state, channel, newInLog, onJoin, panel, onPanel }: {
+export function ChannelHeader({ voice, state, channel, newInLog, onJoin, panel, onPanel, onLeaveServer }: {
   voice: VoiceClient;
   state: VoiceState;
   channel: Channel;
@@ -49,6 +50,8 @@ export function ChannelHeader({ voice, state, channel, newInLog, onJoin, panel, 
   onJoin: () => void;
   panel: SidePanel;
   onPanel: (panel: SidePanel) => void;
+  /** Asks to leave the server for good (shown when the server supports member.leave). */
+  onLeaveServer: () => void;
 }) {
   const [menu, setMenu] = useState(false);
   const menuRoot = useRef<HTMLDivElement>(null);
@@ -122,6 +125,14 @@ export function ChannelHeader({ voice, state, channel, newInLog, onJoin, panel, 
                 <Icon name="history" size={18} /><span class="voice__channel-menu-label">Server log</span>
                 {newInLog > 0 && <span class="count">{newCount}</span>}
               </button>
+              {hasFeature(state, "member.leave") && (
+                <>
+                  <span class="menu__rule" role="separator" />
+                  <button type="button" role="menuitem" class="menu__item is-danger" onClick={() => { setMenu(false); onLeaveServer(); }}>
+                    <Icon name="logout" size={18} />Leave server
+                  </button>
+                </>
+              )}
             </div>
           )}
         </div>

@@ -55,6 +55,11 @@ export function withKnownMember(known: readonly KnownMember[], member: KnownMemb
   return at < 0 ? [...known, member] : known.map((item, index) => (index === at ? member : item));
 }
 
+/** The known list without someone the server no longer knows (`member.forgotten`: banned, or left the server). */
+export function withoutKnownMember(known: readonly KnownMember[], userId: number): KnownMember[] {
+  return known.filter((member) => member.userId !== userId);
+}
+
 /**
  * Someone known but not connected, shaped as a member for the menus and
  * dialogs that take one. Admin is carried by `admin`, as for live members.

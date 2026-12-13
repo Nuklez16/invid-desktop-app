@@ -107,6 +107,13 @@ export class NativeText {
         if (response.confirmation) await this.request("text.confirm", { ...context, confirmation: response.confirmation });
       } else if (event === "text.packages" || event === "text.welcome") {
         const response = await this.link.text({ ...context, op: event.slice(5), packages: frame.packages, welcome: frame.welcome });
+        // As leader, a reader's key package failed: name that device. The
+        // server leaves it out and retries with the others; no notice, as
+        // text keeps working for everyone else.
+        if (typeof response.rejected === "string") {
+          await this.request("text.reject", { ...context, device: response.rejected });
+          return;
+        }
         if (response.welcome) await this.request("text.welcome", { ...context, welcome: response.welcome });
         await this.request("text.confirm", { ...context, confirmation: response.confirmation });
       } else apply();

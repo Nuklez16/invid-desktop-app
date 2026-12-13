@@ -19,7 +19,7 @@ export interface ServerInfo {
 }
 
 /** Optional server abilities, named in `features` of `/api/info` and `hello`. */
-export type Feature = "categories" | "channel.description" | "channel.limit" | "members.list" | "category.image";
+export type Feature = "categories" | "channel.description" | "channel.limit" | "members.list" | "category.image" | "member.leave";
 
 /** The icons a category can carry: Material Symbols names the server accepts. */
 export const CATEGORY_ICONS = [

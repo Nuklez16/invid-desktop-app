@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { Icon } from "../../components/ui";
 import { addressOf, type Bookmark } from "../../services/voice/bookmarks";
 import { serverLabel, type VoiceState } from "../../services/voice/client";
+import { isDeviceKeyFailure, resetConfirmText } from "../../services/voice/deviceReset";
 import { RETRY_LIMIT, type Ended, type Reconnect } from "../../services/voice/state";
 import type { ConnectAuth, VoiceUi } from "./useVoiceUi";
 import { sameAddress, serverInitials, serverName } from "./util";
@@ -151,6 +152,16 @@ export function ConnectionPane({ ui }: { ui: VoiceUi }) {
     switch (ended.kind) {
       case "gave_up":
         // Nothing is connected now, so "Close" only closes this. A refusal (a message) won't change by asking again.
+        if (isDeviceKeyFailure(ended)) {
+          // This computer's keys for the server can't be used: the way back is a new device.
+          const server = saved(ended.server);
+          primary = {
+            label: "Reset keys for this server", icon: "key",
+            run: () => ui.setConfirm({ ...resetConfirmText(name), run: () => voice.resetDeviceKeys(server) }),
+          };
+          note = "Resetting gives this computer a new device for this server and connects again.";
+          break;
+        }
         if (!ended.message) primary = { label: "Try again", icon: "refresh", run: () => voice.tryAgain() };
         note = ended.message ? "You can close this and connect again later." : `${name} may be offline, or your internet connection may be down.`;
         ticks = !ended.message;

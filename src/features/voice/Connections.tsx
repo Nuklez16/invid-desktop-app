@@ -4,6 +4,7 @@ import { toastError } from "../../components/toast";
 import { Dialog, errorMessage } from "../../components/ui";
 import { addressOf, findBookmark, parseAddress, type Bookmark } from "../../services/voice/bookmarks";
 import type { VoiceClient } from "../../services/voice/client";
+import { isDeviceKeyFailure, resetConfirmText } from "../../services/voice/deviceReset";
 import { PasswordNeeded, TrustNeeded } from "../../services/voice/types";
 import type { ConnectAuth } from "./useVoiceUi";
 
@@ -29,6 +30,9 @@ export function ConnectDialog({ voice, bookmark, auth, onClose, onConnected }: {
   const [needsPassword, setNeedsPassword] = useState(false);
   const [trust, setTrust] = useState<TrustNeeded | null>(null);
   const [error, setError] = useState("");
+  /** The failure was this computer's keys for the server: a reset is offered, then confirmed here. */
+  const [keysFailed, setKeysFailed] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
   const [busy, setBusy] = useState(false);
   const live = useRef(true);
   const passwordField = useRef<HTMLInputElement>(null);
@@ -46,6 +50,7 @@ export function ConnectDialog({ voice, bookmark, auth, onClose, onConnected }: {
     }
     setBusy(true);
     setError("");
+    setKeysFailed(false);
     try {
       await voice.connect({ ...parsed, name: "", pin: pin ?? findBookmark(parsed)?.pin }, password || undefined);
       // Land in the default channel, as people expect from a voice server,
@@ -67,6 +72,7 @@ export function ConnectDialog({ voice, bookmark, auth, onClose, onConnected }: {
       } else {
         setTrust(null);
         setError(errorMessage(failure));
+        setKeysFailed(isDeviceKeyFailure(failure));
       }
     } finally {
       if (live.current) setBusy(false);
@@ -77,6 +83,43 @@ export function ConnectDialog({ voice, bookmark, auth, onClose, onConnected }: {
   useEffect(() => {
     if (bookmark) void connect(auth?.pin);
   }, []);
+
+  async function reset() {
+    const parsed = parseAddress(address);
+    if (!parsed) return;
+    setBusy(true);
+    setError("");
+    try {
+      await voice.resetDeviceKeys({ ...parsed, name: "", pin: findBookmark(parsed)?.pin });
+      if (live.current) onConnected();
+    } catch (failure) {
+      if (!live.current) return;
+      setConfirmReset(false);
+      setError(errorMessage(failure));
+      setKeysFailed(isDeviceKeyFailure(failure));
+    } finally {
+      if (live.current) setBusy(false);
+    }
+  }
+
+  if (confirmReset) {
+    const text = resetConfirmText(address);
+    return (
+      <Dialog
+        key="reset"
+        title={text.title}
+        onClose={onClose}
+        footer={(
+          <>
+            <button type="button" class="button button--ghost" disabled={busy} onClick={() => setConfirmReset(false)}>Back</button>
+            <button type="button" class="button button--primary" disabled={busy} onClick={() => void reset()}>{busy ? "Resetting…" : text.label}</button>
+          </>
+        )}
+      >
+        <p class="dialog__text">{text.body}</p>
+      </Dialog>
+    );
+  }
 
   if (trust) {
     return (
@@ -151,6 +194,9 @@ export function ConnectDialog({ voice, bookmark, auth, onClose, onConnected }: {
           </div>
         )}
         {error && <div class="alert alert--danger" role="alert">{error}</div>}
+        {keysFailed && (
+          <button type="button" class="button button--sm" onClick={() => setConfirmReset(true)}>Reset keys for this server</button>
+        )}
         <p class="voice-form__hint">You connect as your Invid account. The server sees your name and picture, never your password or session.</p>
       </form>
     </Dialog>

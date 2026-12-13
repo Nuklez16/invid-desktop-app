@@ -15,7 +15,13 @@ impl std::fmt::Display for Unprotected {
 impl std::error::Error for Unprotected {}
 
 #[cfg(not(windows))]
-pub fn signing_seed(_: &Value) -> Result<Vec<u8>> {
+pub fn signing_seed(_request: &Value) -> Result<Vec<u8>> {
+    // Test builds only: a plain seed stands in for the protected credential.
+    #[cfg(feature = "testing")]
+    if let Some(seed) = _request["testSeed"].as_str() {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+        return Ok(B64.decode(seed)?);
+    }
     Err("Windows profile required".into())
 }
 

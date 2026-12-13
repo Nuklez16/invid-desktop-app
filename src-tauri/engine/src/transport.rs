@@ -98,6 +98,8 @@ impl Transport {
         })
         .await?
     }
+    /// Ends with Ok once the server finishes its side of the stream (after a
+    /// kick or ban), having delivered every record before the finish.
     pub async fn records(
         send: &mut SendStream,
         recv: &mut RecvStream,
@@ -106,9 +108,10 @@ impl Transport {
     ) -> Result<()> {
         // Never cancel a partial read when a request becomes ready.
         let read = async {
-            loop {
-                incoming(String::from_utf8(Self::read(recv).await?)?)?
+            while let Some(record) = Self::next(recv).await? {
+                incoming(String::from_utf8(record)?)?
             }
+            Ok(())
         };
         let write = async {
             while let Some(record) = outgoing.recv().await {
@@ -127,14 +130,25 @@ impl Transport {
         Ok(())
     }
     pub async fn read(recv: &mut RecvStream) -> Result<Vec<u8>> {
-        let n = recv.read_u32().await? as usize;
+        Self::next(recv).await?.ok_or_else(|| "stream finished".into())
+    }
+    /// The next record, or None when the stream finished cleanly between
+    /// records. A finish inside a record is an error.
+    pub async fn next(recv: &mut RecvStream) -> Result<Option<Vec<u8>>> {
+        let mut length = [0; 4];
+        match recv.read_exact(&mut length).await {
+            Ok(()) => {}
+            Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        let n = u32::from_be_bytes(length) as usize;
         // A history page can include 100 archives and their quoted replies.
         if !(1..=16 * 1024 * 1024).contains(&n) {
             return Err("invalid record length".into());
         }
         let mut data = vec![0; n];
         recv.read_exact(&mut data).await?;
-        Ok(data)
+        Ok(Some(data))
     }
 }
 

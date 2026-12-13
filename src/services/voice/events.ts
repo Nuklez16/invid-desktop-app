@@ -13,7 +13,7 @@ import { playSound } from "./sounds";
 import type { Ended, StateStore, VoiceState } from "./state";
 import type { TextChannels } from "./text";
 import type { Threads } from "./threads";
-import { cleanKnownMember, withKnownMember, withLeavers } from "./userList";
+import { cleanKnownMember, withKnownMember, withLeavers, withoutKnownMember } from "./userList";
 import type { Ban, Category, Channel, CustomEmoji, KnownMember, Me, Member, Override, Quality, Role, TextMessage, Thread, VoiceService } from "./types";
 
 export interface EventHost {
@@ -33,6 +33,8 @@ export interface EventHost {
   end(kind: Ended["kind"], message: string, code?: string): void;
   /** The server said it is closing (restarting or shutting down), with its message or "". */
   closing(message: string): void;
+  /** Our member.leave went through: stop reconnecting to this server before its close arrives. */
+  left(): void;
   /** Keeps a change to the known members to apply over a `member.list` being fetched, if one is. */
   holdKnownChange(change: (known: KnownMember[]) => KnownMember[]): void;
   /** Fetches the known members again from the start, when the server says too much changed to send one by one. */
@@ -93,10 +95,10 @@ export function applyEvent(host: EventHost, frame: Frame): void {
       break;
     }
     case "member.forgotten": {
-      // Someone was banned: they are no longer among the people the server knows.
+      // Someone was banned or left the server: no longer among the people it knows.
       const userId = frame.userId;
       if (typeof userId !== "number") break;
-      const change = (known: KnownMember[]) => known.filter((member) => member.userId !== userId);
+      const change = (known: KnownMember[]) => withoutKnownMember(known, userId);
       host.holdKnownChange(change);
       if (state.knownMembers) store.set({ knownMembers: change(state.knownMembers) });
       break;
@@ -248,6 +250,11 @@ export function applyEvent(host: EventHost, frame: Frame): void {
       break;
     case "banned":
       host.end("banned", reason);
+      break;
+    case "left":
+      // Our own member.leave went through: the close that follows must not
+      // reconnect. leaveServer then deletes the keys and ends the connection.
+      host.left();
       break;
     case "replaced":
       // Only a connection of the same device (another window, or a reconnect elsewhere) replaces this one.

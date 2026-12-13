@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { Confirm } from "../../components/confirm";
 import { addressOf, loadBookmarks, removeBookmark, type Bookmark } from "../../services/voice/bookmarks";
-import { useVoice, type VoiceClient, type VoiceState } from "../../services/voice/client";
+import { serverLabel, useVoice, type VoiceClient, type VoiceState } from "../../services/voice/client";
 import type { Ended } from "../../services/voice/state";
 import { jumpTo } from "../../services/voice/incoming";
 import { loadServerNotifyPrefs, onServerNotifyPrefs, type ServerNotifyPrefs } from "../../services/voice/notifications";
@@ -57,6 +57,12 @@ export interface VoiceUi {
   select(channelId: string): void;
   /** Removes a saved server, disconnecting first when it is the live one; the view moves to the connected or first saved server. */
   forget(server: Bookmark): Promise<void>;
+  /**
+   * Asks to leave the connected server for good (a confirmation). Leaving
+   * drops this person's roles and this computer's keys there, then removes
+   * the saved server.
+   */
+  askLeave(): void;
   /** Asks to remove a saved server (a confirmation), then removes it with `forget`. */
   askRemove(server: Bookmark): void;
   /** Opens the connect dialog: for a new address, or for a saved server, optionally with a certificate to trust or a password. */
@@ -173,6 +179,23 @@ export function useVoiceUi(voice: VoiceClient): VoiceUi {
     },
     select: setSelected,
     forget,
+    askLeave: () => {
+      const address = state.address;
+      if (!address) return;
+      setConfirm({
+        title: "Leave server",
+        body: `Leave ${serverLabel(state)}? You'll lose your roles, and this computer's encryption keys for this server are deleted. `
+          + "You can join again any time by connecting, as a new member; older encrypted messages are only readable again if someone online shares keys.",
+        label: "Leave",
+        // A refusal throws before anything changes, and the dialog shows it.
+        run: async () => {
+          await voice.leaveServer();
+          const bookmark = saved.find((server) => sameAddress(server, address));
+          if (bookmark) await forget(bookmark);
+          else setViewedAddress(null);
+        },
+      });
+    },
     askRemove: (server) => {
       const isLive = live && sameAddress(server, state.address);
       setConfirm({

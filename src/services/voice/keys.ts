@@ -33,6 +33,7 @@ import {
   type SealedAttachment,
   type SealedPoke,
 } from "./e2ee/index.ts";
+import { DEVICE_KEYS_CODE, DEVICE_KEYS_MESSAGE } from "./deviceReset.ts";
 import { VoiceError, type OpenedFile, type OpenedText } from "./types.ts";
 
 /** A text epoch older than this is replaced by the next person to send. */
@@ -150,7 +151,11 @@ export class KeyManager {
     this.account = accountKeyOf(server, userId);
     this.me = userId;
     const generation = this.generation;
-    const device = await this.store.deviceFor(server, userId);
+    // A stored device that can't be loaded (a damaged record, or a protected
+    // identity from another Windows profile) is offered a reset by the UI.
+    const device = await this.store.deviceFor(server, userId).catch(() => {
+      throw new VoiceError(DEVICE_KEYS_CODE, DEVICE_KEYS_MESSAGE);
+    });
     if (generation !== this.generation) throw new VoiceError("cancelled", "The connection was cancelled.");
     this.device = device;
     this.devices = new Map([[this.device.bundle.deviceId, this.device.bundle]]);
@@ -172,6 +177,24 @@ export class KeyManager {
     for (const epochs of this.text.values()) for (const secret of epochs.values()) secret.fill(0);
     this.text.clear();
     this.aesKeys.clear();
+  }
+
+  /** Leaving the server: deletes this computer's stored device and keys for the current account. */
+  async forgetAccount(): Promise<void> {
+    const { server, me } = this;
+    if (server && me) await this.store.forgetAccount(server, me);
+  }
+
+  /** Resetting a server's keys: deletes this computer's device and keys for an account there, connected or not. */
+  async forgetDevice(host: string, port: number, userId: number): Promise<void> {
+    const server = serverKeyOf(host.toLowerCase(), port);
+    if (server === this.server && userId === this.me) this.stop();
+    await this.store.forgetAccount(server, userId);
+  }
+
+  /** This computer's device ID for an account on a server, read without its keys; null if unreadable. */
+  storedDeviceId(host: string, port: number, userId: number): Promise<string | null> {
+    return this.store.storedDeviceId(serverKeyOf(host.toLowerCase(), port), userId);
   }
 
   /**
@@ -210,7 +233,10 @@ export class KeyManager {
       throw new VoiceError("identity", "The server did not provide a valid device challenge.");
     }
     const data = utf8("invid-device-proof-v2\n" + JSON.stringify([this.device.bundle.deviceId, challenge]));
-    return signDevice(this.device, data);
+    // The first use of a protected identity: where DPAPI refuses after a profile change.
+    return signDevice(this.device, data).catch(() => {
+      throw new VoiceError(DEVICE_KEYS_CODE, DEVICE_KEYS_MESSAGE);
+    });
   }
 
   async approveRoster(roster: unknown): Promise<{ device: string; credential?: string }> {
