@@ -205,7 +205,7 @@ export function VoiceAudio({ prefs, change, onHotkeys, voice }: VoicePrefsProps 
         {prefs.transmit === "voice" && (
           <div class="field">
             <label for="voice-activation-release">Voice activation release delay: {prefs.voiceReleaseMs} ms</label>
-            <input id="voice-activation-release" type="range" min={50} max={500} step={1} value={prefs.voiceReleaseMs} onInput={(event) => change({ voiceReleaseMs: Number(event.currentTarget.value) })} />
+            <input id="voice-activation-release" type="range" min={50} max={1500} step={10} value={prefs.voiceReleaseMs} onInput={(event) => change({ voiceReleaseMs: Number(event.currentTarget.value) })} />
           </div>
         )}
 

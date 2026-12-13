@@ -573,10 +573,10 @@ test("voice settings: push to talk, hotkeys, the microphone test, sound packs an
   await expect(settings.getByRole("tab")).toHaveText([/Messages$/, /Voice audio$/, /Voice sounds$/, /Hotkeys$/, /Away$/, /Notifications$/, /Security$/]);
   await expect(settings.getByRole("tab", { name: "Voice audio" })).toHaveAttribute("aria-selected", "true");
   const release = settings.getByLabel(/^Voice activation release delay/);
-  await expect(release).toHaveValue("225");
-  await release.fill("175");
-  await expect(release).toHaveValue("175");
-  await expect.poll(() => anaPage.evaluate(() => JSON.parse(localStorage.getItem("invid.voice.prefs")!).voiceReleaseMs)).toBe(175);
+  await expect(release).toHaveValue("500");
+  await release.fill("300");
+  await expect(release).toHaveValue("300");
+  await expect.poll(() => anaPage.evaluate(() => JSON.parse(localStorage.getItem("invid.voice.prefs")!).voiceReleaseMs)).toBe(300);
   // Changing how the microphone is captured reopens it without leaving the channel.
   await expect(settings.getByRole("switch", { name: /Echo cancellation/ })).toBeChecked();
   await settings.getByText("Echo cancellation", { exact: true }).click();

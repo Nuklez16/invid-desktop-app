@@ -37,7 +37,7 @@ export class Activation {
     this.energy = new Float64Array(Math.round(rate * 256 / 48000));
     this.visual = rate * SPEAKING_MS / 1000;
     this.attack = 1 / (rate * 0.0015);
-    this.decay = 1 / (rate * 0.007);
+    this.decay = 1 / (rate * 0.07);
   }
 
   configure(next: ActivationConfig): void {

@@ -24,6 +24,8 @@ export interface VoicePrefs {
   sensitivity: number;
   autoSensitivity: boolean;
   voiceReleaseMs: number;
+  /** 2 from 0.6.3, when the default release went from 225 to 500 ms. */
+  voiceReleaseVersion: number;
   /** How long the microphone stays open after the push-to-talk key is let go. */
   pttReleaseMs: number;
   /** Everything heard from the channel, 0 to 1. */
@@ -81,7 +83,8 @@ export const DEFAULT_VOICE_PREFS: VoicePrefs = {
   transmit: "voice",
   sensitivity: -45,
   autoSensitivity: false,
-  voiceReleaseMs: 225,
+  voiceReleaseMs: 500,
+  voiceReleaseVersion: 2,
   pttReleaseMs: 200,
   outputVolume: 1,
   soundPack: "tones",
@@ -146,7 +149,11 @@ export function cleanVoicePrefs(stored: unknown): VoicePrefs {
   prefs.outputVolume = Math.min(1, Math.max(0, prefs.outputVolume as number));
   prefs.soundVolume = Math.min(1, Math.max(0, prefs.soundVolume as number));
   prefs.mentionVolume = Math.min(1, Math.max(0, prefs.mentionVolume as number));
-  prefs.voiceReleaseMs = Math.round(Math.min(500, Math.max(50, prefs.voiceReleaseMs as number)));
+  // Before 0.6.3 the default was 225 ms, saved with everything else; move
+  // those to the new default once. A value chosen since is kept.
+  if (raw.voiceReleaseVersion === undefined && raw.voiceReleaseMs === 225) prefs.voiceReleaseMs = DEFAULT_VOICE_PREFS.voiceReleaseMs;
+  prefs.voiceReleaseVersion = DEFAULT_VOICE_PREFS.voiceReleaseVersion;
+  prefs.voiceReleaseMs = Math.round(Math.min(1500, Math.max(50, prefs.voiceReleaseMs as number)));
   prefs.sensitivity = Math.round(Math.min(0, Math.max(-70, prefs.sensitivity as number)));
   prefs.pttReleaseMs = Math.round(Math.min(1000, Math.max(0, prefs.pttReleaseMs as number)));
   prefs.autoAwayMinutes = Math.max(0, prefs.autoAwayMinutes as number);

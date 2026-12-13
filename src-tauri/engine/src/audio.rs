@@ -28,7 +28,7 @@ impl Default for Settings {
             mode: Mode::Activation,
             db: -45,
             automatic: false,
-            release_ms: 225,
+            release_ms: 500,
             push_release_ms: 200,
         }
     }
@@ -126,7 +126,7 @@ impl Gate {
     }
     pub fn process(&mut self, pcm: &mut [f32]) {
         let mode = self.settings.mode;
-        let hold = usize::from(self.settings.release_ms.clamp(50, 500)) * 48;
+        let hold = usize::from(self.settings.release_ms.clamp(50, 1500)) * 48;
         for sample in pcm {
             if !self.allowed || (mode == Mode::PushToTalk && !self.pressed && self.remaining == 0) {
                 if self.activity.open {
@@ -164,10 +164,12 @@ impl Gate {
             };
             self.activity.open = mode != Mode::Activation || self.quiet < hold;
             self.activity.speaking = self.activity.open && self.quiet < VISUAL;
+            // Opens in 1.5 ms so first syllables aren't clipped; closes over
+            // 70 ms so the end of a phrase fades out rather than cutting off.
             self.gain = if self.activity.open {
                 (self.gain + 1. / 72.).min(1.)
             } else {
-                (self.gain - 1. / 336.).max(0.)
+                (self.gain - 1. / 3360.).max(0.)
             };
             *sample *= self.gain;
         }
@@ -405,5 +407,40 @@ impl Duplex {
             samples.fill(0.)
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::{Gate, Settings};
+
+    /// Gain on a steady quiet signal, `ms` after the gate stopped hearing speech.
+    fn gain_after(release_ms: u16, ms: usize) -> f32 {
+        let mut gate = Gate::default();
+        gate.configure(Settings { release_ms, db: -60, ..Settings::default() });
+        gate.authorise(true, false);
+        let mut speech = vec![0.1f32; 4800];
+        gate.process(&mut speech);
+        // The 256-sample level window empties first, then the hold counts.
+        let mut quiet = vec![0.0001f32; 256 + ms * 48];
+        gate.process(&mut quiet);
+        quiet.last().unwrap() / 0.0001
+    }
+
+    #[test]
+    fn the_hold_keeps_the_gate_open_then_it_fades_over_70_ms() {
+        assert_eq!(gain_after(500, 480), 1.);
+        let midway = gain_after(500, 535);
+        assert!((0.4..0.6).contains(&midway), "{midway}");
+        assert_eq!(gain_after(500, 575), 0.);
+        // A short hold fades the same way.
+        let early = gain_after(50, 60);
+        assert!((0.8..0.9).contains(&early), "{early}");
+    }
+
+    #[test]
+    fn the_hold_is_limited_to_1500_ms() {
+        assert_eq!(gain_after(3000, 1490), 1.);
+        assert_eq!(gain_after(3000, 1580), 0.);
     }
 }

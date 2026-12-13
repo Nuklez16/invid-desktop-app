@@ -4,7 +4,7 @@ import { Activation, type ActivationConfig } from './activation.ts';
 import { cleanVoicePrefs } from './prefs.ts';
 
 const config: ActivationConfig = {
-  transmit: 'voice', sensitivity: -45, voiceReleaseMs: 225, pttReleaseMs: 200, allowed: true, held: false,
+  transmit: 'voice', sensitivity: -45, voiceReleaseMs: 500, pttReleaseMs: 200, allowed: true, held: false,
 };
 
 function render(gate: Activation, level: number, length: number) {
@@ -29,14 +29,15 @@ test('a new or unauthorised microphone is silent, including during release', () 
 for (const rate of [44100, 48000, 96000]) {
   test('onset, ramps and independent holds at ' + rate + ' Hz', () => {
     const gate = new Activation(rate);
-    gate.configure(config);
+    gate.configure({ ...config, voiceReleaseMs: 225 });
     const burst = render(gate, .08, Math.round(.003 * rate));
     assert.ok(burst.findIndex(x => x > 0) < .001 * rate);
     assert.ok(burst.at(-1)! > .079);
     assert.ok(gate.speaking);
     render(gate, .0001, Math.round(.16 * rate));
     assert.ok(!gate.speaking && gate.open);
-    const closing = render(gate, .0001, Math.round(.09 * rate));
+    // The rest of the hold, then a 70 ms fade.
+    const closing = render(gate, .0001, Math.round(.16 * rate));
     assert.ok(closing.some(x => x > 0 && x < .00009));
     assert.equal(closing.at(-1), 0);
     assert.equal(gate.open, false);
@@ -90,10 +91,33 @@ test('legacy settings preserve existing values and validate release independentl
   const old = cleanVoicePrefs({ sensitivity: -52, pttReleaseMs: 750 });
   assert.equal(old.sensitivity, -52);
   assert.equal(old.pttReleaseMs, 750);
-  assert.equal(old.voiceReleaseMs, 225);
-  for (const [value, expected] of [[0, 50], [999, 500], [NaN, 225]]) {
+  assert.equal(old.voiceReleaseMs, 500);
+  for (const [value, expected] of [[0, 50], [999, 999], [4000, 1500], [NaN, 500]]) {
     assert.equal(cleanVoicePrefs({ voiceReleaseMs: value }).voiceReleaseMs, expected);
   }
+});
+
+test('the old 225 ms default moves to 500 ms once; a value chosen since is kept', () => {
+  assert.equal(cleanVoicePrefs({ voiceReleaseMs: 225 }).voiceReleaseMs, 500);
+  assert.equal(cleanVoicePrefs({ voiceReleaseMs: 300 }).voiceReleaseMs, 300);
+  const since = cleanVoicePrefs({ voiceReleaseMs: 225, voiceReleaseVersion: 2 });
+  assert.equal(since.voiceReleaseMs, 225);
+  assert.equal(cleanVoicePrefs(since).voiceReleaseMs, 225);
+});
+
+test('the gate fades out over about 70 ms after the hold', () => {
+  const gate = new Activation(48000);
+  gate.configure({ ...config, transmit: 'voice', sensitivity: -60, voiceReleaseMs: 50 });
+  const out = new Float32Array(48000 * 0.4);
+  const input = new Float32Array(out.length);
+  input.fill(0.1, 0, 4800);
+  input.fill(0.0001, 4800);
+  gate.process(input, out);
+  // Hold ends 50 ms (plus the 256-sample window) after the loud part.
+  const closed = 4800 + 2400 + 256;
+  const at = (ms: number) => out[closed + ms * 48] / 0.0001;
+  assert.ok(at(30) > 0.4 && at(30) < 0.7, `30 ms into the fade: ${at(30)}`);
+  assert.ok(at(75) === 0, `75 ms: ${at(75)}`);
 });
 
 test('remote metering has no output, follows variable block sizes and releases after speech', () => {
