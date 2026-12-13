@@ -2,14 +2,12 @@ import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { toast } from "../../components/toast";
 import { Avatar, Icon, IconButton, OffIcon, useDismiss } from "../../components/ui";
 import { addressOf, type Bookmark } from "../../services/voice/bookmarks";
-import { groupChannels, loadCollapsed, nudgedIds, saveCollapsed } from "../../services/voice/channelList";
-import { serverLabel, type VoiceState } from "../../services/voice/client";
+import { categoryIcon, groupChannels, loadCollapsed, nudgedIds, saveCollapsed } from "../../services/voice/channelList";
+import { hasFeature, serverLabel, type VoiceState } from "../../services/voice/client";
 import { isChannelMuted } from "../../services/voice/notifications";
 import { memberColour, outranks, rolesOf, untilLabel } from "../../services/voice/permissions";
-import { hasFeature } from "../../services/voice/state";
 import type { Channel, Member, Role } from "../../services/voice/types";
 import { Signal } from "./Chat";
-import { categoryIcon } from "./dialogs";
 import { CHANNEL_ATTR, useChannelDrag } from "./useChannelDrag";
 import type { VoiceUi } from "./useVoiceUi";
 import { DROP_ATTR, HeldMember, useMemberDrag, type MemberDrag } from "./useMemberDrag";
@@ -20,6 +18,7 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
   const { voice, state, viewed, here, shown } = ui;
   const [switcher, setSwitcher] = useState(false);
   const head = useRef<HTMLElement>(null);
+  const switchButton = useRef<HTMLButtonElement>(null);
   useDismiss(switcher, () => setSwitcher(false), head);
   const connected = here && state.phase === "connected" && Boolean(state.me);
   const name = here ? serverLabel(state) : viewed ? serverName(viewed) : "Voice servers";
@@ -39,7 +38,7 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
     label: "Remove",
     run: () => ui.forget(server),
   });
-  // What moved here from the old server menu, for the server on screen while connected to it.
+  // The switcher's "Manage this server" items, for the server on screen while connected to it.
   const me = state.me;
   const manageServer = connected ? [
     voice.can("role.manage") && { icon: "shield_person", label: "Roles", run: () => ui.setAsk({ kind: "roles" }) },
@@ -89,12 +88,14 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
 
   // Folded categories, remembered per server.
   const serverId = state.server?.id;
-  const [collapsed, setCollapsed] = useState<string[]>([]);
+  // Read at once, so folded categories don't open for a frame; again when the server changes.
+  const [collapsed, setCollapsed] = useState<string[]>(() => (serverId ? loadCollapsed(serverId) : []));
   useEffect(() => setCollapsed(serverId ? loadCollapsed(serverId) : []), [serverId]);
   const fold = (categoryId: string) => {
     const next = collapsed.includes(categoryId) ? collapsed.filter((id) => id !== categoryId) : [...collapsed, categoryId];
     setCollapsed(next);
-    if (serverId) saveCollapsed(serverId, next);
+    // Categories deleted since are forgotten.
+    if (serverId) saveCollapsed(serverId, next.filter((id) => categories.some((category) => category.id === id)));
   };
 
   // Dragging a channel row, or Alt+Up/Down on it, reorders it within its group.
@@ -113,7 +114,11 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
     const ids = nudgedIds(state.channels, categories, channel.id, event.key === "ArrowUp" ? -1 : 1);
     if (!ids) return;
     refocus.current = channel.id;
-    reorder(ids);
+    // Refused, the order stays and no channels event may come; a later one must not take the focus.
+    act("Couldn't move the channel", voice.reorderChannels(ids).catch((failure) => {
+      if (refocus.current === channel.id) refocus.current = null;
+      throw failure;
+    }));
   };
   /** Classes for a channel's block while channels are being dragged. */
   const dragClass = (channel: Channel) => (channelDrag.dragging === channel.id ? " is-dragged" : "")
@@ -205,7 +210,7 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
   return (
     <>
       <header class="vserver" ref={head}>
-        <button type="button" class="vserver__switch" aria-expanded={switcher} aria-haspopup="menu" title="Switch server" onClick={() => setSwitcher(!switcher)}>
+        <button type="button" class="vserver__switch" ref={switchButton} aria-expanded={switcher} aria-haspopup="menu" title="Switch server" onClick={() => setSwitcher(!switcher)}>
           <span class="vserver__text">
             <span class="vserver__name">
               {connected && <span class="vserver__dot" role="img" aria-label="Connected" title="Connected" />}
@@ -233,7 +238,11 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
                     class="vswitcher__remove"
                     aria-label={`Remove ${serverName(server)} from saved servers`}
                     title={`Remove ${serverName(server)} from saved servers`}
-                    onClick={pick(() => remove(server))}
+                    onClick={pick(() => {
+                      // This button unmounts with the switcher; park focus on the switcher so the dialog hands it back there.
+                      switchButton.current?.focus();
+                      remove(server);
+                    })}
                   >
                     <Icon name="bookmark_remove" size={18} />
                   </button>

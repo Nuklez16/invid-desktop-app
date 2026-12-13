@@ -16,12 +16,12 @@ const DRAG_AFTER_PX = 5;
 /** Marks a channel's block (its row and the people under it) with its id. */
 export const CHANNEL_ATTR = "data-voice-channel";
 
-export interface ChannelDrop {
+interface ChannelDrop {
   id: string;
   edge: "before" | "after";
 }
 
-export interface ChannelDrag {
+interface ChannelDrag {
   /** The channel being dragged. */
   dragging: string | null;
   /** Where it would land. */

@@ -20,6 +20,23 @@ export function openExternal(url: string): void {
   else window.open(url, "_blank", "noopener,noreferrer");
 }
 
+/**
+ * Fetches a picture linked from a channel's description (already checked with
+ * `safeUrl`). The app's CSP allows no web images, so the desktop app fetches
+ * it, refusing local addresses and anything but PNG, JPEG, GIF and WebP, and
+ * the page shows the result from a `blob:` URL. Rejects when it can't be had.
+ * Outside the desktop app (the browser preview) it resolves to null, and the
+ * caller loads the address itself.
+ */
+export async function loadImage(url: string): Promise<Blob | null> {
+  if (!isTauri()) return null;
+  const picture = await invoke<{ type: string; data: string }>("load_image", { url });
+  const binary = atob(picture.data);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+  return new Blob([bytes], { type: picture.type });
+}
+
 /** A notification link from the server: root-relative, or absolute on the site. */
 export function sitePath(link: string | null | undefined): string | null {
   if (!link) return null;
@@ -32,6 +49,11 @@ export function sitePath(link: string | null | undefined): string | null {
 }
 
 export const profilePath = (id: number) => `/profile/id/${id}`;
+
+/** Brings the window forward, out of the tray or from minimised, with the focus. */
+export function showWindow(): void {
+  if (isTauri()) void invoke("show_window").catch(() => undefined);
+}
 
 /** Sets the unread dot on the tray icon and the count on the taskbar button. */
 export function setUnreadBadge(count: number): void {

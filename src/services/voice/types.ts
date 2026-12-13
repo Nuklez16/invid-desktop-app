@@ -16,8 +16,6 @@ export interface ServerInfo {
   online: number;
   maxUsers: number;
   version: string;
-  /** What the server can do beyond protocol 1; missing on servers older than 0.3.0. */
-  features?: string[];
 }
 
 /** Optional server abilities, named in `features` of `/api/info` and `hello`. */

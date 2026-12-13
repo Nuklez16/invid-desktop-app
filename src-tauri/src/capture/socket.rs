@@ -5,13 +5,17 @@
 //! `ws://127.0.0.1:PORT/TOKEN` and draws what arrives into a track. Only one
 //! client is served: the first whose path is the random token and whose
 //! `Origin` is the app's own. Anything else is refused and the socket keeps
-//! waiting for the right client until `CLIENT_WAIT` passes.
+//! waiting for the right client until `CLIENT_WAIT` passes. A few upgrade
+//! requests are heard at once, so a connection that sends nothing cannot hold
+//! up the page's.
 //!
 //! Every message is binary and starts with its type:
-//! - 1, video: width u32, height u32, timestamp in µs u64 (all little-endian),
-//!   then the I420 planes (Y, then U, then V), BT.709 limited range.
+//! - 1, video: width u32, height u32 (little-endian), then the I420 planes
+//!   (Y, then U, then V), BT.709 limited range. The page stamps each frame's
+//!   time as it arrives, on one clock for the whole share.
 //! - 2, audio: sample rate u32, channels u8, then interleaved f32 PCM.
 //! - 3, ended: a UTF-8 reason. The socket closes after it.
+//! - 4, sound ended: no body. The sound stopped while the picture goes on.
 //!
 //! Video is latest-only: when the page reads slowly, frames are replaced
 //! rather than queued. Audio has a short queue and drops when it is full.
@@ -23,12 +27,15 @@ use base64::Engine as _;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout};
 
 /// How long the socket waits for the page to connect before giving up.
 const CLIENT_WAIT: Duration = Duration::from_secs(15);
 /// How long a connection may take to send its upgrade request.
-const REQUEST_WAIT: Duration = Duration::from_secs(5);
+const REQUEST_WAIT: Duration = Duration::from_secs(2);
+/// Upgrade requests heard at once; connections beyond these are closed.
+const HANDSHAKES: usize = 4;
 const REQUEST_MAX: usize = 8 * 1024;
 /// Nothing but control frames is expected from the page.
 const CLIENT_FRAME_MAX: u64 = 4 * 1024;
@@ -42,9 +49,9 @@ pub const AUDIO_QUEUE: usize = 32;
 pub const VIDEO: u8 = 1;
 pub const AUDIO: u8 = 2;
 pub const ENDED: u8 = 3;
-/// Type, width, height and timestamp.
-pub const VIDEO_HEADER: usize = 1 + 4 + 4 + 8;
-const TIMESTAMP_AT: usize = 9;
+pub const SOUND_ENDED: u8 = 4;
+/// Type, width and height.
+pub const VIDEO_HEADER: usize = 1 + 4 + 4;
 
 const OPCODE_BINARY: u8 = 0x2;
 const OPCODE_CLOSE: u8 = 0x8;
@@ -90,12 +97,11 @@ impl Feed {
 }
 
 /// The start of a video message; the I420 planes follow.
-pub fn video_header(width: u32, height: u32, timestamp_us: u64) -> [u8; VIDEO_HEADER] {
+pub fn video_header(width: u32, height: u32) -> [u8; VIDEO_HEADER] {
     let mut header = [0u8; VIDEO_HEADER];
     header[0] = VIDEO;
     header[1..5].copy_from_slice(&width.to_le_bytes());
     header[5..9].copy_from_slice(&height.to_le_bytes());
-    header[TIMESTAMP_AT..].copy_from_slice(&timestamp_us.to_le_bytes());
     header
 }
 
@@ -107,6 +113,12 @@ pub fn audio_message(sample_rate: u32, channels: u8, samples: &[u8]) -> Vec<u8> 
     message.push(channels);
     message.extend_from_slice(samples);
     message
+}
+
+/// Tells the page the sound stopped; it goes through the audio queue, after
+/// the last sound sent.
+pub fn sound_ended_message() -> Vec<u8> {
+    vec![SOUND_ENDED]
 }
 
 fn ended_message(reason: &str) -> Vec<u8> {
@@ -251,29 +263,38 @@ pub async fn serve(listener: TcpListener, token: String, receivers: Receivers) {
 }
 
 async fn accept_client(listener: &TcpListener, token: &str) -> Option<TcpStream> {
+    let mut handshakes = JoinSet::new();
     loop {
-        let Ok((mut stream, _)) = listener.accept().await else {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            continue;
-        };
-        let Ok(Ok(request)) = timeout(REQUEST_WAIT, read_request(&mut stream)).await else {
-            continue;
-        };
-        let reply = match check_request(&request, token) {
-            Ok(accept) => format!(
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-            ),
-            Err(Refusal::NotWebSocket) => {
-                "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
-            }
-            Err(_) => "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
-        };
-        let accepted = reply.starts_with("HTTP/1.1 101");
-        if stream.write_all(reply.as_bytes()).await.is_ok() && accepted {
-            let _ = stream.set_nodelay(true);
-            return Some(stream);
+        tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) if handshakes.len() < HANDSHAKES => {
+                    handshakes.spawn(handshake(stream, token.to_owned()));
+                }
+                // Dropped: closed at once.
+                Ok(_) => {}
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            },
+            Some(Ok(Some(stream))) = handshakes.join_next() => return Some(stream),
         }
     }
+}
+
+/// Answers one upgrade request: the page's gets its connection back.
+async fn handshake(mut stream: TcpStream, token: String) -> Option<TcpStream> {
+    let request = timeout(REQUEST_WAIT, read_request(&mut stream)).await.ok()?.ok()?;
+    let reply = match check_request(&request, &token) {
+        Ok(accept) => format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        ),
+        Err(Refusal::NotWebSocket) => "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+        Err(_) => "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+    };
+    stream.write_all(reply.as_bytes()).await.ok()?;
+    if !reply.starts_with("HTTP/1.1 101") {
+        return None;
+    }
+    let _ = stream.set_nodelay(true);
+    Some(stream)
 }
 
 /// Reads up to the blank line that ends the request's headers.
@@ -314,7 +335,6 @@ async fn stream_to(stream: TcpStream, mut receivers: Receivers) {
         }
     });
 
-    let started = Instant::now();
     let mut last: Option<Packet> = None;
     let mut resend_at = Instant::now() + RESEND_AFTER;
     loop {
@@ -340,10 +360,7 @@ async fn stream_to(stream: TcpStream, mut receivers: Receivers) {
             () = sleep_until(resend_at) => {
                 resend_at = Instant::now() + RESEND_AFTER;
                 let Some(packet) = &last else { continue };
-                let mut again = packet.as_ref().clone();
-                let now = started.elapsed().as_micros() as u64;
-                again[TIMESTAMP_AT..VIDEO_HEADER].copy_from_slice(&now.to_le_bytes());
-                write_frame(&mut writer, OPCODE_BINARY, &again).await
+                write_frame(&mut writer, OPCODE_BINARY, packet).await
             }
             event = page.recv() => match event {
                 Some(FromPage::Ping(payload)) => write_frame(&mut writer, OPCODE_PONG, &payload).await,
@@ -413,11 +430,11 @@ mod tests {
 
     #[test]
     fn frames_messages() {
-        let header = video_header(1920, 1080, 0x0102_0304_0506_0708);
+        let header = video_header(1920, 1080);
         assert_eq!(header[0], VIDEO);
         assert_eq!(&header[1..5], &1920u32.to_le_bytes());
         assert_eq!(&header[5..9], &1080u32.to_le_bytes());
-        assert_eq!(&header[9..], &[8, 7, 6, 5, 4, 3, 2, 1]);
+        assert_eq!(sound_ended_message(), [SOUND_ENDED]);
 
         let audio = audio_message(48_000, 2, &[1, 2, 3, 4]);
         assert_eq!(audio, [AUDIO, 0x80, 0xBB, 0, 0, 2, 1, 2, 3, 4]);
@@ -447,6 +464,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_silent_connection_does_not_hold_up_the_page() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (_feed, receivers) = feed();
+        let _server = tokio::spawn(serve(listener, TOKEN.into(), receivers));
+        let _silent = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut page = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        page.write_all(&request(&format!("/{TOKEN}"), "http://tauri.localhost")).await.unwrap();
+        let mut reply = [0u8; 12];
+        timeout(Duration::from_millis(500), page.read_exact(&mut reply)).await.unwrap().unwrap();
+        assert_eq!(&reply, b"HTTP/1.1 101");
+    }
+
+    #[tokio::test]
     async fn serves_one_client_and_resends_still_frames() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -465,16 +496,26 @@ mod tests {
         page.read_exact(&mut reply).await.unwrap();
         assert!(reply.starts_with(b"HTTP/1.1 101"));
 
-        let mut frame = video_header(2, 2, 7).to_vec();
+        let mut frame = video_header(2, 2).to_vec();
         frame.extend_from_slice(&[16; 6]);
         feed.video.send_replace(Some(Arc::new(frame.clone())));
         let mut message = [0u8; 2 + VIDEO_HEADER + 6];
         page.read_exact(&mut message).await.unwrap();
         assert_eq!(&message[2..], &frame[..]);
-        // Nothing new: the same picture again a second later, with a later time.
+        // Nothing new: the same picture again a second later.
         page.read_exact(&mut message).await.unwrap();
-        assert_eq!(&message[2 + VIDEO_HEADER..], &frame[VIDEO_HEADER..]);
-        assert!(u64::from_le_bytes(message[2 + TIMESTAMP_AT..2 + VIDEO_HEADER].try_into().unwrap()) > 7);
+        assert_eq!(&message[2..], &frame[..]);
+
+        // Sound, then word that it stopped, in order.
+        let sound = audio_message(48_000, 2, &[0; 8]);
+        feed.audio.try_send(sound.clone()).unwrap();
+        feed.audio.try_send(sound_ended_message()).unwrap();
+        let mut audio = [0u8; 2 + 6 + 8];
+        page.read_exact(&mut audio).await.unwrap();
+        assert_eq!(&audio[2..], &sound[..]);
+        let mut lost = [0u8; 3];
+        page.read_exact(&mut lost).await.unwrap();
+        assert_eq!(lost[2], SOUND_ENDED);
 
         feed.end("The window was closed.");
         let mut ended = [0u8; 2 + 1 + 22];

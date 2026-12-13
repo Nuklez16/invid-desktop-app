@@ -5,7 +5,7 @@
 
 export type LinkSegment = { kind: "text"; text: string } | { kind: "link"; text: string; url: string };
 
-export interface ParsedLinks {
+interface ParsedLinks {
   /** The text in order, with each address as a link. Joined, the texts give back the input. */
   segments: LinkSegment[];
   /** Addresses of pictures (.png, .jpg, .jpeg, .gif, .webp), in order, each once. */
@@ -18,34 +18,40 @@ export const LINK_MAX = 2048;
 const IMAGE_PATH = /\.(png|jpe?g|gif|webp)$/i;
 
 // A candidate starts with http:// or https:// (any case) that doesn't follow a
-// letter or digit, and runs to whitespace, a zero-width space, a control
+// letter or digit, and runs to whitespace, a zero-width character, a control
 // character, or a character that never belongs in an address as typed.
-const CANDIDATE = /(?<![\p{L}\p{N}])https?:\/\/[^\s\u0000-\u001f\u007f-\u009f​-‍⁠﻿<>"`{}|\\^]+/giu;
+const CANDIDATE = /(?<![\p{L}\p{N}])https?:\/\/[^\s\u0000-\u001f\u007f-\u009f\u200b-\u200d\u2060\ufeff<>"`{}|\\^]+/giu;
 
 /** Punctuation that ends a sentence rather than the address. */
 const TRAILING = /[.,;:!?'"…]$/u;
 const CLOSERS: Record<string, string> = { ")": "(", "]": "[" };
 
-/** The address without punctuation that only follows it, e.g. "(see https://a.au/x)." */
+/**
+ * The address without punctuation that only follows it, e.g. "(see
+ * https://a.au/x)." Brackets are counted once: trimming only ever drops
+ * closers and punctuation, so the openers' count never changes.
+ */
 function trimTrailing(candidate: string): string {
-  let text = candidate;
-  for (;;) {
-    const last = text.at(-1)!;
+  const counts: Record<string, number> = { "(": 0, ")": 0, "[": 0, "]": 0 };
+  for (const char of candidate) if (char in counts) counts[char]++;
+  let end = candidate.length;
+  while (end > 0) {
+    const last = candidate[end - 1];
     if (TRAILING.test(last)) {
-      text = text.slice(0, -1);
+      end--;
       continue;
     }
     const opener = CLOSERS[last];
     // A closing bracket stays when the address opened one, as in Wikipedia's.
-    if (opener && count(text, last) > count(text, opener)) {
-      text = text.slice(0, -1);
+    if (opener && counts[last] > counts[opener]) {
+      counts[last]--;
+      end--;
       continue;
     }
-    return text;
+    break;
   }
+  return candidate.slice(0, end);
 }
-
-const count = (text: string, char: string) => text.split(char).length - 1;
 
 /** The address to open for `candidate`, or null when it isn't a safe web address. */
 export function safeUrl(candidate: string): URL | null {
@@ -63,7 +69,7 @@ export function safeUrl(candidate: string): URL | null {
 }
 
 /** Whether `url` (already safe) points at a picture by its file name. */
-export const isImageUrl = (url: URL) => IMAGE_PATH.test(url.pathname);
+const isImageUrl = (url: URL) => IMAGE_PATH.test(url.pathname);
 
 /** Splits `text` into plain text and web links, and lists the links that are pictures. */
 export function parseLinks(text: string): ParsedLinks {
@@ -74,6 +80,8 @@ export function parseLinks(text: string): ParsedLinks {
     if (end > last) segments.push({ kind: "text", text: text.slice(last, end) });
   };
   for (const match of text.matchAll(CANDIDATE)) {
+    // Too long to be a link even before trimming: left as text, unexamined.
+    if (match[0].length > LINK_MAX) continue;
     const candidate = trimTrailing(match[0]);
     const url = safeUrl(candidate);
     if (!url) continue;

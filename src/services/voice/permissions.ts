@@ -156,6 +156,16 @@ export function memberColour(roles: readonly Role[], member: Pick<Member, "roles
   return rolesOf(roles, member).find((role) => role.colour)?.colour ?? undefined;
 }
 
+const HEX_COLOUR = /^#[0-9a-f]{6}$/i;
+
+/**
+ * `role` with its colour kept only when it is `#rrggbb`. Colours go into
+ * style attributes, so a modified server must not be able to send other CSS.
+ */
+export function safeRole(role: Role): Role {
+  return role.colour === null || (typeof role.colour === "string" && HEX_COLOUR.test(role.colour)) ? role : { ...role, colour: null };
+}
+
 /** The position of someone's highest role (0, everyone's, with none). */
 export function highestPosition(roles: readonly Role[], member: Pick<Member, "roles" | "admin"> | undefined): number {
   return rolesOf(roles, member)[0]?.position ?? 0;

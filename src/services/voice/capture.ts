@@ -8,6 +8,7 @@
 // a share goes through the system picker instead (screenShare.ts).
 
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import { errorMessage } from "../../components/ui";
 import workletUrl from "./shareAudio.worklet.ts?worker&url";
 import { parseCaptureMessage, planarAt, thumbnailBytes, type CaptureMessage } from "./captureWire";
 
@@ -36,11 +37,12 @@ export interface CaptureStart {
   audio: boolean;
 }
 
-/** What starting a capture answers: where its frames stream from, and their size. */
+/** What starting a capture answers: where its frames stream from, their size, and whether sound comes too. */
 interface Started {
   url: string;
   width: number;
   height: number;
+  audio: boolean;
 }
 
 /**
@@ -51,14 +53,15 @@ interface Started {
 export interface CaptureBackend {
   sources(): Promise<unknown>;
   start(options: CaptureStart): Promise<Started>;
-  stop(): Promise<void>;
+  /** Stops the capture `start` answered with `url`; one that has since replaced it is left alone. */
+  stop(url: string): Promise<void>;
   socket?(url: string): WebSocket;
 }
 
 const NATIVE: CaptureBackend = {
   sources: () => invoke("capture_sources"),
   start: (options) => invoke<Started>("capture_start", { ...options }),
-  stop: () => invoke<void>("capture_stop"),
+  stop: (url) => invoke<void>("capture_stop", { url }),
 };
 
 interface Generator extends MediaStreamTrack {
@@ -78,9 +81,6 @@ export function canCaptureNatively(): boolean {
   return Boolean(backend() && generatorClass() && typeof VideoFrame === "function" && typeof AudioWorkletNode === "function");
 }
 
-const failureText = (failure: unknown, fallback: string) =>
-  typeof failure === "string" && failure ? failure : failure instanceof Error && failure.message ? failure.message : fallback;
-
 /** The screens and windows that can be shared. Rejects when capture is unavailable. */
 export async function listCaptureSources(): Promise<CaptureList> {
   const capture = backend();
@@ -89,7 +89,7 @@ export async function listCaptureSources(): Promise<CaptureList> {
   try {
     raw = await capture.sources();
   } catch (failure) {
-    throw new Error(failureText(failure, "Couldn't list your screens and windows."));
+    throw new Error(errorMessage(failure, "Couldn't list your screens and windows."));
   }
   const { sources, audio } = (raw ?? {}) as { sources?: unknown; audio?: unknown };
   const list = Array.isArray(sources) ? sources : [];
@@ -112,24 +112,38 @@ const OPEN_TIMEOUT_MS = 5000;
 /** The rate the share's sound is sent at. */
 const AUDIO_RATE = 48_000;
 
+/** What a capture tells its share when it changes by itself. */
+export interface CaptureEvents {
+  /** The capture stopped (the window closed, or the socket dropped), with why. Told once. */
+  ended(reason: string): void;
+  /** The sound stopped while the picture goes on. */
+  soundLost(): void;
+}
+
+const ended = () => new Error("The screen share has ended.");
+
 /**
  * One native capture and the tracks it feeds. `start` again switches the
  * source while the tracks stay the same, so the share carries on as it is
- * published. `ended` is told once if capture stops on its own (the window
- * closed, or the socket dropped), with why.
+ * published.
  */
 export class NativeCapture {
   readonly video: MediaStreamTrack;
   private readonly writer: WritableStreamDefaultWriter<VideoFrame>;
   private readonly capture: CaptureBackend;
   private socket?: WebSocket;
+  /** The socket of the capture a switch replaces, while the switch runs. */
+  private replaced?: WebSocket;
+  /** The running capture's, for stopping it and no other. */
   private url = "";
   private context?: AudioContext;
   private node?: AudioWorkletNode;
   private sound?: MediaStreamTrack;
   private done = false;
+  /** The last frame's time, in µs: one clock, always rising, for the whole share. */
+  private stamp = 0;
 
-  constructor(private readonly ended: (reason: string) => void) {
+  constructor(private readonly events: CaptureEvents) {
     const capture = backend();
     const Generator = generatorClass();
     if (!capture || !Generator) throw new Error("Screen capture isn't available here.");
@@ -141,34 +155,51 @@ export class NativeCapture {
     this.writer = generator.writable.getWriter();
   }
 
-  /** The share's sound, once `start` was asked for it. */
+  /** The share's sound, while it is sent. */
   get audio(): MediaStreamTrack | null {
     return this.sound ?? null;
   }
 
   /** Captures `options.source`, or switches to it. Rejects with a reason to show. */
   async start(options: CaptureStart): Promise<void> {
-    if (this.done) throw new Error("The screen share has ended.");
+    if (this.done) throw ended();
     if (options.audio) await this.openSound();
+    if (this.done) throw ended();
+    // The native side stops the capture a switch replaces before it answers,
+    // so that socket closes first: expected, not the share ending.
+    const old = this.socket;
+    this.socket = undefined;
+    this.replaced = old;
     let started: Started;
     try {
       started = await this.capture.start(options);
     } catch (failure) {
-      throw new Error(failureText(failure, "Couldn't start sharing that."));
-    }
-    // A switch may keep streaming on the same socket.
-    if (started.url !== this.url || !this.socket) {
-      const old = this.socket;
-      this.socket = undefined;
-      old?.close();
-      try {
-        await this.connect(started.url);
-      } catch (failure) {
-        // Nothing streams any more: the capture is over.
-        await this.stop();
-        throw failure;
+      this.replaced = undefined;
+      // A switch that failed leaves the running capture as it was, unless it ended meanwhile.
+      if (old && !this.done) {
+        if (old.readyState === WebSocket.OPEN) this.socket = old;
+        else this.finish("The screen share stopped.");
       }
+      throw new Error(errorMessage(failure, "Couldn't start sharing that."));
     }
+    this.replaced = undefined;
+    old?.close();
+    if (this.done) {
+      // Stopped while starting: the capture that just started goes too.
+      void this.capture.stop(started.url).catch(() => undefined);
+      throw ended();
+    }
+    this.url = started.url;
+    try {
+      await this.connect(started.url);
+    } catch (failure) {
+      // Nothing streams any more: the capture is over.
+      await this.stop();
+      throw failure;
+    }
+    if (this.done) throw ended();
+    // The system refused the sound: the picture goes on without it.
+    if (!started.audio) this.dropSound();
   }
 
   /** False once the capture has stopped, by `stop` or by itself. */
@@ -190,14 +221,13 @@ export class NativeCapture {
   async stop(): Promise<void> {
     if (this.done) return;
     this.close();
-    await this.capture.stop().catch(() => undefined);
+    if (this.url) await this.capture.stop(this.url).catch(() => undefined);
   }
 
   private close(): void {
     this.done = true;
-    const socket = this.socket;
-    this.socket = undefined;
-    socket?.close();
+    for (const socket of [this.socket, this.replaced]) socket?.close();
+    this.socket = this.replaced = undefined;
     void this.writer.close().catch(() => undefined);
     this.video.stop();
     this.dropSound();
@@ -207,15 +237,14 @@ export class NativeCapture {
   private finish(reason: string): void {
     if (this.done) return;
     this.close();
-    void this.capture.stop().catch(() => undefined);
-    this.ended(reason || "The screen share stopped.");
+    if (this.url) void this.capture.stop(this.url).catch(() => undefined);
+    this.events.ended(reason || "The screen share stopped.");
   }
 
   private connect(url: string): Promise<void> {
     const socket = this.capture.socket?.(url) ?? new WebSocket(url);
     socket.binaryType = "arraybuffer";
     this.socket = socket;
-    this.url = url;
     return new Promise((resolve, reject) => {
       let open = false;
       const timer = setTimeout(() => socket.close(), OPEN_TIMEOUT_MS);
@@ -243,24 +272,28 @@ export class NativeCapture {
     if (!message || this.done) return;
     if (message.type === "ended") this.finish(message.reason);
     else if (message.type === "video") this.frame(message);
-    else if (this.node && this.context) {
+    else if (message.type === "soundEnded") {
+      if (!this.sound) return;
+      this.dropSound();
+      this.events.soundLost();
+    } else if (this.node && this.context) {
       const planes = planarAt(message.samples, message.channels, message.sampleRate, this.context.sampleRate);
       this.node.port.postMessage(planes, planes.map((plane) => plane.buffer));
     }
   }
 
-  private frame({ width, height, timestamp, data }: Extract<CaptureMessage, { type: "video" }>): void {
+  private frame({ width, height, data }: Extract<CaptureMessage, { type: "video" }>): void {
     // The encoder is behind: this frame is dropped rather than queued, so the share stays live.
     if (this.writer.desiredSize !== null && this.writer.desiredSize <= 0) return;
+    this.stamp = Math.max(Math.round(performance.now() * 1000), this.stamp + 1);
     let frame: VideoFrame;
     try {
-      frame = new VideoFrame(data, { format: "I420", codedWidth: width, codedHeight: height, timestamp });
+      frame = new VideoFrame(data, { format: "I420", codedWidth: width, codedHeight: height, timestamp: this.stamp });
     } catch {
       return;
     }
     void this.writer.write(frame).catch(() => undefined).finally(() => frame.close());
   }
-
   private async openSound(): Promise<void> {
     if (this.sound) return;
     const context = new AudioContext({ latencyHint: "interactive", sampleRate: AUDIO_RATE });

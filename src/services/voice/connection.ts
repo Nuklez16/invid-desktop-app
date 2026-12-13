@@ -223,7 +223,8 @@ export class ServerConnection {
         reject(new VoiceError("timeout", "The server did not answer in time."));
       }, REQUEST_TIMEOUT_MS);
       this.pending.set(id, { resolve: resolve as (value: Frame) => void, reject, timer });
-      socket.send(JSON.stringify({ id, op, ...data }));
+      // The envelope goes last, so no field of `data` can stand in for the request id.
+      socket.send(JSON.stringify({ ...data, id, op }));
     });
   }
 

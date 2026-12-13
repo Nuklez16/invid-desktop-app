@@ -174,7 +174,7 @@ export function Messages({ session, hidden, home, voice, voiceOpen, onMode, pref
   }, [voiceOpen]);
   useEffect(() => onMode(voiceMode ? "voice" : "messages"), [voiceMode]);
   /** Opens Settings on a tab, by default the one for the mode on screen. */
-  const openSettings = (tab: SettingsTab = voiceMode ? "audio" : "messages") => setSettings(tab);
+  const openSettings = () => setSettings(voiceMode ? "audio" : "messages");
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || hidden) return;

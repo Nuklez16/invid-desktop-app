@@ -157,10 +157,10 @@ export function OffIcon({ name, size }: { name: string; size?: number }) {
 }
 
 /** A failure's message. Native commands reject with the Rust error as a plain string. */
-export function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message;
+export function errorMessage(error: unknown, fallback = "Something went wrong. Try again."): string {
+  if (error instanceof Error && error.message) return error.message;
   if (typeof error === "string" && error.trim()) return error;
-  return "Something went wrong. Try again.";
+  return fallback;
 }
 
 export const isAbort = (error: unknown) => error instanceof DOMException && error.name === "AbortError";

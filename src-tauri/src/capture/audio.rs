@@ -1,13 +1,16 @@
 //! A share's sound through WASAPI process loopback.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use tokio::sync::mpsc::Sender;
+use tokio::sync::mpsc::error::TrySendError;
 use wasapi::{AudioClient, Direction, SampleType, StreamMode, WaveFormat};
 
-use super::socket::audio_message;
+use super::socket::{audio_message, sound_ended_message};
 
 const RATE: u32 = 48_000;
 const CHANNELS: u8 = 2;
@@ -15,6 +18,9 @@ const CHANNELS: u8 = 2;
 const CHUNK: usize = (RATE as usize / 100) * CHANNELS as usize * 4;
 /// How often the thread looks at its stop flag while no sound comes.
 const WAIT_MS: u32 = 100;
+/// Windows answers an activation at once; a share does not wait longer than
+/// this for its sound, and goes on without it.
+const ACTIVATE_WAIT: Duration = Duration::from_secs(3);
 
 pub struct Audio {
     stop: Arc<AtomicBool>,
@@ -23,29 +29,39 @@ pub struct Audio {
 
 impl Audio {
     /// Captures the sound of `process` and its children (`include_tree`), or
-    /// of everything except them. None when Windows refuses.
+    /// of everything except them. None when Windows refuses or does not
+    /// answer in time. If the sound fails later the page is told (type 4).
     pub fn start(process: u32, include_tree: bool, sound: Sender<Vec<u8>>) -> Option<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let (ready, started) = mpsc::channel();
         let flag = stop.clone();
         let thread = std::thread::spawn(move || {
             let _ = wasapi::initialize_mta();
-            let mut client = match open(process, include_tree) {
-                Ok(client) => client,
-                Err(_) => {
-                    let _ = ready.send(false);
-                    return;
-                }
+            let Ok(mut client) = open(process, include_tree) else {
+                let _ = ready.send(false);
+                return;
             };
-            let _ = ready.send(true);
-            let _ = run(&mut client, &flag, &sound);
+            // Nobody waits any more: the share went on without sound.
+            if ready.send(true).is_err() {
+                let _ = client.0.stop_stream();
+                return;
+            }
+            if run(&mut client, &flag, &sound).is_err() {
+                tell(&sound, &flag, sound_ended_message());
+            }
             let _ = client.0.stop_stream();
         });
-        if started.recv().unwrap_or(false) {
-            Some(Self { stop, thread })
-        } else {
-            let _ = thread.join();
-            None
+        match started.recv_timeout(ACTIVATE_WAIT) {
+            Ok(true) => Some(Self { stop, thread }),
+            Ok(false) | Err(RecvTimeoutError::Disconnected) => {
+                let _ = thread.join();
+                None
+            }
+            // Left to finish by itself; it sees the flag and stops.
+            Err(RecvTimeoutError::Timeout) => {
+                stop.store(true, Ordering::Relaxed);
+                None
+            }
         }
     }
 
@@ -88,4 +104,16 @@ fn run(client: &mut Client, stop: &AtomicBool, sound: &Sender<Vec<u8>>) -> Resul
         pending.drain(..whole);
     }
     Ok(())
+}
+
+/// Sends a message that must not be dropped, waiting for room in the queue
+/// unless the share stops first.
+fn tell(sound: &Sender<Vec<u8>>, stop: &AtomicBool, mut message: Vec<u8>) {
+    while !stop.load(Ordering::Relaxed) {
+        match sound.try_send(message) {
+            Err(TrySendError::Full(again)) => message = again,
+            _ => return,
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }

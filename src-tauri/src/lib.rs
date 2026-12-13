@@ -1,4 +1,5 @@
 mod capture;
+mod images;
 mod links;
 mod tunnel;
 
@@ -45,6 +46,13 @@ fn show_main_window(app: &AppHandle) {
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
+}
+
+/// Brings the window forward for something the page must show, such as the
+/// screen share popover a hotkey opens while the app is in the tray.
+#[tauri::command]
+fn show_window(app: AppHandle) {
+    show_main_window(&app);
 }
 
 /// Opens the tray menu beside the pointer, as Windows places its own: above
@@ -244,6 +252,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             open_site,
             links::open_external,
+            images::load_image,
             set_unread,
             quit_app,
             request_quit,
@@ -251,6 +260,7 @@ pub fn run() {
             tray_menu,
             voice_tunnel_open,
             voice_tunnel_close,
+            show_window,
             capture::capture_sources,
             capture::capture_start,
             capture::capture_stop

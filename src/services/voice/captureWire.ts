@@ -36,19 +36,25 @@ export const shareBitrate = (height: ShareHeight, fps: ShareFrameRate) => BITRAT
 export const shareSummary = (settings: ShareSettings) =>
   `${settings.height}p · ${settings.fps} fps · ${settings.audio ? "audio on" : "no audio"}`;
 
-/** One message from the capture socket. */
+/**
+ * One message from the capture socket. Frames carry no time: the page stamps
+ * each as it arrives, so a share keeps one clock across source switches.
+ */
 export type CaptureMessage =
   /** An I420 frame: `data` is width × height luma, then the two quarter-size chroma planes. */
-  | { type: "video"; width: number; height: number; timestamp: number; data: Uint8Array }
+  | { type: "video"; width: number; height: number; data: Uint8Array }
   /** Interleaved PCM. */
   | { type: "audio"; sampleRate: number; channels: number; samples: Float32Array }
   /** The window closed or capture failed. */
-  | { type: "ended"; reason: string };
+  | { type: "ended"; reason: string }
+  /** The sound stopped; the picture goes on. */
+  | { type: "soundEnded" };
 
 const VIDEO = 1;
 const AUDIO = 2;
 const ENDED = 3;
-const VIDEO_HEADER = 17;
+const SOUND_ENDED = 4;
+const VIDEO_HEADER = 9;
 const AUDIO_HEADER = 6;
 
 /**
@@ -67,8 +73,7 @@ export function parseCaptureMessage(buffer: ArrayBuffer): CaptureMessage | null 
       // Chroma planes are half the size each way, rounded up.
       const size = width * height + 2 * Math.ceil(width / 2) * Math.ceil(height / 2);
       if (!width || !height || buffer.byteLength - VIDEO_HEADER < size) return null;
-      const timestamp = Number(view.getBigUint64(9, true));
-      return { type: "video", width, height, timestamp, data: new Uint8Array(buffer, VIDEO_HEADER, size) };
+      return { type: "video", width, height, data: new Uint8Array(buffer, VIDEO_HEADER, size) };
     }
     case AUDIO: {
       if (buffer.byteLength < AUDIO_HEADER) return null;
@@ -83,6 +88,8 @@ export function parseCaptureMessage(buffer: ArrayBuffer): CaptureMessage | null 
     }
     case ENDED:
       return { type: "ended", reason: new TextDecoder().decode(new Uint8Array(buffer, 1)).trim() };
+    case SOUND_ENDED:
+      return { type: "soundEnded" };
     default:
       return null;
   }
@@ -111,11 +118,12 @@ export function planarAt(samples: Float32Array, channels: number, from: number, 
   return planes;
 }
 
-/** A thumbnail as the native side sends it (a JSON byte array, or bytes) as bytes. */
+/** A thumbnail as the native side sends it, base64, as bytes. Null when missing or not base64. */
 export function thumbnailBytes(value: unknown): Uint8Array | null {
-  if (value instanceof Uint8Array) return value;
-  if (value instanceof ArrayBuffer) return new Uint8Array(value);
-  if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-  if (Array.isArray(value) && value.length > 0) return Uint8Array.from(value as number[]);
-  return null;
+  if (typeof value !== "string" || !value) return null;
+  try {
+    return Uint8Array.from(atob(value), (char) => char.charCodeAt(0));
+  } catch {
+    return null;
+  }
 }

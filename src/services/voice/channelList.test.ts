@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { categoryOf, groupChannels, loadCollapsed, nudgedIds, reorderedIds, saveCollapsed, sameGroup } from './channelList.ts';
+import { categoryIcon, categoryOf, groupChannels, loadCollapsed, nudgedIds, reorderedIds, saveCollapsed, sameGroup } from './channelList.ts';
 import type { Category, Channel } from './types.ts';
 
 const stored = new Map<string, string>();
@@ -82,4 +82,9 @@ test('folded categories are kept per server', () => {
   assert.deepEqual(loadCollapsed('c'), []);
   stored.set('invid.voice.collapsed.d', 'not json');
   assert.deepEqual(loadCollapsed('d'), []);
+});
+
+test('a category icon this app does not know shows as a folder', () => {
+  assert.equal(categoryIcon('sports_esports'), 'sports_esports');
+  for (const icon of ['', 'unknown', 'toString', 'constructor', '__proto__']) assert.equal(categoryIcon(icon), 'folder', icon);
 });

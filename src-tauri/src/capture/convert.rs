@@ -39,7 +39,6 @@ impl Converter {
         bgra: &[u8],
         source: (u32, u32),
         size: (u32, u32),
-        timestamp_us: u64,
     ) -> Result<Vec<u8>, String> {
         let (width, height) = size;
         let pixels = if source == size {
@@ -59,7 +58,7 @@ impl Converter {
         let luma = width as usize * height as usize;
         let chroma = luma / 4;
         let mut message = vec![0u8; VIDEO_HEADER + luma + 2 * chroma];
-        message[..VIDEO_HEADER].copy_from_slice(&video_header(width, height, timestamp_us));
+        message[..VIDEO_HEADER].copy_from_slice(&video_header(width, height));
         let (y, rest) = message[VIDEO_HEADER..].split_at_mut(luma);
         let (u, v) = rest.split_at_mut(chroma);
         let mut planes = YuvPlanarImageMut {
@@ -111,7 +110,7 @@ mod tests {
 
     fn convert(pixel: [u8; 4], source: (u32, u32), size: (u32, u32)) -> Vec<u8> {
         let bgra: Vec<u8> = pixel.iter().copied().cycle().take(source.0 as usize * source.1 as usize * 4).collect();
-        Converter::default().video_message(&bgra, source, size, 42).unwrap()
+        Converter::default().video_message(&bgra, source, size).unwrap()
     }
 
     #[test]
@@ -120,7 +119,7 @@ mod tests {
 
         let white = convert([255, 255, 255, 255], (2, 2), (2, 2));
         assert_eq!(white.len(), VIDEO_HEADER + 4 + 2);
-        assert_eq!(&white[..VIDEO_HEADER], &video_header(2, 2, 42));
+        assert_eq!(&white[..VIDEO_HEADER], &video_header(2, 2));
         assert!(white[VIDEO_HEADER..VIDEO_HEADER + 4].iter().all(|&y| near(y, 235)));
         assert!(near(white[VIDEO_HEADER + 4], 128) && near(white[VIDEO_HEADER + 5], 128));
 

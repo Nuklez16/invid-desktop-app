@@ -1,10 +1,15 @@
-import { useMemo, useState } from "preact/hooks";
-import { openExternal } from "../../app/native";
+import { useEffect, useMemo, useState } from "preact/hooks";
+import { loadImage, openExternal } from "../../app/native";
 import { Icon, IconButton } from "../../components/ui";
-import type { VoiceClient, VoiceState } from "../../services/voice/client";
+import { SHARE_FRAME_RATES, SHARE_HEIGHTS } from "../../services/voice/captureWire";
+import { hasFeature, serverLabel, type VoiceClient, type VoiceState } from "../../services/voice/client";
 import { parseLinks } from "../../services/voice/links";
-import { hasFeature, serverLabel } from "../../services/voice/state";
-import type { Channel } from "../../services/voice/types";
+import { DESCRIPTION_MAX, type Channel } from "../../services/voice/types";
+
+/** The best a share can be, from what the screen share popover offers. */
+const SHARE_BEST = `Up to ${Math.max(...SHARE_HEIGHTS)}p at ${Math.max(...SHARE_FRAME_RATES)} fps`;
+/** At most this many pictures are offered, whatever the server sends. */
+const IMAGES_MAX = 8;
 
 /**
  * Channel info, beside the chat: what the channel is, its voice settings and
@@ -20,11 +25,11 @@ export function ChannelInfo({ voice, state, channel, label, onClose }: {
 }) {
   const voiced = channel.kind === "voice";
   const people = state.members.filter((member) => member.channelId === channel.id).length;
-  const limit = channel.userLimit ?? 0;
+  const limit = hasFeature(state, "channel.limit") ? channel.userLimit ?? 0 : 0;
   const occupancy = limit > 0 ? `${people} of ${limit} people in this channel` : `${people} ${people === 1 ? "person" : "people"} in this channel`;
   const rows: [string, string][] = voiced
     ? [
-      ["Screen sharing", channel.screenshare ? "Up to 1080p" : "Off"],
+      ["Screen sharing", channel.screenshare ? SHARE_BEST : "Off"],
       ["Access", voice.canIn(channel.id, "voice.connect") ? "Open" : "Locked"],
       ["Encryption", "End-to-end"],
       ...(channel.isDefault ? [["Default channel", "Yes"] as [string, string]] : []),
@@ -68,9 +73,15 @@ export function ChannelInfo({ voice, state, channel, label, onClose }: {
   );
 }
 
-/** Text as text nodes, with web links clickable and pictures under it. */
+/**
+ * Text as text nodes, with web links clickable and pictures under it. A
+ * modified server could send any amount, so it is cut to what servers allow.
+ */
 function Description({ text }: { text: string }) {
-  const { segments, images } = useMemo(() => parseLinks(text), [text]);
+  const { segments, images } = useMemo(() => {
+    const parsed = parseLinks(text.slice(0, DESCRIPTION_MAX));
+    return { segments: parsed.segments, images: parsed.images.slice(0, IMAGES_MAX) };
+  }, [text]);
   return (
     <>
       <p>
@@ -93,12 +104,32 @@ function open(event: MouseEvent, url: string) {
 
 /**
  * A picture from the description. The site it is on sees who looks at it, so
- * it loads only once the viewer asks to see it.
+ * it loads only once the viewer asks to see it. The desktop app fetches it
+ * (the page may load no web images) and it shows from a blob: URL; the
+ * browser preview the tests use loads the address itself.
  */
 function RemoteImage({ url }: { url: string }) {
   const [shown, setShown] = useState(false);
   const [failed, setFailed] = useState(false);
+  const [src, setSrc] = useState<string | null>(null);
   const host = new URL(url).host;
+
+  useEffect(() => {
+    if (!shown) return;
+    let live = true;
+    let objectUrl: string | null = null;
+    loadImage(url).then((blob) => {
+      if (!live) return;
+      if (!blob) return setSrc(url);
+      objectUrl = URL.createObjectURL(blob);
+      setSrc(objectUrl);
+    }, () => live && setFailed(true));
+    return () => {
+      live = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [shown, url]);
+
   if (!shown) {
     return (
       <button type="button" class="vinfo__reveal" title={url} onClick={() => setShown(true)}>
@@ -108,9 +139,10 @@ function RemoteImage({ url }: { url: string }) {
     );
   }
   if (failed) return <p class="vinfo__broken"><Icon name="broken_image" size={16} />The image from {host} couldn't be loaded.</p>;
+  if (!src) return null;
   return (
     <a class="vinfo__image" href={url} title={`Open the image from ${host}`} rel="noopener noreferrer" onClick={(event) => open(event, url)} onAuxClick={(event) => event.preventDefault()}>
-      <img src={url} alt={`Image from ${host}`} referrerpolicy="no-referrer" loading="lazy" draggable={false} onError={() => setFailed(true)} />
+      <img src={src} alt={`Image from ${host}`} referrerpolicy="no-referrer" loading="lazy" draggable={false} onError={() => setFailed(true)} />
     </a>
   );
 }

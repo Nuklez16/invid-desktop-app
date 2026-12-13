@@ -161,3 +161,21 @@ test('safeUrl allows only http and https with a host', () => {
   assert.equal(safeUrl('https://u:p@a.au/'), null);
   assert.equal(safeUrl('not a url'), null);
 });
+
+test('hostile input parses in linear time', () => {
+  const inputs = [
+    `https://a.au/${')'.repeat(100_000)}`,
+    `https://a.au/${'('.repeat(50_000)}${')'.repeat(50_000)}`,
+    `https://a.au/x${').'.repeat(1_000)}`,
+    'https://'.repeat(12_500),
+    'ahttp://'.repeat(12_500),
+    `${'x'.repeat(99_990)} https://a`,
+  ];
+  for (const text of inputs) {
+    const started = performance.now();
+    assert.equal(joined(text), text);
+    assert.ok(performance.now() - started < 100, `${text.slice(0, 20)}… took too long`);
+  }
+  // Short enough after trimming, so still a link, with only what it opened kept.
+  assert.deepEqual(links(`(https://a.au/x_(y)${').'.repeat(1_000)}`).map((link) => link.text), ['https://a.au/x_(y)']);
+});

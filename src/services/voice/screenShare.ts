@@ -95,13 +95,14 @@ function pickedName(track: MediaStreamTrack): { name: string; kind: ShareInfo["k
 /**
  * Sharing this app's screen in `room`. `changed` is told whenever the share
  * starts, switches or ends, and, when it ended by itself (the window closed,
- * capture failed), why.
+ * capture failed), why. Once the room is gone (`dispose`) it is told nothing.
  */
 export class OwnShare {
   private info: ShareInfo | null = null;
   private capture?: NativeCapture;
   private video?: LocalTrackPublication;
   private sound?: LocalTrackPublication;
+  private disposed = false;
 
   constructor(private readonly room: Room, private readonly changed: (info: ShareInfo | null, ended?: string) => void) {}
 
@@ -115,47 +116,57 @@ export class OwnShare {
    * null when the system's picker was closed without choosing.
    */
   async start(choice: ShareChoice): Promise<ShareInfo | null> {
+    if (this.disposed) throw gone();
     const native = Boolean(choice.source) && canCaptureNatively();
     // A native capture and the system picker's track don't swap for each other.
     if (this.info && native !== Boolean(this.capture)) await this.stop();
     const info = native ? await this.startNative(choice) : await this.startPicked(choice);
+    if (this.disposed) throw gone();
     this.info = info;
-    this.changed(info);
+    this.emit(info);
     return info;
   }
 
   private async startNative(choice: ShareChoice): Promise<ShareInfo> {
     const source = choice.source!;
     const { Track } = await import("livekit-client");
+    if (this.disposed) throw gone();
     const participant = this.room.localParticipant;
     // Published tracks are encrypted by the room; without that, nothing is sent.
     if (!participant.isE2EEEnabled) throw new Error("Your screen can't be shared without encryption.");
     const fresh = !this.capture;
-    const capture = this.capture ?? new NativeCapture((reason) => void this.ended(capture, reason));
+    // Held from the start, so leaving the room while it starts stops it too.
+    const capture: NativeCapture = this.capture ?? new NativeCapture({
+      ended: (reason) => void this.ended(capture, reason),
+      soundLost: () => void this.soundLost(capture),
+    });
+    this.capture = capture;
+    // The capture this share holds, still: not ended, not given up for a room that's gone.
+    const held = () => {
+      if (capture !== this.capture) throw gone();
+    };
     const encoding = { maxBitrate: shareBitrate(choice.height, choice.fps), maxFramerate: choice.fps };
     try {
       await capture.start({ source: source.id, ...shareBox(choice.height), fps: choice.fps, audio: choice.audio });
+      held();
       if (fresh) {
-        this.capture = capture;
         this.video = await participant.publishTrack(capture.video, { source: Track.Source.ScreenShare, simulcast: false, screenShareEncoding: encoding });
+        held();
       } else {
         await limitSender(this.video?.track?.sender, encoding);
       }
       const sound = choice.audio ? capture.audio : null;
       if (sound && this.sound?.track?.mediaStreamTrack !== sound) {
         this.sound = await participant.publishTrack(sound, { source: Track.Source.ScreenShareAudio, ...SOUND });
+        held();
       } else if (!sound && this.sound) {
-        const old = this.sound;
-        this.sound = undefined;
-        await participant.unpublishTrack(old.track!, true).catch(() => undefined);
-        capture.dropSound();
+        await this.dropSound();
       }
     } catch (failure) {
-      // A failed start, or a switch that lost the capture, ends the share.
-      if (fresh || !capture.running) {
-        this.capture = capture;
-        await this.stop();
-      }
+      // A failed start, or a switch that lost the capture, ends the share;
+      // a capture already let go is only made sure of.
+      if (capture !== this.capture) void capture.stop();
+      else if (fresh || !capture.running) await this.stop();
       throw failure;
     }
     return { ...choice, audio: Boolean(this.sound), name: source.name, kind: source.kind };
@@ -180,8 +191,11 @@ export class OwnShare {
       throw failure;
     }
     const track = publication?.track?.mediaStreamTrack;
-    if (!publication || !track) return null;
+    if (!publication || !track || this.disposed) return null;
     this.video = publication;
+    // The system's own "Stop sharing" ends the track. A reconnect's
+    // unpublishing does not: LiveKit publishes the same track again.
+    track.addEventListener("ended", () => this.pickedEnded(track), { once: true });
     // The capture size above is a preference; this makes it the ceiling for a larger display.
     await track.applyConstraints({ width: { max: width }, height: { max: height }, frameRate: { max: frameRate } }).catch(() => undefined);
     const { Track } = await import("livekit-client");
@@ -201,23 +215,20 @@ export class OwnShare {
       this.video = this.sound = undefined;
       await this.room.localParticipant.setScreenShareEnabled(false).catch(() => undefined);
     }
-    if (was) this.changed(null);
+    if (was) this.emit(null);
   }
 
-  /** The screen share track was unpublished from outside: the system's own "Stop sharing" button. */
-  unpublished(): void {
-    if (!this.info || this.capture) return;
-    this.release();
-    this.video = this.sound = undefined;
-    this.changed(null);
-  }
-
-  /** The room is gone, and the share with it. Nothing is told. */
+  /** The room is gone, and the share with it. Nothing is told, now or later. */
   dispose(): void {
+    this.disposed = true;
     const capture = this.capture;
     this.release();
     this.video = this.sound = undefined;
     void capture?.stop();
+  }
+
+  private emit(info: ShareInfo | null, ended?: string): void {
+    if (!this.disposed) this.changed(info, ended);
   }
 
   private release(): void {
@@ -231,15 +242,39 @@ export class OwnShare {
     for (const track of tracks) if (track) await this.room.localParticipant.unpublishTrack(track, true).catch(() => undefined);
   }
 
+  private async dropSound(): Promise<void> {
+    const old = this.sound;
+    this.sound = undefined;
+    if (old?.track) await this.room.localParticipant.unpublishTrack(old.track, true).catch(() => undefined);
+    this.capture?.dropSound();
+  }
+
+  /** The system picker's track ended: the system's own "Stop sharing" button. */
+  private pickedEnded(track: MediaStreamTrack): void {
+    if (this.capture || this.track !== track) return;
+    void this.stop();
+  }
+
   /** The native capture stopped by itself. */
   private async ended(capture: NativeCapture, reason: string): Promise<void> {
     if (capture !== this.capture) return;
     const was = this.info;
     this.release();
     await this.unpublish();
-    if (was) this.changed(null, reason);
+    if (was) this.emit(null, reason);
+  }
+
+  /** The native capture's sound stopped; the picture goes on. */
+  private async soundLost(capture: NativeCapture): Promise<void> {
+    if (capture !== this.capture) return;
+    await this.dropSound();
+    if (capture !== this.capture || !this.info) return;
+    this.info = { ...this.info, audio: false };
+    this.emit(this.info);
   }
 }
+
+const gone = () => new Error("The screen share has ended.");
 
 /** Holds a running share's encoder to new settings, for a switch. */
 async function limitSender(sender: RTCRtpSender | undefined, encoding: { maxBitrate: number; maxFramerate: number }): Promise<void> {

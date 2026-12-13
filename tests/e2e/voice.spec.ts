@@ -612,6 +612,7 @@ test("voice settings: push to talk, hotkeys, the microphone test, sound packs an
   await silent(benPage, "ana");
   await settings.getByRole("button", { name: "Set a key in Hotkeys" }).click();
   await expect(settings.getByRole("tab", { name: "Hotkeys" })).toHaveAttribute("aria-selected", "true");
+  await expect(settings.getByRole("tab", { name: "Hotkeys" })).toBeFocused();
   await settings.getByRole("button", { name: "Add hotkey" }).click();
   await settings.getByRole("button", { name: "Keys for Push to talk: Not set" }).click();
   await anaPage.keyboard.press("F8");

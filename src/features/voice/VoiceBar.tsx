@@ -66,7 +66,7 @@ export function VoiceBar({ voice, onOpen }: { voice: VoiceClient; onOpen: () => 
         <strong class="voicebar__name">{where}</strong>
         {/* The server is only in the tooltip on screen; screen readers still hear it. */}
         <span class="visually-hidden">{elsewhere ? `${elsewhere.name} · ${server}` : server}</span>
-        {state.sharing && <span class="voicebar__live" title="You're sharing your screen">Live</span>}
+        {state.share && <span class="voicebar__live" title="You're sharing your screen">Live</span>}
       </button>
       {elsewhere && (
         <button
@@ -119,7 +119,7 @@ export function VoiceBar({ voice, onOpen }: { voice: VoiceClient; onOpen: () => 
               <button
                 type="button"
                 role="menuitem"
-                class={`menu__item${state.sharing ? " is-live" : ""}`}
+                class={`menu__item${state.share ? " is-live" : ""}`}
                 disabled={state.media !== "on"}
                 title={state.media !== "on" ? "Voice isn't connected yet" : undefined}
                 onClick={() => {
@@ -127,7 +127,7 @@ export function VoiceBar({ voice, onOpen }: { voice: VoiceClient; onOpen: () => 
                   setSharePanel(true);
                 }}
               >
-                <Icon name="cast" size={18} />{state.sharing ? "Screen share (live)" : "Share your screen"}
+                <Icon name="cast" size={18} />{state.share ? "Screen share (live)" : "Share your screen"}
               </button>
               <span class="menu__rule" role="separator" />
             </>

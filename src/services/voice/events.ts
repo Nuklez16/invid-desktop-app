@@ -8,6 +8,7 @@ import type { KeyManager } from "./keys";
 import type { Media } from "./media";
 import type { Pokes } from "./pokes";
 import type { ServerLog } from "./serverLog";
+import { safeRole } from "./permissions";
 import { playSound } from "./sounds";
 import type { StateStore, VoiceState } from "./state";
 import type { TextChannels } from "./text";
@@ -30,7 +31,9 @@ export interface EventHost {
   startMedia(channelId: string, token: string): Promise<void>;
 }
 
-const list = <T,>(value: unknown): T[] | null => (Array.isArray(value) ? (value as T[]) : null);
+export const list = <T,>(value: unknown): T[] | null => (Array.isArray(value) ? (value as T[]) : null);
+/** The strings in a list the server sent, or null when it isn't a list. */
+export const strings = (value: unknown): string[] | null => list<unknown>(value)?.filter((item): item is string => typeof item === "string") ?? null;
 
 export function applyEvent(host: EventHost, frame: Frame): void {
   const { store, media, keys, log } = host;
@@ -58,7 +61,7 @@ export function applyEvent(host: EventHost, frame: Frame): void {
     }
     case "roles": {
       const roles = list<Role>(frame.roles);
-      if (roles) store.set({ roles });
+      if (roles) store.set({ roles: roles.map(safeRole) });
       break;
     }
     case "overrides": {
@@ -83,7 +86,7 @@ export function applyEvent(host: EventHost, frame: Frame): void {
       // Voice moved to another of this person's devices; this one is out of it.
       const channelId = typeof frame.channelId === "string" ? frame.channelId : null;
       log.add("moves", "devices", "Voice moved to your other device");
-      store.set({ channelId: null, voiceElsewhere: channelId, speaking: [], shares: [], sharing: false, share: null });
+      store.set({ channelId: null, voiceElsewhere: channelId, speaking: [], shares: [], share: null });
       keys.forgetVoice();
       void media.leave();
       break;

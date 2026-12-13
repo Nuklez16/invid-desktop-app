@@ -10,7 +10,7 @@
 // (services/voice/keys.ts, held for the room by voiceKeys.ts); the microphone
 // stays closed until the first one. Screen shares are in screenShare.ts.
 
-import type { LocalAudioTrack, LocalTrack, LocalTrackPublication, RemoteParticipant, RemoteTrack, RemoteTrackPublication, Room } from "livekit-client";
+import type { LocalAudioTrack, LocalTrack, RemoteParticipant, RemoteTrack, RemoteTrackPublication, Room } from "livekit-client";
 import { loadVoicePrefs, type VoicePrefs } from "./prefs";
 import { Gate } from "./gate";
 import { decibels, Levels, THRESHOLD, type Voices } from "./levels";
@@ -213,10 +213,6 @@ export class Media {
           track.detach().forEach((element) => element.remove());
           this.audio.delete(key(publication, who));
           this.screens.remove(key(publication, who));
-        })
-        .on(RoomEvent.LocalTrackUnpublished, (publication: LocalTrackPublication) => {
-          // The system's own "Stop sharing" button ends a share from outside the app.
-          if (publication.source === Track.Source.ScreenShare) this.share?.unpublished();
         })
         .on(RoomEvent.Reconnecting, () => this.events.status("reconnecting"))
         .on(RoomEvent.Reconnected, () => this.events.status("on"))

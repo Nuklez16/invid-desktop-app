@@ -57,8 +57,7 @@ export interface VoiceState {
   deafened: boolean;
   speaking: number[];
   shares: ScreenShare[];
-  /** Whether this app is sharing its screen; `share` is what and how, while it is. */
-  sharing: boolean;
+  /** This app's own screen share, what and how, while it runs; null when not sharing. */
   share: ShareInfo | null;
   /** Bumped to open the screen share popover (the toggle_share hotkey). */
   sharePrompt: number;
@@ -169,7 +168,6 @@ export const IDLE: VoiceState = {
   deafened: false,
   speaking: [],
   shares: [],
-  sharing: false,
   share: null,
   sharePrompt: 0,
   text: {},

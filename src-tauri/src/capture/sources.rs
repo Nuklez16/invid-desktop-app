@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CAPTUREBLT, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetMonitorInfoW, HALFTONE, HDC, HGDIOBJ,
     HMONITOR, MONITORINFO, MONITORINFOEXW, ReleaseDC, SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode,
     StretchBlt,
@@ -19,13 +19,44 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowDisplayAffinity, GetWindowLongW, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, WDA_NONE, WS_EX_APPWINDOW,
+    WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
+use base64::Engine as _;
+use serde::Serialize;
+
 use super::convert::thumbnail_size;
-use super::{Kind, Source, Sources};
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Screen,
+    Window,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Source {
+    /// `screen:<HMONITOR>` or `window:<HWND>`, valid while the source exists.
+    pub id: String,
+    pub kind: Kind,
+    /// "Screen 1", or the window's title.
+    pub name: String,
+    /// "2560 × 1440 · Main", or the app the window belongs to.
+    pub detail: String,
+    /// A JPEG about 320 pixels wide, in base64 (a JSON byte array would be
+    /// four times the size); None when the picture could not be taken.
+    pub thumbnail: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Sources {
+    pub sources: Vec<Source>,
+    /// Whether this Windows can capture an app's sound on its own.
+    pub audio: bool,
+}
 
 /// MONITORINFOF_PRIMARY.
 const PRIMARY: u32 = 1;
@@ -178,7 +209,7 @@ pub fn list() -> Sources {
     drop(done);
     let deadline = Instant::now() + THUMBNAIL_WAIT;
     while let Ok((index, picture)) = results.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        sources[index].thumbnail = picture;
+        sources[index].thumbnail = picture.map(|jpeg| base64::engine::general_purpose::STANDARD.encode(jpeg));
     }
     // Late pictures are dropped: the threads stop once their window answers.
     jobs.lock().map(|mut jobs| jobs.clear()).ok();
@@ -227,7 +258,8 @@ fn windows() -> Vec<HWND> {
 }
 
 /// A visible, titled app window of another process. Minimised windows are
-/// left out: Windows Graphics Capture sends no frames for them.
+/// left out: Windows Graphics Capture sends no frames for them. So are
+/// windows that asked not to be captured (SetWindowDisplayAffinity).
 fn shareable(window: HWND) -> bool {
     // SAFETY: these calls only read the state of a window handle, and
     // fail safely for one that has gone.
@@ -253,6 +285,10 @@ fn shareable(window: HWND) -> bool {
         }
         let mut rect = RECT::default();
         if GetWindowRect(window, &mut rect).is_err() || rect.right <= rect.left || rect.bottom <= rect.top {
+            return false;
+        }
+        let mut affinity = 0u32;
+        if GetWindowDisplayAffinity(window, &mut affinity).is_err() || affinity != WDA_NONE.0 {
             return false;
         }
     }
@@ -332,16 +368,17 @@ fn file_description(path: &[u16]) -> Option<String> {
         };
         // The first language listed; most apps list exactly one.
         let language = if query("\\VarFileInfo\\Translation", &mut value, &mut length) && length >= 4 {
+            // `data` is a byte buffer, so the u16s in it may be unaligned.
             let pair = value as *const u16;
-            format!("{:04x}{:04x}", *pair, *pair.add(1))
+            format!("{:04x}{:04x}", pair.read_unaligned(), pair.add(1).read_unaligned())
         } else {
             "040904b0".to_string()
         };
         if !query(&format!("\\StringFileInfo\\{language}\\FileDescription"), &mut value, &mut length) {
             return None;
         }
-        let text = std::slice::from_raw_parts(value as *const u16, length as usize);
-        let text = String::from_utf16_lossy(text);
+        let text: Vec<u16> = (0..length as usize).map(|at| (value as *const u16).add(at).read_unaligned()).collect();
+        let text = String::from_utf16_lossy(&text);
         let text = text.trim_end_matches('\0').trim();
         (!text.is_empty()).then(|| text.to_string())
     }
@@ -352,7 +389,7 @@ fn screen_thumbnail(area: RECT) -> Option<Vec<u8>> {
     // SAFETY: the screen DC is released before returning.
     unsafe {
         let screen = GetDC(None);
-        let picture = shrink(screen, (area.left, area.top), size, true);
+        let picture = shrink(screen, (area.left, area.top), size);
         ReleaseDC(None, screen);
         picture
     }
@@ -385,7 +422,7 @@ fn window_thumbnail(window: HWND) -> Option<Vec<u8>> {
             .then(|| {
                 let origin = (frame.left - outer.left, frame.top - outer.top);
                 let size = ((frame.right - frame.left) as u32, (frame.bottom - frame.top) as u32);
-                shrink(memory, origin, size, false)
+                shrink(memory, origin, size)
             })
             .flatten();
         SelectObject(memory, previous);
@@ -400,7 +437,7 @@ fn window_thumbnail(window: HWND) -> Option<Vec<u8>> {
 ///
 /// # Safety
 /// `source` must be a valid DC for the duration of the call.
-unsafe fn shrink(source: HDC, origin: (i32, i32), size: (u32, u32), from_screen: bool) -> Option<Vec<u8>> {
+unsafe fn shrink(source: HDC, origin: (i32, i32), size: (u32, u32)) -> Option<Vec<u8>> {
     if size.0 == 0 || size.1 == 0 {
         return None;
     }
@@ -431,7 +468,8 @@ unsafe fn shrink(source: HDC, origin: (i32, i32), size: (u32, u32), from_screen:
         let previous = SelectObject(target, HGDIOBJ(bitmap.0));
         SetStretchBltMode(target, HALFTONE);
         let _ = SetBrushOrgEx(target, 0, 0, None);
-        let operation = if from_screen { SRCCOPY | CAPTUREBLT } else { SRCCOPY };
+        // Without CAPTUREBLT: it makes the pointer flicker on every picture,
+        // and only adds layered windows, which the share itself shows.
         let drawn = StretchBlt(
             target,
             0,
@@ -443,7 +481,7 @@ unsafe fn shrink(source: HDC, origin: (i32, i32), size: (u32, u32), from_screen:
             origin.1,
             size.0 as i32,
             size.1 as i32,
-            operation,
+            SRCCOPY,
         )
         .as_bool();
         let picture = (drawn && !bits.is_null()).then(|| {

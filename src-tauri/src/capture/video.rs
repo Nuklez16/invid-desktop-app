@@ -32,7 +32,6 @@ struct Setup {
 /// Receives frames on the capture thread and passes them on to the socket.
 struct Frames {
     setup: Setup,
-    started: Instant,
     last: Option<Instant>,
     converter: Converter,
     unpadded: Vec<u8>,
@@ -131,7 +130,6 @@ impl GraphicsCaptureApiHandler for Frames {
     fn new(context: Context<Self::Flags>) -> Result<Self, Self::Error> {
         Ok(Self {
             setup: context.flags,
-            started: Instant::now(),
             last: None,
             converter: Converter::default(),
             unpadded: Vec::new(),
@@ -165,10 +163,11 @@ impl Frames {
     fn send(&mut self, frame: &mut Frame) -> Result<(), Failure> {
         let source = (frame.width(), frame.height());
         let size = fit(source, self.setup.bounds);
-        let timestamp = self.started.elapsed().as_micros() as u64;
+        // The crate copies the frame to a CPU texture; rows may be padded
+        // past the width, which as_nopadding_buffer strips.
         let buffer = frame.buffer()?;
         let pixels = buffer.as_nopadding_buffer(&mut self.unpadded);
-        let message = self.converter.video_message(pixels, source, size, timestamp)?;
+        let message = self.converter.video_message(pixels, source, size)?;
         self.setup.feed.video.send_replace(Some(std::sync::Arc::new(message)));
         Ok(())
     }

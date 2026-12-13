@@ -59,7 +59,6 @@ export interface VoiceUi {
   /** Joins a voice channel; text channels have no voice to join. */
   join(channel: Channel): void;
   createChannel(kind: ChannelKind | "category", categoryId?: string | null): void;
-  openFiles(channel: Channel): void;
   /** Puts a person held and dropped (useMemberDrag) in a channel, or out of voice with null. Moving yourself is joining. */
   drop(memberId: number, channelId: string | null): void;
   channelMenu(event: MouseEvent, channel: Channel): void;
@@ -164,7 +163,6 @@ export function useVoiceUi(voice: VoiceClient): VoiceUi {
     channelMenu: (event, channel) => channelMenu(menus, event, channel),
     memberMenu: (event, member) => memberMenu(menus, event, member),
     categoryMenu: (event, category) => categoryMenu(menus, event, category),
-    openFiles: (channel) => setAsk({ kind: "files", channelId: channel.id }),
     drop: (memberId, channelId) => {
       const member = state.members.find((item) => item.id === memberId);
       if (!member || member.channelId === channelId) return;

@@ -102,7 +102,7 @@ export class HotkeyActions {
       }
       case "toggle_share":
         // Starting needs a source picked, so the key opens the popover for that.
-        if (state.sharing) void this.host.stopShare().catch(() => undefined);
+        if (state.share) void this.host.stopShare().catch(() => undefined);
         else if (state.media === "on") this.host.openShareMenu();
         break;
       case "toggle_away":

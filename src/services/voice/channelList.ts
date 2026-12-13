@@ -2,20 +2,31 @@
 // order a drag or Alt+Arrow makes, and which categories are folded away.
 // Plain functions, so they can be tested without the screen.
 
-import type { Category, Channel, ChannelKind } from "./types";
+import { CATEGORY_ICONS, type Category, type Channel, type ChannelKind } from "./types.ts";
 
-/** A run of channels the sidebar lists together: one kind, one category (null for none). */
+/** The channels of one category (or of none), text and voice apart. */
 export interface ChannelGroup {
   text: Channel[];
   voice: Channel[];
 }
 
-export interface ChannelList {
+interface ChannelList {
   /** Channels under no category, listed under "Text channels" and "Voice channels". */
   loose: ChannelGroup;
   /** Each category in position order, with its text channels and then its voice channels. */
   categories: (ChannelGroup & { category: Category })[];
 }
+
+/** The words each category icon is read out as (the server takes these icons only). */
+export const CATEGORY_ICON_LABELS: Record<(typeof CATEGORY_ICONS)[number], string> = {
+  folder: "Folder", sports_esports: "Games", emoji_events: "Trophy", campaign: "Announcements",
+  groups: "People", shield: "Shield", school: "Coaching", videocam: "Video",
+  mic: "Mic", star: "Star", bolt: "Bolt", local_fire_department: "Fire",
+  military_tech: "Medal", calendar_month: "Calendar", coffee: "Off-topic", lock: "Private",
+};
+
+/** A category's icon as the sidebar draws it: one it doesn't know shows as a folder. */
+export const categoryIcon = (icon: string) => ((CATEGORY_ICONS as readonly string[]).includes(icon) ? icon : "folder");
 
 /** The category a channel is listed under, or null for none; a category the server no longer has counts as none. */
 export function categoryOf(channel: Channel, categories: Category[]): string | null {
@@ -70,7 +81,7 @@ export function nudgedIds(channels: Channel[], categories: Category[], channelId
 }
 
 /** Folded categories are remembered per server, in local storage like the notification settings. */
-export const collapsedKey = (serverId: string) => `invid.voice.collapsed.${serverId}`;
+const collapsedKey = (serverId: string) => `invid.voice.collapsed.${serverId}`;
 
 export function loadCollapsed(serverId: string): string[] {
   try {

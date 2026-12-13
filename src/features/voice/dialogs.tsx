@@ -2,11 +2,11 @@
 // settings and one person's volume.
 
 import { useState } from "preact/hooks";
-import { Dialog, errorMessage, Icon } from "../../components/ui";
+import { Dialog, errorMessage, Icon, Switch } from "../../components/ui";
 import { loadVoicePrefs, saveVoicePrefs } from "../../services/voice/bookmarks";
-import { categoryOf } from "../../services/voice/channelList";
-import { serverLabel, type VoiceClient, type VoiceState } from "../../services/voice/client";
-import { hasFeature } from "../../services/voice/state";
+import { SHARE_FRAME_RATES, SHARE_HEIGHTS } from "../../services/voice/captureWire";
+import { CATEGORY_ICON_LABELS, categoryIcon, categoryOf } from "../../services/voice/channelList";
+import { hasFeature, serverLabel, type VoiceClient, type VoiceState } from "../../services/voice/client";
 import { CATEGORY_ICONS, DESCRIPTION_MAX, USER_LIMIT_MAX, type Category, type Channel, type ChannelKind, type Member } from "../../services/voice/types";
 import { SLOWMODE_CHOICES, slowmodeLabel } from "./ChannelHeader";
 import type { Ask } from "./useVoiceUi";
@@ -54,16 +54,8 @@ export function TextDialog({ ask, onClose }: { ask: Extract<Ask, { kind: "text" 
 /** What the dialog makes or edits: a channel of a kind, or a category. */
 type DialogKind = ChannelKind | "category";
 
-/** The words each category icon is read out as (the server takes these icons only). */
-const CATEGORY_ICON_LABELS: Record<(typeof CATEGORY_ICONS)[number], string> = {
-  folder: "Folder", sports_esports: "Games", emoji_events: "Trophy", campaign: "Announcements",
-  groups: "People", shield: "Shield", school: "Coaching", videocam: "Video",
-  mic: "Mic", star: "Star", bolt: "Bolt", local_fire_department: "Fire",
-  military_tech: "Medal", calendar_month: "Calendar", coffee: "Off-topic", lock: "Private",
-};
-
-/** A category's icon as the sidebar draws it: one it doesn't know shows as a folder. */
-export const categoryIcon = (icon: string) => (icon in CATEGORY_ICON_LABELS ? icon : "folder");
+/** The best a share can be, from what the screen share popover offers. */
+const SHARE_BEST = `Up to ${Math.max(...SHARE_HEIGHTS)}p at ${Math.max(...SHARE_FRAME_RATES)} frames a second`;
 
 /**
  * Edits `channel` or `category`, or creates a channel or category starting as
@@ -105,7 +97,8 @@ export function ChannelDialog({ voice, state, channel, category, kind: initialKi
       if (category) {
         const change = {
           ...(form.name !== category.name ? { name: form.name } : {}),
-          ...(form.icon !== category.icon ? { icon: form.icon } : {}),
+          // An icon this app doesn't know shows as a folder; it is only replaced when the person picks one.
+          ...(form.icon !== categoryIcon(category.icon) ? { icon: form.icon } : {}),
         };
         if (Object.keys(change).length) await voice.updateCategory(category.id, change);
       } else if (isCategory) {
@@ -118,7 +111,7 @@ export function ChannelDialog({ voice, state, channel, category, kind: initialKi
           ...(hasFeature(state, "channel.description") ? { description: form.description } : {}),
           // Bitrate, screen sharing and a limit mean nothing without voice.
           ...(voiced ? { bitrate: form.kbps * 1000, screenshare: form.screenshare } : {}),
-          ...(voiced && hasFeature(state, "channel.limit") ? { userLimit: limit } : {}),
+          ...(voiced && hasFeature(state, "channel.limit") && !channel.isDefault ? { userLimit: limit } : {}),
         };
         const was: Record<string, unknown> = { ...channel, categoryId: categoryOf(channel, categories), description: channel.description ?? "", userLimit: channel.userLimit ?? 0, slowmode: channel.slowmode ?? 0 };
         const change = Object.fromEntries(Object.entries(next).filter(([key, value]) => value !== was[key]));
@@ -213,7 +206,7 @@ export function ChannelDialog({ voice, state, channel, category, kind: initialKi
               <div class="field">
                 <label for="voice-channel-description">Description</label>
                 <textarea id="voice-channel-description" class="input vchannel-form__description" rows={5} maxLength={DESCRIPTION_MAX} value={form.description} onInput={(event) => setForm({ ...form, description: event.currentTarget.value })} />
-                <small>Shown in Channel info, where links open in your browser and image links show as pictures.</small>
+                <small>Shown in Channel info, where links open in your browser and pictures they link to can be shown.</small>
               </div>
             )}
             <div class="field">
@@ -234,15 +227,14 @@ export function ChannelDialog({ voice, state, channel, category, kind: initialKi
                 {channel && hasFeature(state, "channel.limit") && (
                   <div class="field">
                     <label for="voice-channel-limit">User limit</label>
-                    <input id="voice-channel-limit" class="input input--lg vchannel-form__limit" type="number" min={0} max={USER_LIMIT_MAX} step={1} inputMode="numeric" placeholder="No limit" value={form.userLimit} onInput={(event) => setForm({ ...form, userLimit: event.currentTarget.value })} />
-                    <small>Up to {USER_LIMIT_MAX} people. 0 or empty is no limit. People who manage channels, and anyone moved in, can still join a full channel.</small>
+                    {/* The server keeps the default channel open to everyone, as people land there first. */}
+                    <input id="voice-channel-limit" class="input input--lg vchannel-form__limit" type="number" min={0} max={USER_LIMIT_MAX} step={1} inputMode="numeric" placeholder="No limit" disabled={channel.isDefault} value={channel.isDefault ? "" : form.userLimit} onInput={(event) => setForm({ ...form, userLimit: event.currentTarget.value })} />
+                    <small>{channel.isDefault
+                      ? "The default channel can't have a user limit, as everyone arrives there."
+                      : `Up to ${USER_LIMIT_MAX} people. 0 or empty is no limit. People who manage channels, and anyone moved in, can still join a full channel.`}</small>
                   </div>
                 )}
-                <label class="switch">
-                  <input type="checkbox" role="switch" checked={form.screenshare} onChange={(event) => setForm({ ...form, screenshare: event.currentTarget.checked })} />
-                  <span class="switch__track" />
-                  <span class="switch__text"><span>Screen sharing</span><small>Up to 1080p at 30 frames a second</small></span>
-                </label>
+                <Switch label="Screen sharing" hint={SHARE_BEST} checked={form.screenshare} onChange={(screenshare) => setForm({ ...form, screenshare })} />
               </>
             )}
           </>

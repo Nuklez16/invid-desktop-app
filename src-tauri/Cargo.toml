@@ -32,9 +32,7 @@ tauri-plugin-single-instance = "2"
 # rustls's aws_lc_rs feature turns on aws-lc-sys's prebuilt-nasm, so Windows
 # builds need neither NASM nor CMake; aws-lc-rs is named here for hashing.
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
-# The screen share socket's WebSocket handshake (src/capture/socket.rs).
 base64 = "0.22"
-httparse = "1"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
@@ -48,8 +46,10 @@ tauri-plugin-updater = "2"
 # Screen sharing (src/capture): Windows Graphics Capture for the picture,
 # WASAPI process loopback for the sound, scaling and BGRA to I420 for the
 # frames, GDI and JPEG for the picker's thumbnails. All pure Rust on the
-# same `windows` crate as Tauri.
+# same `windows` crate as Tauri. httparse reads the frame socket's WebSocket
+# handshake (src/capture/socket.rs).
 fast_image_resize = "6"
+httparse = "1"
 jpeg-encoder = "0.7"
 wasapi = "0.28"
 windows = { version = "0.62", features = [
@@ -65,8 +65,9 @@ windows-capture = "2"
 yuv = "0.8"
 
 [dev-dependencies]
-# The frame conversion in src/capture/convert.rs is tested everywhere.
+# The frame conversion and socket in src/capture are tested everywhere.
 fast_image_resize = "6"
+httparse = "1"
 yuv = "0.8"
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

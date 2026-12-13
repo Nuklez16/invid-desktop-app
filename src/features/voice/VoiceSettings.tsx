@@ -24,7 +24,7 @@ const METER_MIN = -70;
 const METER_MAX = 0;
 const meterPercent = (db: number) => Math.min(100, Math.max(0, ((db - METER_MIN) / (METER_MAX - METER_MIN)) * 100));
 
-export interface VoicePrefsProps {
+interface VoicePrefsProps {
   prefs: VoicePrefs;
   change: (patch: Partial<VoicePrefs>) => void;
 }
