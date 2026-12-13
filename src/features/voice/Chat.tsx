@@ -3,6 +3,7 @@
 // message, who is typing, and the server log. Also the connection signal
 // beside each person's name.
 
+import { nameColour } from "../../services/voice/permissions";
 import type { ComponentChildren, Ref } from "preact";
 import { createPortal } from "preact/compat";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
@@ -116,18 +117,6 @@ export function EmojiPicker({ emojis, voice, onPick, style, label = "Emoji", box
   );
 }
 
-// Colours
-
-/** Name colours, as Discord gives roles: distinct, readable on dark, and never this app's red. */
-const NAME_COLORS = ["#5b8def", "#3ec27a", "#f0a73a", "#e45fb3", "#27b9d6", "#a77bf3", "#1fc8a4", "#ef8a4a", "#93c94b", "#e8c547"];
-/** The red of your own messages in direct messages. */
-const OWN_COLOR = "var(--ui-accent)";
-
-export function nameColor(userId: number, me: number | undefined): string {
-  if (userId === me) return OWN_COLOR;
-  return NAME_COLORS[Math.abs(Math.imul(userId, 2654435761)) % NAME_COLORS.length];
-}
-
 // Typing
 
 /** "ana is typing…", with names in their colours, as Discord shows it. Never this person: they know they are typing. */
@@ -139,7 +128,7 @@ export function TypingLine({ state, channelId }: { state: VoiceState; channelId:
   const names = people.slice(0, 3).map((person, index) => (
     <>
       {index > 0 && (index === people.length - 1 ? " and " : ", ")}
-      <strong style={{ color: nameColor(person.id, me) }}>{person.name}</strong>
+      <strong style={{ color: nameColour(state, person.id) }}>{person.name}</strong>
     </>
   ));
   return (
@@ -290,13 +279,14 @@ export function sealedText(read: { state: string; unshared?: boolean }): string 
 // Replies and reactions
 
 /** The line above a reply that says what it answers. */
-export function ReplyPreview({ reply, original, avatar, voice, me, onJump }: {
+export function ReplyPreview({ reply, original, avatar, voice, colour, onJump }: {
   reply: Reply;
   /** The message replied to, when it is loaded here. */
   original: TextMessage | undefined;
   avatar: string | null;
   voice: VoiceClient;
-  me: number | undefined;
+  /** The author's name colour; undefined for the theme's. */
+  colour: string | undefined;
   onJump: (id: number) => void;
 }) {
   const read = textOf(reply.body, reply.plain);
@@ -307,7 +297,7 @@ export function ReplyPreview({ reply, original, avatar, voice, me, onJump }: {
     <button type="button" class={`line__reply${reply.deleted ? " is-gone" : ""}`} aria-label={reply.deleted ? "Replying to a deleted message" : `Replying to ${reply.author.username}: ${text}`} disabled={reply.deleted} onClick={() => onJump(reply.id)}>
       <span class="line__reply-curve" aria-hidden="true" />
       {!reply.deleted && <Avatar name={reply.author.username} src={avatar} size={16} round />}
-      {!reply.deleted && <strong style={{ color: nameColor(reply.author.id, me) }}>{reply.author.username}</strong>}
+      {!reply.deleted && <strong style={{ color: colour }}>{reply.author.username}</strong>}
       {!reply.deleted && reply.attachments > 0 && (
         <span class="line__reply-thumb" aria-hidden="true">
           {first?.kind === "image" ? <ReplyThumb voice={voice} item={first} /> : <Icon name={first?.kind === "video" ? "movie" : "attach_file"} size={14} />}

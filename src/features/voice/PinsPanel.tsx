@@ -2,13 +2,14 @@
 // newest pin first, each with a way to jump to it and, for people who manage
 // messages, to unpin it. The `pins` event reloads the list.
 
+import { nameColour } from "../../services/voice/permissions";
 import { useEffect, useState } from "preact/hooks";
 import { clockTime } from "../../components/time";
 import { toastError } from "../../components/toast";
 import { Avatar, Icon, IconButton, Spinner } from "../../components/ui";
 import type { VoiceClient, VoiceState } from "../../services/voice/client";
 import type { TextMessage } from "../../services/voice/types";
-import { nameColor, RichText, sealedText, textOf } from "./Chat";
+import { RichText, sealedText, textOf } from "./Chat";
 import { MentionText, useMentionResolver } from "./MentionPicker";
 import { act, iso } from "./util";
 
@@ -52,7 +53,7 @@ export function PinsPanel({ voice, state, channelId, name, onJump, onClose }: {
             <article key={message.id} class="vpin" aria-label={`Pinned message from ${message.author.username}`}>
               <header class="vpin__meta">
                 <Avatar name={message.author.username} src={message.author.avatar} size={20} round />
-                <strong style={{ color: nameColor(message.author.id, state.me?.id) }}>{message.author.username}</strong>
+                <strong style={{ color: nameColour(state, message.author.id) }}>{message.author.username}</strong>
                 <small title={new Date(message.createdAt).toLocaleString()}>{new Date(message.createdAt).toLocaleDateString()} {clockTime(iso(message.createdAt))}</small>
               </header>
               <p class={`vpin__text${read.state === "waiting" || read.state === "failed" ? " is-sealed" : ""}`}>

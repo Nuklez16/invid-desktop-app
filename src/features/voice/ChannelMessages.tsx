@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { nameColour } from "../../services/voice/permissions";
 import { DELETED_TEXT } from "../../components/confirm";
 import { clockTime, dayLabel, relativeTimeInline, sameDay } from "../../components/time";
 import { toastError } from "../../components/toast";
@@ -8,7 +9,7 @@ import { mentionsEqual, mentionsMe, tokenizeMentions, type MentionResolver, type
 import { firstUnread, unreadCount } from "../../services/voice/paging";
 import type { MediaItem, TextMessage, ThreadRef } from "../../services/voice/types";
 import {
-  AttachmentView, Gallery, MessageTools, nameColor, Reactions, ReplyPreview, RichText, sealedText, shownAttachments, textOf,
+  AttachmentView, Gallery, MessageTools, Reactions, ReplyPreview, RichText, sealedText, shownAttachments, textOf,
 } from "./Chat";
 import { MENTION_LINE_CLASS, MentionText, useMentionResolver } from "./MentionPicker";
 import { iso } from "./util";
@@ -316,7 +317,7 @@ function ChannelLine({ voice, state, message, grouped, editing, reacting, flash,
   const replied = message.replyTo ? state.members.find((member) => member.id === message.replyTo!.author.id) : undefined;
   return (
     <div class={classes} data-message={message.id} tabIndex={0} onContextMenu={(event) => actions.menu(event, message)}>
-      {message.replyTo && <ReplyPreview reply={message.replyTo} original={original} avatar={original?.author.avatar ?? replied?.avatar ?? null} voice={voice} me={state.me?.id} onJump={actions.jump} />}
+      {message.replyTo && <ReplyPreview reply={message.replyTo} original={original} avatar={original?.author.avatar ?? replied?.avatar ?? null} voice={voice} colour={nameColour(state, message.replyTo.author.id)} onJump={actions.jump} />}
       <div class="line__row">
         {grouped
           ? <span class="line__gutter"><small>{clockTime(iso(message.createdAt))}</small></span>
@@ -324,7 +325,7 @@ function ChannelLine({ voice, state, message, grouped, editing, reacting, flash,
         <div class="line__body">
           {!grouped && (
             <p class="line__meta">
-              <strong style={{ color: nameColor(message.author.id, state.me?.id) }}>{message.author.username}</strong>
+              <strong style={{ color: nameColour(state, message.author.id) }}>{message.author.username}</strong>
               <small title={new Date(message.createdAt).toLocaleString()}>{clockTime(iso(message.createdAt))}</small>
               {message.pinnedAt && <PinnedMark at={message.pinnedAt} by={pinner} />}
             </p>

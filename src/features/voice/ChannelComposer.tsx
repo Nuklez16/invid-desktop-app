@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "preact/hooks";
+import { nameColour } from "../../services/voice/permissions";
 import { editEntries, openMenu } from "../../components/contextMenu";
 import { toast, toastError } from "../../components/toast";
 import { Icon, IconButton, useDismiss } from "../../components/ui";
@@ -6,7 +7,7 @@ import type { VoiceClient, VoiceState } from "../../services/voice/client";
 import { extractMentions, mentionLimitError, needsMentionEveryone } from "../../services/voice/mentions";
 import { WAIT_CODES } from "../../services/voice/text";
 import { VoiceError, type TextMessage } from "../../services/voice/types";
-import { EmojiPicker, emojiMatches, nameColor, PendingTray, TypingLine, type Pending } from "./Chat";
+import { EmojiPicker, emojiMatches, PendingTray, TypingLine, type Pending } from "./Chat";
 import { useMentionPicker, useMentionSources } from "./MentionPicker";
 
 /** Up to this many attachments go with one message. */
@@ -229,7 +230,7 @@ export function ChannelComposer({ voice, state, place, field, draft: initialDraf
         {picker && <EmojiPicker box={pickerBox} emojis={state.emojis} voice={voice} onPick={(text) => { insert(text); setPicker(false); }} />}
         {replying && (
           <div class="chat__replying" role="status">
-            <span>Replying to <strong style={{ color: nameColor(replying.author.id, state.me?.id) }}>{replying.author.id === state.me?.id ? "yourself" : replying.author.username}</strong></span>
+            <span>Replying to <strong style={{ color: nameColour(state, replying.author.id) }}>{replying.author.id === state.me?.id ? "yourself" : replying.author.username}</strong></span>
             <IconButton icon="close" label="Cancel reply" onClick={onCancelReply} />
           </div>
         )}

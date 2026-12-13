@@ -144,7 +144,8 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
       watch={inChannel ? voice : undefined}
       quality={state.quality[member.id]}
       keysChanged={state.keysChanged.includes(member.id)}
-      colour={memberColour(state.roles, member)}
+      // Your own name keeps the theme's colour; others show their role's.
+      colour={member.id === state.me?.id ? undefined : memberColour(state.roles, member)}
       onMenu={ui.memberMenu}
     />
   );

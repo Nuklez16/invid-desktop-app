@@ -83,7 +83,8 @@ export interface VoiceState {
   ended: Ended | null;
   /** The server being connected to, connected, or reconnected to. */
   address?: { host: string; port: number };
-  server?: { id: string; name: string; version: string };
+  /** nameColour: the server's default name colour (#rrggbb), or null for the theme's. */
+  server?: { id: string; name: string; version: string; nameColour?: string | null };
   me?: Me;
   channels: Channel[];
   /** Channel categories, in list order; empty on servers without them. */
