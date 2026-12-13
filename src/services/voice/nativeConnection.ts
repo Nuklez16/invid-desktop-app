@@ -1,6 +1,10 @@
 import { resolveAudio } from "./audioDevices";
+import { DeviceSelection } from "./deviceSelection";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type { Tunnel } from "./tunnel";
+
+/** Only a closed session ends the connection; a busy queue drops one record. */
+const closed = (error: unknown) => !String(error).includes("busy");
 
 /** Protocol 2 requests and events. The tunnel owns both reliable streams. */
 export class NativeConnection {
@@ -11,10 +15,8 @@ export class NativeConnection {
   onmessage: ((event: MessageEvent<string>) => void) | null = null;
   onclose: (() => void) | null = null;
   readonly port: number;
-  private selection = "";
-  private endpoints?: { inputId: string; outputId: string };
-  private config?: Record<string, unknown>;
-  private revision = 0;
+  private readonly devices = new DeviceSelection(resolveAudio, (command) => this.local(command), (input) => this.failure(input));
+  private readonly devicesChanged = () => this.devices.devicesChanged();
 
   constructor(tunnel: Tunnel, ticket: string) {
     this.port = Number(new URL(tunnel.http).port);
@@ -25,6 +27,7 @@ export class NativeConnection {
       this.status = "open";
       this.onmessage?.(new MessageEvent("message", { data: record }));
     };
+    navigator.mediaDevices?.addEventListener("devicechange", this.devicesChanged);
     void invoke("voice_native_open", { port: this.port, ticket, events }).catch(() => this.close());
   }
 
@@ -35,40 +38,13 @@ export class NativeConnection {
 
   send(record: string): void {
     const text = String(JSON.parse(record).op).startsWith("text.");
-    void invoke("voice_native_send", { port: this.port, record, text, local: false }).catch(() => this.close());
+    void invoke("voice_native_send", { port: this.port, record, text, local: false }).catch((error) => {
+      if (closed(error)) this.close();
+    });
   }
 
-  /** WebView IDs are origin-specific. Match a selected device only when
-   * both lists identify a single endpoint in the requested direction. */
   configure(command: Record<string, unknown>, inputId: string, outputId: string): void {
-    this.config = command;
-    const selection = JSON.stringify([inputId, outputId]);
-    if (selection === this.selection) {
-      if (this.endpoints) this.local({ ...command, ...this.endpoints });
-      return;
-    }
-    const revision = ++this.revision;
-    this.selection = selection;
-    this.endpoints = undefined;
-    if (!inputId && !outputId) {
-      this.endpoints = { inputId, outputId };
-      return this.local({ ...command, ...this.endpoints });
-    }
-    this.local({ ...command, inputId: "", outputId: "", muted: true, deafened: true });
-    void resolveAudio(inputId, outputId).then(({ input, output }) => {
-      if (revision !== this.revision || !this.config) return;
-      this.endpoints = { inputId: input ?? "", outputId: output ?? "" };
-      if (input === null || output === null) {
-        this.selection = "";
-        this.local({ ...this.config, ...this.endpoints, muted: true, deafened: output === null || this.config.deafened });
-        this.failure(input === null);
-      } else this.local({ ...this.config, ...this.endpoints });
-    }).catch(() => {
-      if (revision === this.revision) {
-        this.selection = "";
-        this.failure(true);
-      }
-    });
+    this.devices.configure(command, inputId, outputId);
   }
 
   private failure(input: boolean): void {
@@ -78,18 +54,18 @@ export class NativeConnection {
 
   local(command: Record<string, unknown>): void {
     if (!this.open) return;
-    if (command.op === "local.leave") {
-      this.config = undefined;
-      this.revision++;
-      this.selection = "";
-    }
+    if (command.op === "local.leave") this.devices.reset();
     void invoke("voice_native_send", { port: this.port, record: JSON.stringify(command), text: false, local: true })
-      .catch(() => this.close());
+      .catch((error) => {
+        if (closed(error)) this.close();
+      });
   }
 
   close(): void {
     if (this.status === "closed") return;
     this.status = "closed";
+    navigator.mediaDevices?.removeEventListener("devicechange", this.devicesChanged);
+    this.devices.reset();
     this.onclose?.();
     this.onmessage = this.onclose = null;
   }

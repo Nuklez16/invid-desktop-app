@@ -207,3 +207,66 @@ fn three_devices_rotate_to_a_new_roster_without_the_departing_device() -> Result
     assert_eq!(remaining.open(&after)?.1, b"after");
     Ok(())
 }
+
+fn roster(ids: &[u8]) -> serde_json::Value {
+    serde_json::json!(
+        ids.iter()
+            .map(|&id| {
+                let signing = SigningKey::from_bytes(&[id; 32]);
+                serde_json::json!({"device":B64.encode([id;16]),"user":id,"sender":id,
+                    "signingKey":B64.encode(signing.verifying_key().as_bytes())})
+            })
+            .collect::<Vec<_>>()
+    )
+}
+
+fn member(ids: &[u8], id: u8) -> Result<Room> {
+    Room::new(
+        Scope::Voice,
+        "test",
+        "lobby",
+        B64.encode([4; 32]),
+        serde_json::from_value(roster(ids))?,
+        &B64.encode([id; 16]),
+        vec![id; 32],
+    )
+}
+
+#[test]
+fn a_bad_key_package_names_its_device_and_the_leader_can_retry() -> Result<()> {
+    let mut leader = member(&[1, 2, 3], 1)?;
+    let good = member(&[1, 2, 3], 2)?.package()?.unwrap();
+    // Device 3 sends a package signed by device 2's key.
+    let error = leader.welcome(&[good.clone(), good.clone()]).unwrap_err();
+    let rejected = error
+        .downcast_ref::<invid_engine::room::Rejected>()
+        .expect("names the device");
+    assert_eq!(rejected.0, B64.encode([3; 16]));
+    // Junk is attributed the same way.
+    let mut leader = member(&[1, 2, 3], 1)?;
+    let error = leader.welcome(&[good, "AAAA".into()]).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<invid_engine::room::Rejected>().unwrap().0,
+        B64.encode([3; 16])
+    );
+    Ok(())
+}
+
+#[test]
+fn a_roster_with_the_wrong_key_for_this_device_is_refused() -> Result<()> {
+    let mut members = roster(&[1, 2]);
+    members[1]["signingKey"] = members[0]["signingKey"].clone();
+    let error = Room::new(
+        Scope::Voice,
+        "test",
+        "lobby",
+        B64.encode([4; 32]),
+        serde_json::from_value(members)?,
+        &B64.encode([2; 16]),
+        vec![2; 32],
+    )
+    .err()
+    .expect("refused");
+    assert_eq!(error.to_string(), "local key mismatch");
+    Ok(())
+}

@@ -29,6 +29,14 @@ fn capabilities() -> Capabilities {
 
 pub type Roster = HashMap<Vec<u8>, Vec<u8>>;
 
+/// Leaf node lifetimes are not checked. A key package's `not_before` is its
+/// creator's clock minus one hour, so more than an hour of skew between two
+/// Windows clocks would otherwise fail every group with that device. This is
+/// safe here: each group lives for one generation (rotated at least every 30
+/// or 60 minutes), packages are made fresh for that generation, and every
+/// leaf must match the exact pinned roster (`verify`) before any key is used.
+const LIFETIMES: LeafNodeLifetimePolicy = LeafNodeLifetimePolicy::Skip;
+
 pub struct Device {
     provider: Provider,
     signing: SignatureKeyPair,
@@ -64,6 +72,17 @@ impl Scope {
         [prefix, id].concat()
     }
 }
+
+/// The key package at this position (in the order given to `add`) failed
+/// validation or did not match its pinned device.
+#[derive(Debug)]
+pub struct Rejected(pub usize);
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "key package {} rejected", self.0)
+    }
+}
+impl Error for Rejected {}
 
 pub struct Group {
     group: MlsGroup,
@@ -128,7 +147,10 @@ impl Device {
         let config = MlsGroupJoinConfig::builder()
             .use_ratchet_tree_extension(true)
             .build();
-        let group = StagedWelcome::new_from_welcome(&self.provider, &config, w, None)?
+        // Leaf lifetimes are skipped: see LIFETIMES.
+        let group = StagedWelcome::build_from_welcome(&self.provider, &config, w)?
+            .skip_lifetime_validation()
+            .build()?
             .into_group(&self.provider)?;
         if group.group_id().as_slice() != scope.id(id) || group.ciphersuite() != SUITE {
             return Err("wrong group or suite".into());
@@ -168,21 +190,43 @@ impl Group {
     pub fn suspend(&mut self) {
         self.active = None;
     }
-    pub fn add(&mut self, device: &Device, packages: &[Vec<u8>], pins: &Roster) -> Result<Vec<u8>> {
+    /// `expected[i]` is the device identity that must have made `packages[i]`.
+    pub fn add(
+        &mut self,
+        device: &Device,
+        packages: &[Vec<u8>],
+        expected: &[Vec<u8>],
+        pins: &Roster,
+    ) -> Result<Vec<u8>> {
+        if packages.len() != expected.len() {
+            return Err("unexpected key packages".into());
+        }
         self.suspend();
         let mut validated = Vec::with_capacity(packages.len());
-        for package in packages {
-            let pkg = KeyPackageIn::tls_deserialize_exact(package)?
-                .validate(device.provider.crypto(), ProtocolVersion::Mls10)?;
+        // Check each package on its own so the caller can name the device
+        // that sent a bad one instead of failing the whole roster blindly.
+        for (index, package) in packages.iter().enumerate() {
+            let Ok(pkg) = KeyPackageIn::tls_deserialize_exact(package).map_err(drop).and_then(|p| {
+                p.validate_with_lifetime_policy(
+                    device.provider.crypto(),
+                    ProtocolVersion::Mls10,
+                    LIFETIMES,
+                )
+                .map_err(drop)
+            }) else {
+                return Err(Rejected(index).into());
+            };
             let leaf = pkg.leaf_node();
+            let identity = leaf.credential().serialized_content();
             if pkg.ciphersuite() != SUITE
+                || identity != expected[index].as_slice()
                 || leaf.credential().credential_type() != CredentialType::Basic
                 || pins
                     .get(leaf.credential().serialized_content())
                     .map(Vec::as_slice)
                     != Some(leaf.signature_key().as_slice())
             {
-                return Err("key package does not match pinned device".into());
+                return Err(Rejected(index).into());
             }
             validated.push(pkg);
         }

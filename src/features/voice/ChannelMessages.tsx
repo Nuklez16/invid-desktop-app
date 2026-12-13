@@ -347,7 +347,7 @@ function ChannelLine({ voice, state, message, grouped, editing, reacting, flash,
             <small class="line__flag" title="Sent before this server encrypted messages">Not encrypted</small>
           )}
           {!message.deleted && read.state === "ok" && !read.verified && (
-            <small class="line__flag is-warning" title="The original device key is unavailable for this historical message"><Icon name="warning" size={14} />Sender couldn't be verified</small>
+            <small class="line__flag is-warning" title="The author can't be confirmed: this message may be forged by someone else with access to this channel"><Icon name="warning" size={14} />Sender couldn't be verified</small>
           )}
           {!message.deleted && images.length > 0 && <Gallery images={images} voice={voice} onOpen={(index) => actions.openImages(images, index)} />}
           {!message.deleted && media.length > 0 && (

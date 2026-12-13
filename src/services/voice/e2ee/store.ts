@@ -221,7 +221,9 @@ export class E2eeStore {
     const account = accountKeyOf(server, userId);
     const existing = await this.loadDevice(account);
     if (existing && existing.bundle.userId === userId) return existing;
-    const legacy = await this.loadDevice(server);
+    // A damaged record from an older version must not block every connect:
+    // without it, this computer starts a new device.
+    const legacy = await this.loadDevice(server).catch(() => null);
     if (legacy && legacy.bundle.userId === userId) {
       await this.saveDevice(account, legacy);
       await this.migrateEpochs(server, account);

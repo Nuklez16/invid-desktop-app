@@ -149,6 +149,8 @@ export class VoiceClient {
   private restartingTimer?: number;
   /** The channel whose text is on screen (`view`), or null. */
   viewing: string | null = null;
+  /** The server ID from this connection's `info`, bound into voice and text group IDs. */
+  private nativeServerId?: string;
   /** Called with a short notice the shell shows as a toast. */
   onNotice: (title: string, message: string) => void = () => undefined;
 
@@ -171,7 +173,7 @@ export class VoiceClient {
           this.voiceGeneration = String(generation);
           void this.keys.approveRoster(roster).then((identity) => {
             if (this.connection.native === native && generation === this.voiceGeneration) native.local({
-              op: "local.roster", server: this.target?.bookmark.serverId, channelId, generation, roster, ...identity,
+              op: "local.roster", server: this.nativeServerId, channelId, generation, roster, ...identity,
             });
           }).catch(() => {
             if (this.connection.native !== native || generation !== this.voiceGeneration) return;
@@ -378,6 +380,8 @@ export class VoiceClient {
       return nativeBundle.deviceId;
     });
     const link = this.connection.native;
+    // Voice and text groups bind the same server ID: the one this connection reported.
+    this.nativeServerId = info.serverId;
     this.nativeText = link ? new NativeText(link, info.serverId, this.keys, (op, data) => {
       if (this.connection.native !== link) return Promise.reject(new Error("Session changed"));
       return this.connection.request(op, data);

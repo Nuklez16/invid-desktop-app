@@ -9,7 +9,8 @@ import type { TextMessage } from "./types";
 import { VoiceError } from "./types.ts";
 
 export class NativeText {
-  private chain = Promise.resolve();
+  /** Events stay in order within a channel; one channel's negotiation does not hold up another's messages. */
+  private chains = new Map<string, Promise<void>>();
   private readonly ready = new Map<string, string>();
   private readonly pending = new Set<(channel?: string, failed?: boolean) => void>();
   // MLS senders cannot decrypt their own records. Match the exact local send once.
@@ -41,7 +42,8 @@ export class NativeText {
   }
 
   handle(frame: Frame, apply: () => void, failed: () => void): void {
-    this.chain = this.chain.then(async () => {
+    const key = String(frame.channelId ?? (frame.message as TextMessage | undefined)?.channelId ?? "");
+    const next = (this.chains.get(key) ?? Promise.resolve()).then(async () => {
       if (this.closed) return;
       const event = String(frame.event);
       if (event === "message" || event === "message.updated") {
@@ -111,6 +113,10 @@ export class NativeText {
     }).catch((error) => {
       // The next ordered roster supersedes replies to an expired exchange.
       if (!(error instanceof VoiceError && error.code === "stale")) failed();
+    });
+    this.chains.set(key, next);
+    void next.then(() => {
+      if (this.chains.get(key) === next) this.chains.delete(key);
     });
   }
 

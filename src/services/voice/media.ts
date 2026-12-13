@@ -116,6 +116,9 @@ export class Media {
       return;
     }
     if (frame.event === "native.failure") {
+      // A voice group that failed to form: the server retries it, and
+      // native.secured already reports that media is paused.
+      if (frame.group) return;
       if (frame.input) this.events.micUnavailable("Check your microphone and select an available device.");
       else this.events.status("failed", "Select an available playback device.");
       return;

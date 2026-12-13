@@ -93,6 +93,36 @@ impl State {
         self.retry_at = [None; 2];
         self.serial = self.serial.wrapping_add(1);
     }
+    /// Drops this generation's group and media after a group-stage error.
+    /// The generation is kept, so its later records are ignored, and the
+    /// connection stays open for the server's retry with a fresh roster.
+    fn abandon(&mut self) {
+        self.room = None;
+        self.audio = None;
+        self.retries = [0; 2];
+        self.retry_at = [None; 2];
+        self.serial = self.serial.wrapping_add(1);
+    }
+    /// Applies a record. Errors are never fatal to the connection: a voice
+    /// group error abandons this generation's group and reports it, and any
+    /// other bad record is ignored.
+    fn apply(&mut self, frame: Value, local: bool, tx: &mpsc::Sender<String>, emit: &impl Fn(Value)) {
+        let op = frame[if local { "op" } else { "event" }]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        let group = op.starts_with("voice.") || op == "local.roster";
+        if let Err(error) = self.control(frame, local, tx) {
+            if !group {
+                return;
+            }
+            if let Some(rejected) = error.downcast_ref::<crate::room::Rejected>() {
+                let _ = self.request(tx, json!({"op":"voice.reject","device":rejected.0}));
+            }
+            self.abandon();
+            emit(json!({"event":"native.failure","channelId":self.channel,"group":true}));
+        }
+    }
     fn request(&self, tx: &mpsc::Sender<String>, mut data: Value) -> Result<()> {
         data["generation"] = json!(self.generation);
         data["channelId"] = json!(self.channel);
@@ -440,7 +470,7 @@ pub async fn run(
                             state.stats(&connection, &emit);
                             state.processing_us=0;
                             if state.retry_at.iter().flatten().any(|t|Instant::now()>=*t){
-                                state.configure(&queue)?;
+                                let _ = state.configure(&queue);
                             }
                         },
                         _ = timer.tick(), if state.secured() => {
@@ -482,10 +512,13 @@ impl State {
                 }
                 return Ok(());
             }
-            Input::Local(record) => self.control(serde_json::from_str(&record)?, true, control)?,
+            Input::Local(record) => match serde_json::from_str(&record) {
+                Ok(frame) => self.apply(frame, true, control, emit),
+                Err(_) => return Ok(()),
+            },
             Input::Server(record) => {
                 let stats = record["event"] == "transport.stats";
-                self.control(record, false, control)?;
+                self.apply(record, false, control, emit);
                 if stats {
                     return Ok(());
                 }
@@ -527,7 +560,9 @@ impl State {
                 return Ok(());
             }
         }
-        self.configure(queue)?;
+        // A device or settings error leaves the microphone closed; it must
+        // not end the connection.
+        let _ = self.configure(queue);
         if self.secured() != active {
             emit(json!({"event":"native.secured","channelId":self.channel,"active":!active}));
         }

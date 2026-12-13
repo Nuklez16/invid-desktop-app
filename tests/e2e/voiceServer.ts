@@ -133,7 +133,7 @@ export function voiceServer(settings: { name?: string } = {}): VoiceServer {
       const timer = setTimeout(() => fail(new Error(`The voice server did not start:\n${output}`)), 30_000);
       const read = (chunk: Buffer) => {
         output += chunk;
-        if (output.includes("Voice service running")) {
+        if (output.includes("Apps connect on port")) {
           clearTimeout(timer);
           done();
         }

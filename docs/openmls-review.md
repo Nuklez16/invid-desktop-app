@@ -1,6 +1,6 @@
 # Invid protocol 2 security review
 
-Development review of desktop PR #25 and voice server PR #8. Independent review of the pinned draft suite and its integration remains a release requirement.
+Development review of desktop PR #25 and voice server PR #8. The release ships without an independent cryptographic audit of the pinned draft suite and its integration; that audit is still pending.
 
 ## Trust boundaries
 
@@ -15,7 +15,7 @@ Encrypted archives permit later reading. Retained archive keys, including an opt
 | ID | Change and remaining boundary |
 | --- | --- |
 | MLS-01 | Require current MLS envelopes for posts and edits. Match local echoes once. Metadata can update reactions, pins and thread summaries without replacing the original body. Only historical reads support pre-encryption plaintext. |
-| MLS-02 | Persist explicit code confirmations under the local account and server. Block replacement keys and changed verified sets pending comparison. Exclude blocked recipients from MLS, local key sharing and sealed pokes. Other devices make their own trust decisions. |
+| MLS-02 | Persist explicit code confirmations under the local account and server. Block replacement keys and changed verified sets pending comparison. Exclude blocked recipients from MLS, local key sharing and sealed pokes. Other devices make their own trust decisions. A new device for an unverified contact is trusted on first use with a warning only, so this protects against replaced keys, not against an added device. |
 | MLS-03 | Remove the message ID and IV plaintext cache. Recheck archive authentication and the SHA-384 digest of the signed MLS body on every live open. |
 | MLS-04 | Reject invalid signatures from known senders and unverifiable live records. Missing historical keys show a warning. Require verified plaintext for notifications and trusted mentions. |
 | MLS-05 | On retirement wipe remaining OpenMLS memory store records and release leases. Clear application-owned epoch buffers and temporary decrypted storage bytes. Immutable strings, external libraries, freed buffers, paging and crash dumps preclude a comprehensive erasure guarantee. |

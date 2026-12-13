@@ -1,6 +1,6 @@
 # Move voice, sharing and channel text to native communications
 
-Protocol 2 development implementation for a coordinated upgrade. The pinned OpenMLS and libcrux release candidates use a draft hybrid suite. Independent review of the suite and integration is required before production.
+Protocol 2 development implementation for a coordinated upgrade. The pinned OpenMLS and libcrux release candidates use a draft hybrid suite. The release ships without an independent cryptographic audit of the suite and its integration; that audit is still pending.
 
 ## Decision
 

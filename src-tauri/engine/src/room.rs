@@ -18,8 +18,22 @@ pub struct Member {
     signing_key: String,
 }
 
+/// A peer's key package was refused. Holds that peer's device ID as the
+/// server knows it, so it can be reported with `voice.reject`.
+#[derive(Debug)]
+pub struct Rejected(pub String);
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "key package from {} rejected", self.0)
+    }
+}
+impl std::error::Error for Rejected {}
+
 pub struct Room {
     id: Vec<u8>,
+    /// Peer devices in roster order, without the leader: the order the
+    /// server sends their key packages in.
+    order: Vec<String>,
     pins: Roster,
     scope: Scope,
     leader: bool,
@@ -50,6 +64,7 @@ impl Room {
             return Err("missing roster or device".into());
         }
         let leader = members[0].device == local;
+        let order = members[1..].iter().map(|m| m.device.clone()).collect();
         let mut id = serde_json::to_vec(&(server, channel))?;
         id.extend_from_slice(&bytes::<32>(&generation)?);
         let mut pins = Roster::new();
@@ -70,6 +85,15 @@ impl Room {
             id.extend_from_slice(&member.sender.to_be_bytes());
             id.extend_from_slice(&key);
             if member.device == local {
+                // A wrong key here (a stale pin or a substituted roster) would
+                // only surface as a bad self-signature at the leader.
+                if ed25519_dalek::SigningKey::from_bytes(secret[..].try_into()?)
+                    .verifying_key()
+                    .to_bytes()
+                    != key
+                {
+                    return Err("local key mismatch".into());
+                }
                 let signing = SignatureKeyPair::from_raw(
                     SignatureScheme::ED25519,
                     secret.to_vec(),
@@ -82,6 +106,7 @@ impl Room {
         peers.remove(&local);
         Ok(Self {
             id,
+            order,
             pins,
             scope,
             leader,
@@ -102,16 +127,31 @@ impl Room {
         if !self.leader || self.group.is_some() || packages.len() != self.peers.len() {
             return Err("unexpected key packages".into());
         }
-        let packages = packages
-            .iter()
-            .map(|p| B64.decode(p))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut decoded = Vec::with_capacity(packages.len());
+        for (package, device) in packages.iter().zip(&self.order) {
+            decoded.push(B64.decode(package).map_err(|_| Rejected(device.clone()))?);
+        }
+        let packages = decoded;
         let mut group = self.device.create(self.scope, &self.id)?;
-        let welcome = group.add(&self.device, &packages, &self.pins)?;
+        let welcome = group
+            .add(&self.device, &packages, &self.identities()?, &self.pins)
+            .map_err(|error| match error.downcast_ref::<crate::groups::Rejected>() {
+                Some(rejected) => match self.order.get(rejected.0) {
+                    Some(device) => Rejected(device.clone()).into(),
+                    None => error,
+                },
+                None => error,
+            })?;
         group.acknowledge(&self.device, &self.pins)?;
         let confirmation = B64.encode(group.confirmation(&self.device)?);
         self.group = Some(group);
         Ok((B64.encode(welcome), confirmation))
+    }
+    fn identities(&self) -> Result<Vec<Vec<u8>>> {
+        self.order
+            .iter()
+            .map(|device| Ok(bytes::<16>(device)?.to_vec()))
+            .collect()
     }
     pub fn accept(&mut self, welcome: &str) -> Result<String> {
         if self.leader || self.group.is_some() {

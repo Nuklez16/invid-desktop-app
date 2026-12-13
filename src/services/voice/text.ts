@@ -5,6 +5,7 @@
 
 import { emitIncoming } from "./incoming";
 import type { KeyManager } from "./keys";
+import { PendingAlerts } from "./pendingAlerts";
 import { extractMentions, hasMentions, mentionLimitError } from "./mentions";
 import {
   firstUnread, holds, markTarget, openingRequest, PAGE_SIZE, windowOf, withLive, withNewer, withOlder, type Page,
@@ -49,6 +50,8 @@ export class TextChannels {
   /** Text events are handled in order, as each waits for its text to be opened. */
   private queue: Promise<void> = Promise.resolve();
   private reopenTimers = new Map<string, number>();
+  /** Live messages that came before their key, to notify once they open. */
+  private alerts = new PendingAlerts<TextMessage>();
   private retryTimer?: number;
   /** Edits, deletes and reactions that came while a page loaded, to apply over it. */
   private updatedWhileLoading = new Map<string, Map<number, Partial<TextMessage>>>();
@@ -98,6 +101,7 @@ export class TextChannels {
     this.retryTimer = undefined;
     for (const timer of this.reopenTimers.values()) clearTimeout(timer);
     this.reopenTimers.clear();
+    this.alerts.clear();
     for (const timer of this.markTimers.values()) clearTimeout(timer);
     this.markTimers.clear();
     this.markSent.clear();
@@ -143,12 +147,25 @@ export class TextChannels {
       this.add(opened);
       if (opened.plain?.status === "ok" && opened.plain.verified) {
         emitIncoming({ message: opened, opened: true, serverId: this.state.server?.id });
+      } else if (waiting(opened.plain)) this.alerts.hold(message);
+    });
+  }
+
+  /** Notifies held live messages of a channel that open, authenticated, now. */
+  private alertHeld(channelId: string): void {
+    this.inOrder(async () => {
+      for (const { message, at } of this.alerts.take(channelId)) {
+        const opened = await this.openMessage(message);
+        if (opened.plain?.status === "ok" && opened.plain.verified) {
+          emitIncoming({ message: opened, opened: true, serverId: this.state.server?.id });
+        } else if (waiting(opened.plain)) this.alerts.hold(message, at);
       }
     });
   }
 
   /** A message was edited, deleted, reacted to, pinned or had its thread change. */
   updated(message: TextMessage, edited: boolean): void {
+    if (edited || message.deleted) this.alerts.forget(message.channelId, message.id);
     this.inOrder(async () => {
       if (edited || message.deleted) return this.update(await this.openMessage(message));
       // Reactions, pins and thread summaries cannot replace authenticated content.
@@ -223,6 +240,7 @@ export class TextChannels {
       this.reopenTimers.delete(channelId);
       this.host.store.set({ keysTick: this.state.keysTick + 1 });
       this.reopen(channelId, unopened);
+      this.alertHeld(channelId);
     }, 30));
   }
 

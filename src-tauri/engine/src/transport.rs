@@ -8,6 +8,29 @@ use tokio::{
 };
 use zeroize::Zeroizing;
 
+/// TLS 1.3 with X25519MLKEM768 only. The suites are listed in preference
+/// order. rustls refuses QUIC unless TLS13_AES_128_GCM_SHA256 is also
+/// offered, because RFC 9001 protects Initial packets with it, so it goes
+/// last: a relay that prefers AES-256 negotiates AES-256.
+pub fn tls_config(
+    verifier: Arc<dyn rustls::client::danger::ServerCertVerifier>,
+) -> Result<rustls::ClientConfig> {
+    let mut provider = aws::default_provider();
+    provider.cipher_suites = vec![
+        aws::cipher_suite::TLS13_AES_256_GCM_SHA384,
+        aws::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        aws::cipher_suite::TLS13_AES_128_GCM_SHA256,
+    ];
+    provider.kx_groups = vec![aws::kx_group::X25519MLKEM768];
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"invid/2".to_vec()];
+    Ok(tls)
+}
+
 pub struct Transport {
     _endpoint: Endpoint,
     pub connection: Connection,
@@ -26,18 +49,7 @@ impl Transport {
         if ticket.len() != 64 || !ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalid ticket".into());
         }
-        let mut provider = aws::default_provider();
-        provider.cipher_suites = vec![
-            aws::cipher_suite::TLS13_AES_256_GCM_SHA384,
-            aws::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
-        ];
-        provider.kx_groups = vec![aws::kx_group::X25519MLKEM768];
-        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-            .with_protocol_versions(&[&rustls::version::TLS13])?
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_no_client_auth();
-        tls.alpn_protocols = vec![b"invid/2".to_vec()];
+        let tls = tls_config(verifier)?;
         let initial = aws::cipher_suite::TLS13_AES_128_GCM_SHA256
             .tls13()
             .unwrap()
@@ -123,5 +135,66 @@ impl Transport {
         let mut data = vec![0; n];
         recv.read_exact(&mut data).await?;
         Ok(data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::{
+        DigitallySignedStruct, SignatureScheme,
+        client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+        pki_types::{CertificateDer, ServerName, UnixTime},
+    };
+
+    #[derive(Debug)]
+    struct Refuse;
+    impl ServerCertVerifier for Refuse {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+            Err(rustls::Error::General("test".into()))
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+            Err(rustls::Error::General("test".into()))
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+            Err(rustls::Error::General("test".into()))
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            vec![SignatureScheme::ED25519, SignatureScheme::ECDSA_NISTP256_SHA256]
+        }
+    }
+
+    #[test]
+    fn quic_accepts_the_client_config_and_prefers_aes_256() -> Result<()> {
+        let tls = Arc::new(tls_config(Arc::new(Refuse))?);
+        assert_eq!(
+            tls.crypto_provider().cipher_suites[0].suite(),
+            rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+        );
+        // rustls rejects a QUIC client without the Initial packet suite.
+        rustls::quic::ClientConnection::new(
+            tls,
+            rustls::quic::Version::V1,
+            ServerName::try_from("localhost")?,
+            Vec::new(),
+        )?;
+        Ok(())
     }
 }

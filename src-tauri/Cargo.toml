@@ -1,6 +1,6 @@
 [package]
 name = "invid-desktop-app"
-version = "0.5.1"
+version = "0.6.0"
 description = "Desktop client for Invid.au"
 edition = "2024"
 

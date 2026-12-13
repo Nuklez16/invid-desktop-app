@@ -5,7 +5,7 @@ Invid Desktop is the Windows desktop client for Invid.au. It is built with Tauri
 - **Messages** covers Invid.au itself: sign-in with two-factor authentication, the direct-message inbox (conversations, replies, reactions, photos, groups), friends and notifications. The app keeps running in the system tray.
 - **Voice** covers self-hosted voice servers (the separate `invid-voice-server` package): voice channels and text channels, chat with attachments, channel files and screen sharing. Voice, text, attachments and files are end-to-end encrypted, and the connection to the server is TLS 1.3 with post-quantum key exchange.
 
-Releases target Windows x64. The Linux development build has no WASAPI or Media Foundation backend. Voice requires a matching protocol 2 server. Both sides are in development pending independent review of the hybrid MLS suite. See [ADR 0008](docs/adr/0008-native-communications.md).
+Releases target Windows x64. The Linux development build has no WASAPI or Media Foundation backend. Voice requires a matching protocol 2 server. The hybrid MLS suite comes from pinned release candidates of a draft specification. It ships without an independent cryptographic audit; that audit is still pending. See [ADR 0008](docs/adr/0008-native-communications.md).
 
 Further reading:
 

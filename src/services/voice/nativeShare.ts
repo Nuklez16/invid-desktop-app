@@ -13,8 +13,14 @@ export class NativeShare {
     const { source, fps, audio, height } = choice;
     if (!source) throw new Error("Choose a screen or window in the Invid picker.");
     const generation = ++this.generation;
+    // A source can close while capture_start is still answering: remember
+    // ended URLs until this share is in place, then check them.
+    const endedEarly = new Set<string>();
     const unlisten = await listen<string>("voice-capture-ended", ({ payload }) => {
-      if (this.running?.url !== payload) return;
+      if (this.running?.url !== payload) {
+        if (generation === this.generation) endedEarly.add(payload);
+        return;
+      }
       this.running.unlisten();
       this.running = undefined;
       ended();
@@ -33,6 +39,11 @@ export class NativeShare {
     if (generation !== this.generation) {
       unlisten();
       await invoke("capture_stop", { url: started.url });
+      return null;
+    }
+    if (endedEarly.has(started.url)) {
+      unlisten();
+      ended();
       return null;
     }
     this.running?.unlisten();
@@ -84,7 +95,14 @@ export class NativeShare {
     watchDensity();
     const resize = new ResizeObserver(update);
     resize.observe(element);
-    const changes = new MutationObserver(update);
+    // Page changes come in bursts: measure at most once a frame.
+    let frame = 0;
+    const changes = new MutationObserver(() => {
+      if (!frame) frame = requestAnimationFrame(() => {
+        frame = 0;
+        update();
+      });
+    });
     changes.observe(document.body, { childList: true, subtree: true });
     document.addEventListener("visibilitychange", update);
     document.addEventListener("fullscreenchange", update);
@@ -95,6 +113,7 @@ export class NativeShare {
       density.removeEventListener("change", watchDensity);
       resize.disconnect();
       changes.disconnect();
+      cancelAnimationFrame(frame);
       document.removeEventListener("visibilitychange", update);
       document.removeEventListener("fullscreenchange", update);
       window.removeEventListener("resize", update);

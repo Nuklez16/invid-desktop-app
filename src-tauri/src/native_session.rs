@@ -39,15 +39,18 @@ impl Session {
         {
             return Err("Invalid command destination".into());
         }
+        // The WebView closes the connection only on "closed"; a busy queue
+        // drops this one record.
+        let state = |full: bool| (if full { "Native connection busy" } else { "Native connection closed" }).to_owned();
         if local {
             return self
                 .local
                 .try_send(Input::Local(record))
-                .map_err(|_| "Native session busy".into());
+                .map_err(|e| state(matches!(e, mpsc::error::TrySendError::Full(_))));
         }
         self.queues[usize::from(text)]
             .try_send(record)
-            .map_err(|_| "Native connection busy or closed".into())
+            .map_err(|e| state(matches!(e, mpsc::error::TrySendError::Full(_))))
     }
 
     pub fn start(
@@ -57,9 +60,11 @@ impl Session {
         ticket: String,
         events: Channel<Option<String>>,
     ) -> Self {
-        let (control, control_rx) = mpsc::channel(32);
-        let (text, text_rx) = mpsc::channel(16);
-        let (local, rx) = mpsc::channel(64);
+        // Room for bursts (startup prepares, history pages, settings changes
+        // while devices open) so a full queue is rare and never fatal.
+        let (control, control_rx) = mpsc::channel(256);
+        let (text, text_rx) = mpsc::channel(256);
+        let (local, rx) = mpsc::channel(1024);
         let (_capture, frames) = mpsc::channel(8);
         let queue = local.clone();
         let outbound = control.clone();
@@ -72,14 +77,17 @@ impl Session {
                     if event.starts_with("native.") {
                         return Err("reserved event".into());
                     }
+                    // A refused group request fails only that generation; the
+                    // server retries with a fresh roster.
                     if value["re"] == "native" {
-                        if value["ok"] != true && value["error"] != "stale" {
-                            return Err("voice group request refused".into());
-                        }
                         return Ok(())
                     }
                     if matches!(event, "transport.stats" | "voice.roster" | "voice.grant" | "voice.welcome" | "voice.packages") {
-                        queue.try_send(Input::Server(value))?;
+                        // A stalled worker misses this record; the server's
+                        // stage timeout then retries the group.
+                        if let Err(mpsc::error::TrySendError::Closed(_)) = queue.try_send(Input::Server(value)) {
+                            return Err("voice worker stopped".into());
+                        }
                     }
                     Ok(events.send(Some(data))?)
                 };
@@ -285,8 +293,12 @@ pub async fn voice_identity(
     }
     #[cfg(windows)]
     return tauri::async_runtime::spawn_blocking(move || {
-        invid_engine::identity::handle(request).map_err(|_| {
-            "Cannot access this device key. Sign in with the original Windows profile.".to_string()
+        invid_engine::identity::handle(request).map_err(|error| {
+            if error.is::<invid_engine::identity::Unprotected>() {
+                "Cannot access this device key. Sign in with the original Windows profile.".to_string()
+            } else {
+                "This device key could not be used.".to_string()
+            }
         })
     })
     .await

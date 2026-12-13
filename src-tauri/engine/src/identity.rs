@@ -3,6 +3,17 @@
 use crate::groups::Result;
 use serde_json::Value;
 
+/// Windows could not unprotect the stored credential: it was sealed under
+/// another Windows profile or machine, or the blob is damaged.
+#[derive(Debug)]
+pub struct Unprotected;
+impl std::fmt::Display for Unprotected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("protected credential unavailable")
+    }
+}
+impl std::error::Error for Unprotected {}
+
 #[cfg(not(windows))]
 pub fn signing_seed(_: &Value) -> Result<Vec<u8>> {
     Err("Windows profile required".into())
@@ -27,11 +38,14 @@ mod windows {
         if B64.decode(device)?.len() != 16 {
             return Err("invalid device".into());
         }
-        Ok(invid_devices::protection::protect(
+        invid_devices::protection::protect(
             data,
             &mut format!("invid-device-v1:{device}").into_bytes(),
             seal,
-        )?)
+        )
+        .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
+            if seal { error.into() } else { Unprotected.into() }
+        })
     }
     fn open(v: &Value) -> Result<Zeroizing<Vec<u8>>> {
         let bytes = protect(
