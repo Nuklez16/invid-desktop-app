@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-: "${R2_ACCOUNT_ID:?Set UPDATE_R2_ACCOUNT_ID in GitHub Actions variables or secrets}"
-: "${AWS_ACCESS_KEY_ID:?Set UPDATE_R2_ACCESS_KEY_ID in GitHub Actions secrets}"
-: "${AWS_SECRET_ACCESS_KEY:?Set UPDATE_R2_SECRET_ACCESS_KEY in GitHub Actions secrets}"
+# Run by scripts/publish-local.sh with the release env file, or by the
+# Windows workflows with their secrets.
+: "${R2_ACCOUNT_ID:?Set R2_ACCOUNT_ID in the release env file, or UPDATE_R2_ACCOUNT_ID in GitHub Actions}"
+: "${AWS_ACCESS_KEY_ID:?Set AWS_ACCESS_KEY_ID in the release env file, or UPDATE_R2_ACCESS_KEY_ID in GitHub Actions}"
+: "${AWS_SECRET_ACCESS_KEY:?Set AWS_SECRET_ACCESS_KEY in the release env file, or UPDATE_R2_SECRET_ACCESS_KEY in GitHub Actions}"
 
 bucket=invid-desktop-updates
 prefix=windows-x64
