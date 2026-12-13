@@ -3,7 +3,8 @@ name: CI
 # Checks a pull request without building the installer. The frontend is
 # unit-tested, built and browser-tested on every change. The native side (the
 # app crate and the Invid.au Setup crate) is type-checked and its Rust tests
-# run only when it changed: the installer build stays in windows-release.yml.
+# run only when it changed, on Windows and on Linux: the installer and package
+# builds stay in windows-release.yml and linux-release.yml.
 
 on:
   pull_request:
@@ -96,3 +97,36 @@ jobs:
         run: cargo check --manifest-path setup/src-tauri/Cargo.toml --locked --target x86_64-pc-windows-msvc
       - name: Test Invid.au Setup
         run: cargo test --manifest-path setup/src-tauri/Cargo.toml --locked --target x86_64-pc-windows-msvc
+
+  # The Linux packages (linux-release.yml) build on the same runner. Invid.au
+  # Setup is Windows-only, so it is not built here.
+  native-linux:
+    needs: frontend
+    if: needs.frontend.outputs.native == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Install the system libraries Tauri builds against
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev
+      - name: Install Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup override set stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          key: ci-x86_64-unknown-linux-gnu
+      - name: Stand in for the built frontend
+        run: mkdir -p dist && echo '<!doctype html>' > dist/index.html
+      - name: Type-check the app crate
+        working-directory: src-tauri
+        run: cargo check --locked
+      - name: Test native voice, text and device protection
+        working-directory: src-tauri/engine
+        run: cargo test --locked
+      - name: Test the app crate
+        working-directory: src-tauri
+        run: cargo test --locked
