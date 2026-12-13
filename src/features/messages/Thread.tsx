@@ -763,7 +763,7 @@ export function ThreadView(props: Props) {
                     )}
                     <div class="composer__row">
                       {banner?.mode !== "edit" && (
-                        <IconButton icon="add_photo_alternate" label="Attach photos" onClick={() => filePicker.current?.click()} />
+                        <IconButton icon="add_photo_alternate" label="Attach photos" size="md" onClick={() => filePicker.current?.click()} />
                       )}
                       <input
                         ref={filePicker}
@@ -793,11 +793,9 @@ export function ThreadView(props: Props) {
                         onContextMenu={(event) => openMenu(event, editEntries(event.currentTarget, addPhotos))}
                       />
                       <span class="popover-toggle" ref={pickerToggle}>
-                        <IconButton icon="mood" label="Emoji" active={picker} onClick={() => setPicker(!picker)} />
+                        <IconButton icon="mood" label="Emoji" size="md" active={picker} onClick={() => setPicker(!picker)} />
                       </span>
-                      <button type="button" class="button button--primary button--sm" onClick={send}>
-                        <Icon name="send" size={16} />Send
-                      </button>
+                      <IconButton icon="send" label="Send" size="md" onClick={send} />
                     </div>
                     {picker && (
                       <div class="composer__emojis" ref={pickerBox}>
@@ -807,7 +805,6 @@ export function ThreadView(props: Props) {
                       </div>
                     )}
                   </div>
-                  <p class="composer__hint">Enter to send · Shift + Enter for a new line · Paste or drop photos to attach</p>
                 </>
               )}
             </div>

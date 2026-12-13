@@ -16,7 +16,7 @@ _Avoid_: Active (as a presence value), available
 
 **Idle**:
 The **Presence** of a signed-in person whose app is still running but who has not been **Active** for the **Idle period**.
-_Avoid_: Away, AFK
+_Avoid_: Away (on a **Voice server**, Away is the state a member sets, or is put in when idle, as other members there see it), AFK
 
 **Offline**:
 The **Presence** of a person with no running, signed-in app: they quit, signed out, or the computer is asleep or off.
@@ -37,7 +37,7 @@ A server someone hosts themselves that people connect to from the app to talk, c
 _Avoid_: TeamSpeak server, voice chat, room
 
 **Connection**:
-The app's link to one **Voice server**. A person has at most one at a time, and it lasts until they disconnect, are removed, or quit.
+The app's link to one **Voice server**. A person has at most one at a time, and it lasts until they disconnect, are removed, or quit. A **Connection** that drops is won back automatically, so it survives a loss; it ends when the person is kicked or banned, replaced by another window of the same **Device**, or reconnecting is given up.
 _Avoid_: Session, call
 
 **Channel**:
@@ -49,7 +49,7 @@ A named place on a **Voice server** for text chat, attachments and files only. N
 _Avoid_: Chat room, text-only channel
 
 **Category**:
-A named, collapsible heading with an icon that groups **Channels** in a **Voice server**'s channel list. The server keeps it, so everyone sees the same ones. A channel is in at most one. Needs the `categories` **Feature**.
+A named, collapsible heading with an icon (or, with the `category.image` **Feature**, a picture set in the server's panel) that groups **Channels** in a **Voice server**'s channel list. The server keeps it, so everyone sees the same ones. A channel is in at most one. Needs the `categories` **Feature**.
 _Avoid_: Folder, group, section
 
 **Description**:
@@ -63,6 +63,14 @@ _Avoid_: Capacity, slots, max users (that is the whole server's size)
 **Channel info**:
 The panel beside a **Channel**'s chat with its details and **Description**.
 _Avoid_: Channel details, channel settings (that is the dialog an **Admin** edits it in)
+
+**User List**:
+The panel beside a **Channel**'s chat listing everyone the **Voice server** has seen, grouped Online, Away and Offline. Offline there means not connected to that server, which is not the platform's **Offline**. Who is in the list comes from the server's list of **Known members**; which group they are in comes only from who is connected now. Needs the `members.list` **Feature**.
+_Avoid_: Member list, roster, people panel
+
+**Known member**:
+Someone who has signed in to the **Voice server** at least once and is not banned, whether connected now or not. A **Known member** who is not connected is shown Offline in the **User List**, with when they were last seen.
+_Avoid_: Registered user, account
 
 **Feature**:
 An optional ability a **Voice server** lists by name in what it tells the app, added without a new protocol number. The app shows what a server lists and hides the rest.
@@ -129,6 +137,10 @@ _Avoid_: Server key, escrow, backup device
 The label on a message or file from before a **Voice server** encrypted end to end. Nothing new is ever sent this way.
 _Avoid_: Plain, insecure, legacy
 
+**Connection pane**:
+The card that fills Voice mode's main area while the **Voice server** on screen is connecting, reconnecting or has ended its **Connection**, with the reason and what to do next. An ended **Connection** stays on it until the person closes it.
+_Avoid_: Disconnect notice, toast
+
 **Server log**:
-The running account of what happens on a **Voice server** while a person is connected: people connecting, leaving and moving, admin actions, file changes, and changed **Devices**.
+The running account of what happens on a **Voice server** while a person is connected: people connecting, leaving and moving, admin actions, file changes, and changed **Devices**. Its new count on the channel header counts nothing while the log is open or its feed is muted.
 _Avoid_: Activity feed, audit log, history

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { Icon, IconButton, useDismiss } from "../../components/ui";
-import type { VoiceClient, VoiceState } from "../../services/voice/client";
+import { hasFeature, type VoiceClient, type VoiceState } from "../../services/voice/client";
 import type { ScreenShare } from "../../services/voice/media";
 import type { Channel } from "../../services/voice/types";
 import { SearchBox } from "./SearchPanel";
@@ -33,11 +33,11 @@ export function slowmodeLabel(seconds: number): string {
 }
 
 /** Which panel beside the chat is open; one at a time. */
-export type SidePanel = "search" | "pins" | "threads" | "log" | "info" | null;
+export type SidePanel = "search" | "pins" | "threads" | "log" | "users" | "info" | null;
 
 /**
  * A channel's name, lock, slow mode and topic; search, Channel info, a menu
- * for threads, pins and the server log; and joining or leaving its voice.
+ * for threads, pins, the User List and the server log; and joining or leaving its voice.
  * Files are in the channel's right-click menu.
  */
 export function ChannelHeader({ voice, state, channel, newInLog, onJoin, panel, onPanel }: {
@@ -112,6 +112,12 @@ export function ChannelHeader({ voice, state, channel, newInLog, onJoin, panel, 
             <div class="popover menu voice__channel-menu" role="menu" aria-label="Channel actions">
               <button type="button" role="menuitem" class="menu__item" onClick={() => pick("threads")}><Icon name="forum" size={18} />Threads</button>
               <button type="button" role="menuitem" class="menu__item" onClick={() => pick("pins")}><Icon name="push_pin" size={18} />Pinned messages</button>
+              {hasFeature(state, "members.list") && (
+                <button type="button" role="menuitemcheckbox" aria-checked={panel === "users"} class="menu__item" onClick={() => pick(panel === "users" ? null : "users")}>
+                  <Icon name="group" size={18} /><span class="voice__channel-menu-label">User List</span>
+                  {panel === "users" && <Icon name="check" size={16} class="voice__channel-menu-check" />}
+                </button>
+              )}
               <button type="button" role="menuitem" class="menu__item" aria-label={newInLog ? `Server log, ${newInLog} new` : undefined} onClick={() => pick("log")}>
                 <Icon name="history" size={18} /><span class="voice__channel-menu-label">Server log</span>
                 {newInLog > 0 && <span class="count">{newCount}</span>}

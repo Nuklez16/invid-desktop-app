@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { DELETED_TEXT } from "../../components/confirm";
-import { clockTime, dayLabel, relativeTime, sameDay } from "../../components/time";
+import { clockTime, dayLabel, relativeTimeInline, sameDay } from "../../components/time";
 import { toastError } from "../../components/toast";
 import { Avatar, EmptyState, Icon, Spinner } from "../../components/ui";
 import type { VoiceClient, VoiceState } from "../../services/voice/client";
@@ -276,7 +276,7 @@ function topOnScreen(list: HTMLElement | null): { id: number; top: number } | nu
 /** "3 messages · last 5 minutes ago" for a thread chip. */
 function threadSummary(thread: ThreadRef): string {
   const count = `${thread.count} ${thread.count === 1 ? "message" : "messages"}`;
-  return thread.lastAt ? `${count} · last ${relativeTime(iso(thread.lastAt))}` : count;
+  return thread.lastAt ? `${count} · last ${relativeTimeInline(iso(thread.lastAt))}` : count;
 }
 
 /**
@@ -312,9 +312,11 @@ function ChannelLine({ voice, state, message, grouped, editing, reacting, flash,
     flash && "is-flash", editing && "is-editing", reacting && "is-active",
   ].filter(Boolean).join(" ");
   const pinner = message.pinnedBy ? state.members.find((member) => member.id === message.pinnedBy)?.username : undefined;
+  const original = message.replyTo ? state.text[message.channelId]?.messages.find((item) => item.id === message.replyTo!.id) : undefined;
+  const replied = message.replyTo ? state.members.find((member) => member.id === message.replyTo!.author.id) : undefined;
   return (
     <div class={classes} data-message={message.id} tabIndex={0} onContextMenu={(event) => actions.menu(event, message)}>
-      {message.replyTo && <ReplyPreview reply={message.replyTo} me={state.me?.id} onJump={actions.jump} />}
+      {message.replyTo && <ReplyPreview reply={message.replyTo} original={original} avatar={original?.author.avatar ?? replied?.avatar ?? null} voice={voice} me={state.me?.id} onJump={actions.jump} />}
       <div class="line__row">
         {grouped
           ? <span class="line__gutter"><small>{clockTime(iso(message.createdAt))}</small></span>

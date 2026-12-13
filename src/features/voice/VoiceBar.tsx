@@ -43,22 +43,28 @@ export function VoiceBar({ voice, onOpen }: { voice: VoiceClient; onOpen: () => 
     if (menu) menuBox.current?.querySelector<HTMLElement>("button:not(:disabled)")?.focus();
   }, [menu]);
 
-  if (state.phase === "idle") return null;
+  // After reconnecting gave up, the bar stays until Disconnect or the pane is closed.
+  const lost = state.phase === "idle" && state.ended?.kind === "gave_up";
+  if (state.phase === "idle" && !lost) return null;
 
   const inVoice = Boolean(channel);
-  const waiting = state.phase !== "connected" || state.media === "connecting" || state.media === "reconnecting";
+  // Connected, but the server's voice service is down: text still works.
+  const voiceOff = state.phase === "connected" && state.service !== "running";
+  const waiting = state.phase !== "connected" || voiceOff || state.media === "connecting" || state.media === "reconnecting";
   // Voice went to another of this person's devices (voice.elsewhere).
   const elsewhere = !channel && state.phase === "connected" ? state.channels.find((item) => item.id === state.voiceElsewhere) : undefined;
-  const where = state.phase === "reconnecting" ? "Reconnecting…"
+  const reconnect = state.reconnect;
+  const where = lost ? "Connection lost" : reconnect ? (reconnect.offline ? "No internet" : reconnect.restarting !== null && reconnect.attempt === 1 ? "Restarting…" : "Reconnecting…")
     : state.phase === "connecting" ? "Connecting…"
-      : channel ? channel.name : elsewhere ? "Voice is on your other device" : "Not in a channel";
+      : voiceOff ? "Voice is offline"
+        : channel ? channel.name : elsewhere ? "Voice is on your other device" : "Not in a channel";
   const serverMuted = Boolean(state.me?.serverMuted);
   const server = serverLabel(state);
 
   return (
     <div class="voicebar" role="group" aria-label="Voice">
       <button type="button" class="voicebar__where" title={`Open ${server}`} onClick={onOpen}>
-        <span class={`voicebar__icon${waiting ? " is-waiting" : inVoice && state.media === "on" ? " is-on" : ""}`} title={inVoice ? voiceStatusLabel(state) : undefined}>
+        <span class={`voicebar__icon${lost ? " is-lost" : waiting ? " is-waiting" : inVoice && state.media === "on" ? " is-on" : ""}`} title={inVoice ? voiceStatusLabel(state) : undefined}>
           <Icon name="graphic_eq" size={20} />
         </span>
         {/* The channel header no longer says "Voice connected"; screen readers hear it here. */}
@@ -82,7 +88,7 @@ export function VoiceBar({ voice, onOpen }: { voice: VoiceClient; onOpen: () => 
         aria-label={serverMuted ? "Muted by an admin" : state.muted ? "Unmute microphone" : "Mute microphone"}
         aria-pressed={state.muted || serverMuted}
         title={serverMuted ? "Muted by an admin" : state.muted ? "Unmute microphone" : "Mute microphone"}
-        disabled={serverMuted}
+        disabled={serverMuted || lost}
         onClick={() => voice.setMuted(!state.muted)}
       >
         {state.muted || serverMuted ? <OffIcon name="mic" size={20} /> : <Icon name="mic" size={20} />}
@@ -93,6 +99,7 @@ export function VoiceBar({ voice, onOpen }: { voice: VoiceClient; onOpen: () => 
         aria-label={state.deafened ? "Undeafen" : "Deafen"}
         aria-pressed={state.deafened}
         title={state.deafened ? "Undeafen: hear the channel again" : "Deafen: stop hearing the channel"}
+        disabled={lost}
         onClick={() => voice.setDeafened(!state.deafened)}
       >
         {state.deafened ? <OffIcon name="headphones" size={20} /> : <Icon name="headphones" size={20} />}
@@ -114,7 +121,7 @@ export function VoiceBar({ voice, onOpen }: { voice: VoiceClient; onOpen: () => 
       </button>
       {menu && (
         <div ref={menuBox} class="popover menu voicebar__menu" role="menu" aria-label="Voice options">
-          {canShare && (
+          {canShare && !lost && (
             <>
               <button
                 type="button"

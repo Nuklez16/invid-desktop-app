@@ -2,7 +2,8 @@
 // through `useVoice` and call the methods here; the work is done by:
 //
 //   state.ts          the state screens see, and useVoice
-//   connection.ts     tunnel, session, WebSocket requests, attempts and reconnect timing
+//   connection.ts     tunnel, session, WebSocket requests, attempts, noticing a dead connection
+//   reconnect.ts      counting and timing reconnect attempts
 //   events.ts         the server's events applied to the state
 //   text.ts           channel text: history, live messages, edits, reactions
 //   transfers.ts      attachments and channel files, encrypted here
@@ -16,7 +17,7 @@ import { showWindow } from "../../app/native";
 import type { Session } from "../api/auth";
 import { Away, Typing } from "./away";
 import { saveBookmark, type Bookmark } from "./bookmarks";
-import { givenUp, retryable, ServerConnection, type Attempt, type Frame } from "./connection";
+import { retryable, ServerConnection, type Attempt, type Frame } from "./connection";
 import { applyEvent, list, strings, type EventHost } from "./events";
 import { HotkeyActions } from "./hotkeyActions";
 import { KeyManager } from "./keys";
@@ -24,8 +25,9 @@ import { Media, NO_VOICE_ENCRYPTION, type ShareChoice } from "./media";
 import { Pokes } from "./pokes";
 import { loadVoicePrefs, onVoicePrefs, saveVoicePrefs } from "./prefs";
 import { ServerLog } from "./serverLog";
+import { Retries, type RetryStatus } from "./reconnect";
 import { playSound } from "./sounds";
-import { IDLE, StateStore, type VoiceState } from "./state";
+import { hasFeature, IDLE, StateStore, type Ended, type VoiceState } from "./state";
 import { StatsReporter } from "./stats";
 import { can, canServer, memberCanView, safeRole, sendBlockReason } from "./permissions";
 import { setJumpHandler } from "./incoming";
@@ -33,13 +35,17 @@ import { Search } from "./search";
 import { TextChannels } from "./text";
 import { Threads, type ThreadChange } from "./threads";
 import { Transfers } from "./transfers";
+import { cleanKnownMember } from "./userList";
 import {
+  PasswordNeeded,
+  TrustNeeded,
   VoiceError,
   type Category,
   type Channel,
   type ChannelFile,
   type CustomEmoji,
   type FileLimit,
+  type KnownMember,
   type Me,
   type Member,
   type MemberInfo,
@@ -53,6 +59,9 @@ import {
   type Thread,
   type VoiceService,
 } from "./types";
+
+/** At most this many `member.list` pages are asked for (the server sends up to 1000 people a page). */
+const MEMBER_PAGES_MAX = 100;
 
 /** hello.overrides (a flat list) by channel. */
 function groupOverrides(value: unknown): Record<string, Override[]> {
@@ -69,6 +78,27 @@ function readMarkers(value: unknown): VoiceState["reads"] {
   }
   return reads;
 }
+
+/** How a reconnect refused for a reason that asking again won't change is shown. */
+function refusal(failure: unknown): Omit<Ended, "server"> {
+  if (failure instanceof TrustNeeded) return { kind: "certificate", message: "", fingerprint: failure.fingerprint };
+  if (failure instanceof PasswordNeeded) return { kind: "password", message: "", wrong: failure.wrong };
+  if (failure instanceof VoiceError && failure.code === "banned") return { kind: "banned", message: failure.message };
+  return { kind: "gave_up", message: failure instanceof Error && failure.message ? failure.message : "The server refused the connection." };
+}
+
+/** An end as a sentence, for the connect dialog that was waiting when it came, or a toast outside Voice mode. */
+export function endSentence({ kind, message }: Pick<Ended, "kind" | "message">): string {
+  if (kind === "kicked") return message ? `You were kicked: ${message}` : "You were kicked from the server.";
+  if (kind === "banned") return message ? `You were banned: ${message}` : "You were banned from the server.";
+  if (kind === "replaced") return "This device connected to the server again from another window, so this one was disconnected.";
+  if (kind === "certificate") return "The server's certificate changed. Open Voice to check it and connect again.";
+  if (kind === "password") return "The server's password changed. Open Voice to enter the new one.";
+  return message || "The connection to the server was lost.";
+}
+
+/** How long a `closing` from the server is kept waiting for the loss it announced. */
+const RESTARTING_FORGET_MS = 30_000;
 
 export { hasFeature, serverLabel, useVoice, type ChannelText, type LogEntry, type LogKind, type VoiceState } from "./state";
 
@@ -89,14 +119,30 @@ export class VoiceClient {
   private readonly stats: StatsReporter;
   private readonly hotkeys: HotkeyActions;
   private readonly events: EventHost;
-  /** What to reconnect to. The password is kept only while connected. */
+  /** What to reconnect to. Kept while connected, reconnecting, and after giving up for "Try again". */
   private target?: { bookmark: Bookmark; password?: string };
+  /** Counts and times the attempts while reconnecting. */
+  private readonly retries: Retries;
+  /** The voice channel to go back to once reconnected, from when the connection was lost. */
+  private rejoin: { id: string; name: string } | null = null;
+  /** What the server said as it closed (`closing`), for the loss that follows; null when it said nothing. */
+  private restarting: string | null = null;
+  /** The server as it was when reconnecting gave up, named again by "Try again". */
+  private lastServer?: VoiceState["server"];
+  private readonly wentOffline = () => this.retries.setOffline(true);
+  private readonly cameOnline = () => this.retries.setOffline(false);
   /** The attempt of the `connect` call in progress, if any. */
   private connecting?: Attempt;
   /** A connect the server ended on purpose (too many devices), and why. */
   private endedConnect?: { attempt: Attempt; error: VoiceError };
   /** Stops taking up saved settings; set while connected. */
   private stopPrefs?: () => void;
+  /** The `member.list` request in flight, shared by everyone asking meanwhile. */
+  private listingMembers: Promise<KnownMember[]> | null = null;
+  /** `member.known` and `member.forgotten` that came while `member.list` was being fetched, applied over its answer. */
+  private knownChanges: ((known: KnownMember[]) => KnownMember[])[] | null = null;
+  /** Forgets a `closing` that no lost connection followed. */
+  private restartingTimer?: number;
   /** The channel whose text is on screen (`view`), or null. */
   viewing: string | null = null;
   /** Called with a short notice the shell shows as a toast. */
@@ -109,6 +155,9 @@ export class VoiceClient {
       event: (frame) => applyEvent(this.events, frame),
       lost: () => this.lost(),
     });
+    this.retries = new Retries({ attempt: () => void this.reconnect(), changed: (status) => this.showReconnect(status) });
+    window.addEventListener("offline", this.wentOffline);
+    window.addEventListener("online", this.cameOnline);
     this.log = new ServerLog(store);
     this.media = new Media({
       status: (media, detail) => this.set({ media, mediaError: media === "failed" ? detail ?? "" : "" }),
@@ -203,7 +252,17 @@ export class VoiceClient {
       typing: this.typingNotes,
       pokes: this.pokes,
       notice: (title, message) => this.onNotice(title, message),
-      end: (notice, code) => this.end(notice, code),
+      end: (kind, message, code) => this.end({ kind, message }, code),
+      closing: (message) => {
+        this.restarting = message;
+        // The server may say it is closing and then stay up: the next loss, much later, isn't a restart.
+        clearTimeout(this.restartingTimer);
+        this.restartingTimer = window.setTimeout(() => {
+          if (this.state.phase === "connected") this.restarting = null;
+        }, RESTARTING_FORGET_MS);
+      },
+      holdKnownChange: (change) => void this.knownChanges?.push(change),
+      refreshKnown: () => void this.listMembers().catch(() => undefined),
       startMedia: (channelId, token) => this.startMedia(channelId, token),
     };
   }
@@ -252,7 +311,6 @@ export class VoiceClient {
     this.set({ ...IDLE, phase: "connecting", address: { host: bookmark.host, port: bookmark.port } });
     const attempt = this.connection.begin();
     this.connecting = attempt;
-    this.connection.resetRetries();
     try {
       await this.handshake(attempt, bookmark, password, false);
     } catch (failure) {
@@ -260,7 +318,6 @@ export class VoiceClient {
       if (this.endedConnect?.attempt === attempt) {
         const ended = this.endedConnect.error;
         this.endedConnect = undefined;
-        this.set({ notice: "" });
         throw ended;
       }
       if (this.connecting !== attempt) throw failure;
@@ -302,7 +359,6 @@ export class VoiceClient {
       service: hello.voice as VoiceService,
       messageLimit: limits?.message ?? IDLE.messageLimit,
       fileLimit: limits?.file ?? IDLE.fileLimit,
-      notice: "",
       roles: (list<Role>(hello.roles) ?? []).map(safeRole),
       overrides: groupOverrides(hello.overrides),
       channelPermissions: (hello.channelPermissions as Record<string, string[]> | undefined) ?? {},
@@ -330,8 +386,10 @@ export class VoiceClient {
     const saved: Bookmark = { host: bookmark.host, port: bookmark.port, name: info.name, pin, serverId: info.serverId };
     saveBookmark(saved);
     this.target = { bookmark: saved, password };
-    this.connection.connected();
-    this.set({ phase: "connected" });
+    this.retries.stop();
+    this.rejoin = null;
+    this.restarting = null;
+    this.set({ phase: "connected", reconnect: null });
     this.stats.start();
     this.text.start();
     this.stopPrefs?.();
@@ -344,27 +402,43 @@ export class VoiceClient {
     this.report();
     this.away.watch();
     if (reconnect) this.text.reloadAll();
+    // People who came or changed during the drop: a loaded User List is fetched again.
+    if (reconnect && this.state.knownMembers) {
+      if (hasFeature(this.state, "members.list")) void this.listMembers().catch(() => undefined);
+      else this.set({ knownMembers: null });
+    }
     this.log.add("people", "link", `Connected to ${this.state.server?.name ?? "the server"}`);
     playSound("connected");
   }
 
-  /** Ends the connection for good and forgets the server. Also cancels a connect in progress. */
+  /**
+   * Ends the connection for good and forgets the server. Also cancels a
+   * connect in progress or a reconnect, and closes a "Couldn't reconnect" (or
+   * any other ended) page.
+   */
   async disconnect(): Promise<void> {
-    this.target = undefined;
+    this.forgetTarget();
     this.connecting = undefined;
     if (this.state.phase === "connected") playSound("disconnected");
     this.teardown(true);
     await this.media.leave();
-    if (this.state.phase !== "idle") this.set({ ...IDLE, notice: this.state.notice });
+    if (this.state.phase !== "idle" || this.state.ended) this.set(IDLE);
   }
 
-  /**
-   * Disconnects and lets go of everything this client holds, for when the
-   * session it belongs to ends. Disconnecting already does as much; this
-   * says so where a screen is done with the client.
-   */
+  /** Lets go of everything this client holds, for when the session it belongs to ends. */
   dispose(): Promise<void> {
+    window.removeEventListener("offline", this.wentOffline);
+    window.removeEventListener("online", this.cameOnline);
     return this.disconnect();
+  }
+
+  /** Forgets what to reconnect to, stopping any reconnecting. */
+  private forgetTarget(): void {
+    this.target = undefined;
+    this.retries.stop();
+    this.rejoin = null;
+    this.restarting = null;
+    this.lastServer = undefined;
   }
 
   /**
@@ -390,8 +464,17 @@ export class VoiceClient {
     }
   }
 
-  /** The connection dropped without anyone asking: keep trying to return. */
+  /**
+   * The connection dropped without anyone asking: keep trying to return, to
+   * the same channel. The loss is counted once, however many attempts follow.
+   */
   private lost(): void {
+    if (this.state.phase === "reconnecting") {
+      // What an attempt had opened closed before it finished: that attempt failed.
+      this.teardown(false);
+      this.attemptFailed();
+      return;
+    }
     const target = this.target;
     const channelId = this.state.channelId;
     if (this.state.phase === "connected") playSound("connection_lost");
@@ -399,43 +482,94 @@ export class VoiceClient {
     void this.media.leave();
     // Lost while connecting: the connect in progress fails and cleans up.
     if (!target) return;
-    this.set({ phase: "reconnecting", channelId: null, speaking: [], members: [] });
-    this.connection.retryLater(() => void this.reconnect(target, channelId));
+    const channel = channelId ? this.state.channels.find((item) => item.id === channelId) : undefined;
+    this.rejoin = channel ? { id: channel.id, name: channel.name } : null;
+    this.set({ channelId: null, speaking: [], members: [] });
+    this.retries.begin(!navigator.onLine);
   }
 
-  private async reconnect(target: NonNullable<VoiceClient["target"]>, channelId: string | null): Promise<void> {
+  /** The attempts as the state shows them; the phase goes with them. Stopping is followed by the state it led to. */
+  private showReconnect(status: RetryStatus | null): void {
+    if (!status) return;
+    this.set({ phase: "reconnecting", reconnect: { ...status, restarting: this.restarting, rejoin: this.rejoin?.name ?? null } });
+  }
+
+  /** One reconnect attempt, run by `retries`. */
+  private async reconnect(): Promise<void> {
+    const target = this.target;
+    if (!target) return;
+    const rejoin = this.rejoin;
     const attempt = this.connection.begin();
     try {
       await this.handshake(attempt, target.bookmark, target.password, true);
     } catch (failure) {
-      // Overtaken (disconnected, or a new connect): what overtook it owns the connection now.
+      // Overtaken (disconnected, a new connect, or the attempt's connection closed): that owns what happens next.
       if (!attempt.live || this.target !== target) return;
-      if (retryable(failure)) this.lost();
-      else this.end(givenUp(failure));
+      this.teardown(false);
+      if (retryable(failure)) this.attemptFailed();
+      else this.end(refusal(failure));
       return;
     }
-    if (channelId && this.state.service === "running") {
-      this.join(channelId).catch((failure) => {
+    if (rejoin && this.state.service === "running") {
+      this.join(rejoin.id).catch((failure) => {
         // Filled up while this person was away: say so, rather than leave them wondering.
         if (failure instanceof VoiceError && failure.code === "full") {
-          const name = this.state.channels.find((channel) => channel.id === channelId)?.name ?? "The channel";
-          this.onNotice("Not back in voice", `${name} is full, so you weren't put back in voice.`);
+          this.onNotice("Not back in voice", `${rejoin.name} is full, so you weren't put back in voice.`);
         }
       });
     }
   }
 
-  /** The server ended the connection on purpose, or reconnecting can't succeed. */
-  private end(notice: string, code = "ended"): void {
+  /** A reconnect attempt failed in a way worth trying again: the next one waits its turn, unless that was the last. */
+  private attemptFailed(): void {
+    if (!this.retries.failed()) this.end({ kind: "gave_up", message: "" });
+  }
+
+  /**
+   * The server ended the connection on purpose, or reconnecting stopped. The
+   * reason stays in `state.ended` until closed; "gave_up" keeps the target so
+   * "Try again" can start over.
+   */
+  private end(reason: Omit<Ended, "server">, code = "ended"): void {
     // A connect in progress fails with the reason rather than as cancelled; the
-    // screen that asked to connect shows it, so there's no disconnect notice too.
+    // screen that asked to connect shows it, so there's no ended page too.
     const connecting = this.connecting;
-    if (connecting) this.endedConnect = { attempt: connecting, error: new VoiceError(code, notice) };
-    this.target = undefined;
+    if (connecting) this.endedConnect = { attempt: connecting, error: new VoiceError(code, endSentence(reason)) };
+    const target = this.target;
+    const { host, port } = target?.bookmark ?? this.state.address ?? { host: "", port: 0 };
+    const server = { name: this.state.server?.name || target?.bookmark.name || host, host, port };
+    if (reason.kind === "gave_up" && target && !connecting) {
+      this.retries.stop();
+      this.restarting = null;
+      this.lastServer = this.state.server;
+    } else {
+      this.forgetTarget();
+    }
     this.connecting = undefined;
     this.teardown(true);
     void this.media.leave();
-    this.set({ ...IDLE, notice: connecting ? "" : notice });
+    this.set({ ...IDLE, ended: connecting ? null : { ...reason, server } });
+  }
+
+  /** While reconnecting: starts the waiting attempt now. Offline, it tries anyway, without counting. */
+  retryNow(): void {
+    this.retries.retryNow();
+  }
+
+  /** After reconnecting gave up: starts over from attempt 1, to the same server and channel. */
+  tryAgain(): void {
+    const target = this.target;
+    if (!target || this.state.phase !== "idle" || this.state.ended?.kind !== "gave_up") return;
+    this.set({ ended: null, address: { host: target.bookmark.host, port: target.bookmark.port }, server: this.lastServer });
+    this.retries.begin(!navigator.onLine);
+    this.retries.retryNow();
+  }
+
+  /** Closes the page saying why the connection ended. After giving up, that also forgets the server. */
+  dismissEnded(): void {
+    if (!this.state.ended) return;
+    if (this.state.phase === "idle") this.forgetTarget();
+    this.set({ ended: null });
   }
 
   // Voice
@@ -689,6 +823,11 @@ export class VoiceClient {
     return this.transfers.mediaUrl(kind, id);
   }
 
+  /** Where a category's custom icon is shown from, or null if its path is not one. Not for sharing either. */
+  categoryImageUrl(image: string): string | null {
+    return this.transfers.categoryImageUrl(image);
+  }
+
   /**
    * A blob: URL of an attachment, decrypted here. Release it when it is off
    * screen; the last few stay decrypted for a while.
@@ -832,6 +971,38 @@ export class VoiceClient {
     return this.request("member.timeout", { userId, minutes });
   }
 
+  /**
+   * Loads everyone the server has seen into `state.knownMembers` (servers with
+   * `members.list`); `member.known` events keep it current. One request at a time.
+   */
+  listMembers(): Promise<KnownMember[]> {
+    const serverId = this.state.server?.id;
+    this.listingMembers ??= (async () => {
+      this.knownChanges = [];
+      // The server answers in pages by user id, with `more` while there are others.
+      let known: KnownMember[] = [];
+      let after: number | null = null;
+      for (let page = 0; page < MEMBER_PAGES_MAX; page += 1) {
+        const reply: { members: unknown; more?: unknown } = await this.request("member.list", after === null ? {} : { after });
+        const members = (list<unknown>(reply.members) ?? []).map(cleanKnownMember).filter((item): item is KnownMember => item !== null);
+        known.push(...members);
+        const last = members.at(-1)?.userId;
+        // A page that doesn't move on would ask for the same one forever.
+        if (reply.more !== true || last === undefined || (after !== null && last <= after)) break;
+        after = last;
+      }
+      // Changes that came meanwhile may be newer than the pages they were in.
+      known = this.knownChanges.reduce((list, change) => change(list), known);
+      // Another server's answer, after a disconnect and a new connect, is dropped.
+      if (this.state.phase !== "idle" && this.state.server?.id === serverId) this.set({ knownMembers: known });
+      return known;
+    })().finally(() => {
+      this.listingMembers = null;
+      this.knownChanges = null;
+    });
+    return this.listingMembers;
+  }
+
   /** Loads the ban list into `state.bans`; the `bans` event keeps it current. */
   async loadBans(): Promise<Ban[]> {
     const { bans } = await this.request<{ bans: Ban[] }>("bans.list");
@@ -862,9 +1033,5 @@ export class VoiceClient {
   /** This person has seen that someone's keys changed. */
   acknowledgeKeys(userId: number): void {
     if (this.state.keysChanged.includes(userId)) this.set({ keysChanged: this.state.keysChanged.filter((id) => id !== userId) });
-  }
-
-  dismissNotice(): void {
-    this.set({ notice: "" });
   }
 }

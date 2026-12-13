@@ -71,6 +71,33 @@ export function reorderedIds(channels: Channel[], categories: Category[], moving
   return group(ids).every((id, index) => id === was[index]) ? null : ids;
 }
 
+/** A channel's block on screen while dragging: its edges, and the middle of its own row (not of the people under it). */
+interface DropRow {
+  id: string;
+  top: number;
+  middle: number;
+  bottom: number;
+}
+
+/** How far past the first or last row of its group, in pixels, a dragged channel still lands there. */
+const DROP_REACH_PX = 18;
+
+/**
+ * Where a channel dragged to height `y` lands among the rows of its group (in
+ * screen order): above the first row whose middle is below the pointer, else
+ * after the last. Gaps between rows and the heading just above count, so the
+ * first and last places are as easy to reach as the rest; further away, null.
+ */
+export function dropSlot(rows: DropRow[], y: number): { id: string; edge: "before" | "after" } | null {
+  const last = rows[rows.length - 1];
+  if (!last || y < rows[0].top - DROP_REACH_PX || y > last.bottom + DROP_REACH_PX) return null;
+  const index = rows.findIndex((row) => y < row.middle);
+  if (index === -1) return { id: last.id, edge: "after" };
+  // Over the lower part of a block the line goes under it: the same place as above the next.
+  const above = rows[index - 1];
+  return above && y <= above.bottom ? { id: above.id, edge: "after" } : { id: rows[index].id, edge: "before" };
+}
+
 /** The full id list after moving a channel one place up (-1) or down (1) within its group; null at the group's end. */
 export function nudgedIds(channels: Channel[], categories: Category[], channelId: string, by: -1 | 1): string[] | null {
   const channel = channels.find((item) => item.id === channelId);

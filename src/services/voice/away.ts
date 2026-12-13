@@ -119,8 +119,10 @@ export class Typing {
     this.typedAt = 0;
   }
 
+  /** Someone else is typing. This person's own account, typing on another device, is not shown. */
   someone(channelId: string, userId: number): void {
-    const { typing } = this.store.state;
+    const { typing, me } = this.store.state;
+    if (userId === me?.id) return;
     const channel = { ...typing[channelId], [userId]: performance.now() + TYPING_SHOWN_MS };
     this.store.set({ typing: { ...typing, [channelId]: channel } });
     window.clearTimeout(this.timer);

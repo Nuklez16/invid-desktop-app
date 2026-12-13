@@ -19,7 +19,7 @@ export interface ServerInfo {
 }
 
 /** Optional server abilities, named in `features` of `/api/info` and `hello`. */
-export type Feature = "categories" | "channel.description" | "channel.limit";
+export type Feature = "categories" | "channel.description" | "channel.limit" | "members.list" | "category.image";
 
 /** The icons a category can carry: Material Symbols names the server accepts. */
 export const CATEGORY_ICONS = [
@@ -34,6 +34,8 @@ export interface Category {
   /** One of CATEGORY_ICONS. */
   icon: string;
   position: number;
+  /** A custom icon set in the server's panel, shown instead of `icon`: a path on the server (`/api/category-icons/…?v=…`). Absent on servers without `category.image`. */
+  image?: string | null;
 }
 
 /** The longest channel description and the highest user limit the server takes. */
@@ -113,6 +115,21 @@ export interface Member {
   /** How many of their devices are connected. */
   devices?: number;
   /** When their time-out ends (ms), or null. */
+  timeoutUntil?: number | null;
+}
+
+/**
+ * Someone the server has seen, connected or not (`member.list`, `member.known`).
+ * Whether they are online comes from `members`, not from here.
+ */
+export interface KnownMember {
+  userId: number;
+  name: string;
+  /** Role ids held; Admin is among them. */
+  roleIds: string[];
+  /** When they were last connected (ms), or null. */
+  lastSeen: number | null;
+  /** When their time-out ends (ms), when the app knows: carried from the live member who left. */
   timeoutUntil?: number | null;
 }
 

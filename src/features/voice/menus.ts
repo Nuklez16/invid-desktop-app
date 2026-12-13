@@ -106,7 +106,11 @@ export function channelMenu({ voice, state, join, setAsk, setConfirm }: MenuCont
   ]);
 }
 
-export function memberMenu(context: MenuContext, event: MouseEvent, member: Member) {
+/**
+ * A person's menu. `offline` is someone known but not connected (the User
+ * List): only what the server does for people who aren't there.
+ */
+export function memberMenu(context: MenuContext, event: MouseEvent, member: Member, offline = false) {
   const { voice, state, setAsk } = context;
   const me = state.me;
   const self = member.id === me?.id;
@@ -117,13 +121,13 @@ export function memberMenu(context: MenuContext, event: MouseEvent, member: Memb
   const reason = (title: string, action: string, run: (value: string) => Promise<unknown>) =>
     setAsk({ kind: "text", title, label: "Reason (optional)", action, optional: true, maxLength: 200, run });
   openMenu(event, [
-    { icon: "info", label: "Client info", run: () => setAsk({ kind: "info", member }) },
+    !offline && { icon: "info", label: "Client info", run: () => setAsk({ kind: "info", member }) },
     { icon: "person", label: "View profile", run: () => openSite(profilePath(member.id)) },
     !self && (loadVoicePrefs().mutedUsers.includes(member.id)
       ? { icon: "volume_up", label: "Unmute for me", run: () => hear(member.id, false) }
       : { icon: "volume_off", label: "Mute for me", run: () => hear(member.id, true) }),
     !self && { icon: "tune", label: "Volume", run: () => setAsk({ kind: "volume", member }) },
-    !self && voice.can("member.poke") && {
+    !self && !offline && voice.can("member.poke") && {
       icon: "notifications_active",
       label: "Poke…",
       run: () => setAsk({
@@ -138,13 +142,13 @@ export function memberMenu(context: MenuContext, event: MouseEvent, member: Memb
       ? { icon: "schedule", label: "Come back", run: () => voice.setAway(false) }
       : { icon: "schedule", label: "Set away", run: () => setAsk({ kind: "text", title: "Set away", label: "Away message (optional)", action: "Go away", optional: true, maxLength: 80, run: async (message) => voice.setAway(true, message) }) }),
     "rule",
-    !self && over && voice.can("member.move") && Boolean(state.channelId) && member.channelId !== state.channelId && {
+    !self && !offline && over && voice.can("member.move") && Boolean(state.channelId) && member.channelId !== state.channelId && {
       icon: "swap_horiz", label: "Move to my channel", run: () => act("Couldn't move them", voice.move(member.id, state.channelId)),
     },
     !self && over && voice.can("member.move") && Boolean(member.channelId) && {
       icon: "logout", label: "Remove from channel", run: () => act("Couldn't move them", voice.move(member.id, null)),
     },
-    (over || (self && isAdmin(state))) && voice.can("member.mute") && {
+    !offline && (over || (self && isAdmin(state))) && voice.can("member.mute") && {
       icon: "mic",
       label: member.serverMuted ? "Remove server mute" : "Server mute",
       run: () => act("Couldn't change the mute", voice.serverMute(member.id, !member.serverMuted)),
@@ -156,7 +160,7 @@ export function memberMenu(context: MenuContext, event: MouseEvent, member: Memb
     },
     roleManager && { icon: "shield", label: "Roles…", run: () => setAsk({ kind: "memberRoles", member }) },
     "rule",
-    !self && over && voice.can("member.kick") && {
+    !self && !offline && over && voice.can("member.kick") && {
       icon: "person_remove", label: "Kick", danger: true, run: () => reason(`Kick ${member.username}`, "Kick", (value) => voice.kick(member.id, value)),
     },
     !self && over && voice.can("member.ban") && {

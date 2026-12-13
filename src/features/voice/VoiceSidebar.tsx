@@ -8,6 +8,7 @@ import { isChannelMuted } from "../../services/voice/notifications";
 import { memberColour, outranks, rolesOf, untilLabel } from "../../services/voice/permissions";
 import type { Channel, Member, Role } from "../../services/voice/types";
 import { Signal } from "./Chat";
+import { connectionView } from "./ConnectionPane";
 import { CHANNEL_ATTR, useChannelDrag } from "./useChannelDrag";
 import type { VoiceUi } from "./useVoiceUi";
 import { DROP_ATTR, HeldMember, useMemberDrag, type MemberDrag } from "./useMemberDrag";
@@ -15,7 +16,7 @@ import { act, sameAddress, serverInitials, serverName } from "./util";
 
 /** Voice mode's sidebar: the server on screen, a switcher for saved servers, and its channels and people. */
 export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
-  const { voice, state, viewed, here, shown } = ui;
+  const { voice, state, viewed, here, ended, shown } = ui;
   const [switcher, setSwitcher] = useState(false);
   const head = useRef<HTMLElement>(null);
   const switchButton = useRef<HTMLButtonElement>(null);
@@ -23,21 +24,18 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
   const connected = here && state.phase === "connected" && Boolean(state.me);
   const name = here ? serverLabel(state) : viewed ? serverName(viewed) : "Voice servers";
   const address = viewed ? addressOf(viewed) : "";
+  // Connecting, reconnecting or ended: the connection pane's state, in brief.
+  // On the live server it is never null unless connected, so `here` needs no case of its own below.
+  const brief = !connected && (here || ended) ? connectionView(state, ended, name, address) : null;
   const sub = !viewed ? "No saved servers yet"
     : connected ? `${state.members.length} online${state.service !== "running" ? " · voice is offline" : ""}`
-      : here ? `${state.phase === "reconnecting" ? "Reconnecting…" : "Connecting…"} · ${address}`
+      : brief ? brief.sub
         : `Saved server · ${address}`;
   const pick = (action: () => void) => () => {
     setSwitcher(false);
     action();
   };
   const isLive = (server: Bookmark) => state.phase !== "idle" && sameAddress(server, state.address);
-  const remove = (server: Bookmark) => ui.setConfirm({
-    title: "Remove saved server",
-    body: `Remove ${serverName(server)} (${addressOf(server)}) from your saved servers?${isLive(server) ? " You're connected to it now, so you'll be disconnected first." : ""} You can add it again any time with Connect to a server.`,
-    label: "Remove",
-    run: () => ui.forget(server),
-  });
   // The switcher's "Manage this server" items, for the server on screen while connected to it.
   const me = state.me;
   const manageServer = connected ? [
@@ -214,9 +212,12 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
           <span class="vserver__text">
             <span class="vserver__name">
               {connected && <span class="vserver__dot" role="img" aria-label="Connected" title="Connected" />}
+              {brief?.dot && (
+                <span class={`vserver__dot vserver__dot--${brief.tone}${brief.tone === "danger" ? "" : " is-pulsing"}`} role="img" aria-label={brief.dot} title={brief.dot} />
+              )}
               <strong>{name}</strong>
             </span>
-            <small>{sub}</small>
+            <small class={brief?.tone === "danger" && ended?.kind === "gave_up" ? "vserver__sub--danger" : undefined}>{sub}</small>
           </span>
           <Icon name="unfold_more" size={20} class="vserver__unfold" />
         </button>
@@ -228,7 +229,7 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
                 <button type="button" role="menuitem" class="vswitcher__server" onClick={pick(() => ui.view(server))}>
                   <span class="vtile vtile--sm">{serverInitials(serverName(server))}</span>
                   <span class="vswitcher__text"><strong>{serverName(server)}</strong><small>{addressOf(server)}</small></span>
-                  {isLive(server) && <span class="vswitcher__live">{state.phase === "connected" ? "Connected" : "Connecting"}</span>}
+                  {isLive(server) && <span class={`vswitcher__live${state.phase === "connected" ? "" : " is-waiting"}`}>{state.phase === "connected" ? "Connected" : state.phase === "reconnecting" ? "Reconnecting" : "Connecting"}</span>}
                   {sameAddress(server, viewed) && <Icon name="check" size={16} class="vswitcher__check" />}
                 </button>
                 {ui.saved.length > 1 && (
@@ -241,7 +242,7 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
                     onClick={pick(() => {
                       // This button unmounts with the switcher; park focus on the switcher so the dialog hands it back there.
                       switchButton.current?.focus();
-                      remove(server);
+                      ui.askRemove(server);
                     })}
                   >
                     <Icon name="bookmark_remove" size={18} />
@@ -301,7 +302,7 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
                     onClick={() => fold(category.id)}
                     onContextMenu={manage ? (event) => ui.categoryMenu(event, category) : undefined}
                   >
-                    <Icon name={categoryIcon(category.icon)} size={16} />
+                    <CategoryGlyph image={category.image ? voice.categoryImageUrl(category.image) : null} icon={category.icon} />
                     <span class="vcategory__name">{category.name}</span>
                     <Icon name={open ? "expand_more" : "chevron_right"} size={16} />
                   </button>
@@ -339,14 +340,26 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
           )}
           {drag.held && <HeldMember held={drag.held} />}
         </nav>
+      ) : brief ? (
+        <div class="vchannels vchannels--empty">
+          <span class={`overline vchannels__state vchannels__state--${brief.tone}`}>{brief.label}</span>
+          <span>{brief.text}</span>
+        </div>
       ) : (
         <div class="vchannels vchannels--empty">
-          <span class="overline">{here ? (state.phase === "reconnecting" ? "Reconnecting" : "Connecting") : "Not connected"}</span>
+          <span class="overline">Not connected</span>
           <span>Channels and people show once you connect.</span>
         </div>
       )}
     </>
   );
+}
+
+/** A category's custom icon from the server's panel, or its Material Symbol when it has none or the image won't load. */
+function CategoryGlyph({ image, icon }: { image: string | null; icon: string }) {
+  const [failed, setFailed] = useState<string | null>(null);
+  if (!image || failed === image) return <Icon name={categoryIcon(icon)} size={16} />;
+  return <img class="vcategory__image" src={image} alt="" draggable={false} onError={() => setFailed(image)} />;
 }
 
 function MemberRow({ member, self, movable, drag, held, speaking, quality, keysChanged, colour, onMenu }: {

@@ -22,8 +22,8 @@ const MARK_EVERY_MS = 1_500;
 const unopened = (plain?: OpenedText) => plain?.status === "waiting" || (plain?.status === "failed" && plain.reason === "unshared");
 const waiting = (plain?: OpenedText) => plain?.status === "waiting";
 
-/** The refusals that say when to try again. */
-const WAIT_CODES = new Set(["slow_mode", "slow_down", "timed_out"]);
+/** The refusals that say when to try again (protocol.md, Slow mode and anti-spam). */
+export const WAIT_CODES: ReadonlySet<string> = new Set(["slow_mode", "slow_down", "timed_out"]);
 
 export interface TextHost {
   readonly store: StateStore;

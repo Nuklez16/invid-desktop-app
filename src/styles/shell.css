@@ -473,3 +473,11 @@
 .tool__dot--waiting {
   background: var(--ui-warn);
 }
+
+.tool__dot--offline {
+  background: var(--ui-text-3);
+}
+
+.tool__dot--danger {
+  background: var(--ui-danger-text);
+}

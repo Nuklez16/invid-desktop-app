@@ -9,7 +9,7 @@ import { Login } from "../features/auth/Login";
 import { Messages } from "../features/messages/Messages";
 import { Session, type SignedIn } from "../services/api/auth";
 import { goOffline, unreadSummary, type UnreadSummary } from "../services/api/social";
-import { useVoice, VoiceClient } from "../services/voice/client";
+import { endSentence, VoiceClient } from "../services/voice/client";
 import { watchVoiceNotifications } from "../services/voice/notifier";
 import { PokePopup } from "../features/voice/PokePopup";
 import { requestVoiceJump } from "../features/voice/useVoiceUi";
@@ -120,11 +120,12 @@ function Workspace({ session, onSignedOut }: { session: Session; onSignedOut: ()
   // The voice server connection belongs to the signed-in session and outlives
   // whichever screen is showing.
   const voice = useMemo(() => new VoiceClient(session), [session]);
-  const voiceNotice = useVoice(voice).notice;
   const [voiceOpen, setVoiceOpen] = useState(0);
   const [mode, setMode] = useState<"messages" | "voice">("messages");
   const prefsRef = useRef(prefs);
   prefsRef.current = prefs;
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
   const seen = useRef<number | null>(null);
   useEffect(() => onPrefsChanged(setPrefs), []);
   const refresh = useRef<() => void>(() => undefined);
@@ -160,19 +161,25 @@ function Workspace({ session, onSignedOut }: { session: Session; onSignedOut: ()
     };
   }, [voice]);
 
+  // A connection that ends for good (kicked, banned, given up…) while Voice
+  // mode is out of sight is said in a toast too; the server's page keeps it.
+  // Watched here rather than through useVoice, so the workspace doesn't
+  // re-render on every voice change.
+  useEffect(() => {
+    let was = voice.state.ended;
+    return voice.subscribe(() => {
+      const ended = voice.state.ended;
+      if (ended && !was && modeRef.current !== "voice") toast(ended.server.name || "Voice server", endSentence(ended), true);
+      was = ended;
+    });
+  }, [voice]);
+
   // Voice-server notifications: their own settings, sound and click-through,
   // apart from Invid.au's (never the unread summary, bell or taskbar badge).
   useEffect(() => watchVoiceNotifications(voice, (channelId, messageId) => {
     requestVoiceJump(channelId, messageId);
     setVoiceOpen((count) => count + 1);
   }), [voice]);
-
-  // Being kicked, banned or replaced ends the connection with a reason.
-  useEffect(() => {
-    if (!voiceNotice) return;
-    toast("Disconnected from the voice server", voiceNotice, true);
-    voice.dismissNotice();
-  }, [voiceNotice]);
 
   // Quit drops the person offline straight away. A crash or a sleeping
   // computer leaves the platform to notice the heartbeats have stopped.

@@ -1,11 +1,12 @@
 import { ConfirmDialog } from "../../components/confirm";
-import { EmptyState, Icon, Spinner } from "../../components/ui";
+import { EmptyState, Icon } from "../../components/ui";
 import { addressOf } from "../../services/voice/bookmarks";
 import { serverLabel } from "../../services/voice/client";
 import { BansDialog } from "./BansDialog";
 import { ChannelPane } from "./ChannelPane";
 import { ChannelPermissionsDialog } from "./ChannelPermissions";
 import { ClientInfoDialog } from "./ClientInfo";
+import { ConnectionPane } from "./ConnectionPane";
 import { ConnectDialog } from "./Connections";
 import { ChannelDialog, TextDialog, VolumeDialog } from "./dialogs";
 import { FilesDialog } from "./FilesDialog";
@@ -13,7 +14,7 @@ import { MemberRolesDialog, RolesDialog } from "./RolesDialog";
 import type { VoiceUi } from "./useVoiceUi";
 import { serverInitials, serverName } from "./util";
 
-/** Voice mode's main area: the selected channel's text, or a way to connect. */
+/** Voice mode's main area: the selected channel's text, a way to connect, or how the connection is going. */
 export function VoiceMain({ ui }: { ui: VoiceUi }) {
   const { voice, state, viewed, here, shown } = ui;
   const connected = here && state.phase === "connected" && Boolean(state.me);
@@ -27,6 +28,8 @@ export function VoiceMain({ ui }: { ui: VoiceUi }) {
         <button type="button" class="button button--primary" onClick={() => ui.connect()}><Icon name="add" size={18} />Connect to a server</button>
       </section>
     );
+  } else if (ui.ended || (here && !connected)) {
+    body = <ConnectionPane ui={ui} />;
   } else if (!here) {
     body = (
       <section class="thread thread--empty" aria-label={serverName(viewed)}>
@@ -36,13 +39,6 @@ export function VoiceMain({ ui }: { ui: VoiceUi }) {
           {elsewhere && <p>You can be on one server at a time. Connecting here leaves <strong>{serverLabel(state)}</strong>.</p>}
           <button type="button" class="button button--primary button--block" onClick={() => ui.connect(viewed)}><Icon name="link" size={18} />Connect</button>
         </div>
-      </section>
-    );
-  } else if (!connected) {
-    body = (
-      <section class="thread thread--empty">
-        <Spinner label={state.phase === "reconnecting" ? `Reconnecting to ${serverLabel(state)}` : `Connecting to ${serverLabel(state)}`} />
-        <button type="button" class="button button--ghost" onClick={() => void voice.disconnect()}>Cancel</button>
       </section>
     );
   } else {
@@ -58,6 +54,7 @@ export function VoiceMain({ ui }: { ui: VoiceUi }) {
             onDraft={(text) => ui.drafts.set(shown.id, text)}
             onJoin={() => ui.join(shown)}
             onConfirm={ui.setConfirm}
+            onMemberMenu={ui.memberMenu}
           />
         ) : (
           <div class="voice__main"><EmptyState icon="volume_up" title="No channels yet" sub="An admin can create the first one." /></div>
@@ -92,7 +89,7 @@ export function VoiceMain({ ui }: { ui: VoiceUi }) {
       {ui.ask?.kind === "bans" && <BansDialog voice={voice} state={state} onConfirm={ui.setConfirm} onClose={close} />}
       {ui.confirm && <ConfirmDialog confirm={ui.confirm} onClose={() => ui.setConfirm(null)} />}
       {ui.connecting && (
-        <ConnectDialog voice={voice} bookmark={ui.connecting.bookmark} onClose={ui.closeConnect} onConnected={ui.closeConnect} />
+        <ConnectDialog voice={voice} bookmark={ui.connecting.bookmark} auth={ui.connecting.auth} onClose={ui.closeConnect} onConnected={ui.closeConnect} />
       )}
     </>
   );

@@ -10,6 +10,7 @@ import {
   ADMIN_ROLE, canGrant, canTouchRole, CHANNEL_GROUPS, EVERYONE_ROLE, has, isAdmin, SERVER_GROUPS,
 } from "../../services/voice/permissions";
 import type { Member, Role } from "../../services/voice/types";
+import { knownAsMember } from "../../services/voice/userList";
 import { act } from "./util";
 
 /** Colours offered as swatches; any other can be picked with the colour field. */
@@ -269,7 +270,9 @@ export function MemberRolesDialog({ voice, state, member: initial, onClose }: {
   onClose: () => void;
 }) {
   // The list follows the server: someone else may change their roles meanwhile.
-  const member = state.members.find((item) => item.id === initial.id) ?? initial;
+  // Someone offline (from the User List) follows the known list instead.
+  const known = state.knownMembers?.find((item) => item.userId === initial.id);
+  const member = state.members.find((item) => item.id === initial.id) ?? (known ? knownAsMember(known) : initial);
   const held = new Set(member.roles ?? []);
   if (member.admin) held.add(ADMIN_ROLE);
   const roles = [...state.roles].filter((role) => role.id !== EVERYONE_ROLE).sort((a, b) => b.position - a.position);

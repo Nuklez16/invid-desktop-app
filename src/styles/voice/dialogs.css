@@ -1,12 +1,12 @@
 /* Client info, a channel's files, roles, and the channel and category dialog. */
 
-/* Client info */
-.vinfo {
+/* Client info. Scoped to its list: Channel info's panel shares the block name. */
+dl.vinfo {
   display: grid;
   margin: 0;
 }
 
-.vinfo > div {
+dl.vinfo > div {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
@@ -15,17 +15,17 @@
   border-bottom: 1px solid var(--ui-border);
 }
 
-.vinfo > div:last-child {
+dl.vinfo > div:last-child {
   border-bottom: 0;
 }
 
-.vinfo dt {
+dl.vinfo dt {
   flex: none;
   color: var(--ui-text-3);
   font-size: 13px;
 }
 
-.vinfo dd {
+dl.vinfo dd {
   margin: 0;
   color: var(--ui-text);
   font-variant-numeric: tabular-nums;

@@ -46,4 +46,10 @@ export function relativeTime(iso: string): string {
   return dayLabel(iso) === "Yesterday" ? "Yesterday" : monthDay.format(new Date(iso));
 }
 
+/** `relativeTime` inside a sentence ("last just now", "last yesterday"); a date stays as it is. */
+export function relativeTimeInline(iso: string): string {
+  const when = relativeTime(iso);
+  return when === "Just now" || when === "Yesterday" ? when.toLowerCase() : when;
+}
+
 export const sameDay = (a: string, b: string) => startOfDay(new Date(a)) === startOfDay(new Date(b));

@@ -43,6 +43,17 @@ export class Transfers {
     return `${tunnel?.http ?? ""}/api/${kind}/${encodeURIComponent(id)}?token=${encodeURIComponent(token)}`;
   }
 
+  /**
+   * Where a category's custom icon (its `image` path) is shown from, carrying
+   * the session like an emoji; null for a path that is not one, so a hostile
+   * server can't point the session at another host.
+   */
+  categoryImageUrl(image: string): string | null {
+    if (!/^\/api\/category-icons\/[\w-]+(\?v=\d+)?$/.test(image)) return null;
+    const { tunnel, token } = this.host.connection;
+    return `${tunnel?.http ?? ""}${image}${image.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}`;
+  }
+
   /** Fetches something from the server with the session in a header, not the address. */
   private async download(path: string): Promise<Uint8Array<ArrayBuffer>> {
     const { tunnel, token } = this.host.connection;
@@ -57,7 +68,25 @@ export class Transfers {
       const data = await response.json().catch(() => undefined);
       throw new VoiceError(data?.error ?? "server_error", data?.message ?? `The server returned an error (${response.status}).`);
     }
-    return new Uint8Array(await response.arrayBuffer());
+    // Read in chunks, each telling the connection the server is there, so a long download sets off no probe.
+    const reader = response.body?.getReader();
+    if (!reader) return new Uint8Array(await response.arrayBuffer());
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      this.host.connection.heard();
+      chunks.push(value);
+      size += value.length;
+    }
+    const bytes = new Uint8Array(size);
+    let at = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, at);
+      at += chunk.length;
+    }
+    return bytes;
   }
 
   /** Sends bytes to the server with upload progress. */
@@ -74,7 +103,11 @@ export class Transfers {
       upload.setRequestHeader("Authorization", `Bearer ${token}`);
       upload.setRequestHeader("Content-Type", "application/octet-stream");
       for (const [name, value] of Object.entries(headers)) upload.setRequestHeader(name, value);
-      upload.upload.onprogress = (event) => onProgress(event.lengthComputable ? event.loaded / event.total : 0);
+      upload.upload.onprogress = (event) => {
+        // Bytes moving show the server is there, so no probe is sent meanwhile.
+        this.host.connection.heard();
+        onProgress(event.lengthComputable ? event.loaded / event.total : 0);
+      };
       upload.onload = () => {
         done();
         const reply = upload.response as (T & { ok?: boolean; error?: string; message?: string }) | null;

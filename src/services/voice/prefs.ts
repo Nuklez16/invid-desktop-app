@@ -53,6 +53,8 @@ export interface VoicePrefs {
   awayMessage: string;
   /** Whether the server log panel is open beside the chat. */
   showLog: boolean;
+  /** Whether the User List is open beside the chat. */
+  showUsers: boolean;
   /** Kinds of server log entry hidden by its filters. */
   logHidden: string[];
   /** The server log's feed is muted: nothing new is added and nothing is counted. */
@@ -90,6 +92,7 @@ export const DEFAULT_VOICE_PREFS: VoicePrefs = {
   awayMutes: false,
   awayMessage: "",
   showLog: false,
+  showUsers: false,
   logHidden: [],
   logMuted: false,
   shareHeight: DEFAULT_SHARE_SETTINGS.height,

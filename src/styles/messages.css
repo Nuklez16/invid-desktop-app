@@ -595,11 +595,15 @@
 }
 
 .message__time {
+  display: flex;
   flex: 0 0 36px;
+  justify-content: flex-end;
+  /* The time is wider than the avatar it stands in for; without this it would
+     widen the column and push the text off the first line's edge. */
+  min-width: 0;
   padding-top: 4px;
   color: var(--ui-text-3);
   font-size: 10px;
-  text-align: right;
   white-space: nowrap;
   opacity: 0;
 }
@@ -811,28 +815,28 @@ button.attachment:hover {
 /* Composer */
 .composer {
   flex: none;
-  padding: 8px 16px 12px;
+  padding: 0 16px 16px;
 }
 
+/* The box matches the voice text channel's (.chat__box in voice/chat.css). */
 .composer__box {
-  padding: 8px 2px;
+  overflow: hidden;
   border: 1px solid var(--ui-control-border);
   border-radius: var(--ui-radius-panel);
   background: var(--ui-sunken);
 }
 
 .composer__box:focus-within {
-  border-color: var(--ui-control-hover);
+  border-color: var(--ui-accent);
+  box-shadow: var(--ui-focus-ring);
 }
 
 .composer__banner {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin: -8px -2px 4px;
   padding: 8px 12px;
   border-bottom: 1px solid var(--ui-border);
-  border-radius: 6px 6px 0 0;
   background: var(--ui-raised);
   color: var(--ui-text-3);
   font-size: 12px;
@@ -918,22 +922,23 @@ button.attachment:hover {
 .composer__row {
   display: flex;
   align-items: flex-end;
-  gap: 2px;
-  padding: 4px;
+  gap: 4px;
+  padding: 4px 4px 4px 12px;
 }
 
 .composer textarea {
   display: block;
   flex: 1;
   min-width: 0;
-  min-height: 30px;
-  max-height: 150px;
-  padding: 5px 6px;
+  min-height: 36px;
+  max-height: 160px;
+  padding: 8px 0;
   border: 0;
   outline: none;
   resize: none;
   background: transparent;
-  line-height: 1.5;
+  line-height: 1.4;
+  field-sizing: content;
   user-select: text;
 }
 
@@ -955,12 +960,6 @@ button.attachment:hover {
 
 .composer__emojis button:hover {
   background: var(--ui-raised);
-}
-
-.composer__hint {
-  margin-top: 8px;
-  color: var(--ui-text-3);
-  font-size: 12px;
 }
 
 .composer__blocked {

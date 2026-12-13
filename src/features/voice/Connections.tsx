@@ -4,6 +4,7 @@ import { Dialog, errorMessage } from "../../components/ui";
 import { addressOf, findBookmark, parseAddress, type Bookmark } from "../../services/voice/bookmarks";
 import type { VoiceClient } from "../../services/voice/client";
 import { PasswordNeeded, TrustNeeded } from "../../services/voice/types";
+import type { ConnectAuth } from "./useVoiceUi";
 
 /** Voice needs WebRTC, which the Windows WebView has and Linux's does not. */
 export const voiceSupported = typeof RTCPeerConnection === "function" && Boolean(navigator.mediaDevices);
@@ -12,15 +13,18 @@ export const voiceSupported = typeof RTCPeerConnection === "function" && Boolean
  * Connects to a server by address. A self-signed server is shown by its
  * certificate fingerprint for the person to accept, once; a server whose
  * certificate changed since then is not connected to without saying so.
+ * A saved server can start with a new certificate already trusted, or a
+ * password, both from its connection pane.
  */
-export function ConnectDialog({ voice, bookmark, onClose, onConnected }: {
+export function ConnectDialog({ voice, bookmark, auth, onClose, onConnected }: {
   voice: VoiceClient;
   bookmark?: Bookmark;
+  auth?: ConnectAuth;
   onClose: () => void;
   onConnected: () => void;
 }) {
   const [address, setAddress] = useState(bookmark ? addressOf(bookmark) : "");
-  const [password, setPassword] = useState("");
+  const [password, setPassword] = useState(auth?.password ?? "");
   const [needsPassword, setNeedsPassword] = useState(false);
   const [trust, setTrust] = useState<TrustNeeded | null>(null);
   const [error, setError] = useState("");
@@ -70,7 +74,7 @@ export function ConnectDialog({ voice, bookmark, onClose, onConnected }: {
 
   // A saved server connects straight away.
   useEffect(() => {
-    if (bookmark) void connect();
+    if (bookmark) void connect(auth?.pin);
   }, []);
 
   if (trust) {
@@ -83,7 +87,7 @@ export function ConnectDialog({ voice, bookmark, onClose, onConnected }: {
           <>
             <button type="button" class="button button--ghost" onClick={onClose}>Cancel</button>
             <button type="button" class="button button--primary" disabled={busy} onClick={() => void connect(trust.fingerprint)}>
-              {trust.changed ? "Trust the new identity" : "Trust and connect"}
+              Trust and connect
             </button>
           </>
         )}

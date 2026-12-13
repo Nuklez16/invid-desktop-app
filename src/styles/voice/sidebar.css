@@ -96,6 +96,27 @@
   background: var(--ui-online);
 }
 
+/* Not connected yet or any more: the connection pane's tone, pulsing while it tries. */
+.vserver__dot--warn {
+  background: var(--ui-warn);
+}
+
+.vserver__dot--idle {
+  background: var(--ui-text-3);
+}
+
+.vserver__dot--danger {
+  background: var(--ui-danger-text);
+}
+
+.vserver__dot.is-pulsing {
+  animation: vstate-pulse 1.2s ease-in-out infinite; /* keyframes in connection.css */
+}
+
+.vserver__text .vserver__sub--danger {
+  color: var(--ui-danger-text);
+}
+
 .vserver__unfold {
   flex: none;
   color: var(--ui-text-3);
@@ -199,6 +220,10 @@
   font-weight: 600;
 }
 
+.vswitcher__live.is-waiting {
+  color: var(--ui-warn);
+}
+
 .vswitcher__check {
   flex: none;
   color: var(--ui-accent);
@@ -264,6 +289,14 @@
   color: var(--ui-text);
 }
 
+.vcategory__image {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 2px;
+  object-fit: contain;
+}
+
 .vcategory__name {
   flex: 1;
   min-width: 0;
@@ -284,6 +317,14 @@
   padding: 24px 20px;
   color: var(--ui-text-3);
   font-size: 13px;
+}
+
+.vchannels__state--warn {
+  color: var(--ui-warn);
+}
+
+.vchannels__state--danger {
+  color: var(--ui-danger-text);
 }
 
 .count--square {
@@ -370,10 +411,13 @@
   padding: 0 10px;
 }
 
+/* The speaking ring fills a person's 32px row top to bottom, so rows keep a
+   4px gap all the time (from the channel row too): rings never touch, and
+   nothing moves when someone talks. */
 .channel__members {
   display: grid;
-  gap: 1px;
-  margin: 2px 0 6px;
+  gap: 4px;
+  margin: 4px 0 6px;
   padding: 0 0 0 22px;
   list-style: none;
 }
@@ -489,18 +533,36 @@
   user-select: none;
 }
 
-/* A channel being dragged to a new place: it dims, and a line above or below
-   the channel under the pointer shows where it lands. */
+/* A channel being dragged to a new place: it dims, and a line in the gap above
+   or below a channel shows where it lands. The line is drawn over the rows, as
+   a hovered or selected row's background would hide one drawn on the block. */
 .channel.is-dragged {
   opacity: 0.45;
 }
 
-.channel.is-before {
-  box-shadow: inset 0 2px 0 var(--ui-accent);
+.channel.is-before,
+.channel.is-after {
+  position: relative;
 }
 
-.channel.is-after {
-  box-shadow: inset 0 -2px 0 var(--ui-accent);
+.channel.is-before::after,
+.channel.is-after::after {
+  position: absolute;
+  right: 0;
+  left: 0;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--ui-accent);
+  content: "";
+  pointer-events: none;
+}
+
+.channel.is-before::after {
+  top: -3px;
+}
+
+.channel.is-after::after {
+  bottom: -3px;
 }
 
 .vheld {
@@ -526,6 +588,10 @@
 @media (prefers-reduced-motion: reduce) {
   .vmember .avatar__face {
     transition: none;
+  }
+
+  .vserver__dot.is-pulsing {
+    animation: none;
   }
 }
 

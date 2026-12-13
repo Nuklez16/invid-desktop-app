@@ -4,6 +4,7 @@ import { toast, toastError } from "../../components/toast";
 import { Icon, IconButton, useDismiss } from "../../components/ui";
 import type { VoiceClient, VoiceState } from "../../services/voice/client";
 import { extractMentions, mentionLimitError, needsMentionEveryone } from "../../services/voice/mentions";
+import { WAIT_CODES } from "../../services/voice/text";
 import { VoiceError, type TextMessage } from "../../services/voice/types";
 import { EmojiPicker, emojiMatches, nameColor, PendingTray, TypingLine, type Pending } from "./Chat";
 import { useMentionPicker, useMentionSources } from "./MentionPicker";
@@ -77,9 +78,6 @@ export function useAttachments(voice: VoiceClient, channelId: string): Attachmen
   return { pending, uploading: pending.some((item) => !item.attachment), attach, remove, clear };
 }
 
-/** The refusals that say when to try again (protocol.md, Slow mode and anti-spam). */
-const WAIT_CODES = new Set(["slow_mode", "slow_down", "timed_out"]);
-
 /** "27s", "4m 05s", "1h 02m": how long until something, for a countdown. */
 export function waitLabel(ms: number): string {
   const seconds = Math.max(0, Math.ceil(ms / 1000));
@@ -138,9 +136,6 @@ export function ChannelComposer({ voice, state, place, field, draft: initialDraf
   const [picker, setPicker] = useState(false);
   /** The emoji shortcut being typed, and the highlighted suggestion. */
   const [suggest, setSuggest] = useState<{ prefix: string; index: number } | null>(null);
-  /** When this person last typed here, for their own line in the typing notice. */
-  const [typedAt, setTypedAt] = useState(0);
-  const [, setTick] = useState(0);
   const attachPicker = useRef<HTMLInputElement>(null);
   const pickerBox = useRef<HTMLDivElement>(null);
   const pickerToggle = useRef<HTMLSpanElement>(null);
@@ -168,13 +163,6 @@ export function ChannelComposer({ voice, state, place, field, draft: initialDraf
     setDraftState(text);
     onDraft(text);
   };
-
-  // The typing notice for yourself fades as it does for others.
-  useEffect(() => {
-    if (!typedAt) return undefined;
-    const timer = window.setTimeout(() => setTick((tick) => tick + 1), 6_050);
-    return () => window.clearTimeout(timer);
-  }, [typedAt]);
 
   /** Puts text where the caret is, replacing `replace` characters before it. */
   function insert(text: string, replace = 0) {
@@ -205,7 +193,6 @@ export function ChannelComposer({ voice, state, place, field, draft: initialDraf
     try {
       await voice.sendText(channelId, body, ready, replying?.id ?? null);
       setDraft("");
-      setTypedAt(0);
       attachments.clear();
       onSent();
     } catch (failure) {
@@ -216,11 +203,9 @@ export function ChannelComposer({ voice, state, place, field, draft: initialDraf
     }
   }
 
-  const selfTyping = Boolean(draft.trim()) && Date.now() - typedAt < 6_000;
-
   return (
     <>
-      <TypingLine state={state} channelId={channelId} selfTyping={selfTyping} />
+      <TypingLine state={state} channelId={channelId} />
       <div class="chat__composer">
         {mentions.popover}
         {waiting && !blocked && (
@@ -270,10 +255,7 @@ export function ChannelComposer({ voice, state, place, field, draft: initialDraf
             onInput={(event) => {
               const box = event.currentTarget;
               setDraft(box.value);
-              if (box.value.trim()) {
-                setTypedAt(Date.now());
-                voice.typing(channelId);
-              }
+              if (box.value.trim()) voice.typing(channelId);
               const typed = /(?:^|\s):([a-z0-9_]{2,32})$/i.exec(box.value.slice(0, box.selectionStart));
               setSuggest(typed ? { prefix: typed[1].toLowerCase(), index: 0 } : null);
             }}

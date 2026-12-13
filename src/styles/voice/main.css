@@ -74,20 +74,27 @@
   display: inline-flex;
 }
 
+/* A circle for one digit, a pill for more, centred on the button's corner;
+   the ring in the pane's colour parts it from the button's border. Tabular
+   digits keep a lone 1 from sitting off centre. */
 .vbadge {
   position: absolute;
-  top: -5px;
-  right: -5px;
+  top: -6px;
+  right: -6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   min-width: 16px;
   height: 16px;
   padding: 0 4px;
-  border-radius: 8px;
+  border-radius: var(--ui-radius-pill);
+  box-shadow: 0 0 0 2px var(--ui-canvas);
   background: var(--ui-accent);
   color: #fff;
   font-size: 10px;
+  font-variant-numeric: tabular-nums;
   font-weight: 700;
   line-height: 16px;
-  text-align: center;
   pointer-events: none;
 }
 
@@ -230,6 +237,31 @@
   align-items: center;
   margin: 8px 20px 0;
   padding: 10px 14px;
+}
+
+/* The server's voice service is down (connected, text still works). */
+.vvoice-off {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 20px 0;
+  padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, var(--ui-warn) 35%, transparent);
+  border-radius: var(--ui-radius-panel);
+  background: var(--ui-warn-tint);
+  color: var(--ui-text-2);
+  font-size: 13px;
+}
+
+.vvoice-off > .icon-off {
+  flex: none;
+  color: var(--ui-warn);
+}
+
+.vvoice-off strong {
+  color: var(--ui-text);
+  font-weight: 600;
 }
 
 /* Header: slow mode and the search box (community.md sections 8 and 10) */

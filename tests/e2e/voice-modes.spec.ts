@@ -263,9 +263,11 @@ test("reordering: Alt+Arrow and dragging move a channel within its group, for ma
   test.setTimeout(150_000);
   await makeChannel("order-a", "text");
   await makeChannel("order-b", "text");
+  await makeChannel("order-c", "text");
   await makeChannel("order-v", "voice");
   const zone = await makeCategory("Drag zone");
   await makeChannel("zoned", "text", { categoryId: zone });
+  await makeChannel("other-z", "text", { categoryId: zone });
   const anaPage = await admin(browser);
   const benPage = await online(browser, ben);
   const pair = ["order-a", "order-b"];
@@ -294,7 +296,7 @@ test("reordering: Alt+Arrow and dragging move a channel within its group, for ma
   for (const page of [anaPage, benPage]) await expect.poll(() => order(page, pair)).toEqual(["order-a", "order-b"]);
 
   // Across kinds or categories there is nowhere to land, and nothing moves.
-  const everything = ["order-a", "order-b", "order-v", "zoned"];
+  const everything = ["order-a", "order-b", "order-c", "order-v", "zoned", "other-z"];
   const before = await order(anaPage, everything);
   await drag(anaPage, channel(anaPage, "order-a"), channel(anaPage, "order-v"), "after", async () => {
     await expect(block(anaPage, "order-a")).toHaveClass(/is-dragged/);
@@ -313,6 +315,56 @@ test("reordering: Alt+Arrow and dragging move a channel within its group, for ma
   for (const page of [anaPage, benPage]) await expect.poll(() => order(page, everything)).toEqual(expected);
   await anaPage.keyboard.press("Alt+ArrowUp");
   for (const page of [anaPage, benPage]) await expect.poll(() => order(page, everything)).toEqual(before);
+
+  // Upward drags: the line is the target's 2px ::after, drawn over the rows.
+  const group = ["order-a", "order-b", "order-c"];
+  const line = (page: Page, name: string) => block(page, name).evaluate((element) => {
+    const style = getComputedStyle(element, "::after");
+    return { height: style.height, position: style.position, content: style.content };
+  });
+  await drag(anaPage, channel(anaPage, "order-c"), channel(anaPage, "order-a"), "before", async () => {
+    await expect(block(anaPage, "order-c")).toHaveClass(/is-dragged/);
+    await expect(block(anaPage, "order-a")).toHaveClass(/is-before/);
+    expect(await line(anaPage, "order-a")).toMatchObject({ height: "2px", position: "absolute", content: '""' });
+    await shot(anaPage, "polish-drag-line-up");
+  });
+  for (const page of [anaPage, benPage]) await expect.poll(() => order(page, group)).toEqual(["order-c", "order-a", "order-b"]);
+  // Down to last place, then to first through the "Text channels" heading.
+  await drag(anaPage, channel(anaPage, "order-c"), channel(anaPage, "order-b"), "after", async () => {
+    await expect(block(anaPage, "order-b")).toHaveClass(/is-after/);
+    expect(await line(anaPage, "order-b")).toMatchObject({ height: "2px" });
+  });
+  for (const page of [anaPage, benPage]) await expect.poll(() => order(page, group)).toEqual(["order-a", "order-b", "order-c"]);
+  const heading = channels(anaPage).getByText("Text channels", { exact: true });
+  await drag(anaPage, channel(anaPage, "order-c"), heading, "after", async () => {
+    await expect(block(anaPage, "order-c")).toHaveClass(/is-dragged/);
+    // The line goes above the first text channel, whichever other tests left there.
+    await expect(channels(anaPage).locator(".is-before, .is-after")).toHaveCount(1);
+    await expect(channels(anaPage).locator(".channel.is-before").first()).toHaveClass(/is-before/);
+    await expect(channels(anaPage).locator(".channel.is-before").first()).not.toHaveClass(/is-dragged/);
+  });
+  for (const page of [anaPage, benPage]) {
+    await expect.poll(() => order(page, group)).toEqual(["order-c", "order-a", "order-b"]);
+    // First place in the whole text group.
+    await expect(channels(page).locator(".channel__row .channel__name").first()).toHaveText("order-c");
+  }
+  await drag(anaPage, channel(anaPage, "order-c"), channel(anaPage, "order-b"), "after");
+  for (const page of [anaPage, benPage]) await expect.poll(() => order(page, group)).toEqual(["order-a", "order-b", "order-c"]);
+  // Upward inside a category, to its first place through the category's header.
+  const inZone = ["zoned", "other-z"];
+  await expect.poll(() => order(anaPage, inZone)).toEqual(["zoned", "other-z"]);
+  // Earlier tests left more rows than the sidebar shows: bring the category and its channels into view first.
+  await categoryToggle(anaPage, "Drag zone").scrollIntoViewIfNeeded();
+  await channel(anaPage, "other-z").scrollIntoViewIfNeeded();
+  await drag(anaPage, channel(anaPage, "other-z"), categoryToggle(anaPage, "Drag zone"), "after", async () => {
+    await expect(block(anaPage, "other-z")).toHaveClass(/is-dragged/);
+    await expect(block(anaPage, "zoned")).toHaveClass(/is-before/);
+  });
+  for (const page of [anaPage, benPage]) await expect.poll(() => order(page, inZone)).toEqual(["other-z", "zoned"]);
+  await channel(anaPage, "other-z").focus();
+  await anaPage.keyboard.press("Alt+ArrowDown");
+  for (const page of [anaPage, benPage]) await expect.poll(() => order(page, inZone)).toEqual(["zoned", "other-z"]);
+  await expect(channels(anaPage).locator(".is-dragged")).toHaveCount(0);
 
   // Ben can't drag or nudge channels.
   await expect(channel(benPage, "order-a")).not.toHaveAttribute("aria-keyshortcuts", /.+/);
@@ -359,7 +411,7 @@ test("channel info: toggles beside the chat, swaps with the other panels, and sh
   await expect(info).toContainText(`Voice channel · ${SERVER}`);
   await expect(info).toContainText("64 kbps Opus");
   await expect(info.getByRole("img", { name: "2 people in this channel" })).toBeVisible();
-  for (const [name, value] of [["Screen sharing", "Up to 1080p"], ["Access", "Open"], ["Encryption", "End-to-end"], ["Default channel", "Yes"]]) {
+  for (const [name, value] of [["Screen sharing", "On"], ["Access", "Open"], ["Encryption", "End-to-end"], ["Default channel", "Yes"]]) {
     await expect(info.locator(".vinfo__row").filter({ hasText: name })).toContainText(value);
   }
   await shot(anaPage, "94-voice-channel-info");
