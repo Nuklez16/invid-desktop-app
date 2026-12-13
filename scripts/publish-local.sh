@@ -11,9 +11,8 @@
 # linux-x64/latest.json (publish-linux-update.sh).
 #
 # The env file (INVID_RELEASE_ENV, by default /root/.config/invid/release.env)
-# must be readable only by its owner and set R2_ACCOUNT_ID, AWS_ACCESS_KEY_ID
-# and AWS_SECRET_ACCESS_KEY (or UPDATE_R2_ACCOUNT_ID, UPDATE_R2_ACCESS_KEY_ID
-# and UPDATE_R2_SECRET_ACCESS_KEY, as in GitHub). It is read, never sourced, so it runs nothing.
+# must be readable only by its owner and set R2_ACCOUNT_ID, R2_ACCESS_KEY_ID
+# and R2_SECRET_ACCESS_KEY (or the GitHub secrets' names, UPDATE_R2_*). It is read, never sourced, so it runs nothing.
 set -euo pipefail
 
 run_id=${1:?Give the run id of a Windows x64 installer or Linux x64 packages run on master}
@@ -27,13 +26,16 @@ if [[ $(stat -c '%a' "$env_file") != 600 && $(stat -c '%a' "$env_file") != 400 ]
   exit 1
 fi
 value() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$env_file" | tail -n1 | sed -e 's/[[:space:]]*$//' -e "s/^\(['\"]\)\(.*\)\1$/\2/"; }
-# The GitHub secrets' names (UPDATE_R2_*) work too.
-R2_ACCOUNT_ID=$(value R2_ACCOUNT_ID); [[ -n $R2_ACCOUNT_ID ]] || R2_ACCOUNT_ID=$(value UPDATE_R2_ACCOUNT_ID)
-AWS_ACCESS_KEY_ID=$(value AWS_ACCESS_KEY_ID); [[ -n $AWS_ACCESS_KEY_ID ]] || AWS_ACCESS_KEY_ID=$(value UPDATE_R2_ACCESS_KEY_ID)
-AWS_SECRET_ACCESS_KEY=$(value AWS_SECRET_ACCESS_KEY); [[ -n $AWS_SECRET_ACCESS_KEY ]] || AWS_SECRET_ACCESS_KEY=$(value UPDATE_R2_SECRET_ACCESS_KEY)
-for name in R2_ACCOUNT_ID AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
-  [[ -n ${!name} ]] || { printf '%s is empty in %s.\n' "$name" "$env_file" >&2; exit 1; }
-done
+# The keys are an R2 API token's. R2 takes the S3 protocol, so the uploads go
+# through the AWS CLI, pointed at R2, which reads them as AWS_*. Nothing goes
+# to Amazon. The GitHub secrets' names (UPDATE_R2_*) and AWS_* work too.
+first() { local name found; for name; do found=$(value "$name"); if [[ -n $found ]]; then printf '%s' "$found"; return 0; fi; done; return 0; }
+R2_ACCOUNT_ID=$(first R2_ACCOUNT_ID UPDATE_R2_ACCOUNT_ID)
+AWS_ACCESS_KEY_ID=$(first R2_ACCESS_KEY_ID UPDATE_R2_ACCESS_KEY_ID AWS_ACCESS_KEY_ID)
+AWS_SECRET_ACCESS_KEY=$(first R2_SECRET_ACCESS_KEY UPDATE_R2_SECRET_ACCESS_KEY AWS_SECRET_ACCESS_KEY)
+[[ -n $R2_ACCOUNT_ID ]] || { printf 'R2_ACCOUNT_ID is empty in %s.\n' "$env_file" >&2; exit 1; }
+[[ -n $AWS_ACCESS_KEY_ID ]] || { printf 'R2_ACCESS_KEY_ID is empty in %s.\n' "$env_file" >&2; exit 1; }
+[[ -n $AWS_SECRET_ACCESS_KEY ]] || { printf 'R2_SECRET_ACCESS_KEY is empty in %s.\n' "$env_file" >&2; exit 1; }
 export R2_ACCOUNT_ID AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
 export AWS_DEFAULT_REGION=auto AWS_REQUEST_CHECKSUM_CALCULATION=WHEN_REQUIRED AWS_RESPONSE_CHECKSUM_VALIDATION=WHEN_REQUIRED
 
