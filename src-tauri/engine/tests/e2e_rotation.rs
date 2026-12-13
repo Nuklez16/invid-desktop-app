@@ -521,3 +521,32 @@ async fn a_generation_that_never_confirms_keeps_the_held_one_then_drops_it() {
         task.abort();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn moving_to_another_voice_channel_keeps_everyone_hearing_each_other() {
+    let _serial = SERIAL.lock().await;
+    let Some(server) = Server::start() else { return };
+    let (mut ana, mut ben, _lobby, speaking) = pair(&server, Voice::Honest).await;
+    let redeemed = ana.ask(json!({"op":"key.redeem","key":server.initial_key})).await;
+    assert_eq!(redeemed["ok"], true, "{redeemed}");
+    let created = ana.ask(json!({"op":"channel.create","name":"Gaming","kind":"voice","bitrate":96000})).await;
+    assert_eq!(created["ok"], true, "{created}");
+    let gaming = created["channel"]["id"].as_str().unwrap().to_owned();
+    // One after the other, as people do: ana first, then ben.
+    let moved = now_ms();
+    ana.join(&gaming).await;
+    ana.next(|f| f["event"] == "native.secured" && f["active"] == true && f["channelId"] == gaming).await;
+    ben.join(&gaming).await;
+    ben.next(|f| f["event"] == "native.secured" && f["active"] == true && f["channelId"] == gaming).await;
+    let both = now_ms();
+    ana.hears_since(2, both).await;
+    ben.hears_since(1, both).await;
+    // And keep hearing each other, not just a first frame.
+    settle(1000).await;
+    let to = now_ms();
+    let (a, b) = (ana.longest_gap(2, both + 500, to), ben.longest_gap(1, both + 500, to));
+    assert!(a <= MAX_GAP_MS && b <= MAX_GAP_MS, "gaps in the new channel: ana {a} ms, ben {b} ms (moved at {moved})");
+    for task in speaking {
+        task.abort();
+    }
+}

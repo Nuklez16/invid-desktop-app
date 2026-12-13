@@ -85,7 +85,7 @@ export function applyEvent(host: EventHost, frame: Frame): void {
       break;
     }
     case "member.known": {
-      // Until the User List has loaded the list, its fetch brings this person
+      // Until the Members panel has loaded the list, its fetch brings this person
       // too; one arriving during the fetch is applied over it.
       const member = cleanKnownMember(frame.member);
       if (!member) break;
@@ -218,7 +218,13 @@ export function applyEvent(host: EventHost, frame: Frame): void {
       if (reason) host.notice(channelId ? "You were moved" : "You were removed from the channel", reason);
       log.add("moves", "swap_horiz", channelId ? `You were moved to ${log.channelName(channelId)}${reason ? `: ${reason}` : ""}` : `You were removed from the channel${reason ? `: ${reason}` : ""}`);
       playSound("moved");
-      if (channelId) void host.startMedia(channelId).catch(() => undefined);
+      if (channelId) {
+        // The server sends this before the presence that shows the move, so
+        // this person's own place is set here: media starts on it.
+        const me = state.me?.id;
+        store.set({ members: state.members.map((member) => (member.id === me ? { ...member, channelId } : member)) });
+        void host.startMedia(channelId).catch(() => undefined);
+      }
       else {
         store.set({ channelId: null });
         void media.leave();

@@ -270,7 +270,7 @@ export function MemberRolesDialog({ voice, state, member: initial, onClose }: {
   onClose: () => void;
 }) {
   // The list follows the server: someone else may change their roles meanwhile.
-  // Someone offline (from the User List) follows the known list instead.
+  // Someone offline (from the Members panel) follows the known list instead.
   const known = state.knownMembers?.find((item) => item.userId === initial.id);
   const member = state.members.find((item) => item.id === initial.id) ?? (known ? knownAsMember(known) : initial);
   const held = new Set(member.roles ?? []);

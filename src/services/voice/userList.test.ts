@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { KnownMember, Member, Role } from './types.ts';
-import { cleanKnownMember, groupUsers, knownAsMember, lastSeenLabel, withKnownMember, withLeavers, withoutKnownMember } from './userList.ts';
+import { cleanKnownMember, groupUsers, knownAsMember, lastSeenLabel, memberSections, memberSummary, nameMatches, withKnownMember, withLeavers, withoutKnownMember } from './userList.ts';
 
 const role = (id: string, position: number, colour: string | null = null): Role => ({
   id, name: id, colour, position, permissions: [], mentionable: false, hoist: false,
@@ -130,4 +130,43 @@ test('member.forgotten takes someone who left or was banned off the list, and no
   assert.deepEqual(withoutKnownMember(list, 2).map((member) => member.userId), [1, 3]);
   assert.deepEqual(withoutKnownMember(list, 9), list);
   assert.equal(list.length, 3, 'the list given is not changed');
+});
+
+const labels = (sections: { label: string; entries: { name: string }[] }[]) => sections.map((section) => [section.label, names(section.entries)]);
+
+test('Members by status: Online, Idle and Offline, empty groups left out', () => {
+  const groups = groupUsers([known(1, 'ana'), known(3, 'cy')], [live(1, 'ana'), live(2, 'bo', { away: true })], roles);
+  assert.deepEqual(labels(memberSections(groups, roles, 'status')), [['Online', ['ana']], ['Idle', ['bo']], ['Offline', ['cy']]]);
+  const nobodyIdle = groupUsers([known(1, 'ana')], [], roles);
+  assert.deepEqual(labels(memberSections(nobodyIdle, roles, 'status')), [['Offline', ['ana']]]);
+});
+
+test('Members by role: highest role first, online before idle before offline, No role last', () => {
+  const groups = groupUsers(
+    [known(1, 'ana', ['member']), known(2, 'bo', ['mod', 'member']), known(3, 'cy'), known(4, 'dee', ['member'])],
+    [live(4, 'dee', { roles: ['member'] }), live(5, 'eve', { admin: true }), live(6, 'fay', { roles: ['member'], away: true })],
+    roles,
+  );
+  assert.deepEqual(labels(memberSections(groups, roles, 'role')), [
+    ['admin', ['eve']],
+    ['mod', ['bo']],
+    ['member', ['dee', 'fay', 'ana']],
+    ['No role', ['cy']],
+  ]);
+  const section = memberSections(groups, roles, 'role')[2];
+  assert.equal(section.colour, '#46a758');
+});
+
+test('Members search keeps matching names in either grouping, ignoring case and accents', () => {
+  const groups = groupUsers([known(1, 'Zoë'), known(2, 'bo', ['mod'])], [live(3, 'ZOEY')], roles);
+  assert.deepEqual(labels(memberSections(groups, roles, 'status', ' zoe ')), [['Online', ['ZOEY']], ['Offline', ['Zoë']]]);
+  assert.deepEqual(labels(memberSections(groups, roles, 'role', 'nobody')), []);
+  assert.equal(nameMatches('anyone', ''), true);
+});
+
+test('Members summary counts online and idle as online, and everyone once loaded', () => {
+  const groups = groupUsers([known(1, 'ana'), known(3, 'cy')], [live(1, 'ana'), live(2, 'bo', { away: true })], roles);
+  assert.equal(memberSummary(groups, true), '2 online · 3 members');
+  assert.equal(memberSummary(groups, false), '2 online');
+  assert.equal(memberSummary(groupUsers([known(1, 'ana')], [], roles), true), '0 online · 1 member');
 });

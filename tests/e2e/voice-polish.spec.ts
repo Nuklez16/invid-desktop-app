@@ -1,6 +1,6 @@
 // The polish round on top of the Modes design, against a real voice server
 // (see voiceServer.ts): the typing line, reply lines with a picture or file,
-// the muted server log's count, the User List, a category's custom icon, Channel
+// the muted server log's count, the Members panel, a category's custom icon, Channel
 // info's layout, the direct message box beside the voice one, and the spacing of
 // people in a channel. Dragging channels upward is in voice-modes.spec.ts.
 // Each test opens its own windows, so any one runs alone with -g.
@@ -83,9 +83,9 @@ async function admin(browser: Browser): Promise<Page> {
   return page;
 }
 
-async function channelAction(page: Page, item: "Threads" | "Pinned messages" | "Server log" | "User List") {
+async function channelAction(page: Page, item: "Threads" | "Pinned messages" | "Server log") {
   await more(page).click();
-  await page.getByRole("menu", { name: "Channel actions" }).getByRole("menuitem" + (item === "User List" ? "checkbox" : ""), { name: new RegExp(`^${item}`) }).click();
+  await page.getByRole("menu", { name: "Channel actions" }).getByRole("menuitem", { name: new RegExp(`^${item}`) }).click();
 }
 
 const box = (page: Page, label: string) => page.getByRole("textbox", { name: `Message ${label}` });
@@ -218,7 +218,7 @@ test("muted server log: nothing counts while muted, nor after unmuting, nor afte
   expect(badge.x + badge.width / 2).toBeGreaterThan(button.x + button.width - 6);
 });
 
-test("User List: groups by presence that follow people live, a menu for the offline, and a remembered choice", async ({ browser }) => {
+test("Members: groups by presence that follow people live, search, grouping by role, a menu for the offline, and a remembered choice", async ({ browser }) => {
   test.setTimeout(180_000);
   const anaPage = await admin(browser);
   const danaPage = await online(browser, dana);
@@ -227,15 +227,15 @@ test("User List: groups by presence that follow people live, a menu for the offl
   await fayPage.close();
   await channel(anaPage, "Lobby").click();
 
-  await channelAction(anaPage, "User List");
-  const list = anaPage.getByRole("complementary", { name: "User List" });
+  const membersButton = anaPage.getByRole("button", { name: "Members", exact: true });
+  await membersButton.click();
+  const list = anaPage.getByRole("complementary", { name: "Members" });
   await expect(list).toBeVisible();
-  await more(anaPage).click();
-  await expect(anaPage.getByRole("menuitemcheckbox", { name: "User List" })).toHaveAttribute("aria-checked", "true");
-  await anaPage.keyboard.press("Escape");
-  const group = (name: string) => list.locator(".vusers__group").filter({ has: anaPage.getByRole("heading", { name: new RegExp(`^${name}\\s*\\d*$`) }) });
+  await expect(membersButton).toHaveAttribute("aria-pressed", "true");
+  await expect(list).toContainText(/\d+ online · \d+ members/);
+  const group = (name: string) => list.getByRole("region", { name: new RegExp(`^${name} — \\d+$`) });
   const row = (name: string) => list.getByRole("button", { name: new RegExp(`^${name}\\b`) });
-  await expect(group("Online").getByRole("heading")).toHaveText(/^Online\s*\d+$/);
+  await expect(group("Online").getByRole("heading")).toHaveText(/^Online — \d+$/);
   await expect(group("Online").getByRole("button", { name: /^ana \(you\)/ })).toBeVisible();
   await expect(group("Online").getByRole("button", { name: /^dana/ })).toBeVisible();
   await expect(group("Online").getByRole("button", { name: /^eve/ })).toBeVisible();
@@ -244,15 +244,30 @@ test("User List: groups by presence that follow people live, a menu for the offl
   const count = async (name: string) => Number((await group(name).getByRole("heading").textContent())!.replace(/\D/g, ""));
   expect(await count("Online")).toBe(await group("Online").getByRole("listitem").count());
   expect(await count("Offline")).toBe(await group("Offline").getByRole("listitem").count());
-  await shot(anaPage, "polish-user-list");
+  await expect(group("Online").getByRole("button", { name: /^dana/ })).toContainText("Online, not in a channel");
+  await shot(anaPage, "polish-members");
 
-  // Someone going away moves to Away, with their message, and back.
+  // Search keeps matching names; grouping by role puts Admins first and the choice is remembered.
+  const search = list.getByRole("searchbox", { name: "Search members" });
+  await search.fill("DAN");
+  await expect(list.getByRole("button", { name: /^dana/ })).toBeVisible();
+  await expect(list.getByRole("button", { name: /^eve/ })).toHaveCount(0);
+  await search.fill("nobody-at-all");
+  await expect(list).toContainText("No members match.");
+  await search.fill("");
+  await list.getByRole("button", { name: "Role", exact: true }).click();
+  await expect(list.getByRole("button", { name: "Role", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(group("No role").getByRole("button", { name: /^dana/ })).toBeVisible();
+  expect(await anaPage.evaluate(() => JSON.parse(localStorage.getItem("invid.voice.prefs") ?? "{}").membersGroup)).toBe("role");
+  await list.getByRole("button", { name: "Status", exact: true }).click();
+
+  // Someone going away moves to Idle, with their message, and back.
   await person(danaPage, "dana").click();
   await danaPage.getByRole("menuitem", { name: "Set away" }).click();
   await danaPage.getByLabel("Away message (optional)").fill("brb");
   await danaPage.getByRole("dialog").getByRole("button", { name: "Go away" }).click();
-  await expect(group("Away").getByRole("button", { name: /^dana/ })).toBeVisible();
-  await expect(group("Away")).toContainText("brb");
+  await expect(group("Idle").getByRole("button", { name: /^dana/ })).toBeVisible();
+  await expect(group("Idle")).toContainText("brb");
   await expect(group("Online").getByRole("button", { name: /^dana/ })).toHaveCount(0);
   await person(danaPage, "dana").click();
   await danaPage.getByRole("menuitem", { name: "Come back" }).click();
@@ -297,20 +312,20 @@ test("User List: groups by presence that follow people live, a menu for the offl
   await anaPage.getByRole("button", { name: "Channel info", exact: true }).click();
   await expect(list).toHaveCount(0);
   await expect(anaPage.getByRole("complementary", { name: "Channel info" })).toBeVisible();
-  await channelAction(anaPage, "User List");
+  await membersButton.click();
   await expect(list).toBeVisible();
   await expect(anaPage.getByRole("complementary", { name: "Channel info" })).toHaveCount(0);
   await expect(anaPage.getByRole("button", { name: "Channel info", exact: true })).toHaveAttribute("aria-pressed", "false");
   await makeChannel("users-other", "text");
   await channel(anaPage, "users-other").click();
   await expect(list).toBeVisible();
-  await channelAction(anaPage, "User List");
+  await membersButton.click();
   await expect(list).toHaveCount(0);
   await channel(anaPage, "Lobby").click();
   await expect(list).toHaveCount(0);
 });
 
-test("User List: absent on a server without the feature", async ({ browser }) => {
+test("Members: absent on a server without the feature", async ({ browser }) => {
   test.setTimeout(90_000);
   const page = await server.openApp(browser, ana);
   await page.routeWebSocket(/\/api\/ws/, (socket) => {
@@ -331,7 +346,8 @@ test("User List: absent on a server without the feature", async ({ browser }) =>
   await voiceUp(page);
   await more(page).click();
   await expect(page.getByRole("menu", { name: "Channel actions" }).getByRole("menuitem", { name: "Threads" })).toBeVisible();
-  await expect(page.getByRole("menuitemcheckbox", { name: "User List" })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("button", { name: "Members", exact: true })).toHaveCount(0);
 });
 
 test("category image: a custom icon from the panel shows in the sidebar and goes when removed", async ({ browser }) => {

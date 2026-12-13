@@ -91,7 +91,7 @@ export interface VoiceState {
   /** Optional features advertised by the server (see `hasFeature`). */
   features: string[];
   members: Member[];
-  /** Everyone the server has seen, for the User List, once loaded (`listMembers`); null until then. */
+  /** Everyone the server has seen, for the Members panel, once loaded (`listMembers`); null until then. */
   knownMembers: KnownMember[] | null;
   /** Whether the server's voice service is up. Text works without it. */
   service: VoiceService;

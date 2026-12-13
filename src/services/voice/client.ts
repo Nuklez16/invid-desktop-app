@@ -484,7 +484,7 @@ export class VoiceClient {
     this.report();
     this.away.watch();
     if (reconnect) this.text.reloadAll();
-    // People who came or changed during the drop: a loaded User List is fetched again.
+    // People who came or changed during the drop: a loaded Members panel list is fetched again.
     if (reconnect && this.state.knownMembers) {
       if (hasFeature(this.state, "members.list")) void this.listMembers().catch(() => undefined);
       else this.set({ knownMembers: null });
