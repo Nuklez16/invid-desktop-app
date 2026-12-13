@@ -4,8 +4,10 @@ import defaultAvatar from "../assets/brand/default-avatar.png";
 import { loadAvatar } from "../services/api/client";
 import type { Presence } from "../services/api/messages";
 import { trapTab, useFocusReturn, useLayer, useScrimClose } from "./layers";
+import { Glyph, isGlyph } from "./glyphs";
 
 export function Icon({ name, size, fill, class: className }: { name: string; size?: number; fill?: boolean; class?: string }) {
+  if (isGlyph(name)) return <Glyph name={name} size={size} class={className} />;
   return (
     <span
       class={`icon${fill ? " icon--fill" : ""}${className ? ` ${className}` : ""}`}
@@ -155,10 +157,21 @@ export function OffIcon({ name, size }: { name: string; size?: number }) {
 }
 
 /** A failure's message. Native commands reject with the Rust error as a plain string. */
-export function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message;
+export function errorMessage(error: unknown, fallback = "Something went wrong. Try again."): string {
+  if (error instanceof Error && error.message) return error.message;
   if (typeof error === "string" && error.trim()) return error;
-  return "Something went wrong. Try again.";
+  return fallback;
 }
 
 export const isAbort = (error: unknown) => error instanceof DOMException && error.name === "AbortError";
+
+/** A labelled on/off switch, with an optional line of explanation under the label. */
+export function Switch({ checked, label, hint, disabled, onChange }: { checked: boolean; label: string; hint?: string; disabled?: boolean; onChange: (checked: boolean) => void }) {
+  return (
+    <label class="switch">
+      <input type="checkbox" role="switch" checked={checked} disabled={disabled} onChange={(event) => onChange(event.currentTarget.checked)} />
+      <span class="switch__track" />
+      <span class="switch__text"><span>{label}</span>{hint && <small>{hint}</small>}</span>
+    </label>
+  );
+}

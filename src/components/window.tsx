@@ -1,7 +1,6 @@
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import logo from "../assets/brand/logo.svg";
-import { Icon } from "./ui";
 
 function windowAction(action: "minimize" | "toggleMaximize" | "close"): void {
   if (isTauri()) void getCurrentWindow()[action]().catch(() => undefined);
@@ -31,9 +30,13 @@ export function WindowControls({ maximise = true, closeTitle, onClose, closeDisa
 }) {
   return (
     <div class="titlebar__window">
-      <button type="button" aria-label="Minimise" onClick={() => windowAction("minimize")}><Icon name="remove" size={16} /></button>
+      <button type="button" title="Minimise" aria-label="Minimise" onClick={() => windowAction("minimize")}>
+        <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1" aria-hidden="true"><path d="M0 5.5h10" /></svg>
+      </button>
       {maximise && (
-        <button type="button" aria-label="Maximise" onClick={() => windowAction("toggleMaximize")}><span class="titlebar__square" /></button>
+        <button type="button" title="Maximise" aria-label="Maximise" onClick={() => windowAction("toggleMaximize")}>
+          <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1" aria-hidden="true"><rect x=".5" y=".5" width="9" height="9" rx="1" /></svg>
+        </button>
       )}
       <button
         type="button"
@@ -43,7 +46,7 @@ export function WindowControls({ maximise = true, closeTitle, onClose, closeDisa
         disabled={closeDisabled}
         onClick={onClose ?? (() => windowAction("close"))}
       >
-        <Icon name="close" size={16} />
+        <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1" aria-hidden="true"><path d="M.5 .5l9 9M9.5 .5l-9 9" /></svg>
       </button>
     </div>
   );

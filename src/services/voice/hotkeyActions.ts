@@ -13,7 +13,8 @@ export interface HotkeyHost {
   readonly media: Media;
   setMuted(muted: boolean): void;
   setDeafened(deafened: boolean): void;
-  setSharing(on: boolean): Promise<void>;
+  stopShare(): Promise<void>;
+  openShareMenu(): void;
   setAway(away: boolean, message?: string): void;
   disconnect(): Promise<void>;
   notice(title: string, message: string): void;
@@ -100,7 +101,9 @@ export class HotkeyActions {
         break;
       }
       case "toggle_share":
-        if (state.media === "on") void this.host.setSharing(!state.sharing).catch(() => undefined);
+        // Starting needs a source picked, so the key opens the popover for that.
+        if (state.share) void this.host.stopShare().catch(() => undefined);
+        else if (state.media === "on") this.host.openShareMenu();
         break;
       case "toggle_away":
         this.host.setAway(!state.away, prefs.awayMessage);

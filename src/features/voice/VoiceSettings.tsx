@@ -1,35 +1,45 @@
-// Voice settings, in the sections TeamSpeak's options have: Capture (the
-// microphone and when it transmits), Playback, Sounds (the sound pack),
-// Notifications (the connected server's, and the mention sound) and
-// Hotkeys. Changes are saved as they are made and apply at once, in a
-// channel or out of one.
+// The voice tabs of Settings (src/app/Settings.tsx), in the sections
+// TeamSpeak's options have: Voice audio (the microphone, when it transmits,
+// and the speakers), Voice sounds (the sound pack and the mention sound),
+// Hotkeys, Away, and the connected server's Notifications and Security.
+// Changes are saved as they are made and apply at once, in a channel or out
+// of one, and work whether or not a server is connected.
 
 import { useEffect, useRef, useState } from "preact/hooks";
+import type { Confirm } from "../../components/confirm";
 import { toastError } from "../../components/toast";
-import { Dialog, Icon, IconButton } from "../../components/ui";
+import { Icon, IconButton, Switch } from "../../components/ui";
 import { loadVoicePrefs, saveVoicePrefs, type Hotkey, type TransmitMode, type VoicePrefs } from "../../services/voice/bookmarks";
-import { useVoice, type VoiceClient } from "../../services/voice/client";
+import type { VoiceClient, VoiceState } from "../../services/voice/client";
 import { HOTKEY_ACTIONS, isBareKey, keysLabel, keysOf } from "../../services/voice/hotkeys";
 import { decibels, rmsOf } from "../../services/voice/levels";
 import {
   loadServerNotifyPrefs, onServerNotifyPrefs, SERVER_NOTIFY_LEVELS, updateServerNotifyPrefs, type ServerNotifyLevel, type ServerNotifyPrefs,
 } from "../../services/voice/notifications";
 import { BUILT_IN_PACKS, QUIET_BY_DEFAULT, customPacks, importPack, playMentionSound, playSound, removePack, SOUND_EVENTS, soundOff, type CustomPack } from "../../services/voice/sounds";
-
-type Section = "capture" | "playback" | "sounds" | "notifications" | "hotkeys" | "away";
-const SECTIONS: { id: Section; label: string; icon: string }[] = [
-  { id: "capture", label: "Capture", icon: "mic" },
-  { id: "playback", label: "Playback", icon: "volume_up" },
-  { id: "sounds", label: "Sounds", icon: "music_note" },
-  { id: "notifications", label: "Notifications", icon: "notifications" },
-  { id: "hotkeys", label: "Hotkeys", icon: "keyboard" },
-  { id: "away", label: "Away", icon: "schedule" },
-];
+import { OwnDevices, SecurityCode } from "./ClientInfo";
 
 /** The quietest and loudest levels the meter and the sensitivity slider span, in dBFS. */
 const METER_MIN = -70;
 const METER_MAX = 0;
 const meterPercent = (db: number) => Math.min(100, Math.max(0, ((db - METER_MIN) / (METER_MAX - METER_MIN)) * 100));
+
+interface VoicePrefsProps {
+  prefs: VoicePrefs;
+  change: (patch: Partial<VoicePrefs>) => void;
+}
+
+/** Voice settings as stored, and a way to change some of them. */
+export function useVoicePrefs(): VoicePrefsProps {
+  const [prefs, setPrefs] = useState<VoicePrefs>(loadVoicePrefs);
+  const change = (patch: Partial<VoicePrefs>) => {
+    // Read again first: a hotkey may have changed a setting while this is open.
+    const next = { ...loadVoicePrefs(), ...patch };
+    setPrefs(next);
+    saveVoicePrefs(next);
+  };
+  return { prefs, change };
+}
 
 function useDevices(): MediaDeviceInfo[] {
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
@@ -42,70 +52,9 @@ function useDevices(): MediaDeviceInfo[] {
   return devices;
 }
 
-export function VoiceSettings({ voice, onClose }: { voice: VoiceClient; onClose: () => void }) {
-  const state = useVoice(voice);
-  const [section, setSection] = useState<Section>("capture");
-  const [prefs, setPrefs] = useState<VoicePrefs>(loadVoicePrefs);
-  const change = (patch: Partial<VoicePrefs>) => {
-    // Read again first: a hotkey may have changed a setting while this is open.
-    const next = { ...loadVoicePrefs(), ...patch };
-    setPrefs(next);
-    saveVoicePrefs(next);
-  };
-  const devices = useDevices();
-  const shared = { prefs, change, devices };
-
-  return (
-    <Dialog title="Voice settings" onClose={onClose} footer={<button type="button" class="button button--primary" onClick={onClose}>Done</button>}>
-      <div class="vsettings">
-        <div class="vsettings__tabs" role="tablist" aria-label="Settings sections">
-          {SECTIONS.map((item) => (
-            <button
-              type="button"
-              role="tab"
-              key={item.id}
-              id={`vsettings-tab-${item.id}`}
-              aria-selected={section === item.id}
-              aria-controls="vsettings-panel"
-              class={`vsettings__tab${section === item.id ? " is-active" : ""}`}
-              onClick={() => setSection(item.id)}
-            >
-              <Icon name={item.icon} size={18} />{item.label}
-            </button>
-          ))}
-        </div>
-        <div class="vsettings__panel voice-form" role="tabpanel" id="vsettings-panel" aria-labelledby={`vsettings-tab-${section}`}>
-          {section === "capture" && <Capture {...shared} onHotkeys={() => setSection("hotkeys")} />}
-          {section === "playback" && <Playback {...shared} />}
-          {section === "sounds" && <Sounds {...shared} />}
-          {section === "notifications" && <Notifications {...shared} server={state.phase !== "idle" ? state.server : undefined} />}
-          {section === "hotkeys" && <Hotkeys {...shared} failed={state.hotkeysFailed} connected={state.phase === "connected"} />}
-          {section === "away" && <Away {...shared} />}
-        </div>
-      </div>
-    </Dialog>
-  );
-}
-
-interface SectionProps {
-  prefs: VoicePrefs;
-  change: (patch: Partial<VoicePrefs>) => void;
-  devices: MediaDeviceInfo[];
-}
-
 const deviceOptions = (devices: MediaDeviceInfo[], kind: MediaDeviceKind, fallback: string) => devices
   .filter((device) => device.kind === kind && device.deviceId && device.deviceId !== "default" && device.deviceId !== "communications")
   .map((device, index) => <option key={device.deviceId} value={device.deviceId}>{device.label || `${fallback} ${index + 1}`}</option>);
-
-function Switch({ checked, label, hint, onChange }: { checked: boolean; label: string; hint?: string; onChange: (checked: boolean) => void }) {
-  return (
-    <label class="switch">
-      <input type="checkbox" role="switch" checked={checked} onChange={(event) => onChange(event.currentTarget.checked)} />
-      <span class="switch__track" />
-      <span class="switch__text"><span>{label}</span>{hint && <small>{hint}</small>}</span>
-    </label>
-  );
-}
 
 /**
  * The microphone, opened here for the test: its level for the meter, and
@@ -187,28 +136,36 @@ function useMicTest(prefs: VoicePrefs) {
   return { testing, setTesting, level, open, error };
 }
 
-function Capture({ prefs, change, devices, onHotkeys }: SectionProps & { onHotkeys: () => void }) {
+const percentLabel = (value: number) => `${Math.round(value * 100)}%`;
+
+const TRANSMIT_MODES: { id: TransmitMode; label: string; hint: string }[] = [
+  { id: "voice", label: "Voice activation", hint: "Transmits when you speak above the level below." },
+  { id: "ptt", label: "Push to talk", hint: "Transmits only while you hold a key." },
+  { id: "continuous", label: "Continuous", hint: "Always transmits while you are unmuted." },
+];
+
+/** The microphone, when it transmits, a test, and the speakers. */
+export function VoiceAudio({ prefs, change, onHotkeys }: VoicePrefsProps & { onHotkeys: () => void }) {
+  const devices = useDevices();
   const test = useMicTest(prefs);
   const talkKey = prefs.hotkeys.find((hotkey) => hotkey.action === "ptt" && hotkey.keys);
-  const modes: { id: TransmitMode; label: string; hint: string }[] = [
-    { id: "voice", label: "Voice activation", hint: "Transmits when you speak above the level below." },
-    { id: "ptt", label: "Push to talk", hint: "Transmits only while you hold a key." },
-    { id: "continuous", label: "Continuous", hint: "Always transmits while you are unmuted." },
-  ];
   return (
     <>
-      <div class="field">
-        <label for="voice-input">Microphone</label>
-        <select id="voice-input" class="input input--lg" value={prefs.inputId} onChange={(event) => change({ inputId: event.currentTarget.value })}>
-          <option value="">System default</option>
-          {deviceOptions(devices, "audioinput", "Microphone")}
-        </select>
-      </div>
+      <fieldset class="vsettings__group">
+        <legend>Microphone</legend>
+        <div class="field">
+          <label for="voice-input">Microphone</label>
+          <select id="voice-input" class="input input--lg" value={prefs.inputId} onChange={(event) => change({ inputId: event.currentTarget.value })}>
+            <option value="">System default</option>
+            {deviceOptions(devices, "audioinput", "Microphone")}
+          </select>
+        </div>
+      </fieldset>
 
       <fieldset class="vsettings__group">
         <legend>Transmit</legend>
         <div class="vmodes" role="radiogroup" aria-label="When the microphone transmits">
-          {modes.map((mode) => (
+          {TRANSMIT_MODES.map((mode) => (
             <label class={`vmode${prefs.transmit === mode.id ? " is-active" : ""}`} key={mode.id}>
               <input type="radio" name="voice-transmit" checked={prefs.transmit === mode.id} onChange={() => change({ transmit: mode.id })} />
               <span><strong>{mode.label}</strong><small>{mode.hint}</small></span>
@@ -280,40 +237,36 @@ function Capture({ prefs, change, devices, onHotkeys }: SectionProps & { onHotke
         <Switch checked={prefs.echoCancellation} label="Echo cancellation" hint="Stops your speakers feeding back into your microphone." onChange={(echoCancellation) => change({ echoCancellation })} />
         <Switch checked={prefs.autoGainControl} label="Automatic gain" hint="Evens out your volume as you move closer to or further from the microphone." onChange={(autoGainControl) => change({ autoGainControl })} />
       </fieldset>
+
+      <fieldset class="vsettings__group">
+        <legend>Playback</legend>
+        <div class="field">
+          <label for="voice-output">Speakers</label>
+          <select id="voice-output" class="input input--lg" value={prefs.outputId} onChange={(event) => change({ outputId: event.currentTarget.value })}>
+            <option value="">System default</option>
+            {deviceOptions(devices, "audiooutput", "Speakers")}
+          </select>
+        </div>
+        <div class="field">
+          <label for="voice-volume">Voice volume: {percentLabel(prefs.outputVolume)}</label>
+          <input id="voice-volume" type="range" min={0} max={1} step={0.05} value={prefs.outputVolume} onInput={(event) => change({ outputVolume: Number(event.currentTarget.value) })} />
+          <small class="voice-form__hint">Everyone in the channel and their screen shares. Right-click a person to turn only them down.</small>
+        </div>
+        <div class="field">
+          <label for="voice-sound-volume">Sound pack volume: {percentLabel(prefs.soundVolume)}</label>
+          <input id="voice-sound-volume" type="range" min={0} max={1} step={0.05} value={prefs.soundVolume} onInput={(event) => change({ soundVolume: Number(event.currentTarget.value) })} />
+        </div>
+        <div class="vsettings__row">
+          <span>Check that the speakers above are the ones you hear.</span>
+          <button type="button" class="button button--sm" onClick={() => playSound("connected", true)}><Icon name="volume_up" size={18} />Play test sound</button>
+        </div>
+      </fieldset>
     </>
   );
 }
 
-const percentLabel = (value: number) => `${Math.round(value * 100)}%`;
-
-function Playback({ prefs, change, devices }: SectionProps) {
-  return (
-    <>
-      <div class="field">
-        <label for="voice-output">Speakers</label>
-        <select id="voice-output" class="input input--lg" value={prefs.outputId} onChange={(event) => change({ outputId: event.currentTarget.value })}>
-          <option value="">System default</option>
-          {deviceOptions(devices, "audiooutput", "Speakers")}
-        </select>
-      </div>
-      <div class="field">
-        <label for="voice-volume">Voice volume: {percentLabel(prefs.outputVolume)}</label>
-        <input id="voice-volume" type="range" min={0} max={1} step={0.05} value={prefs.outputVolume} onInput={(event) => change({ outputVolume: Number(event.currentTarget.value) })} />
-        <small class="voice-form__hint">Everyone in the channel and their screen shares. Right-click a person to turn only them down.</small>
-      </div>
-      <div class="field">
-        <label for="voice-sound-volume">Sound pack volume: {percentLabel(prefs.soundVolume)}</label>
-        <input id="voice-sound-volume" type="range" min={0} max={1} step={0.05} value={prefs.soundVolume} onInput={(event) => change({ soundVolume: Number(event.currentTarget.value) })} />
-      </div>
-      <div class="vsettings__row">
-        <span>Check that the speakers above are the ones you hear.</span>
-        <button type="button" class="button button--sm" onClick={() => playSound("connected", true)}><Icon name="volume_up" size={18} />Play test sound</button>
-      </div>
-    </>
-  );
-}
-
-function Sounds({ prefs, change }: SectionProps) {
+/** The sound pack and which events play one, and the mention sound. */
+export function VoiceSounds({ prefs, change }: VoicePrefsProps) {
   const [packs, setPacks] = useState<CustomPack[]>([]);
   const picker = useRef<HTMLInputElement>(null);
   useEffect(() => void customPacks().then(setPacks), []);
@@ -343,147 +296,93 @@ function Sounds({ prefs, change }: SectionProps) {
 
   return (
     <>
-      <div class="field">
-        <label for="voice-pack">Sound pack</label>
-        <div class="vsettings__row">
-          <select id="voice-pack" class="input input--lg" value={prefs.soundPack} onChange={(event) => change({ soundPack: event.currentTarget.value })}>
-            {BUILT_IN_PACKS.map((pack) => <option key={pack.id} value={pack.id}>{pack.name}</option>)}
-            {packs.map((pack) => <option key={pack.id} value={`custom:${pack.id}`}>{pack.name}</option>)}
-          </select>
-          <button
-            type="button"
-            class="button button--sm"
-            title="Choose a folder of audio files named after the events, such as mic_muted.wav. Events without a file use the tone."
-            onClick={() => picker.current?.click()}
-          >
-            <Icon name="add" size={18} />Add pack
-          </button>
-          {custom && <IconButton icon="delete" label={`Remove ${custom.name}`} size="md" onClick={() => void remove(custom)} />}
-        </div>
-        <input
-          ref={picker}
-          type="file"
-          multiple
-          hidden
-          aria-label="Choose a sound pack folder"
-          {...{ webkitdirectory: true }}
-          onChange={(event) => { void add(event.currentTarget.files); event.currentTarget.value = ""; }}
-        />
-      </div>
-
-      <div class="vsettings__row">
-        <span>Sound events</span>
-        <button type="button" class="button button--sm" disabled={off} onClick={() => change({ soundsOff: everyEvent(!allOn) })}>
-          {allOn ? "Switch all off" : "Switch all on"}
-        </button>
-      </div>
-      <ul class={`vsounds${off ? " is-off" : ""}`} aria-label="Sound events">
-        {SOUND_EVENTS.map((event) => {
-          const on = !soundOff(prefs.soundsOff, event.id);
-          const toggled = prefs.soundsOff.includes(event.id) ? prefs.soundsOff.filter((id) => id !== event.id) : [...prefs.soundsOff, event.id];
-          return (
-            <li key={event.id}>
-              <label class="switch">
-                <input type="checkbox" role="switch" checked={on && !off} disabled={off} onChange={() => change({ soundsOff: toggled })} />
-                <span class="switch__track" />
-                <span class="switch__text"><span>{event.label}</span><small><code>{event.id}</code></small></span>
-              </label>
-              {!off && <IconButton icon="play_arrow" label={`Play: ${event.label}`} size="md" onClick={() => playSound(event.id, true)} />}
-            </li>
-          );
-        })}
-      </ul>
-    </>
-  );
-}
-
-const LEVEL_HINTS: Record<ServerNotifyLevel, string> = {
-  all: "A notification for every message in the channels you can see.",
-  mentions: "Only when someone mentions you, your role, @everyone or @here.",
-  nothing: "No notifications from this server.",
-};
-
-/**
- * The connected server's notifications (services/voice/notifications.ts),
- * kept apart from Invid.au's, and the voice mention sound. Channels are set
- * from their context menu.
- */
-function Notifications({ prefs, change, server }: SectionProps & { server?: { id: string; name: string } }) {
-  const serverId = server?.id;
-  const [notify, setNotify] = useState<ServerNotifyPrefs | null>(() => (serverId ? loadServerNotifyPrefs(serverId) : null));
-  useEffect(() => {
-    if (!serverId) return setNotify(null);
-    setNotify(loadServerNotifyPrefs(serverId));
-    return onServerNotifyPrefs((id, next) => { if (id === serverId) setNotify(next); });
-  }, [serverId]);
-  const update = (patch: Partial<Omit<ServerNotifyPrefs, "channels">>) => { if (serverId) updateServerNotifyPrefs(serverId, patch); };
-
-  return (
-    <>
-      {server && notify ? (
-        <>
-          <fieldset class="vsettings__group">
-            <legend>{server.name}</legend>
-            <div class="vmodes" role="radiogroup" aria-label={`Notifications for ${server.name}`}>
-              {SERVER_NOTIFY_LEVELS.map((level) => (
-                <label class={`vmode${notify.level === level.id ? " is-active" : ""}`} key={level.id}>
-                  <input type="radio" name="voice-notify-level" checked={notify.level === level.id} onChange={() => update({ level: level.id })} />
-                  <span><strong>{level.label}</strong><small>{LEVEL_HINTS[level.id]}</small></span>
-                </label>
-              ))}
-            </div>
-          </fieldset>
-          <Switch
-            checked={notify.suppressEveryone}
-            label="Suppress @everyone and @here"
-            hint="They no longer count as mentioning you."
-            onChange={(suppressEveryone) => update({ suppressEveryone })}
-          />
-          <Switch
-            checked={notify.suppressRoles}
-            label="Suppress role mentions"
-            hint="Mentions of your roles no longer count as mentioning you."
-            onChange={(suppressRoles) => update({ suppressRoles })}
-          />
-          <Switch
-            checked={notify.muted}
-            label="Mute this server"
-            hint="No notifications and no unread highlights. Channels can be set apart from their right-click menu."
-            onChange={(muted) => update({ muted })}
-          />
-        </>
-      ) : (
-        <p class="voice-form__hint">Connect to a server to change its notifications.</p>
-      )}
-      <p class="voice-form__hint">Voice server notifications are separate from Invid.au's messages. Mute notifications in the tray menu silences both.</p>
-
-      <Switch
-        checked={prefs.mentionSound}
-        label="Mention sound"
-        hint="Played when someone mentions you, whatever the sound pack."
-        onChange={(mentionSound) => change({ mentionSound })}
-      />
-      <div class="field">
-        <label for="voice-mention-volume">Mention sound volume</label>
-        <div class="vsettings__row">
+      <fieldset class="vsettings__group">
+        <legend>Sound pack</legend>
+        <div class="field">
+          <label for="voice-pack">Sound pack</label>
+          <div class="vsettings__row">
+            <select id="voice-pack" class="input input--lg" value={prefs.soundPack} onChange={(event) => change({ soundPack: event.currentTarget.value })}>
+              {BUILT_IN_PACKS.map((pack) => <option key={pack.id} value={pack.id}>{pack.name}</option>)}
+              {packs.map((pack) => <option key={pack.id} value={`custom:${pack.id}`}>{pack.name}</option>)}
+            </select>
+            <button
+              type="button"
+              class="button button--sm"
+              title="Choose a folder of audio files named after the events, such as mic_muted.wav. Events without a file use the tone."
+              onClick={() => picker.current?.click()}
+            >
+              <Icon name="folder_open" size={18} />Add a pack…
+            </button>
+            {custom && <IconButton icon="delete" label={`Remove ${custom.name}`} size="md" onClick={() => void remove(custom)} />}
+          </div>
           <input
-            id="voice-mention-volume"
-            type="range"
-            min={0}
-            max={1}
-            step={0.05}
-            disabled={!prefs.mentionSound}
-            value={prefs.mentionVolume}
-            onInput={(event) => change({ mentionVolume: Number(event.currentTarget.value) })}
+            ref={picker}
+            type="file"
+            multiple
+            hidden
+            aria-label="Choose a sound pack folder"
+            {...{ webkitdirectory: true }}
+            onChange={(event) => { void add(event.currentTarget.files); event.currentTarget.value = ""; }}
           />
-          <button type="button" class="button button--sm" onClick={() => playMentionSound(true)}><Icon name="play_arrow" size={18} />Play</button>
         </div>
-      </div>
+      </fieldset>
+
+      <fieldset class="vsettings__group">
+        <legend>Events</legend>
+        <div class="vsettings__row">
+          <span>Sound events</span>
+          <button type="button" class="button button--sm" disabled={off} onClick={() => change({ soundsOff: everyEvent(!allOn) })}>
+            {allOn ? "Switch all off" : "Switch all on"}
+          </button>
+        </div>
+        <ul class={`vsounds${off ? " is-off" : ""}`} aria-label="Sound events">
+          {SOUND_EVENTS.map((event) => {
+            const on = !soundOff(prefs.soundsOff, event.id);
+            const toggled = prefs.soundsOff.includes(event.id) ? prefs.soundsOff.filter((id) => id !== event.id) : [...prefs.soundsOff, event.id];
+            return (
+              <li key={event.id}>
+                <label class="switch">
+                  <input type="checkbox" role="switch" checked={on && !off} disabled={off} onChange={() => change({ soundsOff: toggled })} />
+                  <span class="switch__track" />
+                  <span class="switch__text"><span>{event.label}</span><small><code>{event.id}</code></small></span>
+                </label>
+                {!off && <IconButton icon="play_arrow" label={`Play: ${event.label}`} size="md" onClick={() => playSound(event.id, true)} />}
+              </li>
+            );
+          })}
+        </ul>
+      </fieldset>
+
+      <fieldset class="vsettings__group">
+        <legend>Mention sound</legend>
+        <Switch
+          checked={prefs.mentionSound}
+          label="Mention sound"
+          hint="Played when someone mentions you, whatever the sound pack."
+          onChange={(mentionSound) => change({ mentionSound })}
+        />
+        <div class="field">
+          <label for="voice-mention-volume">Mention sound volume</label>
+          <div class="vsettings__row">
+            <input
+              id="voice-mention-volume"
+              type="range"
+              min={0}
+              max={1}
+              step={0.05}
+              disabled={!prefs.mentionSound}
+              value={prefs.mentionVolume}
+              onInput={(event) => change({ mentionVolume: Number(event.currentTarget.value) })}
+            />
+            <button type="button" class="button button--sm" onClick={() => playMentionSound(true)}><Icon name="play_arrow" size={18} />Play</button>
+          </div>
+        </div>
+      </fieldset>
     </>
   );
 }
 
-function Hotkeys({ prefs, change, failed, connected }: SectionProps & { failed: string[]; connected: boolean }) {
+export function Hotkeys({ prefs, change, failed, connected }: VoicePrefsProps & { failed: string[]; connected: boolean }) {
   const [capturing, setCapturing] = useState<number | null>(null);
   const set = (hotkeys: Hotkey[]) => change({ hotkeys });
   const update = (index: number, patch: Partial<Hotkey>) => set(prefs.hotkeys.map((hotkey, at) => (at === index ? { ...hotkey, ...patch } : hotkey)));
@@ -491,63 +390,70 @@ function Hotkeys({ prefs, change, failed, connected }: SectionProps & { failed: 
 
   return (
     <>
-      {prefs.hotkeys.length === 0 && <p class="voice-form__hint">No hotkeys yet. Add one to mute, talk or switch microphone from the keyboard.</p>}
-      <ul class="vhotkeys" aria-label="Hotkeys">
-        {prefs.hotkeys.map((hotkey, index) => {
-          const label = HOTKEY_ACTIONS.find((action) => action.id === hotkey.action)?.label ?? hotkey.action;
-          const clash = hotkey.keys && prefs.hotkeys.some((other, at) => at !== index && other.keys === hotkey.keys);
-          return (
-            <li key={index}>
-              <select class="input" aria-label={`Action for hotkey ${index + 1}`} value={hotkey.action} onChange={(event) => update(index, { action: event.currentTarget.value })}>
-                {HOTKEY_ACTIONS.map((action) => <option key={action.id} value={action.id}>{action.label}</option>)}
-              </select>
-              <button
-                type="button"
-                data-hotkey-capture
-                class={`button button--sm vhotkeys__keys${capturing === index ? " is-capturing" : ""}`}
-                aria-label={capturing === index ? `Press the keys for ${label}` : `Keys for ${label}: ${keysLabel(hotkey.keys)}`}
-                onClick={() => setCapturing(capturing === index ? null : index)}
-                onBlur={() => setCapturing((current) => (current === index ? null : current))}
-                onKeyDown={(event) => {
-                  if (capturing !== index) return;
-                  event.preventDefault();
-                  event.stopPropagation();
-                  if (event.code === "Escape") return setCapturing(null);
-                  const keys = keysOf(event);
-                  if (!keys) return;
-                  update(index, { keys });
-                  setCapturing(null);
-                }}
-              >
-                {capturing === index ? "Press keys…" : keysLabel(hotkey.keys)}
-              </button>
-              <IconButton icon="delete" label={`Remove hotkey for ${label}`} size="md" onClick={() => set(prefs.hotkeys.filter((_, at) => at !== index))} />
-              {clash && <small class="vhotkeys__note">These keys are bound twice; both actions will run.</small>}
-              {hotkey.keys && failed.includes(hotkey.keys) && <small class="vhotkeys__note">Another app holds these keys, so they only work while Invid Desktop has the focus.</small>}
-              {prefs.globalHotkeys && isBareKey(hotkey.keys) && <small class="vhotkeys__note">A single key is taken from other apps while you are connected. Pick a key you don't type with, or add Ctrl, Alt or Shift.</small>}
-            </li>
-          );
-        })}
-      </ul>
-      <div class="vsettings__row">
-        <button type="button" class="button button--sm" onClick={() => set([...prefs.hotkeys, { action: unused.id, keys: "" }])}><Icon name="add" size={18} />Add hotkey</button>
-      </div>
-      <Switch
-        checked={prefs.globalHotkeys}
-        label="Work while another app has the focus"
-        hint="Hotkeys are active only while you are connected to a server. Mouse buttons cannot be bound."
-        onChange={(globalHotkeys) => change({ globalHotkeys })}
-      />
-      {!connected && <p class="voice-form__hint">Connect to a server to try your hotkeys.</p>}
+      <fieldset class="vsettings__group">
+        <legend>Hotkeys</legend>
+        {prefs.hotkeys.length === 0 && <p class="voice-form__hint">No hotkeys yet. Add one to mute, talk or switch microphone from the keyboard.</p>}
+        <ul class="vhotkeys" aria-label="Hotkeys">
+          {prefs.hotkeys.map((hotkey, index) => {
+            const label = HOTKEY_ACTIONS.find((action) => action.id === hotkey.action)?.label ?? hotkey.action;
+            const clash = hotkey.keys && prefs.hotkeys.some((other, at) => at !== index && other.keys === hotkey.keys);
+            return (
+              <li key={index}>
+                <select class="input" aria-label={`Action for hotkey ${index + 1}`} value={hotkey.action} onChange={(event) => update(index, { action: event.currentTarget.value })}>
+                  {HOTKEY_ACTIONS.map((action) => <option key={action.id} value={action.id}>{action.label}</option>)}
+                </select>
+                <button
+                  type="button"
+                  data-hotkey-capture
+                  class={`button button--sm vhotkeys__keys${capturing === index ? " is-capturing" : ""}`}
+                  aria-label={capturing === index ? `Press the keys for ${label}` : `Keys for ${label}: ${keysLabel(hotkey.keys)}`}
+                  onClick={() => setCapturing(capturing === index ? null : index)}
+                  onBlur={() => setCapturing((current) => (current === index ? null : current))}
+                  onKeyDown={(event) => {
+                    if (capturing !== index) return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    if (event.code === "Escape") return setCapturing(null);
+                    const keys = keysOf(event);
+                    if (!keys) return;
+                    update(index, { keys });
+                    setCapturing(null);
+                  }}
+                >
+                  {capturing === index ? "Press keys…" : keysLabel(hotkey.keys)}
+                </button>
+                <IconButton icon="delete" label={`Remove hotkey for ${label}`} size="md" onClick={() => set(prefs.hotkeys.filter((_, at) => at !== index))} />
+                {clash && <small class="vhotkeys__note">These keys are bound twice; both actions will run.</small>}
+                {hotkey.keys && failed.includes(hotkey.keys) && <small class="vhotkeys__note">Another app holds these keys, so they only work while Invid Desktop has the focus.</small>}
+                {prefs.globalHotkeys && isBareKey(hotkey.keys) && <small class="vhotkeys__note">A single key is taken from other apps while you are connected. Pick a key you don't type with, or add Ctrl, Alt or Shift.</small>}
+              </li>
+            );
+          })}
+        </ul>
+        <div class="vsettings__row">
+          <button type="button" class="button button--sm" onClick={() => set([...prefs.hotkeys, { action: unused.id, keys: "" }])}><Icon name="add" size={18} />Add hotkey</button>
+        </div>
+      </fieldset>
+      <fieldset class="vsettings__group">
+        <legend>While in another app</legend>
+        <Switch
+          checked={prefs.globalHotkeys}
+          label="Work while another app has the focus"
+          hint="Hotkeys are active only while you are connected to a server. Mouse buttons cannot be bound."
+          onChange={(globalHotkeys) => change({ globalHotkeys })}
+        />
+        {!connected && <p class="voice-form__hint">Connect to a server to try your hotkeys.</p>}
+      </fieldset>
     </>
   );
 }
 
 const AWAY_AFTER = [0, 5, 10, 15, 30, 60];
 
-function Away({ prefs, change }: SectionProps) {
+export function Away({ prefs, change }: VoicePrefsProps) {
   return (
-    <>
+    <fieldset class="vsettings__group">
+      <legend>Away</legend>
       <Switch
         checked={prefs.rememberMute}
         label="Remember mute and deafen"
@@ -571,6 +477,79 @@ function Away({ prefs, change }: SectionProps) {
         hint="Your microphone and speakers come back on when you return."
         onChange={(awayMutes) => change({ awayMutes })}
       />
+    </fieldset>
+  );
+}
+
+const LEVEL_HINTS: Record<ServerNotifyLevel, string> = {
+  all: "A notification for every message in the channels you can see.",
+  mentions: "Only when someone mentions you, your role, @everyone or @here.",
+  nothing: "No notifications from this server.",
+};
+
+/**
+ * The connected server's notifications (services/voice/notifications.ts),
+ * kept apart from Invid.au's. Channels are set from their context menu.
+ */
+export function VoiceNotifications({ server }: { server?: { id: string; name: string } }) {
+  const serverId = server?.id;
+  const [notify, setNotify] = useState<ServerNotifyPrefs | null>(() => (serverId ? loadServerNotifyPrefs(serverId) : null));
+  useEffect(() => {
+    if (!serverId) return setNotify(null);
+    setNotify(loadServerNotifyPrefs(serverId));
+    return onServerNotifyPrefs((id, next) => { if (id === serverId) setNotify(next); });
+  }, [serverId]);
+  const update = (patch: Partial<Omit<ServerNotifyPrefs, "channels">>) => { if (serverId) updateServerNotifyPrefs(serverId, patch); };
+
+  return (
+    <>
+      {server && notify ? (
+        <fieldset class="vsettings__group">
+          <legend>{server.name}</legend>
+          <div class="vmodes" role="radiogroup" aria-label={`Notifications for ${server.name}`}>
+            {SERVER_NOTIFY_LEVELS.map((level) => (
+              <label class={`vmode${notify.level === level.id ? " is-active" : ""}`} key={level.id}>
+                <input type="radio" name="voice-notify-level" checked={notify.level === level.id} onChange={() => update({ level: level.id })} />
+                <span><strong>{level.label}</strong><small>{LEVEL_HINTS[level.id]}</small></span>
+              </label>
+            ))}
+          </div>
+          <Switch
+            checked={notify.suppressEveryone}
+            label="Suppress @everyone and @here"
+            hint="They no longer count as mentioning you."
+            onChange={(suppressEveryone) => update({ suppressEveryone })}
+          />
+          <Switch
+            checked={notify.suppressRoles}
+            label="Suppress role mentions"
+            hint="Mentions of your roles no longer count as mentioning you."
+            onChange={(suppressRoles) => update({ suppressRoles })}
+          />
+          <Switch
+            checked={notify.muted}
+            label="Mute this server"
+            hint="No notifications and no unread highlights. Channels can be set apart from their right-click menu."
+            onChange={(muted) => update({ muted })}
+          />
+        </fieldset>
+      ) : (
+        <p class="voice-form__hint">Connect to a server to change its notifications.</p>
+      )}
+      <p class="voice-form__hint">Voice server notifications are separate from Invid.au's messages. Mute all notifications (Messages tab, or the tray menu) silences both.</p>
+    </>
+  );
+}
+
+/** Your own security code and devices on the connected server, as your Client info shows them. */
+export function Security({ voice, state, onConfirm }: { voice: VoiceClient; state: VoiceState; onConfirm: (confirm: Confirm) => void }) {
+  const me = state.phase === "connected" ? state.me : undefined;
+  if (!me) return <p class="voice-form__hint">Connect to a server to see your security code and devices there.</p>;
+  return (
+    <>
+      <SecurityCode voice={voice} state={state} member={me} />
+      {state.server && <p class="voice-form__hint">Encryption keys are per server: this is {state.server.name}.</p>}
+      <OwnDevices voice={voice} state={state} onConfirm={onConfirm} />
     </>
   );
 }

@@ -48,9 +48,33 @@ _Avoid_: Room, lobby
 A named place on a **Voice server** for text chat, attachments and files only. Nobody sits in it or talks in it, and it is never the **Default channel**.
 _Avoid_: Chat room, text-only channel
 
+**Category**:
+A named, collapsible heading with an icon that groups **Channels** in a **Voice server**'s channel list. The server keeps it, so everyone sees the same ones. A channel is in at most one. Needs the `categories` **Feature**.
+_Avoid_: Folder, group, section
+
+**Description**:
+The longer text of a **Channel**, shown in **Channel info**, where web links open in the browser and picture links load only on request. Not the topic, which is the short line under the channel's name. Needs the `channel.description` **Feature**.
+_Avoid_: About, summary
+
+**User limit**:
+The most people a voice **Channel** holds at once. A full channel refuses newcomers, except people who may manage channels, such as **Admins**, and people moved in by someone who may move people. Needs the `channel.limit` **Feature**.
+_Avoid_: Capacity, slots, max users (that is the whole server's size)
+
+**Channel info**:
+The panel beside a **Channel**'s chat with its details and **Description**.
+_Avoid_: Channel details, channel settings (that is the dialog an **Admin** edits it in)
+
+**Feature**:
+An optional ability a **Voice server** lists by name in what it tells the app, added without a new protocol number. The app shows what a server lists and hides the rest.
+_Avoid_: Capability, flag, extension
+
 **Default channel**:
 The **Channel** a person lands in when their **Connection** opens.
 _Avoid_: Lobby, home channel
+
+**Source**:
+The screen or window a person shares. Picked in the app on Windows, or by the system's picker where the app can't list them.
+_Avoid_: Display, monitor, capture target
 
 **Voice pass**:
 A short-lived statement from Invid.au of who a person is, made out to one **Voice server**. It is how the server knows the person's name without ever seeing their Invid session.
@@ -65,7 +89,7 @@ A **Voice server** the person has connected to, kept so they can return in one c
 _Avoid_: Bookmark, favourite
 
 **Admin**:
-A person who may manage a **Voice server** from the app: its **Channels**, and moving, muting, kicking and banning people. The only role today.
+A person who may manage a **Voice server** from the app: its **Channels**, and moving, muting, kicking and banning people. The top role: it holds every permission.
 _Avoid_: Moderator, owner, operator
 
 **Privilege key**:

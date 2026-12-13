@@ -30,3 +30,14 @@ test('nothing stored is the defaults; the old sounds switch is the "No sounds" p
   assert.equal(cleanVoicePrefs({ soundsEnabled: false }).soundPack, 'off');
   assert.equal('soundsEnabled' in cleanVoicePrefs({ soundsEnabled: false }), false);
 });
+
+test('screen share choices are kept only when they are ones the popover offers', () => {
+  assert.deepEqual(
+    [cleanVoicePrefs({ shareHeight: 720, shareFps: 60, shareAudio: false })].map(({ shareHeight, shareFps, shareAudio }) => [shareHeight, shareFps, shareAudio]),
+    [[720, 60, false]],
+  );
+  const odd = cleanVoicePrefs({ shareHeight: 1440, shareFps: 24, shareAudio: 'yes' });
+  assert.equal(odd.shareHeight, 1080);
+  assert.equal(odd.shareFps, 30);
+  assert.equal(odd.shareAudio, true);
+});

@@ -4,8 +4,8 @@
 import { useEffect, useState } from "preact/hooks";
 import { addressOf } from "./bookmarks";
 import type { OwnDevice } from "./keys";
-import type { MediaStatus, ScreenShare } from "./media";
-import type { Attachment, Ban, Channel, CustomEmoji, FileLimit, Me, Member, Override, Quality, Role, TextMessage, Thread, VoiceService } from "./types";
+import type { MediaStatus, ScreenShare, ShareInfo } from "./media";
+import type { Attachment, Ban, Category, Channel, CustomEmoji, Feature, FileLimit, Me, Member, Override, Quality, Role, TextMessage, Thread, VoiceService } from "./types";
 
 /**
  * A channel's or thread's text: a window of its history (paging.ts), not all
@@ -42,6 +42,10 @@ export interface VoiceState {
   server?: { id: string; name: string; version: string };
   me?: Me;
   channels: Channel[];
+  /** Channel categories, in list order; empty on servers without them. */
+  categories: Category[];
+  /** What the server can do beyond protocol 1 (see `hasFeature`). */
+  features: string[];
   members: Member[];
   /** Whether the server's voice service is up. Text works without it. */
   service: VoiceService;
@@ -53,7 +57,10 @@ export interface VoiceState {
   deafened: boolean;
   speaking: number[];
   shares: ScreenShare[];
-  sharing: boolean;
+  /** This app's own screen share, what and how, while it runs; null when not sharing. */
+  share: ShareInfo | null;
+  /** Bumped to open the screen share popover (the toggle_share hotkey). */
+  sharePrompt: number;
   text: Record<string, ChannelText>;
   /** Unread text messages by channel, for channels not on screen. */
   unread: Record<string, number>;
@@ -111,12 +118,26 @@ export interface VoiceState {
   slowUntil: Record<string, number>;
   /** The latest request to show a message in another channel or thread; the screen selecting channels follows it. */
   jump: JumpRequest | null;
+  /** Pokes waiting to be closed, oldest first. */
+  pokes: ReceivedPoke[];
 }
 
 /** The newest message read in a channel, and how many messages after it mention this person (server's count). */
 export interface ReadMarker {
   lastReadId: number;
   mentions: number;
+}
+
+/** A poke someone sent this person, shown until they close it. */
+export interface ReceivedPoke {
+  /** Increasing, for keys. */
+  id: number;
+  from: { id: number; name: string };
+  at: number;
+  /** The note, opened; null when there was none. */
+  note: string | null;
+  /** A note came but this device couldn't open it or check who signed it. */
+  unreadable: boolean;
 }
 
 /** What a server log entry is about, for filtering. */
@@ -136,6 +157,8 @@ export interface LogEntry {
 export const IDLE: VoiceState = {
   phase: "idle",
   channels: [],
+  categories: [],
+  features: [],
   members: [],
   service: "stopped",
   channelId: null,
@@ -145,7 +168,8 @@ export const IDLE: VoiceState = {
   deafened: false,
   speaking: [],
   shares: [],
-  sharing: false,
+  share: null,
+  sharePrompt: 0,
   text: {},
   unread: {},
   notice: "",
@@ -175,6 +199,7 @@ export const IDLE: VoiceState = {
   pinsChanged: {},
   slowUntil: {},
   jump: null,
+  pokes: [],
 };
 
 export const EMPTY_TEXT: ChannelText = {
@@ -212,5 +237,8 @@ export function useVoice(client: VoiceSource): VoiceState {
   }, [client]);
   return state;
 }
+
+/** Whether the connected server has an optional ability; screens hide what it lacks. */
+export const hasFeature = (state: VoiceState, feature: Feature) => state.features.includes(feature);
 
 export const serverLabel = (state: VoiceState) => state.server?.name ?? (state.address ? addressOf(state.address) : "Voice server");

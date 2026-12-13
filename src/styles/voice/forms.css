@@ -36,3 +36,92 @@
 .fingerprint + .alert {
   margin-top: 16px;
 }
+
+/* Create or edit a channel or category */
+.dialog:has(.vchannel-form) .dialog__foot {
+  padding-top: 16px;
+  border-top: 1px solid var(--ui-border);
+}
+
+/* The name field, led by the icon the channel or category will have. */
+.vname {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--ui-control-border);
+  border-radius: var(--ui-radius-control);
+  background: var(--ui-sunken);
+}
+
+.vname:focus-within {
+  border-color: var(--ui-accent);
+  box-shadow: var(--ui-focus-ring);
+}
+
+.vname > .icon {
+  flex: none;
+  color: var(--ui-text-3);
+}
+
+.vname input {
+  flex: 1;
+  min-width: 0;
+  height: 42px;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--ui-text);
+  font-size: 14px;
+}
+
+/* Labels a group of controls the way .field labels a field. */
+.vchannel-form__label {
+  color: var(--ui-text-2);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.vchannel-form__description {
+  min-height: 112px;
+  resize: vertical;
+}
+
+.vchannel-form__limit {
+  width: 120px;
+}
+
+/* A category's icon, picked from a grid of the icons the server takes. */
+.vicons {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.vicon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 40px;
+  border: 1px solid var(--ui-control-border);
+  border-radius: var(--ui-radius-control);
+  color: var(--ui-text-2);
+  cursor: pointer;
+}
+
+.vicon:hover {
+  background: var(--ui-raised);
+  color: var(--ui-text);
+}
+
+.vicon.is-active {
+  border-color: var(--ui-accent);
+  background: var(--ui-accent-tint);
+  color: var(--ui-accent-text);
+}
+
+.vicon:has(input:focus-visible) {
+  box-shadow: var(--ui-focus-ring);
+}

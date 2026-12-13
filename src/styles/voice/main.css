@@ -1,5 +1,5 @@
-/* Voice mode's main area: the connect card, the channel's layout and its
-   header with the log badge and voice status. */
+/* Voice mode's main area: the connect card, the channel's layout, its
+   header with the actions menu and voice button, and Channel info. */
 
 /* Main area for a saved server that is not connected */
 .vconnect {
@@ -76,8 +76,8 @@
 
 .vbadge {
   position: absolute;
-  top: 0;
-  right: 0;
+  top: -5px;
+  right: -5px;
   min-width: 16px;
   height: 16px;
   padding: 0 4px;
@@ -102,8 +102,9 @@
 }
 
 .voice__channel-title {
-  display: grid;
+  display: flex;
   flex: 1;
+  flex-direction: column;
   min-width: 0;
 }
 
@@ -111,16 +112,87 @@
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  font-weight: 600;
+  line-height: 1.3;
 }
 
 .voice__channel-title strong .icon {
+  flex: none;
   color: var(--ui-text-3);
 }
 
-.voice__channel-title small {
+.voice__channel-title strong span:last-child,
+.voice__channel-topic {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* The grey line under the name: lock, slow mode, topic. */
+.voice__channel-title small {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin-top: 2px;
+  color: var(--ui-text-3);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.voice__channel-title small > * {
+  flex: none;
+}
+
+.voice__channel-title small > .voice__channel-topic {
+  flex: 0 1 auto;
+}
+
+.voice__channel-tools {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.voice__channel-tools .vsearch {
+  margin-right: 4px;
+}
+
+.voice__channel-tools .vbadged {
+  margin-left: 2px;
+}
+
+.voice__channel-menu {
+  top: calc(100% + 8px);
+  right: 0;
+  width: 220px;
+}
+
+.voice__channel-menu .menu__item > .icon {
+  color: var(--ui-text-3);
+}
+
+.voice__channel-menu-label {
+  flex: 1;
+}
+
+/* Join voice or Leave voice, behind a thin divider. */
+.voice__channel-voice {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  height: 28px;
+  padding-left: 12px;
+  border-left: 1px solid var(--ui-border);
+}
+
+.voice__leave-icon {
+  color: var(--ui-danger-text);
 }
 
 .voice-status {
@@ -139,14 +211,6 @@
   height: 8px;
   border-radius: 50%;
   background: var(--ui-text-3);
-}
-
-.voice-status--on {
-  color: var(--ui-online);
-}
-
-.voice-status--on::before {
-  background: var(--ui-online);
 }
 
 .voice-status--connecting::before,
@@ -172,16 +236,8 @@
 
 .vslowmode {
   display: inline-flex;
-  flex: none;
   align-items: center;
-  gap: 4px;
-  height: 24px;
-  padding: 0 8px;
-  border-radius: 12px;
-  background: var(--ui-raised);
-  color: var(--ui-text-2);
-  font-size: 12px;
-  font-weight: 600;
+  gap: 2px;
   font-variant-numeric: tabular-nums;
 }
 
@@ -563,4 +619,205 @@
 
 .vthread .chat__composer {
   padding: 0 12px 12px;
+}
+
+/* Channel info: the DM details panel (.details in messages.css), beside the chat */
+
+.vinfo .details__scroll {
+  display: flex;
+  flex-direction: column;
+}
+
+.vinfo section {
+  flex: none;
+}
+
+.vinfo .vinfo__about {
+  gap: 6px;
+}
+
+.vinfo__tile {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  border-radius: var(--ui-radius-control);
+  background: var(--ui-muted-fill);
+  color: var(--ui-text-2);
+}
+
+.vinfo__about h3 {
+  margin-top: 4px;
+  font-size: 16px;
+  overflow-wrap: anywhere;
+}
+
+.vinfo__about small {
+  color: var(--ui-text-3);
+  font-size: 12px;
+}
+
+.vinfo__facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  color: var(--ui-text-2);
+  font-size: 12px;
+}
+
+.vinfo__facts > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.vinfo__facts .icon {
+  color: var(--ui-text-3);
+}
+
+.vinfo .vinfo__details {
+  gap: 2px;
+}
+
+.vinfo__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 28px;
+  font-size: 13px;
+}
+
+.vinfo__row span {
+  color: var(--ui-text-3);
+}
+
+.vinfo__row strong {
+  color: var(--ui-text-2);
+  font-weight: 600;
+  text-align: right;
+}
+
+/* The description takes the rest of the height and scrolls on its own. */
+.vinfo .vinfo__desc {
+  flex: 1 1 auto;
+  gap: 8px;
+  min-height: 200px;
+}
+
+.vinfo__desc .details__label {
+  margin-bottom: 0;
+}
+
+.vinfo__text {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+  padding-right: 4px;
+  overflow-y: auto;
+  border-radius: var(--ui-radius-control);
+  outline: none;
+  scrollbar-color: var(--ui-control-border) transparent;
+  scrollbar-width: thin;
+  user-select: text;
+}
+
+.vinfo__text:focus-visible {
+  box-shadow: 0 0 0 2px var(--ui-control-hover);
+}
+
+.vinfo__text p {
+  margin: 0;
+  color: var(--ui-text-2);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.vinfo__text p.is-empty {
+  color: var(--ui-text-3);
+}
+
+.vinfo__text a {
+  color: var(--ui-accent-text);
+  text-decoration: underline;
+}
+
+.vinfo__image {
+  display: block;
+  flex: none;
+}
+
+.vinfo__image img {
+  display: block;
+  width: 100%;
+  max-height: 160px;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-control);
+  background: var(--ui-surface);
+  object-fit: contain;
+}
+
+/* A picture not loaded yet: the site it is on would see the viewer. */
+.vinfo__reveal {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 6px 10px;
+  border: 1px dashed var(--ui-control-border);
+  border-radius: var(--ui-radius-control);
+  background: var(--ui-surface);
+  color: var(--ui-text-2);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  text-align: left;
+}
+
+.vinfo__reveal:hover {
+  border-color: var(--ui-control-hover);
+  color: var(--ui-text);
+}
+
+.vinfo__reveal .icon {
+  flex: none;
+  color: var(--ui-text-3);
+}
+
+.vinfo__reveal span {
+  display: grid;
+  min-width: 0;
+}
+
+.vinfo__reveal small {
+  overflow: hidden;
+  color: var(--ui-text-3);
+  font-size: 11px;
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vinfo__text .vinfo__broken {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ui-text-3);
+}
+
+/* The DM panel floats over a narrow conversation; beside a channel it stays
+   in line like the other panels. */
+@media (max-width: 1100px) {
+  .details.vinfo {
+    position: static;
+    width: auto;
+    box-shadow: none;
+  }
 }

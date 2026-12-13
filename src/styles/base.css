@@ -73,6 +73,17 @@ small {
   font-variation-settings: "FILL" 1;
 }
 
+/* Icons drawn in components/glyphs.tsx: sized by font-size like the font's. */
+.glyph {
+  width: 1em;
+  height: 1em;
+  fill: none;
+  stroke: currentcolor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
 .is-accent {
   color: var(--ui-accent);
 }
@@ -865,4 +876,17 @@ textarea::placeholder {
   background: currentcolor;
   box-shadow: 0 0 0 1.5px var(--surface, var(--ui-canvas));
   transform: rotate(-45deg);
+}
+
+/* Read by screen readers, not shown. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  border: 0;
+  white-space: nowrap;
 }

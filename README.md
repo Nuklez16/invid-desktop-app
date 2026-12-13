@@ -1,11 +1,11 @@
 # Invid Desktop
 
-Invid Desktop is the Windows desktop client for Invid.au. It is built with Tauri 2, Rust, Preact, TypeScript and Vite, and has two modes:
+Invid Desktop is the Windows desktop client for Invid.au. It is built with Tauri 2, Rust, Preact, TypeScript and Vite, and has two modes, switched in the title bar (Ctrl+1 and Ctrl+2):
 
 - **Messages** covers Invid.au itself: sign-in with two-factor authentication, the direct-message inbox (conversations, replies, reactions, photos, groups), friends and notifications. The app keeps running in the system tray.
-- **Connections** covers self-hosted voice servers (the separate `invid-voice-server` package): voice channels and text channels, chat with attachments, channel files and screen sharing. Voice, text, attachments and files are end-to-end encrypted, and the connection to the server is TLS 1.3 with post-quantum key exchange.
+- **Voice** covers self-hosted voice servers (the separate `invid-voice-server` package): voice channels and text channels, chat with attachments, channel files and screen sharing. Voice, text, attachments and files are end-to-end encrypted, and the connection to the server is TLS 1.3 with post-quantum key exchange.
 
-Releases are Windows x64 only. A Linux build runs for development, but it has no voice because WebKitGTK lacks WebRTC.
+Releases are Windows x64 only. A Linux build runs for development, but it has no voice because WebKitGTK lacks WebRTC. Choosing a screen or window to share inside the app is Windows-only too; elsewhere the system's own picker is used.
 
 Further reading:
 
@@ -19,7 +19,7 @@ Further reading:
 | Path | What it is |
 | --- | --- |
 | `src/` | The frontend (Preact and TypeScript): app shell, screens under `features/`, the Invid.au API client under `services/api/`, voice servers and end-to-end encryption under `services/voice/`, the tray menu window under `tray/`, and the setup window under `setup/` |
-| `src-tauri/` | The app's native crate: windows, tray, native commands, the loopback TLS tunnel to voice servers, Tauri configuration and capabilities |
+| `src-tauri/` | The app's native crate: windows, tray, native commands, the loopback TLS tunnel to voice servers, native screen capture, Tauri configuration and capabilities |
 | `setup/` | Invid.au Setup, the branded first-install app that wraps the NSIS installer. Its native crate is in `setup/src-tauri/` and its frontend in `src/setup/`. |
 | `tests/e2e/` | Playwright browser tests |
 | `scripts/` | Release helpers |
@@ -52,13 +52,13 @@ npm run tauri dev
 
 | Layer | Command | Covers | Runs in CI |
 | --- | --- | --- | --- |
-| Unit | `npm run test:unit` | The end-to-end encryption library (`src/services/voice/e2ee/*.test.ts`): key wraps, signatures, tamper rejection, pinning, sealed messages and file records. Runs under Node's test runner, with no browser. | Every pull request, and before signing in both release workflows |
+| Unit | `npm run test:unit` | The end-to-end encryption library (`src/services/voice/e2ee/*.test.ts`): key wraps, signatures, tamper rejection, pinning, sealed messages and file records. Also the plain modules in `src/services/voice/*.test.ts`: the key manager, permissions, paging, search, mentions, notifications, preferences, file types, links in descriptions, the channel list and its reordering, the screen capture wire format and upload failure wording. Runs under Node's test runner, with no browser. | Every pull request, and before signing in both release workflows |
 | Browser | `npm run test:e2e` | Builds both frontends, then runs Playwright against them with a mocked Invid.au API: sign-in, messages, friends, notifications, settings, and every state of the setup window | Every pull request |
-| Voice browser | part of `npm run test:e2e` | `tests/e2e/voice.spec.ts`: two signed-in windows against a real voice server and LiveKit. Covers voice, text, files, admin actions, and encryption (no plaintext on the server, security codes, frame encryption, key sharing, the history device). | No. It skips itself when the voice server checkout is missing. |
-| Rust, app | `cd src-tauri && cargo test` | The voice tunnel: fingerprints, the TLS 1.3 / X25519MLKEM768-only policy against test servers, refusing an out-of-date server, and surviving a failed accept | Pull requests that change native code, and before signing in both release workflows |
+| Voice browser | part of `npm run test:e2e` | `tests/e2e/voice*.spec.ts`: signed-in windows against a real voice server and LiveKit. Covers voice, text, files, admin actions, roles, categories, channel info, the screen share popover and in-app picker (through a test stand-in for native capture), and encryption (no plaintext on the server, security codes, frame encryption, key sharing, the history device). | No. They skip themselves when the voice server checkout is missing. |
+| Rust, app | `cd src-tauri && cargo test` | The voice tunnel: fingerprints, the TLS 1.3 / X25519MLKEM768-only policy against test servers, refusing an out-of-date server, and surviving a failed accept. Link validation for `open_external`, and the screen capture framing (frame conversion, and the loopback socket's handshake, origin check and messages). | Pull requests that change native code, and before signing in both release workflows |
 | Rust, setup | `cargo test --manifest-path setup/src-tauri/Cargo.toml` (needs the variables below) | Version comparison for existing installs | Pull requests that change native code |
 
-To run the browser tests, install Chromium for Playwright first. Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE` to use a system Chromium instead.
+To run the browser tests, install Chromium for Playwright first. Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE` to use a system Chromium instead. Playwright reuses preview servers already running on ports 4173 and 4174, so several specs can run at once against one build.
 
 ```sh
 npx playwright install chromium

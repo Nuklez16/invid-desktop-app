@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  can, canGrant, canServer, canTouchRole, memberCanView, memberColour, outranks, rolesOf, sendBlockReason, timedOut, type PermissionState,
+  can, canGrant, canServer, canTouchRole, memberCanView, memberColour, outranks, rolesOf, safeRole, sendBlockReason, timedOut, type PermissionState,
 } from './permissions.ts';
 import type { Role } from './types.ts';
 
@@ -97,4 +97,16 @@ test('who can view a channel, for a new text key: overrides as the server resolv
   assert.equal(memberCanView(view, 'staff', 9, false), false);
   assert.equal(memberCanView(view, 'general', 9, false), true);
   assert.equal(memberCanView(view, 'general', 3, true), true);
+});
+
+test('safeRole keeps #rrggbb colours and drops anything else', () => {
+  assert.equal(safeRole(role('a', 1, { colour: '#e5484d' })).colour, '#e5484d');
+  assert.equal(safeRole(role('a', 1, { colour: '#ABCDEF' })).colour, '#ABCDEF');
+  assert.equal(safeRole(role('a', 1)).colour, null);
+  for (const colour of ['red', '#fff', '#12345678', 'red; background: url(https://x.example/)', '#123456 ', 'var(--x)', '#12345g', '']) {
+    assert.equal(safeRole(role('a', 1, { colour })).colour, null, colour);
+  }
+  assert.equal(safeRole(role('a', 1, { colour: 7 as unknown as string })).colour, null);
+  const kept = role('b', 2, { colour: '#000000' });
+  assert.equal(safeRole(kept), kept);
 });

@@ -1,30 +1,64 @@
-/* Voice settings: tabs, transmit modes, the channel type choice, the level
-   meter, sound packs and hotkeys. */
+/* Settings (src/app/Settings.tsx): tabs, transmit modes, the channel type
+   choice, the level meter, sound packs and hotkeys. */
 
-/* Voice settings */
+/* Settings: 820 x 640 or the window, whichever is smaller. The tab list and
+   the footer stay put and only the open tab scrolls. */
 .dialog:has(.vsettings) {
-  width: min(760px, 100%);
+  width: min(820px, 100%);
+  height: min(640px, 100%);
+}
+
+.dialog:has(.vsettings) .dialog__head {
+  align-items: center;
+  padding: 16px 16px 12px 20px;
+  border-bottom: 1px solid var(--ui-border);
+}
+
+.dialog:has(.vsettings) .dialog__body {
+  display: flex;
+  flex: 1;
+  padding: 0;
+  overflow: hidden;
+}
+
+.dialog:has(.vsettings) .dialog__foot {
+  align-items: center;
+  padding: 12px 20px;
+  border-top: 1px solid var(--ui-border);
+}
+
+.vsettings__saved {
+  margin-right: auto;
+  color: var(--ui-text-3);
+  font-size: 12px;
 }
 
 .vsettings {
   display: grid;
-  grid-template-columns: 168px minmax(0, 1fr);
-  gap: 20px;
-  height: min(60vh, 520px);
+  flex: 1;
+  grid-template-columns: 180px minmax(0, 1fr);
+  min-height: 0;
 }
 
 .vsettings__tabs {
   display: grid;
   align-content: start;
   gap: 2px;
+  min-width: 0;
+  padding: 12px 8px;
+  border-right: 1px solid var(--ui-border);
 }
 
 .vsettings__tab {
   display: flex;
   align-items: center;
   gap: 10px;
-  min-height: 40px;
-  padding: 0 12px;
+  min-width: 0;
+  min-height: 36px;
+  padding: 0 10px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   border: 0;
   border-radius: var(--ui-radius-control);
   background: none;
@@ -41,14 +75,15 @@
 }
 
 .vsettings__tab.is-active {
-  background: var(--ui-accent-tint);
+  background: var(--ui-raised);
   color: var(--ui-text);
 }
 
 .vsettings__panel {
   align-content: start;
+  gap: 24px;
   min-height: 0;
-  padding: 2px 10px 2px 2px;
+  padding: 20px 14px 24px 24px;
   overflow-y: auto;
   /* A long section, such as Sounds, shows that it scrolls. */
   scrollbar-gutter: stable;
@@ -69,6 +104,11 @@
   border: 2px solid var(--ui-raised);
   border-radius: 5px;
   background: var(--ui-text-3);
+}
+
+.vsettings__title {
+  font-size: 16px;
+  font-weight: 700;
 }
 
 .vsounds.is-off {
@@ -259,11 +299,14 @@
 @media (max-width: 640px) {
   .vsettings {
     grid-template-columns: 1fr;
-    height: auto;
+    grid-template-rows: auto minmax(0, 1fr);
   }
 
   .vsettings__tabs {
     grid-auto-flow: column;
     overflow-x: auto;
+    padding: 8px;
+    border-right: 0;
+    border-bottom: 1px solid var(--ui-border);
   }
 }

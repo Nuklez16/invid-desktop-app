@@ -4,8 +4,8 @@ import { addressOf, loadBookmarks, removeBookmark, type Bookmark } from "../../s
 import { useVoice, type VoiceClient, type VoiceState } from "../../services/voice/client";
 import { jumpTo } from "../../services/voice/incoming";
 import { loadServerNotifyPrefs, onServerNotifyPrefs, type ServerNotifyPrefs } from "../../services/voice/notifications";
-import type { Channel, ChannelKind, Member } from "../../services/voice/types";
-import { channelMenu, memberMenu, serverMenu } from "./menus";
+import type { Category, Channel, ChannelKind, Member } from "../../services/voice/types";
+import { categoryMenu, channelMenu, memberMenu } from "./menus";
 import { act, sameAddress, type Address } from "./util";
 
 /** A notification asked to open this message; taken by the next `showConnected`. */
@@ -20,8 +20,9 @@ export function requestVoiceJump(channelId: string, messageId: number): void {
 export type Ask =
   | { kind: "text"; title: string; label: string; action: string; optional?: boolean; maxLength: number; run: (value: string) => Promise<unknown> }
   | { kind: "channel"; channel: Channel }
-  | { kind: "newChannel"; channelKind: ChannelKind }
-  | { kind: "settings" }
+  /** Creates a channel, or a category; a channel can start in a category. */
+  | { kind: "newChannel"; channelKind: ChannelKind | "category"; categoryId?: string | null }
+  | { kind: "category"; category: Category }
   | { kind: "info"; member: Member }
   | { kind: "volume"; member: Member }
   | { kind: "files"; channelId: string }
@@ -45,7 +46,8 @@ export interface VoiceUi {
   /** Shows the connected server and the channel the person is in. */
   showConnected(): void;
   select(channelId: string): void;
-  forget(server: Bookmark): void;
+  /** Removes a saved server, disconnecting first when it is the live one; the view moves to the connected or first saved server. */
+  forget(server: Bookmark): Promise<void>;
   /** Opens the connect dialog: for a new address, or for a saved server. */
   connect(bookmark?: Bookmark): void;
   ask: Ask | null;
@@ -56,13 +58,12 @@ export interface VoiceUi {
   closeConnect(): void;
   /** Joins a voice channel; text channels have no voice to join. */
   join(channel: Channel): void;
-  createChannel(kind?: ChannelKind): void;
-  openFiles(channel: Channel): void;
-  /** Puts a dragged person in a channel, or out of voice with null. Moving yourself is joining. */
+  createChannel(kind: ChannelKind | "category", categoryId?: string | null): void;
+  /** Puts a person held and dropped (useMemberDrag) in a channel, or out of voice with null. Moving yourself is joining. */
   drop(memberId: number, channelId: string | null): void;
   channelMenu(event: MouseEvent, channel: Channel): void;
   memberMenu(event: MouseEvent, member: Member): void;
-  serverMenu(event: MouseEvent): void;
+  categoryMenu(event: MouseEvent, category: Category): void;
   /** Unsent text in each channel's message box, kept while switching channels or modes. */
   drafts: Map<string, string>;
   /** The connected server's notification settings (mutes and levels), kept current; null when not connected. */
@@ -126,8 +127,8 @@ export function useVoiceUi(voice: VoiceClient): VoiceUi {
   const join = (channel: Channel) => {
     if (channel.kind === "voice") act("Couldn't join the channel", voice.join(channel.id));
   };
-  const createChannel = (kind: ChannelKind = "voice") => setAsk({ kind: "newChannel", channelKind: kind });
-  const menus = { voice, state, join, createChannel, setAsk, setConfirm };
+  const createChannel = (kind: ChannelKind | "category", categoryId?: string | null) => setAsk({ kind: "newChannel", channelKind: kind, categoryId });
+  const menus = { voice, state, join, setAsk, setConfirm };
 
   return {
     voice, state, saved, viewed, here, shown,
@@ -148,10 +149,12 @@ export function useVoiceUi(voice: VoiceClient): VoiceUi {
       } else if (state.channelId) setSelected(state.channelId);
     },
     select: setSelected,
-    forget: (server) => {
+    forget: async (server) => {
+      if (live && sameAddress(server, state.address)) await voice.disconnect();
       removeBookmark(server);
       setSaved(loadBookmarks());
-      if (sameAddress(server, viewedAddress)) setViewedAddress(null);
+      // With no address chosen the view falls back to the connected server, else the first saved one.
+      if (sameAddress(server, target)) setViewedAddress(null);
     },
     connect: (bookmark) => setConnecting({ bookmark }),
     ask, setAsk, confirm, setConfirm,
@@ -159,8 +162,7 @@ export function useVoiceUi(voice: VoiceClient): VoiceUi {
     join, createChannel,
     channelMenu: (event, channel) => channelMenu(menus, event, channel),
     memberMenu: (event, member) => memberMenu(menus, event, member),
-    serverMenu: (event) => serverMenu(menus, event),
-    openFiles: (channel) => setAsk({ kind: "files", channelId: channel.id }),
+    categoryMenu: (event, category) => categoryMenu(menus, event, category),
     drop: (memberId, channelId) => {
       const member = state.members.find((item) => item.id === memberId);
       if (!member || member.channelId === channelId) return;

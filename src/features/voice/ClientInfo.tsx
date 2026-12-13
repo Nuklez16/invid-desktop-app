@@ -90,7 +90,7 @@ const deviceDate = (at: number) => new Date(at).toLocaleString(undefined, { day:
  * no longer used can be removed so it gets no later keys; the server also
  * removes devices unseen for 90 days.
  */
-function OwnDevices({ voice, state, onConfirm }: { voice: VoiceClient; state: VoiceState; onConfirm: (confirm: Confirm) => void }) {
+export function OwnDevices({ voice, state, onConfirm }: { voice: VoiceClient; state: VoiceState; onConfirm: (confirm: Confirm) => void }) {
   const devices = state.myDevices;
   return (
     <section class="vcode" aria-label="Your devices on this server">
@@ -127,7 +127,7 @@ function OwnDevices({ voice, state, onConfirm }: { voice: VoiceClient; state: Vo
  * A person's security code: a digest of their devices' public keys, which two
  * people compare to know nobody slipped a device in between them.
  */
-function SecurityCode({ voice, state, member }: { voice: VoiceClient; state: VoiceState; member: Member }) {
+export function SecurityCode({ voice, state, member }: { voice: VoiceClient; state: VoiceState; member: Pick<Member, "id" | "username"> }) {
   const self = member.id === state.me?.id;
   const [code, setCode] = useState<string | null | undefined>(undefined);
   const changed = state.keysChanged.includes(member.id);

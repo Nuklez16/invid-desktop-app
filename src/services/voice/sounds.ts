@@ -30,6 +30,7 @@ export const SOUND_EVENTS: SoundEvent[] = [
   { id: "moved", label: "You were moved", phrase: "You were moved", tones: [587, 494, 587] },
   { id: "kicked", label: "You were kicked", phrase: "You were kicked from the server", tones: [392, 311, 233] },
   { id: "server_muted", label: "Muted by an admin", phrase: "You were muted", tones: [349, 262] },
+  { id: "poke", label: "You were poked", phrase: "You were poked", tones: [988, 1319, 988, 1319] },
   { id: "message", label: "New text message", phrase: "Message received", tones: [988] },
   { id: "share_started", label: "A screen share started", phrase: "Screen share started", tones: [698, 880, 1047] },
   { id: "ptt_on", label: "Push-to-talk pressed", phrase: "", tones: [1175] },

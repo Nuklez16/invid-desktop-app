@@ -1,6 +1,7 @@
+mod capture;
+mod images;
+mod links;
 mod tunnel;
-
-use std::process::Command;
 
 use tauri::image::Image;
 #[cfg(target_os = "linux")]
@@ -45,6 +46,13 @@ fn show_main_window(app: &AppHandle) {
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
+}
+
+/// Brings the window forward for something the page must show, such as the
+/// screen share popover a hotkey opens while the app is in the tray.
+#[tauri::command]
+fn show_window(app: AppHandle) {
+    show_main_window(&app);
 }
 
 /// Opens the tray menu beside the pointer, as Windows places its own: above
@@ -132,28 +140,7 @@ fn open_site(path: String) -> Result<(), String> {
     if !safe {
         return Err("Unsupported link".into());
     }
-    let url = format!("https://invid.au{path}");
-
-    #[cfg(target_os = "windows")]
-    let mut command = {
-        let mut command = Command::new("rundll32");
-        command.args(["url.dll,FileProtocolHandler", url.as_str()]);
-        command
-    };
-    #[cfg(target_os = "macos")]
-    let mut command = {
-        let mut command = Command::new("open");
-        command.arg(&url);
-        command
-    };
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let mut command = {
-        let mut command = Command::new("xdg-open");
-        command.arg(&url);
-        command
-    };
-
-    command.spawn().map(|_| ()).map_err(|error| error.to_string())
+    links::open_in_browser(&format!("https://invid.au{path}"))
 }
 
 /// Shows the unread state the way chat apps do: a red dot on the tray icon
@@ -179,6 +166,7 @@ fn set_unread(app: AppHandle, count: u32) {
 #[tauri::command]
 fn quit_app(app: AppHandle) {
     app.state::<tunnel::Tunnels>().close_all();
+    app.state::<capture::Capture>().stop();
     app.exit(0);
 }
 
@@ -260,15 +248,22 @@ pub fn run() {
             Some(vec![HIDDEN_ARG]),
         ))
         .manage(tunnel::Tunnels::default())
+        .manage(capture::Capture::default())
         .invoke_handler(tauri::generate_handler![
             open_site,
+            links::open_external,
+            images::load_image,
             set_unread,
             quit_app,
             request_quit,
             system_idle_ms,
             tray_menu,
             voice_tunnel_open,
-            voice_tunnel_close
+            voice_tunnel_close,
+            show_window,
+            capture::capture_sources,
+            capture::capture_start,
+            capture::capture_stop
         ])
         .setup(|app| {
             let tray = TrayIconBuilder::with_id(TRAY_ID)
@@ -319,6 +314,11 @@ pub fn run() {
             // The tray menu closes when a click lands anywhere else.
             WindowEvent::Focused(false) if window.label() == TRAY_MENU => {
                 let _ = window.hide();
+            }
+            // A share has nowhere to go without the page.
+            WindowEvent::Destroyed if window.label() == "main" => {
+                let app = window.app_handle().clone();
+                std::thread::spawn(move || app.state::<capture::Capture>().stop());
             }
             _ => {}
         });

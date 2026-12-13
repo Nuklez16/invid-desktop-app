@@ -1,8 +1,9 @@
-/* Voice mode's sidebar: the server tile and switcher, channels, the people in
-   them with their signal bars, and the targets for dragging someone across. */
+/* Voice mode's sidebar: the server and its switcher, channels and categories,
+   the people in channels with their signal bars, and the targets for dragging
+   someone across or a channel into a new place. */
 
 /* Server view */
-/* A square tile standing for a server: its initials. */
+/* A square tile standing for a server: its initials (switcher rows, the connect card). */
 .vtile {
   position: relative;
   display: flex;
@@ -29,21 +30,6 @@
   height: 56px;
   border-radius: var(--ui-radius-panel);
   font-size: 24px;
-}
-
-.vtile__dot {
-  position: absolute;
-  right: -3px;
-  bottom: -3px;
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  background: var(--ui-online);
-  box-shadow: 0 0 0 2px var(--surface, var(--ui-sunken));
-}
-
-.vtile__dot.is-waiting {
-  background: var(--ui-warn);
 }
 
 /* Sidebar in Voice mode: the server and its switcher */
@@ -75,7 +61,6 @@
 
 .vserver__switch:hover,
 .vserver__switch[aria-expanded="true"] {
-  --surface: var(--ui-raised);
   background: var(--ui-raised);
 }
 
@@ -102,7 +87,16 @@
   white-space: nowrap;
 }
 
-.vserver__name .icon {
+/* Shown while connected to the server on screen. */
+.vserver__dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ui-online);
+}
+
+.vserver__unfold {
   flex: none;
   color: var(--ui-text-3);
 }
@@ -127,11 +121,25 @@
   padding: 6px 8px 4px;
 }
 
-.vswitcher__server {
+/* A saved server, with its remove button at the end. */
+.vswitcher__row {
   display: flex;
   align-items: center;
+  gap: 2px;
+  border-radius: var(--ui-radius-control);
+}
+
+.vswitcher__row:hover,
+.vswitcher__row:focus-within {
+  background: var(--ui-raised);
+}
+
+.vswitcher__server {
+  display: flex;
+  flex: 1;
+  align-items: center;
   gap: 10px;
-  width: 100%;
+  min-width: 0;
   min-height: 44px;
   padding: 0 8px;
   border: 0;
@@ -140,8 +148,25 @@
   text-align: left;
 }
 
-.vswitcher__server:hover {
-  background: var(--ui-raised);
+.vswitcher__remove {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin-right: 6px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ui-radius-control);
+  background: transparent;
+  color: var(--ui-text-3);
+}
+
+.vswitcher__remove:hover,
+.vswitcher__remove:focus-visible {
+  background: var(--ui-overlay);
+  color: var(--ui-danger-text);
 }
 
 .vswitcher__text {
@@ -200,6 +225,58 @@
 /* The voice section's head, set apart from the text channels above it. */
 .vchannels__head--next {
   margin-top: 12px;
+}
+
+/* A category: a heading that folds, over its text and then its voice channels. */
+.vcategory {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.vcategory__head {
+  gap: 2px;
+  margin-top: 12px;
+  padding-left: 4px;
+}
+
+.vcategory__toggle {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 28px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--ui-radius-control);
+  background: transparent;
+  color: var(--ui-text-3);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-align: left;
+  text-transform: uppercase;
+}
+
+.vcategory__toggle:hover,
+.vcategory__toggle:focus-visible {
+  color: var(--ui-text);
+}
+
+.vcategory__name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vcategory__empty {
+  margin: 0;
+  padding: 4px 10px 0;
+  color: var(--ui-text-3);
+  font-size: 12px;
 }
 
 .vchannels--empty {
@@ -266,6 +343,15 @@
 
 .channel__default {
   display: inline-flex;
+}
+
+/* People in a voice channel with a user limit, against the limit. */
+.channel__limit {
+  flex: none;
+  color: var(--ui-text-3);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
 }
 
 .channel__default .icon {
@@ -376,7 +462,7 @@
   opacity: 0.55;
 }
 
-/* A channel a person is being dragged onto */
+/* A voice channel a held person is over */
 .channel {
   border-radius: var(--ui-radius-control);
   outline: 1px dashed transparent;
@@ -388,8 +474,53 @@
   background: var(--ui-accent-tint);
 }
 
-.vmember[draggable="true"] {
-  cursor: grab;
+/* Someone being held to move them: their row stays put, dimmed, and their
+   name follows the pointer. The cursor doesn't change. */
+.vmember.is-held {
+  opacity: 0.45;
+  outline: 1px dashed var(--ui-accent-line);
+  outline-offset: -1px;
+}
+
+.is-holding-member,
+.is-holding-member *,
+.is-dragging-channel,
+.is-dragging-channel * {
+  user-select: none;
+}
+
+/* A channel being dragged to a new place: it dims, and a line above or below
+   the channel under the pointer shows where it lands. */
+.channel.is-dragged {
+  opacity: 0.45;
+}
+
+.channel.is-before {
+  box-shadow: inset 0 2px 0 var(--ui-accent);
+}
+
+.channel.is-after {
+  box-shadow: inset 0 -2px 0 var(--ui-accent);
+}
+
+.vheld {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: var(--ui-z-floating);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px 4px 4px;
+  border: 1px solid var(--ui-accent-line);
+  border-radius: 999px;
+  background: var(--ui-raised);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 0.45);
+  color: var(--ui-text);
+  font-size: 13px;
+  font-weight: 600;
+  pointer-events: none;
+  white-space: nowrap;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -7,14 +7,19 @@ import { b64, decryptFile, encryptFile, utf8 } from "./e2ee";
 import { ATTACHMENT_KINDS, blobType, EXTENSION_TYPES, looksLike } from "./fileTypes";
 import type { KeyManager } from "./keys";
 import type { StateStore } from "./state";
+import { TAG_BYTES, uploadRefusal, wholeMegabytes } from "./uploadFailure";
 import { VoiceError, type Attachment, type ChannelFile, type FileLimit, type MediaItem, type SealedAttachment } from "./types";
 
-/** Bytes an encrypted file has beyond the file itself: AES-GCM's tag. */
-const TAG_BYTES = 16;
 /** Decrypted attachments kept as blob: URLs, beyond those on screen. */
 const BLOBS_KEPT = 48;
 
 const notConnected = () => new VoiceError("disconnected", "You are not connected to the server.");
+const cancelled = () => new VoiceError("cancelled", "Upload cancelled.");
+
+/** Stops an upload cancelled while it was still being read or encrypted. */
+function checkCancelled(signal?: AbortSignal): void {
+  if (signal?.aborted) throw cancelled();
+}
 
 export interface TransferHost {
   readonly store: StateStore;
@@ -82,9 +87,10 @@ export class Transfers {
       };
       upload.onabort = () => {
         done();
-        reject(new VoiceError("cancelled", "Upload cancelled."));
+        reject(cancelled());
       };
-      if (signal?.aborted) return upload.abort();
+      // Aborting before send() fires no event, so a cancel by now is answered here.
+      if (signal?.aborted) return reject(cancelled());
       signal?.addEventListener("abort", abort, { once: true });
       upload.send(body);
     });
@@ -150,11 +156,13 @@ export class Transfers {
     if (!(ATTACHMENT_KINDS as readonly string[]).includes(kind)) throw new VoiceError("invalid", `${file.name} is not an image, video or sound.`);
     const limit = this.host.store.state.attachmentLimits[kind];
     if (!limit) throw new VoiceError("files_off", `This server does not take ${kind === "audio" ? "sound" : kind} uploads.`);
-    if (file.size + TAG_BYTES > limit) throw new VoiceError("too_large", `${file.name} is too large. ${kind === "audio" ? "Sounds" : kind === "image" ? "Images" : "Videos"} can be up to ${Math.floor(limit / 1048576)} MB here.`);
+    if (file.size + TAG_BYTES > limit) throw new VoiceError("too_large", `${file.name} is too large. ${kind === "audio" ? "Sounds" : kind === "image" ? "Images" : "Videos"} can be up to ${wholeMegabytes(limit)} MB here.`);
     const bytes = new Uint8Array(await file.arrayBuffer());
+    checkCancelled(signal);
     // The server can't look inside an encrypted file, so the check is made here.
     if (!looksLike(type, bytes)) throw new VoiceError("invalid", "That file is not the kind it says it is.");
     const { ciphertext, key, iv } = await encryptFile(bytes);
+    checkCancelled(signal);
     const query = new URLSearchParams({ channel: channelId, kind });
     const { attachment } = await this.upload<{ attachment: Attachment }>(`/api/attachments?${query}`, ciphertext, {}, onProgress, signal);
     return { id: attachment.id, key: b64(key), iv: b64(iv), name: file.name, type, kind, size: file.size };
@@ -196,12 +204,15 @@ export class Transfers {
     if (!this.connected) throw notConnected();
     const limit = this.host.store.state.fileLimit;
     if (!limit.enabled) throw new VoiceError("files_off", "File transfer is switched off on this server.");
-    if (file.size === 0) throw new VoiceError("invalid", `${file.name} is empty.`);
-    if (file.size + TAG_BYTES > limit.maxBytes) {
-      throw new VoiceError("too_large", `${file.name} is too large. Files can be up to ${Math.floor(limit.maxBytes / 1048576)} MB on this server.`);
-    }
-    const { ciphertext, key, iv } = await encryptFile(new Uint8Array(await file.arrayBuffer()));
+    const refusal = uploadRefusal(file.size, limit);
+    if (refusal === "empty") throw new VoiceError("empty", `${file.name} is empty.`);
+    if (refusal === "too_large") throw new VoiceError("too_large", `${file.name} is too large. Files can be up to ${wholeMegabytes(limit.maxBytes)} MB on this server.`);
+    const plain = new Uint8Array(await file.arrayBuffer());
+    checkCancelled(signal);
+    const { ciphertext, key, iv } = await encryptFile(plain);
+    checkCancelled(signal);
     const meta = await this.host.keys.sealFile(channelId, { name: file.name.slice(0, 255), type: file.type || "application/octet-stream", key: b64(key), iv: b64(iv) });
+    checkCancelled(signal);
     const query = new URLSearchParams({ channel: channelId });
     const reply = await this.upload<{ file: ChannelFile }>(`/api/files?${query}`, ciphertext, { "X-Invid-Meta": b64(utf8(JSON.stringify(meta))) }, onProgress, signal);
     return reply.file;

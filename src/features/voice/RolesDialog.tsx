@@ -289,7 +289,7 @@ export function MemberRolesDialog({ voice, state, member: initial, onClose }: {
   return (
     <Dialog title={`Roles: ${member.username}`} onClose={onClose} footer={<button type="button" class="button button--primary" onClick={onClose}>Done</button>}>
       <div class="voice-form">
-        {roles.length <= 1 && <p class="muted">There are no roles to give yet. Create them in Server menu → Roles.</p>}
+        {roles.length <= 1 && <p class="muted">There are no roles to give yet. Create them under Roles, in the server switcher.</p>}
         <ul class="vroles__checks" aria-label={`${member.username}'s roles`}>
           {roles.map((role) => {
             const locked = role.id === ADMIN_ROLE ? !isAdmin(state) : !canTouchRole(state, role);

@@ -116,23 +116,22 @@
 
 .titlebar__window {
   display: flex;
-  align-self: stretch;
-  align-items: flex-start;
-  margin-left: -8px;
-  padding-left: 8px;
-  border-left: 1px solid var(--ui-border);
+  align-items: center;
+  gap: 2px;
+  padding-right: 14px;
 }
 
 .titlebar__window button {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 46px;
-  height: 32px;
+  width: 36px;
+  height: 36px;
   padding: 0;
   border: 0;
+  border-radius: var(--ui-radius-control);
   background: transparent;
-  color: var(--ui-text-3);
+  color: var(--ui-text-2);
 }
 
 .titlebar__window button:hover {
@@ -149,13 +148,6 @@
   background: transparent;
   color: var(--ui-disabled);
   cursor: not-allowed;
-}
-
-.titlebar__square {
-  width: 10px;
-  height: 10px;
-  border: 1.5px solid currentColor;
-  border-radius: 1px;
 }
 
 /* Notifications */
@@ -450,26 +442,6 @@
   align-items: center;
   justify-content: center;
   background: rgb(20 20 21 / 92%);
-}
-
-/* Message settings */
-.settings {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  padding-top: 16px;
-}
-
-.settings h3 {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 14px;
-  font-weight: 700;
-}
-
-.settings h3 .icon {
-  color: var(--ui-text-3);
 }
 
 /* An update found from the tray menu's "Check for updates", over the app. */

@@ -27,7 +27,7 @@ export const HOTKEY_ACTIONS: HotkeyAction[] = [
   { id: "toggle_streams", label: "Mute or unmute screen share sound" },
   { id: "volume_up", label: "Volume up" },
   { id: "volume_down", label: "Volume down" },
-  { id: "toggle_share", label: "Start or stop sharing your screen" },
+  { id: "toggle_share", label: "Open screen share, or stop sharing" },
   { id: "toggle_away", label: "Go away or come back" },
   { id: "disconnect", label: "Disconnect from the server" },
 ];

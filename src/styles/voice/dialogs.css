@@ -1,4 +1,4 @@
-/* Client info and a channel's files. */
+/* Client info, a channel's files, roles, and the channel and category dialog. */
 
 /* Client info */
 .vinfo {
@@ -40,8 +40,8 @@
   gap: 4px;
   min-height: 180px;
   max-height: min(52vh, 440px);
-  margin: -4px;
-  padding: 4px;
+  margin: -8px;
+  padding: 8px;
   overflow-y: auto;
   border: 1px dashed transparent;
   border-radius: var(--ui-radius-panel);
@@ -49,7 +49,7 @@
 }
 
 .vfiles.is-over {
-  border-color: var(--ui-accent-line);
+  border-color: var(--ui-accent);
   background: var(--ui-accent-tint);
 }
 
@@ -59,12 +59,18 @@
   align-self: center;
 }
 
-.vfiles__list {
+.vfiles__list,
+.vfiles__uploads {
   display: grid;
   gap: 4px;
   margin: 0;
   padding: 0;
   list-style: none;
+}
+
+.vfiles__uploads {
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--ui-border);
 }
 
 .vfile {
@@ -111,15 +117,17 @@
 .vfile progress {
   width: 100%;
   height: 4px;
-  margin-top: 6px;
+  margin: 6px 0 4px;
   accent-color: var(--ui-accent);
 }
 
-.vfile a.icon-button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--ui-text-2);
+.vfile.is-failed > .icon,
+.vfile .vfile__error {
+  color: var(--ui-danger-text);
+}
+
+.vfile .vfile__error {
+  white-space: normal;
 }
 
 .vfiles__limit {
@@ -138,15 +146,19 @@
 .vroles {
   display: grid;
   grid-template-columns: 220px minmax(0, 1fr);
-  gap: 20px;
+  gap: 24px;
   height: min(62vh, 560px);
 }
 
+/* The role list keeps to its own column, a rule between it and the editor. */
 .vroles__side {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
   min-height: 0;
+  padding-right: 12px;
+  border-right: 1px solid var(--ui-border);
 }
 
 .vroles__create {
@@ -488,6 +500,62 @@
   color: var(--ui-text-2);
   font-size: 13px;
   overflow-wrap: anywhere;
+}
+
+/* Pokes */
+.vpokes {
+  display: grid;
+  gap: 2px;
+  min-width: min(420px, 80vw);
+  max-height: 60vh;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.vpoke {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 10px;
+  border-radius: var(--ui-radius-control);
+}
+
+.vpoke__text {
+  display: grid;
+  flex: 1;
+  gap: 4px;
+  min-width: 0;
+}
+
+.vpoke__head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.vpoke__head time {
+  color: var(--ui-text-3);
+  font-size: 12px;
+}
+
+.vpoke__note {
+  color: var(--ui-text);
+  font-size: 15px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.vpoke__none {
+  color: var(--ui-text-2);
+  font-size: 13px;
+}
+
+.vpoke__actions {
+  display: flex;
+  flex-shrink: 0;
+  gap: 4px;
 }
 
 /* Role badges in client info */

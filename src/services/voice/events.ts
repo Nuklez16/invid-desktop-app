@@ -6,12 +6,14 @@ import type { Frame } from "./connection";
 import type { Commit } from "./e2ee";
 import type { KeyManager } from "./keys";
 import type { Media } from "./media";
+import type { Pokes } from "./pokes";
 import type { ServerLog } from "./serverLog";
+import { safeRole } from "./permissions";
 import { playSound } from "./sounds";
 import type { StateStore, VoiceState } from "./state";
 import type { TextChannels } from "./text";
 import type { Threads } from "./threads";
-import type { Ban, Channel, CustomEmoji, Me, Member, Override, Quality, Role, TextMessage, Thread, VoiceService } from "./types";
+import type { Ban, Category, Channel, CustomEmoji, Me, Member, Override, Quality, Role, TextMessage, Thread, VoiceService } from "./types";
 
 export interface EventHost {
   readonly store: StateStore;
@@ -21,6 +23,7 @@ export interface EventHost {
   readonly text: TextChannels;
   readonly threads: Threads;
   readonly typing: Typing;
+  readonly pokes: Pokes;
   notice(title: string, message: string): void;
   /** The server ended the connection on purpose; `notice` says why, `code` names it for a connect in progress. */
   end(notice: string, code?: string): void;
@@ -28,7 +31,9 @@ export interface EventHost {
   startMedia(channelId: string, token: string): Promise<void>;
 }
 
-const list = <T,>(value: unknown): T[] | null => (Array.isArray(value) ? (value as T[]) : null);
+export const list = <T,>(value: unknown): T[] | null => (Array.isArray(value) ? (value as T[]) : null);
+/** The strings in a list the server sent, or null when it isn't a list. */
+export const strings = (value: unknown): string[] | null => list<unknown>(value)?.filter((item): item is string => typeof item === "string") ?? null;
 
 export function applyEvent(host: EventHost, frame: Frame): void {
   const { store, media, keys, log } = host;
@@ -49,9 +54,14 @@ export function applyEvent(host: EventHost, frame: Frame): void {
       store.set({ channels, text: keep(state.text), unread: keep(state.unread), overrides: keep(state.overrides) });
       break;
     }
+    case "categories": {
+      const categories = list<Category>(frame.categories);
+      if (categories) store.set({ categories });
+      break;
+    }
     case "roles": {
       const roles = list<Role>(frame.roles);
-      if (roles) store.set({ roles });
+      if (roles) store.set({ roles: roles.map(safeRole) });
       break;
     }
     case "overrides": {
@@ -76,7 +86,7 @@ export function applyEvent(host: EventHost, frame: Frame): void {
       // Voice moved to another of this person's devices; this one is out of it.
       const channelId = typeof frame.channelId === "string" ? frame.channelId : null;
       log.add("moves", "devices", "Voice moved to your other device");
-      store.set({ channelId: null, voiceElsewhere: channelId, speaking: [], shares: [], sharing: false });
+      store.set({ channelId: null, voiceElsewhere: channelId, speaking: [], shares: [], share: null });
       keys.forgetVoice();
       void media.leave();
       break;
@@ -135,6 +145,9 @@ export function applyEvent(host: EventHost, frame: Frame): void {
       void media.setMayTalk(!me.serverMuted).catch(() => undefined);
       break;
     }
+    case "poke":
+      void host.pokes.received(frame);
+      break;
     case "message": {
       const message = frame.message as TextMessage;
       host.typing.stopped(message.channelId, message.author.id);

@@ -12,20 +12,22 @@
 //   stats.ts          media figures for client info
 //   keys.ts, media.ts end-to-end keys, and the channel's voice and screen shares
 
+import { showWindow } from "../../app/native";
 import type { Session } from "../api/auth";
 import { Away, Typing } from "./away";
 import { saveBookmark, type Bookmark } from "./bookmarks";
 import { givenUp, retryable, ServerConnection, type Attempt, type Frame } from "./connection";
-import { applyEvent, type EventHost } from "./events";
+import { applyEvent, list, strings, type EventHost } from "./events";
 import { HotkeyActions } from "./hotkeyActions";
 import { KeyManager } from "./keys";
-import { Media, NO_VOICE_ENCRYPTION } from "./media";
+import { Media, NO_VOICE_ENCRYPTION, type ShareChoice } from "./media";
+import { Pokes } from "./pokes";
 import { loadVoicePrefs, onVoicePrefs, saveVoicePrefs } from "./prefs";
 import { ServerLog } from "./serverLog";
 import { playSound } from "./sounds";
 import { IDLE, StateStore, type VoiceState } from "./state";
 import { StatsReporter } from "./stats";
-import { can, canServer, memberCanView, sendBlockReason } from "./permissions";
+import { can, canServer, memberCanView, safeRole, sendBlockReason } from "./permissions";
 import { setJumpHandler } from "./incoming";
 import { Search } from "./search";
 import { TextChannels } from "./text";
@@ -33,6 +35,7 @@ import { Threads, type ThreadChange } from "./threads";
 import { Transfers } from "./transfers";
 import {
   VoiceError,
+  type Category,
   type Channel,
   type ChannelFile,
   type CustomEmoji,
@@ -67,7 +70,7 @@ function readMarkers(value: unknown): VoiceState["reads"] {
   return reads;
 }
 
-export { serverLabel, useVoice, type ChannelText, type LogEntry, type LogKind, type VoiceState } from "./state";
+export { hasFeature, serverLabel, useVoice, type ChannelText, type LogEntry, type LogKind, type VoiceState } from "./state";
 
 export class VoiceClient {
   private readonly store = new StateStore();
@@ -82,6 +85,7 @@ export class VoiceClient {
   private readonly transfers: Transfers;
   private readonly away: Away;
   private readonly typingNotes: Typing;
+  private readonly pokes: Pokes;
   private readonly stats: StatsReporter;
   private readonly hotkeys: HotkeyActions;
   private readonly events: EventHost;
@@ -116,7 +120,10 @@ export class VoiceClient {
         if (shares.length > this.state.shares.length) playSound("share_started");
         this.set({ shares });
       },
-      sharing: (sharing) => this.set({ sharing }),
+      share: (share, ended) => {
+        this.set({ share });
+        if (ended) this.onNotice("Screen share ended", ended);
+      },
       micUnavailable: (reason) => {
         this.set({ muted: true });
         this.report();
@@ -154,6 +161,7 @@ export class VoiceClient {
       bypassesSlowmode: (channelId) => this.canIn(this.parentOf(channelId), "text.bypassSlowmode"),
     });
     this.threads = new Threads({ store, request, forget: (threadId) => this.text.forget(threadId) });
+    this.pokes = new Pokes({ store, keys: this.keys, log: this.log, request });
     this.search = new Search({
       channels: () => this.state.channels.map((channel) => ({ id: channel.id, name: channel.name })),
       threads: (channelId, archived) => this.threads.list(channelId, archived),
@@ -179,7 +187,8 @@ export class VoiceClient {
       media: this.media,
       setMuted: (muted) => this.setMuted(muted),
       setDeafened: (deafened) => this.setDeafened(deafened),
-      setSharing: (on) => this.setSharing(on),
+      stopShare: () => this.stopShare(),
+      openShareMenu: () => this.openShareMenu(),
       setAway: (away, message) => this.setAway(away, message),
       disconnect: () => this.disconnect(),
       notice: (title, message) => this.onNotice(title, message),
@@ -192,6 +201,7 @@ export class VoiceClient {
       text: this.text,
       threads: this.threads,
       typing: this.typingNotes,
+      pokes: this.pokes,
       notice: (title, message) => this.onNotice(title, message),
       end: (notice, code) => this.end(notice, code),
       startMedia: (channelId, token) => this.startMedia(channelId, token),
@@ -286,12 +296,14 @@ export class VoiceClient {
       server: hello.server as VoiceState["server"],
       me,
       channels: hello.channels as Channel[],
+      categories: list<Category>(hello.categories) ?? [],
+      features: strings(hello.features) ?? [],
       members: hello.members as Member[],
       service: hello.voice as VoiceService,
       messageLimit: limits?.message ?? IDLE.messageLimit,
       fileLimit: limits?.file ?? IDLE.fileLimit,
       notice: "",
-      roles: (hello.roles as Role[] | undefined) ?? [],
+      roles: (list<Role>(hello.roles) ?? []).map(safeRole),
       overrides: groupOverrides(hello.overrides),
       channelPermissions: (hello.channelPermissions as Record<string, string[]> | undefined) ?? {},
       reads: readMarkers(hello.reads),
@@ -402,7 +414,15 @@ export class VoiceClient {
       else this.end(givenUp(failure));
       return;
     }
-    if (channelId && this.state.service === "running") this.join(channelId).catch(() => undefined);
+    if (channelId && this.state.service === "running") {
+      this.join(channelId).catch((failure) => {
+        // Filled up while this person was away: say so, rather than leave them wondering.
+        if (failure instanceof VoiceError && failure.code === "full") {
+          const name = this.state.channels.find((channel) => channel.id === channelId)?.name ?? "The channel";
+          this.onNotice("Not back in voice", `${name} is full, so you weren't put back in voice.`);
+        }
+      });
+    }
   }
 
   /** The server ended the connection on purpose, or reconnecting can't succeed. */
@@ -490,8 +510,31 @@ export class VoiceClient {
     this.report();
   }
 
-  async setSharing(on: boolean): Promise<void> {
-    await this.media.setSharing(on);
+  /**
+   * Starts sharing the screen, or switches what is shared, and remembers how
+   * for next time. Resolves whether it is shared: not when the system's
+   * picker was closed.
+   */
+  async startShare(choice: ShareChoice): Promise<boolean> {
+    const { height, fps, audio } = choice;
+    saveVoicePrefs({ ...loadVoicePrefs(), shareHeight: height, shareFps: fps, shareAudio: audio });
+    return Boolean(await this.media.startShare(choice));
+  }
+
+  async stopShare(): Promise<void> {
+    await this.media.stopShare();
+  }
+
+  /** Asks the voice bar to open the screen share popover. */
+  openShareMenu(): void {
+    // The hotkey works with the app in the tray or minimised: the popover needs to be seen.
+    showWindow();
+    this.set({ sharePrompt: this.state.sharePrompt + 1 });
+  }
+
+  /** The picture this app's share sends, for its preview. */
+  shareTrack(): MediaStreamTrack | undefined {
+    return this.media.shareTrack();
   }
 
   /** Silences or restores the sound of one person's screen share, for this person only. */
@@ -695,11 +738,11 @@ export class VoiceClient {
     return this.request("key.redeem", { key });
   }
 
-  createChannel(input: Pick<Channel, "name" | "kind" | "topic"> & Partial<Pick<Channel, "bitrate" | "screenshare" | "slowmode">>): Promise<{ channel: Channel }> {
+  createChannel(input: Pick<Channel, "name" | "kind" | "topic"> & Partial<Pick<Channel, "bitrate" | "screenshare" | "slowmode" | "categoryId" | "description" | "userLimit">>): Promise<{ channel: Channel }> {
     return this.request("channel.create", input);
   }
 
-  updateChannel(channelId: string, change: Partial<Pick<Channel, "name" | "topic" | "bitrate" | "screenshare" | "slowmode">> & { isDefault?: true }): Promise<unknown> {
+  updateChannel(channelId: string, change: Partial<Pick<Channel, "name" | "topic" | "bitrate" | "screenshare" | "slowmode" | "categoryId" | "description" | "userLimit">> & { isDefault?: true }): Promise<unknown> {
     return this.request("channel.update", { channelId, ...change });
   }
 
@@ -709,6 +752,30 @@ export class VoiceClient {
 
   reorderChannels(ids: string[]): Promise<unknown> {
     return this.request("channel.reorder", { ids });
+  }
+
+  createCategory(input: Pick<Category, "name" | "icon">): Promise<{ category: Category }> {
+    return this.request("category.create", input);
+  }
+
+  updateCategory(id: string, change: Partial<Pick<Category, "name" | "icon">>): Promise<unknown> {
+    return this.request("category.update", { categoryId: id, ...change });
+  }
+
+  /** Deletes a category; its channels stay, under no category. */
+  deleteCategory(id: string): Promise<unknown> {
+    return this.request("category.delete", { categoryId: id });
+  }
+
+  /** Pokes someone, with an optional note only their devices can read. */
+  poke(userId: number, note = ""): Promise<void> {
+    return this.pokes.send(userId, note);
+  }
+
+  /** Closes a poke on screen, or all of them. */
+  dismissPoke(id?: number): void {
+    if (id === undefined) this.pokes.dismissAll();
+    else this.pokes.dismiss(id);
   }
 
   kick(userId: number, reason: string): Promise<unknown> {
@@ -734,11 +801,11 @@ export class VoiceClient {
   // Roles, channel permissions, time-outs and bans (community.md sections 1, 2 and 8)
 
   createRole(input: Partial<Pick<Role, "colour" | "permissions" | "mentionable" | "hoist">> & { name: string }): Promise<{ role: Role }> {
-    return this.request("role.create", input);
+    return this.request<{ role: Role }>("role.create", input).then(({ role }) => ({ role: safeRole(role) }));
   }
 
   updateRole(roleId: string, change: Partial<Pick<Role, "name" | "colour" | "permissions" | "mentionable" | "hoist">>): Promise<{ role: Role }> {
-    return this.request("role.update", { roleId, ...change });
+    return this.request<{ role: Role }>("role.update", { roleId, ...change }).then(({ role }) => ({ role: safeRole(role) }));
   }
 
   deleteRole(roleId: string): Promise<unknown> {

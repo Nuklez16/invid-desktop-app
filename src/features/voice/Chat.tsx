@@ -7,8 +7,7 @@ import type { ComponentChildren, Ref } from "preact";
 import { createPortal } from "preact/compat";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { DELETED_REPLY_TEXT } from "../../components/confirm";
-import { clockTime, dayLabel, sameDay } from "../../components/time";
-import { openMenu } from "../../components/contextMenu";
+import { clockTime } from "../../components/time";
 import { useFocusReturn, useLayer, useScrimClose } from "../../components/layers";
 import { Avatar, Icon, IconButton, useDismiss } from "../../components/ui";
 import { loadVoicePrefs, saveVoicePrefs } from "../../services/voice/bookmarks";
@@ -379,17 +378,18 @@ export function ReactionPicker({ anchor, state, voice, onPick, onClose }: { anch
 /** Discord's three most used reactions, one click from any message. */
 const QUICK_REACTIONS = ["👍", "❤️", "😂"];
 
-/** The actions that show when hovering a message. */
-export function MessageTools({ message, own, mayDelete, state, onReact, onPicker, onReply, onEdit, onDelete, onMore }: {
+/**
+ * The actions that show when hovering a message: three quick reactions, the
+ * emoji picker, Reply and (your own) Edit; More holds everything else.
+ */
+export function MessageTools({ message, own, state, onReact, onPicker, onReply, onEdit, onMore }: {
   message: TextMessage;
   own: boolean;
-  mayDelete: boolean;
   state: VoiceState;
   onReact: (emoji: string) => void;
   onPicker: (anchor: HTMLElement) => void;
   onReply: () => void;
   onEdit: () => void;
-  onDelete: (skipConfirm: boolean) => void;
   onMore: (event: MouseEvent) => void;
 }) {
   const me = state.me?.id;
@@ -405,11 +405,7 @@ export function MessageTools({ message, own, mayDelete, state, onReact, onPicker
       <button type="button" class="line__tool" aria-label="Add reaction" title="Add reaction" onClick={(event) => onPicker(event.currentTarget)}><Icon name="mood" size={18} /></button>
       <button type="button" class="line__tool" aria-label="Reply" title="Reply" onClick={onReply}><Icon name="reply" size={18} /></button>
       {own && <button type="button" class="line__tool" aria-label="Edit" title="Edit" onClick={onEdit}><Icon name="edit" size={18} /></button>}
-      {mayDelete && (
-        <button type="button" class="line__tool is-danger" aria-label="Delete" title="Delete (hold Shift to skip the question)" onClick={(event) => onDelete(event.shiftKey)}>
-          <Icon name="delete" size={18} />
-        </button>
-      )}
+      <span class="line__tools-rule" />
       <button type="button" class="line__tool" aria-label="More" title="More" onClick={onMore}><Icon name="more_horiz" size={18} /></button>
     </div>
   );
@@ -472,72 +468,102 @@ export function Signal({ quality }: { quality: Quality | undefined }) {
 
 // Server log
 
-const LOG_FILTERS: { kind: LogKind; label: string; icon: string }[] = [
-  { kind: "people", label: "People", icon: "groups" },
-  { kind: "moves", label: "Moves", icon: "swap_horiz" },
-  { kind: "status", label: "Status", icon: "schedule" },
-  { kind: "files", label: "Files", icon: "folder" },
+const LOG_FILTERS: { kind: LogKind; label: string }[] = [
+  { kind: "people", label: "People" },
+  { kind: "moves", label: "Moves" },
+  { kind: "status", label: "Status" },
+  { kind: "files", label: "Files" },
 ];
 
 /**
  * The server log as a panel beside the chat: what happened on the server
  * while connected, newest at the bottom, with filters by kind that are
- * remembered, and a way to clear it.
+ * remembered, muting, and a way to clear it, all in its options menu.
  */
 export function ServerLogPanel({ state, voice, onClose }: { state: VoiceState; voice: VoiceClient; onClose: () => void }) {
   const [hidden, setHidden] = useState<string[]>(() => loadVoicePrefs().logHidden);
   const [muted, setMuted] = useState(() => loadVoicePrefs().logMuted);
-  const mute = (on: boolean) => {
-    setMuted(on);
-    saveVoicePrefs({ ...loadVoicePrefs(), logMuted: on });
-  };
+  // An anchored menu rather than openMenu, so ticking a filter keeps it open.
+  const [menu, setMenu] = useState(false);
+  const menuRoot = useRef<HTMLDivElement>(null);
+  useDismiss(menu, () => setMenu(false), menuRoot);
   const list = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   const shown = state.log.filter((entry) => !hidden.includes(entry.kind));
   const me = state.me?.id;
+  const showing = LOG_FILTERS.filter((filter) => !hidden.includes(filter.kind));
 
   useLayoutEffect(() => {
     if (pinned.current && list.current) list.current.scrollTop = list.current.scrollHeight;
   }, [shown.length]);
 
-  function toggle(kind: LogKind) {
-    const next = hidden.includes(kind) ? hidden.filter((item) => item !== kind) : [...hidden, kind];
+  function filter(next: string[]) {
     setHidden(next);
     saveVoicePrefs({ ...loadVoicePrefs(), logHidden: next });
+  }
+
+  function mute(on: boolean) {
+    setMenu(false);
+    setMuted(on);
+    saveVoicePrefs({ ...loadVoicePrefs(), logMuted: on });
   }
 
   return (
     <aside class="vlogpanel" aria-label="Server log">
       <header class="vlogpanel__head">
-        <Icon name="history" size={18} />
         <strong>Server log</strong>
-        {muted && <span class="vlogpanel__muted" title="The feed is muted"><Icon name="notifications_off" size={16} /></span>}
-        <IconButton
-          icon="more_horiz"
-          label="Server log options"
-          onClick={(event) => openMenu(event, [
-            muted
-              ? { icon: "notifications", label: "Unmute the feed", run: () => mute(false) }
-              : { icon: "notifications_off", label: "Mute the feed", run: () => mute(true) },
-            { icon: "delete_sweep", label: "Clear the log", run: () => voice.clearLog() },
-          ])}
-        />
+        {muted && (
+          <span class="vlogpanel__muted" role="img" aria-label="Muted" title="The feed is muted. New events aren't added or counted.">
+            <Icon name="notifications_off" size={16} />
+          </span>
+        )}
+        <div class="popover-anchor" ref={menuRoot}>
+          <button
+            type="button"
+            class={`icon-button${menu ? " is-active" : ""}`}
+            aria-haspopup="menu"
+            aria-expanded={menu}
+            aria-label="Server log options"
+            title="Server log options"
+            onClick={() => setMenu(!menu)}
+          >
+            <Icon name={hidden.length ? "filter_list" : "more_horiz"} size={18} />
+          </button>
+          {menu && (
+            <div class="popover menu vlogpanel__menu" role="menu" aria-label="Server log options">
+              {LOG_FILTERS.map((item) => {
+                const on = !hidden.includes(item.kind);
+                return (
+                  <button
+                    type="button"
+                    key={item.kind}
+                    role="menuitemcheckbox"
+                    aria-checked={on}
+                    class="menu__item"
+                    onClick={() => filter(on ? [...hidden, item.kind] : hidden.filter((kind) => kind !== item.kind))}
+                  >
+                    <Icon name={on ? "check_box" : "check_box_outline_blank"} size={18} />{item.label}
+                  </button>
+                );
+              })}
+              <span class="menu__rule" role="separator" />
+              <button type="button" role="menuitem" class="menu__item" onClick={() => mute(!muted)}>
+                <Icon name={muted ? "notifications" : "notifications_off"} size={18} />{muted ? "Unmute the feed" : "Mute the feed"}
+              </button>
+              <button type="button" role="menuitem" class="menu__item" onClick={() => { setMenu(false); voice.clearLog(); }}>
+                <Icon name="delete_sweep" size={18} />Clear the log
+              </button>
+            </div>
+          )}
+        </div>
         <IconButton icon="close" label="Close the server log" onClick={onClose} />
       </header>
-      {muted && (
-        <div class="vlogpanel__notice" role="status">
-          <Icon name="notifications_off" size={16} />
-          <span>The feed is muted. New events aren't added or counted.</span>
-          <button type="button" class="link" onClick={() => mute(false)}>Unmute</button>
+      {hidden.length > 0 && (
+        <div class="vlogpanel__filtered">
+          <span>Showing {showing.map((item) => item.label).join(", ") || "nothing"}</span>
+          <button type="button" class="link" onClick={() => filter([])}>Show all</button>
         </div>
       )}
-      <div class="vlogpanel__filters" role="group" aria-label="Show in the log">
-        {LOG_FILTERS.map((filter) => (
-          <button type="button" key={filter.kind} class={`vchip vchip--${filter.kind}`} aria-pressed={!hidden.includes(filter.kind)} onClick={() => toggle(filter.kind)}>
-            <Icon name={filter.icon} size={14} />{filter.label}
-          </button>
-        ))}
-      </div>
       <div
         class="vlogpanel__list"
         ref={list}
@@ -551,30 +577,22 @@ export function ServerLogPanel({ state, voice, onClose }: { state: VoiceState; v
         {shown.length === 0 && (
           <p class="vlogpanel__empty">{state.log.length === 0 ? "Nothing has happened since you connected." : "Nothing matches these filters."}</p>
         )}
-        {shown.map((entry, index) => {
-          const previous = shown[index - 1];
-          const newDay = !previous || !sameDay(new Date(previous.at).toISOString(), new Date(entry.at).toISOString());
-          return (
-            <div key={entry.seq}>
-              {newDay && <p class="vlogpanel__day overline">{dayLabel(new Date(entry.at).toISOString())}</p>}
-              <LogLine entry={entry} me={me} />
-            </div>
-          );
-        })}
+        {shown.map((entry) => <LogLine key={entry.seq} entry={entry} me={me} />)}
       </div>
     </aside>
   );
 }
 
 function LogLine({ entry, me }: { entry: LogEntry; me: number | undefined }) {
+  const at = new Date(entry.at);
   return (
-    <p class={`vlogline vlogline--${entry.kind}`} title={new Date(entry.at).toLocaleString()}>
-      <span class="vlogline__icon"><Icon name={entry.icon} size={14} /></span>
+    <p class={`vlogline vlogline--${entry.kind}`} title={at.toLocaleString()}>
+      <small class="vlogline__time">{clockTime(at.toISOString())}</small>
+      <Icon name={entry.icon} size={14} class="vlogline__icon" />
       <span class="vlogline__text">
-        {entry.who && <strong style={{ color: nameColor(entry.who.id, me) }}>{entry.who.id === me ? "You" : entry.who.name}</strong>}
-        {entry.who && !entry.text.startsWith("'") ? " " : ""}{entry.who?.id === me ? youVerb(entry.text) : entry.text}
+        {entry.who && <strong>{entry.who.id === me ? "You" : entry.who.name}</strong>}
+        {entry.who && !entry.text.startsWith("'") ? " " : ""}<span>{entry.who?.id === me ? youVerb(entry.text) : entry.text}</span>
       </span>
-      <small>{clockTime(new Date(entry.at).toISOString())}</small>
     </p>
   );
 }
