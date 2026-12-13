@@ -94,20 +94,26 @@ test('old voice key requests cannot create an archive key', async () => {
   assert.deepEqual(requests, []);
 });
 
-test('the voice keys held for a channel are handed over again on rejoining it', async () => {
-  const { made, voice } = host();
-  const keys = new KeyManager(made, new E2eeStore(memoryBackend()));
-  const mine: DeviceBundle = await keys.start('voice.example', 9987, 1);
-  await keys.rekey('voice', 'ch_voice', 1, [mine.deviceId]);
-  await keys.rekey('voice', 'ch_voice', 2, [mine.deviceId]);
-  assert.deepEqual(voice, [1, 2]);
+test('reconnecting invalidates pending roster approval and checks the current device keys', async () => {
+  const keys = new KeyManager(host().made, new E2eeStore(memoryBackend()));
+  const mine = await keys.start('voice.example', 9987, 1);
+  const friend = createDevice(2).bundle;
+  const member = (bundle: DeviceBundle) => ({
+    device: bundle.deviceId, user: bundle.userId, signingKey: bundle.ed25519,
+  });
+  const roster = [member(mine), member(friend)];
+  await keys.setDevices([mine, friend]);
+  assert.equal((await keys.approveRoster(roster)).device, mine.deviceId);
 
-  assert.equal(await keys.replayVoice('ch_voice'), true);
-  assert.deepEqual(voice, [1, 2, 1, 2], 'oldest first, so the newest is the one sent with');
-  assert.equal(await keys.replayVoice('ch_other'), false);
+  const pending = keys.approveRoster(roster);
+  keys.stop();
+  await assert.rejects(pending, { code: 'identity' });
 
-  keys.forgetVoice();
-  assert.equal(await keys.replayVoice('ch_voice'), false);
+  await keys.start('voice.example', 9987, 1);
+  await keys.setDevices([mine, friend]);
+  const mismatched = { ...member(friend), signingKey: mine.ed25519 };
+  await assert.rejects(keys.approveRoster([member(mine), mismatched]), { code: 'identity' });
+  assert.equal((await keys.approveRoster(roster)).device, mine.deviceId);
 });
 
 test('a slow devices list never replaces a newer one', async () => {
