@@ -326,12 +326,20 @@ export class VoiceClient {
     this.store.set(change);
   }
 
-  /** Recent media figures for Copy diagnostics: numbers only, null before any arrive. */
+  /**
+   * Recent media figures for Copy diagnostics and Developer statistics:
+   * numbers only (a yes or no as 1 or 0), null before any arrive.
+   */
   async mediaFigures(): Promise<Record<string, number> | null> {
     const counters = await this.media.counters().catch(() => null);
     if (!counters) return null;
     const { diagnostics, lostSent, lostReceived, packetsSent, packetsReceived, voiceBitrate } = counters;
-    return { packetsSent, packetsReceived, lostSent, lostReceived, voiceBitrate, ...diagnostics };
+    const figures: Record<string, number> = { packetsSent, packetsReceived, lostSent, lostReceived, voiceBitrate };
+    for (const [key, value] of Object.entries(diagnostics ?? {})) {
+      if (typeof value === "number" && Number.isFinite(value)) figures[key] = value;
+      else if (typeof value === "boolean") figures[key] = value ? 1 : 0;
+    }
+    return figures;
   }
 
   /** What Copy diagnostics reports of this connection: no names, keys or tokens. */

@@ -20,8 +20,16 @@ export interface MediaCounters {
   lostReceived: number;
   /** The most the microphone encoder may use, in bits a second; 0 while it is closed. */
   voiceBitrate: number;
-  /** Debug builds only. Local to the native session, excluded from stats.report. */
-  diagnostics?: { maxAudioTickUs: number; jitterTargetMs: number; concealmentRequests: number; rttMs: number };
+  /**
+   * With Developer statistics on, or in debug builds. Local to the native
+   * session, excluded from stats.report. timer1ms and audioPriority are
+   * Windows only (null elsewhere).
+   */
+  diagnostics?: {
+    maxAudioTickUs: number; jitterTargetMs: number; concealmentRequests: number; rttMs: number;
+    lateTicks?: number; mostBlocksPerTick?: number; fecLossPercent?: number; frameMs?: number;
+    timer1ms?: boolean | null; audioPriority?: boolean | null;
+  };
 }
 
 export type MediaStatus = "off" | "connecting" | "on" | "reconnecting" | "failed";
@@ -153,7 +161,8 @@ export class Media {
       this.native.link.configure({ op: "local.config", ...this.screens.soundSettings(), channelId: this.native.channelId,
         muted: this.muted || !!this.test, deafened: this.deafened, mayTalk: this.mayTalk,
         held: this.pttHeld, pushMuted: this.pushMuted, transmit, sensitivity, autoSensitivity,
-        voiceReleaseMs, pttReleaseMs, noiseSuppression, echoCancellation, autoGainControl, outputVolume, userVolume, mutedUsers }, inputId, outputId);
+        voiceReleaseMs, pttReleaseMs, noiseSuppression, echoCancellation, autoGainControl, outputVolume, userVolume, mutedUsers,
+        debug: this.prefs.developerStats }, inputId, outputId);
       if (this.muted || this.deafened || !this.mayTalk || this.test || this.pushMuted) this.local(false);
       return;
     }

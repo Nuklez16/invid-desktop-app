@@ -51,6 +51,9 @@ struct Config {
     quiet_all: bool,
     input_id: String,
     output_id: String,
+    /// Developer statistics: timing figures in native.stats in release builds too.
+    #[serde(default)]
+    debug: bool,
 }
 struct Audio {
     shares: crate::share::Shares,
@@ -95,6 +98,18 @@ struct State {
     processing_us: u128,
     uplink: (u64, u64),
     downlink: (u64, u64),
+    /// Smoothed upload loss in percent, for the encoder's in-band FEC.
+    loss: f64,
+    /// Ticks this second that ran more than one block (the timer was late),
+    /// and the most blocks one tick ran.
+    late_ticks: u32,
+    most_blocks: u32,
+    /// Windows: whether 1 ms timers and MMCSS priority were granted.
+    timer_1ms: Option<bool>,
+    audio_priority: Option<bool>,
+    /// Test builds only: whether the last mixed block was audible, to report onsets.
+    #[cfg(feature = "testing")]
+    test_loud: bool,
 }
 
 impl State {
@@ -518,6 +533,19 @@ impl State {
                 *out = (*out + sample).clamp(-1., 1.);
             }
         }
+        // Test builds only: when sound starts coming out of the mixer, for
+        // microphone-to-playout latency (devices excluded).
+        #[cfg(feature = "testing")]
+        {
+            let loud = _pcm.iter().any(|s| s.abs() > 0.05);
+            if loud && !self.test_loud {
+                let at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_micros() as u64);
+                emit(json!({"event":"native.test.onset","at":at}));
+            }
+            self.test_loud = loud;
+        }
         if audio
             .mic
             .render(std::array::from_fn(|i| {
@@ -561,6 +589,38 @@ fn volumes(mixer: &mut Mixer, room: &Room, config: &Config) {
                 volume
             },
         );
+    }
+}
+
+/// Upload loss for FEC, from each second's measurement: up at once when loss
+/// rises, so protection arrives with the trouble, and down over about five
+/// seconds, so one clean second doesn't drop it mid-burst. Percent, 0 to 30.
+fn smoothed_loss(previous: f64, measured: f64) -> f64 {
+    let measured = measured.clamp(0., 30.);
+    if measured >= previous {
+        measured
+    } else {
+        previous * 0.8 + measured * 0.2
+    }
+}
+
+#[cfg(test)]
+mod loss_tests {
+    use super::smoothed_loss;
+
+    #[test]
+    fn loss_rises_at_once_and_falls_slowly() {
+        assert_eq!(smoothed_loss(5., 20.), 20.);
+        let mut loss = 20.;
+        for _ in 0..3 {
+            loss = smoothed_loss(loss, 0.);
+        }
+        assert!((10.0..11.0).contains(&loss), "{loss}");
+        for _ in 0..20 {
+            loss = smoothed_loss(loss, 0.);
+        }
+        assert!(loss < 0.3, "{loss}");
+        assert_eq!(smoothed_loss(0., 80.), 30.);
     }
 }
 
@@ -653,10 +713,28 @@ pub async fn run(
             // Ask Windows to wake this process on time while it handles voice.
             #[cfg(windows)]
             let _resolution = invid_devices::TimerResolution::new();
+            #[cfg(windows)]
+            let _priority = invid_devices::AudioPriority::new(false);
+            #[cfg(windows)]
+            let granted = (_resolution.active(), _priority.active());
             let work = async move {
                 let mut state = State::default();
+                #[cfg(windows)]
+                {
+                    state.timer_1ms = Some(granted.0);
+                    state.audio_priority = Some(granted.1);
+                }
                 let mut pacer = Pacer::new();
-                let mut timer = tokio::time::interval(BLOCK);
+                // Test builds only: another tick period (INVID_TEST_TICK_US) and
+                // one block a tick (INVID_TEST_ONE_BLOCK), to compare timer behaviour.
+                #[cfg(feature = "testing")]
+                let (period, one_block) = (
+                    std::env::var("INVID_TEST_TICK_US").ok().and_then(|v| v.parse().ok()).map_or(BLOCK, Duration::from_micros),
+                    std::env::var_os("INVID_TEST_ONE_BLOCK").is_some(),
+                );
+                #[cfg(not(feature = "testing"))]
+                let (period, one_block) = (BLOCK, false);
+                let mut timer = tokio::time::interval(period);
                 let mut stats = tokio::time::interval(Duration::from_secs(1));
                 stats.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -679,13 +757,20 @@ pub async fn run(
                         _ = stats.tick(), if state.secured() => {
                             state.stats(&connection, &emit);
                             state.processing_us=0;
+                            state.late_ticks=0;
+                            state.most_blocks=0;
                             if state.retry_at.iter().flatten().any(|t|Instant::now()>=*t){
                                 let _ = state.configure(&queue);
                             }
                         },
                         _ = timer.tick(), if state.secured() => {
                             let start=Instant::now();
-                            for _ in 0..pacer.due(start) {
+                            let due = if one_block { 1 } else { pacer.due(start) };
+                            if due > 1 {
+                                state.late_ticks += 1;
+                            }
+                            state.most_blocks = state.most_blocks.max(due);
+                            for _ in 0..due {
                                 state.tick(&connection,&emit)?;
                             }
                             state.processing_us=state.processing_us.max(start.elapsed().as_micros());
@@ -805,9 +890,8 @@ impl State {
             connection.datagram_send_buffer_space() < 512 * 1024,
         );
         if sent >= 20 {
-            audio
-                .mic
-                .loss((lost.saturating_mul(100) / sent).min(30) as i32);
+            self.loss = smoothed_loss(self.loss, lost as f64 * 100. / sent as f64);
+            audio.mic.loss(self.loss.round() as i32);
         }
         #[cfg(windows)]
         for (i, stream) in [audio.output.as_ref(), audio.input.as_ref()]
@@ -824,10 +908,14 @@ impl State {
             "packetsReceived":self.downlink.0,"lostReceived":self.downlink.1,
             "voiceBitrate":if audio.mic.activity().open {audio.bitrate}else{0}
         });
-        if cfg!(debug_assertions) {
+        // Developer statistics (or any debug build): local only, never sent on.
+        if cfg!(debug_assertions) || self.config.as_ref().is_some_and(|c| c.debug) {
             let (target, concealed) = audio.mixer.diagnostics();
             counters["diagnostics"] = json!({"maxAudioTickUs":self.processing_us,"jitterTargetMs":target,
-                "concealmentRequests":concealed,"rttMs":totals.path.rtt.as_millis()});
+                "concealmentRequests":concealed,"rttMs":totals.path.rtt.as_millis(),
+                "lateTicks":self.late_ticks,"mostBlocksPerTick":self.most_blocks,
+                "fecLossPercent":(self.loss * 10.).round() / 10.,"frameMs":audio.mic.frame_ms(),
+                "timer1ms":self.timer_1ms,"audioPriority":self.audio_priority});
         }
         emit(json!({"event":"native.stats","channelId":self.channel,"counters":counters}));
     }

@@ -108,7 +108,8 @@ fn automatic_floor_only_suppresses_steady_noise_when_enabled() {
             ..Settings::default()
         });
         gate.authorise(true, false);
-        for _ in 0..300 {
+        // The floor settles after a second, then the 500 ms hold and the fade run out.
+        for _ in 0..500 {
             gate.process(&mut [0.01; 240]);
         }
         assert_ne!(gate.activity.open, automatic);
