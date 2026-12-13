@@ -41,6 +41,28 @@ impl Drop for TimerResolution {
     }
 }
 
+/// Registers the calling thread with the Multimedia Class Scheduler
+/// Service while held, so audio keeps its timing when the machine is busy
+/// (a game running, say). MMCSS still leaves other work a share of the CPU.
+/// Without the service (it can be disabled) the thread runs as before.
+pub struct AudioPriority(Option<windows::Win32::Foundation::HANDLE>);
+impl AudioPriority {
+    /// "Pro Audio" for device threads, which only move samples; "Audio" for
+    /// the voice worker, which also runs codecs and MLS.
+    pub fn new(pro: bool) -> Self {
+        let mut index = 0u32;
+        let task = if pro { windows::core::w!("Pro Audio") } else { windows::core::w!("Audio") };
+        Self(unsafe { windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW(task, &mut index) }.ok())
+    }
+}
+impl Drop for AudioPriority {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            let _ = unsafe { windows::Win32::System::Threading::AvRevertMmThreadCharacteristics(handle) };
+        }
+    }
+}
+
 struct Apartment;
 impl Apartment {
     fn open() -> Result<Self> {
@@ -184,6 +206,7 @@ impl Drop for Stream {
 }
 
 fn run(id: &str, capture: bool, audio: &Audio) -> Result<()> {
+    let _priority = AudioPriority::new(true);
     let _com = Apartment::open()?;
     let api = DeviceEnumerator::new()?;
     let direction = if capture {

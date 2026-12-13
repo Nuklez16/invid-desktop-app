@@ -173,6 +173,20 @@ The native engine plays mono speech in both ears and preserves stereo system aud
 
 Debug builds expose the peak audio tick duration in microseconds over the last reporting interval, jitter target and QUIC round trip in milliseconds, and cumulative concealment requests in `native.stats` under `counters.diagnostics`. These stay local. They exclude device and display latency. No audio is logged.
 
+### Native latency
+
+The engine runs one 5 ms audio block per tick and catches up on every block that is due when a tick comes late (`Pacer` in `engine/src/session.rs`). In voice it asks Windows for 1 ms timer resolution and registers its audio threads with MMCSS ("Pro Audio" for device threads, "Audio" for the voice worker). Opus runs at complexity 10 with a voice signal hint and a constant bitrate, so packet sizes don't follow speech. In-band FEC follows measured upload loss, rising at once and falling over about five seconds.
+
+`latency_from_microphone_to_playout` in `engine/tests/e2e_rotation.rs` measures microphone-to-playout delay through the real server and relay, without sound devices or a real network. It is ignored by default; run it with `cargo test --features testing --test e2e_rotation latency -- --ignored --nocapture`. Test builds can simulate Windows' 15.6 ms timer clock (`INVID_TEST_TICK_US`) and 0.6.1's one block a tick (`INVID_TEST_ONE_BLOCK`). On Linux, 20 bursts per row, two runs:
+
+| Timer behaviour | Median | p95 | Worst |
+| --- | ---: | ---: | ---: |
+| 0.6.1 on a 15.6 ms clock (one block a tick) | 326–331 ms | 327–331 ms | 394–404 ms |
+| 0.6.2 on a 15.6 ms clock (catch-up) | 35–48 ms | 36–49 ms | 36–49 ms |
+| 0.6.2 with a 5 ms tick | 43–45 ms | 44–45 ms | 44–45 ms |
+
+About 27 ms of that is the jitter buffer's target. Windows device buffers (typically 10–30 ms at each end) and network delay come on top. These figures are not mouth-to-ear measurements on Windows.
+
 ### Historical WebView timing check
 
 These measurements predate the native engine. Native latency, load and background behaviour still need Windows measurements with synthetic audio.

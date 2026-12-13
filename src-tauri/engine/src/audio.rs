@@ -1,5 +1,5 @@
 use nnnoiseless::DenoiseState;
-use opus::{Application, Bitrate, Channels, Decoder, Encoder};
+use opus::{Application, Bitrate, Channels, Decoder, Encoder, Signal};
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
@@ -216,6 +216,11 @@ pub struct VoiceEncoder {
 impl VoiceEncoder {
     pub fn new(size: FrameSize, bitrate: u32) -> opus::Result<Self> {
         let mut encoder = Encoder::new(RATE, Channels::Mono, Application::Voip)?;
+        // Best quality at every bitrate; negligible on a desktop CPU.
+        encoder.set_complexity(10)?;
+        encoder.set_signal(Signal::Voice)?;
+        // Constant bitrate: packet sizes that follow speech can reveal what
+        // is said even though the packets are encrypted.
         encoder.set_vbr(false)?;
         encoder.set_dtx(matches!(size, FrameSize::Ten))?;
         encoder.set_inband_fec(matches!(size, FrameSize::Ten))?;

@@ -194,6 +194,10 @@ struct Client {
     seen: Vec<Value>,
     counter: u64,
     frames: Arc<Mutex<Vec<Frame>>>,
+    /// When sound started coming out of this engine's mixer (µs since the epoch).
+    onsets: Arc<Mutex<Vec<u64>>>,
+    /// The last native.stats counters.
+    stats: Arc<Mutex<Value>>,
     _task: JoinHandle<Result<()>>,
     lobby: String,
 }
@@ -227,8 +231,18 @@ impl Client {
             }
         };
         let log = frames.clone();
+        let onsets = Arc::new(Mutex::new(Vec::new()));
+        let stats = Arc::new(Mutex::new(Value::Null));
+        let (onset_log, stats_log) = (onsets.clone(), stats.clone());
         let events_tx = move |data: String| -> Result<()> {
             let frame: Value = serde_json::from_str(&data)?;
+            if frame["event"] == "native.test.onset" {
+                onset_log.lock().unwrap().push(frame["at"].as_u64().unwrap());
+                return Ok(());
+            }
+            if frame["event"] == "native.stats" {
+                *stats_log.lock().unwrap() = frame["counters"].clone();
+            }
             if frame["event"] == "native.test.frame" {
                 log.lock().unwrap().push(Frame {
                     user: frame["user"].as_u64().unwrap(),
@@ -265,6 +279,8 @@ impl Client {
             seen: Vec::new(),
             counter: 0,
             frames,
+            onsets,
+            stats,
             _task: task,
             lobby: String::new(),
         };
@@ -548,5 +564,94 @@ async fn moving_to_another_voice_channel_keeps_everyone_hearing_each_other() {
     assert!(a <= MAX_GAP_MS && b <= MAX_GAP_MS, "gaps in the new channel: ana {a} ms, ben {b} ms (moved at {moved})");
     for task in speaking {
         task.abort();
+    }
+}
+
+fn now_us() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64
+}
+
+/// Silence then a tone, `count` times, in 5 ms blocks: returns when each tone began (µs).
+async fn bursts(client: &Client, count: usize) -> Vec<u64> {
+    let mut starts = Vec::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(5));
+    let mut clock = 0f32;
+    for _ in 0..count {
+        for block in 0..100 {
+            tick.tick().await;
+            let tone = block >= 60;
+            if block == 60 {
+                starts.push(now_us());
+            }
+            let samples: [f32; 240] = std::array::from_fn(|_| {
+                clock += 1.;
+                if tone { (clock * 440. * std::f32::consts::TAU / 48000.).sin() * 0.3 } else { 0. }
+            });
+            client.local.send(Input::TestCapture(samples)).await.unwrap();
+        }
+    }
+    starts
+}
+
+/// Microphone-to-playout latency through the real server and relay, devices
+/// excluded, for 0.6.1's timer behaviour on Windows' 15.6 ms clock and for
+/// 0.6.2's. A measurement, not a check: run with
+/// `cargo test --features testing --test e2e_rotation latency -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measurement"]
+async fn latency_from_microphone_to_playout() {
+    let _serial = SERIAL.lock().await;
+    for (label, tick_us, one_block) in [
+        ("0.6.1 on Windows' 15.6 ms clock (one block a tick)", Some(15_625), true),
+        ("0.6.2 on Windows' 15.6 ms clock (catch-up)", Some(15_625), false),
+        ("0.6.2 with 1 ms timers (5 ms tick)", None, false),
+    ] {
+        // Read by each engine as it starts; tests here run one at a time.
+        unsafe {
+            match tick_us {
+                Some(us) => std::env::set_var("INVID_TEST_TICK_US", us.to_string()),
+                None => std::env::remove_var("INVID_TEST_TICK_US"),
+            }
+            if one_block {
+                std::env::set_var("INVID_TEST_ONE_BLOCK", "1");
+            } else {
+                std::env::remove_var("INVID_TEST_ONE_BLOCK");
+            }
+        }
+        let Some(server) = Server::start() else { return };
+        let mut ana = Client::connect(&server, 1, "ana", Voice::Honest).await;
+        let mut ben = Client::connect(&server, 2, "ben", Voice::Honest).await;
+        let lobby = ana.lobby.clone();
+        ana.join(&lobby).await;
+        ana.secured().await;
+        ben.join(&lobby).await;
+        ben.secured().await;
+        settle(1000).await;
+        let first_frame = ben.heard(1).len();
+        let started = now_ms();
+        let sent = bursts(&ana, 20).await;
+        settle(1000).await;
+        let elapsed_ms = now_ms() - started;
+        let received = ben.heard(1).len() - first_frame;
+        let onsets = ben.onsets.lock().unwrap().clone();
+        let mut delays: Vec<f64> = sent
+            .iter()
+            .filter_map(|&s| onsets.iter().find(|&&o| o >= s && o < s + 450_000).map(|&o| (o - s) as f64 / 1000.))
+            .collect();
+        delays.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let pick = |q: f64| delays[((delays.len() - 1) as f64 * q).round() as usize];
+        let stats = ben.stats.lock().unwrap().clone();
+        println!(
+            "LATENCY | {label} | heard {}/{} bursts | median {:.1} ms | p95 {:.1} ms | worst {:.1} ms | frames received {} in {} ms | jitter target {} ms | concealed {}",
+            delays.len(), sent.len(), pick(0.5), pick(0.95), delays[delays.len() - 1],
+            received, elapsed_ms,
+            stats["diagnostics"]["jitterTargetMs"], stats["diagnostics"]["concealmentRequests"],
+        );
+        drop((ana, ben, server));
+        settle(300).await;
+    }
+    unsafe {
+        std::env::remove_var("INVID_TEST_TICK_US");
+        std::env::remove_var("INVID_TEST_ONE_BLOCK");
     }
 }

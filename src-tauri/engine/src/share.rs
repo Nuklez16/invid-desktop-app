@@ -79,6 +79,7 @@ impl Shares {
         }
         let mut encoder = Encoder::new(48000, Channels::Stereo, Application::Audio)?;
         encoder.set_bitrate(Bitrate::Bits(128000))?;
+        encoder.set_complexity(10)?;
         Ok(Self {
             video: Sender::new(group, device, local, 3)?,
             sound: Sender::new(group, device, local, 2)?,
