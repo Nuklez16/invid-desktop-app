@@ -40,6 +40,15 @@ The updater downloads over HTTPS with rustls. The app installs aws-lc-rs as the 
 3. The publishing job verifies the installer checksum, uploads the installer, then publishes the manifest, reading each back through the R2 API. It then requests the public feed and raises a warning, without failing, if the hostname refuses the runner (bot protection can answer 403 to CI addresses). Publication rejects older versions and any different installer for an already published version.
 4. Download `Invid.au-Setup-<version>.exe` from the `invid-desktop-windows-x64-setup` artifact of a **Windows x64 installer** run for new users (see [Installers](#installers)). Verify the first rollout on Windows with an older updater-enabled version installed.
 
+### Publish from this machine
+
+The release machine publishes the feed itself, so GitHub only builds and signs. It needs the AWS CLI and the release env file, by default `/root/.config/invid/release.env` (or `INVID_RELEASE_ENV`), readable only by its owner, with `R2_ACCOUNT_ID`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` for a bucket-scoped R2 token. The same file holds the Invid Voice Server update key, which publishes to `voice-server/` in the same bucket.
+
+1. Run **Windows x64 installer** from `master` with publishing off. A push to `master` already starts one.
+2. `scripts/publish-local.sh <run id>`. It accepts only a successful run of the commit `master` is on now. It checks that commit out into a scratch worktree, so your checkout stays as it is, downloads the signed installer and runs `publish-windows-update.sh` with the keys from the env file, with all of that script's checks and read-backs.
+
+The env file is read, never sourced. The workflow's own publish job still works when the `UPDATE_R2_*` secrets are set.
+
 The feed publication and the GitHub release are separate. The feed can serve signed updates to installed apps without exposing the private source repository.
 
 ## Installers
