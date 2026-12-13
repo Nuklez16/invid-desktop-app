@@ -29,15 +29,7 @@
   color: var(--ui-text-3);
 }
 
-.voice__channel-title strong .vseal .icon {
-  color: inherit;
-}
-
 .vseal--history {
-  color: var(--ui-warn);
-}
-
-.voice__channel-title strong .vseal--history .icon {
   color: var(--ui-warn);
 }
 

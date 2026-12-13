@@ -16,6 +16,12 @@ const cara = { id: 3, username: "cara" };
 const voiceUp = (page: Page) => expect(page.getByRole("status").filter({ hasText: "Voice connected" })).toBeVisible({ timeout: 20_000 });
 const channel = (page: Page, name: string) => channels(page).getByRole("button", { name: new RegExp(`^${name}\\b`) });
 
+/** Opens "Manage this server" in the server switcher and picks one item. */
+async function manageServer(page: Page, item: string) {
+  await page.getByTitle("Switch server").click();
+  await page.getByRole("menuitem", { name: item }).click();
+}
+
 async function openMenuOf(page: Page, name: string) {
   await person(page, name).click({ button: "right" });
 }
@@ -56,15 +62,15 @@ test("roles: create, colour, give, and the name shows in the role's colour", asy
   }
   await redeemAdmin(anaPage, server.privilegeKey);
 
-  // Ben, with no role, has no Roles or Bans in the server menu.
-  await benPage.getByRole("button", { name: "Server menu" }).click();
+  // Ben, with no role, has no Roles or Bans under Manage this server.
+  await benPage.getByTitle("Switch server").click();
+  await expect(benPage.getByRole("menuitem", { name: "Connect to a server…" })).toBeVisible();
   await expect(benPage.getByRole("menuitem", { name: "Roles" })).toHaveCount(0);
   await expect(benPage.getByRole("menuitem", { name: "Bans" })).toHaveCount(0);
   await benPage.keyboard.press("Escape");
 
   // Ana makes a Moderator role: green, listed apart, allowed to kick.
-  await anaPage.getByRole("button", { name: "Server menu" }).click();
-  await anaPage.getByRole("menuitem", { name: "Roles" }).click();
+  await manageServer(anaPage, "Roles");
   const roles = anaPage.getByRole("dialog", { name: "Roles" });
   await expect(roles.getByRole("list", { name: "Roles, highest first" })).toContainText("Admin");
   await expect(roles.getByRole("list", { name: "Roles, highest first" })).toContainText("@everyone");
@@ -206,8 +212,7 @@ test("bans: listed with the reason, and unbanned after a confirmation", async ({
   await anaPage.getByRole("button", { name: "Ban", exact: true }).click();
   await expect(person(anaPage, "cara")).toHaveCount(0);
 
-  await anaPage.getByRole("button", { name: "Server menu" }).click();
-  await anaPage.getByRole("menuitem", { name: "Bans" }).click();
+  await manageServer(anaPage, "Bans");
   const bans = anaPage.getByRole("dialog", { name: "Bans" });
   const row = bans.getByRole("list", { name: "Banned people" }).getByRole("listitem").filter({ hasText: "cara" });
   await expect(row).toContainText("spamming the lobby");
@@ -337,7 +342,9 @@ test("a mention notifies with the server and channel, apart from Invid.au", asyn
   await createTextChannel(anaPage, "general");
   await channel(benPage, "Lobby").click();
   await benPage.keyboard.press("Control+1");
-  const before = server.unreadSummaryCalls;
+  // Counted on Ben's page only: Ana's and Cara's pages poll the summary on their own timers.
+  let summaryCalls = 0;
+  benPage.on("request", (request) => { if (request.url().includes("/unread-summary")) summaryCalls += 1; });
 
   await channel(anaPage, "general").click();
   const box = anaPage.getByRole("textbox", { name: "Message #general" });
@@ -354,7 +361,7 @@ test("a mention notifies with the server and channel, apart from Invid.au", asyn
   await expect(benPage.getByRole("button", { name: "Voice", exact: true }).locator(".tool__badge")).toHaveText("1");
   await shot(benPage, "77-voice-mention-badge");
   await benPage.waitForTimeout(1_000);
-  expect(server.unreadSummaryCalls).toBe(before);
+  expect(summaryCalls).toBe(0);
 
   // Clicking it opens Voice mode at the channel.
   await benPage.evaluate(() => (window as unknown as { __lastNote: { onclick: () => void } }).__lastNote.onclick());
@@ -386,8 +393,7 @@ test("pokes: a note pops up wherever Ben is, he pokes back, and Poke people is a
   await expect(popup).toHaveCount(0);
 
   // Ana takes Poke people from @everyone: Ben no longer has Poke…; Ana, an Admin, keeps it.
-  await anaPage.getByRole("button", { name: "Server menu" }).click();
-  await anaPage.getByRole("menuitem", { name: "Roles" }).click();
+  await manageServer(anaPage, "Roles");
   const roles = anaPage.getByRole("dialog", { name: "Roles" });
   await roles.getByRole("list", { name: "Roles, highest first" }).getByRole("button", { name: /@everyone/ }).click();
   const edit = roles.getByRole("form", { name: "Edit @everyone" });

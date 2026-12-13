@@ -444,7 +444,12 @@ export function Messages({ session, hidden, home, voice, voiceOpen, onMode, pref
                 <span><strong>{me.username}</strong><small>View profile</small></span>
               </button>
               <div class="menu">
-                <button type="button" class="menu__item" onClick={() => { setAccountMenu(false); openSettings(); }}>
+                <button type="button" class="menu__item" onClick={() => {
+                  // The menu item is about to unmount; park focus on the account button so Settings hands it back there.
+                  accountRoot.current?.querySelector<HTMLElement>(".account")?.focus();
+                  setAccountMenu(false);
+                  openSettings();
+                }}>
                   <Icon name="settings" size={18} fill />Settings
                 </button>
                 <span class="menu__rule" />

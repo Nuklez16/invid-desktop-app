@@ -56,6 +56,12 @@ async function post(field: Locator, text: string) {
   await expect(field).toHaveValue("", { timeout: 10_000 });
 }
 
+/** Opens a side panel from the header's "More channel actions" menu. */
+async function openPanel(page: Page, item: "Threads" | "Pinned messages" | "Server log") {
+  await page.getByRole("button", { name: /^More channel actions/ }).click();
+  await page.getByRole("menu", { name: "Channel actions" }).getByRole("menuitem", { name: item }).click();
+}
+
 const pad = (n: number) => String(n).padStart(3, "0");
 
 /** Back to the newest messages when the window shows older ones. */
@@ -233,7 +239,7 @@ test("pins: pin from the menu, the list, jump, unpin, all live", async () => {
   await expect(benPage.getByRole("menuitem", { name: "Pin message" })).toHaveCount(0);
   await benPage.keyboard.press("Escape");
 
-  await benPage.getByRole("button", { name: "Pinned messages" }).click();
+  await openPanel(benPage, "Pinned messages");
   const pins = benPage.getByRole("complementary", { name: "Pinned messages" });
   await expect(pins.getByRole("article")).toHaveCount(1);
   await expect(pins.getByRole("article")).toContainText("pin this plan");
@@ -251,7 +257,7 @@ test("pins: pin from the menu, the list, jump, unpin, all live", async () => {
   await expect(line(benChat, "msg 003")).toHaveClass(/is-flash/);
 
   // Ana unpins from her list; Ben's follows.
-  await anaPage.getByRole("button", { name: "Pinned messages" }).click();
+  await openPanel(anaPage, "Pinned messages");
   const anaPins = anaPage.getByRole("complementary", { name: "Pinned messages" });
   await anaPins.getByRole("article").filter({ hasText: "msg 003" }).getByRole("button", { name: "Unpin" }).click();
   await expect(pins.getByRole("article")).toHaveCount(1);
@@ -274,7 +280,7 @@ test("pins: a channel holds 50, the 51st says so, and unpinning makes room", asy
     await anaPage.getByRole("menuitem", { name: "Pin message" }).click();
     await expect(line(anaChat, `msg ${pad(n)}`).getByRole("img", { name: /^Pinned by ana/ })).toBeVisible();
   }
-  await anaPage.getByRole("button", { name: "Pinned messages" }).click();
+  await openPanel(anaPage, "Pinned messages");
   const pins = anaPage.getByRole("complementary", { name: "Pinned messages" });
   await expect(pins.getByRole("article")).toHaveCount(50);
 
@@ -335,7 +341,7 @@ test("threads: start one from a message, post in it on both sides, list, archive
   await shot(benPage, "65-voice-thread");
 
   // The channel's threads list it; archived, it moves to the archived list.
-  await benPage.getByRole("button", { name: "Threads", exact: true }).click();
+  await openPanel(benPage, "Threads");
   const list = benPage.getByRole("complementary", { name: "Threads" });
   await expect(list.getByRole("button", { name: /Friday raid/ })).toBeVisible();
   await anaThread.getByRole("button", { name: "Archive thread" }).click();

@@ -234,6 +234,12 @@ const shot = async (page: Page, name: string) => {
   await page.screenshot({ path: `${process.env.SCREENSHOT_DIR}/${name}.png` });
 };
 
+// Settings opens from the account menu's Settings item.
+const openSettings = async (page: Page) => {
+  await page.getByRole("button", { name: "Account menu" }).click();
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+};
+
 test.use({ viewport: { width: 1440, height: 900 } });
 
 test("log in with two-factor, read and reply in a conversation", async ({ page }) => {
@@ -313,7 +319,7 @@ test("friends, a new message, notifications and signing out", async ({ page }) =
   await shot(page, "05-notifications");
   await page.keyboard.press("Escape");
 
-  await page.getByRole("button", { name: "Message settings" }).click();
+  await openSettings(page);
   await page.getByRole("switch", { name: /Message sounds/ }).uncheck({ force: true });
   await page.getByRole("button", { name: "Done" }).click();
   await expect(page.getByRole("button", { name: "Turn message sounds on" })).toBeVisible();
@@ -586,22 +592,22 @@ test("messages and their actions can be reached with the keyboard", async ({ pag
 test("dialogs take focus, keep it, fit the window and close only on purpose", async ({ page }) => {
   await mockApi(page);
   await logIn(page);
-  const opener = page.getByRole("button", { name: "Message settings" });
-  const dialog = page.getByRole("dialog", { name: "Message settings" });
+  const opener = page.getByRole("button", { name: "Account menu" });
+  const dialog = page.getByRole("dialog", { name: "Settings" });
   const focusInDialog = () => page.evaluate(() => Boolean(document.activeElement?.closest(".dialog")));
 
   // Focus goes in on every open, not only the first of the session.
   for (let open = 0; open < 2; open += 1) {
-    await opener.click();
+    await openSettings(page);
     await expect(dialog).toBeVisible();
-    await expect(dialog.getByRole("switch", { name: /Mute all notifications/ })).toBeFocused();
+    await expect(dialog.getByRole("tab", { name: "Messages" })).toBeFocused();
     await page.keyboard.press("Escape");
     await expect(dialog).toBeHidden();
     await expect(opener).toBeFocused();
   }
 
   // Tab and Shift+Tab stay inside.
-  await opener.click();
+  await openSettings(page);
   for (let step = 0; step < 12; step += 1) await page.keyboard.press("Tab");
   expect(await focusInDialog()).toBe(true);
   for (let step = 0; step < 12; step += 1) await page.keyboard.press("Shift+Tab");
@@ -621,7 +627,7 @@ test("dialogs take focus, keep it, fit the window and close only on purpose", as
   // In a short window it fits under the title bar and its body scrolls; the
   // title bar stays usable.
   await page.setViewportSize({ width: 940, height: 420 });
-  await opener.click();
+  await openSettings(page);
   const box = (await dialog.boundingBox())!;
   expect(box.y).toBeGreaterThanOrEqual(64);
   expect(box.y + box.height).toBeLessThanOrEqual(420);
@@ -655,6 +661,85 @@ test("dialogs take focus, keep it, fit the window and close only on purpose", as
   await thread.getByRole("button", { name: "Emoji" }).click();
   await thread.getByText("Bracket is up").click();
   await expect(thread.locator(".composer__emojis")).toHaveCount(0);
+});
+
+test("Settings opens from the account menu, with tabs the arrow keys move between", async ({ page }) => {
+  await mockApi(page);
+  await logIn(page);
+  const account = page.getByRole("button", { name: "Account menu" });
+  const dialog = page.getByRole("dialog", { name: "Settings" });
+  await openSettings(page);
+  await expect(dialog).toBeVisible();
+  // The test browser has WebRTC, so every tab is offered (the icon ligatures lead each label).
+  const tabs = dialog.getByRole("tablist", { name: "Settings sections" }).getByRole("tab");
+  await expect(tabs).toHaveText([/Messages$/, /Voice audio$/, /Voice sounds$/, /Hotkeys$/, /Away$/, /Notifications$/, /Security$/]);
+  const first = tabs.first();
+  await expect(first).toHaveAttribute("aria-selected", "true");
+  await expect(first).toBeFocused();
+  await expect(dialog.getByRole("tabpanel")).toContainText("Mute all notifications");
+  await expect(dialog.getByText("Changes save as you make them.")).toBeVisible();
+  await page.keyboard.press("ArrowDown");
+  await expect(tabs.nth(1)).toHaveAttribute("aria-selected", "true");
+  await expect(tabs.nth(1)).toBeFocused();
+  await page.keyboard.press("End");
+  await expect(tabs.last()).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(first).toHaveAttribute("aria-selected", "true");
+  await expect(first).toBeFocused();
+  await page.keyboard.press("ArrowUp");
+  await expect(tabs.last()).toHaveAttribute("aria-selected", "true");
+  await page.keyboard.press("Home");
+  await expect(first).toBeFocused();
+  await shot(page, "19-settings-messages");
+  await dialog.getByRole("button", { name: "Done" }).click();
+  await expect(dialog).toBeHidden();
+  await expect(account).toBeFocused();
+});
+
+test("the account menu opens above the account button and closes on Escape", async ({ page }) => {
+  await mockApi(page);
+  await logIn(page);
+  const account = page.getByRole("button", { name: "Account menu" });
+  await expect(account).toHaveAttribute("aria-expanded", "false");
+  await account.click();
+  await expect(account).toHaveAttribute("aria-expanded", "true");
+  const menu = page.locator(".account-menu");
+  await expect(menu).toBeVisible();
+  await expect(menu.getByRole("button", { name: /View profile/ })).toBeVisible();
+  await expect(menu.getByRole("button", { name: "Settings", exact: true })).toBeVisible();
+  await expect(menu.getByRole("button", { name: "Sign out" })).toBeVisible();
+  const above = await page.evaluate(() => {
+    const menuBox = document.querySelector(".account-menu")!.getBoundingClientRect();
+    const buttonBox = document.querySelector(".account")!.getBoundingClientRect();
+    return menuBox.bottom <= buttonBox.top + 1;
+  });
+  expect(above).toBe(true);
+  await shot(page, "20-account-menu");
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  await expect(account).toHaveAttribute("aria-expanded", "false");
+});
+
+test("the message-sounds toggle in the Messages header is the Settings preference", async ({ page }) => {
+  await mockApi(page);
+  await logIn(page);
+  await page.getByRole("button", { name: "Turn message sounds off" }).click();
+  await expect(page.getByRole("button", { name: "Turn message sounds on" })).toBeVisible();
+  await openSettings(page);
+  const sounds = page.getByRole("switch", { name: /Message sounds/ });
+  await expect(sounds).not.toBeChecked();
+  await sounds.check({ force: true });
+  await page.getByRole("button", { name: "Done" }).click();
+  await expect(page.getByRole("button", { name: "Turn message sounds off" })).toBeVisible();
+});
+
+test("the window controls are named and titled", async ({ page }) => {
+  await mockApi(page);
+  await logIn(page);
+  const controls = page.locator(".titlebar__window");
+  await expect(controls.getByRole("button", { name: "Minimise" })).toHaveAttribute("title", "Minimise");
+  await expect(controls.getByRole("button", { name: "Maximise" })).toHaveAttribute("title", "Maximise");
+  await expect(controls.getByRole("button", { name: "Close" })).toHaveAttribute("title", "Close to tray");
 });
 
 test("a file dropped where nothing takes it is refused, not opened", async ({ page }) => {
@@ -749,7 +834,7 @@ test.describe("tray menu on Windows", () => {
     expect(calls.some(([command, args]) => command === "plugin:window|set_size" && JSON.stringify(args).includes("248"))).toBe(true);
 
     // The main window picks up the tray's change.
-    await app.getByRole("button", { name: "Message settings" }).click();
+    await openSettings(app);
     await expect(app.getByRole("switch", { name: /Mute all notifications/ })).toBeChecked();
     await context.close();
   });
