@@ -62,6 +62,9 @@ export interface Commit {
 }
 
 export interface Sealed {
+  v?: 2;
+  generation?: string;
+  mls?: string;
   epoch: number;
   device: string;
   iv: string;

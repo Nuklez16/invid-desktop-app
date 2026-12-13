@@ -13,7 +13,7 @@ use windows_capture::settings::{
 use windows_capture::window::Window;
 
 use super::convert::{Converter, fit};
-use super::socket::Feed;
+use super::feed::Feed;
 use super::sources::Target;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
@@ -29,7 +29,7 @@ struct Setup {
     window: bool,
 }
 
-/// Receives frames on the capture thread and passes them on to the socket.
+/// Receives frames on the capture thread and passes them on to the encoder queue.
 struct Frames {
     setup: Setup,
     last: Option<Instant>,

@@ -92,7 +92,7 @@ export function ScreenShareMenu({ voice, state, onClose, anchor }: {
       {view === "live" && share ? (
         <>
           <div class="vshare__body">
-            <LivePreview track={voice.shareTrack()} />
+            <LivePreview voice={voice} />
             <span class="vshare__current">
               <strong>{share.name}</strong>
               <small>{shareSummary(share)}</small>
@@ -247,16 +247,9 @@ function Sources({ tiles, loading, kind, chosen, onPick }: {
 }
 
 /** The picture being sent, live. */
-function LivePreview({ track }: { track: MediaStreamTrack | undefined }) {
+function LivePreview({ voice }: { voice: VoiceClient }) {
   const video = useRef<HTMLVideoElement>(null);
-  useEffect(() => {
-    const element = video.current;
-    if (!element) return undefined;
-    element.srcObject = track ? new MediaStream([track]) : null;
-    return () => {
-      element.srcObject = null;
-    };
-  }, [track]);
+  useEffect(() => video.current ? voice.preview(video.current) : undefined, [voice]);
   return (
     <span class="vshare__preview">
       <video ref={video} muted autoPlay playsInline aria-label="Preview of your screen share" />

@@ -22,6 +22,7 @@ export interface VoicePrefs {
   transmit: TransmitMode;
   /** Voice activation opens the microphone above this level, in dBFS. */
   sensitivity: number;
+  voiceReleaseMs: number;
   /** How long the microphone stays open after the push-to-talk key is let go. */
   pttReleaseMs: number;
   /** Everything heard from the channel, 0 to 1. */
@@ -74,6 +75,7 @@ export const DEFAULT_VOICE_PREFS: VoicePrefs = {
   autoGainControl: true,
   transmit: "voice",
   sensitivity: -45,
+  voiceReleaseMs: 225,
   pttReleaseMs: 200,
   outputVolume: 1,
   soundPack: "tones",
@@ -135,7 +137,9 @@ export function cleanVoicePrefs(stored: unknown): VoicePrefs {
   prefs.outputVolume = Math.min(1, Math.max(0, prefs.outputVolume as number));
   prefs.soundVolume = Math.min(1, Math.max(0, prefs.soundVolume as number));
   prefs.mentionVolume = Math.min(1, Math.max(0, prefs.mentionVolume as number));
-  prefs.pttReleaseMs = Math.max(0, prefs.pttReleaseMs as number);
+  prefs.voiceReleaseMs = Math.round(Math.min(500, Math.max(50, prefs.voiceReleaseMs as number)));
+  prefs.sensitivity = Math.round(Math.min(0, Math.max(-70, prefs.sensitivity as number)));
+  prefs.pttReleaseMs = Math.round(Math.min(1000, Math.max(0, prefs.pttReleaseMs as number)));
   prefs.autoAwayMinutes = Math.max(0, prefs.autoAwayMinutes as number);
   if (!(SHARE_HEIGHTS as readonly number[]).includes(prefs.shareHeight as number)) prefs.shareHeight = DEFAULT_VOICE_PREFS.shareHeight;
   if (!(SHARE_FRAME_RATES as readonly number[]).includes(prefs.shareFps as number)) prefs.shareFps = DEFAULT_VOICE_PREFS.shareFps;

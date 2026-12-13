@@ -2,7 +2,7 @@
 // through `useVoice` and call the methods here; the work is done by:
 //
 //   state.ts          the state screens see, and useVoice
-//   connection.ts     tunnel, session, WebSocket requests, attempts, noticing a dead connection
+//   connection.ts     tunnel, session, QUIC requests, attempts, noticing a dead connection
 //   reconnect.ts      counting and timing reconnect attempts
 //   events.ts         the server's events applied to the state
 //   text.ts           channel text: history, live messages, edits, reactions
@@ -13,6 +13,7 @@
 //   stats.ts          media figures for client info
 //   keys.ts, media.ts end-to-end keys, and the channel's voice and screen shares
 
+import { NativeText } from "./nativeText";
 import { showWindow } from "../../app/native";
 import type { Session } from "../api/auth";
 import { Away, Typing } from "./away";
@@ -21,7 +22,7 @@ import { retryable, ServerConnection, type Attempt, type Frame } from "./connect
 import { applyEvent, list, strings, type EventHost } from "./events";
 import { HotkeyActions } from "./hotkeyActions";
 import { KeyManager } from "./keys";
-import { Media, NO_VOICE_ENCRYPTION, type ShareChoice } from "./media";
+import { Media, type ShareChoice } from "./media";
 import { Pokes } from "./pokes";
 import { loadVoicePrefs, onVoicePrefs, saveVoicePrefs } from "./prefs";
 import { ServerLog } from "./serverLog";
@@ -120,6 +121,7 @@ export class VoiceClient {
   private readonly hotkeys: HotkeyActions;
   private readonly events: EventHost;
   /** What to reconnect to. Kept while connected, reconnecting, and after giving up for "Try again". */
+  private nativeText?: NativeText;
   private target?: { bookmark: Bookmark; password?: string };
   /** Counts and times the attempts while reconnecting. */
   private readonly retries: Retries;
@@ -152,7 +154,29 @@ export class VoiceClient {
     const store = this.store;
     const request = <T extends Frame = Frame>(op: string, data: Frame = {}) => this.connection.request<T>(op, data);
     this.connection = new ServerConnection({
-      event: (frame) => applyEvent(this.events, frame),
+      event: (frame) => {
+        const native = this.connection.native;
+        if (native && this.nativeText && (String(frame.event).startsWith("text.") || ["message", "message.updated"].includes(String(frame.event)))) {
+          this.nativeText.handle(frame, () => {
+            if (this.connection.native === native) applyEvent(this.events, frame);
+          }, () => {
+            if (this.connection.native === native) this.onNotice("Encrypted text unavailable", "A text group or message could not be verified.");
+          });
+        } else if (native && frame.event === "voice.roster") {
+          const { roster, generation, channelId } = frame;
+          void this.keys.approveRoster(roster).then((identity) => {
+            if (this.connection.native === native) native.local({
+              op: "local.roster", server: this.target?.bookmark.serverId, channelId, generation, roster, ...identity,
+            });
+          }).catch(() => {
+            if (this.connection.native !== native) return;
+            void this.leave();
+            this.onNotice("Voice unavailable", "A voice device could not be verified.");
+          });
+        } else if (native && String(frame.event).startsWith("native.")) {
+          this.media.nativeEvent(frame);
+        } else applyEvent(this.events, frame);
+      },
       lost: () => this.lost(),
     });
     this.retries = new Retries({ attempt: () => void this.reconnect(), changed: (status) => this.showReconnect(status) });
@@ -161,9 +185,9 @@ export class VoiceClient {
     this.log = new ServerLog(store);
     this.media = new Media({
       status: (media, detail) => this.set({ media, mediaError: media === "failed" ? detail ?? "" : "" }),
-      speaking: (speaking) => {
-        this.set({ speaking });
-        this.away.speaking(speaking);
+      speaking: (speaking, localSpeaking) => {
+        this.set({ speaking, localSpeaking });
+        this.away.speaking();
       },
       shares: (shares) => {
         if (shares.length > this.state.shares.length) playSound("share_started");
@@ -175,12 +199,19 @@ export class VoiceClient {
       },
       micUnavailable: (reason) => {
         this.set({ muted: true });
+        this.media.setAudioState(true, this.state.deafened);
         this.report();
         this.onNotice("Microphone unavailable", reason);
       },
       secured: (voiceSecured) => this.set({ voiceSecured }),
     });
+    store.subscribe((change) => {
+      if ("me" in change || "members" in change || "channelPermissions" in change || "phase" in change || "channelId" in change) {
+        this.media.setMayTalk(this.maySpeak());
+      }
+    });
     this.keys = new KeyManager({
+      nativeText: () => this.connection.native ? this.nativeText : undefined,
       request: <T,>(op: string, data: Record<string, unknown>) => request(op, data) as unknown as Promise<T>,
       keysChanged: (ids) => {
         for (const id of ids) {
@@ -194,12 +225,8 @@ export class VoiceClient {
       },
       textKeys: (channelId) => this.text.keysArrived(channelId),
       historyChanged: (history) => this.set({ history }),
-      voiceChannel: () => this.state.channelId,
       // A thread's readers are its channel's.
       mayRead: (channelId, userId, strict) => memberCanView(this.state, this.state.threads[channelId]?.parentId ?? channelId, userId, strict),
-      voiceKey: (channelId, epoch, key) => {
-        if (channelId === this.state.channelId) void this.media.setKey(key, epoch % 16).catch(() => undefined);
-      },
     });
     this.typingNotes = new Typing(store, request);
     this.text = new TextChannels({
@@ -263,7 +290,7 @@ export class VoiceClient {
       },
       holdKnownChange: (change) => void this.knownChanges?.push(change),
       refreshKnown: () => void this.listMembers().catch(() => undefined),
-      startMedia: (channelId, token) => this.startMedia(channelId, token),
+      startMedia: (channelId) => this.startMedia(channelId),
     };
   }
 
@@ -271,7 +298,7 @@ export class VoiceClient {
     return this.store.state;
   }
 
-  subscribe(listener: () => void): () => void {
+  subscribe(listener: (change: Partial<VoiceState>) => void): () => void {
     return this.store.subscribe(listener);
   }
 
@@ -337,7 +364,16 @@ export class VoiceClient {
    * while the keys are set up change it rather than being overwritten.
    */
   private async handshake(attempt: Attempt, bookmark: Bookmark, password: string | undefined, reconnect: boolean): Promise<void> {
-    const { hello, info, tunnel } = await this.connection.dial(attempt, this.session, bookmark, password);
+    let nativeBundle: Awaited<ReturnType<typeof this.keys.start>> | undefined;
+    const { hello, info, tunnel } = await this.connection.dial(attempt, this.session, bookmark, password, async () => {
+      nativeBundle = await this.keys.start(bookmark.host, bookmark.port, this.session.user.id);
+      return nativeBundle.deviceId;
+    });
+    const link = this.connection.native;
+    this.nativeText = link ? new NativeText(link, info.serverId, this.keys, (op, data) => {
+      if (this.connection.native !== link) return Promise.reject(new Error("Session changed"));
+      return this.connection.request(op, data);
+    }) : undefined;
     const me = hello.me as Me;
     const limits = hello.limits as { message?: number; file?: FileLimit; attachments?: VoiceState["attachmentLimits"] } | undefined;
     const prefs = loadVoicePrefs();
@@ -368,12 +404,14 @@ export class VoiceClient {
     });
 
     // This computer's device for the server, registered on every connect, and everyone else's, pinned.
-    const bundle = await this.keys.start(bookmark.host, bookmark.port, me.id);
+    const bundle = nativeBundle ?? await this.keys.start(bookmark.host, bookmark.port, me.id);
     attempt.check();
     await this.keys.setDevices(hello.devices);
     attempt.check();
     this.set({ myDevices: this.keys.ownDevices(), history: this.keys.setHistory(hello.history ?? null) });
-    await this.connection.request("device.register", { bundle }).catch((failure) => {
+    const proof = link ? this.keys.deviceProof(hello.challenge) : undefined;
+    await this.connection.request("device.register", { bundle, proof }).catch((failure) => {
+      if (link) throw failure;
       if (attempt.live) this.onNotice("Encryption isn't ready", failure instanceof Error ? failure.message : "This device could not be registered with the server.");
     });
     attempt.check();
@@ -447,6 +485,7 @@ export class VoiceClient {
    * held in memory and the decrypted attachments.
    */
   private teardown(forget: boolean): void {
+    this.nativeText = undefined;
     this.connection.close();
     this.stats.stop();
     this.text.stop();
@@ -456,7 +495,6 @@ export class VoiceClient {
     this.stopPrefs?.();
     this.stopPrefs = undefined;
     this.keys.stop();
-    this.keys.forgetVoice();
     if (forget) {
       this.keys.wipe();
       this.search.clear();
@@ -574,46 +612,39 @@ export class VoiceClient {
 
   // Voice
 
-  private async startMedia(channelId: string, token: string): Promise<void> {
-    const tunnel = this.connection.tunnel;
-    const channel = this.state.channels.find((item) => item.id === channelId);
-    if (!tunnel || !channel) return;
-    if (!(await this.media.canEncrypt())) {
-      // Moved here by an admin, on a system that can't encrypt voice: out again.
-      this.connection.request("channel.leave").catch(() => undefined);
-      this.onNotice("Voice unavailable", NO_VOICE_ENCRYPTION);
-      return;
-    }
-    if (channelId !== this.state.channelId) this.keys.forgetVoice();
+  maySpeak(): boolean {
+    const { channelId, me, phase, members } = this.state;
+    const mine = members.find((member) => member.id === me?.id);
+    return phase === "connected" && !!channelId && mine?.channelId === channelId &&
+      !me?.serverMuted && !mine.serverMuted && this.canIn(channelId, "voice.speak");
+  }
+
+  testMicrophone(test?: import("./gate").Gate): void {
+    this.media.setTest(test);
+    this.set({ testingMic: !!test });
+  }
+
+  private async startMedia(channelId: string): Promise<void> {
+    const link = this.connection.native;
+    const { me, members, muted, deafened } = this.state;
+    if (!link || !me || members.find((member) => member.id === me.id)?.channelId !== channelId) return;
     this.set({ channelId, voiceElsewhere: null });
-    await this.media.join({
-      url: tunnel.ws,
-      token,
-      bitrate: channel.bitrate,
-      muted: this.state.muted,
-      deafened: this.state.deafened,
-      mayTalk: !this.state.me?.serverMuted,
-    });
-    // Back in the same room (voice dropped and was rejoined, or moved into the
-    // channel already in): the people in it did not change, so the server does
-    // not rekey, and the voice keys already held are the room's. A new
-    // channel gets its key from the server's rekey instead.
-    if (this.state.channelId === channelId) await this.keys.replayVoice(channelId).catch(() => false);
+    this.media.joinNative(link, channelId, me.id, muted, deafened, this.maySpeak(),
+      (id) => this.state.members.find((member) => member.id === id)?.username ?? String(id));
   }
 
   async join(channelId: string): Promise<void> {
     if (channelId === this.state.channelId && this.state.media !== "failed" && this.state.media !== "off") return;
-    if (!(await this.media.canEncrypt())) throw new VoiceError("unsupported", NO_VOICE_ENCRYPTION);
+    if (!this.connection.native) throw new VoiceError("unsupported", "Native voice is unavailable.");
     // Taken before asking: the server's presence update, which comes first, moves it.
     const was = this.state.channelId;
-    const { token } = await this.connection.request<{ token: string }>("channel.join", { channelId });
+    await this.connection.request("channel.join", { channelId });
     if (was && was !== channelId) playSound("channel_switched");
-    await this.startMedia(channelId, token);
+    await this.startMedia(channelId);
   }
 
   async leave(): Promise<void> {
     this.set({ channelId: null });
-    this.keys.forgetVoice();
     await Promise.all([this.media.leave(), this.connection.request("channel.leave").catch(() => undefined)]);
   }
 
@@ -633,14 +664,14 @@ export class VoiceClient {
     if (muted !== this.state.muted) playSound(muted ? "mic_muted" : "mic_unmuted");
     else if (deafened !== this.state.deafened) playSound("sound_unmuted");
     this.set({ muted, deafened });
-    void this.media.setDeafened(deafened).then(() => this.media.setMuted(muted)).catch(() => undefined);
+    this.media.setAudioState(muted, deafened);
     this.report();
   }
 
   setDeafened(deafened: boolean): void {
     if (deafened !== this.state.deafened) playSound(deafened ? "sound_muted" : "sound_unmuted");
     this.set({ deafened });
-    void this.media.setDeafened(deafened).catch(() => undefined);
+    this.media.setAudioState(this.state.muted, deafened);
     this.report();
   }
 
@@ -667,8 +698,8 @@ export class VoiceClient {
   }
 
   /** The picture this app's share sends, for its preview. */
-  shareTrack(): MediaStreamTrack | undefined {
-    return this.media.shareTrack();
+  preview(element: HTMLVideoElement): (() => void) | undefined {
+    return this.media.preview(element);
   }
 
   /** Silences or restores the sound of one person's screen share, for this person only. */

@@ -14,7 +14,7 @@ import { watchVoiceNotifications } from "../services/voice/notifier";
 import { PokePopup } from "../features/voice/PokePopup";
 import { requestVoiceJump } from "../features/voice/useVoiceUi";
 import { Boot, type BootState } from "./Boot";
-import { onQuitRequested, quitApp, setUnreadBadge } from "./native";
+import { onQuitRequested, quitApp, setUnreadBadge, setVoiceActivity, type TrayVoice } from "./native";
 import { announceNewMessage } from "./notify";
 import { keepPresence } from "./presence";
 import { loadPrefs, onPrefsChanged, savePrefs, type Prefs } from "./prefs";
@@ -190,8 +190,29 @@ function Workspace({ session, onSignedOut }: { session: Session; onSignedOut: ()
 
   useEffect(() => {
     setUnreadBadge(summary.messagesUnread);
-    return () => setUnreadBadge(0);
   }, [summary.messagesUnread]);
+
+  useEffect(() => {
+    let last: TrayVoice | undefined;
+    const sync = () => {
+      const state = voice.state;
+      let next: TrayVoice = "off";
+      if (state.phase === "connected" && state.channelId && state.media === "on" && state.voiceSecured) {
+        if (state.deafened) next = "deafened";
+        else if (state.muted || state.pushMuted || state.testingMic || !voice.maySpeak()) next = "muted";
+        else next = state.localSpeaking ? "speaking" : "silent";
+      }
+      if (next !== last) setVoiceActivity(next);
+      last = next;
+    };
+    sync();
+    const stop = voice.subscribe(sync);
+    return () => {
+      stop();
+      setVoiceActivity("off");
+      setUnreadBadge(0);
+    };
+  }, [voice]);
 
   async function signOut() {
     try {

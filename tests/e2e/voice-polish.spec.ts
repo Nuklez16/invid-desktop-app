@@ -10,7 +10,7 @@ import { channels, person, redeemAdmin, shot, voiceServer, voiceServerAvailable,
 
 const SERVER = "Polish Server";
 const server = voiceServer({ name: SERVER });
-test.skip(!voiceServerAvailable, "No voice server with livekit-server beside this checkout");
+test.skip(!voiceServerAvailable, "No voice server with invid-relay beside this checkout");
 test.use(voiceTestOptions);
 
 const ana = { id: 1, username: "ana" };

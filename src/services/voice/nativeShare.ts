@@ -1,0 +1,85 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { shareBitrate, shareBox } from "./captureWire";
+import type { ShareChoice, ShareInfo } from "./screenShare";
+
+/** Only the picker selection and tile geometry cross IPC. */
+export class NativeShare {
+  private running?: { url: string; unlisten: () => void };
+  private generation = 0;
+  constructor(private readonly port: number, private readonly channelId: string) {}
+
+  async start(choice: ShareChoice, ended: () => void): Promise<ShareInfo | null> {
+    const { source, fps, audio, height } = choice;
+    if (!source) throw new Error("Choose a screen or window in the Invid picker.");
+    const generation = ++this.generation;
+    const unlisten = await listen<string>("voice-capture-ended", ({ payload }) => {
+      if (this.running?.url !== payload) return;
+      this.running.unlisten();
+      this.running = undefined;
+      ended();
+    });
+    if (generation !== this.generation) {
+      unlisten();
+      return null;
+    }
+    const started = await invoke<{ url: string; audio: boolean }>("capture_start", {
+      ...shareBox(height), source: source.id, fps, audio,
+      native: { port: this.port, channelId: this.channelId, bitrate: shareBitrate(height, fps) },
+    }).catch((failure) => {
+      unlisten();
+      throw failure;
+    });
+    if (generation !== this.generation) {
+      unlisten();
+      await invoke("capture_stop", { url: started.url });
+      return null;
+    }
+    this.running?.unlisten();
+    this.running = { url: started.url, unlisten };
+    return { name: source.name, kind: source.kind, fps, height, audio: started.audio };
+  }
+
+  async stop(): Promise<void> {
+    this.generation++;
+    const previous = this.running;
+    this.running = undefined;
+    previous?.unlisten();
+    if (previous) await invoke("capture_stop", { url: previous.url });
+  }
+
+  attach(user: number, element: HTMLVideoElement): () => void {
+    let last = "";
+    const show = (rect: number[] | null) => {
+      const key = JSON.stringify(rect);
+      if (last === key) return;
+      last = key;
+      void invoke("voice_native_surface", { port: this.port, user, rect }).catch(() => undefined);
+    };
+    const update = () => {
+      const { left, top, width, height } = element.getBoundingClientRect();
+      const visible = !document.hidden && width && height && document.elementFromPoint(left + width / 2, top + height / 2) === element;
+      const caption = document.fullscreenElement === element ? 0 : (element.nextElementSibling?.getBoundingClientRect().height ?? 0) + 12;
+      show(visible && height > caption
+        ? [left, top, width, height - caption].map((n) => Math.round(n * devicePixelRatio))
+        : null);
+    };
+    const resize = new ResizeObserver(update);
+    resize.observe(element);
+    const changes = new MutationObserver(update);
+    changes.observe(document.body, { childList: true, subtree: true });
+    document.addEventListener("visibilitychange", update);
+    document.addEventListener("fullscreenchange", update);
+    window.addEventListener("resize", update);
+    window.addEventListener("scroll", update, true);
+    return () => {
+      resize.disconnect();
+      changes.disconnect();
+      document.removeEventListener("visibilitychange", update);
+      document.removeEventListener("fullscreenchange", update);
+      window.removeEventListener("resize", update);
+      window.removeEventListener("scroll", update, true);
+      show(null);
+    };
+  }
+}

@@ -11,7 +11,6 @@ import { KeyManager, UNSHARED_AFTER_MS, type KeyHost } from './keys.ts';
 function host(overrides: Partial<KeyHost> = {}) {
   const requests: string[] = [];
   const own: number[] = [];
-  const voice: number[] = [];
   const made: KeyHost = {
     async request<T>(op: string): Promise<T> {
       requests.push(op);
@@ -22,12 +21,10 @@ function host(overrides: Partial<KeyHost> = {}) {
     keysChanged: () => undefined,
     textKeys: () => undefined,
     historyChanged: () => undefined,
-    voiceChannel: () => 'ch_voice',
-    voiceKey: (_channel, epoch) => void voice.push(epoch),
     ownDevicesAdded: (count) => void own.push(count),
     ...overrides,
   };
-  return { made, requests, own, voice };
+  return { made, requests, own };
 }
 
 const sealedAt = (epoch: number, device: string): Sealed => ({ epoch, iv: 'aXZpdml2aXZpdml2', device } as unknown as Sealed);
@@ -87,6 +84,14 @@ test('two accounts on one computer get a device each', async () => {
   const again = await new KeyManager(host().made, store).start('voice.example', 9987, 1);
   assert.notEqual(first.deviceId, second.deviceId);
   assert.equal(again.deviceId, first.deviceId);
+});
+
+test('old voice key requests cannot create an archive key', async () => {
+  const { made, requests } = host();
+  const keys = new KeyManager(made, new E2eeStore(memoryBackend()));
+  const mine = await keys.start('voice.example', 9987, 1);
+  await keys.rekey('voice', 'ch_voice', 1, [mine.deviceId]);
+  assert.deepEqual(requests, []);
 });
 
 test('the voice keys held for a channel are handed over again on rejoining it', async () => {

@@ -3,12 +3,12 @@
 // on first sight), and the epoch secrets of each channel's text and voice.
 // VoiceClient feeds it the server's events and asks it to seal and open text.
 
+import { ed25519 } from "@noble/curves/ed25519.js";
 import {
-  accountKeyOf,
+  b64, utf8, accountKeyOf,
   createCommit,
   createShare,
   deriveAesKey,
-  deriveKey,
   E2eeStore,
   newEpochSecret,
   openCommit,
@@ -50,6 +50,7 @@ const OPENED_MAX = 4_000;
 export const UNSHARED_AFTER_MS = 2 * 60 * 1000;
 
 export interface KeyHost {
+  nativeText?(): import("./nativeText").NativeText | undefined;
   request<T>(op: string, data: Record<string, unknown>): Promise<T>;
   /** People already pinned whose devices changed. */
   keysChanged(userIds: number[]): void;
@@ -57,10 +58,6 @@ export interface KeyHost {
   textKeys(channelId: string): void;
   /** The server's history device came or went. */
   historyChanged(on: boolean): void;
-  /** The voice channel this person is in, if any. */
-  voiceChannel(): string | null;
-  /** A voice key to use in the channel this person is in. */
-  voiceKey(channelId: string, epoch: number, key: Bytes): void;
   /** Devices new to this person's own account appeared on the server (each reported once). */
   ownDevicesAdded(count: number): void;
   /**
@@ -107,9 +104,8 @@ export class KeyManager {
   private aesKeys = new Map<string, Promise<CryptoKey>>();
   private creating = new Map<string, Promise<void>>();
   private waiters = new Set<() => void>();
-  /** Voice epoch secrets, in memory only, for the channel this person is in. */
-  private voice: { channelId: string; epochs: Map<number, Bytes> } | null = null;
   /** What each sealed text opened to, by message id and IV. */
+  private readonly live = new WeakMap<Sealed, string>();
   private opened = new Map<string, OpenedText>();
   /** Which message each uid was first seen in (replay protection). */
   private uids = new Map<string, number>();
@@ -118,6 +114,8 @@ export class KeyManager {
   private generation = 0;
   /** Bumped per `devices` list, so a slow older list never replaces a newer one. */
   private devicesSeq = 0;
+  private pinning = Promise.resolve();
+  private readonly rosterWaiters = new Set<() => void>();
 
   private readonly host: KeyHost;
   private readonly store: E2eeStore;
@@ -145,7 +143,6 @@ export class KeyManager {
     this.synced.clear();
     this.fetchedAt.clear();
     this.creating.clear();
-    this.voice = null;
     this.server = server;
     this.account = accountKeyOf(server, userId);
     this.me = userId;
@@ -161,7 +158,6 @@ export class KeyManager {
   stop(): void {
     this.generation += 1;
     this.device = undefined;
-    this.voice = null;
     this.synced.clear();
     for (const wake of this.waiters) wake();
   }
@@ -172,7 +168,6 @@ export class KeyManager {
    */
   wipe(): void {
     this.stop();
-    this.forgetVoice();
     for (const epochs of this.text.values()) for (const secret of epochs.values()) secret.fill(0);
     this.text.clear();
     this.born.clear();
@@ -192,7 +187,49 @@ export class KeyManager {
   // Devices
 
   /** The server's list of devices: checked, pinned, and any change for someone already pinned reported. */
-  async setDevices(list: unknown): Promise<void> {
+  setDevices(list: unknown): Promise<void> {
+    this.pinning = this.pinDevices(list);
+    for (const wake of this.rosterWaiters) wake();
+    return this.pinning;
+  }
+
+  deviceProof(challenge: unknown): string {
+    if (!this.device || typeof challenge !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(challenge)) {
+      throw new VoiceError("identity", "The server did not provide a valid device challenge.");
+    }
+    const data = utf8("invid-device-proof-v2\n" + JSON.stringify([this.device.bundle.deviceId, challenge]));
+    return b64(ed25519.sign(data, this.device.secrets.ed25519));
+  }
+
+  async approveRoster(roster: unknown): Promise<{ device: string; secret: number[] }> {
+    // A text roster can overtake the signed device list on the control
+    // stream. Only wait for missing pins, never accept a mismatched key.
+    const generation = this.generation;
+    const until = performance.now() + 5000;
+    while (true) {
+      const pending = this.pinning;
+      await pending;
+      if (generation !== this.generation || !Array.isArray(roster) || performance.now() >= until ||
+          roster.every((member) => this.devices.has(member?.device))) break;
+      if (pending !== this.pinning) continue;
+      await new Promise<void>((resolve) => {
+        const wake = () => {
+          clearTimeout(timer);
+          this.rosterWaiters.delete(wake);
+          resolve();
+        };
+        const timer = setTimeout(wake, until - performance.now());
+        this.rosterWaiters.add(wake);
+      });
+    }
+    if (generation !== this.generation || !this.device || !Array.isArray(roster) || !roster.every((member) => {
+      const bundle = this.devices.get(member?.device);
+      return bundle && bundle.userId === member.user && bundle.ed25519 === member.signingKey;
+    })) throw new VoiceError("identity", "A voice device could not be verified.");
+    return { device: this.device.bundle.deviceId, secret: Array.from(this.device.secrets.ed25519) };
+  }
+
+  private async pinDevices(list: unknown): Promise<void> {
     if (!this.device || !Array.isArray(list)) return;
     const seq = ++this.devicesSeq;
     const generation = this.generation;
@@ -479,67 +516,12 @@ export class KeyManager {
     if (scope === "text") {
       const recipients = deviceIds.map((id) => this.signer(id, true)).filter((bundle): bundle is DeviceBundle => Boolean(bundle));
       if (recipients.length) await this.newTextEpoch(channelId, epoch, recipients);
-    } else if (scope === "voice") {
-      if (this.host.voiceChannel() !== channelId) return;
-      const recipients = deviceIds.map((id) => this.devices.get(id)).filter((bundle): bundle is DeviceBundle => Boolean(bundle));
-      if (!recipients.some((bundle) => bundle.deviceId === this.device!.bundle.deviceId)) recipients.push(this.device.bundle);
-      const secret = newEpochSecret();
-      const commit = await createCommit({ scope: "voice", channelId, epoch, secret, sender: this.device, recipients });
-      const reply = await this.host.request<Reply & Record<string, unknown>>("e2ee.commit", { commit }).catch(() => null);
-      if (reply?.created) await this.holdVoice(channelId, epoch, secret);
     }
   }
 
-  /** An e2ee.commit event: a text or voice key for this device. */
+  /** A signed archive epoch or history share for this device. */
   async commit(commit: Commit): Promise<void> {
-    if (commit?.scope === "text") {
-      await this.acceptText(commit);
-    } else if (commit?.scope === "voice" && this.device && this.host.voiceChannel() === commit.channelId) {
-      const sender = this.signer(commit.sender, false);
-      if (!sender || !(await verifyCommit(commit, sender))) return;
-      try {
-        await this.holdVoice(commit.channelId, commit.epoch, await openCommit(commit, this.device));
-      } catch {
-        // Not for this device, or altered: ignored.
-      }
-    }
-  }
-
-  // Voice
-
-  private async holdVoice(channelId: string, epoch: number, secret: Bytes): Promise<void> {
-    if (this.voice?.channelId !== channelId) this.voice = { channelId, epochs: new Map() };
-    this.voice.epochs.set(epoch, secret);
-    // Only the last few are kept: LiveKit holds 16 keys by index.
-    for (const old of this.voice.epochs.keys()) if (old <= epoch - 4) this.voice.epochs.delete(old);
-    const key = await deriveKey(secret, "voice", channelId, epoch);
-    if (this.host.voiceChannel() === channelId) this.host.voiceKey(channelId, epoch, key);
-  }
-
-  /**
-   * Hands the voice keys held for a channel to media again, oldest first so
-   * the newest is the one sent with: for rejoining the same channel (after
-   * voice dropped, or being moved into it), where the server does not rekey
-   * because the people in it did not change.
-   */
-  async replayVoice(channelId: string): Promise<boolean> {
-    const voice = this.voice;
-    if (voice?.channelId !== channelId || voice.epochs.size === 0) return false;
-    for (const epoch of [...voice.epochs.keys()].sort((a, b) => a - b)) {
-      const secret = voice.epochs.get(epoch);
-      if (!secret) continue;
-      const key = await deriveKey(secret, "voice", channelId, epoch);
-      if (this.voice !== voice || this.host.voiceChannel() !== channelId) return false;
-      this.host.voiceKey(channelId, epoch, key);
-    }
-    return true;
-  }
-
-  /** Forgets voice keys: they live only while this person is in the channel. */
-  forgetVoice(): void {
-    if (!this.voice) return;
-    for (const secret of this.voice.epochs.values()) secret.fill(0);
-    this.voice = null;
+    if (commit?.scope === "text") await this.acceptText(commit);
   }
 
   // Messages and files
@@ -556,7 +538,9 @@ export class KeyManager {
     const epoch = await this.sendingEpoch(channelId);
     const textKey = await this.key(channelId, epoch, "text");
     if (!textKey) throw new VoiceError("no_key", "This channel's keys haven't reached you yet. Try again in a moment.");
-    const { sealed } = await sealMessage({ channelId, epoch, authorUserId: this.me, device, textKey, body, attachments, uid, ...(mentions ? { mentions } : {}) });
+    const native = this.host.nativeText?.();
+    const live = native ? (payload: string) => native.seal(channelId, epoch, payload) : undefined;
+    const { sealed } = await sealMessage({ channelId, epoch, live, authorUserId: this.me, device, textKey, body, attachments, uid, ...(mentions ? { mentions } : {}) });
     return sealed;
   }
 
@@ -581,6 +565,10 @@ export class KeyManager {
     }
   }
 
+  liveMessage(sealed: Sealed, signed: string): void {
+    this.live.set(sealed, signed);
+  }
+
   /** Opens a message's sealed text. Cached by message and IV, so an edit opens afresh. */
   async open(channelId: string, messageId: number, authorId: number, sealed: Sealed | null): Promise<OpenedText> {
     if (!sealed) return { status: "plain" };
@@ -597,7 +585,7 @@ export class KeyManager {
     }
     let result: OpenedText;
     try {
-      const message = await openMessage(sealed, { channelId, authorUserId: authorId, textKey, senderBundle: await this.senderBundle(sealed.device, authorId) });
+      const message = await openMessage(sealed, { channelId, live: this.live.get(sealed), authorUserId: authorId, textKey, senderBundle: await this.senderBundle(sealed.device, authorId) });
       const first = this.uids.get(message.uid);
       if (first !== undefined && first !== messageId) {
         // The same text shown again under another message: a replay.

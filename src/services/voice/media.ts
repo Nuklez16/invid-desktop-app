@@ -1,30 +1,12 @@
-// Voice and screen share media for one channel, on LiveKit. The server hands
-// out a token for the channel's room (services/voice/client.ts); this file
-// owns the microphone, what is heard, and screen shares.
-//
-// livekit-client is loaded when a channel is first joined, so the messaging
-// screens do not carry it.
-//
-// Media is end-to-end encrypted with LiveKit's frame encryption (AES-256-GCM
-// in a worker). The keys come from the channel's voice epochs
-// (services/voice/keys.ts, held for the room by voiceKeys.ts); the microphone
-// stays closed until the first one. Screen shares are in screenShare.ts.
-
-import type { LocalAudioTrack, LocalTrack, RemoteParticipant, RemoteTrack, RemoteTrackPublication, Room } from "livekit-client";
+// Media controls for the signed-in session. Rust owns the devices,
+// encryption, codecs, playout and transport.
 import { loadVoicePrefs, type VoicePrefs } from "./prefs";
-import { Gate } from "./gate";
-import { decibels, Levels, THRESHOLD, type Voices } from "./levels";
-import { prepareRnnoise, RNNOISE_SAMPLE_RATE, rnnoiseReady } from "./rnnoise";
-import { DEFAULT_SHARE_SETTINGS, shareBitrate } from "./captureWire";
-import { OwnShare, ScreenShares, type ScreenShare, type ShareChoice, type ShareInfo } from "./screenShare";
-import { VoiceKeys } from "./voiceKeys";
+import type { Gate } from "./gate";
+import type { NativeConnection } from "./nativeConnection";
+import { NativeShare } from "./nativeShare";
+import { ScreenShares, type ScreenShare, type ShareChoice, type ShareInfo } from "./screenShare";
 
 export type { ScreenShare, ShareChoice, ShareInfo };
-
-/** How long voice activation keeps the microphone open after the level drops, to bridge the gaps between words. */
-const VOICE_HOLD_MS = 350;
-/** How long the talking indicator stays on after the level drops while the microphone is held open. */
-const TALK_HOLD_MS = 220;
 
 /** Cumulative figures for the media connection since the channel was joined. */
 export interface MediaCounters {
@@ -41,20 +23,10 @@ export interface MediaCounters {
 
 export type MediaStatus = "off" | "connecting" | "on" | "reconnecting" | "failed";
 
-/** Why a channel can't be joined here. */
-export const NO_VOICE_ENCRYPTION = "Your system can't encrypt voice, so it can't join.";
-
-/** Something heard from the channel: a person's voice, or the sound of their screen share. */
-interface Heard {
-  element: HTMLMediaElement;
-  userId: number;
-  stream: boolean;
-}
-
 export interface MediaEvents {
   status(status: MediaStatus, detail?: string): void;
   /** Ids of the people talking right now. */
-  speaking(ids: number[]): void;
+  speaking(ids: number[], local: boolean): void;
   shares(shares: ScreenShare[]): void;
   /** This app's own screen share, or null when not sharing; `ended` says why it stopped by itself. */
   share(info: ShareInfo | null, ended?: string): void;
@@ -64,479 +36,192 @@ export interface MediaEvents {
   secured(on: boolean): void;
 }
 
-export interface JoinOptions {
-  /** ws:// or wss:// address LiveKit's signalling is reached on. */
-  url: string;
-  token: string;
-  bitrate: number;
-  muted: boolean;
-  deafened: boolean;
-  /** False while an admin has muted this person on the server. */
-  mayTalk: boolean;
-}
-
-const micReason = (failure: unknown) => {
-  const name = (failure as DOMException)?.name;
-  if (name === "NotAllowedError") return "Microphone access was refused. Allow it for Invid Desktop in your system settings.";
-  if (name === "NotFoundError") return "No microphone was found.";
-  return "The microphone could not be opened.";
-};
-
 export class Media {
-  private room?: Room;
-  /** Remote audio being played, so deafen and the output device reach it. */
-  private readonly audio = new Map<string, Heard>();
+  private totals: MediaCounters | null = null;
+  private native?: { link: NativeConnection; channelId: string; user: number; share: NativeShare; name: (id: number) => string };
   private readonly screens: ScreenShares;
-  /** Sharing this app's screen, in the room joined. */
-  private share?: OwnShare;
   private prefs: VoicePrefs = loadVoicePrefs();
-  /** What the microphone is sent through, and the audio context it runs in. */
-  private gateNode?: Gate;
-  private context?: AudioContext;
-  private installing = false;
-  /** The gate could not be put on the microphone, so RNNoise is not in its path. */
-  private gateFailed = false;
+  private test?: Gate;
+  private speaking = false;
+  private remote: number[] = [];
   private pttHeld = false;
-  private pttReleasedAt = -Infinity;
   private pushMuted = false;
-  private voiceAt = -Infinity;
-  private loudAt = -Infinity;
   private deafened = false;
   private muted = false;
   private mayTalk = true;
-  /** Bumped on every join and leave; a slow join that lost the race stops. */
-  private generation = 0;
-  private readonly keys: VoiceKeys;
-
-  private readonly levels = new Levels();
-  /** What the microphone is to be encoded at, in bits a second. */
-  private bitrate = 0;
-
   constructor(private readonly events: MediaEvents) {
     this.screens = new ScreenShares((shares) => events.shares(shares));
-    this.keys = new VoiceKeys((on) => events.secured(on));
   }
 
-  /** Whether this system can encrypt voice frames (insertable streams or RTCRtpScriptTransform). */
-  async canEncrypt(): Promise<boolean> {
-    try {
-      const { isE2EESupported } = await import("livekit-client");
-      return isE2EESupported();
-    } catch {
-      return false;
-    }
+  async counters(): Promise<MediaCounters | null> {
+    return this.totals;
   }
 
-  /** Uses a voice epoch's key from now on, for sending and to read frames marked with its index. */
-  async setKey(key: Uint8Array, index: number): Promise<void> {
-    if (await this.keys.set(key, index)) await this.applyMicrophone();
-  }
-
-  async join(options: JoinOptions): Promise<void> {
-    await this.leave();
-    const generation = ++this.generation;
-    this.events.status("connecting");
-    const prefs = (this.prefs = loadVoicePrefs());
-    this.muted = options.muted;
-    this.deafened = options.deafened;
-    this.mayTalk = options.mayTalk;
-    this.bitrate = options.bitrate;
-
-    try {
-      const { Room, RoomEvent, Track, BaseKeyProvider, isE2EESupported } = await import("livekit-client");
-      if (generation !== this.generation) return;
-      // There is no unencrypted voice: without frame encryption, no joining.
-      if (!isE2EESupported()) throw new Error(NO_VOICE_ENCRYPTION);
-      const { default: E2eeWorker } = await import("livekit-client/e2ee-worker?worker");
-      if (generation !== this.generation) return;
-      const keyProvider = this.keys.create(BaseKeyProvider);
-      const room = new Room({
-        encryption: { keyProvider, worker: new E2eeWorker() },
-        adaptiveStream: true,
-        dynacast: true,
-        audioCaptureDefaults: this.captureOptions(prefs),
-        audioOutput: { deviceId: prefs.outputId || undefined },
-        publishDefaults: {
-          audioPreset: { maxBitrate: options.bitrate },
-          dtx: true,
-          red: true,
-          screenShareEncoding: { maxBitrate: shareBitrate(DEFAULT_SHARE_SETTINGS.height, DEFAULT_SHARE_SETTINGS.fps), maxFramerate: DEFAULT_SHARE_SETTINGS.fps },
-          screenShareSimulcastLayers: [],
-        },
-      });
-      this.room = room;
-      this.share = new OwnShare(room, (info, ended) => this.events.share(info, ended));
-
-      // Talking is measured here from each microphone track, so the indicator
-      // follows the voice at once. LiveKit's own report, which arrives from the
-      // server a few times a second, is the fallback.
-      const voices = () => {
-        const found: Voices = new Map();
-        for (const who of room.remoteParticipants.values()) {
-          const track = who.getTrackPublication(Track.Source.Microphone)?.track?.mediaStreamTrack;
-          const id = Number(who.identity);
-          if (track && Number.isFinite(id)) found.set(id, track);
-        }
-        return found;
-      };
-      this.context = openContext();
-      // Fetched while connecting, so the microphone opens knowing whether
-      // RNNoise or the browser removes background noise.
-      const denoiseReady = this.context && prefs.noiseSuppression ? prepareRnnoise(this.context) : Promise.resolve(false);
-      const measured = this.levels.start(voices, (ids) => this.events.speaking(ids), {
-        id: () => Number(room.localParticipant.identity),
-        gate: (now) => this.gate(now),
-      });
-      const talkers = () => {
-        if (!measured) this.events.speaking(room.activeSpeakers.map((who) => Number(who.identity)).filter(Number.isFinite));
-      };
-      const key = (publication: RemoteTrackPublication, who: RemoteParticipant) => `${who.identity}:${publication.trackSid}`;
-      room
-        .on(RoomEvent.ActiveSpeakersChanged, talkers)
-        .on(RoomEvent.TrackSubscribed, (track: RemoteTrack, publication, who) => {
-          if (track.kind === Track.Kind.Audio) {
-            const heard = { element: track.attach(), userId: Number(who.identity), stream: publication.source === Track.Source.ScreenShareAudio };
-            this.audio.set(key(publication, who), heard);
-            this.applyHeard(heard);
-          } else if (publication.source === Track.Source.ScreenShare) {
-            this.screens.add(key(publication, who), {
-              userId: Number(who.identity),
-              username: who.name || "Someone",
-              attach: (element) => {
-                track.attach(element);
-                return () => void track.detach(element);
-              },
-            });
-          }
-        })
-        .on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack, publication, who) => {
-          track.detach().forEach((element) => element.remove());
-          this.audio.delete(key(publication, who));
-          this.screens.remove(key(publication, who));
-        })
-        .on(RoomEvent.Reconnecting, () => this.events.status("reconnecting"))
-        .on(RoomEvent.Reconnected, () => this.events.status("on"))
-        .on(RoomEvent.Disconnected, () => {
-          if (this.room !== room) return;
-          this.clear();
-          this.events.status("off");
-          // Disposing ends the room's encryption worker and the keys it holds.
-          void room.dispose().catch(() => undefined);
-        });
-
-      await room.setE2EEEnabled(true);
-      if (await this.keys.applyPending()) await this.applyMicrophone();
-      await room.connect(options.url, options.token);
-      if (generation !== this.generation) {
-        void room.dispose().catch(() => undefined);
-        return;
-      }
-      await room.startAudio().catch(() => undefined);
-      this.events.status("on");
-      await denoiseReady;
-      if (generation !== this.generation) return;
-      room.options.audioCaptureDefaults = { ...room.options.audioCaptureDefaults, ...this.captureOptions(this.prefs) };
-      await this.applyMicrophone();
-    } catch (failure) {
-      if (generation !== this.generation) return;
-      const room = this.room;
-      this.clear();
-      void room?.dispose().catch(() => undefined);
-      this.events.status("failed", failure instanceof Error ? failure.message : "Voice could not connect.");
-    }
-  }
-
-  /** Sets one thing heard to the volume and silence the settings ask for. */
-  private applyHeard({ element, userId, stream }: Heard): void {
-    const own = this.prefs.userVolume[String(userId)] ?? 1;
-    element.volume = Math.min(1, Math.max(0, this.prefs.outputVolume * own));
-    element.muted = this.deafened
-      || this.prefs.mutedUsers.includes(userId)
-      || (stream && this.screens.isQuiet(userId));
-  }
-
-  private applyAllHeard(): void {
-    for (const heard of this.audio.values()) this.applyHeard(heard);
-  }
-
-  /** Silences or restores the sound of one person's screen share, for this person only. */
   setStreamMuted(userId: number, muted: boolean): void {
     this.screens.setMuted(userId, muted);
-    this.applyAllHeard();
+    if (this.native) this.configure();
   }
 
   /** Silences or restores the sound of every screen share. Returns the new state. */
   toggleStreamsMuted(): boolean {
     const quiet = this.screens.toggleAll();
-    this.applyAllHeard();
+    if (this.native) this.configure();
     return quiet;
   }
 
-  /** Puts the gate on the microphone track once there is one and audio can run. */
-  private async installGate(): Promise<void> {
-    const track = this.microphone() as LocalAudioTrack | undefined;
-    const context = this.context;
-    if (!track || !context || this.installing) return;
-    if (context.state !== "running") {
-      // Created before a click in some cases; it can only run after one.
-      // Until then the microphone is sent ungated rather than not at all.
-      void context.resume().catch(() => undefined);
+  private local(speaking: boolean): void {
+    if (this.speaking === speaking) return;
+    this.speaking = speaking;
+    this.notifySpeakers();
+  }
+
+  private notifySpeakers(): void {
+    const me = this.native?.user;
+    this.events.speaking(this.speaking && me !== undefined ? [me, ...this.remote] : this.remote, this.speaking);
+  }
+
+  joinNative(link: NativeConnection, channelId: string, user: number, muted: boolean, deafened: boolean, mayTalk: boolean, name: (id: number) => string): void {
+    if (this.native?.channelId !== channelId) {
+      void this.native?.share.stop().catch(() => undefined);
+      this.events.share(null);
+      this.events.secured(false);
+      this.screens.clear();
+      this.events.shares([]);
+      this.native = { link, channelId, user, name, share: new NativeShare(link.port, channelId) };
+    }
+    this.prefs = loadVoicePrefs();
+    this.muted = muted;
+    this.deafened = deafened;
+    this.mayTalk = mayTalk;
+    this.remote = [];
+    this.speaking = false;
+    this.events.speaking([], false);
+    this.events.status("on");
+    this.configure();
+  }
+
+  nativeEvent(frame: Record<string, unknown>): void {
+    if (!this.native || (frame.channelId !== undefined && frame.channelId !== this.native.channelId)) return;
+    if (frame.event === "native.stats") {
+      this.totals = frame.counters as MediaCounters;
       return;
     }
-    this.installing = true;
-    const denoise = this.denoising(this.prefs);
-    try {
-      const gate = new Gate(denoise, () => this.denoiseFailed());
-      await track.setAudioContext(context);
-      await track.setProcessor(gate as unknown as Parameters<LocalAudioTrack["setProcessor"]>[0]);
-      this.gateNode = gate;
-    } catch {
-      // Left ungated: heard all the time, which beats not being heard. The
-      // browser removes background noise then, as RNNoise is not in the path.
-      if (denoise) {
-        this.gateFailed = true;
-        await this.recapture();
+    if (frame.event === "native.share" && typeof frame.user === "number") {
+      const user = frame.user;
+      const { share, name } = this.native;
+      if (frame.active) this.screens.add(String(user), { userId: user, username: name(user), attach: (element) => share.attach(user, element) });
+      else this.screens.remove(String(user));
+      return;
+    }
+    if (frame.event === "native.failure") {
+      if (frame.input) this.events.micUnavailable("Check your microphone and select an available device.");
+      else this.events.status("failed", "Select an available playback device.");
+      return;
+    }
+    if (frame.channelId !== this.native.channelId) return;
+    if (frame.event === "native.secured") {
+      this.events.secured(frame.active === true);
+      if (!frame.active) {
+        this.screens.clear();
+        this.events.shares([]);
       }
-    } finally {
-      this.installing = false;
+      this.remote = [];
+      this.speaking = false;
+      this.events.speaking([], false);
+    } else if (frame.event === "native.speech") {
+      if (frame.local) this.speaking = !!frame.speaking && this.mayTalk && !this.muted && !this.deafened && !this.pushMuted && !this.test;
+      else if (typeof frame.user === "number" && frame.user !== this.native.user) {
+        this.remote = this.remote.filter((user) => user !== frame.user);
+        if (frame.speaking) this.remote.push(frame.user);
+      }
+      this.notifySpeakers();
     }
   }
 
-  /** Whether RNNoise, in the gate, removes background noise rather than the browser. */
-  private denoising(prefs: VoicePrefs): boolean {
-    return prefs.noiseSuppression && !this.gateFailed && rnnoiseReady(this.context);
-  }
-
-  /** How the microphone is to be captured. The browser's noise suppression is off while RNNoise does the job, so it is not done twice. */
-  private captureOptions(prefs: VoicePrefs) {
-    return {
-      deviceId: prefs.inputId || undefined,
-      echoCancellation: prefs.echoCancellation,
-      noiseSuppression: prefs.noiseSuppression && !this.denoising(prefs),
-      autoGainControl: prefs.autoGainControl,
-    };
-  }
-
-  /** Reopens the microphone with the capture options the settings ask for now. */
-  private async recapture(): Promise<void> {
-    const room = this.room;
-    if (!room) return;
-    const options = this.captureOptions(this.prefs);
-    room.options.audioCaptureDefaults = { ...room.options.audioCaptureDefaults, ...options };
-    await (this.microphone() as LocalAudioTrack | undefined)?.restartTrack(options).catch(() => undefined);
-  }
-
-  /** RNNoise could not run: the browser's own noise suppression takes over. */
-  private denoiseFailed(): void {
-    if (this.prefs.noiseSuppression) void this.recapture();
-  }
-
-  /**
-   * Decides, from the microphone's level, whether it transmits right now, and
-   * opens or shuts the gate. Returns whether the person counts as talking.
-   */
-  private gate(now: number): boolean {
-    const track = this.microphone();
-    if (!track || track.isMuted) return false;
-    const gate = this.gateNode;
-    if (!gate || track.getProcessor() !== (gate as unknown)) {
-      void this.installGate();
-      return false;
+  private configure(): void {
+    this.test?.configure(this.prefs, this.pttHeld, !this.pushMuted);
+    if (this.native) {
+      const { inputId, outputId, transmit, sensitivity, voiceReleaseMs, pttReleaseMs, noiseSuppression, echoCancellation, autoGainControl, outputVolume, userVolume, mutedUsers } = this.prefs;
+      this.native.link.configure({ op: "local.config", ...this.screens.soundSettings(), channelId: this.native.channelId,
+        muted: this.muted || !!this.test, deafened: this.deafened, mayTalk: this.mayTalk,
+        held: this.pttHeld, pushMuted: this.pushMuted, transmit, sensitivity,
+        voiceReleaseMs, pttReleaseMs, noiseSuppression, echoCancellation, autoGainControl, outputVolume, userVolume, mutedUsers }, inputId, outputId);
+      if (this.muted || this.deafened || !this.mayTalk || this.test || this.pushMuted) this.local(false);
+      return;
     }
-    const rms = gate.level();
-    const { transmit, sensitivity, pttReleaseMs } = this.prefs;
-    if (rms > THRESHOLD) this.loudAt = now;
-    let open: boolean;
-    if (transmit === "continuous") open = true;
-    else if (transmit === "ptt") open = this.pttHeld || now - this.pttReleasedAt < pttReleaseMs;
-    else {
-      if (decibels(rms) >= sensitivity) this.voiceAt = now;
-      open = now - this.voiceAt < VOICE_HOLD_MS;
-    }
-    if (this.pushMuted) open = false;
-    gate.setOpen(open);
-    return open && (transmit === "voice" || now - this.loudAt < TALK_HOLD_MS);
   }
 
-  /** The push-to-talk key went down or up. */
   setTalkKey(held: boolean): void {
-    if (this.pttHeld && !held) this.pttReleasedAt = performance.now();
     this.pttHeld = held;
+    this.configure();
   }
 
-  /** The push-to-mute key went down or up. */
   setMuteKey(held: boolean): void {
     this.pushMuted = held;
+    this.configure();
   }
 
-  /** Takes up changed settings in the current channel, reopening the microphone if how it is captured changed. */
+  setTest(test?: Gate): void {
+    if (test) this.prefs = loadVoicePrefs();
+    this.test = test;
+    this.configure();
+  }
+
   async applyPrefs(next: VoicePrefs): Promise<void> {
-    const before = this.prefs;
     this.prefs = next;
-    this.applyAllHeard();
-    if (next.outputId !== before.outputId) await this.room?.switchActiveDevice("audiooutput", next.outputId || "default").catch(() => undefined);
-    const capture = (prefs: VoicePrefs) => [prefs.inputId, prefs.noiseSuppression, prefs.echoCancellation, prefs.autoGainControl].join("|");
-    if (capture(next) === capture(before)) return;
-    if (!this.room) return;
-    if (next.noiseSuppression && this.context) await prepareRnnoise(this.context);
-    if (this.prefs !== next) return;
-    // The gate changes its graph at once; reopening the microphone then
-    // turns the browser's noise suppression off or on to match.
-    await this.gateNode?.setDenoise(this.denoising(next));
-    await this.recapture();
+    this.configure();
   }
 
-  /** Opens or closes the microphone to match mute, deafen and a server mute. */
-  private async applyMicrophone(): Promise<void> {
-    const room = this.room;
-    if (!room) return;
-    // Nothing is sent before there is a key to encrypt it with.
-    const open = this.keys.isSecured && !this.muted && !this.deafened && this.mayTalk;
-    try {
-      await room.localParticipant.setMicrophoneEnabled(open);
-    } catch (failure) {
-      // Leaving the channel while the microphone opens is not a microphone fault.
-      if (open && this.room === room) this.events.micUnavailable(micReason(failure));
-      return;
-    }
-    // Not part of opening the microphone: a failure here must not mute the person.
-    if (open) await this.applyBitrate().catch(() => undefined);
-  }
-
-  /** Holds the microphone's encoder to the channel's bitrate. */
-  private async applyBitrate(): Promise<void> {
-    const sender = this.microphone()?.sender;
-    if (!sender || !this.bitrate) return;
-    const parameters = sender.getParameters();
-    if (!parameters.encodings?.length || parameters.encodings[0].maxBitrate === this.bitrate) return;
-    parameters.encodings[0].maxBitrate = this.bitrate;
-    await sender.setParameters(parameters).catch(() => undefined);
-  }
-
-  private microphone(): LocalTrack | undefined {
-    return this.room?.localParticipant.getTrackPublications().find((publication) => publication.source === "microphone")?.track as LocalTrack | undefined;
-  }
-
-  /** The channel's voice quality changed while the person is in it. */
-  async setBitrate(bitrate: number): Promise<void> {
-    this.bitrate = bitrate;
-    await this.applyBitrate();
-  }
-
-  /**
-   * Running totals for this app's media connection, from WebRTC's own
-   * statistics: everything sent and received in the channel, voice and
-   * screen shares alike. Null when not in a channel.
-   */
-  async counters(): Promise<MediaCounters | null> {
-    const room = this.room;
-    if (!room || room.state !== "connected") return null;
-    const totals: MediaCounters = { bytesSent: 0, bytesReceived: 0, packetsSent: 0, packetsReceived: 0, lostSent: 0, lostReceived: 0, voiceBitrate: 0 };
-    const microphone = this.microphone();
-    const read = async (track: { getRTCStatsReport(): Promise<RTCStatsReport | undefined> } | undefined) => {
-      const report = await track?.getRTCStatsReport().catch(() => undefined);
-      report?.forEach((entry: Record<string, unknown>) => {
-        const number = (key: string) => (typeof entry[key] === "number" ? (entry[key] as number) : 0);
-        if (entry.type === "outbound-rtp") {
-          totals.bytesSent += number("bytesSent");
-          totals.packetsSent += number("packetsSent");
-        } else if (entry.type === "remote-inbound-rtp") {
-          totals.lostSent += Math.max(0, number("packetsLost"));
-        } else if (entry.type === "inbound-rtp") {
-          totals.bytesReceived += number("bytesReceived");
-          totals.packetsReceived += number("packetsReceived");
-          totals.lostReceived += Math.max(0, number("packetsLost"));
-        }
-      });
-    };
-    const tracks: Promise<void>[] = [];
-    for (const publication of room.localParticipant.getTrackPublications()) tracks.push(read(publication.track));
-    for (const who of room.remoteParticipants.values()) {
-      for (const publication of who.getTrackPublications()) tracks.push(read(publication.track));
-    }
-    await Promise.all(tracks);
-    // The limit the encoder is actually held to, read back from it. What it
-    // spends moment to moment is lower: it rests in silence.
-    if (microphone && !microphone.isMuted) totals.voiceBitrate = microphone.sender?.getParameters().encodings?.[0]?.maxBitrate ?? this.bitrate;
-    return totals;
-  }
-
-  async setMuted(muted: boolean): Promise<void> {
+  setAudioState(muted: boolean, deafened: boolean): void {
     this.muted = muted;
-    await this.applyMicrophone();
-  }
-
-  /** Deafened people hear nothing and are not heard, as in TeamSpeak. */
-  async setDeafened(deafened: boolean): Promise<void> {
     this.deafened = deafened;
-    this.applyAllHeard();
-    await this.applyMicrophone();
+    this.configure();
   }
 
-  async setMayTalk(mayTalk: boolean): Promise<void> {
+  setMayTalk(mayTalk: boolean): void {
+    if (this.mayTalk === mayTalk) return;
     this.mayTalk = mayTalk;
-    await this.applyMicrophone();
+    this.configure();
   }
 
   /** Starts sharing the screen, or switches what is shared. Resolves null when the system's picker was closed. */
   async startShare(choice: ShareChoice): Promise<ShareInfo | null> {
-    if (!this.share) throw new Error("Join a voice channel first.");
-    return this.share.start(choice);
+    if (this.native) {
+      const native = this.native;
+      const info = await native.share.start(choice, () => {
+        if (this.native === native) this.events.share(null, "The screen or window is no longer available.");
+      });
+      if (this.native === native && info) this.events.share(info);
+      return info;
+    }
+    throw new Error("Join a voice channel first.");
   }
 
   async stopShare(): Promise<void> {
-    await this.share?.stop();
-  }
-
-  /** The picture this app's share sends, for its preview. */
-  shareTrack(): MediaStreamTrack | undefined {
-    return this.share?.track;
-  }
-
-  private clear(): void {
-    for (const { element } of this.audio.values()) {
-      element.pause();
-      element.remove();
+    if (this.native) {
+      await this.native.share.stop();
+      this.events.share(null);
+      return;
     }
-    this.audio.clear();
-    this.screens.clear();
-    this.share?.dispose();
-    this.share = undefined;
-    this.levels.stop();
-    this.gateNode = undefined;
-    this.gateFailed = false;
-    void this.context?.close().catch(() => undefined);
-    this.context = undefined;
-    this.pttHeld = false;
-    this.pushMuted = false;
-    this.room = undefined;
-    this.keys.clear();
-    this.events.speaking([]);
-    this.events.shares([]);
-    this.events.share(null);
+  }
+
+  preview(element: HTMLVideoElement): (() => void) | undefined {
+    return this.native?.share.attach(0, element);
   }
 
   async leave(): Promise<void> {
-    this.generation += 1;
-    const room = this.room;
-    this.clear();
+    const old = this.native;
+    this.native = undefined;
+    old?.link.local({ op: "local.leave" });
+    this.totals = null;
+    this.screens.clear();
+    this.remote = [];
+    this.speaking = this.pttHeld = false;
+    this.events.speaking([], false);
+    this.events.shares([]);
+    this.events.share(null);
+    this.events.secured(false);
     this.events.status("off");
-    // Disposing, not just disconnecting, ends the room's encryption worker and the keys it holds.
-    await room?.dispose().catch(() => undefined);
-  }
-}
-
-/** The audio context the microphone is processed in, at the rate RNNoise needs. Undefined without Web Audio. */
-function openContext(): AudioContext | undefined {
-  try {
-    return new AudioContext({ latencyHint: "interactive", sampleRate: RNNOISE_SAMPLE_RATE });
-  } catch {
-    try {
-      // RNNoise is left out at another rate; the browser removes noise instead.
-      return new AudioContext({ latencyHint: "interactive" });
-    } catch {
-      // Without Web Audio the microphone is sent as it is, always open.
-      return undefined;
-    }
+    await old?.share.stop().catch(() => undefined);
   }
 }

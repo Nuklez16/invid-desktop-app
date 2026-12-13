@@ -5,7 +5,7 @@
 //! self-signed certificate, whether the server is addressed by domain or by
 //! IP), the person accepts it once by its SHA-256 fingerprint and the app
 //! then pins it. The WebView can do neither the pinning nor the prompt, so
-//! the page talks plain HTTP and WebSocket to a port on 127.0.0.1 and this
+//! the page talks plain HTTP to a port on 127.0.0.1 and this
 //! module carries each connection to the server over TLS, checking the
 //! certificate on every one.
 //!
@@ -14,11 +14,8 @@
 //! the cipher. A server that cannot do that is refused, never downgraded to;
 //! the voice server enforces the same policy on its side.
 //!
-//! Everything the page sends to the voice server over HTTP or WebSocket goes
-//! through here: the control connection, LiveKit's signalling, attachment and
-//! file uploads and downloads, and custom emoji images. Voice and screen
-//! share media travel straight from the WebView to the server over WebRTC
-//! (DTLS-SRTP), and the frames inside are end-to-end encrypted by the page.
+//! Session bootstrap and file transfers use HTTPS. The native engine
+//! pins the same leaf certificate for its QUIC streams and datagrams.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -284,10 +281,17 @@ where
     }
 }
 
+struct OpenTunnel {
+    task: JoinHandle<()>,
+    target: Arc<Target>,
+    fingerprint: Fingerprint,
+    native: Option<crate::native_session::Session>,
+}
+
 /// The tunnels this app has open, by loopback port.
 #[derive(Default)]
 pub struct Tunnels {
-    open: Mutex<HashMap<u16, JoinHandle<()>>>,
+    open: Mutex<HashMap<u16, OpenTunnel>>,
 }
 
 impl Tunnels {
@@ -324,21 +328,87 @@ impl Tunnels {
             let listener = listener.clone();
             async move { listener.accept().await.map(|(page, _)| page) }
         };
-        let task = tokio::spawn(forward(accept, Arc::new(target)));
-        self.open.lock().unwrap().insert(local, task);
+        let target = Arc::new(target);
+        let task = tokio::spawn(forward(accept, target.clone()));
+        self.open.lock().unwrap().insert(local, OpenTunnel {
+            task,
+            target,
+            fingerprint: seen.fingerprint,
+            native: None,
+        });
         Ok(Opened { port: local, fingerprint: format_fingerprint(&seen.fingerprint), trusted: seen.trusted })
+    }
+
+    pub fn native_open(&self, port: u16, ticket: String, events: tauri::ipc::Channel<Option<String>>) -> Result<(), String> {
+        let mut tunnels = self.open.lock().unwrap();
+        let tunnel = tunnels.get_mut(&port).ok_or("Closed tunnel")?;
+        if tunnel.native.is_some() {
+            return Err("Native connection already started".into());
+        }
+        let target = &tunnel.target;
+        let fingerprint = tunnel.fingerprint;
+        let verifier = Target::new(&target.host, target.port, Some(fingerprint))?.checker;
+        tunnel.native = Some(crate::native_session::Session::start(
+            target.host.clone(),
+            target.port,
+            verifier,
+            ticket,
+            events,
+        ));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub fn native_input(&self, port: u16) -> Result<tokio::sync::mpsc::Sender<invid_engine::session::Input>, String> {
+        self.open
+            .lock()
+            .unwrap()
+            .get(&port)
+            .and_then(|t| t.native.as_ref())
+            .map(|session| session.local.clone())
+            .ok_or_else(|| "Closed native connection".to_owned())
+    }
+
+    #[cfg(windows)]
+    pub fn native_capture(&self, port: u16) -> Result<tokio::sync::mpsc::Sender<invid_engine::share::Capture>, String> {
+        self.open
+            .lock()
+            .unwrap()
+            .get(&port)
+            .and_then(|t| t.native.as_ref())
+            .map(|session| session.capture.clone())
+            .ok_or_else(|| "Closed native connection".to_owned())
+    }
+
+    pub fn native_text(&self, port: u16) -> Result<crate::native_session::TextGroups, String> {
+        self.open
+            .lock()
+            .unwrap()
+            .get(&port)
+            .and_then(|t| t.native.as_ref())
+            .map(|session| session.text.clone())
+            .ok_or_else(|| "Closed native connection".to_owned())
+    }
+
+    pub fn native_send(&self, port: u16, record: String, text: bool, local: bool) -> Result<(), String> {
+        let tunnels = self.open.lock().unwrap();
+        let session = tunnels
+            .get(&port)
+            .and_then(|t| t.native.as_ref())
+            .ok_or("Closed native connection")?;
+        session.send(record, text, local)
     }
 
     pub fn close(&self, port: u16) {
         if let Some(task) = self.open.lock().unwrap().remove(&port) {
-            task.abort();
+            task.task.abort();
         }
     }
 
     /// Closes every tunnel; called when the app quits.
     pub fn close_all(&self) {
         for (_, task) in self.open.lock().unwrap().drain() {
-            task.abort();
+            task.task.abort();
         }
     }
 }

@@ -1,0 +1,365 @@
+use nnnoiseless::DenoiseState;
+use opus::{Application, Bitrate, Channels, Decoder, Encoder};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+
+pub const RATE: u32 = 48000;
+const WINDOW: usize = 256;
+const VISUAL: usize = 7200;
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub enum Mode {
+    Activation,
+    Continuous,
+    PushToTalk,
+}
+#[derive(Copy, Clone)]
+pub struct Settings {
+    pub mode: Mode,
+    pub db: i16,
+    pub release_ms: u16,
+    pub push_release_ms: u16,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Activation,
+            db: -45,
+            release_ms: 225,
+            push_release_ms: 200,
+        }
+    }
+}
+#[derive(Default, Copy, Clone, PartialEq, Eq)]
+pub struct Activity {
+    pub open: bool,
+    pub speaking: bool,
+}
+
+pub struct Gate {
+    settings: Settings,
+    threshold: f64,
+    allowed: bool,
+    pressed: bool,
+    remaining: usize,
+    squares: [f64; WINDOW],
+    sum: f64,
+    cursor: usize,
+    quiet: usize,
+    gain: f32,
+    pub activity: Activity,
+}
+
+impl Default for Gate {
+    fn default() -> Self {
+        let mut gate = Self {
+            settings: Settings::default(),
+            threshold: 0.,
+            allowed: false,
+            pressed: false,
+            remaining: 0,
+            squares: [0.; WINDOW],
+            sum: 0.,
+            cursor: 0,
+            quiet: usize::MAX,
+            gain: 0.,
+            activity: Activity::default(),
+        };
+        gate.configure(Settings::default());
+        gate
+    }
+}
+impl Gate {
+    pub fn configure(&mut self, settings: Settings) {
+        if self.settings.mode != settings.mode {
+            self.reset();
+        }
+        self.settings = settings;
+        let db = if settings.mode == Mode::Activation {
+            settings.db.clamp(-70, 0)
+        } else {
+            -40
+        };
+        self.threshold = 10f64.powf(f64::from(db) / 10.) * WINDOW as f64;
+    }
+    fn reset(&mut self) {
+        self.remaining = 0;
+        self.squares.fill(0.);
+        self.sum = 0.;
+        self.quiet = usize::MAX;
+        self.gain = 0.;
+        self.activity = Activity::default();
+    }
+    /// Revoke before queuing any asynchronous device or network changes.
+    pub fn authorise(&mut self, allowed: bool, pressed: bool) {
+        if !allowed {
+            self.reset();
+        } else if self.allowed && self.pressed && !pressed && self.settings.mode == Mode::PushToTalk
+        {
+            self.remaining = usize::from(self.settings.push_release_ms.min(1000)) * 48;
+            if self.remaining == 0 {
+                self.reset();
+            }
+        }
+        self.pressed = pressed;
+        self.allowed = allowed;
+    }
+    pub fn eligible(&self) -> bool {
+        self.allowed
+            && (self.settings.mode != Mode::PushToTalk || self.pressed || self.remaining > 0)
+    }
+    pub fn rms(&self) -> f32 {
+        (self.sum.max(0.) / WINDOW as f64).sqrt() as f32
+    }
+    pub fn process(&mut self, pcm: &mut [f32]) {
+        let mode = self.settings.mode;
+        let hold = usize::from(self.settings.release_ms.clamp(50, 500)) * 48;
+        for sample in pcm {
+            if !self.allowed || (mode == Mode::PushToTalk && !self.pressed && self.remaining == 0) {
+                if self.activity.open {
+                    self.reset();
+                }
+                *sample = 0.;
+                continue;
+            }
+            if !self.pressed {
+                self.remaining = self.remaining.saturating_sub(1);
+            }
+            if !sample.is_finite() {
+                *sample = 0.;
+            }
+            let sq = f64::from(*sample).powi(2);
+            self.sum += sq - self.squares[self.cursor];
+            self.squares[self.cursor] = sq;
+            self.cursor = (self.cursor + 1) % WINDOW;
+            let threshold = if self.quiet == 0 {
+                self.threshold * 0.5
+            } else {
+                self.threshold
+            };
+            self.quiet = if self.sum >= threshold {
+                0
+            } else {
+                self.quiet.saturating_add(1)
+            };
+            self.activity.open = mode != Mode::Activation || self.quiet < hold;
+            self.activity.speaking = self.activity.open && self.quiet < VISUAL;
+            self.gain = if self.activity.open {
+                (self.gain + 1. / 72.).min(1.)
+            } else {
+                (self.gain - 1. / 336.).max(0.)
+            };
+            *sample *= self.gain;
+        }
+    }
+}
+
+/// RNNoise has a 10 ms input block even when encoding two 5 ms packets.
+pub struct Suppression(Box<DenoiseState<'static>>);
+impl Default for Suppression {
+    fn default() -> Self {
+        Self(DenoiseState::new())
+    }
+}
+impl Suppression {
+    pub fn process(&mut self, pcm: &mut [f32; 480]) {
+        let input = pcm.map(|v| v.clamp(-1., 1.) * 32767.);
+        self.0.process_frame(pcm, &input);
+        for v in pcm {
+            *v /= 32767.;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub enum FrameSize {
+    Five,
+    #[default]
+    Ten,
+}
+impl FrameSize {
+    pub fn samples(self) -> usize {
+        match self {
+            Self::Five => 240,
+            Self::Ten => 480,
+        }
+    }
+    fn duration(self) -> Duration {
+        Duration::from_millis(self.samples() as u64 / 48)
+    }
+}
+
+pub struct VoiceEncoder {
+    encoder: Encoder,
+    size: FrameSize,
+}
+impl VoiceEncoder {
+    pub fn new(size: FrameSize, bitrate: u32) -> opus::Result<Self> {
+        let mut encoder = Encoder::new(RATE, Channels::Mono, Application::Voip)?;
+        encoder.set_vbr(false)?;
+        encoder.set_dtx(matches!(size, FrameSize::Ten))?;
+        encoder.set_inband_fec(matches!(size, FrameSize::Ten))?;
+        encoder.set_packet_loss_perc(5)?;
+        let mut result = Self { encoder, size };
+        result.bitrate(bitrate)?;
+        Ok(result)
+    }
+    pub fn reset(&mut self) -> opus::Result<()> {
+        self.encoder.reset_state()
+    }
+    pub fn bitrate(&mut self, bitrate: u32) -> opus::Result<()> {
+        self.encoder
+            .set_bitrate(Bitrate::Bits(bitrate.clamp(16000, 128000) as i32))
+    }
+    pub fn encode(&mut self, samples: &[f32], output: &mut [u8; 512]) -> opus::Result<usize> {
+        if samples.len() != self.size.samples() {
+            return Ok(0);
+        }
+        self.encoder.encode_float(samples, output)
+    }
+}
+
+/// One playout queue per authenticated audio stream. Run on a decode worker,
+/// ahead of the output callback. Only insert authenticated packets.
+pub struct Playout {
+    decoder: Decoder,
+    size: FrameSize,
+    queued: BTreeMap<u64, Vec<u8>>,
+    next: Option<u64>,
+    start: Option<Instant>,
+    last: Option<(u64, Instant, u32)>,
+    jitter: f64,
+    missing: usize,
+}
+impl Playout {
+    pub fn new(size: FrameSize) -> opus::Result<Self> {
+        Ok(Self {
+            decoder: Decoder::new(RATE, Channels::Mono)?,
+            size,
+            queued: BTreeMap::new(),
+            next: None,
+            start: None,
+            last: None,
+            jitter: 0.,
+            missing: 0,
+        })
+    }
+    pub fn target(&self) -> Duration {
+        Duration::from_secs_f64((0.025 + 4. * self.jitter).clamp(0.02, 0.12))
+    }
+    pub fn push(&mut self, seq: u64, timestamp: u32, packet: &[u8], now: Instant) {
+        if packet.is_empty() || packet.len() > 1120 {
+            return;
+        }
+        // The SFrame counter pauses during silence. A timestamp gap starts
+        // a new talk spurt even if concealment advanced past its first packet.
+        if let Some((prev, _, stamp)) = self.last
+            && seq > prev
+            && timestamp.wrapping_sub(stamp) as u64
+                > (seq - prev).saturating_mul(self.size.samples() as u64)
+        {
+            self.queued.clear();
+            self.next = None;
+            self.start = None;
+            self.missing = 0;
+            self.last = None;
+        }
+        if self.next.is_some_and(|n| seq < n) || self.queued.contains_key(&seq) {
+            return;
+        }
+        if let Some((prev, time, _)) = self.last {
+            if seq > prev {
+                let transit = now.saturating_duration_since(time).as_secs_f64();
+                let expected = (seq - prev) as f64 * self.size.duration().as_secs_f64();
+                self.jitter += ((transit - expected).abs().min(0.2) - self.jitter) / 16.;
+            }
+        }
+        if self.last.is_none_or(|(prev, _, _)| seq > prev) {
+            self.last = Some((seq, now, timestamp));
+        }
+        if self.start.is_none() {
+            self.start = Some(now + self.target());
+        }
+        self.queued.insert(seq, packet.to_vec());
+        while self.queued.len() > 32 {
+            self.queued.pop_first();
+        }
+    }
+    pub fn pull(&mut self, now: Instant, out: &mut [f32]) -> opus::Result<usize> {
+        out.fill(0.);
+        if out.len() != self.size.samples() || self.start.is_none_or(|t| now < t) {
+            return Ok(0);
+        }
+        let target = (self.target().as_millis() / self.size.duration().as_millis()) as usize;
+        if self.queued.len() > target + 4 {
+            self.queued.pop_first();
+            self.next = self.queued.keys().next().copied();
+        }
+        let Some(seq) = self.next.or_else(|| self.queued.keys().next().copied()) else {
+            return Ok(0);
+        };
+        self.next = seq.checked_add(1);
+        if let Some(packet) = self.queued.remove(&seq) {
+            self.missing = 0;
+            return self.decoder.decode_float(&packet, out, false);
+        }
+        self.missing += 1;
+        if self.missing > 6 {
+            self.next = None;
+            self.start = self.queued.first_key_value().map(|_| now + self.target());
+            self.missing = 0;
+            self.decoder.reset_state()?;
+            return Ok(0);
+        }
+        if let Some(next) = self.next.and_then(|n| self.queued.get(&n)) {
+            return self.decoder.decode_float(next, out, true);
+        }
+        self.decoder.decode_float(&[], out, false)
+    }
+}
+
+/// The render reference is the actual downmix after per-user gain.
+pub struct Duplex {
+    pipeline: aec3::pipelines::linear::LinearPipeline,
+    first: Option<[f32; 240]>,
+}
+impl Duplex {
+    pub fn new(echo: bool, gain: bool) -> crate::groups::Result<Self> {
+        use aec3::{graph::NodeControlState, nodes::audio::AudioFormat, pipelines::linear};
+        let format = AudioFormat::ten_ms(RATE, 1);
+        let mut pipeline = linear::builder(format, format)
+            .enable_noise_suppression(false)
+            .enable_post_filter(false)
+            .enable_gain_controller2(gain)
+            .build()?;
+        if !echo {
+            pipeline.set_node_state(
+                pipeline.handles().aec3.node_id(),
+                NodeControlState::Bypassed,
+            )?;
+        }
+        Ok(Self {
+            pipeline,
+            first: None,
+        })
+    }
+    pub fn render(&mut self, block: [f32; 240]) -> crate::groups::Result<()> {
+        let Some(first) = self.first.take() else {
+            self.first = Some(block);
+            return Ok(());
+        };
+        let mut render = [0.; 480];
+        render[..240].copy_from_slice(&first);
+        render[240..].copy_from_slice(&block);
+        self.pipeline.handle_render_frame(&render)?;
+        Ok(())
+    }
+    pub fn capture(&mut self, samples: &mut [f32; 480]) -> crate::groups::Result<()> {
+        let input = *samples;
+        if !self.pipeline.process_capture_frame(&input, samples)? {
+            samples.fill(0.)
+        }
+        Ok(())
+    }
+}

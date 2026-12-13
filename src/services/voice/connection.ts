@@ -1,5 +1,5 @@
 // The connection to one voice server: the tunnel, the HTTP steps that get a
-// session (docs/protocol.md in the voice server), the WebSocket with its
+// session (docs/protocol.md in the voice server), the QUIC streams with their
 // requests and replies, and noticing when the server has gone quiet.
 // Reconnecting is timed by reconnect.ts and run by client.ts.
 //
@@ -8,6 +8,7 @@
 // so a slow attempt that finishes afterwards closes what it opened and stops,
 // rather than bringing back a connection nobody wants or tearing down a newer one.
 
+import { NativeConnection } from "./nativeConnection";
 import type { Session } from "../api/auth";
 import { ApiError } from "../api/client";
 import { addressOf, findBookmark, loadBookmarks, sameAddress, type Bookmark } from "./bookmarks";
@@ -92,7 +93,7 @@ export class ServerConnection {
   tunnel?: Tunnel;
   /** The session with this server, for file transfers. */
   token = "";
-  private socket?: WebSocket;
+  private socket?: NativeConnection;
   private readonly pending = new Map<number, { resolve: (value: Frame) => void; reject: (error: Error) => void; timer: number }>();
   private nextId = 1;
   private generation = 0;
@@ -119,8 +120,12 @@ export class ServerConnection {
     };
   }
 
+  get native(): NativeConnection | undefined {
+    return this.socket;
+  }
+
   get open(): boolean {
-    return this.socket?.readyState === WebSocket.OPEN;
+    return this.socket?.open === true;
   }
 
   /**
@@ -128,15 +133,16 @@ export class ServerConnection {
    * connection, resolving with its `hello`. Once `hello` arrives the
    * connection is this one's: requests go out on it and events come in.
    */
-  async dial(attempt: Attempt, session: Session, bookmark: Bookmark, password?: string): Promise<Dialed> {
+  async dial(attempt: Attempt, session: Session, bookmark: Bookmark, password: string | undefined, nativeDevice: () => Promise<string>): Promise<Dialed> {
     const tunnel = await openTunnel(bookmark.host, bookmark.port, bookmark.pin);
-    let socket: WebSocket | undefined;
+    let socket: NativeConnection | undefined;
     try {
       attempt.check();
       const info = await call<ServerInfo>(`${tunnel.http}/api/info`);
       attempt.check();
-      if (info.protocol !== PROTOCOL) {
-        throw new VoiceError("protocol", info.protocol > PROTOCOL
+      const protocol = PROTOCOL;
+      if (info.protocol !== protocol) {
+        throw new VoiceError("protocol", info.protocol > protocol
           ? "This server needs a newer version of Invid Desktop."
           : "This server runs an older version that this app can no longer connect to.");
       }
@@ -157,8 +163,17 @@ export class ServerConnection {
       const { pass } = await session.request<{ pass: string }>("/voice/pass", { body: { serverId: info.serverId } });
       attempt.check();
       let token: string;
+      let ticket: string;
+      const deviceId = await nativeDevice();
+      attempt.check();
+      if (!deviceId) throw new VoiceError("protocol", "Native voice needs a registered device.");
       try {
-        ({ token } = await call<{ token: string }>(`${tunnel.http}/api/session`, { pass, password }));
+        const grant = await call<{ token: string; ticket?: string; protocol?: number }>(
+          `${tunnel.http}/api/session`, { pass, password, protocol, deviceId },
+        );
+        token = grant.token;
+        if (grant.protocol !== protocol || !grant.ticket) throw new VoiceError("protocol", "The server did not issue a native ticket.");
+        ticket = grant.ticket;
       } catch (failure) {
         if (failure instanceof VoiceError && (failure.code === "wrong_password" || failure.code === "password_required")) {
           throw new PasswordNeeded(failure.code === "wrong_password");
@@ -166,9 +181,12 @@ export class ServerConnection {
         throw failure;
       }
       attempt.check();
-      const opened = await this.openSocket(`${tunnel.ws}/api/ws?token=${encodeURIComponent(token)}`);
+      const opened = await this.openSocket(new NativeConnection(tunnel, ticket));
       socket = opened.socket;
       attempt.check();
+      if (opened.hello.protocol !== protocol || (opened.hello.me as { id?: number })?.id !== session.user.id) {
+        throw new VoiceError("identity", "The server returned an unexpected native session.");
+      }
       this.tunnel = tunnel;
       this.socket = socket;
       this.token = token;
@@ -185,22 +203,21 @@ export class ServerConnection {
     }
   }
 
-  /** Opens the WebSocket and resolves with it and the server's `hello`. */
-  private openSocket(url: string): Promise<{ socket: WebSocket; hello: Frame }> {
+  /** Waits for the server’s `hello`. */
+  private openSocket(socket: NativeConnection): Promise<{ socket: NativeConnection; hello: Frame }> {
     return new Promise((resolve, reject) => {
-      const socket = new WebSocket(url);
       let greeted = false;
       const timer = window.setTimeout(() => {
         if (!greeted) socket.close();
       }, REQUEST_TIMEOUT_MS);
-      socket.onmessage = (event) => {
-        this.heardAt = performance.now();
+      socket.onmessage = (event: MessageEvent) => {
         let frame: Frame;
         try {
           frame = JSON.parse(String(event.data)) as Frame;
         } catch {
           return;
         }
+        if (!String(frame.event).startsWith("native.")) this.heardAt = performance.now();
         if (!greeted && frame.event === "hello") {
           greeted = true;
           clearTimeout(timer);
@@ -224,7 +241,7 @@ export class ServerConnection {
 
   request<T extends Frame = Frame>(op: string, data: Frame = {}, timeout = REQUEST_TIMEOUT_MS): Promise<T> {
     const socket = this.socket;
-    if (!socket || socket.readyState !== WebSocket.OPEN) {
+    if (!socket?.open) {
       return Promise.reject(new VoiceError("disconnected", "You are not connected to the server."));
     }
     const id = this.nextId++;
@@ -260,7 +277,7 @@ export class ServerConnection {
    * still looks open. `member.info` about oneself changes nothing on the
    * server and does not count as activity there.
    */
-  private watch(socket: WebSocket): void {
+  private watch(socket: NativeConnection): void {
     clearInterval(this.watchdog);
     this.heardAt = performance.now();
     this.probing = false;
@@ -280,7 +297,7 @@ export class ServerConnection {
    * closing handshake the server cannot answer, so it is let go of and the
    * loss reported now.
    */
-  private drop(socket: WebSocket): void {
+  private drop(socket: NativeConnection): void {
     if (this.socket !== socket) return;
     socket.onclose = null;
     socket.onmessage = null;

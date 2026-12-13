@@ -1,6 +1,6 @@
 // Shared scaffolding for specs that run the app against a real voice server
 // (the invid-voice-server checkout beside this one, or INVID_VOICE_SERVER_DIR,
-// with its livekit-server binary). Invid.au is mocked, including the voice
+// with its invid-relay binary). Invid.au is mocked, including the voice
 // pass, which is signed with a key the test server is told to trust.
 //
 // A spec calls, at its top level:
@@ -22,7 +22,7 @@ import { join, resolve } from "node:path";
 import { expect, test, type Browser, type BrowserContext, type Page, type Route } from "@playwright/test";
 
 export const serverDir = resolve(process.env.INVID_VOICE_SERVER_DIR ?? join(import.meta.dirname, "..", "..", "..", "invid-voice-server"));
-export const voiceServerAvailable = existsSync(join(serverDir, "src", "main.ts")) && existsSync(join(serverDir, "bin", "livekit-server"));
+export const voiceServerAvailable = existsSync(join(serverDir, "src", "main.ts")) && existsSync(join(serverDir, "bin", process.platform === "win32" ? "invid-relay.exe" : "invid-relay"));
 
 export interface TestUser {
   id: number;
@@ -117,11 +117,9 @@ export function voiceServer(settings: { name?: string } = {}): VoiceServer {
     dataDir = mkdtempSync(join(tmpdir(), "invid-voice-e2e-"));
     const keys = join(dataDir, "keys.json");
     writeFileSync(keys, JSON.stringify({ keys: [{ kty: "OKP", crv: "Ed25519", x: jwk.x, kid }] }));
-    const [clientPort, panelPort, livekitPort, rtcTcp, rtcUdp] = await freePorts(5);
+    const [clientPort, panelPort] = await freePorts(2);
     cli("set", "clientPort", String(clientPort));
     cli("set", "panelPort", String(panelPort));
-    cli("set", "rtcTcpPort", String(rtcTcp));
-    cli("set", "rtcUdpPort", String(rtcUdp));
     cli("set", "publicIp", "127.0.0.1");
     cli("set", "serverName", settings.name ?? "Friday Night Squad");
     privilegeKey = cli("privilege-key", "e2e");
@@ -129,7 +127,7 @@ export function voiceServer(settings: { name?: string } = {}): VoiceServer {
     panel = `http://127.0.0.1:${panelPort}`;
     address = `127.0.0.1:${clientPort}`;
 
-    daemon = spawn(process.execPath, ["src/main.ts", "--data", dataDir, "--keys", keys, "--livekit-port", String(livekitPort)], { cwd: serverDir });
+    daemon = spawn(process.execPath, ["src/main.ts", "--data", dataDir, "--keys", keys], { cwd: serverDir });
     let output = "";
     await new Promise<void>((done, fail) => {
       const timer = setTimeout(() => fail(new Error(`The voice server did not start:\n${output}`)), 30_000);

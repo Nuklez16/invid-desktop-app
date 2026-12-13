@@ -7,7 +7,7 @@ import { expect, request as httpClient, test, type APIRequestContext, type Locat
 import { channels, connect, redeemAdmin, shot, voiceServer, voiceServerAvailable, voiceTestOptions } from "./voiceServer";
 
 const server = voiceServer({ name: "Text Server" });
-test.skip(!voiceServerAvailable, "No voice server with livekit-server beside this checkout");
+test.skip(!voiceServerAvailable, "No voice server with invid-relay beside this checkout");
 test.describe.configure({ mode: "serial" });
 test.use(voiceTestOptions);
 

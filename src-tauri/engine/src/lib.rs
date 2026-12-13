@@ -1,0 +1,17 @@
+//! Native communications for protocol 2. Keep frame processing independent
+//! of the WebView, device callback sizes and transport scheduling.
+pub mod audio;
+pub mod groups;
+pub mod media;
+pub mod room;
+pub mod session;
+pub mod transport;
+pub mod voice;
+#[cfg(windows)]
+pub use invid_devices::endpoints;
+pub mod share;
+pub mod text;
+#[cfg(windows)]
+pub use invid_devices::video;
+#[cfg(windows)]
+pub mod monitor;

@@ -10,8 +10,6 @@ import { TrustNeeded, VoiceError } from "./types";
 export interface Tunnel {
   /** e.g. http://127.0.0.1:51234 */
   http: string;
-  /** e.g. ws://127.0.0.1:51234 */
-  ws: string;
   /** The certificate fingerprint to remember; absent when it needs no pin. */
   pin?: string;
   close(): void;
@@ -32,13 +30,12 @@ interface Failure {
 export async function openTunnel(host: string, port: number, pin?: string): Promise<Tunnel> {
   if (!isTauri()) {
     const authority = `${host.includes(":") ? `[${host}]` : host}:${port}`;
-    return { http: `https://${authority}`, ws: `wss://${authority}`, close: () => undefined };
+    return { http: `https://${authority}`, close: () => undefined };
   }
   try {
     const opened = await invoke<Opened>("voice_tunnel_open", { host, port, pin: pin ?? null });
     return {
       http: `http://127.0.0.1:${opened.port}`,
-      ws: `ws://127.0.0.1:${opened.port}`,
       pin: opened.trusted ? undefined : opened.fingerprint,
       close: () => void invoke("voice_tunnel_close", { port: opened.port }).catch(() => undefined),
     };

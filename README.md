@@ -5,7 +5,7 @@ Invid Desktop is the Windows desktop client for Invid.au. It is built with Tauri
 - **Messages** covers Invid.au itself: sign-in with two-factor authentication, the direct-message inbox (conversations, replies, reactions, photos, groups), friends and notifications. The app keeps running in the system tray.
 - **Voice** covers self-hosted voice servers (the separate `invid-voice-server` package): voice channels and text channels, chat with attachments, channel files and screen sharing. Voice, text, attachments and files are end-to-end encrypted, and the connection to the server is TLS 1.3 with post-quantum key exchange.
 
-Releases are Windows x64 only. A Linux build runs for development, but it has no voice because WebKitGTK lacks WebRTC. Choosing a screen or window to share inside the app is Windows-only too; elsewhere the system's own picker is used.
+Releases target Windows x64. The Linux development build has no WASAPI or Media Foundation backend. Voice requires a matching protocol 2 server. Both sides are in development pending independent review of the hybrid MLS suite. See [ADR 0008](docs/adr/0008-native-communications.md).
 
 Further reading:
 
@@ -32,7 +32,7 @@ You need the following installed:
 
 - Node.js 24 or newer. `.nvmrc` pins the major version for nvm, fnm and similar tools.
 - For the native app, current stable Rust and your platform's [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
-- A C compiler, which aws-lc-rs (the post-quantum TLS provider) builds with. On Windows, the MSVC build tools from the Tauri prerequisites are enough; CMake and NASM are not needed.
+- A C and C++ compiler and CMake for native dependencies, including Opus. Use the MSVC build tools for Windows.
 
 Then install the packages and start the app:
 
@@ -54,7 +54,7 @@ npm run tauri dev
 | --- | --- | --- | --- |
 | Unit | `npm run test:unit` | The end-to-end encryption library (`src/services/voice/e2ee/*.test.ts`): key wraps, signatures, tamper rejection, pinning, sealed messages and file records. Also the plain modules in `src/services/voice/*.test.ts`: the key manager, permissions, paging, search, mentions, notifications, preferences, file types, links in descriptions, the channel list and its reordering, the User List and the server log's new count, the screen capture wire format and upload failure wording and the timing of reconnect attempts. Runs under Node's test runner, with no browser. | Every pull request, and before signing in both release workflows |
 | Browser | `npm run test:e2e` | Builds both frontends, then runs Playwright against them with a mocked Invid.au API: sign-in, messages, friends, notifications, settings, and every state of the setup window | Every pull request |
-| Voice browser | part of `npm run test:e2e` | `tests/e2e/voice*.spec.ts`: signed-in windows against a real voice server and LiveKit. Covers voice, text, files, a server going away and coming back, admin actions, roles, categories, channel info, the screen share popover and in-app picker (through a test stand-in for native capture), and encryption (no plaintext on the server, security codes, frame encryption, key sharing, the history device). | No. They skip themselves when the voice server checkout is missing. |
+| Voice | Windows development build | Use a matching protocol 2 server. Playwright alone cannot exercise WASAPI, native capture or QUIC. | No |
 | Rust, app | `cd src-tauri && cargo test` | The voice tunnel: fingerprints, the TLS 1.3 / X25519MLKEM768-only policy against test servers, refusing an out-of-date server, and surviving a failed accept. Link validation for `open_external`, and the screen capture framing (frame conversion, and the loopback socket's handshake, origin check and messages). | Pull requests that change native code, and before signing in both release workflows |
 | Rust, setup | `cargo test --manifest-path setup/src-tauri/Cargo.toml` (needs the variables below) | Version comparison for existing installs | Pull requests that change native code |
 
@@ -65,12 +65,12 @@ npx playwright install chromium
 npm run test:e2e
 ```
 
-The voice suite needs a checkout of the voice server beside this one (`../invid-voice-server`). Set `INVID_VOICE_SERVER_DIR` to point elsewhere. Prepare it once:
+For native development, prepare the companion server in its checkout with Rust, Cargo and Node 24.
 
 ```sh
 cd ../invid-voice-server
 npm ci
-npm run fetch:livekit
+npm run build:relay
 ```
 
 The unit tests are run, not type-checked. Node strips the types, and `tsc` skips `*.test.ts` because the project has no Node type definitions. The Rust crates compile the built frontend into the binary, so run `npm run build` (or create `dist/index.html`) before `cargo test` in `src-tauri/`.

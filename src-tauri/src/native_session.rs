@@ -1,0 +1,276 @@
+//! The TLS probe owns the QUIC destination and certificate. Closing its
+//! loopback tunnel cancels pending handshakes and every stream it owns.
+use crate::tunnel::Tunnels;
+use invid_engine::{
+    session::{self, Input},
+    transport::Transport,
+};
+use tauri::async_runtime::JoinHandle;
+use tauri::ipc::Channel;
+use tokio::sync::mpsc;
+
+pub type TextGroups = std::sync::Arc<std::sync::Mutex<invid_engine::text::Groups>>;
+
+pub struct Session {
+    pub text: TextGroups,
+    pub local: mpsc::Sender<Input>,
+    #[cfg(windows)]
+    pub capture: mpsc::Sender<invid_engine::share::Capture>,
+    queues: [mpsc::Sender<String>; 2],
+    task: JoinHandle<()>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.task.abort()
+    }
+}
+
+impl Session {
+    pub fn send(&self, record: String, text: bool, local: bool) -> Result<(), String> {
+        if record.len() > 1048576 {
+            return Err("Record too large".into());
+        }
+        let frame: serde_json::Value =
+            serde_json::from_str(&record).map_err(|_| "Invalid command")?;
+        let op = frame["op"].as_str().ok_or("Missing operation")?;
+        if local != op.starts_with("local.") || (!local && frame.get("secret").is_some()) {
+            return Err("Invalid command destination".into());
+        }
+        if local {
+            return self
+                .local
+                .try_send(Input::Local(record))
+                .map_err(|_| "Native session busy".into());
+        }
+        self.queues[usize::from(text)]
+            .try_send(record)
+            .map_err(|_| "Native connection busy or closed".into())
+    }
+
+    pub fn start(
+        host: String,
+        port: u16,
+        verifier: std::sync::Arc<dyn rustls::client::danger::ServerCertVerifier>,
+        ticket: String,
+        events: Channel<Option<String>>,
+    ) -> Self {
+        let (control, control_rx) = mpsc::channel(32);
+        let (text, text_rx) = mpsc::channel(16);
+        let (local, rx) = mpsc::channel(64);
+        let (_capture, frames) = mpsc::channel(8);
+        let queue = local.clone();
+        let outbound = control.clone();
+        let task = tauri::async_runtime::spawn(async move {
+            let result: invid_engine::groups::Result<()> = async {
+                let addr = tokio::net::lookup_host((host.as_str(), port)).await?
+                    .find(|addr| addr.is_ipv4()).ok_or("No IPv4 address")?;
+                let mut link = Transport::open(addr, &host, verifier, ticket.into()).await?;
+                let receive = |data: String| -> invid_engine::groups::Result<()> {
+                    let value: serde_json::Value = serde_json::from_str(&data)?;
+                    let event = value["event"].as_str().unwrap_or("");
+                    if event.starts_with("native.") {
+                        return Err("reserved event".into());
+                    }
+                    if value["re"] == "native" {
+                        if value["ok"] != true && value["error"] != "stale" {
+                            return Err("voice group request refused".into());
+                        }
+                        return Ok(())
+                    }
+                    if matches!(event, "transport.stats" | "voice.roster" | "voice.grant" | "voice.welcome" | "voice.packages") {
+                        queue.try_send(Input::Server(value))?;
+                    }
+                    Ok(events.send(Some(data))?)
+                };
+                let activity = events.clone();
+                let voice = session::run(link.connection.clone(), rx, frames, queue.clone(), outbound, move |value| {
+                    let _ = activity.send(Some(value.to_string()));
+                });
+                tokio::select! {
+                    result = voice => result,
+                    result = Transport::records(&mut link.send, &mut link.recv, control_rx, receive) => result,
+                    result = Transport::records(&mut link.text_send, &mut link.text_recv, text_rx, receive) => result,
+                }
+            }.await;
+            drop(result);
+            let _ = events.send(None);
+        });
+        Self {
+            text: TextGroups::default(),
+            local,
+            #[cfg(windows)]
+            capture: _capture,
+            queues: [control, text],
+            task,
+        }
+    }
+}
+
+#[tauri::command]
+pub fn voice_native_open(
+    window: tauri::WebviewWindow,
+    tunnels: tauri::State<'_, Tunnels>,
+    port: u16,
+    ticket: String,
+    events: Channel<Option<String>>,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Only the main window can use native voice".into());
+    }
+    tunnels.native_open(port, ticket, events)
+}
+
+#[tauri::command]
+pub fn voice_native_send(
+    window: tauri::WebviewWindow,
+    tunnels: tauri::State<'_, Tunnels>,
+    port: u16,
+    record: String,
+    text: bool,
+    local: bool,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Only the main window can use native voice".into());
+    }
+    tunnels.native_send(port, record, text, local)
+}
+
+#[cfg(windows)]
+#[tauri::command]
+pub async fn voice_native_devices(
+    window: tauri::WebviewWindow,
+) -> Result<Vec<(String, String, bool)>, String> {
+    if window.label() != "main" {
+        return Err("Only the main window can use native voice".into());
+    }
+    tokio::task::spawn_blocking(|| {
+        invid_engine::endpoints()
+            .map(|items| {
+                items
+                    .into_iter()
+                    .map(|item| (item.id, item.label, item.capture))
+                    .collect()
+            })
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn voice_native_text(
+    window: tauri::WebviewWindow,
+    tunnels: tauri::State<'_, Tunnels>,
+    port: u16,
+    command: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    if window.label() != "main" {
+        return Err("Only the main window can use native voice".into());
+    }
+    let groups = tunnels.native_text(port)?;
+    tokio::task::spawn_blocking(move || {
+        groups
+            .lock()
+            .map_err(|_| "Text worker stopped".to_owned())?
+            .handle(command)
+            .map_err(|_| "Could not verify the encrypted text group.".to_owned())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[cfg(windows)]
+#[tauri::command]
+pub fn voice_native_surface(
+    tunnels: tauri::State<'_, Tunnels>,
+    window: tauri::WebviewWindow,
+    port: u16,
+    user: u64,
+    rect: Option<[i32; 4]>,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Only the main window can show a share".into());
+    }
+    let parent = window.hwnd().map_err(|error| error.to_string())?.0 as isize;
+    let surface = rect.map(|[x, y, width, height]| invid_engine::video::Surface {
+        parent,
+        x,
+        y,
+        width,
+        height,
+    });
+    tunnels
+        .native_input(port)?
+        .try_send(Input::Surface(user, surface))
+        .map_err(|_| "Share unavailable".into())
+}
+
+#[derive(Default)]
+pub struct Monitor {
+    #[cfg(windows)]
+    active: std::sync::Mutex<
+        Option<(
+            String,
+            std::sync::mpsc::SyncSender<invid_engine::monitor::Options>,
+        )>,
+    >,
+}
+
+#[cfg(windows)]
+#[tauri::command]
+pub fn voice_monitor_start(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Monitor>,
+    id: String,
+    options: Option<invid_engine::monitor::Options>,
+    events: Channel<Option<(bool, bool, f32)>>,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Only the main window can test devices".into());
+    }
+    let mut current = state.active.lock().map_err(|_| "Monitor unavailable")?;
+    {
+        let options = options.ok_or("Missing microphone settings")?;
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        std::thread::Builder::new()
+            .name("invid-monitor".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                if invid_engine::monitor::run(options, rx, |talk, open, rms| {
+                    events.send(Some((talk, open, rms))).is_ok()
+                })
+                .is_err()
+                {
+                    let _ = events.send(None);
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        *current = Some((id, tx));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tauri::command]
+pub fn voice_monitor(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Monitor>,
+    id: String,
+    options: Option<invid_engine::monitor::Options>,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Only the main window can test devices".into());
+    }
+    let mut current = state.active.lock().map_err(|_| "Monitor unavailable")?;
+    if let Some((owner, tx)) = current.as_ref()
+        && owner == &id
+    {
+        if let Some(options) = options {
+            tx.try_send(options).map_err(|_| "Monitor busy")?;
+        } else {
+            *current = None;
+        }
+    }
+    Ok(())
+}
