@@ -75,6 +75,17 @@ Components render server text as text nodes; nothing from the API is parsed as m
 - **Notifications** in the title bar lists recent notifications, marks them read, and opens their target on the site.
 - **Setup** (`setup/`, its own window) installs the app: options (folder, open at sign-in, desktop shortcut), install progress, then finish, closed or error. An existing install is updated in place.
 - **Tray menu** (`src/tray/`, its own window so it wears the app's colours) opens the app, mutes notifications, sets opening at sign-in, checks for updates (shown as an overlay over the app), and quits.
+- **Tray icon** (`src-tauri/src/tray_activity.rs`) shows the voice state and unread messages. Its tooltip always names both, and the taskbar badge (1 to 9, then 9+) counts unread messages in every state.
+
+  | State | No unread | Unread |
+  |---|---|---|
+  | Not in voice | Logo | Logo with red dot |
+  | In voice | Deep red orb | Same, no dot |
+  | Speaking | Bright red orb | Same, no dot |
+  | Microphone muted (also push-to-mute held, mic test, or no permission to talk) | Slashed mic | Slashed mic with red dot |
+  | Deafened | Slashed headset | Slashed headset with red dot |
+
+  The voice icons are 32 px bitmaps from the app's icon design, converted to `src-tauri/icons/tray-*.rgba` by `python3 scripts/tray-icons.py <folder of PNGs>`. The design has no deafened icon with the dot, so the script makes one from the design's muted pair.
 
 ## Voice mode
 

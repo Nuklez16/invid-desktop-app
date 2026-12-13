@@ -1,9 +1,17 @@
-// The unread dot occupies the lower right. Draw voice in the upper left,
-// keeping the two original icons byte-for-byte when outside voice.
-use std::sync::LazyLock;
+// The tray icon for each voice state, as drawn in the app's icon design and
+// converted by scripts/tray-icons.py. Outside voice it is the logo, with the
+// unread dot at bottom right when there are unread messages. In voice and
+// while speaking it is an orb alone: unread messages show on the taskbar
+// badge and in the tooltip instead. Muted and deafened keep the unread dot.
 
 const NORMAL: &[u8] = include_bytes!("../icons/tray.rgba");
 const UNREAD: &[u8] = include_bytes!("../icons/tray-unread.rgba");
+const VOICE: &[u8] = include_bytes!("../icons/tray-voice.rgba");
+const SPEAKING: &[u8] = include_bytes!("../icons/tray-speaking.rgba");
+const MUTED: &[u8] = include_bytes!("../icons/tray-muted.rgba");
+const MUTED_UNREAD: &[u8] = include_bytes!("../icons/tray-muted-unread.rgba");
+const DEAFENED: &[u8] = include_bytes!("../icons/tray-deafened.rgba");
+const DEAFENED_UNREAD: &[u8] = include_bytes!("../icons/tray-deafened-unread.rgba");
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -39,120 +47,80 @@ impl Activity {
         format!("Invid Desktop{voice}{unread}")
     }
 
+    /// The icon's 32 by 32 RGBA pixels.
     pub fn pixels(self) -> &'static [u8] {
-        static ICONS: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
-            [
-                Voice::Silent,
-                Voice::Speaking,
-                Voice::Muted,
-                Voice::Deafened,
-            ]
-            .into_iter()
-            .flat_map(|voice| [NORMAL, UNREAD].map(|base| compose(base, voice)))
-            .collect()
-        });
         let unread = self.count > 0;
-        if self.voice == Voice::Off {
-            return if unread { UNREAD } else { NORMAL };
-        }
-        &ICONS[2 * (self.voice as usize - 1) + usize::from(unread)]
-    }
-}
-
-fn compose(base: &[u8], voice: Voice) -> Vec<u8> {
-    let mut pixels = base.to_vec();
-    let dark = [22, 24, 32, 255];
-    let red = [255, 56, 67, 255];
-    let white = [255, 255, 255, 255];
-    // Two source pixels per cell keep the slash and the outlines distinct
-    // at the 16px tray size. The existing unread dot stays at bottom right.
-    let glyph = match voice {
-        Voice::Muted => Some([
-            b"   ##   ",
-            b" / ##   ",
-            b"  /##   ",
-            b" # /# # ",
-            b" #  / # ",
-            b"  ###/  ",
-            b"   ## / ",
-            b"  ####  ",
-        ]),
-        Voice::Deafened => Some([
-            b"  ####  ",
-            b" #    # ",
-            b"#    / #",
-            b"#   /  #",
-            b"## /  ##",
-            b"##/   ##",
-            b"#/    ##",
-            b"        ",
-        ]),
-        _ => None,
-    };
-    for y in 0_i32..16 {
-        for x in 0_i32..16 {
-            let colour = if let Some(rows) = glyph {
-                match rows[y as usize / 2][x as usize / 2] {
-                    b'#' => white,
-                    b'/' => red,
-                    _ if (2 * x - 15).pow(2) + (2 * y - 15).pow(2) <= 256 => dark,
-                    _ => continue,
-                }
-            } else {
-                let r = (2 * x - 13).pow(2) + (2 * y - 13).pow(2);
-                if r > 196 {
-                    continue;
-                }
-                if r > 144 || (voice == Voice::Silent && r < 56) {
-                    dark
-                } else {
-                    red
-                }
-            };
-            let offset = ((y * 32 + x) * 4) as usize;
-            pixels[offset..offset + 4].copy_from_slice(&colour);
+        match self.voice {
+            Voice::Off if unread => UNREAD,
+            Voice::Off => NORMAL,
+            Voice::Silent => VOICE,
+            Voice::Speaking => SPEAKING,
+            Voice::Muted if unread => MUTED_UNREAD,
+            Voice::Muted => MUTED,
+            Voice::Deafened if unread => DEAFENED_UNREAD,
+            Voice::Deafened => DEAFENED,
         }
     }
-    pixels
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const ALL: [Voice; 5] = [
+        Voice::Off,
+        Voice::Silent,
+        Voice::Speaking,
+        Voice::Muted,
+        Voice::Deafened,
+    ];
+
+    fn icon(voice: Voice, count: u32) -> &'static [u8] {
+        Activity { count, voice }.pixels()
+    }
+
     #[test]
-    fn independent_badges() {
-        for voice in [
-            Voice::Off,
-            Voice::Silent,
-            Voice::Speaking,
-            Voice::Muted,
-            Voice::Deafened,
-        ] {
-            let plain = Activity { count: 0, voice }.pixels();
-            let unread = Activity { count: 1, voice }.pixels();
-            assert_eq!(plain.len(), 4096);
-            assert_ne!(plain, unread);
-            assert_eq!(unread, Activity { count: 23, voice }.pixels());
-            for (i, (a, b)) in plain.iter().zip(unread).enumerate() {
-                if NORMAL[i] != UNREAD[i] {
-                    assert_eq!((*a, *b), (NORMAL[i], UNREAD[i]));
-                } else {
-                    assert_eq!(a, b);
-                }
+    fn every_icon_is_32_by_32() {
+        for voice in ALL {
+            for count in [0, 1] {
+                assert_eq!(icon(voice, count).len(), 32 * 32 * 4);
             }
         }
-        assert_ne!(
-            Activity {
-                count: 0,
-                voice: Voice::Silent
+    }
+
+    #[test]
+    fn the_unread_dot_shows_outside_voice_and_when_muted_or_deafened() {
+        for voice in [Voice::Off, Voice::Muted, Voice::Deafened] {
+            assert_ne!(icon(voice, 0), icon(voice, 1));
+            assert_eq!(icon(voice, 1), icon(voice, 23));
+        }
+        assert_eq!(icon(Voice::Off, 0), NORMAL);
+        assert_eq!(icon(Voice::Off, 1), UNREAD);
+    }
+
+    #[test]
+    fn in_voice_and_speaking_hide_the_unread_dot() {
+        for voice in [Voice::Silent, Voice::Speaking] {
+            assert_eq!(icon(voice, 0), icon(voice, 5));
+        }
+    }
+
+    #[test]
+    fn each_voice_state_has_its_own_icon() {
+        for (i, a) in ALL.iter().enumerate() {
+            for b in &ALL[i + 1..] {
+                assert_ne!(icon(*a, 0), icon(*b, 0));
             }
-            .pixels(),
-            Activity {
-                count: 0,
-                voice: Voice::Speaking
-            }
-            .pixels()
-        );
+        }
+    }
+
+    #[test]
+    fn the_tooltip_still_counts_unread_in_voice() {
+        let tip = Activity {
+            count: 2,
+            voice: Voice::Speaking,
+        }
+        .tooltip();
+        assert_eq!(tip, "Invid Desktop — Speaking — 2 unread messages");
     }
 }

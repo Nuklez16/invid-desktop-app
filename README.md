@@ -1,11 +1,11 @@
 # Invid Desktop
 
-Invid Desktop is the Windows desktop client for Invid.au. It is built with Tauri 2, Rust, Preact, TypeScript and Vite, and has two modes, switched in the title bar (Ctrl+1 and Ctrl+2):
+Invid Desktop is the desktop client for Invid.au, for Windows and Linux. It is built with Tauri 2, Rust, Preact, TypeScript and Vite, and has two modes, switched in the title bar (Ctrl+1 and Ctrl+2):
 
 - **Messages** covers Invid.au itself: sign-in with two-factor authentication, the direct-message inbox (conversations, replies, reactions, photos, groups), friends and notifications. The app keeps running in the system tray.
 - **Voice** covers self-hosted voice servers (the separate `invid-voice-server` package): voice channels and text channels, chat with attachments, channel files and screen sharing. Voice, text, attachments and files are end-to-end encrypted, and the connection to the server is TLS 1.3 with post-quantum key exchange.
 
-Releases target Windows x64. The Linux development build has no WASAPI or Media Foundation backend. Voice requires a matching protocol 2 server. The hybrid MLS suite comes from pinned release candidates of a draft specification. It ships without an independent cryptographic audit; that audit is still pending. See [ADR 0008](docs/adr/0008-native-communications.md).
+Releases target Windows x64 and Linux x64. **Voice is Windows-only for now**: the Linux app has no audio or capture backend, so it has Messages and hides Voice. Voice requires a matching protocol 2 server. The hybrid MLS suite comes from pinned release candidates of a draft specification. It ships without an independent cryptographic audit; that audit is still pending. See [ADR 0008](docs/adr/0008-native-communications.md).
 
 Further reading:
 
@@ -84,7 +84,8 @@ The pull-request workflow (`.github/workflows/ci.yml`) works like this:
 
 - A job on Ubuntu runs the unit tests and the browser suite.
 - When `src-tauri/`, `setup/src-tauri/` or the workflow itself changed, a Windows job runs `cargo check` and `cargo test --locked` for both crates. It uses stand-in frontends and a stand-in setup payload.
-- The installer is built only by the release workflows.
+- In the same case, a Linux job on Ubuntu 22.04 checks and tests the app crate and the engine. Setup is Windows-only.
+- The installer and the Linux packages are built only by the release workflows.
 
 ## Invid.au Setup
 
@@ -110,3 +111,17 @@ Version bumps, the signed update feed at `updates.invid.au`, and the two release
 - **Windows x64 installer** builds Invid.au Setup for first installs.
 
 Both run the unit and Rust tests before building and signing.
+
+- **Linux x64 packages** (`linux-release.yml`) builds on Ubuntu 22.04, so the binary runs on newer distributions too: an AppImage, a `.deb` for Debian and Ubuntu, and an `.rpm` for Fedora, each with a `.sha256`. It then installs the `.rpm` on the latest Fedora and the `.deb` on Ubuntu 24.04, and fails if a library the app links to is missing. It runs on every push to master and by hand. Linux has no update feed: the packages go on the GitHub release.
+
+## Installing on Linux
+
+Download the package for your distribution from the [latest release](https://github.com/Nuklez16/invid-desktop-app/releases/latest), then:
+
+| Distribution | Command |
+|---|---|
+| Fedora | `sudo dnf install ./Invid.Desktop-<version>-1.x86_64.rpm` |
+| Debian, Ubuntu | `sudo apt install ./Invid.Desktop_<version>_amd64.deb` |
+| Any other | `chmod +x Invid.Desktop_<version>_amd64.AppImage` and run it (needs FUSE 2: `fuse-libs` on Fedora, `libfuse2` on Ubuntu) |
+
+To update, install the newer package the same way. The tray icon needs a desktop with a system tray. GNOME, Fedora's default, shows tray icons only with the AppIndicator extension (`gnome-shell-extension-appindicator`); without one, closing the window still keeps the app running, so quit it from the app's account menu.

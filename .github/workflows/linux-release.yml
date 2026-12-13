@@ -1,0 +1,130 @@
+name: Linux x64 packages
+
+# Builds the AppImage, the .deb (Debian, Ubuntu) and the .rpm (Fedora) from
+# master, then installs each package on its own distribution to prove every
+# library the app links to is there. Linux has no update feed: the packages
+# go on the GitHub release, and Linux users update by installing a newer one.
+# Voice is Windows-only for now, so the Linux app has messages without voice.
+
+# Release pull requests (into master) build and install-test the packages
+# before they merge, as this workflow can't be run by hand until it is there.
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: linux-release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x64:
+    # The oldest supported Ubuntu runner: a binary linked against its glibc
+    # runs on every newer distribution, current Fedora included.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Install the system libraries Tauri builds against
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev patchelf file rpm
+      - name: Install Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup override set stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          key: x86_64-unknown-linux-gnu
+      - name: Install dependencies
+        run: npm ci
+      - name: Run the unit tests
+        run: npm run test:unit
+      - name: Build the frontend for the Rust tests
+        run: npm run build
+      - name: Test the app crate
+        working-directory: src-tauri
+        run: cargo test --locked
+      - name: Build the AppImage, .deb and .rpm
+        run: npm run tauri build -- --ci --bundles appimage,deb,rpm -- --locked
+      # The bundler names files after the product, with a space; the release
+      # uses dots, as GitHub would rename them to anyway.
+      - name: Collect the packages and record checksums
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          bundle=src-tauri/target/release/bundle
+          mkdir -p linux-artifact
+          one() { local found=("$@"); [ "${#found[@]}" -eq 1 ] && [ -s "${found[0]}" ] || { echo "Expected one file, found: ${found[*]}"; exit 1; }; echo "${found[0]}"; }
+          cp "$(one "$bundle"/appimage/*.AppImage)" "linux-artifact/Invid.Desktop_${version}_amd64.AppImage"
+          cp "$(one "$bundle"/deb/*.deb)" "linux-artifact/Invid.Desktop_${version}_amd64.deb"
+          cp "$(one "$bundle"/rpm/*.rpm)" "linux-artifact/Invid.Desktop-${version}-1.x86_64.rpm"
+          file linux-artifact/*.AppImage | grep -q 'ELF 64-bit.*x86-64' || { echo 'The AppImage is not Linux x64.'; exit 1; }
+          cd linux-artifact
+          for package in *; do sha256sum "$package" > "$package.sha256"; done
+          cat ./*.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: invid-desktop-linux-x64
+          path: linux-artifact/
+          if-no-files-found: error
+
+  # Installs the .rpm with dnf, which must pull in every library it needs,
+  # then checks that the app's binary finds all of them.
+  fedora:
+    needs: linux-x64
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: invid-desktop-linux-x64
+          path: linux-artifact
+      - name: Install the .rpm and check its libraries
+        run: |
+          set -euo pipefail
+          cat /etc/fedora-release
+          cd linux-artifact && sha256sum -c ./*.rpm.sha256 && cd ..
+          name=$(rpm -qp --qf '%{NAME}' ./linux-artifact/*.rpm)
+          dnf install -y ./linux-artifact/*.rpm
+          binary=$(rpm -ql "$name" | grep '^/usr/bin/' | head -n1)
+          test -x "$binary"
+          if ldd "$binary" | grep 'not found'; then echo "Missing libraries on Fedora"; exit 1; fi
+          rpm -ql "$name" | grep -q '\.desktop$'
+          rpm -q libappindicator-gtk3
+          echo "Installed $(rpm -q "$name") at $binary"
+          dnf remove -y "$name"
+
+  # The same for the .deb, with apt on the newest Ubuntu runner.
+  ubuntu:
+    needs: linux-x64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: invid-desktop-linux-x64
+          path: linux-artifact
+      - name: Install the .deb and check its libraries
+        run: |
+          set -euo pipefail
+          cd linux-artifact && sha256sum -c ./*.deb.sha256 && cd ..
+          sudo apt-get update
+          name=$(dpkg-deb -f ./linux-artifact/*.deb Package)
+          sudo apt-get install -y ./linux-artifact/*.deb
+          binary=$(dpkg -L "$name" | grep '^/usr/bin/' | head -n1)
+          test -x "$binary"
+          if ldd "$binary" | grep 'not found'; then echo "Missing libraries on Ubuntu"; exit 1; fi
+          echo "Installed $(dpkg-query -W "$name") at $binary"
+          sudo apt-get remove -y "$name"
