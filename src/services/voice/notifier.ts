@@ -29,6 +29,7 @@ export function watchVoiceNotifications(voice: VoiceClient, open: (channelId: st
   return onIncomingMessage((incoming: Incoming) => {
     const state = voice.state;
     const { message } = incoming;
+    if (message.plain?.status !== "ok" || !message.plain.verified) return;
     if (state.phase !== "connected" || !state.server || !state.me) return;
     if (incoming.serverId && incoming.serverId !== state.server.id) return;
     const channel = state.channels.find((item) => item.id === message.channelId);
@@ -47,19 +48,16 @@ export function watchVoiceNotifications(voice: VoiceClient, open: (channelId: st
     );
     if (!decision.notify) return;
     const plain = message.plain;
-    const body = plain?.status === "ok" ? plain.body : plain?.status === "plain" || !plain ? message.body : "";
-    const text = incoming.opened || plain?.status === "plain"
-      ? mentionsToText(body, {
-        user: (id) => {
-          const member = state.members.find((item) => item.id === id);
-          return member ? { name: member.username, colour: memberColour(state.roles, member) } : undefined;
-        },
-        role: (id) => {
-          const role = state.roles.find((item) => item.id === id);
-          return role ? { name: role.name, colour: role.colour ?? undefined } : undefined;
-        },
-      })
-      : "Sent an encrypted message";
+    const text = mentionsToText(plain.body, {
+      user: (id) => {
+        const member = state.members.find((item) => item.id === id);
+        return member ? { name: member.username, colour: memberColour(state.roles, member) } : undefined;
+      },
+      role: (id) => {
+        const role = state.roles.find((item) => item.id === id);
+        return role ? { name: role.name, colour: role.colour ?? undefined } : undefined;
+      },
+    });
     void notifyVoice({
       serverId: server.id,
       serverName: server.name,

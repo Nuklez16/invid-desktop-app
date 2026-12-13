@@ -1,3 +1,4 @@
+import { isTauri } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { toastError } from "../../components/toast";
 import { Dialog, errorMessage } from "../../components/ui";
@@ -6,8 +7,8 @@ import type { VoiceClient } from "../../services/voice/client";
 import { PasswordNeeded, TrustNeeded } from "../../services/voice/types";
 import type { ConnectAuth } from "./useVoiceUi";
 
-/** Voice needs WebRTC, which the Windows WebView has and Linux's does not. */
-export const voiceSupported = typeof RTCPeerConnection === "function" && Boolean(navigator.mediaDevices);
+/** WASAPI and native capture ship on Windows. Keep browser UI previews available. */
+export const voiceSupported = isTauri() ? navigator.userAgent.includes("Windows") : Boolean(navigator.mediaDevices);
 
 /**
  * Connects to a server by address. A self-signed server is shown by its

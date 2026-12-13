@@ -2,7 +2,7 @@
 // up as in voice.spec.ts: cancelling a slow connect, and a dropped connection
 // that comes back still muted and with the text sent while it was gone.
 // Skipped when ../invid-voice-server (or INVID_VOICE_SERVER_DIR) with its
-// livekit-server binary is not there.
+// invid-relay binary is not there.
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
@@ -13,7 +13,7 @@ import { join, resolve } from "node:path";
 import { expect, test, type Browser, type Page } from "@playwright/test";
 
 const serverDir = resolve(process.env.INVID_VOICE_SERVER_DIR ?? join(import.meta.dirname, "..", "..", "..", "invid-voice-server"));
-const available = existsSync(join(serverDir, "src", "main.ts")) && existsSync(join(serverDir, "bin", "livekit-server"));
+const available = existsSync(join(serverDir, "src", "main.ts")) && existsSync(join(serverDir, "bin", process.platform === "win32" ? "invid-relay.exe" : "invid-relay"));
 
 const ana = { id: 11, username: "ana" };
 const ben = { id: 12, username: "ben" };
@@ -47,7 +47,7 @@ let daemon: ChildProcess | undefined;
 let dataDir = "";
 let address = "";
 
-test.skip(!available, `No voice server with livekit-server at ${serverDir}`);
+test.skip(!available, `No voice server with invid-relay at ${serverDir}`);
 test.describe.configure({ mode: "serial" });
 test.use({
   viewport: { width: 1280, height: 800 },
@@ -62,7 +62,7 @@ test.beforeAll(async () => {
   dataDir = mkdtempSync(join(tmpdir(), "invid-voice-sweep-e2e-"));
   const keys = join(dataDir, "keys.json");
   writeFileSync(keys, JSON.stringify({ keys: [{ kty: "OKP", crv: "Ed25519", x: jwk.x, kid }] }));
-  const [clientPort, panelPort, livekitPort, rtcTcp, rtcUdp] = await freePorts(5);
+  const [clientPort, panelPort] = await freePorts(2);
   const cli = (...args: string[]) => {
     const run = spawnSync(process.execPath, ["src/main.ts", "--data", dataDir, ...args], { cwd: serverDir, encoding: "utf8" });
     if (run.status !== 0) throw new Error(`voice server ${args.join(" ")}: ${run.stderr || run.stdout}`);
@@ -70,19 +70,17 @@ test.beforeAll(async () => {
   };
   cli("set", "clientPort", String(clientPort));
   cli("set", "panelPort", String(panelPort));
-  cli("set", "rtcTcpPort", String(rtcTcp));
-  cli("set", "rtcUdpPort", String(rtcUdp));
   cli("set", "publicIp", "127.0.0.1");
   cli("set", "serverName", "Sweep Server");
   address = `127.0.0.1:${clientPort}`;
 
-  daemon = spawn(process.execPath, ["src/main.ts", "--data", dataDir, "--keys", keys, "--livekit-port", String(livekitPort)], { cwd: serverDir });
+  daemon = spawn(process.execPath, ["src/main.ts", "--data", dataDir, "--keys", keys], { cwd: serverDir });
   let output = "";
   await new Promise<void>((done, fail) => {
     const timer = setTimeout(() => fail(new Error(`The voice server did not start:\n${output}`)), 30_000);
     const read = (chunk: Buffer) => {
       output += chunk;
-      if (output.includes("Voice service running")) {
+      if (output.includes("Apps connect on port")) {
         clearTimeout(timer);
         done();
       }

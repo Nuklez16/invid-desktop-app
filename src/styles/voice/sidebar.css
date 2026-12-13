@@ -444,10 +444,6 @@
   color: var(--ui-text);
 }
 
-.vmember .avatar__face {
-  transition: box-shadow 60ms;
-}
-
 .vmember.is-speaking .avatar__face {
   box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--ui-online);
 }

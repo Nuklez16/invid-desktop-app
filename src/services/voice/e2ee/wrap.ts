@@ -1,5 +1,6 @@
 // Hybrid (X25519 + ML-KEM-768) wrapping of a 32-byte secret for one device. The key comes from
 // HKDF over both shared secrets, so an attacker has to break both to recover the secret.
+import { wrappingKey } from './nativeDevice.ts';
 import { x25519 } from '@noble/curves/ed25519.js';
 import { ml_kem768 } from '@noble/post-quantum/ml-kem.js';
 import { assertEpoch, b64, concat, unb64, wrapCtx } from './codec.ts';
@@ -42,11 +43,19 @@ export async function unwrapSecret(wrap: Wrap, me: Device, ctx: WrapContext): Pr
   const kem = unb64(wrap.kem, MLKEM_CT_BYTES);
   const iv = unb64(wrap.iv, IV_BYTES);
   const ct = unb64(wrap.ct, SECRET_BYTES + 16);
+  const info = wrapCtx(ctx, me.bundle.deviceId, eph, kem);
+  if (!me.secrets) {
+    const key = await wrappingKey(me, info);
+    try {
+      return await aesDecrypt(await importAesKey(key), iv, ct, info);
+    } finally {
+      key.fill(0);
+    }
+  }
   const ss1 = x25519.getSharedSecret(me.secrets.x25519, eph);
   // ML-KEM decapsulation never fails outright (implicit rejection): a bad kem yields a random
   // secret, and the GCM tag check below is what rejects it.
   const ss2 = ml_kem768.decapsulate(kem, me.secrets.mlkem);
-  const info = wrapCtx(ctx, me.bundle.deviceId, eph, kem);
   const k = await importAesKey(await hkdf384(concat(ss1, ss2), info));
   ss1.fill(0);
   ss2.fill(0);

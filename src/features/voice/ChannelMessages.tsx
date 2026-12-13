@@ -301,7 +301,7 @@ function ChannelLine({ voice, state, message, grouped, editing, reacting, flash,
   const media = shown.filter((item) => item.kind !== "image");
   const read = textOf(message.body, message.plain);
   // Mentions count only when the sealed (signed) ones match what the server was told.
-  const sealedMentions = message.plain?.status === "ok" ? message.plain.mentions : undefined;
+  const sealedMentions = message.plain?.status === "ok" && message.plain.verified ? message.plain.mentions : undefined;
   const trusted = sealedMentions && mentionsEqual(sealedMentions, message.mentions) ? sealedMentions : null;
   const mentioned = !own && Boolean(self) && mentionsMe(trusted, self!, true);
   const hasPills = Boolean(read.body) && tokenizeMentions(read.body).some((token) => token.type !== "text");
@@ -347,7 +347,7 @@ function ChannelLine({ voice, state, message, grouped, editing, reacting, flash,
             <small class="line__flag" title="Sent before this server encrypted messages">Not encrypted</small>
           )}
           {!message.deleted && read.state === "ok" && !read.verified && (
-            <small class="line__flag is-warning" title="The message decrypted, but its signature didn't match a known device of its author"><Icon name="warning" size={14} />Sender couldn't be verified</small>
+            <small class="line__flag is-warning" title="The author can't be confirmed: this message may be forged by someone else with access to this channel"><Icon name="warning" size={14} />Sender couldn't be verified</small>
           )}
           {!message.deleted && images.length > 0 && <Gallery images={images} voice={voice} onOpen={(index) => actions.openImages(images, index)} />}
           {!message.deleted && media.length > 0 && (

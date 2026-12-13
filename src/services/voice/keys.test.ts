@@ -3,15 +3,18 @@
 // its pattern takes in src/services/voice/*.test.ts).
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { deriveAesKey, newEpochSecret } from './e2ee/keys.ts';
+import { sealMessage } from './e2ee/message.ts';
+import { unb64 } from './e2ee/codec.ts';
+import { sha384 } from './e2ee/primitives.ts';
 import { createDevice } from './e2ee/device.ts';
-import { E2eeStore, memoryBackend } from './e2ee/store.ts';
+import { E2eeStore, memoryBackend, accountKeyOf } from './e2ee/store.ts';
 import type { DeviceBundle, Sealed } from './e2ee/types.ts';
 import { KeyManager, UNSHARED_AFTER_MS, type KeyHost } from './keys.ts';
 
 function host(overrides: Partial<KeyHost> = {}) {
   const requests: string[] = [];
   const own: number[] = [];
-  const voice: number[] = [];
   const made: KeyHost = {
     async request<T>(op: string): Promise<T> {
       requests.push(op);
@@ -22,12 +25,10 @@ function host(overrides: Partial<KeyHost> = {}) {
     keysChanged: () => undefined,
     textKeys: () => undefined,
     historyChanged: () => undefined,
-    voiceChannel: () => 'ch_voice',
-    voiceKey: (_channel, epoch) => void voice.push(epoch),
     ownDevicesAdded: (count) => void own.push(count),
     ...overrides,
   };
-  return { made, requests, own, voice };
+  return { made, requests, own };
 }
 
 const sealedAt = (epoch: number, device: string): Sealed => ({ epoch, iv: 'aXZpdml2aXZpdml2', device } as unknown as Sealed);
@@ -89,20 +90,34 @@ test('two accounts on one computer get a device each', async () => {
   assert.equal(again.deviceId, first.deviceId);
 });
 
-test('the voice keys held for a channel are handed over again on rejoining it', async () => {
-  const { made, voice } = host();
+test('old voice key requests cannot create an archive key', async () => {
+  const { made, requests } = host();
   const keys = new KeyManager(made, new E2eeStore(memoryBackend()));
-  const mine: DeviceBundle = await keys.start('voice.example', 9987, 1);
+  const mine = await keys.start('voice.example', 9987, 1);
   await keys.rekey('voice', 'ch_voice', 1, [mine.deviceId]);
-  await keys.rekey('voice', 'ch_voice', 2, [mine.deviceId]);
-  assert.deepEqual(voice, [1, 2]);
+  assert.deepEqual(requests, []);
+});
 
-  assert.equal(await keys.replayVoice('ch_voice'), true);
-  assert.deepEqual(voice, [1, 2, 1, 2], 'oldest first, so the newest is the one sent with');
-  assert.equal(await keys.replayVoice('ch_other'), false);
+test('reconnecting invalidates pending roster approval and checks the current device keys', async () => {
+  const keys = new KeyManager(host().made, new E2eeStore(memoryBackend()));
+  const mine = await keys.start('voice.example', 9987, 1);
+  const friend = createDevice(2).bundle;
+  const member = (bundle: DeviceBundle) => ({
+    device: bundle.deviceId, user: bundle.userId, signingKey: bundle.ed25519,
+  });
+  const roster = [member(mine), member(friend)];
+  await keys.setDevices([mine, friend]);
+  assert.equal((await keys.approveRoster(roster)).device, mine.deviceId);
 
-  keys.forgetVoice();
-  assert.equal(await keys.replayVoice('ch_voice'), false);
+  const pending = keys.approveRoster(roster);
+  keys.stop();
+  await assert.rejects(pending, { code: 'identity' });
+
+  await keys.start('voice.example', 9987, 1);
+  await keys.setDevices([mine, friend]);
+  const mismatched = { ...member(friend), signingKey: mine.ed25519 };
+  await assert.rejects(keys.approveRoster([member(mine), mismatched]), { code: 'identity' });
+  assert.equal((await keys.approveRoster(roster)).device, mine.deviceId);
 });
 
 test('a slow devices list never replaces a newer one', async () => {
@@ -116,4 +131,55 @@ test('a slow devices list never replaces a newer one', async () => {
   const fast = keys.setDevices([mine, newer]);
   await Promise.all([slow, fast]);
   assert.deepEqual(keys.ownDevices().map((device) => device.deviceId).sort(), [mine.deviceId, newer.deviceId].sort());
+});
+
+test('verified device changes require comparison of the current account code, even after reconnect', async () => {
+  const store = new E2eeStore(memoryBackend());
+  const keys = new KeyManager(host().made, store);
+  const mine = await keys.start('voice.example', 9987, 1);
+  const friend = createDevice(2).bundle;
+  const second = createDevice(2).bundle;
+  await keys.setDevices([mine, friend]);
+  const previous = (await keys.securityCode(2))!;
+  await keys.confirmCode(2, previous);
+  keys.stop();
+  await keys.start('voice.example', 9987, 1);
+  await keys.setDevices([mine, friend, second]);
+  const roster = [mine, friend, second].map(b => ({ device: b.deviceId, user: b.userId, signingKey: b.ed25519 }));
+  assert.equal(keys.trust(2), 'changed');
+  await assert.rejects(keys.approveRoster(roster), { code: 'identity' });
+  await assert.rejects(keys.confirmCode(2, previous), { code: 'identity' });
+  await keys.confirmCode(2, (await keys.securityCode(2))!);
+  assert.equal(keys.trust(2), 'verified');
+  assert.equal((await keys.approveRoster(roster)).device, mine.deviceId);
+  await keys.setDevices([mine, friend]);
+  assert.equal(keys.trustsRoster(roster), false);
+});
+
+test('a prior archive open never substitutes for live comparison or sender authentication', async () => {
+  const store = new E2eeStore(memoryBackend());
+  const keys = new KeyManager(host().made, store);
+  const mine = await keys.start('voice.example', 9987, 1);
+  const sender = createDevice(2);
+  await keys.setDevices([mine, sender.bundle]);
+  const secret = newEpochSecret();
+  await store.saveEpochSecret(accountKeyOf('voice.example:9987', 1), 'text', 'ch', 1, secret);
+  const textKey = await deriveAesKey(secret, 'text', 'ch', 1);
+  let digest: Uint8Array = new Uint8Array();
+  const { sealed } = await sealMessage({
+    channelId: 'ch', epoch: 1, authorUserId: 2, device: sender, body: 'hello', textKey,
+    live: async body => {
+      digest = await sha384(unb64(body));
+      return { generation: 'current', mls: 'authenticated' };
+    },
+  });
+  const open = () => keys.open('ch', 12, 2, sealed);
+  assert.equal((await open()).status, 'ok');
+  keys.liveMessage(sealed, new Uint8Array(48));
+  assert.equal((await open()).status, 'failed');
+  keys.liveMessage(sealed, digest);
+  assert.equal((await open()).status, 'ok');
+  assert.equal((await keys.open('ch', 12, 2, { ...sealed, ct: 'invalid' })).status, 'failed');
+  await keys.setDevices([mine]);
+  assert.equal((await open()).status, 'failed');
 });

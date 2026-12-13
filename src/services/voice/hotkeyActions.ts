@@ -2,6 +2,7 @@
 // settings: rebound only when the keys or their system-wide switch change,
 // not on every other setting saved (a volume slider saves many times a second).
 
+import { voiceDevices } from "./audioDevices";
 import { Hotkeys } from "./hotkeys";
 import type { Media } from "./media";
 import { loadVoicePrefs, saveVoicePrefs, type VoicePrefs } from "./prefs";
@@ -58,7 +59,7 @@ export class HotkeyActions {
     const state = store.state;
     const prefs = loadVoicePrefs();
     const cycle = async (kind: "audioinput" | "audiooutput", key: "inputId" | "outputId", what: string) => {
-      const devices = (await navigator.mediaDevices?.enumerateDevices().catch(() => []) ?? [])
+      const devices = (await voiceDevices().catch(() => []))
         .filter((device) => device.kind === kind && device.deviceId && device.deviceId !== "default" && device.deviceId !== "communications");
       if (devices.length === 0) return;
       const next = devices[(devices.findIndex((device) => device.deviceId === prefs[key]) + 1) % devices.length];
@@ -72,6 +73,7 @@ export class HotkeyActions {
         break;
       case "push_mute":
         media.setMuteKey(down);
+        store.set({ pushMuted: down });
         break;
       case "toggle_mute":
         if (!state.me?.serverMuted) this.host.setMuted(!state.muted);

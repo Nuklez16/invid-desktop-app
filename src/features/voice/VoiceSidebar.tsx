@@ -133,7 +133,7 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
   // people this person may move, never themselves.
   const mayMove = voice.can("member.move");
   const drag = useMemberDrag(ui.drop);
-  const row = (member: Member, speaking: boolean) => (
+  const row = (member: Member, inChannel: boolean) => (
     <MemberRow
       key={member.id}
       member={member}
@@ -141,7 +141,7 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
       movable={mayMove && member.id !== state.me?.id && outranks(state, member)}
       drag={drag}
       held={drag.held?.member.id === member.id}
-      speaking={speaking}
+      watch={inChannel ? voice : undefined}
       quality={state.quality[member.id]}
       keysChanged={state.keysChanged.includes(member.id)}
       colour={memberColour(state.roles, member)}
@@ -196,7 +196,7 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
         </button>
         {inside.length > 0 && (
           <ul class="channel__members">
-            {inside.map((member) => row(member, mine && state.speaking.includes(member.id)))}
+            {inside.map((member) => row(member, mine))}
           </ul>
         )}
       </div>
@@ -362,19 +362,27 @@ function CategoryGlyph({ image, icon }: { image: string | null; icon: string }) 
   return <img class="vcategory__image" src={image} alt="" draggable={false} onError={() => setFailed(image)} />;
 }
 
-function MemberRow({ member, self, movable, drag, held, speaking, quality, keysChanged, colour, onMenu }: {
+function MemberRow({ member, self, movable, drag, held, watch, quality, keysChanged, colour, onMenu }: {
   member: Member;
   self: boolean;
   /** Can be held and dropped into another voice channel. */
   movable: boolean;
   drag: MemberDrag;
   held: boolean;
-  speaking: boolean;
+  watch?: VoiceUi["voice"];
   quality?: VoiceState["quality"][number];
   keysChanged: boolean;
   colour?: string;
   onMenu: (event: MouseEvent, member: Member) => void;
 }) {
+  const [speaking, setSpeaking] = useState(() => !!watch?.state.speaking.includes(member.id));
+  useLayoutEffect(() => {
+    const update = () => setSpeaking(!!watch?.state.speaking.includes(member.id));
+    update();
+    return watch?.subscribe((change) => {
+      if (change.speaking) update();
+    });
+  }, [watch, member.id]);
   const timedOut = typeof member.timeoutUntil === "number" && member.timeoutUntil > Date.now();
   const status = [member.away && "away", timedOut && "timed out", member.serverMuted && "muted by an admin", member.deafened && "deafened", member.muted && !member.deafened && "muted", speaking && "talking", keysChanged && "security keys changed"].filter(Boolean).join(", ");
   return (

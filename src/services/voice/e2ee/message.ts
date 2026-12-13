@@ -2,10 +2,11 @@
 // ciphertext to channel, epoch, author and device; the inner Ed25519 signature proves which
 // device wrote it (any member holds key(text), so the AAD alone does not authenticate the author).
 // Plaintext v1 has no mentions; v2 (community.md section 4) adds `mentions` inside the signature.
+import { signDevice } from './nativeDevice.ts';
 import { ed25519 } from '@noble/curves/ed25519.js';
-import { assertEpoch, b64, fromUtf8, msgAad, msgSigInput, unb64, utf8 } from './codec.ts';
+import { assertEpoch, b64, bytesEqual, fromUtf8, msgAad, msgSigInput, unb64, utf8 } from './codec.ts';
 import { ED25519_PUB_BYTES, SIG_BYTES } from './device.ts';
-import { aesDecrypt, aesEncrypt, asAesKey, randomBytes } from './primitives.ts';
+import { aesDecrypt, aesEncrypt, asAesKey, randomBytes, sha384 } from './primitives.ts';
 import type { AttachmentKind, Device, DeviceBundle, SealedAttachment, Sealed } from './types.ts';
 
 const IV_BYTES = 12;
@@ -21,6 +22,7 @@ export interface MessageMentions {
 }
 
 export interface SealMessageInput {
+  live?: (body: string) => Promise<{ generation: string; mls: string }>;
   channelId: string;
   epoch: number;
   authorUserId: number;
@@ -37,6 +39,7 @@ export interface SealMessageInput {
 }
 
 export interface OpenMessageInput {
+  liveDigest?: Uint8Array;
   channelId: string;
   authorUserId: number;
   /** key(text) of `sealed.epoch`. */
@@ -85,6 +88,14 @@ function checkAttachment(a: unknown): SealedAttachment {
   return canonicalAttachment(x);
 }
 
+function archiveAad(channelId: string, author: number, sealed: Pick<Sealed, "epoch" | "device" | "v" | "generation" | "mls">): Uint8Array<ArrayBuffer> {
+  if (sealed.v === undefined && sealed.mls === undefined && sealed.generation === undefined) {
+    return msgAad(channelId, sealed.epoch, author, sealed.device);
+  }
+  if (sealed.v !== 2 || !sealed.generation || !sealed.mls) throw new Error("invalid archive version");
+  return utf8(JSON.stringify(["invid-archive-v2", channelId, sealed.epoch, author, sealed.device, sealed.generation, sealed.mls]));
+}
+
 export async function sealMessage(input: SealMessageInput): Promise<{ sealed: Sealed; uid: string }> {
   const { channelId, epoch, authorUserId, device, body } = input;
   assertEpoch(epoch);
@@ -96,14 +107,16 @@ export async function sealMessage(input: SealMessageInput): Promise<{ sealed: Se
   if (!Number.isSafeInteger(sentAt)) throw new Error('invalid sentAt');
   const mentions = input.mentions === undefined ? undefined : checkMentions(input.mentions);
   const sigInput = await msgSigInput(channelId, epoch, authorUserId, uid, body, attachments, sentAt, mentions);
-  const sig = b64(ed25519.sign(sigInput, device.secrets.ed25519));
+  const sig = await signDevice(device, sigInput);
   const plaintext = utf8(JSON.stringify(
     mentions ? { v: 2, uid, body, sentAt, attachments, mentions, sig } : { v: 1, uid, body, sentAt, attachments, sig },
   ));
   const iv = randomBytes(IV_BYTES);
   const key = await asAesKey(input.textKey);
-  const ct = await aesEncrypt(key, iv, plaintext, msgAad(channelId, epoch, authorUserId, device.bundle.deviceId));
-  return { sealed: { epoch, device: device.bundle.deviceId, iv: b64(iv), ct: b64(ct) }, uid };
+  const live = input.live ? { v: 2 as const, ...await input.live(b64(plaintext)) } : {};
+  const header = { epoch, device: device.bundle.deviceId, ...live };
+  const ct = await aesEncrypt(key, iv, plaintext, archiveAad(channelId, authorUserId, header));
+  return { sealed: { ...header, iv: b64(iv), ct: b64(ct) }, uid };
 }
 
 /** Throws if decryption fails (wrong key, channel, epoch, author or device; tampering) or the plaintext is malformed. */
@@ -112,9 +125,15 @@ export async function openMessage(sealed: Sealed, input: OpenMessageInput): Prom
   assertEpoch(sealed.epoch);
   if (typeof sealed.device !== 'string') throw new Error('invalid sealed device');
   const key = await asAesKey(input.textKey);
-  const aad = msgAad(channelId, sealed.epoch, authorUserId, sealed.device);
+  const aad = archiveAad(channelId, authorUserId, sealed);
   const plain = await aesDecrypt(key, unb64(sealed.iv, IV_BYTES), unb64(sealed.ct), aad);
-  const m = JSON.parse(fromUtf8(plain)) as Record<string, unknown>;
+  let m: Record<string, unknown>;
+  try {
+    if (input.liveDigest && !bytesEqual(await sha384(plain), input.liveDigest)) throw new Error("live message and archive differ");
+    m = JSON.parse(fromUtf8(plain)) as Record<string, unknown>;
+  } finally {
+    plain.fill(0);
+  }
   if ((m.v !== 1 && m.v !== 2) || typeof m.uid !== 'string' || typeof m.body !== 'string' || !Number.isSafeInteger(m.sentAt)) {
     throw new Error('malformed message');
   }

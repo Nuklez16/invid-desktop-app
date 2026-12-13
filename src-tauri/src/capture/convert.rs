@@ -4,7 +4,7 @@ use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use yuv::{BufferStoreMut, YuvConversionMode, YuvPlanarImageMut, YuvRange, YuvStandardMatrix};
 
-use super::socket::{VIDEO_HEADER, video_header};
+use super::feed::{VIDEO_HEADER, video_header};
 
 /// The largest even size with the source's shape that fits inside the box,
 /// never larger than the source itself.

@@ -86,7 +86,7 @@ export interface VoiceState {
   channels: Channel[];
   /** Channel categories, in list order; empty on servers without them. */
   categories: Category[];
-  /** What the server can do beyond protocol 1 (see `hasFeature`). */
+  /** Optional features advertised by the server (see `hasFeature`). */
   features: string[];
   members: Member[];
   /** Everyone the server has seen, for the User List, once loaded (`listMembers`); null until then. */
@@ -100,6 +100,9 @@ export interface VoiceState {
   muted: boolean;
   deafened: boolean;
   speaking: number[];
+  localSpeaking: boolean;
+  pushMuted: boolean;
+  testingMic: boolean;
   shares: ScreenShare[];
   /** This app's own screen share, what and how, while it runs; null when not sharing. */
   share: ShareInfo | null;
@@ -129,7 +132,7 @@ export interface VoiceState {
   log: LogEntry[];
   /** Whether the server's operator keeps a history device, which can read text history. */
   history: boolean;
-  /** People whose security keys changed since this person last looked at their client info. */
+  /** People whose security keys changed since the last explicit security code confirmation. */
   keysChanged: number[];
   /** This person's devices on the server, oldest first. */
   myDevices: OwnDevice[];
@@ -212,6 +215,9 @@ export const IDLE: VoiceState = {
   muted: false,
   deafened: false,
   speaking: [],
+  localSpeaking: false,
+  pushMuted: false,
+  testingMic: false,
   shares: [],
   share: null,
   sharePrompt: 0,
@@ -253,23 +259,23 @@ export const EMPTY_TEXT: ChannelText = {
 /** Holds the state and tells subscribers when it is replaced. */
 export class StateStore {
   state: VoiceState = IDLE;
-  private readonly listeners = new Set<() => void>();
+  private readonly listeners = new Set<(change: Partial<VoiceState>) => void>();
 
-  subscribe(listener: () => void): () => void {
+  subscribe(listener: (change: Partial<VoiceState>) => void): () => void {
     this.listeners.add(listener);
     return () => void this.listeners.delete(listener);
   }
 
   set(change: Partial<VoiceState>): void {
     this.state = { ...this.state, ...change };
-    for (const listener of this.listeners) listener();
+    for (const listener of this.listeners) listener(change);
   }
 }
 
 /** Anything with voice state to watch: the client. */
 export interface VoiceSource {
   readonly state: VoiceState;
-  subscribe(listener: () => void): () => void;
+  subscribe(listener: (change: Partial<VoiceState>) => void): () => void;
 }
 
 /** The client's state, re-rendering the component when it changes. */
@@ -277,7 +283,12 @@ export function useVoice(client: VoiceSource): VoiceState {
   const [state, setState] = useState(client.state);
   useEffect(() => {
     setState(client.state);
-    return client.subscribe(() => setState(client.state));
+    // Speaking is watched by each affected member row. A level change
+    // should not redraw chat, the title bar or the rest of the sidebar.
+    return client.subscribe((change) => {
+      if ("speaking" in change && Object.keys(change).every((key) => key === "speaking" || key === "localSpeaking")) return;
+      setState(client.state);
+    });
   }, [client]);
   return state;
 }

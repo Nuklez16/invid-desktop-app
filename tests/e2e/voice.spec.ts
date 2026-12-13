@@ -1,6 +1,6 @@
 // Two people on a real voice server: connect, talk, chat, share a screen and
 // moderate. The server is the invid-voice-server checkout beside this one
-// (or INVID_VOICE_SERVER_DIR) with its livekit-server binary; the test is
+// (or INVID_VOICE_SERVER_DIR) with its invid-relay binary; the test is
 // skipped when that is not there. Invid.au is mocked, including the voice
 // pass, which is signed with a key the test server is told to trust.
 //
@@ -20,7 +20,7 @@ import { join, resolve } from "node:path";
 import { expect, request as httpClient, test, type Browser, type BrowserContext, type Page } from "@playwright/test";
 
 const serverDir = resolve(process.env.INVID_VOICE_SERVER_DIR ?? join(import.meta.dirname, "..", "..", "..", "invid-voice-server"));
-const available = existsSync(join(serverDir, "src", "main.ts")) && existsSync(join(serverDir, "bin", "livekit-server"));
+const available = existsSync(join(serverDir, "src", "main.ts")) && existsSync(join(serverDir, "bin", process.platform === "win32" ? "invid-relay.exe" : "invid-relay"));
 
 const ana = { id: 1, username: "ana" };
 const ben = { id: 2, username: "ben" };
@@ -56,7 +56,7 @@ let panel = "";
 let setupCode = "";
 let passesIssued = 0;
 
-test.skip(!available, `No voice server with livekit-server at ${serverDir}`);
+test.skip(!available, `No voice server with invid-relay at ${serverDir}`);
 test.describe.configure({ mode: "serial" });
 test.use({
   viewport: { width: 1280, height: 800 },
@@ -75,7 +75,7 @@ test.beforeAll(async () => {
   dataDir = mkdtempSync(join(tmpdir(), "invid-voice-e2e-"));
   const keys = join(dataDir, "keys.json");
   writeFileSync(keys, JSON.stringify({ keys: [{ kty: "OKP", crv: "Ed25519", x: jwk.x, kid }] }));
-  const [clientPort, panelPort, livekitPort, rtcTcp, rtcUdp] = await freePorts(5);
+  const [clientPort, panelPort] = await freePorts(2);
   const cli = (...args: string[]) => {
     const run = spawnSync(process.execPath, ["src/main.ts", "--data", dataDir, ...args], { cwd: serverDir, encoding: "utf8" });
     if (run.status !== 0) throw new Error(`voice server ${args.join(" ")}: ${run.stderr || run.stdout}`);
@@ -83,8 +83,6 @@ test.beforeAll(async () => {
   };
   cli("set", "clientPort", String(clientPort));
   cli("set", "panelPort", String(panelPort));
-  cli("set", "rtcTcpPort", String(rtcTcp));
-  cli("set", "rtcUdpPort", String(rtcUdp));
   cli("set", "publicIp", "127.0.0.1");
   cli("set", "serverName", "Friday Night Squad");
   privilegeKey = cli("privilege-key", "e2e");
@@ -92,13 +90,13 @@ test.beforeAll(async () => {
   panel = `http://127.0.0.1:${panelPort}`;
   address = `127.0.0.1:${clientPort}`;
 
-  daemon = spawn(process.execPath, ["src/main.ts", "--data", dataDir, "--keys", keys, "--livekit-port", String(livekitPort)], { cwd: serverDir });
+  daemon = spawn(process.execPath, ["src/main.ts", "--data", dataDir, "--keys", keys], { cwd: serverDir });
   let output = "";
   await new Promise<void>((done, fail) => {
     const timer = setTimeout(() => fail(new Error(`The voice server did not start:\n${output}`)), 30_000);
     const read = (chunk: Buffer) => {
       output += chunk;
-      if (output.includes("Voice service running")) {
+      if (output.includes("Apps connect on port")) {
         clearTimeout(timer);
         done();
       }
@@ -322,7 +320,7 @@ test("two people connect, hear each other, chat, share a screen and an admin mod
   await expect(anaPage.getByText("2 online")).toBeVisible();
   expect(passesIssued).toBe(2);
 
-  // Audio really flows through LiveKit: the fake microphone's beeps light up
+  // Audio really flows through the native relay: the fake microphone's beeps light up
   // the other person as talking.
   await talks(anaPage, "ben", 20_000);
   // Talking is measured in the app from the audio, so a person's own
@@ -574,6 +572,11 @@ test("voice settings: push to talk, hotkeys, the microphone test, sound packs an
   const settings = await openSettings(anaPage);
   await expect(settings.getByRole("tab")).toHaveText([/Messages$/, /Voice audio$/, /Voice sounds$/, /Hotkeys$/, /Away$/, /Notifications$/, /Security$/]);
   await expect(settings.getByRole("tab", { name: "Voice audio" })).toHaveAttribute("aria-selected", "true");
+  const release = settings.getByLabel(/^Voice activation release delay/);
+  await expect(release).toHaveValue("225");
+  await release.fill("175");
+  await expect(release).toHaveValue("175");
+  await expect.poll(() => anaPage.evaluate(() => JSON.parse(localStorage.getItem("invid.voice.prefs")!).voiceReleaseMs)).toBe(175);
   // Changing how the microphone is captured reopens it without leaving the channel.
   await expect(settings.getByRole("switch", { name: /Echo cancellation/ })).toBeChecked();
   await settings.getByText("Echo cancellation", { exact: true }).click();
@@ -593,8 +596,10 @@ test("voice settings: push to talk, hotkeys, the microphone test, sound packs an
   await expect(settings.getByText("Not transmitting")).toBeVisible({ timeout: 5_000 });
   await silent(benPage, "ana");
   await settings.getByLabel(/^Voice activation level/).fill("-45");
-  await talks(benPage, "ana", 10_000);
+  await expect(settings.getByText("Transmitting: you should hear yourself")).toBeVisible();
+  await silent(benPage, "ana");
   await settings.getByRole("button", { name: "Stop test" }).click();
+  await talks(benPage, "ana", 10_000);
 
   // Background noise removal runs RNNoise in the microphone path, live, without leaving the channel.
   const warnings: string[] = [];

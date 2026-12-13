@@ -22,7 +22,7 @@ const TABS: { id: SettingsTab; label: string; icon: string; voice?: true }[] = [
   { id: "notifications", label: "Notifications", icon: "notifications", voice: true },
   { id: "security", label: "Security", icon: "lock", voice: true },
 ];
-// Without WebRTC there is no Voice mode, so its settings would do nothing.
+// Only show audio settings on platforms with Voice.
 const SHOWN = TABS.filter((tab) => voiceSupported || !tab.voice);
 
 export function Settings({ tab: initial, prefs, onPrefs, voice, onConfirm, onClose }: {
@@ -85,7 +85,7 @@ export function Settings({ tab: initial, prefs, onPrefs, voice, onConfirm, onClo
         <div class="vsettings__panel voice-form" role="tabpanel" id="settings-panel" aria-labelledby={`settings-tab-${tab}`}>
           <h3 class="vsettings__title">{current.label}</h3>
           {tab === "messages" && <MessageSettings prefs={prefs} onPrefs={onPrefs} />}
-          {tab === "audio" && <VoiceAudio {...voicePrefs} onHotkeys={() => {
+          {tab === "audio" && <VoiceAudio voice={voice} {...voicePrefs} onHotkeys={() => {
             // The button that asked unmounts with the Audio tab; focus goes to the tab it opens.
             setTab("hotkeys");
             tabs.current?.querySelector<HTMLElement>("#settings-tab-hotkeys")?.focus();

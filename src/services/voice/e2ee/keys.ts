@@ -9,7 +9,7 @@ export function newEpochSecret(): Bytes {
   return randomBytes(SECRET_BYTES);
 }
 
-/** Raw 32-byte key, e.g. for LiveKit's frame-encryption key provider. */
+/** Raw 32-byte key for the archive format. */
 export async function deriveKey(secret: Uint8Array, purpose: Purpose, channelId: string, epoch: number): Promise<Bytes> {
   if (secret.length !== SECRET_BYTES) throw new Error('epoch secret must be 32 bytes');
   if (purpose !== 'voice' && purpose !== 'text' && purpose !== 'files') throw new Error('invalid purpose');

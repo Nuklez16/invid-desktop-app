@@ -11,8 +11,11 @@ import { toastError } from "../../components/toast";
 import { Icon, IconButton, Switch } from "../../components/ui";
 import { loadVoicePrefs, saveVoicePrefs, type Hotkey, type TransmitMode, type VoicePrefs } from "../../services/voice/bookmarks";
 import type { VoiceClient, VoiceState } from "../../services/voice/client";
-import { HOTKEY_ACTIONS, isBareKey, keysLabel, keysOf } from "../../services/voice/hotkeys";
-import { decibels, rmsOf } from "../../services/voice/levels";
+import { Hotkeys as TestKeys, HOTKEY_ACTIONS, isBareKey, keysLabel, keysOf } from "../../services/voice/hotkeys";
+import { voiceDevices, type VoiceDevice } from "../../services/voice/audioDevices";
+import { captureKey, Gate, micReason } from "../../services/voice/gate";
+import { onVoicePrefs } from "../../services/voice/prefs";
+import { decibels } from "../../services/voice/levels";
 import {
   loadServerNotifyPrefs, onServerNotifyPrefs, SERVER_NOTIFY_LEVELS, updateServerNotifyPrefs, type ServerNotifyLevel, type ServerNotifyPrefs,
 } from "../../services/voice/notifications";
@@ -41,10 +44,10 @@ export function useVoicePrefs(): VoicePrefsProps {
   return { prefs, change };
 }
 
-function useDevices(): MediaDeviceInfo[] {
-  const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+function useDevices(): VoiceDevice[] {
+  const [devices, setDevices] = useState<VoiceDevice[]>([]);
   useEffect(() => {
-    const load = () => void navigator.mediaDevices?.enumerateDevices().then(setDevices, () => undefined);
+    const load = () => void voiceDevices().then(setDevices, () => undefined);
     load();
     navigator.mediaDevices?.addEventListener("devicechange", load);
     return () => navigator.mediaDevices?.removeEventListener("devicechange", load);
@@ -52,7 +55,7 @@ function useDevices(): MediaDeviceInfo[] {
   return devices;
 }
 
-const deviceOptions = (devices: MediaDeviceInfo[], kind: MediaDeviceKind, fallback: string) => devices
+const deviceOptions = (devices: VoiceDevice[], kind: MediaDeviceKind, fallback: string) => devices
   .filter((device) => device.kind === kind && device.deviceId && device.deviceId !== "default" && device.deviceId !== "communications")
   .map((device, index) => <option key={device.deviceId} value={device.deviceId}>{device.label || `${fallback} ${index + 1}`}</option>);
 
@@ -60,78 +63,71 @@ const deviceOptions = (devices: MediaDeviceInfo[], kind: MediaDeviceKind, fallba
  * The microphone, opened here for the test: its level for the meter, and
  * the person's own voice played back to them as the channel would hear it.
  */
-function useMicTest(prefs: VoicePrefs) {
+function useMicTest(prefs: VoicePrefs, voice: VoiceClient) {
   const [testing, setTesting] = useState(false);
   const [level, setLevel] = useState(METER_MIN);
   const [open, setOpen] = useState(false);
   const [error, setError] = useState("");
-  const current = useRef(prefs);
-  current.current = prefs;
-  const capture = [prefs.inputId, prefs.noiseSuppression, prefs.echoCancellation, prefs.autoGainControl, prefs.outputId].join("|");
+  const [retry, setRetry] = useState(0);
+  const gate = useRef<Gate | undefined>(undefined);
+  const connected = voice.state.phase === "connected";
+  const keys = JSON.stringify(prefs.hotkeys);
+  const capture = captureKey(prefs);
 
   useEffect(() => {
-    if (!testing) return undefined;
+    if (!testing) return;
     let stopped = false;
-    let stream: MediaStream | undefined;
-    let context: AudioContext | undefined;
-    let timer: number | undefined;
     setError("");
-    void (async () => {
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            deviceId: prefs.inputId ? { exact: prefs.inputId } : undefined,
-            noiseSuppression: prefs.noiseSuppression,
-            echoCancellation: prefs.echoCancellation,
-            autoGainControl: prefs.autoGainControl,
-          },
-        });
-        if (stopped) return stream.getTracks().forEach((track) => track.stop());
-        context = new AudioContext({ latencyHint: "interactive" });
-        const sink = (context as AudioContext & { setSinkId?: (id: string) => Promise<void> }).setSinkId;
-        if (sink && prefs.outputId) await sink.call(context, prefs.outputId).catch(() => undefined);
-        const source = context.createMediaStreamSource(stream);
-        const analyser = context.createAnalyser();
-        analyser.fftSize = 1024;
-        const samples = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
-        // Played back only while it would transmit, so the test sounds like the channel.
-        const gate = context.createGain();
-        gate.gain.value = 0;
-        source.connect(analyser);
-        source.connect(gate).connect(context.destination);
-        let loudAt = -Infinity;
-        let wasOpen = false;
-        timer = window.setInterval(() => {
-          const db = decibels(rmsOf(analyser, samples));
-          const now = performance.now();
-          const { transmit, sensitivity } = current.current;
-          if (db >= sensitivity) loudAt = now;
-          const isOpen = transmit !== "voice" || now - loudAt < 350;
-          if (isOpen !== wasOpen) {
-            wasOpen = isOpen;
-            gate.gain.setTargetAtTime(isOpen ? current.current.outputVolume : 0, context!.currentTime, 0.01);
-            setOpen(isOpen);
-          }
-          setLevel(Math.max(METER_MIN, db));
-        }, 40);
-      } catch (failure) {
-        if (stopped) return;
-        const name = (failure as DOMException)?.name;
-        setError(name === "NotAllowedError" ? "Microphone access was refused. Allow it for Invid Desktop in your system settings."
-          : name === "NotFoundError" || name === "OverconstrainedError" ? "That microphone was not found."
-            : "The microphone could not be opened.");
-        setTesting(false);
-      }
-    })();
+    const failed = (reason: unknown) => {
+      if (stopped) return;
+      setError(micReason(reason));
+      setTesting(false);
+    };
+    const test = new Gate({
+      activity: (_, open, level) => {
+        setOpen(open);
+        setLevel(Math.max(METER_MIN, decibels(level)));
+      },
+      failed,
+      retryWithBrowser: () => setRetry((value) => value + 1),
+    });
+    gate.current = test;
+    voice.testMicrophone(test);
+    void test.start(prefs).then(() => {
+      if (!stopped) voice.testMicrophone(test);
+    }).catch(failed);
     return () => {
       stopped = true;
-      window.clearInterval(timer);
-      stream?.getTracks().forEach((track) => track.stop());
-      void context?.close().catch(() => undefined);
+      gate.current = undefined;
+      test.stop();
       setLevel(METER_MIN);
       setOpen(false);
     };
-  }, [testing, capture]);
+  }, [testing, capture, prefs.outputId, retry, voice]);
+
+  useEffect(() => {
+    if (testing) return () => voice.testMicrophone();
+  }, [testing, voice]);
+
+  // When disconnected there are no session hotkeys. Listen in this window
+  // only so the same hold actions can be tried before joining a server.
+  useEffect(() => {
+    if (!testing || connected) return;
+    let held = false;
+    let muted = false;
+    const update = () => gate.current?.configure(loadVoicePrefs(), held, !muted);
+    const hotkeys = new TestKeys((action, down) => {
+      if (action === "ptt") held = down;
+      if (action === "push_mute") muted = down;
+      update();
+    });
+    void hotkeys.bind(prefs.hotkeys.filter(({ action }) => action === "ptt" || action === "push_mute"), false);
+    const stop = onVoicePrefs(update);
+    return () => {
+      stop();
+      hotkeys.stop();
+    };
+  }, [testing, connected, keys]);
 
   return { testing, setTesting, level, open, error };
 }
@@ -145,9 +141,9 @@ const TRANSMIT_MODES: { id: TransmitMode; label: string; hint: string }[] = [
 ];
 
 /** The microphone, when it transmits, a test, and the speakers. */
-export function VoiceAudio({ prefs, change, onHotkeys }: VoicePrefsProps & { onHotkeys: () => void }) {
+export function VoiceAudio({ prefs, change, onHotkeys, voice }: VoicePrefsProps & { voice: VoiceClient; onHotkeys: () => void }) {
   const devices = useDevices();
-  const test = useMicTest(prefs);
+  const test = useMicTest(prefs, voice);
   const talkKey = prefs.hotkeys.find((hotkey) => hotkey.action === "ptt" && hotkey.keys);
   return (
     <>
@@ -203,6 +199,13 @@ export function VoiceAudio({ prefs, change, onHotkeys }: VoicePrefsProps & { onH
           </div>
         )}
 
+        {prefs.transmit === "voice" && (
+          <div class="field">
+            <label for="voice-activation-release">Voice activation release delay: {prefs.voiceReleaseMs} ms</label>
+            <input id="voice-activation-release" type="range" min={50} max={500} step={1} value={prefs.voiceReleaseMs} onInput={(event) => change({ voiceReleaseMs: Number(event.currentTarget.value) })} />
+          </div>
+        )}
+
         {prefs.transmit === "ptt" && (
           <>
             <div class="vsettings__row">
@@ -222,7 +225,7 @@ export function VoiceAudio({ prefs, change, onHotkeys }: VoicePrefsProps & { onH
         <legend>Test</legend>
         <div class="vsettings__row">
           <span class="vsettings__lamp" data-on={test.open}>
-            {test.testing ? (test.open ? "Transmitting: you should hear yourself" : "Not transmitting") : "Hear yourself as the channel would. Use headphones, or it will echo."}
+            {test.testing ? (test.open ? "Transmitting: you should hear yourself" : "Not transmitting") : "The test pauses your microphone in the channel. Use headphones to avoid echo."}
           </span>
           <button type="button" class={`button button--sm${test.testing ? "" : " button--primary"}`} aria-pressed={test.testing} onClick={() => test.setTesting(!test.testing)}>
             {test.testing ? "Stop test" : "Begin test"}
@@ -235,6 +238,9 @@ export function VoiceAudio({ prefs, change, onHotkeys }: VoicePrefsProps & { onH
         <legend>Processing</legend>
         <Switch checked={prefs.noiseSuppression} label="Remove background noise" hint="Uses RNNoise to filter out keyboards, fans and other background noise." onChange={(noiseSuppression) => change({ noiseSuppression })} />
         <Switch checked={prefs.echoCancellation} label="Echo cancellation" hint="Stops your speakers feeding back into your microphone." onChange={(echoCancellation) => change({ echoCancellation })} />
+        {prefs.transmit === "voice" && (
+          <Switch checked={prefs.autoSensitivity} label="Automatic sensitivity" hint="Raise the activation level above steady background noise. The slider sets the lowest level." onChange={(autoSensitivity) => change({ autoSensitivity })} />
+        )}
         <Switch checked={prefs.autoGainControl} label="Automatic gain" hint="Evens out your volume as you move closer to or further from the microphone." onChange={(autoGainControl) => change({ autoGainControl })} />
       </fieldset>
 

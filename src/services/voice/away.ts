@@ -58,9 +58,8 @@ export class Away {
   }
 
   /** People talking in the channel: this person talking is activity the server cannot see for itself. */
-  speaking(ids: number[]): void {
-    const me = this.host.store.state.me?.id;
-    if (me === undefined || !ids.includes(me) || Date.now() - this.lastActivity <= ACTIVITY_EVERY_MS) return;
+  speaking(): void {
+    if (!this.host.store.state.localSpeaking || Date.now() - this.lastActivity <= ACTIVITY_EVERY_MS) return;
     this.lastActivity = Date.now();
     this.host.request("activity").catch(() => undefined);
   }
@@ -69,6 +68,7 @@ export class Away {
     const state = this.host.store.state;
     if (state.phase !== "connected") return;
     const prefs = loadVoicePrefs();
+    this.speaking();
     const idle = Math.min((await systemIdleMs()) ?? Infinity, Date.now() - this.lastInput, Date.now() - this.lastActivity);
     const now = this.host.store.state;
     if (!now.away && prefs.autoAwayMinutes > 0 && idle >= prefs.autoAwayMinutes * 60_000) this.set(true, prefs.awayMessage, true);

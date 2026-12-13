@@ -10,7 +10,7 @@ use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::error::TrySendError;
 use wasapi::{AudioClient, Direction, SampleType, StreamMode, WaveFormat};
 
-use super::socket::{audio_message, sound_ended_message};
+use super::feed::{audio_message, sound_ended_message};
 
 const RATE: u32 = 48_000;
 const CHANNELS: u8 = 2;
@@ -84,7 +84,7 @@ fn open(process: u32, include_tree: bool) -> Result<Client, wasapi::WasapiError>
     Ok(Client(client, capture, event))
 }
 
-/// Sends 10 ms chunks until stopped. A chunk the socket has no room for is
+/// Sends 10 ms chunks until stopped. A chunk the encoder queue has no room for is
 /// dropped, as late sound is no use.
 fn run(client: &mut Client, stop: &AtomicBool, sound: &Sender<Vec<u8>>) -> Result<(), wasapi::WasapiError> {
     let mut pending: Vec<u8> = Vec::with_capacity(CHUNK * 4);

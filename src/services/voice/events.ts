@@ -38,7 +38,7 @@ export interface EventHost {
   /** Fetches the known members again from the start, when the server says too much changed to send one by one. */
   refreshKnown(): void;
   /** Joins a channel's media with a token the server gave. */
-  startMedia(channelId: string, token: string): Promise<void>;
+  startMedia(channelId: string): Promise<void>;
 }
 
 export const list = <T,>(value: unknown): T[] | null => (Array.isArray(value) ? (value as T[]) : null);
@@ -56,11 +56,6 @@ export function applyEvent(host: EventHost, frame: Frame): void {
       // Threads are not in the list; their text stays while they do.
       const known = new Set([...channels.map((channel) => channel.id), ...Object.keys(state.threads)]);
       const keep = <T,>(record: Record<string, T>) => Object.fromEntries(Object.entries(record).filter(([id]) => known.has(id)));
-      // A change to the voice quality of the channel the person is in applies at once.
-      const mine = state.channelId;
-      const before = state.channels.find((channel) => channel.id === mine)?.bitrate;
-      const after = channels.find((channel) => channel.id === mine)?.bitrate;
-      if (after !== undefined && after !== before) void media.setBitrate(after).catch(() => undefined);
       store.set({ channels, text: keep(state.text), unread: keep(state.unread), overrides: keep(state.overrides) });
       break;
     }
@@ -120,7 +115,6 @@ export function applyEvent(host: EventHost, frame: Frame): void {
       const channelId = typeof frame.channelId === "string" ? frame.channelId : null;
       log.add("moves", "devices", "Voice moved to your other device");
       store.set({ channelId: null, voiceElsewhere: channelId, speaking: [], shares: [], share: null });
-      keys.forgetVoice();
       void media.leave();
       break;
     }
@@ -166,7 +160,6 @@ export function applyEvent(host: EventHost, frame: Frame): void {
       // A person with several devices is listed once, in the channel of the
       // device in voice. That may be another device, so presence only ever
       // takes this one out of voice; joining, moves and voice.elsewhere put it in.
-      if (!mine?.channelId) keys.forgetVoice();
       const elsewhere = state.voiceElsewhere && mine?.channelId && mine.channelId !== state.channelId ? mine.channelId : null;
       // Whoever just disconnected was last seen now; the server sends no `member.known` for that.
       const knownMembers = state.knownMembers && withLeavers(state.knownMembers, state.members, members, Date.now());
@@ -177,7 +170,6 @@ export function applyEvent(host: EventHost, frame: Frame): void {
       const me = frame.me as Me;
       if (me.serverMuted && !state.me?.serverMuted) playSound("server_muted");
       store.set({ me });
-      void media.setMayTalk(!me.serverMuted).catch(() => undefined);
       break;
     }
     case "poke":
@@ -199,7 +191,7 @@ export function applyEvent(host: EventHost, frame: Frame): void {
       if (typeof frame.threadId === "string") host.threads.deleted(frame.threadId);
       break;
     case "message.updated":
-      host.text.updated(frame.message as TextMessage);
+      host.text.updated(frame.message as TextMessage, frame.edited === true);
       break;
     case "devices":
       void keys.setDevices(frame.devices).then(() => {
@@ -224,10 +216,9 @@ export function applyEvent(host: EventHost, frame: Frame): void {
       if (reason) host.notice(channelId ? "You were moved" : "You were removed from the channel", reason);
       log.add("moves", "swap_horiz", channelId ? `You were moved to ${log.channelName(channelId)}${reason ? `: ${reason}` : ""}` : `You were removed from the channel${reason ? `: ${reason}` : ""}`);
       playSound("moved");
-      if (channelId && typeof frame.token === "string") void host.startMedia(channelId, frame.token).catch(() => undefined);
+      if (channelId) void host.startMedia(channelId).catch(() => undefined);
       else {
         store.set({ channelId: null });
-        keys.forgetVoice();
         void media.leave();
       }
       break;
@@ -238,7 +229,6 @@ export function applyEvent(host: EventHost, frame: Frame): void {
       store.set({ service });
       if (service !== "running") {
         store.set({ channelId: null });
-        keys.forgetVoice();
         void media.leave();
         if (was === "running") log.add("status", "volume_off", "The server's voice service stopped. Text chat still works.");
       }

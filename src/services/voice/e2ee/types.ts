@@ -18,7 +18,7 @@ export interface DeviceBundle {
   sig: string;
 }
 
-/** Private keys of this device. Never leaves the computer except encrypted in IndexedDB. */
+/** Only browser previews and legacy migration use raw device keys. */
 export interface DeviceSecrets {
   x25519: Bytes;
   /** ML-KEM-768 decapsulation key (2400 bytes). */
@@ -27,10 +27,10 @@ export interface DeviceSecrets {
   ed25519: Bytes;
 }
 
-export interface Device {
-  bundle: DeviceBundle;
-  secrets: DeviceSecrets;
-}
+export type Device = { bundle: DeviceBundle } & (
+  | { secrets: DeviceSecrets; credential?: never }
+  | { credential: string; secrets?: never }
+);
 
 export interface WrapContext {
   /** `poke` wraps only ever seal a poke's note (poke.ts); commits stay text or voice. */
@@ -62,6 +62,9 @@ export interface Commit {
 }
 
 export interface Sealed {
+  v?: 2;
+  generation?: string;
+  mls?: string;
   epoch: number;
   device: string;
   iv: string;

@@ -55,9 +55,21 @@ export function showWindow(): void {
   if (isTauri()) void invoke("show_window").catch(() => undefined);
 }
 
+export type TrayVoice = "off" | "silent" | "speaking" | "muted" | "deafened";
+
+// Keep transitions in order even when a previous native update is pending.
+let pending = Promise.resolve();
+function updateTray(command: string, args: Record<string, unknown>): void {
+  if (isTauri()) pending = pending.then(() => invoke<void>(command, args)).catch(() => undefined);
+}
+
+export function setVoiceActivity(voice: TrayVoice): void {
+  updateTray("set_voice_activity", { voice });
+}
+
 /** Sets the unread dot on the tray icon and the count on the taskbar button. */
 export function setUnreadBadge(count: number): void {
-  if (isTauri()) void invoke("set_unread", { count }).catch(() => undefined);
+  updateTray("set_unread", { count });
 }
 
 /** Whether the app opens, in the tray, when the user signs in to the computer. */

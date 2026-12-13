@@ -3,9 +3,9 @@
 // storm, no errors), reconnecting runs on its backoff, and the connection
 // comes back by itself once the server is up again. The server runs in its
 // own process group here so a test can stop it, kill it outright with its
-// LiveKit, and start it again on the same ports and data.
+// the native relay, and start it again on the same ports and data.
 // Skipped when ../invid-voice-server (or INVID_VOICE_SERVER_DIR) with its
-// livekit-server binary is not there.
+// invid-relay binary is not there.
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
@@ -44,21 +44,20 @@ function voicePass(serverId: string, user: User): string {
 let daemon: ChildProcess | undefined;
 let dataDir = "";
 let keysFile = "";
-let livekitPort = 0;
 let address = "";
 let panel = "";
 let setupCode = "";
 
 /** Starts the server (again) on the ports and data already set up. */
 async function startServer(): Promise<void> {
-  const started = spawn(process.execPath, ["src/main.ts", "--data", dataDir, "--keys", keysFile, "--livekit-port", String(livekitPort)], { cwd: serverDir, detached: true });
+  const started = spawn(process.execPath, ["src/main.ts", "--data", dataDir, "--keys", keysFile], { cwd: serverDir, detached: true });
   daemon = started;
   let output = "";
   await new Promise<void>((done, fail) => {
     const timer = setTimeout(() => fail(new Error(`The voice server did not start:\n${output}`)), 30_000);
     const read = (chunk: Buffer) => {
       output += chunk;
-      if (output.includes("Voice service running")) {
+      if (output.includes("Apps connect on port")) {
         clearTimeout(timer);
         done();
       }
@@ -69,20 +68,20 @@ async function startServer(): Promise<void> {
   });
 }
 
-/** Stops the server: SIGTERM lets it say it is closing; SIGKILL takes it and its LiveKit down at once, as a crash would. */
+/** Stops the server: SIGTERM lets it say it is closing; SIGKILL takes it and its native relay down at once, as a crash would. */
 async function stopServer(signal: "SIGTERM" | "SIGKILL"): Promise<void> {
   const running = daemon;
   daemon = undefined;
   if (!running || running.exitCode !== null) return;
   running.removeAllListeners("exit");
   const gone = new Promise((done) => running.once("exit", done));
-  // The whole group, so a killed server leaves no LiveKit holding its ports.
+  // The whole group, so a killed server leaves no native relay holding its ports.
   process.kill(-running.pid!, signal);
   await gone;
   if (signal === "SIGKILL") await new Promise((done) => setTimeout(done, 500));
 }
 
-test.skip(!voiceServerAvailable, `No voice server with livekit-server at ${serverDir}`);
+test.skip(!voiceServerAvailable, `No voice server with invid-relay at ${serverDir}`);
 test.describe.configure({ mode: "serial" });
 test.use({
   viewport: { width: 1280, height: 800 },
@@ -98,8 +97,7 @@ test.beforeAll(async () => {
   dataDir = mkdtempSync(join(tmpdir(), "invid-voice-outage-e2e-"));
   keysFile = join(dataDir, "keys.json");
   writeFileSync(keysFile, JSON.stringify({ keys: [{ kty: "OKP", crv: "Ed25519", x: jwk.x, kid }] }));
-  const [clientPort, panelPort, livekit, rtcTcp, rtcUdp] = await freePorts(5);
-  livekitPort = livekit;
+  const [clientPort, panelPort] = await freePorts(2);
   const cli = (...args: string[]) => {
     const run = spawnSync(process.execPath, ["src/main.ts", "--data", dataDir, ...args], { cwd: serverDir, encoding: "utf8" });
     if (run.status !== 0) throw new Error(`voice server ${args.join(" ")}: ${run.stderr || run.stdout}`);
@@ -107,8 +105,6 @@ test.beforeAll(async () => {
   };
   cli("set", "clientPort", String(clientPort));
   cli("set", "panelPort", String(panelPort));
-  cli("set", "rtcTcpPort", String(rtcTcp));
-  cli("set", "rtcUdpPort", String(rtcUdp));
   cli("set", "publicIp", "127.0.0.1");
   cli("set", "serverName", SERVER);
   address = `127.0.0.1:${clientPort}`;

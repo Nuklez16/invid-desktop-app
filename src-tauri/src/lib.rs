@@ -2,6 +2,11 @@ mod capture;
 mod images;
 mod links;
 mod tunnel;
+mod native_session;
+mod tray_activity;
+
+use std::sync::Mutex;
+use tray_activity::{Activity, Voice};
 
 use tauri::image::Image;
 #[cfg(target_os = "linux")]
@@ -15,10 +20,6 @@ const QUIT_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 /// The tray icon's right-click menu: a small window drawn in the app's
 /// colours (tray-menu.html), where a native menu would follow the system theme.
 const TRAY_MENU: &str = "tray-menu";
-// 32x32 RGBA pixels on a transparent background, rendered from
-// src/assets/brand/logo.svg.
-const TRAY_ICON: &[u8] = include_bytes!("../icons/tray.rgba");
-const TRAY_ICON_UNREAD: &[u8] = include_bytes!("../icons/tray-unread.rgba");
 // Taskbar badges for 1 to 9 unread messages, then "9+".
 #[cfg(windows)]
 const OVERLAYS: [&[u8]; 10] = [
@@ -35,10 +36,6 @@ const OVERLAYS: [&[u8]; 10] = [
 ];
 /// Passed by the "open when I sign in" entry so the app starts in the tray.
 const HIDDEN_ARG: &str = "--hidden";
-
-fn tray_icon(unread: bool) -> Image<'static> {
-    Image::new(if unread { TRAY_ICON_UNREAD } else { TRAY_ICON }, 32, 32)
-}
 
 fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
@@ -143,24 +140,38 @@ fn open_site(path: String) -> Result<(), String> {
     links::open_in_browser(&format!("https://invid.au{path}"))
 }
 
-/// Shows the unread state the way chat apps do: a red dot on the tray icon
-/// and, on Windows, a red count badge on the taskbar button.
-#[tauri::command]
-fn set_unread(app: AppHandle, count: u32) {
+fn update_tray(app: &AppHandle, change: impl FnOnce(&mut Activity)) {
+    let state = app.state::<Mutex<Activity>>();
+    let mut current = state.lock().unwrap_or_else(|error| error.into_inner());
+    let previous = *current;
+    change(&mut current);
+    if previous == *current {
+        return;
+    }
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let _ = tray.set_icon(Some(tray_icon(count > 0)));
-        let tooltip = match count {
-            0 => "Invid Desktop".to_string(),
-            1 => "Invid Desktop — 1 unread message".to_string(),
-            many => format!("Invid Desktop — {many} unread messages"),
-        };
-        let _ = tray.set_tooltip(Some(tooltip));
+        if previous.voice != current.voice || (previous.count == 0) != (current.count == 0) {
+            let _ = tray.set_icon(Some(Image::new(current.pixels(), 32, 32)));
+        }
+        let _ = tray.set_tooltip(Some(current.tooltip()));
     }
     #[cfg(windows)]
-    if let Some(window) = app.get_webview_window("main") {
-        let overlay = (count > 0).then(|| Image::new(OVERLAYS[(count.min(10) - 1) as usize], 32, 32));
-        let _ = window.set_overlay_icon(overlay);
+    if previous.count != current.count {
+        if let Some(window) = app.get_webview_window("main") {
+            let count = current.count;
+            let overlay = (count > 0).then(|| Image::new(OVERLAYS[(count.min(10) - 1) as usize], 32, 32));
+            let _ = window.set_overlay_icon(overlay);
+        }
     }
+}
+
+#[tauri::command]
+fn set_unread(app: AppHandle, count: u32) {
+    update_tray(&app, |state| state.count = count);
+}
+
+#[tauri::command]
+fn set_voice_activity(app: AppHandle, voice: Voice) {
+    update_tray(&app, |state| state.voice = voice);
 }
 
 #[tauri::command]
@@ -247,19 +258,34 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec![HIDDEN_ARG]),
         ))
+        .manage(Mutex::new(Activity::default()))
         .manage(tunnel::Tunnels::default())
+        .manage(native_session::Monitor::default())
         .manage(capture::Capture::default())
         .invoke_handler(tauri::generate_handler![
             open_site,
             links::open_external,
             images::load_image,
             set_unread,
+            set_voice_activity,
             quit_app,
             request_quit,
             system_idle_ms,
             tray_menu,
             voice_tunnel_open,
             voice_tunnel_close,
+            native_session::voice_native_open,
+            native_session::voice_identity,
+            native_session::voice_native_send,
+            native_session::voice_native_text,
+            #[cfg(windows)]
+            native_session::voice_native_devices,
+            #[cfg(windows)]
+            native_session::voice_monitor_start,
+            #[cfg(windows)]
+            native_session::voice_monitor,
+            #[cfg(windows)]
+            native_session::voice_native_surface,
             show_window,
             capture::capture_sources,
             capture::capture_start,
@@ -267,7 +293,7 @@ pub fn run() {
         ])
         .setup(|app| {
             let tray = TrayIconBuilder::with_id(TRAY_ID)
-                .icon(tray_icon(false))
+                .icon(Image::new(Activity::default().pixels(), 32, 32))
                 .tooltip("Invid Desktop")
                 .on_tray_icon_event(|tray, event| match event {
                     TrayIconEvent::Click {

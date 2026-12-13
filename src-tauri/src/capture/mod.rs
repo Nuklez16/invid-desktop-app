@@ -4,9 +4,7 @@
 //! a window's sound, so on Windows the app lists the sources itself
 //! (`capture_sources`) and captures the one picked (`capture_start`): video
 //! through Windows Graphics Capture, sound through WASAPI process loopback.
-//! Frames reach the page over a loopback WebSocket (socket.rs) that only the
-//! page can open. Elsewhere the commands fail and the page falls back to
-//! getDisplayMedia.
+//! Frames stay in native bounded queues until encrypted for the current group.
 
 #[cfg(windows)]
 mod audio;
@@ -15,7 +13,7 @@ mod convert;
 #[cfg(windows)]
 mod session;
 #[cfg(any(windows, test))]
-mod socket;
+mod feed;
 #[cfg(windows)]
 mod sources;
 #[cfg(windows)]
@@ -75,12 +73,13 @@ pub async fn capture_start(
     height: u32,
     fps: u32,
     audio: bool,
+    native: session::Native,
 ) -> Result<session::Started, String> {
     main_only(&window)?;
     if !(16..=7680).contains(&width) || !(16..=4320).contains(&height) || !(1..=60).contains(&fps) {
         return Err("Those screen share settings are not valid.".into());
     }
-    session::start(app, source, (width, height), fps, audio).await
+    session::start(app, source, (width, height), fps, audio, native).await
 }
 
 #[cfg(not(windows))]

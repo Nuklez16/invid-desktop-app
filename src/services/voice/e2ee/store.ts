@@ -2,6 +2,7 @@
 // sealed with AES-256-GCM under a non-extractable CryptoKey kept in the same database, so raw keys
 // never sit in storage as plain bytes. The slot name is the AAD, so records cannot be swapped.
 import { b64, fromUtf8, unb64, utf8 } from './codec.ts';
+import { nativeKeys, protectedDevice } from './nativeDevice.ts';
 import { createDevice, sameDeviceKeys, verifyBundle } from './device.ts';
 import { aesDecrypt, aesEncrypt, randomBytes } from './primitives.ts';
 import type { Bytes, Device, DeviceBundle, Scope } from './types.ts';
@@ -131,7 +132,7 @@ interface StoredDevice {
 export interface PinResult {
   /** Devices pinned by this call (first sight of the person, or a new device of someone pinned). */
   added: DeviceBundle[];
-  /** Already pinned deviceIds whose keys changed; the new keys are now pinned. */
+  /** Already pinned deviceIds whose keys changed; the old pins stay intact until verification. */
   replaced: DeviceBundle[];
   /** True when someone who was already pinned gained a device or changed one: tell the user. */
   changed: boolean;
@@ -162,7 +163,13 @@ export class E2eeStore {
 
   private async write(store: StoreName, key: string, value: unknown): Promise<void> {
     const iv = randomBytes(12);
-    const ct = await aesEncrypt(await this.key(), iv, utf8(JSON.stringify(value)), utf8(store + '\0' + key));
+    const plain = utf8(JSON.stringify(value));
+    let ct: Bytes;
+    try {
+      ct = await aesEncrypt(await this.key(), iv, plain, utf8(store + '\0' + key));
+    } finally {
+      plain.fill(0);
+    }
     await this.backend.put(store, key, { iv, ct } satisfies SealedValue);
   }
 
@@ -170,12 +177,25 @@ export class E2eeStore {
     const v = (await this.backend.get(store, key)) as SealedValue | undefined;
     if (!v) return null;
     const plain = await aesDecrypt(await this.key(), v.iv, v.ct, utf8(store + '\0' + key));
-    return JSON.parse(fromUtf8(plain)) as T;
+    try {
+      return JSON.parse(fromUtf8(plain)) as T;
+    } finally {
+      plain.fill(0);
+    }
   }
 
   async loadDevice(server: string): Promise<Device | null> {
-    const d = await this.read<StoredDevice>('devices', server);
+    const d = await this.read<StoredDevice | {bundle: DeviceBundle; credential: string}>('devices', server);
     if (!d) return null;
+    if ('credential' in d) {
+      if (!nativeKeys || !verifyBundle(d.bundle)) throw new Error('Protected identity unavailable.');
+      return d;
+    }
+    if (nativeKeys) {
+      const device = await protectedDevice(d.bundle.userId, d);
+      await this.saveDevice(server, device);
+      return device;
+    }
     return {
       bundle: d.bundle,
       secrets: { x25519: unb64(d.secrets.x25519, 32), mlkem: unb64(d.secrets.mlkem, 2400), ed25519: unb64(d.secrets.ed25519, 32) },
@@ -183,6 +203,7 @@ export class E2eeStore {
   }
 
   async saveDevice(server: string, device: Device): Promise<void> {
+    if (!device.secrets) return this.write('devices', server, device);
     const { x25519, mlkem, ed25519 } = device.secrets;
     await this.write('devices', server, {
       bundle: device.bundle,
@@ -200,6 +221,8 @@ export class E2eeStore {
     const account = accountKeyOf(server, userId);
     const existing = await this.loadDevice(account);
     if (existing && existing.bundle.userId === userId) return existing;
+    // A damaged record from an older version must not block every connect:
+    // without it, this computer starts a new device.
     const legacy = await this.loadDevice(server).catch(() => null);
     if (legacy && legacy.bundle.userId === userId) {
       await this.saveDevice(account, legacy);
@@ -207,7 +230,7 @@ export class E2eeStore {
       await this.backend.delete('devices', server);
       return legacy;
     }
-    const device = createDevice(userId);
+    const device = nativeKeys ? await protectedDevice(userId) : createDevice(userId);
     await this.saveDevice(account, device);
     return device;
   }
@@ -240,6 +263,19 @@ export class E2eeStore {
     const prefix = `${server}\0${scope}\0${channelId}\0`;
     const keys = await this.backend.keys('epochs', prefix);
     return keys.map((k) => Number(k.slice(prefix.length))).filter(Number.isSafeInteger).sort((a, b) => a - b);
+  }
+
+  async verifications(account: string): Promise<Record<string, string>> {
+    return (await this.read<Record<string, string>>('pins', account + '\0verified')) ?? {};
+  }
+
+  verifyCode(account: string, user: number, code: string): Promise<void> {
+    const run = this.pinQueue.then(async () => {
+      const codes = await this.verifications(account);
+      await this.write('pins', account + '\0verified', { ...codes, [user]: code });
+    });
+    this.pinQueue = run.catch(() => undefined);
+    return run;
   }
 
   async pinned(server: string, userId: number): Promise<DeviceBundle[]> {
@@ -279,13 +315,11 @@ export class E2eeStore {
           result.added.push(b);
           touched = true;
         } else if (!sameDeviceKeys(pins[i], b)) {
-          pins[i] = b;
           result.replaced.push(b);
-          touched = true;
         }
       }
-      if (!touched) continue;
-      await this.write('pins', `${server}\0${userId}`, pins);
+      if (!touched && !result.replaced.some(b => b.userId === userId)) continue;
+      if (touched) await this.write('pins', `${server}\0${userId}`, pins);
       if (!firstSight) {
         result.changed = true;
         result.changedUsers.push(userId);

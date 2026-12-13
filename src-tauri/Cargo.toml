@@ -1,6 +1,6 @@
 [package]
 name = "invid-desktop-app"
-version = "0.5.1"
+version = "0.6.0"
 description = "Desktop client for Invid.au"
 edition = "2024"
 
@@ -17,6 +17,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+invid-engine = { path = "engine" }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-autostart = "2"
 tauri-plugin-global-shortcut = "2"
@@ -34,22 +35,19 @@ tauri-plugin-single-instance = "2"
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 base64 = "0.22"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false }
 webpki-roots = "1"
 
 [target.'cfg(windows)'.dependencies]
-# Tauri generate_context! serialises Windows plugin configuration.
-serde_json = "1"
 tauri-plugin-updater = "2"
 # Screen sharing (src/capture): Windows Graphics Capture for the picture,
 # WASAPI process loopback for the sound, scaling and BGRA to I420 for the
 # frames, GDI and JPEG for the picker's thumbnails. All pure Rust on the
-# same `windows` crate as Tauri. httparse reads the frame socket's WebSocket
-# handshake (src/capture/socket.rs).
+# same `windows` crate as Tauri.
 fast_image_resize = "6"
-httparse = "1"
 jpeg-encoder = "0.7"
 wasapi = "0.28"
 windows = { version = "0.62", features = [
@@ -65,9 +63,8 @@ windows-capture = "2"
 yuv = "0.8"
 
 [dev-dependencies]
-# The frame conversion and socket in src/capture are tested everywhere.
+# The frame conversions in src/capture are tested everywhere.
 fast_image_resize = "6"
-httparse = "1"
 yuv = "0.8"
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

@@ -1,11 +1,11 @@
-// What a voice server sends and accepts: protocol version 1, documented in
+// What a voice server sends and accepts: protocol version 2, documented in
 // docs/protocol.md of the invid-voice-server repository.
 
 import type { MessageMentions, Sealed, SealedAttachment } from "./e2ee";
 
 export type { MessageMentions, Sealed, SealedAttachment };
 
-export const PROTOCOL = 1;
+export const PROTOCOL = 2;
 export const DEFAULT_PORT = 9987;
 
 export interface ServerInfo {
