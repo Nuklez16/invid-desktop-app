@@ -33,7 +33,7 @@ The import function still needs integration with the production GPUI startup pat
 
 ## Open acceptance gates
 
-See the [parity matrix](README.md) and [voice harness issue](https://github.com/Nuklez16/invid-desktop-app/issues/64). Passing engine tests does not resolve missing Tauri IPC in browser-only voice tests. Require signed 0.7.0 → 1.0.0 → 1.1.0 installations on Windows, Ubuntu and Fedora KDE, including interruption, rollback, package ownership and proof that skipping 1.0.0 fails safely. Windows packaging, hardware audio and video tests, native GPUI parity and performance acceptance remain outstanding.
+See the [parity matrix](README.md) and [voice harness issue](https://github.com/Nuklez16/invid-desktop-app/issues/64). The browser suite now connects to the engine over a test adapter. Remaining browser failures and installed Tauri behaviour require separate validation. Require signed 0.7.0 → 1.0.0 → 1.1.0 installations on Windows, Ubuntu and Fedora KDE, including interruption, rollback, package ownership and proof that skipping 1.0.0 fails safely. Windows 10 and 11 installation, hardware audio and video tests, native GPUI parity and performance acceptance remain outstanding.
 
 ## Development evidence on 15 December 2026
 
@@ -44,3 +44,17 @@ Desktop develop a32089d. Node 24.22.1 and Rust on Debian 13.7 x64. Built the loc
 - 16 engine library and communications tests passed. Twelve more integration tests passed against each of Voice Server 0.5.4 and 1.0.0 on isolated loopback. They cover encrypted voice, text, roster changes, revocation, kick and mute. The separate timing experiment was excluded from these counts.
 - The extracted DEB passed display and emoji, virtual microphone and output, keyring signing, H.264 tile and click-through, and screen sharing with application sound. The AppImage passed the display and emoji test. These were smoke checks on an isolated user profile. No system package was installed.
 - Headless Sway needed GLES2 on a render node. Pixman provided no capture format. Starting the session manager before PipeWire was listening also produced an empty capture. After waiting for the socket, the portal supplied 92 frames at 1280 by 720, all 92 encoded, including two keyframes. This validates the bridge path on that fixture only.
+
+## Signed candidate and encrypted session checks
+
+The [Windows build](https://github.com/Nuklez16/invid-desktop-app/actions/runs/49337577992) at a5ec4a1 passed on Windows Server 2025, including ZIP extraction, installing the pinned 0.7.0 NSIS release, upgrading to 1.0.0 and reinstalling. The [Linux build](https://github.com/Nuklez16/invid-desktop-app/actions/runs/49337585167) produced AppImage, DEB and RPM packages and passed Fedora smoke tests. The downloaded checksums and update signatures verified locally for all four installer formats. These packages predate the thread fix in 05bcf70. Do not promote them. The checks used the installer directly and did not exercise a running 0.7.0 client's updater.
+
+### Browser voice checks on Linux x64
+
+Install Node dependencies, Playwright Chromium, a D-Bus session launcher, gnome-keyring, bzip2, curl and the engine build dependencies. Build the app and setup frontend. Run `scripts/test-voice-preview.sh` from the desktop checkout with `INVID_VOICE_SERVER_DIR` set to the server checkout with a built relay or the extracted package's app directory. Use a trusted checkout on a disposable host with ports 4173 and 4174 free. The suite needs a network interface that Chromium considers online. A private network namespace with loopback and a dummy interface at 192.0.2.1/32 works without external routes after provisioning dependencies and the pinned Cisco codec.
+
+Each page runs the testing-only Rust example over standard input and output. The adapter pins the test server certificate for QUIC, uses a temporary Secret Service, sends synthetic microphone blocks and routes synthetic video through the native encoder, encrypted relay and decoder. The Windows picker UI uses simulated sources in Chromium. Website requests are mocked. Browser HTTPS uses the local self-signed fixture. This does not validate the Tauri tunnel, actual device capture, Windows picker, compositor or hardware acceleration.
+
+To exercise a populated upgrade, set `INVID_LEGACY_PACKAGE` to the root of a verified extracted 0.5.4 Debian package and `INVID_VOICE_SERVER_DIR` to the verified extracted 1.0.0 package's app directory. Run `scripts/test-voice-preview.sh -g 'a returning device'`. On Debian 13 the two packaged runtimes shared the same disposable data directory across a clean stop and start. After closing both pages and reopening only the recipient, the recipient decrypted the previous message and decoded the picture. The server ID, both public device bundles and certificate digest matched. This complements the signed installer and rollback rehearsal in the server repository.
+
+With the rebuilt server package, 12 engine integration tests passed in isolation. The separate timing experiment was excluded. During concurrent browser and packaging work one rotation test recorded gaps of 254 and 218 ms against the debug limit of 250 ms. The isolated rerun passed. Repeat with controlled load before release. The thread count regression passed with two clients after the fix. All 221 frontend unit tests passed.

@@ -1,3 +1,4 @@
+import { attachEngine } from "./previewEngine";
 // What happens to the app when its voice server goes away and comes back,
 // on a real voice server: the window keeps responding (no stalls, no retry
 // storm, no errors), reconnecting runs on its backoff, and the connection
@@ -7,6 +8,7 @@
 // Skipped when ../invid-voice-server (or INVID_VOICE_SERVER_DIR) with its
 // invid-relay binary is not there.
 
+import { createSocket } from "node:dgram";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -136,11 +138,12 @@ interface Watch {
 }
 
 /** The app signed in as `user`, on a mocked Invid.au, counting what it does. */
-async function openApp(browser: Browser, user: User, into?: BrowserContext): Promise<{ page: Page; watch: Watch }> {
+async function openApp(browser: Browser, user: User, into?: BrowserContext, target = address): Promise<{ page: Page; watch: Watch }> {
   const context = into ?? await browser.newContext();
   if (!into) opened.push(context);
   const page = await context.newPage();
   const watch: Watch = { requests: 0, sockets: 0, errors: [] };
+  await attachEngine(page, Number(target.split(":")[1]), join(dataDir, "tls", "self-signed.crt"), () => watch.sockets++);
   page.on("request", () => void (watch.requests += 1));
   page.on("websocket", () => void (watch.sockets += 1));
   page.on("pageerror", (error) => void watch.errors.push(`page error: ${error.message}`));
@@ -244,7 +247,7 @@ const since = (watch: Watch, before: Watch) => ({
 });
 
 /**
- * A TCP relay in front of the server's client port. `drop()` stands in for
+ * A TCP and QUIC relay in front of the server's client port. `drop()` stands in for
  * the network going: connections stay open but nothing gets through either
  * way, and new ones are taken but never reach the server, which is what the
  * app's loopback tunnel shows the page when the server stops answering.
@@ -271,11 +274,27 @@ async function relay(target: string) {
   });
   const [listen] = await freePorts(1);
   await new Promise<void>((done) => server.listen(listen, "127.0.0.1", done));
+  const udp = createSocket("udp4");
+  let client: number | undefined;
+  udp.on("message", (bytes, from) => {
+    if (dropped || from.address !== "127.0.0.1") return;
+    if (from.port === port) {
+      if (client !== undefined) udp.send(bytes, client, "127.0.0.1");
+    } else {
+      client = from.port;
+      udp.send(bytes, port, host);
+    }
+  });
+  await new Promise<void>((done, fail) => {
+    udp.once("error", fail);
+    udp.bind(listen, "127.0.0.1", done);
+  });
   return {
     address: `127.0.0.1:${listen}`,
     drop: () => void (dropped = true),
     close: () => {
       for (const socket of sockets) socket.destroy();
+      udp.close();
       server.close();
     },
   };
@@ -284,7 +303,7 @@ async function relay(target: string) {
 test("a connection that goes silent is noticed and reconnecting starts, without a stall", async ({ browser }) => {
   test.setTimeout(120_000);
   const through = await relay(address);
-  const { page, watch } = await openApp(browser, newUser("ana"));
+  const { page, watch } = await openApp(browser, newUser("ana"), undefined, through.address);
   await page.getByRole("button", { name: "Voice", exact: true }).click();
   await page.getByRole("button", { name: "Connect to a server", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Connect to a voice server" });

@@ -1,3 +1,4 @@
+import { attachEngine, dropConnection } from "./previewEngine";
 // Connection edge cases from the services sweep, on a real voice server set
 // up as in voice.spec.ts: cancelling a slow connect, and a dropped connection
 // that comes back still muted and with the text sent while it was gone.
@@ -101,24 +102,16 @@ test.afterAll(async () => {
   if (dataDir) rmSync(dataDir, { recursive: true, force: true });
 });
 
-/** The app signed in as `user`, on a mocked Invid.au. Its WebSockets are kept on `window.sockets` so a test can drop one. */
+/** The app signed in as `user`, on a mocked Invid.au. */
 async function openApp(browser: Browser, user: typeof ana): Promise<Page> {
   const context = await browser.newContext();
   const page = await context.newPage();
+  await attachEngine(page, Number(address.split(":")[1]), join(dataDir, "tls", "self-signed.crt"));
   await page.addInitScript((account) => {
     localStorage.setItem("invid.session", JSON.stringify({ refreshToken: "refresh", user: account }));
     if (!localStorage.getItem("invid.voice.prefs")) {
       localStorage.setItem("invid.voice.prefs", JSON.stringify({ noiseSuppression: false, autoGainControl: false }));
     }
-    const Native = window.WebSocket;
-    const sockets: WebSocket[] = [];
-    (window as unknown as { sockets: WebSocket[] }).sockets = sockets;
-    window.WebSocket = class extends Native {
-      constructor(url: string | URL, protocols?: string | string[]) {
-        super(url, protocols);
-        sockets.push(this);
-      }
-    } as typeof WebSocket;
   }, user);
   await page.route("**/uploads/avatars/**", (route) => route.fulfill({ status: 404 }));
   await page.route("**/mobile/**", async (route) => {
@@ -207,9 +200,7 @@ test("a dropped connection comes back still muted, with the text sent while it w
 
   // Ana's connection drops, and the server can't be reached for a while.
   await anaPage.route("**/api/info", (route) => route.abort());
-  await anaPage.evaluate(() => {
-    for (const socket of (window as unknown as { sockets: WebSocket[] }).sockets) if (socket.url.includes("/api/ws")) socket.close();
-  });
+  dropConnection(anaPage);
   const pane = anaPage.getByRole("region", { name: "Server disconnected" });
   await expect(pane).toBeVisible();
   await expect(pane.getByRole("status")).toHaveText(/Awaiting connect retry \d+ of 15|Reconnecting… attempt \d+ of 15/);

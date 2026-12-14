@@ -54,3 +54,7 @@ sha2 = "0.11"
 [workspace]
 members = ["devices"]
 default-members = ["."]
+
+[[example]]
+name = "preview"
+required-features = ["testing"]

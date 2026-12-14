@@ -8,6 +8,7 @@
 // tunnel and its certificate prompt are not covered here (see
 // src-tauri/src/tunnel.rs and its tests).
 
+import { attachEngine } from "./previewEngine";
 import { readdirSync, readFileSync } from "node:fs";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
@@ -133,6 +134,7 @@ async function openApp(browser: Browser, user: typeof ana): Promise<Page> {
   }
   for (const open of context.pages()) await open.close();
   const page = await context.newPage();
+  await attachEngine(page, Number(address.split(":")[1]), join(dataDir, "tls", "self-signed.crt"));
   await page.addInitScript((account) => {
     // Settings and saved servers start afresh in each test; the device's keys stay.
     if (!sessionStorage.getItem("e2e.started")) {

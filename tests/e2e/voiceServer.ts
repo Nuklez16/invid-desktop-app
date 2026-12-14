@@ -1,3 +1,4 @@
+import { attachEngine } from "./previewEngine";
 // Shared scaffolding for specs that run the app against a real voice server
 // (the invid-voice-server checkout beside this one, or INVID_VOICE_SERVER_DIR,
 // with its invid-relay binary). Invid.au is mocked, including the voice
@@ -90,12 +91,15 @@ export interface VoiceServer {
   readonly unreadSummaryCalls: number;
   /** Runs the server's command line on its data folder (only safe for commands that work while it runs). */
   cli(...args: string[]): string;
+  restartOnCandidate(): Promise<void>;
   /** The app, signed in as `user` through a remembered session, on a mocked Invid.au. */
   openApp(browser: Browser, user: TestUser, options?: OpenAppOptions): Promise<Page>;
 }
 
 /** Starts a voice server for the spec that calls it (in beforeAll) and stops it after. */
-export function voiceServer(settings: { name?: string } = {}): VoiceServer {
+export function voiceServer(settings: { name?: string; legacyPackage?: string } = {}): VoiceServer {
+  let directory = settings.legacyPackage ? join(settings.legacyPackage, "app") : serverDir;
+  const runtime = () => settings.legacyPackage ? resolve(directory, "../node/bin/node") : process.execPath;
   let daemon: ChildProcess | undefined;
   let dataDir = "";
   let address = "";
@@ -107,7 +111,7 @@ export function voiceServer(settings: { name?: string } = {}): VoiceServer {
   const profiles = new Map<string, BrowserContext>();
 
   const cli = (...args: string[]) => {
-    const run = spawnSync(process.execPath, ["src/main.ts", "--data", dataDir, ...args], { cwd: serverDir, encoding: "utf8" });
+    const run = spawnSync(runtime(), ["src/main.ts", "--data", dataDir, ...args], { cwd: directory, encoding: "utf8" });
     if (run.status !== 0) throw new Error(`voice server ${args.join(" ")}: ${run.stderr || run.stdout}`);
     return run.stdout.trim();
   };
@@ -127,12 +131,17 @@ export function voiceServer(settings: { name?: string } = {}): VoiceServer {
     panel = `http://127.0.0.1:${panelPort}`;
     address = `127.0.0.1:${clientPort}`;
 
-    daemon = spawn(process.execPath, ["src/main.ts", "--data", dataDir, "--keys", keys], { cwd: serverDir });
+    await start();
+  });
+
+  async function start() {
+    daemon = spawn(runtime(), ["src/main.ts", "--data", dataDir, "--keys", join(dataDir, "keys.json")], { cwd: directory });
     let output = "";
     await new Promise<void>((done, fail) => {
-      const timer = setTimeout(() => fail(new Error(`The voice server did not start:\n${output}`)), 30_000);
+      const timer = setTimeout(() => fail(new Error("The voice server did not start")), 30_000);
       const read = (chunk: Buffer) => {
-        output += chunk;
+        if (output.includes("Apps connect on port")) return;
+        output = (output + chunk).slice(-8192);
         if (output.includes("Apps connect on port")) {
           clearTimeout(timer);
           done();
@@ -140,17 +149,21 @@ export function voiceServer(settings: { name?: string } = {}): VoiceServer {
       };
       daemon!.stdout!.on("data", read);
       daemon!.stderr!.on("data", read);
-      daemon!.once("exit", () => fail(new Error(`The voice server stopped:\n${output}`)));
+      daemon!.once("exit", () => fail(new Error("The voice server stopped during startup")));
     });
-  });
+  }
 
-  test.afterAll(async () => {
+  async function stop() {
     if (daemon && daemon.exitCode === null) {
       daemon.removeAllListeners("exit");
       const gone = new Promise((done) => daemon!.once("exit", done));
       daemon.kill("SIGTERM");
       await gone;
     }
+  }
+
+  test.afterAll(async () => {
+    await stop();
     if (dataDir) rmSync(dataDir, { recursive: true, force: true });
   });
 
@@ -164,6 +177,7 @@ export function voiceServer(settings: { name?: string } = {}): VoiceServer {
     }
     for (const open of context.pages()) await open.close();
     const page = await context.newPage();
+    await attachEngine(page, Number(address.split(":")[1]), join(dataDir, "tls", "self-signed.crt"));
     // An error thrown in the app fails loudly in the test output.
     page.on("pageerror", (error) => console.error(`[${key}] page error: ${error.message}\n${error.stack ?? ""}`));
     await page.addInitScript((account) => {
@@ -215,6 +229,12 @@ export function voiceServer(settings: { name?: string } = {}): VoiceServer {
     get dataDir() { return dataDir; },
     get passesIssued() { return passesIssued; },
     get unreadSummaryCalls() { return unreadSummaryCalls; },
+    async restartOnCandidate() {
+      if (!settings.legacyPackage || directory === serverDir) throw Error("Expected a legacy server");
+      await stop();
+      directory = serverDir;
+      await start();
+    },
     cli,
     openApp,
   };

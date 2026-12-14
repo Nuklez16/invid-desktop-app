@@ -1,3 +1,4 @@
+import { routeRecord } from "./previewEngine";
 // The polish round on top of the Modes design, against a real voice server
 // (see voiceServer.ts): the typing line, reply lines with a picture or file,
 // the muted server log's count, the Members panel, a category's custom icon, Channel
@@ -328,19 +329,11 @@ test("Members: groups by presence that follow people live, search, grouping by r
 test("Members: absent on a server without the feature", async ({ browser }) => {
   test.setTimeout(90_000);
   const page = await server.openApp(browser, ana);
-  await page.routeWebSocket(/\/api\/ws/, (socket) => {
-    const real = socket.connectToServer();
-    real.onMessage((message) => {
-      if (typeof message === "string" && message.includes('"event":"hello"')) {
-        const hello = JSON.parse(message) as Record<string, unknown>;
-        if (hello.event === "hello") {
-          delete hello.features;
-          socket.send(JSON.stringify(hello));
-          return;
-        }
-      }
-      socket.send(message);
-    });
+  routeRecord(page, message => {
+    const hello = JSON.parse(message);
+    if (hello.event !== "hello") return message;
+    delete hello.features;
+    return JSON.stringify(hello);
   });
   await connectTo(page);
   await voiceUp(page);

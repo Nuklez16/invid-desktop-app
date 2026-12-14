@@ -30,7 +30,14 @@ interface Failure {
 export async function openTunnel(host: string, port: number, pin?: string): Promise<Tunnel> {
   if (!isTauri()) {
     const authority = `${host.includes(":") ? `[${host}]` : host}:${port}`;
-    return { http: `https://${authority}`, close: () => undefined };
+    // Preview HTTP is direct. When the preview also owns an IPC engine,
+    // its QUIC connection still needs the same explicit close as the app.
+    return {
+      http: `https://${authority}`,
+      close: () => {
+        if ("__TAURI_INTERNALS__" in window) void invoke("voice_tunnel_close", { port }).catch(() => undefined);
+      },
+    };
   }
   try {
     const opened = await invoke<Opened>("voice_tunnel_open", { host, port, pin: pin ?? null });

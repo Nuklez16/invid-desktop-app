@@ -1,3 +1,4 @@
+import { routeRecord } from "./previewEngine";
 // Roles and channel permissions, bans, time-outs, several devices at once and
 // voice-server notifications, against a real voice server (see voiceServer.ts).
 
@@ -136,7 +137,7 @@ test("a hidden channel is gone for those who can't view it, and its messages nev
   test.setTimeout(90_000);
   // Every frame Cara's app receives, to check nothing about the channel arrives.
   const caraFrames: string[] = [];
-  caraPage.on("websocket", (socket) => socket.on("framereceived", (frame) => caraFrames.push(String(frame.payload))));
+  routeRecord(caraPage, frame => { caraFrames.push(frame); return frame; });
 
   await createTextChannel(anaPage, "staff");
   await expect(channel(caraPage, "staff")).toBeVisible();
@@ -151,6 +152,7 @@ test("a hidden channel is gone for those who can't view it, and its messages nev
 
   await expect(channel(caraPage, "staff")).toHaveCount(0);
   await expect(channel(benPage, "staff")).toBeVisible();
+  expect(caraFrames.length).toBeGreaterThan(0);
   caraFrames.length = 0;
   await channel(anaPage, "staff").click();
   await anaPage.getByRole("textbox", { name: "Message #staff" }).fill("moderators only: secret plans");
@@ -160,6 +162,7 @@ test("a hidden channel is gone for those who can't view it, and its messages nev
   // Nothing about the message reached Cara: no message event for that channel at all.
   const messages = caraFrames.map((frame) => JSON.parse(frame) as { event?: string; message?: { channelId?: string } }).filter((frame) => frame.event === "message");
   expect(messages).toHaveLength(0);
+  routeRecord(caraPage, frame => frame);
 });
 
 test("a read-only channel can't be posted in", async () => {
