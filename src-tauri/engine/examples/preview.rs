@@ -105,13 +105,20 @@ impl Peer {
                 self.task = Some(tokio::spawn(async move {
                     let signal = async {
                         let mut timer = tokio::time::interval(Duration::from_millis(5));
+                        // Unrelated senders should not sound like a copy of the
+                        // playback reference to the native echo canceller.
+                        let hz = std::env::var("INVID_TEST_TONE_HZ")
+                            .ok()
+                            .and_then(|s| s.parse::<u16>().ok())
+                            .filter(|hz| (300..=1400).contains(hz))
+                            .unwrap_or(440) as f32;
                         let mut t = 0usize;
                         loop {
                             timer.tick().await;
                             let block = std::array::from_fn(|_| {
                                 t = (t + 1) % 48000;
                                 if t < 14400 {
-                                    (t as f32 * std::f32::consts::TAU * 440. / 48000.).sin() * 0.3
+                                    (t as f32 * std::f32::consts::TAU * hz / 48000.).sin() * 0.3
                                 } else {
                                     0.
                                 }

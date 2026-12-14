@@ -78,8 +78,10 @@ async function stopServer(signal: "SIGTERM" | "SIGKILL"): Promise<void> {
   if (!running || running.exitCode !== null) return;
   running.removeAllListeners("exit");
   const gone = new Promise((done) => running.once("exit", done));
-  // The whole group, so a killed server leaves no native relay holding its ports.
-  process.kill(-running.pid!, signal);
+  // On orderly shutdown the main process sends "closing" through the relay.
+  // Killing the group here would terminate that relay ahead of the message.
+  if (signal === "SIGKILL") process.kill(-running.pid!, signal);
+  else running.kill(signal);
   await gone;
   if (signal === "SIGKILL") await new Promise((done) => setTimeout(done, 500));
 }

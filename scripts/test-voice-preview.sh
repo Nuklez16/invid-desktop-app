@@ -20,7 +20,14 @@ cleanup() {
     sleep .1
   done
   if mountpoint -q "$temp/run/doc"; then fusermount3 -u "$temp/run/doc"; fi
-  rm -rf --one-file-system "$temp"
+  # The portal may leave its empty mount directory behind during teardown.
+  # Wait for its filesystem to disappear before removing the private tree.
+  for _ in {1..50}; do
+    if ! mountpoint -q "$temp/run/doc" && rm -rf --one-file-system "$temp" 2>/dev/null; then return; fi
+    sleep .1
+  done
+  echo "Failed to remove the temporary preview profile" >&2
+  return 1
 }
 trap cleanup EXIT
 codec=$engine/target/codec.so

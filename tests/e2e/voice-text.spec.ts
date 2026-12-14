@@ -3,6 +3,7 @@
 // replies, search and pins, search with filters past the loaded window,
 // pins, threads, slow mode and mentions. Skipped without the server checkout.
 
+import { setTimeout as delay } from "node:timers/promises";
 import { expect, request as httpClient, test, type APIRequestContext, type Locator, type Page } from "@playwright/test";
 import { channels, connect, redeemAdmin, shot, voiceServer, voiceServerAvailable, voiceTestOptions } from "./voiceServer";
 
@@ -56,6 +57,17 @@ async function post(field: Locator, text: string) {
   await expect(field).toHaveValue("", { timeout: 10_000 });
 }
 
+// The relay allows 20 requests per second even with chat spam filtering off.
+// Each encrypted post also needs preparation and can trigger typing and read
+// updates. Pace only fixture population and retain the acknowledgement check.
+async function populateHistory(field: Locator, prefix: string, count: number) {
+  for (let n = 1; n <= count; n++) {
+    const next = performance.now() + 250;
+    await post(field, `${prefix} ${pad(n)}`);
+    if (n < count && performance.now() < next) await delay(next - performance.now());
+  }
+}
+
 /** Opens a side panel from the header's "More channel actions" menu. */
 async function openPanel(page: Page, item: "Threads" | "Pinned messages" | "Server log") {
   await page.getByRole("button", { name: /^More channel actions/ }).click();
@@ -91,7 +103,7 @@ test("history pages: older pages on scroll, jump to present, and the New message
   await open(benPage, "history");
 
   const anaBox = box(anaPage, "#history");
-  for (let n = 1; n <= 130; n++) await post(anaBox, `msg ${pad(n)}`);
+  await populateHistory(anaBox, "msg", 130);
   const benChat = chat(benPage, "history");
   await expect(line(benChat, "msg 130")).toBeVisible();
   // He read it all as it came: his read marker follows (at most every second and a half).
@@ -161,7 +173,7 @@ test("history pages: older pages on scroll, jump to present, and the New message
   // While he's gone, Ana writes more than a screenful; back, the channel opens
   // at the first one, under a New messages line, with a bar saying how many.
   await benPage.close();
-  for (let n = 1; n <= 30; n++) await post(anaBox, `missed ${pad(n)}`);
+  await populateHistory(anaBox, "missed", 30);
   benPage = await server.openApp(browser, ben);
   await join(benPage);
   await open(benPage, "history");

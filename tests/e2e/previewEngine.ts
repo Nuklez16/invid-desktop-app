@@ -5,6 +5,7 @@ import { createInterface } from "node:readline";
 import { resolve } from "node:path";
 import type { Page } from "@playwright/test";
 
+let nextTone = 0;
 const routes = new WeakMap<Page, (record: string) => string>();
 const secured = new WeakMap<Page, boolean>();
 export function voiceSecured(page: Page) {
@@ -25,8 +26,12 @@ export function dropConnection(page: Page) {
 export async function attachEngine(page: Page, port: number, certificate: string, opened?: () => void) {
   const profile = process.env.INVID_PREVIEW_PROFILE === "release" ? "release" : "debug";
   const binary = resolve("src-tauri/engine/target", profile, "examples/preview" + (process.platform === "win32" ? ".exe" : ""));
+  const frequency = 300 + (nextTone++ % 16) * 70;
   function launch() {
-    const child = spawn(binary, [String(port), certificate], { stdio: ["pipe", "pipe", "inherit"] });
+    const child = spawn(binary, [String(port), certificate], {
+      stdio: ["pipe", "pipe", "inherit"],
+      env: { ...process.env, INVID_TEST_TONE_HZ: String(frequency) },
+    });
     let sequence = 0;
     const pending = new Map<number, { resolve: (value: unknown) => void; reject: (err: Error) => void }>();
     let stopped = false;
