@@ -21,7 +21,6 @@ jobs:
       inputs.test_installed_bridge && github.ref == 'refs/heads/develop' &&
       github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
     permissions:
-      actions: read
       contents: read
     strategy:
       fail-fast: false
@@ -34,12 +33,13 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          github-token: ${{ github.token }}
-          run-id: 49383463277
-          name: invid-desktop-windows-x64
-          path: candidate
+      - name: Fetch the published bridge and its pinned detached signature
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v1.0.0 --repo "$GITHUB_REPOSITORY" --dir candidate --pattern 'Invid.Desktop_1.0.0_x64-setup.exe'
+          cp scripts/fixtures/windows-1.0.0.exe.sig candidate/Invid.Desktop_1.0.0_x64-setup.exe.sig
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
         if: matrix.check == 'profile'
         with:
