@@ -37,6 +37,8 @@ export interface EventHost {
   left(): void;
   /** Keeps a change to the known members to apply over a `member.list` being fetched, if one is. */
   holdKnownChange(change: (known: KnownMember[]) => KnownMember[]): void;
+  /** Online removals awaiting the server's batched presence update. */
+  forgotten: Set<number>;
   /** Fetches the known members again from the start, when the server says too much changed to send one by one. */
   refreshKnown(): void;
   /** Joins a channel's media with a token the server gave. */
@@ -91,6 +93,7 @@ export function applyEvent(host: EventHost, frame: Frame): void {
       // too; one arriving during the fetch is applied over it.
       const member = cleanKnownMember(frame.member);
       if (!member) break;
+      host.forgotten.delete(member.userId);
       const change = (known: KnownMember[]) => withKnownMember(known, member);
       host.holdKnownChange(change);
       if (state.knownMembers) store.set({ knownMembers: change(state.knownMembers) });
@@ -100,6 +103,9 @@ export function applyEvent(host: EventHost, frame: Frame): void {
       // Someone was banned or left the server: no longer among the people it knows.
       const userId = frame.userId;
       if (typeof userId !== "number") break;
+      // The server batches presence after the ban. Preserve the old presence
+      // for leave sounds and logs, but do not recreate an offline entry.
+      if (state.members.some((member) => member.id === userId)) host.forgotten.add(userId);
       const change = (known: KnownMember[]) => withoutKnownMember(known, userId);
       host.holdKnownChange(change);
       if (state.knownMembers) store.set({ knownMembers: change(state.knownMembers) });
@@ -169,7 +175,8 @@ export function applyEvent(host: EventHost, frame: Frame): void {
       const elsewhere = mine?.channelId && mine.channelId !== state.channelId && (state.voiceElsewhere || (!state.channelId && !host.joining))
         ? mine.channelId : null;
       // Whoever just disconnected was last seen now; the server sends no `member.known` for that.
-      const knownMembers = state.knownMembers && withLeavers(state.knownMembers, state.members, members, Date.now());
+      const knownMembers = state.knownMembers && withLeavers(state.knownMembers, state.members, members, Date.now(), host.forgotten);
+      for (const id of host.forgotten) if (!members.some((member) => member.id === id)) host.forgotten.delete(id);
       store.set({ members, knownMembers, channelId: mine?.channelId ? state.channelId : null, voiceElsewhere: elsewhere });
       break;
     }
