@@ -17,6 +17,7 @@ struct Fixture {
     password: Option<String>,
     account: u64,
     protected: Option<Vec<String>>,
+    sidebar: Option<serde_json::Value>,
 }
 
 async fn run(mut fixture: Fixture) -> Result<(), Error> {
@@ -71,6 +72,32 @@ async fn run(mut fixture: Fixture) -> Result<(), Error> {
                     },
                 )
                 .await?;
+            if let Some(expected) = &fixture.sidebar {
+                let rows = peer.sidebar()?;
+                assert_eq!(
+                    rows.len(),
+                    expected["channels"].as_array().unwrap().len()
+                        + expected["categories"].as_array().unwrap().len()
+                );
+                for (event, field, key) in [
+                    ("channels", "channels", "channels"),
+                    ("categories", "categories", "categories"),
+                    ("permissions", "permissions", "channelPermissions"),
+                ] {
+                    let mut present = false;
+                    if let Some(value) = peer.hello.get(key) {
+                        assert_eq!(value, &expected[key], "hello {key}");
+                        present = true;
+                    }
+                    for record in &peer.initial_events {
+                        if record["event"] == event {
+                            assert_eq!(record[field], expected[key], "event {event}");
+                            present = true;
+                        }
+                    }
+                    assert!(present, "missing {key}");
+                }
+            }
             peer.transport
                 .connection
                 .close(0u32.into(), b"test complete");

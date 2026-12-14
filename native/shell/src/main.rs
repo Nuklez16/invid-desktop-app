@@ -8,6 +8,7 @@ use invid_core::{
     IdentityError,
     discovery::{Discovery, Failure},
     migration::NativeProfile,
+    sidebar::Row,
 };
 use std::{env, io, path::Path, process::ExitCode};
 
@@ -16,6 +17,7 @@ struct ServerList {
     scroll: gpui::UniformListScrollHandle,
     selected: Option<usize>,
     names: Vec<String>,
+    channels: Vec<Row>,
     unconfigured: bool,
     discovery: Discovery,
     pending: Option<gpui::Task<()>>,
@@ -59,6 +61,7 @@ impl ServerList {
             "escape" if self.pending.is_some() => {
                 self.pending.take();
                 self.generation += 1;
+                self.channels.clear();
                 self.status = "Request cancelled".into();
                 cx.notify();
                 return;
@@ -67,6 +70,7 @@ impl ServerList {
         };
         if self.selected != Some(index) {
             self.generation += 1;
+            self.channels.clear();
             self.pending.take();
             self.status = "Press Enter to check this server".into();
         }
@@ -83,12 +87,17 @@ impl ServerList {
             return;
         }
         self.generation += 1;
+        self.channels.clear();
         let generation = self.generation;
         let request = self.discovery.register_device(index);
         self.status = "Signing in and registering this device…".into();
         self.pending = Some(cx.spawn(async move |this, cx| {
+            let mut channels = Vec::new();
             let status = match request.await {
-                Ok(()) => "Device registered · disconnected",
+                Ok(rows) => {
+                    channels = rows;
+                    "Device registered · disconnected"
+                }
                 Err(Error::Account(account::Error::Expired)) => {
                     "Sign in required · no active account"
                 }
@@ -106,6 +115,7 @@ impl ServerList {
             let _ = this.update(cx, |view, cx| {
                 if generation == view.generation {
                     view.pending.take();
+                    view.channels = channels;
                     view.status = status.into();
                     cx.notify();
                 }
@@ -118,6 +128,7 @@ impl ServerList {
         self.selected = Some(index);
         self.pending.take();
         self.generation += 1;
+        self.channels.clear();
         let generation = self.generation;
         let check = self.discovery.check(index);
         let name = self.names[index].clone();
@@ -228,6 +239,53 @@ impl Render for ServerList {
                 .track_scroll(&self.scroll)
                 .flex_1(),
             )
+            .when(!self.channels.is_empty(), |view| {
+                view.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0xc3c3cb))
+                        .child("Channels at sign-in · offline"),
+                )
+                .child(
+                    uniform_list(
+                        "channel-snapshot",
+                        self.channels.len(),
+                        cx.processor(|view, range: std::ops::Range<usize>, _, _| {
+                            range
+                                .map(|index| {
+                                    let (heading, label) = match &view.channels[index] {
+                                        Row::Category(name) => (true, name.clone()),
+                                        Row::Voice { name, can_connect } => (
+                                            false,
+                                            format!(
+                                                "Voice · {name}{}",
+                                                if *can_connect { "" } else { " · restricted" }
+                                            ),
+                                        ),
+                                        Row::Text { name, can_send } => (
+                                            false,
+                                            format!(
+                                                "# {name}{}",
+                                                if *can_send { "" } else { " · read only" }
+                                            ),
+                                        ),
+                                    };
+                                    div()
+                                        .h_8()
+                                        .px_3()
+                                        .flex()
+                                        .items_center()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .when(heading, |row| row.bg(rgb(0x24242a)))
+                                        .child(label)
+                                })
+                                .collect()
+                        }),
+                    )
+                    .flex_1(),
+                )
+            })
             .when(self.selected.is_some(), |view| {
                 view.child(
                     div()
@@ -315,6 +373,7 @@ fn main() -> ExitCode {
                     scroll: gpui::UniformListScrollHandle::new(),
                     selected: None,
                     names,
+                    channels: Vec::new(),
                     unconfigured,
                     discovery,
                     generation: 0,

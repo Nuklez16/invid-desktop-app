@@ -129,7 +129,7 @@ impl Discovery {
     pub fn register_device(
         &self,
         index: usize,
-    ) -> impl Future<Output = Result<(), crate::session::Error>> + use<> {
+    ) -> impl Future<Output = Result<Vec<crate::sidebar::Row>, crate::session::Error>> + use<> {
         use crate::session::Error;
         let profile = self.profile.clone();
         let job = self.runtime.spawn(async move {
@@ -142,7 +142,7 @@ impl Discovery {
             peer.transport
                 .connection
                 .close(0u32.into(), b"registration complete");
-            Ok(())
+            peer.sidebar()
         });
         let cancel = Cancel(job.abort_handle());
         async move {
