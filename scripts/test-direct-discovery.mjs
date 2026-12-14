@@ -37,7 +37,7 @@ try {
     await once(server, "listening");
     const port = server.address().port;
     async function check(expected, extra = {}, others = []) {
-      const child = spawn("target/debug/examples/probe", [], { timeout: 15000 });
+      const child = spawn(process.platform === "win32" ? "target/debug/examples/probe.exe" : "target/debug/examples/probe", [], { timeout: 15000 });
       let output = "";
       child.stdout.on("data", data => { output += data; });
       child.stdin.end(JSON.stringify([{ host, port, name: "Test", serverId, pin, ...extra }, ...others]));

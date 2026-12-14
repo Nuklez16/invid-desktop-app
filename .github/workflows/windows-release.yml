@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       test_installed_bridge:
-        description: Only rehearse the pinned signed 0.7.0 to 1.0.0 upgrade on disposable guests
+        description: Test the signed 1.0.0 bridge and unsigned native development build on disposable guests
         type: boolean
         default: false
       publish_update:
@@ -56,6 +56,26 @@ jobs:
         run: |
           cargo test --locked -p invid-core --lib migration::tests -- --include-ignored
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+  native-desktop:
+    if: >-
+      inputs.test_installed_bridge && github.ref == 'refs/heads/develop' &&
+      github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: native
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version-file: .nvmrc
+      - run: cargo build --locked -p invid-shell --bin invid-shell
+      - run: cargo build --locked -p invid-core --example probe
+      - run: node ../scripts/test-direct-discovery.mjs
 
   windows-x64:
     # Only a manual dispatch by the repository owner can sign a reviewed bridge.
