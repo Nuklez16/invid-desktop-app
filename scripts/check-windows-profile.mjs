@@ -18,10 +18,22 @@ if (!['seed', 'verify'].includes(mode) || process.env.RUNNER_ENVIRONMENT !== 'gi
   throw Error('Expected disposable Windows runner');
 }
 const digestFile = join(process.env.RUNNER_TEMP, 'bridge-fixture', 'profile.digest');
-const browser = await chromium.connectOverCDP('http://127.0.0.1:19274', { timeout: 15000 });
+let browser;
+for (let attempt = 0; attempt < 30; attempt++) {
+  try {
+    browser = await chromium.connectOverCDP('http://127.0.0.1:19274', { timeout: 3000 });
+    break;
+  } catch (err) {
+    if (attempt === 29) throw err;
+    await new Promise(resolve => setTimeout(resolve, 500));
+  }
+}
 try {
   const pages = browser.contexts().flatMap(context => context.pages())
-    .filter(page => new URL(page.url()).hostname === 'tauri.localhost');
+    .filter(page => {
+      const { hostname, pathname } = new URL(page.url());
+      return hostname === 'tauri.localhost' && ['/', '/index.html'].includes(pathname);
+    });
   if (pages.length !== 1) throw Error('Expected one installed Invid window');
   const digest = await pages[0].evaluate(bundle.output[0].code + '\nBridgeFixture.check(' + (mode === 'seed') + ')');
   if (typeof digest !== 'string' || digest.split('-').length !== 32) throw Error('Invalid digest');
