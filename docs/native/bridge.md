@@ -104,3 +104,26 @@ scripts/test-installed-appimage.sh /bridge/old.AppImage /bridge/new.AppImage
 Install the regular application dependencies, util-linux, iproute2, diffutils, OpenSSL, Python 3, Xvfb, xauth, xdotool and dbus-run-session. The script needs private mount, PID and network namespaces and a writable tmpfs. It pins the released binary hash, serves a local HTTPS fixture, changes name resolution only inside the mount namespace and sets SSL_CERT_FILE only for the disposable app session. The installed updater receives a package with one changed byte before the test clicks Retry. No signing keys or live updates are involved. The legacy WebView profile starts empty. The test uses extract-and-run, without FUSE.
 
 For package manager checks, verify the legacy release checksum and use `native/target/release/invid-update deb 1.0.0 PATH` or the equivalent `rpm` command with the adjacent signature. Install the legacy package with dependencies. Run `scripts/smoke-linux.sh /usr/bin/invid-desktop-app` as an unprivileged user, install the candidate over it with `dpkg -i` or `rpm -U`, check the installed version and rerun the smoke test with the same home. These runs used DejaVu Sans and software rendering. Ubuntu had no accessibility bus. Real desktop sessions, KDE Wayland, screen readers, populated credential stores, hardware acceleration and interrupted installation require separate tests.
+
+### Installed Windows update rehearsal
+
+The owner can manually dispatch Windows x64 installer on develop with `test_installed_bridge` enabled. This job has read-only access and runs on disposable GitHub-hosted Server 2022 and 2025 x64 guests. It skips signing and publication. It pins the released 0.7.0 setup checksum and the 1.0.0 installer and signature from [build 49361642450](https://github.com/Nuklez16/invid-desktop-app/actions/runs/49361642450). After artifact expiry, verify a replacement build and update both the pinned run and hashes together. Do not run on an operator's workstation.
+
+On 15 December 2026 (Melbourne) [both guests](https://github.com/Nuklez16/invid-desktop-app/actions/runs/49371010948) installed 0.7.0, downloaded a modified installer and kept the old executable hash and registered version. After relaunch, the old updater installed the authentic package in the same location. The new client requested stable-v1.json on restart. The fixture temporarily resolves the update host to loopback on the guest, trusts a disposable test CA after discarding its signing key and removes the certificate and restores the hosts file on exit. The earlier per-user certificate enrolment stalled and that superseded run was cancelled.
+
+[Server 2025 DPAPI validation](https://github.com/Nuklez16/invid-desktop-app/actions/runs/49371558177) also passed the bridge requirement and protected import tests. Synthetic device, pin and epoch records retained their slots and bytes after reopening. Corruption of the destination blocked import even with an intact older source. Both tests also passed under Linux Secret Service. No live account or production tokens were used.
+
+The populated profile test uses Playwright inside a fresh guest and only the local WebView2 of the installed application. It creates a disposable device through the native identity command and stores a random archive epoch, pinned bundle, preferences and a bookmark for an invalid test domain. The destination must load the existing identity, sign with it and match a digest of the original bundle, epoch and pins. No raw key leaves the profile. The updater restarts via the shell, so after observing the automatic restart the harness opens the upgraded program once more under automation. [Server 2022 passed](https://github.com/Nuklez16/invid-desktop-app/actions/runs/49373249239) while Server 2025 refused the automation connection in that run. These results cannot establish physical Windows 10 or 11 behaviour, live session resumption, installer interruption or real audio and video performance.
+
+### Fedora 44 KWin validation
+
+On 15 December 2026 KWin 6.8.4 ran a virtual 1280 × 800 Wayland output inside Fedora 44 x64 systemd-nspawn, with no X11 display and the Intel PCI 8086:1912 render node available. The installed RPM and AppImage each passed the text and emoji test and the virtual voice test. Each saw one virtual input and output, signed and verified a device operation, and delivered 73 and 74 level reports respectively. This does not establish GPU codec acceleration, real hardware latency, KDE portal selection, physical displays or global shortcut consent.
+
+Use a disposable Fedora guest with kwin, Qt Wayland, xdg-desktop-portal-kde, gnome-keyring, D-Bus, PipeWire, pipewire-pulseaudio, WirePlumber and pulseaudio-utils. Install the verified RPM and copy the script and executable AppImage to /bridge. Expose just the render node to the guest. Run as an unprivileged user with render group access, once per fresh session.
+
+```sh
+/bridge/test-kwin-bridge.sh /usr/bin/invid-desktop-app
+/bridge/test-kwin-bridge.sh /bridge/new.AppImage
+```
+
+With no render node exposed, the virtual compositor started but the RPM did not complete the first paint check in 60 seconds. Treat that environment as unvalidated.
