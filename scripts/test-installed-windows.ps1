@@ -50,11 +50,15 @@ try {
   if (([Net.Dns]::GetHostAddresses('updates.invid.au').IPAddressToString -join ',') -ne '127.0.0.1') { throw 'Unexpected address' }
   Write-Host 'Disposable guest has loopback-only test resolution'
   $env:NO_PROXY = 'updates.invid.au'
+  # Playwright examines only this disposable, synthetic WebView2 profile.
+  $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=19274 --remote-debugging-address=127.0.0.1'
   $app = Start-Process $exe -PassThru
   Wait-ForMarker legacy
   Wait-ForMarker corrupt
   Start-Sleep 6
   if ($app.HasExited -or (Get-FileHash $exe).Hash -ne $before -or (Get-ItemProperty $reg).DisplayVersion -ne '0.7.0' -or (Test-Path restarted)) { throw 'Modified package changed installation' }
+  & node (Join-Path $PSScriptRoot 'check-windows-profile.mjs') seed
+  if ($LASTEXITCODE) { throw 'Could not prepare isolated profile' }
   $app.Kill()
   if (!$app.WaitForExit(10000)) { throw 'Legacy app did not close' }
   New-Item retry -ItemType File | Out-Null
@@ -63,6 +67,8 @@ try {
   Wait-ForMarker restarted
   $entry = Get-ItemProperty $reg
   if ($entry.DisplayVersion -ne '1.0.0' -or $entry.InstallLocation.Trim('"') -ne $dir -or (Get-FileHash $exe).Hash -eq $before) { throw 'Wrong installation after restart' }
+  & node (Join-Path $PSScriptRoot 'check-windows-profile.mjs') verify
+  if ($LASTEXITCODE) { throw 'Profile check failed after update' }
   Write-Host 'Installed signed 1.0.0 in place after rejecting modified package'
 } finally {
   [IO.File]::WriteAllBytes($hostsFile, $original)
