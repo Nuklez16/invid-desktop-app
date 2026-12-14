@@ -59,7 +59,29 @@ try {
   $env:INVID_TEST_PORT = $probe.LocalEndpoint.Port
   $probe.Stop()
   $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$env:INVID_TEST_PORT --remote-debugging-address=127.0.0.1"
-  $app = Start-Process $exe -PassThru
+  function Start-TestClient {
+    if ([Environment]::OSVersion.Version.Build -lt 26100) { return Start-Process $exe -PassThru }
+    # Launch with the signed-in account's desktop token. Do not automate an
+    # elevated browser or change Edge policy on the runner.
+    $shell = New-Object -ComObject Shell.Application
+    $shell.Open($work.FullName)
+    for ($i=0; $i -lt 40; $i++) {
+      $window = $shell.Windows() | Where-Object { $_.Document.Folder.Self.Path -eq $work.FullName } | Select-Object -First 1
+      if ($window) { break }
+      Start-Sleep -Milliseconds 250
+    }
+    $desktop = $window.Document.Application
+    if (!$desktop) { throw 'Interactive desktop required' }
+    $launch = Join-Path $PSScriptRoot 'windows-profile-launch.ps1'
+    $desktop.ShellExecute((Get-Process -Id $PID).Path, "-NoProfile -File `"$launch`" -Client `"$exe`" -ProfileDir `"$env:WEBVIEW2_USER_DATA_FOLDER`" -Port $env:INVID_TEST_PORT", $work.FullName, 'open', 1)
+    for ($i=0; $i -lt 60; $i++) {
+      $client = Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($exe)) -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe }
+      if ($client) { return $client }
+      Start-Sleep -Milliseconds 250
+    }
+    throw 'Desktop launch failed'
+  }
+  $app = Start-TestClient
   Wait-ForMarker legacy
   Wait-ForMarker corrupt
   Start-Sleep 6
@@ -76,7 +98,7 @@ try {
   $app.Kill()
   if (!$app.WaitForExit(10000)) { throw 'Legacy app did not close' }
   New-Item retry -ItemType File | Out-Null
-  Start-Process $exe
+  $null = Start-TestClient
   Wait-ForMarker valid
   Wait-ForMarker restarted
   $entry = Get-ItemProperty $reg
@@ -89,7 +111,7 @@ try {
   $newApp[0].Kill()
   if (!$newApp[0].WaitForExit(10000)) { throw 'Bridge did not exit' }
   Start-Sleep 3
-  Start-Process $exe
+  $null = Start-TestClient
   Start-Sleep 5
   & node (Join-Path $PSScriptRoot 'check-windows-profile.mjs') verify
   if ($LASTEXITCODE) { throw 'Profile check failed after update' }
