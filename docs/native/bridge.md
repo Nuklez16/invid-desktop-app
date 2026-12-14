@@ -1,6 +1,6 @@
 # Desktop upgrade path
 
-Existing 0.x installations require Desktop 1.0.0 before Desktop 1.1.0. New users may install 1.1.0 directly once released. Both releases are pending. The 1.0.0 bridge keeps the current Tauri runtime, WebView origin, application identifier, updater keys and native engine. Desktop 1.1.0 is the GPUI migration target. Do not ship either from develop.
+Existing 0.x installations require Desktop 1.0.0 before Desktop 1.1.0. New users may install 1.1.0 directly once released. [Desktop 1.0.0](https://github.com/Nuklez16/invid-desktop-app/releases/tag/v1.0.0) was published on 15 December 2026 (Melbourne). The native successor remains in development. The 1.0.0 bridge keeps the current Tauri runtime, WebView origin, application identifier, updater keys and native engine. Desktop 1.1.0 is the GPUI migration target. Do not ship either from develop.
 
 ## How each client advances
 
@@ -149,3 +149,9 @@ On Debian 13 x64 the test imported the sealed file, rejected a simultaneous seco
 The offline shell supports explicit `--first-install` for a new user. It checks the per-user data, local data, configuration and cache locations for `au.invid.desktop` and refuses even an empty pre-existing directory. Only a clean first run may create the new directory. The initial unconfigured state has a separate protection domain and creates neither a device identity nor a simulated 1.0.0 handoff. An unreadable profile, conflicting records or failed migration must never trigger this option. Resolve retained data before continuing. Installed package detection and installer rollback still require platform integration.
 
 Run `bash scripts/test-native-profile.sh` for clean setup, repeat setup rejection, reopening and the imported profile checks. Run `bash scripts/check-native-runtime.sh` to check the Windows and Linux normal Cargo dependency graphs for GPUI and excluded WebView dependencies. The engine still lives under src-tauri/engine. The directory name does not add a Tauri dependency. The dependency test does not validate installed package contents.
+
+### Production bridge verification
+
+The v1.0.0 tag resolves to 931538788a5c14c9b9af12c3beba48eb8abeee18, the tested master revision from before the native preview merge. [Windows build](https://github.com/Nuklez16/invid-desktop-app/actions/runs/49383463277), [installed upgrade](https://github.com/Nuklez16/invid-desktop-app/actions/runs/49393379958) and [Linux packages](https://github.com/Nuklez16/invid-desktop-app/actions/runs/49386959386) passed. The Ubuntu and Fedora jobs skipped screen sharing without a suitable render node. Actual Windows client editions, live accounts and physical hardware remain subject to test-user validation.
+
+Both latest.json and stable-v1.json returned identical 1.0.0 manifests under each platform prefix. All four public updater packages matched their original build bytes and passed the pinned signature verifier. The public GitHub Windows installer also matched its checksum. Windows tags from 0.3.1 and Linux tags from 0.6.5 use these legacy URLs. Users without a compatible updater or with updates disabled should use the matching 1.0.0 installer over the existing installation and retain their original profile. Feed availability does not confirm client installation.
