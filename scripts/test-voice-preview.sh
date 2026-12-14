@@ -44,32 +44,8 @@ export PLAYWRIGHT_BROWSERS_PATH=${PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-play
 export HOME="$temp" XDG_RUNTIME_DIR="$temp/run" XDG_DATA_HOME="$temp/data" XDG_CONFIG_HOME="$temp/config"
 mkdir -m 700 "$XDG_RUNTIME_DIR"
 unset GNOME_KEYRING_CONTROL
-dbus-run-session -- bash -euo pipefail -c '
-  # Keep the original Secret Service alive for this profile. If it exits,
-  # D-Bus activation would otherwise start a locked daemon without a display.
-  gnome-keyring-daemon --foreground --unlock --components=secrets < <(head -c 32 /dev/urandom | base64) >/dev/null &
-  keyring=$!
-  ready() {
-    gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
-      --method org.freedesktop.DBus.NameHasOwner org.freedesktop.secrets | grep -q true
-  }
-  for _ in {1..100}; do
-    kill -0 "$keyring" || exit 1
-    if ready; then break; fi
-    sleep .05
-  done
-  ready || { echo "Secret Service startup failed" >&2; exit 1; }
-  ./node_modules/.bin/playwright test voice --workers=1 "$@" &
-  tests=$!
-  status=0
-  wait -n -p finished "$keyring" "$tests" || status=$?
-  if [[ $finished == "$keyring" ]]; then
-    echo "Temporary keyring exited during the voice tests ($status)" >&2
-    kill -INT "$tests" 2>/dev/null || true
-    wait "$tests" || true
-    exit 1
-  fi
-  kill "$keyring" 2>/dev/null || true
-  wait "$keyring" || true
-  exit "$status"
-' _ "$@"
+# The browser runner has its own bus. Each independent test profile starts
+# its own supervised Secret Service and keeps it across page reloads.
+export INVID_TEST_PROFILES="$temp/profiles"
+mkdir -m 700 "$INVID_TEST_PROFILES"
+dbus-run-session -- ./node_modules/.bin/playwright test voice --workers=1 "$@"

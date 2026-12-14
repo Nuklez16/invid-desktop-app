@@ -3,7 +3,47 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { resolve } from "node:path";
-import type { Page } from "@playwright/test";
+import { mkdirSync, mkdtempSync } from "node:fs";
+import type { BrowserContext, Page } from "@playwright/test";
+
+// One device profile owns its Secret Service for the lifetime of the
+// browser context. Reopening the window must not discard the wrapping key.
+const keyrings = new WeakMap<BrowserContext, Promise<NodeJS.ProcessEnv>>();
+function profileEnvironment(context: BrowserContext): Promise<NodeJS.ProcessEnv> {
+  const profiles = process.env.INVID_TEST_PROFILES;
+  if (!profiles) return Promise.resolve(process.env);
+  const existing = keyrings.get(context);
+  if (existing) return existing;
+  const home = mkdtempSync(resolve(profiles, "client."));
+  const env = { ...process.env, HOME: home, XDG_CONFIG_HOME: resolve(home, "config"),
+    XDG_DATA_HOME: resolve(home, "data"), XDG_RUNTIME_DIR: resolve(home, "run") };
+  mkdirSync(env.XDG_RUNTIME_DIR, { mode: 0o700 });
+  const service = spawn("dbus-run-session", ["--", "bash", "scripts/preview-keyring.sh"],
+    { env, stdio: ["pipe", "pipe", "inherit"] });
+  let closing = false;
+  context.once("close", () => {
+    closing = true;
+    service.stdin.end();
+  });
+  // Let the runner exit even when Chromium is terminated by the test worker.
+  service.unref();
+  const ready = new Promise<NodeJS.ProcessEnv>((resolve, reject) => {
+    const lines = createInterface({ input: service.stdout });
+    lines.once("line", address => {
+      if (!address.startsWith("unix:")) return reject(new Error("Invalid private bus address"));
+      resolve({ ...env, DBUS_SESSION_BUS_ADDRESS: address });
+    });
+    service.once("error", reject);
+    service.once("exit", () => {
+      if (closing) return;
+      reject(new Error("Test profile keyring stopped"));
+      console.error("Test profile keyring stopped unexpectedly");
+      void context.close({ reason: "Test profile keyring stopped" }).catch(() => {});
+    });
+  });
+  keyrings.set(context, ready);
+  return ready;
+}
 
 let nextTone = 0;
 const routes = new WeakMap<Page, (record: string) => string>();
@@ -24,13 +64,14 @@ export function dropConnection(page: Page) {
 }
 
 export async function attachEngine(page: Page, port: number, certificate: string, opened?: () => void) {
+  const environment = await profileEnvironment(page.context());
   const profile = process.env.INVID_PREVIEW_PROFILE === "release" ? "release" : "debug";
   const binary = resolve("src-tauri/engine/target", profile, "examples/preview" + (process.platform === "win32" ? ".exe" : ""));
   const frequency = 300 + (nextTone++ % 16) * 70;
   function launch() {
     const child = spawn(binary, [String(port), certificate], {
       stdio: ["pipe", "pipe", "inherit"],
-      env: { ...process.env, INVID_TEST_TONE_HZ: String(frequency) },
+      env: { ...environment, INVID_TEST_TONE_HZ: String(frequency) },
     });
     let sequence = 0;
     const pending = new Map<number, { resolve: (value: unknown) => void; reject: (err: Error) => void }>();
@@ -72,8 +113,12 @@ export async function attachEngine(page: Page, port: number, certificate: string
       if (data.channel !== undefined) {
         channel = data.channel;
         if (data.message === null) secured.delete(page);
-        else if (typeof data.message === "string" && data.message.includes("native.secured")) {
+        else if (typeof data.message === "string" && data.message.includes("native.")) {
           const event = JSON.parse(data.message);
+          // Only the engine rotation tests consume these per-packet probes.
+          // Sending each through Chromium's debugger can stall real UI actions.
+          // Keep every production event, including speech and key transitions.
+          if (event.event === "native.test.frame" || event.event === "native.test.onset") return;
           if (event.event === "native.secured") secured.set(page, event.active === true);
         }
         const route = routes.get(page);
