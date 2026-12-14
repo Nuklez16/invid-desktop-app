@@ -451,6 +451,18 @@ test("spelling: misspelt words are underlined, and right-click offers suggestion
   await expect(menu.getByRole("menuitem", { name: /^Paste/ })).toBeVisible();
 });
 
+test("emoji are drawn with the app's own colour font, not the system's", async ({ page }) => {
+  await mockApi(page);
+  await logIn(page);
+  // Second in the text stack, for emoji only: Inter still draws the letters.
+  const stack = await page.evaluate(() => getComputedStyle(document.body).fontFamily);
+  expect(stack).toMatch(/^"Inter Variable", "Invid Emoji",/);
+  const loaded = await page.evaluate(async () => (await document.fonts.load('16px "Invid Emoji"', "😀👍🏽🇦🇺")).map((face) => face.family));
+  expect(loaded).toEqual(["Invid Emoji"]);
+  expect(await page.evaluate(() => document.fonts.check('16px "Invid Emoji"', "A"))).toBe(true);
+  expect(await page.evaluate(async () => (await document.fonts.load('16px "Invid Emoji"', "A")).length)).toBe(0);
+});
+
 test("photos attach, preview, upload, send and open", async ({ page }) => {
   const api = await mockApi(page);
   await logIn(page);

@@ -1,5 +1,7 @@
 mod capture;
 mod downloads;
+#[cfg(target_os = "linux")]
+mod fonts;
 mod images;
 mod links;
 mod tunnel;
@@ -267,6 +269,10 @@ fn idle_ms() -> Option<u64> {
 }
 
 pub fn run() {
+    // Before GTK and WebKit start: no system colour fonts (see fonts.rs).
+    #[cfg(target_os = "linux")]
+    fonts::avoid_system_colour_fonts();
+
     // HTTPS to invid.au (tauri-plugin-http) and to the update feed
     // (tauri-plugin-updater) goes through reqwest 0.12 with rustls, which
     // takes the process-wide default provider when one is installed and only
