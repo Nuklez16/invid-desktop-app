@@ -41,6 +41,8 @@ export interface EventHost {
   refreshKnown(): void;
   /** Joins a channel's media with a token the server gave. */
   startMedia(channelId: string): Promise<void>;
+  /** A channel.join of this device's in flight: until it answers, the member list may already show it there. */
+  readonly joining: boolean;
 }
 
 export const list = <T,>(value: unknown): T[] | null => (Array.isArray(value) ? (value as T[]) : null);
@@ -162,7 +164,10 @@ export function applyEvent(host: EventHost, frame: Frame): void {
       // A person with several devices is listed once, in the channel of the
       // device in voice. That may be another device, so presence only ever
       // takes this one out of voice; joining, moves and voice.elsewhere put it in.
-      const elsewhere = state.voiceElsewhere && mine?.channelId && mine.channelId !== state.channelId ? mine.channelId : null;
+      // Listed in voice while this device is in none and isn't joining: the
+      // other device is (the server tells only a device in voice, by voice.elsewhere).
+      const elsewhere = mine?.channelId && mine.channelId !== state.channelId && (state.voiceElsewhere || (!state.channelId && !host.joining))
+        ? mine.channelId : null;
       // Whoever just disconnected was last seen now; the server sends no `member.known` for that.
       const knownMembers = state.knownMembers && withLeavers(state.knownMembers, state.members, members, Date.now());
       store.set({ members, knownMembers, channelId: mine?.channelId ? state.channelId : null, voiceElsewhere: elsewhere });

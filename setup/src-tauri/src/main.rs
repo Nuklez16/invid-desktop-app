@@ -180,6 +180,10 @@ fn main() {
                 .center()
                 .data_directory(install::webview_profile())
                 .build()?;
+            #[cfg(windows)]
+            if let Some(window) = app.get_webview_window("main") {
+                own_window_border(&window);
+            }
             Ok(())
         })
         // Closing mid-install would leave a half-written app behind.
@@ -197,4 +201,21 @@ fn main() {
                 install::remove_profile_after_exit();
             }
         });
+}
+
+/// Windows 11 draws the frameless window's 1px border itself, in the user's
+/// accent colour when they have Windows show it on window borders. The app's
+/// own control border (#2E2E31) instead; Windows 10 ignores the attribute.
+#[cfg(windows)]
+fn own_window_border(window: &WebviewWindow) {
+    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR};
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    // COLORREF is 0x00BBGGRR.
+    let colour: u32 = 0x0031_2E2E;
+    // SAFETY: a live window handle, and a COLORREF the size given.
+    unsafe {
+        DwmSetWindowAttribute(hwnd.0, DWMWA_BORDER_COLOR as u32, std::ptr::from_ref(&colour).cast(), size_of::<u32>() as u32);
+    }
 }

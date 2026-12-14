@@ -140,6 +140,8 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
       key={member.id}
       member={member}
       self={member.id === state.me?.id}
+      // Listed in voice, but on another of this person's devices: this one isn't in the channel.
+      elsewhere={member.id === state.me?.id && Boolean(member.channelId) && member.channelId === state.voiceElsewhere && member.channelId !== state.channelId}
       movable={mayMove && member.id !== state.me?.id && outranks(state, member)}
       drag={drag}
       held={drag.held?.member.id === member.id}
@@ -378,9 +380,11 @@ function CategoryGlyph({ image, icon }: { image: string | null; icon: string }) 
   return <img class="vcategory__image" src={image} alt="" draggable={false} onError={() => setFailed(image)} />;
 }
 
-function MemberRow({ member, self, movable, drag, held, watch, quality, keysChanged, colour, onMenu }: {
+function MemberRow({ member, self, elsewhere, movable, drag, held, watch, quality, keysChanged, colour, onMenu }: {
   member: Member;
   self: boolean;
+  /** This person's own row, in voice on another of their devices, not this one. */
+  elsewhere: boolean;
   /** Can be held and dropped into another voice channel. */
   movable: boolean;
   drag: MemberDrag;
@@ -400,13 +404,13 @@ function MemberRow({ member, self, movable, drag, held, watch, quality, keysChan
     });
   }, [watch, member.id]);
   const timedOut = typeof member.timeoutUntil === "number" && member.timeoutUntil > Date.now();
-  const status = [member.away && "away", timedOut && "timed out", member.serverMuted && "muted by an admin", member.deafened && "deafened", member.muted && !member.deafened && "muted", speaking && "talking", keysChanged && "security keys changed"].filter(Boolean).join(", ");
+  const status = [elsewhere && "in voice on your other device, not this one", member.away && "away", timedOut && "timed out", member.serverMuted && "muted by an admin", member.deafened && "deafened", member.muted && !member.deafened && "muted", speaking && "talking", keysChanged && "security keys changed"].filter(Boolean).join(", ");
   return (
     <li>
       <button
         type="button"
-        class={`vmember${speaking ? " is-speaking" : ""}${member.away ? " is-away" : ""}${held ? " is-held" : ""}`}
-        title={member.away ? `Away${member.awayMessage ? `: ${member.awayMessage}` : ""}` : undefined}
+        class={`vmember${speaking ? " is-speaking" : ""}${member.away ? " is-away" : ""}${elsewhere ? " is-elsewhere" : ""}${held ? " is-held" : ""}`}
+        title={elsewhere ? "In voice on your other device. Use Take voice back in the voice bar to join here." : member.away ? `Away${member.awayMessage ? `: ${member.awayMessage}` : ""}` : undefined}
         aria-label={status ? `${member.username}, ${status}` : member.username}
         draggable={false}
         // The avatar is an image the browser would drag itself, cancelling the hold.
@@ -420,6 +424,7 @@ function MemberRow({ member, self, movable, drag, held, watch, quality, keysChan
       >
         <Avatar name={member.username} src={member.avatar} size={24} round />
         <span class="vmember__name" style={colour ? { color: colour } : undefined}>{member.username}{self && " (you)"}</span>
+        {elsewhere && <span class="vmember__device"><Icon name="devices" size={14} />Other device</span>}
         {timedOut && <span class="vmember__flag is-timeout" title={`Timed out until ${untilLabel(member.timeoutUntil!)}`}><Icon name="timer" size={14} /></span>}
         {member.away && <span class="vmember__flag" title={member.awayMessage || "Away"}><Icon name="schedule" size={14} /></span>}
         {member.admin && <span class="vmember__admin" title="Admin"><Icon name="shield" size={14} /></span>}

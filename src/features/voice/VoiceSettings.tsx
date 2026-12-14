@@ -8,7 +8,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { Confirm } from "../../components/confirm";
 import { toast, toastError } from "../../components/toast";
-import { Icon, IconButton, Switch } from "../../components/ui";
+import { Icon, IconButton, Range, Switch } from "../../components/ui";
 import { loadVoicePrefs, saveVoicePrefs, type Hotkey, type TransmitMode, type VoicePrefs } from "../../services/voice/bookmarks";
 import { serverLabel, type VoiceClient, type VoiceState } from "../../services/voice/client";
 import { resetConfirmText } from "../../services/voice/deviceReset";
@@ -188,9 +188,8 @@ export function VoiceAudio({ prefs, change, onHotkeys, voice }: VoicePrefsProps 
                 <span class="vmeter__level" style={{ width: `${meterPercent(test.level)}%` }} />
                 <span class="vmeter__mark" style={{ left: `${meterPercent(prefs.sensitivity)}%` }} />
               </div>
-              <input
+              <Range
                 id="voice-sensitivity"
-                type="range"
                 min={METER_MIN}
                 max={METER_MAX}
                 step={1}
@@ -205,7 +204,7 @@ export function VoiceAudio({ prefs, change, onHotkeys, voice }: VoicePrefsProps 
         {prefs.transmit === "voice" && (
           <div class="field">
             <label for="voice-activation-release">Voice activation release delay: {prefs.voiceReleaseMs} ms</label>
-            <input id="voice-activation-release" type="range" min={50} max={1500} step={10} value={prefs.voiceReleaseMs} onInput={(event) => change({ voiceReleaseMs: Number(event.currentTarget.value) })} />
+            <Range id="voice-activation-release" min={50} max={1500} step={10} value={prefs.voiceReleaseMs} onInput={(event) => change({ voiceReleaseMs: Number(event.currentTarget.value) })} />
           </div>
         )}
 
@@ -218,7 +217,7 @@ export function VoiceAudio({ prefs, change, onHotkeys, voice }: VoicePrefsProps 
             {!talkKey && <div class="alert alert--info" role="status">Nobody will hear you until a push-to-talk key is set.</div>}
             <div class="field">
               <label for="voice-release">Keep transmitting after release: {prefs.pttReleaseMs} ms</label>
-              <input id="voice-release" type="range" min={0} max={1000} step={50} value={prefs.pttReleaseMs} onInput={(event) => change({ pttReleaseMs: Number(event.currentTarget.value) })} />
+              <Range id="voice-release" min={0} max={1000} step={50} value={prefs.pttReleaseMs} onInput={(event) => change({ pttReleaseMs: Number(event.currentTarget.value) })} />
             </div>
           </>
         )}
@@ -258,12 +257,12 @@ export function VoiceAudio({ prefs, change, onHotkeys, voice }: VoicePrefsProps 
         </div>
         <div class="field">
           <label for="voice-volume">Voice volume: {percentLabel(prefs.outputVolume)}</label>
-          <input id="voice-volume" type="range" min={0} max={1} step={0.05} value={prefs.outputVolume} onInput={(event) => change({ outputVolume: Number(event.currentTarget.value) })} />
+          <Range id="voice-volume" min={0} max={1} step={0.05} value={prefs.outputVolume} onInput={(event) => change({ outputVolume: Number(event.currentTarget.value) })} />
           <small class="voice-form__hint">Everyone in the channel and their screen shares. Right-click a person to turn only them down.</small>
         </div>
         <div class="field">
           <label for="voice-sound-volume">Sound pack volume: {percentLabel(prefs.soundVolume)}</label>
-          <input id="voice-sound-volume" type="range" min={0} max={1} step={0.05} value={prefs.soundVolume} onInput={(event) => change({ soundVolume: Number(event.currentTarget.value) })} />
+          <Range id="voice-sound-volume" min={0} max={1} step={0.05} value={prefs.soundVolume} onInput={(event) => change({ soundVolume: Number(event.currentTarget.value) })} />
         </div>
         <div class="vsettings__row">
           <span>Check that the speakers above are the ones you hear.</span>
@@ -394,9 +393,8 @@ export function VoiceSounds({ prefs, change }: VoicePrefsProps) {
         <div class="field">
           <label for="voice-mention-volume">Mention sound volume</label>
           <div class="vsettings__row">
-            <input
+            <Range
               id="voice-mention-volume"
-              type="range"
               min={0}
               max={1}
               step={0.05}

@@ -1,6 +1,6 @@
 [package]
 name = "invid-setup"
-version = "0.6.6"
+version = "0.6.8"
 description = "First-install setup for Invid Desktop on Windows"
 edition = "2024"
 
@@ -21,6 +21,7 @@ auto-launch = "=0.6.1"
 windows-registry = "0.6"
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
+  "Win32_Graphics_Dwm",
   "Win32_Security",
   "Win32_Storage_FileSystem",
   "Win32_System_Threading",

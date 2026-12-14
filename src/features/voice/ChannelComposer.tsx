@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { nameColour } from "../../services/voice/permissions";
-import { editEntries, openMenu } from "../../components/contextMenu";
+import { openFieldMenu } from "../../components/contextMenu";
+import { SpellLayer } from "../../components/spellcheck";
 import { toast, toastError } from "../../components/toast";
 import { Icon, IconButton, useDismiss } from "../../components/ui";
 import type { VoiceClient, VoiceState } from "../../services/voice/client";
@@ -268,7 +269,7 @@ export function ChannelComposer({ voice, state, place, field, draft: initialDraf
               }
             }}
             onBlur={() => setSuggest(null)}
-            onContextMenu={(event) => openMenu(event, editEntries(event.currentTarget))}
+            onContextMenu={(event) => openFieldMenu(event, event.currentTarget)}
             onKeyDown={(event) => {
               if (matches.length && suggest && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
                 event.preventDefault();
@@ -290,6 +291,7 @@ export function ChannelComposer({ voice, state, place, field, draft: initialDraf
               }
             }}
           />
+          <SpellLayer field={field} />
           <span class="popover-toggle" ref={pickerToggle}>
             <IconButton icon="mood" label="Emoji" size="md" active={picker} onClick={() => setPicker(!picker)} />
           </span>

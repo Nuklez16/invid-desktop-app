@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { toast, toastError } from "../../components/toast";
+import { SpellLayer } from "../../components/spellcheck";
 import { Avatar, Icon, IconButton, isAbort } from "../../components/ui";
 import type { Session } from "../../services/api/auth";
 import { addParticipants, compose, searchRecipients, type Person, type Thread } from "../../services/api/messages";
@@ -26,6 +27,7 @@ export function Compose({ session, friends, to, addTo, existing, onClose, onDone
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const field = useRef<HTMLInputElement>(null);
+  const message = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => field.current?.focus(), []);
 
@@ -174,6 +176,7 @@ export function Compose({ session, friends, to, addTo, existing, onClose, onDone
             <div class="composer__box">
               <div class="composer__row">
                 <textarea
+                  ref={message}
                   rows={2}
                   maxLength={4000}
                   placeholder="Write the first message"
@@ -187,6 +190,7 @@ export function Compose({ session, friends, to, addTo, existing, onClose, onDone
                     }
                   }}
                 />
+                <SpellLayer field={message} />
                 <button type="button" class="button button--primary button--sm" disabled={!ready} onClick={submit}>
                   <Icon name="send" size={16} />{group ? "Create group" : "Send"}
                 </button>

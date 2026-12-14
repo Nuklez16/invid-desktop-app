@@ -263,7 +263,6 @@
 
 .vpending progress {
   width: 48px;
-  accent-color: var(--ui-accent);
 }
 
 .vlightbox__image {

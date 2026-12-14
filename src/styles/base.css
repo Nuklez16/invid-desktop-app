@@ -6,6 +6,12 @@
   scrollbar-color: var(--ui-control-hover) transparent;
 }
 
+/* Selected text: Windows would paint it in the user's accent colour. */
+::selection {
+  background: var(--ui-selection);
+  color: var(--ui-text);
+}
+
 html,
 body,
 #app {
@@ -912,4 +918,199 @@ textarea::placeholder {
   clip-path: inset(50%);
   border: 0;
   white-space: nowrap;
+}
+
+/* Native controls, drawn by the app. Left to the system, Windows paints
+   sliders, radios, progress bars and dropdown lists in the user's accent
+   colour (Settings > Personalisation > Colours). */
+
+/* Sliders (Range in ui.tsx sets --fill, the value's share of the range). */
+input[type="range"] {
+  height: 18px;
+  margin: 0;
+  background: transparent;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+}
+
+input[type="range"]::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: var(--ui-radius-pill);
+  background: linear-gradient(to right, var(--ui-accent) var(--fill, 0%), var(--ui-control-border) var(--fill, 0%));
+}
+
+input[type="range"]::-webkit-slider-thumb {
+  width: 14px;
+  height: 14px;
+  margin-top: -5px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--ui-text);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 50%);
+  -webkit-appearance: none;
+}
+
+input[type="range"]:hover::-webkit-slider-thumb {
+  background: #fff;
+}
+
+input[type="range"]:focus-visible {
+  outline: none;
+}
+
+input[type="range"]:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 3px var(--ui-accent-line);
+}
+
+input[type="range"]:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+/* Radios (the option cards in Voice settings). */
+input[type="radio"] {
+  display: inline-grid;
+  flex: none;
+  place-content: center;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  border: 1px solid var(--ui-control-hover);
+  border-radius: 50%;
+  background: var(--ui-sunken);
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+}
+
+input[type="radio"]::before {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #fff;
+  content: "";
+  transform: scale(0);
+  transition: transform 80ms ease-out;
+}
+
+input[type="radio"]:checked {
+  border-color: var(--ui-accent);
+  background: var(--ui-accent);
+}
+
+input[type="radio"]:checked::before {
+  transform: scale(1);
+}
+
+/* Progress bars (uploads). */
+progress {
+  height: 4px;
+  overflow: hidden;
+  border: 0;
+  border-radius: var(--ui-radius-pill);
+  background: var(--ui-control-border);
+  appearance: none;
+  -webkit-appearance: none;
+}
+
+progress::-webkit-progress-bar {
+  background: var(--ui-control-border);
+}
+
+progress::-webkit-progress-value {
+  background: var(--ui-accent);
+  transition: width 120ms linear;
+}
+
+/* Dropdowns: the closed box wears .input; the list that opens is the
+   browser's, so its rows get the app's colours and the chosen one its accent. */
+select {
+  font: inherit;
+  color: inherit;
+}
+
+select.input {
+  padding-right: 34px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 4.5 6 8l3.5-3.5' fill='none' stroke='%238b8b91' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-position: right 12px center;
+  background-repeat: no-repeat;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+}
+
+select.input:disabled {
+  cursor: default;
+}
+
+select option {
+  background: var(--ui-raised);
+  color: var(--ui-text);
+}
+
+select option:checked {
+  background: var(--ui-accent);
+  color: #fff;
+}
+
+/* The colour picker's swatch (Roles): no system button around it. */
+input[type="color"] {
+  padding: 0;
+  border: 1px solid var(--ui-control-border);
+  background: transparent;
+  cursor: pointer;
+  -webkit-appearance: none;
+}
+
+input[type="color"]::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+
+input[type="color"]::-webkit-color-swatch {
+  border: 0;
+  border-radius: inherit;
+}
+
+/* Spell checking (SpellLayer in spellcheck.tsx): a copy of the text box's
+   text, invisible, lying over the box, with the misspelt words underlined. */
+.spell {
+  position: absolute;
+  z-index: 1;
+  overflow: hidden;
+  box-sizing: border-box;
+  border-style: solid;
+  border-color: transparent;
+  background: transparent;
+  color: transparent;
+  pointer-events: none;
+  user-select: none;
+}
+
+.spell[hidden] {
+  display: none;
+}
+
+.spell__text {
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.spell__wrong {
+  text-decoration: underline wavy var(--ui-danger-text);
+  text-decoration-skip-ink: none;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+
+/* The smoke test page (smoke.html). */
+body.smoke-page {
+  overflow: auto;
+  padding: 24px;
+}
+
+.smoke__brand {
+  margin: 0 0 12px;
+  font-family: var(--ui-font-brand);
 }

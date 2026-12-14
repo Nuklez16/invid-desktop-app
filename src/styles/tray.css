@@ -10,9 +10,12 @@ body.tray-page {
   overflow: hidden;
 }
 
+/* Its own edge, as the in-app popovers wear: the frameless window's system
+   edge is missing along the top on Windows, where the webview covers it. */
 .tray {
   width: 248px;
   padding: 6px;
+  border: 1px solid var(--ui-control-border);
   outline: none;
 }
 

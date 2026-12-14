@@ -2,7 +2,9 @@ import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { openSite, profilePath } from "../../app/native";
 import { ConfirmDialog, DELETED_REPLY_TEXT, DELETED_TEXT, deleteMessageConfirm, type Confirm } from "../../components/confirm";
-import { copyImage, copyText, editEntries, openMenu, saveImage, type MenuEntry } from "../../components/contextMenu";
+import { copyImage, copyText, openFieldMenu, openMenu, saveImage, type MenuEntry } from "../../components/contextMenu";
+import { SpellLayer } from "../../components/spellcheck";
+import { restorePlace, scrollPlaces, topOnScreen } from "../../components/scrollPlace";
 import { clockTime, dayLabel, messageTime, sameDay } from "../../components/time";
 import { toast, toastError } from "../../components/toast";
 import { useFocusReturn, useLayer, useScrimClose } from "../../components/layers";
@@ -134,6 +136,12 @@ export function ThreadView(props: Props) {
   const newest = useRef(0);
   const stick = useRef(true);
   const anchor = useRef<number | null>(null);
+  /**
+   * Where this conversation was left when the view last switched away (to a
+   * voice server, say): restored once its messages are back. Null when the
+   * reader was at the newest message, which is where a thread opens anyway.
+   */
+  const leftAt = useRef(((saved) => (saved && !saved.pinned && saved.id !== null ? { id: saved.id, top: saved.top } : null))(scrollPlaces.get(`dm:${id}`)));
   /** The draft put aside while a message is edited in the box; null when not editing. */
   const keptDraft = useRef<string | null>(null);
   const menuRoot = useRef<HTMLDivElement>(null);
@@ -199,6 +207,13 @@ export function ThreadView(props: Props) {
   useLayoutEffect(() => {
     const box = scroller.current;
     if (!box) return;
+    if (leftAt.current && messages.length) {
+      // Back on the message being read, if the first page still holds it.
+      const back = restorePlace(box, leftAt.current.id, leftAt.current.top);
+      stick.current = !back;
+      leftAt.current = null;
+      if (back) return;
+    }
     if (anchor.current !== null) {
       box.scrollTop += box.scrollHeight - anchor.current;
       anchor.current = null;
@@ -206,6 +221,31 @@ export function ThreadView(props: Props) {
       box.scrollTop = box.scrollHeight;
     }
   }, [messages, find]);
+
+  // Photos load after their message shows, and the list shrinks when the
+  // photo tray opens: neither changes `messages`. At the bottom, stay there.
+  useEffect(() => {
+    const box = scroller.current;
+    if (!box) return undefined;
+    const keep = () => {
+      if (stick.current) box.scrollTop = box.scrollHeight;
+    };
+    box.addEventListener("load", keep, true);
+    const observer = new ResizeObserver(keep);
+    observer.observe(box);
+    return () => {
+      box.removeEventListener("load", keep, true);
+      observer.disconnect();
+    };
+  }, []);
+
+  // Unmount hooks run while the list is still on the page, so it can be measured.
+  useLayoutEffect(() => () => {
+    const box = scroller.current;
+    if (!box) return;
+    const top = stick.current ? null : topOnScreen(box);
+    scrollPlaces.set(`dm:${id}`, { pinned: stick.current || !top, id: top?.id ?? null, top: top?.top ?? 0 });
+  }, []);
 
   function onScroll() {
     const box = scroller.current!;
@@ -635,7 +675,7 @@ export function ThreadView(props: Props) {
                   const reactions = Object.entries(message.reactions ?? {});
                   const usable = !message.deleted && !message.sending;
                   return (
-                    <div key={message.sending ? message.clientMsgId : message.id}>
+                    <div key={message.sending ? message.clientMsgId : message.id} data-message={message.sending ? undefined : message.id}>
                       {newDay && <div class="divider overline"><span />{dayLabel(message.createdAt)}<span /></div>}
                       {firstUnread && <div class="divider divider--new overline"><span />New messages<span /></div>}
                       {message.type === "system" ? (
@@ -790,8 +830,9 @@ export function ThreadView(props: Props) {
                           event.preventDefault();
                           addPhotos(files);
                         }}
-                        onContextMenu={(event) => openMenu(event, editEntries(event.currentTarget, addPhotos))}
+                        onContextMenu={(event) => openFieldMenu(event, event.currentTarget, addPhotos)}
                       />
+                      <SpellLayer field={input} />
                       <span class="popover-toggle" ref={pickerToggle}>
                         <IconButton icon="mood" label="Emoji" size="md" active={picker} onClick={() => setPicker(!picker)} />
                       </span>

@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { addToDictionary, ignoreWord, misspeltAt, suggest, type Word } from "../services/spell";
 import { handOverFocus } from "./layers";
 import { toast } from "./toast";
 import { Icon } from "./ui";
@@ -124,6 +125,42 @@ export function editEntries(field: Field, onImages?: (files: File[]) => void): M
   ];
 }
 
+/**
+ * A text field's menu: Cut, Copy, Paste and Select all, and over a misspelt
+ * word (SpellLayer) its suggestions, Add to dictionary and Ignore first.
+ */
+export function openFieldMenu(event: MouseEvent, field: Field, onImages?: (files: File[]) => void): void {
+  const edit = editEntries(field, onImages);
+  const box = field instanceof HTMLTextAreaElement && !field.readOnly && !field.disabled ? field : null;
+  const word = box && misspeltAt(box, event.clientX, event.clientY);
+  if (!box || !word) return openMenu(event, edit);
+  // The suggestions come from the checker's worker: hold the WebView's menu
+  // back now, and open ours at the same place once they are in.
+  event.preventDefault();
+  event.stopPropagation();
+  const at = { clientX: event.clientX, clientY: event.clientY, preventDefault() {}, stopPropagation() {} } as MouseEvent;
+  void suggest(word.text).then((suggestions) => {
+    openMenu(at, [
+      ...suggestions.slice(0, 5).map((suggestion): MenuEntry => ({ label: suggestion, run: () => replaceWord(box, word, suggestion) })),
+      !suggestions.length && { icon: "spellcheck", label: "No suggestions", disabled: true, run: () => undefined },
+      "rule",
+      { icon: "menu_book", label: "Add to dictionary", run: () => addToDictionary(word.text) },
+      { icon: "visibility_off", label: "Ignore", run: () => ignoreWord(word.text) },
+      "rule",
+      ...edit,
+    ]);
+  });
+}
+
+/** Puts a suggestion in place of a word, as typing would: it can be undone. */
+function replaceWord(field: HTMLTextAreaElement, word: Word, replacement: string): void {
+  // The text may have changed while the menu was open.
+  if (field.value.slice(word.start, word.end).replace(/’/gu, "'") !== word.text) return;
+  field.focus();
+  field.setSelectionRange(word.start, word.end);
+  document.execCommand("insertText", false, replacement);
+}
+
 async function paste(field: Field, onImages?: (files: File[]) => void): Promise<void> {
   field.focus();
   try {
@@ -167,7 +204,7 @@ export function ContextMenuHost() {
     const fallback = (event: MouseEvent) => {
       if (event.defaultPrevented || (import.meta.env.DEV && event.shiftKey)) return;
       const field = editableField(event.target);
-      if (field) return openMenu(event, editEntries(field));
+      if (field) return openFieldMenu(event, field);
       // Only text selected where the pointer is, not a selection elsewhere.
       const selection = window.getSelection();
       const text = selectedText();

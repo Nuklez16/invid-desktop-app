@@ -133,6 +133,15 @@ function MessageSettings({ prefs, onPrefs }: { prefs: Prefs; onPrefs: (prefs: Pr
           onChange={(soundFocused) => onPrefs({ ...prefs, soundFocused })}
         />
       </fieldset>
+      <fieldset class="vsettings__group">
+        <legend>Typing</legend>
+        <Switch
+          label="Check spelling"
+          hint="Underlines misspelt words in Australian English, in direct messages and channels. Right-click one for suggestions."
+          checked={prefs.spellcheck}
+          onChange={(spellcheck) => onPrefs({ ...prefs, spellcheck })}
+        />
+      </fieldset>
       {openAtSignIn.available && (
         <fieldset class="vsettings__group">
           <legend>Desktop</legend>

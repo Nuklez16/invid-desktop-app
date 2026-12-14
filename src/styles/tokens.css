@@ -1,5 +1,7 @@
 :root {
   color-scheme: dark;
+  /* Any native control still drawn by the system takes the app's accent, not Windows'. */
+  accent-color: var(--ui-accent);
   --ui-canvas: #0b0b0c;
   --ui-sunken: #0f0f10;
   --ui-surface: #141415;
@@ -27,13 +29,14 @@
   --ui-control-border: #2e2e31;
   --ui-control-hover: #45454a;
   --ui-focus-ring: 0 0 0 3px rgb(242 32 67 / 25%);
+  --ui-selection: rgb(242 32 67 / 35%);
   --ui-shadow-pop: 0 8px 24px rgb(0 0 0 / 50%);
   --ui-shadow-dialog: 0 24px 64px rgb(0 0 0 / 60%);
 
-  --ui-font-ui: "Inter Variable", system-ui, sans-serif;
-  --ui-font-display: "Saira Condensed", "Arial Narrow", sans-serif;
+  --ui-font-ui: "Inter Variable", "Invid Emoji", system-ui, sans-serif;
+  --ui-font-display: "Saira Condensed", "Invid Emoji", "Arial Narrow", sans-serif;
   --ui-font-brand: "Causten", var(--ui-font-display);
-  --ui-font-mono: ui-monospace, Menlo, Consolas, monospace;
+  --ui-font-mono: ui-monospace, Menlo, Consolas, "Invid Emoji", monospace;
 
   --ui-radius-control: 4px;
   --ui-radius-panel: 6px;
