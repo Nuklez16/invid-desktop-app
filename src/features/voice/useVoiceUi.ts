@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { Confirm } from "../../components/confirm";
-import { addressOf, loadBookmarks, removeBookmark, setStartupServer, type Bookmark } from "../../services/voice/bookmarks";
+import { addressOf, bookmarkSync, loadBookmarks, removeBookmark, setBookmarkSync, setStartupServer, type Bookmark } from "../../services/voice/bookmarks";
 import { serverLabel, useVoice, type VoiceClient, type VoiceState } from "../../services/voice/client";
 import type { Ended } from "../../services/voice/state";
 import { jumpTo } from "../../services/voice/incoming";
@@ -94,10 +94,27 @@ export interface VoiceUi {
 export function useVoiceUi(voice: VoiceClient): VoiceUi {
   const state = useVoice(voice);
   const [saved, setSaved] = useState<Bookmark[]>(loadBookmarks);
+  useEffect(() => {
+    const refresh = () => setSaved(loadBookmarks());
+    window.addEventListener("invid-bookmarks", refresh);
+    return () => window.removeEventListener("invid-bookmarks", refresh);
+  }, []);
   const [viewedAddress, setViewedAddress] = useState<Address | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [ask, setAsk] = useState<Ask | null>(null);
   const [confirm, setConfirm] = useState<Confirm | null>(null);
+  // Asked once per account, when there is something to sync. Closing the question leaves it off; Settings turns it on later.
+  useEffect(() => {
+    if (bookmarkSync() !== null || !loadBookmarks().length) return;
+    setBookmarkSync(false);
+    setConfirm({
+      title: "Sync your saved servers?",
+      body: "Invid can keep your saved voice servers on your Invid account, so your other devices show them too. Only their names and addresses are stored. "
+        + "Passwords and the certificates you trusted stay on this computer. You can change this in Settings, under Away.",
+      label: "Sync",
+      run: async () => setBookmarkSync(true),
+    });
+  }, []);
   const [connecting, setConnecting] = useState<{ bookmark?: Bookmark; auth?: ConnectAuth } | null>(null);
   const drafts = useRef(new Map<string, string>());
   const serverId = state.server?.id;
@@ -147,7 +164,18 @@ export function useVoiceUi(voice: VoiceClient): VoiceUi {
 
   const me = state.me;
   const join = (channel: Channel) => {
-    if (channel.kind === "voice") act("Couldn't join the channel", voice.join(channel.id));
+    if (channel.kind !== "voice") return;
+    // Joining here takes voice from the account's other device: asked first.
+    if (state.voiceElsewhere && channel.id !== state.channelId) {
+      setConfirm({
+        title: "Move voice to this computer?",
+        body: "You're in a voice channel on another device. Joining here makes that device leave its channel.",
+        label: "Join here",
+        run: () => voice.join(channel.id),
+      });
+      return;
+    }
+    act("Couldn't join the channel", voice.join(channel.id));
   };
   const createChannel = (kind: ChannelKind | "category", categoryId?: string | null) => setAsk({ kind: "newChannel", channelKind: kind, categoryId });
   const menus = { voice, state, join, setAsk, setConfirm };

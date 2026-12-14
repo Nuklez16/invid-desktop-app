@@ -10,7 +10,7 @@ export class ApiError extends Error {
 }
 
 export interface RequestOptions {
-  method?: "GET" | "POST" | "PATCH" | "DELETE";
+  method?: "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
   body?: object;
   /** A multipart body (file uploads). The browser sets the boundary header. */
   form?: FormData;
