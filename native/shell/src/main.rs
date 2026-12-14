@@ -29,6 +29,15 @@ impl ServerList {
             return;
         };
         let key = &event.keystroke;
+        if key.modifiers.control
+            && !key.modifiers.alt
+            && !key.modifiers.platform
+            && key.key == "enter"
+            && !event.is_held
+        {
+            self.register(cx);
+            return;
+        }
         if key.modifiers.control || key.modifiers.alt || key.modifiers.platform {
             return;
         }
@@ -50,15 +59,58 @@ impl ServerList {
             "escape" if self.pending.is_some() => {
                 self.pending.take();
                 self.generation += 1;
-                self.status = "Check cancelled".into();
+                self.status = "Request cancelled".into();
                 cx.notify();
                 return;
             }
             _ => return,
         };
+        if self.selected != Some(index) {
+            self.generation += 1;
+            self.pending.take();
+            self.status = "Press Enter to check this server".into();
+        }
         self.selected = Some(index);
         self.scroll
             .scroll_to_item(index, gpui::ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    fn register(&mut self, cx: &mut Context<Self>) {
+        use invid_core::{account, session::Error};
+        let Some(index) = self.selected else { return };
+        if self.pending.is_some() {
+            return;
+        }
+        self.generation += 1;
+        let generation = self.generation;
+        let request = self.discovery.register_device(index);
+        self.status = "Signing in and registering this device…".into();
+        self.pending = Some(cx.spawn(async move |this, cx| {
+            let status = match request.await {
+                Ok(()) => "Device registered · disconnected",
+                Err(Error::Account(account::Error::Expired)) => {
+                    "Sign in required · no active account"
+                }
+                Err(Error::Account(account::Error::Storage)) => "Cannot open the protected account",
+                Err(Error::Account(_)) => "Unable to obtain a voice pass",
+                Err(Error::Credential) => "Unable to open this account’s device",
+                Err(Error::PasswordRequired) => "Server password required",
+                Err(Error::Discovery(_) | Error::Identity) => "Unable to verify this server",
+                Err(Error::Full) => "Server full",
+                Err(Error::Banned) => "Access denied",
+                Err(Error::SlowDown) => "Too many attempts · try again later",
+                Err(Error::Timeout) => "Connection timed out",
+                Err(_) => "Device registration failed",
+            };
+            let _ = this.update(cx, |view, cx| {
+                if generation == view.generation {
+                    view.pending.take();
+                    view.status = status.into();
+                    cx.notify();
+                }
+            });
+        }));
         cx.notify();
     }
 
@@ -176,6 +228,32 @@ impl Render for ServerList {
                 .track_scroll(&self.scroll)
                 .flex_1(),
             )
+            .when(self.selected.is_some(), |view| {
+                view.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0xc3c3cb))
+                        .child("Uses your saved sign-in. Disconnects before joining voice."),
+                )
+                .child(
+                    div()
+                        .id("register")
+                        .p_2()
+                        .rounded_md()
+                        .bg(rgb(0x303036))
+                        .when(self.pending.is_none(), |button| {
+                            button
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(0x44444c)))
+                                .on_click(cx.listener(|view, _, _, cx| view.register(cx)))
+                        })
+                        .child(if self.pending.is_none() {
+                            "Register device · Ctrl+Enter"
+                        } else {
+                            "Cancel with Esc"
+                        }),
+                )
+            })
     }
 }
 
@@ -208,6 +286,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let profile = std::sync::Arc::new(profile);
     let Ok(discovery) = profile.discovery() else {
         eprintln!("Unable to start the network worker.");
         return ExitCode::FAILURE;

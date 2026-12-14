@@ -106,6 +106,13 @@ if [[ -n ${INVID_TEST_LOOPBACK_PIN:-} ]]; then
   kill -0 "$pid"
   import -window "$id" target/profile-keyboard.png
   if compare -metric AE target/profile-focus.png target/profile-keyboard.png null:; then exit 1; fi
+  # This handoff has no account. Both registration actions must report
+  # the missing sign-in without creating a new device or session.
+  xdotool key ctrl+Return
+  sleep 1
+  import -window "$id" target/profile-no-account.png
+  if compare -metric AE target/profile-no-account.png target/profile-keyboard.png null:; then exit 1; fi
+  test ! -e "$profile/native-session-v1.sealed"
   stop_shell
   unset pid
   start pointer
@@ -115,6 +122,12 @@ if [[ -n ${INVID_TEST_LOOPBACK_PIN:-} ]]; then
   kill -0 "$pid"
   import -window "$id" target/profile-pointer-result.png
   compare -metric AE target/profile-keyboard.png target/profile-pointer-result.png null:
+  xdotool mousemove --window "$id" 85 526 click 1
+  xdotool mousemove --window "$id" 240 380
+  sleep 1
+  import -window "$id" target/profile-no-account-click.png
+  compare -metric AE target/profile-no-account.png target/profile-no-account-click.png null:
+  test ! -e "$profile/native-session-v1.sealed"
 fi
 echo "Native import, single-instance exclusion and restart after process termination passed."
 TEST

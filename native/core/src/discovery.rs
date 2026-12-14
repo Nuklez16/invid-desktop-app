@@ -113,19 +113,46 @@ impl Servers {
 /// future cancels both the request and its connection driver.
 pub struct Discovery {
     runtime: tokio::runtime::Runtime,
-    servers: Arc<Servers>,
+    profile: Arc<crate::migration::NativeProfile>,
 }
 
 impl Discovery {
-    pub(crate) fn new(servers: Arc<Servers>) -> std::io::Result<Self> {
+    pub(crate) fn new(profile: Arc<crate::migration::NativeProfile>) -> std::io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()?;
-        Ok(Self { runtime, servers })
+        Ok(Self { runtime, profile })
     }
+    /// Explicit sign-in rehearsal. Keep the pass, session and private
+    /// account state off the UI thread. This does not join a voice room.
+    pub fn register_device(
+        &self,
+        index: usize,
+    ) -> impl Future<Output = Result<(), crate::session::Error>> + use<> {
+        use crate::session::Error;
+        let profile = self.profile.clone();
+        let job = self.runtime.spawn(async move {
+            let user = profile
+                .remembered()
+                .await
+                .map_err(Error::Account)?
+                .ok_or(Error::Account(crate::account::Error::Expired))?;
+            let peer = profile.connect_account(index, user.id, None).await?;
+            peer.transport
+                .connection
+                .close(0u32.into(), b"registration complete");
+            Ok(())
+        });
+        let cancel = Cancel(job.abort_handle());
+        async move {
+            let _cancel = cancel;
+            job.await.map_err(|_| Error::Transport)?
+        }
+    }
+
     pub fn check(&self, index: usize) -> impl Future<Output = Result<Status, Failure>> + use<> {
-        let servers = self.servers.clone();
+        let servers = self.profile.servers.clone();
         let job = self
             .runtime
             .spawn(async move { servers.discover(index).await });

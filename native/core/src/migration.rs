@@ -105,8 +105,8 @@ impl NativeProfile {
     }
 
     /// Provide a probe handle without sharing credentials or archive records.
-    pub fn discovery(&self) -> io::Result<crate::discovery::Discovery> {
-        crate::discovery::Discovery::new(self.servers.clone())
+    pub fn discovery(self: &std::sync::Arc<Self>) -> io::Result<crate::discovery::Discovery> {
+        crate::discovery::Discovery::new(self.clone())
     }
 
     /// Only server names cross into the initial GPUI view.
