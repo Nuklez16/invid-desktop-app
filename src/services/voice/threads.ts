@@ -20,7 +20,8 @@ export type ThreadChange = Partial<Pick<Thread, "name" | "archived" | "locked">>
 export const byActivity = (a: Thread, b: Thread) => (b.lastAt ?? b.createdAt) - (a.lastAt ?? a.createdAt);
 
 export class Threads {
-  constructor(private readonly host: ThreadHost) {}
+  private readonly host: ThreadHost;
+  constructor(host: ThreadHost) { this.host = host; }
 
   private get state() {
     return this.host.store.state;
@@ -77,4 +78,12 @@ export class Threads {
     }
     this.host.forget(threadId);
   }
+}
+
+/** Parent summaries can arrive before an encrypted reply finishes opening.
+ * For a thread with an origin, that summary already counts replies through
+ * lastAt. Standalone threads have no parent message to reconcile them. */
+export function countLiveReply(thread: Thread, createdAt: number): Thread {
+  if (thread.originId !== null && thread.lastAt !== null && thread.lastAt >= createdAt) return thread;
+  return { ...thread, count: thread.count + 1, lastAt: Math.max(thread.lastAt ?? createdAt, createdAt) };
 }

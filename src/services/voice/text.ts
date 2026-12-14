@@ -10,6 +10,7 @@ import { extractMentions, hasMentions, mentionLimitError } from "./mentions";
 import {
   firstUnread, holds, markTarget, openingRequest, PAGE_SIZE, windowOf, withLive, withNewer, withOlder, type Page,
 } from "./paging";
+import { countLiveReply } from "./threads";
 import { playSound } from "./sounds";
 import { EMPTY_TEXT, type ChannelText, type StateStore } from "./state";
 import { VoiceError, type OpenedText, type Reply, type SealedAttachment, type TextMessage } from "./types";
@@ -197,7 +198,8 @@ export class TextChannels {
     // The server sends no `thread` event for a message; its count and last time follow here.
     const thread = this.state.threads[channelId];
     if (thread && !already) {
-      this.host.store.set({ threads: { ...this.state.threads, [channelId]: { ...thread, count: thread.count + 1, lastAt: message.createdAt } } });
+      const next = countLiveReply(thread, message.createdAt);
+      if (next !== thread) this.host.store.set({ threads: { ...this.state.threads, [channelId]: next } });
     }
     const seen = (this.viewing === channelId || this.viewingThread === channelId) && document.hasFocus();
     if (message.author.id !== me && channelId === this.state.channelId) playSound("message");
