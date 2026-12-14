@@ -1,5 +1,5 @@
 [workspace]
-members = ["core", "shell"]
+members = ["core", "shell", "update"]
 resolver = "3"
 
 [workspace.package]

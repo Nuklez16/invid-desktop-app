@@ -22,6 +22,8 @@ if [[ ${#installers[@]} -ne 1 || ${installers[0]##*/} != *"_${version}_x64-setup
 fi
 installer=${installers[0]}
 signature="${installer}.sig"
+(cd native && cargo build --release --locked -p invid-update)
+native/target/release/invid-update windows "$version" "$installer"
 (
   cd "$artifact_dir"
   sha256sum --check "${installer##*/}.sha256"
@@ -88,15 +90,8 @@ r2 s3 cp "$scratch/latest.json" "s3://$bucket/$feed_key" \
   --content-type application/json --cache-control 'no-store' --only-show-errors
 r2 s3 cp "s3://$bucket/$feed_key" "$scratch/published.json" --only-show-errors
 cmp "$scratch/latest.json" "$scratch/published.json"
-printf 'Published Windows x64 update %s to %s/%s\n' "$version" "$bucket" "$feed_key"
-
-# Installed apps fetch the feed from the public hostname. Report what this
-# runner sees there without failing a publish that is already in the bucket.
-public=$(curl --silent --max-time 20 --output /dev/null --write-out '%{http_code}' \
-  "$origin/$feed_key?published=$(date +%s)" || true)
-if [[ $public == 200 ]]; then
-  printf 'The feed is public at %s/%s\n' "$origin" "$feed_key"
-else
-  printf '::warning::%s/%s answered %s to this runner. Check it from a normal network before relying on the update.\n' \
-    "$origin" "$feed_key" "$public"
-fi
+# A successful bucket read alone does not establish public availability.
+curl --fail --silent --show-error --max-time 20 \
+  "$origin/$feed_key?published=$(date +%s)" -o "$scratch/public.json"
+cmp "$scratch/latest.json" "$scratch/public.json"
+printf 'Verified %s update %s at %s/%s\n' "$prefix" "$version" "$origin" "$feed_key"

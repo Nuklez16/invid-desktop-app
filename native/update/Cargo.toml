@@ -1,0 +1,9 @@
+[package]
+name = "invid-update"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.22"
+minisign-verify = "=0.3.0"
+serde_json = "1"

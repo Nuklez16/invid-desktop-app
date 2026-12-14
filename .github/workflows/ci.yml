@@ -135,7 +135,7 @@ jobs:
   session-policy:
     # Public pull requests stay on disposable hosted infrastructure.
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 25
     defaults:
       run:
         working-directory: native
@@ -143,6 +143,16 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - run: cargo fmt --all --check
-      - run: cargo clippy --locked -p invid-core --all-targets -- -D warnings
-      - run: cargo test --locked -p invid-core
+      - run: sudo apt-get update && sudo apt-get install -y libpulse-dev libopus-dev gnome-keyring dbus-x11
+      # Format workspace members, leaving the external legacy engine under its own checks.
+      - run: cargo fmt --check
+      - run: cargo clippy --locked -p invid-core -p invid-update --all-targets -- -D warnings
+      - run: cargo test --locked -p invid-core -p invid-update
+      - name: Import through a disposable Secret Service
+        run: |
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          export HOME=$(mktemp -d) XDG_RUNTIME_DIR=$(mktemp -d)
+          dbus-run-session -- bash -ec '
+            head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+            cargo test --locked -p invid-core --lib migration::tests::protected_import -- --ignored --exact
+          '
