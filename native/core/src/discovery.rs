@@ -1,0 +1,158 @@
+//! Direct Protocol 2 discovery. No website credentials, cookies, proxy,
+//! redirects or loopback tunnel are involved.
+use crate::{IdentityError, Servers, voice_tls::Target};
+use http_body_util::{BodyExt, Empty, Limited};
+use hyper::{Request, StatusCode, body::Bytes, client::conn::http1};
+use hyper_util::rt::TokioIo;
+use serde::Deserialize;
+use std::{net::Ipv6Addr, sync::Arc, time::Duration};
+use tokio::{task::AbortHandle, time::timeout};
+
+const MAX_RESPONSE: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    InvalidBookmark,
+    Untrusted([u8; 32]),
+    Identity(IdentityError),
+    Transport,
+    Timeout,
+    InvalidResponse,
+    Protocol,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Info {
+    protocol: u32,
+    server_id: String,
+    password_required: bool,
+    online: u32,
+    max_users: u32,
+    version: String,
+    name: String,
+    #[serde(default)]
+    features: Vec<String>,
+}
+
+/// Only show values from a verified endpoint. A successful check does not
+/// imply that a voice session was established.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Status {
+    pub password_required: bool,
+    pub online: u32,
+    pub max_users: u32,
+}
+
+struct Cancel(AbortHandle);
+impl Drop for Cancel {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl Servers {
+    /// Check a saved server under a single deadline covering DNS through body.
+    pub async fn discover(&self, index: usize) -> Result<Status, Failure> {
+        timeout(Duration::from_secs(10), self.fetch_info(index))
+            .await
+            .map_err(|_| Failure::Timeout)?
+    }
+
+    async fn fetch_info(&self, index: usize) -> Result<Status, Failure> {
+        let bookmark = self.saved.get(index).ok_or(Failure::InvalidBookmark)?;
+        let target = Target::new(&bookmark.host, bookmark.port.get(), bookmark.pin)
+            .map_err(|_| Failure::InvalidBookmark)?;
+        let connected = target.connect().await;
+        let seen = target
+            .checker
+            .seen
+            .lock()
+            .map_err(|_| Failure::Transport)?
+            .ok_or(Failure::Transport)?;
+        if let Some(pin) = bookmark.pin {
+            if pin != seen.fingerprint {
+                return Err(Failure::Identity(IdentityError::ChangedCertificate));
+            }
+        } else if !seen.trusted {
+            return Err(Failure::Untrusted(seen.fingerprint));
+        }
+        let tls = connected.map_err(|_| Failure::Transport)?;
+        let authority = if let Ok(address) = bookmark.host.parse::<Ipv6Addr>() {
+            format!("[{address}]:{}", bookmark.port)
+        } else {
+            format!("{}:{}", bookmark.host, bookmark.port)
+        };
+        let request = Request::get("/api/info")
+            .header("Host", authority)
+            .header("Accept", "application/json")
+            .header("Connection", "close")
+            .body(Empty::<Bytes>::new())
+            .map_err(|_| Failure::InvalidBookmark)?;
+        let (mut send, connection) = http1::Builder::new()
+            .max_headers(64)
+            .max_buf_size(16384)
+            .handshake(TokioIo::new(tls))
+            .await
+            .map_err(|_| Failure::Transport)?;
+        let _cancel = Cancel(tokio::spawn(connection).abort_handle());
+        let response = send
+            .send_request(request)
+            .await
+            .map_err(|_| Failure::Transport)?;
+        if response.status() != StatusCode::OK {
+            return Err(Failure::InvalidResponse);
+        }
+        let body = Limited::new(response.into_body(), MAX_RESPONSE)
+            .collect()
+            .await
+            .map_err(|_| Failure::InvalidResponse)?
+            .to_bytes();
+        let info: Info = serde_json::from_slice(&body).map_err(|_| Failure::InvalidResponse)?;
+        if info.protocol != 2 {
+            return Err(Failure::Protocol);
+        }
+        if info.max_users == 0
+            || info.name.trim().is_empty()
+            || info.version.is_empty()
+            || info.features.len() > 256
+        {
+            return Err(Failure::InvalidResponse);
+        }
+        self.verify_identity(bookmark, &seen.fingerprint, &info.server_id)
+            .map_err(Failure::Identity)?;
+        Ok(Status {
+            password_required: info.password_required,
+            online: info.online,
+            max_users: info.max_users,
+        })
+    }
+}
+
+/// A single background runtime for user-initiated checks. Dropping the caller's
+/// future cancels both the request and its connection driver.
+pub struct Discovery {
+    runtime: tokio::runtime::Runtime,
+    servers: Arc<Servers>,
+}
+
+impl Discovery {
+    pub(crate) fn new(servers: Arc<Servers>) -> std::io::Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        Ok(Self { runtime, servers })
+    }
+    pub fn check(&self, index: usize) -> impl Future<Output = Result<Status, Failure>> + use<> {
+        let servers = self.servers.clone();
+        let job = self
+            .runtime
+            .spawn(async move { servers.discover(index).await });
+        let cancel = Cancel(job.abort_handle());
+        async move {
+            let _cancel = cancel;
+            job.await.map_err(|_| Failure::Transport)?
+        }
+    }
+}

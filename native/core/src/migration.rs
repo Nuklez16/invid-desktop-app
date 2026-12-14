@@ -39,7 +39,7 @@ fn read(path: &Path) -> io::Result<Vec<u8>> {
 /// even across an unclean shutdown.
 pub struct NativeProfile {
     imported: Option<Profile>,
-    servers: crate::Servers,
+    servers: std::sync::Arc<crate::Servers>,
     _lock: File,
 }
 
@@ -55,14 +55,16 @@ impl NativeProfile {
             validate_first_run(&mut sealed)?;
             return Ok(Self {
                 imported: None,
-                servers: crate::Servers::read(b"[]", None).map_err(|_| ErrorKind::InvalidData)?,
+                servers: crate::Servers::read(b"[]", None)
+                    .map_err(|_| ErrorKind::InvalidData)?
+                    .into(),
                 _lock: lock,
             });
         }
         let (profile, servers) = load_or_import(app_data)?;
         Ok(Self {
             imported: Some(profile),
-            servers,
+            servers: servers.into(),
             _lock: lock,
         })
     }
@@ -94,6 +96,11 @@ impl NativeProfile {
     /// An unconfigured profile has no identity and must not auto-connect.
     pub fn is_unconfigured(&self) -> bool {
         self.imported.is_none()
+    }
+
+    /// Provide a probe handle without sharing credentials or archive records.
+    pub fn discovery(&self) -> io::Result<crate::discovery::Discovery> {
+        crate::discovery::Discovery::new(self.servers.clone())
     }
 
     /// Only server names cross into the initial GPUI view.

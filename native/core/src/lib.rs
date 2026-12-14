@@ -1,12 +1,15 @@
 //! Desktop session policy independent of the UI, transport and timer executor.
 #![forbid(unsafe_code)]
+pub mod discovery;
 pub mod migration;
 pub mod reconnect;
+#[path = "../../../src-tauri/src/voice_tls.rs"]
+mod voice_tls;
 
 use serde::Deserialize;
 use std::num::NonZeroU16;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdentityError {
     ChangedCertificate,
     ChangedServer,

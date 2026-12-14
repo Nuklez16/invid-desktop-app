@@ -4,6 +4,14 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+webpki-roots = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+tokio-rustls = { version = "0.26", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs","std"] }
+hyper = { version = "1", features = ["client","http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 invid-engine = { path = "../../src-tauri/engine" }
 invid-devices = { path = "../../src-tauri/engine/devices" }
 dirs = "6"

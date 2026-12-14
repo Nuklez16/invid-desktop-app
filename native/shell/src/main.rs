@@ -1,15 +1,65 @@
-//! 1.1.0 offline development shell. Fresh setup must be requested explicitly.
+//! 1.1.0 development shell. Fresh setup must be requested explicitly.
 #![forbid(unsafe_code)]
 use gpui::{
     App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
     uniform_list,
 };
-use invid_core::migration::NativeProfile;
+use invid_core::{
+    IdentityError,
+    discovery::{Discovery, Failure},
+    migration::NativeProfile,
+};
 use std::{env, io, path::Path, process::ExitCode};
 
 struct ServerList {
     names: Vec<String>,
     unconfigured: bool,
+    discovery: Discovery,
+    pending: Option<gpui::Task<()>>,
+    status: String,
+    generation: u64,
+}
+
+impl ServerList {
+    fn check(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.pending.take();
+        self.generation += 1;
+        let generation = self.generation;
+        let check = self.discovery.check(index);
+        let name = self.names[index].clone();
+        self.status = format!("Checking {name}…");
+        self.pending = Some(cx.spawn(async move |this, cx| {
+            let result = match check.await {
+                Ok(info) => format!(
+                    "{}/{} online · {}",
+                    info.online,
+                    info.max_users,
+                    if info.password_required {
+                        "Password required"
+                    } else {
+                        "No password required"
+                    }
+                ),
+                Err(Failure::Untrusted(_)) => "Certificate is untrusted".into(),
+                Err(Failure::Identity(IdentityError::ChangedCertificate)) => {
+                    "Certificate changed".into()
+                }
+                Err(Failure::Identity(_)) => "Server identity mismatch".into(),
+                Err(Failure::Timeout) => "Check timed out".into(),
+                Err(Failure::Protocol) => "Unsupported server protocol".into(),
+                Err(Failure::InvalidResponse) => "Invalid server response".into(),
+                Err(Failure::InvalidBookmark) => "Invalid bookmark".into(),
+                Err(Failure::Transport) => "Secure connection failed".into(),
+            };
+            let _ = this.update(cx, |view, cx| {
+                if generation == view.generation {
+                    view.status = format!("{result} · {name}");
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
 }
 
 impl Render for ServerList {
@@ -23,10 +73,21 @@ impl Render for ServerList {
             .p_4()
             .gap_3()
             .child(div().text_xl().child("Invid"))
-            .child(div().text_sm().text_color(rgb(0xc3c3cb)).child(format!(
-                "Saved servers ({})   ·   Offline preview",
-                self.names.len()
-            )))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(0xc3c3cb))
+                    .child(format!("Saved servers ({})", self.names.len())),
+            )
+            .when(!self.names.is_empty(), |view| {
+                view.child(
+                    div()
+                        .text_sm()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(self.status.clone()),
+                )
+            })
             .when(self.names.is_empty(), |view| {
                 view.child(if self.unconfigured {
                     "Welcome to Invid"
@@ -38,11 +99,16 @@ impl Render for ServerList {
                 uniform_list(
                     "saved-servers",
                     self.names.len(),
-                    cx.processor(|view, range: std::ops::Range<usize>, _, _| {
+                    cx.processor(|view, range: std::ops::Range<usize>, _, cx| {
                         range
                             .map(|index| {
                                 div()
                                     .id(index)
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(0x303036)))
+                                    .on_click(
+                                        cx.listener(move |view, _, _, cx| view.check(index, cx)),
+                                    )
                                     .px_3()
                                     .h_10()
                                     .flex()
@@ -89,6 +155,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let Ok(discovery) = profile.discovery() else {
+        eprintln!("Unable to start the network worker.");
+        return ExitCode::FAILURE;
+    };
     let unconfigured = profile.is_unconfigured();
     let names = profile.server_names().map(str::to_owned).collect();
     gpui_platform::application().run(move |cx: &mut App| {
@@ -109,6 +179,10 @@ fn main() -> ExitCode {
                 cx.new(|_| ServerList {
                     names,
                     unconfigured,
+                    discovery,
+                    generation: 0,
+                    pending: None,
+                    status: "Select a server to check its status".into(),
                 })
             },
         )
