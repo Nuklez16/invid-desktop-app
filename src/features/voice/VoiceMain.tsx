@@ -90,7 +90,7 @@ export function VoiceMain({ ui }: { ui: VoiceUi }) {
       {ui.ask?.kind === "bans" && <BansDialog voice={voice} state={state} onConfirm={ui.setConfirm} onClose={close} />}
       {ui.confirm && <ConfirmDialog confirm={ui.confirm} onClose={() => ui.setConfirm(null)} />}
       {ui.connecting && (
-        <ConnectDialog voice={voice} bookmark={ui.connecting.bookmark} auth={ui.connecting.auth} onClose={ui.closeConnect} onConnected={ui.closeConnect} />
+        <ConnectDialog voice={voice} bookmark={ui.connecting.bookmark} auth={ui.connecting.auth} onClose={ui.closeConnect} onConnected={ui.closeConnect} onRemove={(server) => { ui.closeConnect(); ui.askRemove(server); }} />
       )}
     </>
   );

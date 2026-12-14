@@ -237,22 +237,20 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
                   {isLive(server) && <span class={`vswitcher__live${state.phase === "connected" ? "" : " is-waiting"}`}>{state.phase === "connected" ? "Connected" : state.phase === "reconnecting" ? "Reconnecting" : "Connecting"}</span>}
                   {sameAddress(server, viewed) && <Icon name="check" size={16} class="vswitcher__check" />}
                 </button>
-                {ui.saved.length > 1 && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    class="vswitcher__remove"
-                    aria-label={`Remove ${serverName(server)} from saved servers`}
-                    title={`Remove ${serverName(server)} from saved servers`}
-                    onClick={pick(() => {
-                      // This button unmounts with the switcher; park focus on the switcher so the dialog hands it back there.
-                      switchButton.current?.focus();
-                      ui.askRemove(server);
-                    })}
-                  >
-                    <Icon name="bookmark_remove" size={18} />
-                  </button>
-                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="vswitcher__remove"
+                  aria-label={`Remove ${serverName(server)} from saved servers`}
+                  title={`Remove ${serverName(server)} from saved servers`}
+                  onClick={pick(() => {
+                    // This button unmounts with the switcher; park focus on the switcher so the dialog hands it back there.
+                    switchButton.current?.focus();
+                    ui.askRemove(server);
+                  })}
+                >
+                  <Icon name="bookmark_remove" size={18} />
+                </button>
               </div>
             ))}
             {ui.saved.length > 0 && <span class="menu__rule" />}

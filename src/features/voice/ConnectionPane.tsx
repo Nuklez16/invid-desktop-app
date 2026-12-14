@@ -146,6 +146,8 @@ export function ConnectionPane({ ui }: { ui: VoiceUi }) {
   let note = "";
   let secondary: Action | null = null;
   let primary: Action | null = null;
+  /** For an end that trusting or asking again may not get past: the saved server can go. */
+  let remove: Action | null = null;
   let ticks = false;
   if (ended) {
     secondary = { label: "Close", icon: "close", run: close };
@@ -163,6 +165,8 @@ export function ConnectionPane({ ui }: { ui: VoiceUi }) {
           break;
         }
         if (!ended.message) primary = { label: "Try again", icon: "refresh", run: () => voice.tryAgain() };
+        // A changed identity is never connected to as saved: removing it is the way to add it afresh.
+        if (ended.code === "identity") remove = { label: "Remove from saved servers", icon: "bookmark_remove", danger: true, run: () => ui.askRemove(saved(ended.server)) };
         note = ended.message ? "You can close this and connect again later." : `${name} may be offline, or your internet connection may be down.`;
         ticks = !ended.message;
         break;
@@ -183,6 +187,7 @@ export function ConnectionPane({ ui }: { ui: VoiceUi }) {
       case "certificate":
         note = "That happens when the server was reinstalled, and also when someone is intercepting the connection. Only trust it if the server's owner confirms this fingerprint.";
         primary = { label: "Trust and connect", icon: "verified_user", run: () => again({ pin: ended.fingerprint }) };
+        remove = { label: "Remove from saved servers", icon: "bookmark_remove", danger: true, run: () => ui.askRemove(saved(ended.server)) };
         break;
       case "password":
         note = ended.wrong ? "Check the password with the server's owner and try again." : "The password was changed while you were connected. Ask the server's owner for the new one.";
@@ -256,6 +261,7 @@ export function ConnectionPane({ ui }: { ui: VoiceUi }) {
         )}
         <p class="vstate__note">{note}</p>
         <div class="vstate__actions">
+          {remove && ui.saved.some((item) => sameAddress(item, ended?.server)) && <ActionButton action={remove} />}
           {secondary && <ActionButton action={secondary} />}
           {primary && <ActionButton action={primary} primary />}
         </div>

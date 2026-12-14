@@ -19,12 +19,14 @@ export const voiceSupported = isTauri() ? onWindows || onLinux : Boolean(navigat
  * A saved server can start with a new certificate already trusted, or a
  * password, both from its connection pane.
  */
-export function ConnectDialog({ voice, bookmark, auth, onClose, onConnected }: {
+export function ConnectDialog({ voice, bookmark, auth, onClose, onConnected, onRemove }: {
   voice: VoiceClient;
   bookmark?: Bookmark;
   auth?: ConnectAuth;
   onClose: () => void;
   onConnected: () => void;
+  /** Asks to remove the saved server this dialog could not connect to. */
+  onRemove?: (bookmark: Bookmark) => void;
 }) {
   const [address, setAddress] = useState(bookmark ? addressOf(bookmark) : "");
   const [password, setPassword] = useState(auth?.password ?? "");
@@ -80,6 +82,13 @@ export function ConnectDialog({ voice, bookmark, auth, onClose, onConnected }: {
     }
   }
 
+  /** The saved server at the typed address, when its certificate or identity stands in the way. */
+  const parsedNow = parseAddress(address);
+  const stuck = onRemove && parsedNow ? findBookmark(parsedNow) : undefined;
+  const removeButton = stuck && (
+    <button type="button" class="button button--ghost" disabled={busy} onClick={() => onRemove?.(stuck)}>Remove saved server</button>
+  );
+
   // A saved server connects straight away.
   useEffect(() => {
     if (bookmark) void connect(auth?.pin);
@@ -130,6 +139,7 @@ export function ConnectDialog({ voice, bookmark, auth, onClose, onConnected }: {
         onClose={onClose}
         footer={(
           <>
+            {trust.changed && removeButton}
             <button type="button" class="button button--ghost" onClick={onClose}>Cancel</button>
             <button type="button" class="button button--primary" disabled={busy} onClick={() => void connect(trust.fingerprint)}>
               Trust and connect
@@ -141,7 +151,7 @@ export function ConnectDialog({ voice, bookmark, auth, onClose, onConnected }: {
           <p class="dialog__text">
             <strong>{address}</strong> is presenting a different certificate from the one you trusted before. That
             happens when the server was reinstalled, and also when someone is intercepting the connection. Only
-            continue if the server's owner confirms the new fingerprint.
+            continue if the server's owner confirms the new fingerprint. A reinstalled server is joined as a new one.
           </p>
         ) : (
           <p class="dialog__text">
@@ -162,6 +172,7 @@ export function ConnectDialog({ voice, bookmark, auth, onClose, onConnected }: {
       onClose={onClose}
       footer={(
         <>
+          {error && !keysFailed && removeButton}
           <button type="button" class="button button--ghost" onClick={onClose}>Cancel</button>
           <button type="submit" form="voice-connect" class="button button--primary" disabled={busy}>{busy ? "Connecting…" : "Connect"}</button>
         </>
