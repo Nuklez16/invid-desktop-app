@@ -127,3 +127,9 @@ Use a disposable Fedora guest with kwin, Qt Wayland, xdg-desktop-portal-kde, gno
 ```
 
 With no render node exposed, the virtual compositor started but the RPM did not complete the first paint check in 60 seconds. Treat that environment as unvalidated.
+
+### Current Windows profile gate
+
+The installed updater and populated profile jobs run independently on both guest images. Both are required. [The split run](https://github.com/Nuklez16/invid-desktop-app/actions/runs/49375610482) passed the ordinary installer on both images and the populated profile on Server 2022 with WebView2 131.0.2903.86. Server 2025 with WebView2 158.0.4370.61 reached the modified download but exposed no automation endpoint. A fresh WebView2 directory, desktop-shell launch, bounded retries and IPv4 and IPv6 loopback did not fix that. A [separate trial](https://github.com/Nuklez16/invid-desktop-app/actions/runs/49376014544) used the [application-specific setting documented by Microsoft](https://learn.microsoft.com/microsoft-edge/webview2/how-to/debug-visual-studio-code) on the disposable VM. It failed at the same point. The harness therefore retains process-local arguments only.
+
+The result does not establish a data loss bug or isolate the cause to the runtime version. The populated profile check remains failed on that guest. Track the investigation and Windows 10 and 11 validation in [#66](https://github.com/Nuklez16/invid-desktop-app/issues/66). Do not promote a run with this failure.
