@@ -62,7 +62,7 @@ try {
       -WorkingDirectory $work.FullName -ArgumentList "-NoProfile -NonInteractive -File `"$client`" -Check profile -StandardUser" `
       -RedirectStandardOutput "$work\result.log" -RedirectStandardError "$work\diagnostic.log"
     if (!$worker.WaitForExit(360000)) { throw 'Client fixture timed out' }
-    Get-Content "$work\result.log" | Select-String '^(Verified |Observed |WebView2 versions|Fixture WebView|Test listener|Installed signed|Standard user)'
+    Get-Content "$work\result.log" | Where-Object { $_ -match '^(Verified |Observed |WebView2 versions|Fixture WebView|Test listener|Installed signed|Standard user)' }
     if ($worker.ExitCode -ne 0) {
       Get-Content "$work\diagnostic.log" | Select-Object -Last 18 | ForEach-Object { $_.Substring(0,[Math]::Min(180,$_.Length)) }
       throw 'Standard user validation failed'

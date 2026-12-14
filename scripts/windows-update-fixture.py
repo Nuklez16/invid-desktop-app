@@ -25,7 +25,9 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/bridge.exe":
             data = bytearray(package.read_bytes())
             marker = "valid"
-            if not (Path("retry").exists() or Path("client/retry").exists()):
+            if not (Path("resume").exists() or Path("client/resume").exists()):
+                marker = "interrupted"
+            elif not (Path("retry").exists() or Path("client/retry").exists()):
                 data[-1] ^= 1
                 marker = "corrupt"
         else:
@@ -35,7 +37,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json" if path.endswith(".json") else "application/octet-stream")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        # Advertise the actual length but disconnect mid-download on first run.
+        self.wfile.write(data[:len(data) // 2] if marker == "interrupted" else data)
         Path(marker).touch()
 
 

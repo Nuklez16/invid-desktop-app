@@ -46,6 +46,14 @@ try {
   }
   $app = Start-Process $exe -PassThru
   Wait-ForMarker legacy
+  Wait-ForMarker interrupted
+  Start-Sleep 4
+  if ($app.HasExited -or (Get-FileHash $exe).Hash -ne $before -or (Get-ItemProperty $reg).DisplayVersion -ne '0.7.0' -or (Test-Path restarted)) { throw 'Interrupted download changed installation' }
+  $app.Kill()
+  if (!$app.WaitForExit(10000)) { throw 'Client still running after truncated download' }
+  New-Item (Join-Path $work.FullName resume) -ItemType File | Out-Null
+  Start-Sleep 2
+  $app = Start-Process $exe -PassThru
   Wait-ForMarker corrupt
   Start-Sleep 6
   if ($app.HasExited -or (Get-FileHash $exe).Hash -ne $before -or (Get-ItemProperty $reg).DisplayVersion -ne '0.7.0' -or (Test-Path restarted)) { throw 'Modified package changed installation' }
