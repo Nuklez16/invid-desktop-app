@@ -1,4 +1,6 @@
-# Desktop 1.0 migration evidence
+# Desktop migration evidence
+
+See the [1.0.0 bridge and 1.1.0 native upgrade path](bridge.md).
 
 [Tracker #63](https://github.com/Nuklez16/invid-desktop-app/issues/63). On 14 December 2026 the fetched develop tip bd349467d1a550376d13c4a772c5ca5569639afe (0.6.8) was an ancestor of master and v0.7.0 at 8e298bdfcbd13c4a93a9a91e5f280e1e603fcc75. Fast-forwarding brought in Linux voice, capture and playback. The original checkout's uncommitted bookmark and signature work is excluded.
 

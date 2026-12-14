@@ -40,3 +40,14 @@ The [upstream DEB](https://github.com/Nuklez16/invid-desktop-app/releases/tag/v0
 WebKitGTK 2.54.3, GTK 3.24.49, Xvfb 21.1.16 at 1280 by 1024, no GPU device access. [Raw results](../../benchmarks/desktop-0.7.0.json) include one fresh profile and three restarts without flushing OS caches. Time from spawn until the red retry button first appears at (550,495), sampled at 20 ms plus capture cost. [Offline prompt](reference/production-deb-offline.png) appeared at 2086.73 ms initially, median 635.50 ms on restart. The probe clicks Continue without updating and waits three seconds before measuring ten seconds at [login](reference/production-deb-login.png).
 
 All four samples include the desktop, WebKit network process and two WebKit web processes. Warm medians were 340280 KiB private clean plus dirty and 799980 KiB summed RSS (counts shared pages repeatedly), with 2.785% of one core from process ticks. Excludes the display server and bus services. These are offline signed-out observations using a virtual display. They do not establish online startup, connected resource use or GPU performance. Repeat using the native client under matched conditions before estimating savings.
+
+## Bridge comparison on 15 December 2026
+
+Same development host and offline procedure as above, using the extracted 1.0.0 DEB (develop a32089d, Rust 1.100.1, SHA-256 d1e4f5e05075acc904685d3eaff1d3008ab2ff9321dc9f89af8b9a116270d750). [Raw samples](../../benchmarks/desktop-1.0.0.json) include concurrent test activity.
+
+| Desktop | First prompt ms | Warm median ms | Warm private KiB | Warm summed RSS KiB | Idle % of one core |
+|---|---:|---:|---:|---:|---:|
+| 0.7.0 | 2086.73 | 635.50 | 340280 | 799980 | 2.785 |
+| 1.0.0 | 2128.37 | 641.11 | 350160 | 815660 | 2.885 |
+
+The bridge still runs WebKit. Warm private memory rose 2.9%, prompt time rose 0.9% and idle CPU rose 0.100 percentage points in these runs. Only three warm samples were collected. Repeat under controlled load before attributing differences to the bridge. This does not measure a signed update download, connected voice or the future native application.
