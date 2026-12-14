@@ -153,6 +153,30 @@ impl Audio {
     }
 }
 
+/// How far the stream furthest ahead may lead before streams with less are
+/// taken as quiet (paused, or ending) and filled with silence: 50 ms.
+const LEAD: usize = PACKET * 5;
+
+/// Mixes the next 10 ms of every stream into `mixed`, once every stream has
+/// it, or once one stream is `LEAD` ahead. Each packet takes 10 ms from every
+/// stream, so two streams playing at once keep real time rather than each
+/// making packets of its own. False when there is nothing to send yet.
+fn mix(buffers: &mut [&mut Vec<f32>], mixed: &mut [f32]) -> bool {
+    let most = buffers.iter().map(|buffer| buffer.len()).max().unwrap_or(0);
+    let least = buffers.iter().map(|buffer| buffer.len()).min().unwrap_or(0);
+    if most < PACKET || (least < PACKET && most < LEAD) {
+        return false;
+    }
+    mixed.fill(0.);
+    for buffer in buffers.iter_mut() {
+        let take = buffer.len().min(PACKET);
+        for (sum, sample) in mixed.iter_mut().zip(buffer.drain(..take)) {
+            *sum += sample;
+        }
+    }
+    true
+}
+
 /// One of the app's playback streams being recorded.
 struct Recording {
     input: u32,
@@ -238,15 +262,8 @@ fn record(id: &str, sound: &mpsc::Sender<Vec<u8>>, stop: &AtomicBool, ready: &st
             let excess = samples.len().saturating_sub(PACKET * 20);
             samples.drain(..excess);
         }
-        // A packet once any stream has one; streams with less add what they have.
-        while recordings.iter().any(|recording| recording.samples.len() >= PACKET) {
-            mixed.fill(0.);
-            for recording in &mut recordings {
-                let take = recording.samples.len().min(PACKET);
-                for (sum, sample) in mixed.iter_mut().zip(recording.samples.drain(..take)) {
-                    *sum += sample;
-                }
-            }
+        let mut buffers: Vec<&mut Vec<f32>> = recordings.iter_mut().map(|recording| &mut recording.samples).collect();
+        while mix(&mut buffers, &mut mixed) {
             let bytes: Vec<u8> = mixed.iter().flat_map(|sample| sample.clamp(-1., 1.).to_le_bytes()).collect();
             let _ = sound.try_send(audio_message(48000, 2, &bytes));
         }
@@ -257,4 +274,52 @@ fn record(id: &str, sound: &mpsc::Sender<Vec<u8>>, stop: &AtomicBool, ready: &st
     }
     context.disconnect();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn packets(buffers: &mut [Vec<f32>]) -> Vec<Vec<f32>> {
+        let mut mixed = vec![0f32; PACKET];
+        let mut out = Vec::new();
+        let mut refs: Vec<&mut Vec<f32>> = buffers.iter_mut().collect();
+        while mix(&mut refs, &mut mixed) {
+            out.push(mixed.clone());
+        }
+        out
+    }
+
+    #[test]
+    fn two_streams_keep_real_time() {
+        // 30 ms from each of two streams playing at once: 3 packets, not 6.
+        let mut buffers = [vec![0.25; PACKET * 3], vec![0.5; PACKET * 3]];
+        let mixed = packets(&mut buffers);
+        assert_eq!(mixed.len(), 3);
+        assert!(mixed.iter().flatten().all(|&sample| sample == 0.75));
+    }
+
+    #[test]
+    fn waits_for_a_stream_behind_then_fills_a_quiet_one_with_silence() {
+        // One stream has 20 ms, the other none yet: wait.
+        let mut buffers = [vec![0.5; PACKET * 2], Vec::new()];
+        assert!(packets(&mut buffers).is_empty());
+        assert_eq!(buffers[0].len(), PACKET * 2);
+        // 50 ms ahead: the quiet stream adds what it has, then silence, and
+        // the sound goes on 10 ms at a time, 40 ms behind, in real time.
+        let mut buffers = [vec![0.5; LEAD], vec![0.25; PACKET / 2]];
+        let mixed = packets(&mut buffers);
+        assert_eq!(mixed.len(), 1);
+        assert_eq!((mixed[0][0], mixed[0][PACKET - 1]), (0.75, 0.5));
+        assert_eq!((buffers[0].len(), buffers[1].len()), (LEAD - PACKET, 0));
+        buffers[0].extend([0.5; PACKET]);
+        assert_eq!(packets(&mut buffers).len(), 1);
+    }
+
+    #[test]
+    fn one_stream_sends_each_packet_as_it_comes() {
+        let mut buffers = [vec![0.5; PACKET * 2 + 10]];
+        assert_eq!(packets(&mut buffers).len(), 2);
+        assert_eq!(buffers[0].len(), 10);
+    }
 }
