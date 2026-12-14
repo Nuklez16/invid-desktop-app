@@ -60,7 +60,22 @@ try {
     $probe.Start()
     $env:INVID_TEST_PORT = $probe.LocalEndpoint.Port
     $probe.Stop()
-    $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$env:INVID_TEST_PORT --remote-debugging-address=127.0.0.1"
+    # Microsoft documents both the environment and executable-specific
+    # settings for WebView2 test automation. Never overwrite an existing value.
+    # https://learn.microsoft.com/microsoft-edge/webview2/how-to/debug-visual-studio-code
+    $arguments = "--remote-debugging-port=$env:INVID_TEST_PORT"
+    if ([Environment]::OSVersion.Version.Build -ge 26100) {
+      $argsPath = 'HKCU:\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+      $clientName = [IO.Path]::GetFileName($exe)
+      if (!(Test-Path $argsPath)) { New-Item -Path $argsPath -Force | Out-Null }
+      if ((Get-Item $argsPath).GetValueNames() -contains '*' -or (Get-Item $argsPath).GetValueNames() -contains $clientName) {
+        throw 'Existing browser arguments on disposable runner'
+      }
+      New-ItemProperty -Path $argsPath -Name $clientName -PropertyType String -Value $arguments | Out-Null
+      $testArgsAdded = $true
+    } else {
+      $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $arguments
+    }
   }
   $app = Start-Process $exe -PassThru
   Wait-ForMarker legacy
@@ -111,6 +126,7 @@ try {
   Write-Host 'Installed signed 1.0.0 in place after rejecting modified package'
 } finally {
   [IO.File]::WriteAllBytes($hostsFile, $original)
+  if ($testArgsAdded) { Remove-ItemProperty -Path $argsPath -Name $clientName }
   if ($cert) { Remove-Item -LiteralPath "Cert:\LocalMachine\Root\$($cert.Thumbprint)" }
   Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($exe)) -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe } | Stop-Process -Force -ErrorAction SilentlyContinue
   if ($server -and !$server.HasExited) { $server.Kill() }
