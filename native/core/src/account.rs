@@ -27,6 +27,8 @@ pub enum Error {
     Storage,
     Cancelled,
     AlreadySignedIn,
+    /// The website holds a newer copy of what was being changed.
+    Conflict,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -73,21 +75,53 @@ pub enum Login {
     TwoFactor(Challenge),
 }
 
-trait Api: Sync {
+pub(crate) trait Api: Sync {
     fn post(
         &self,
         path: &'static str,
         body: Value,
         access: Option<&str>,
     ) -> impl Future<Output = Result<Value, Error>> + Send;
+
+    /// An authenticated request to a resource under the website's API.
+    fn call(
+        &self,
+        _method: hyper::Method,
+        _path: String,
+        _body: Option<Value>,
+        _access: &str,
+    ) -> impl Future<Output = Result<Value, Error>> + Send {
+        async { Err(Error::Network) }
+    }
 }
 
-struct Site;
+pub(crate) struct Site;
 impl Api for Site {
     async fn post(
         &self,
         path: &'static str,
         body: Value,
+        access: Option<&str>,
+    ) -> Result<Value, Error> {
+        Self::exchange(hyper::Method::POST, path, Some(body), access).await
+    }
+
+    async fn call(
+        &self,
+        method: hyper::Method,
+        path: String,
+        body: Option<Value>,
+        access: &str,
+    ) -> Result<Value, Error> {
+        Self::exchange(method, &path, body, Some(access)).await
+    }
+}
+
+impl Site {
+    async fn exchange(
+        method: hyper::Method,
+        path: &str,
+        body: Option<Value>,
         access: Option<&str>,
     ) -> Result<Value, Error> {
         timeout(Duration::from_secs(15), async {
@@ -107,7 +141,9 @@ impl Api for Site {
                 .connect(HOST.try_into().map_err(|_| Error::Network)?, tcp)
                 .await
                 .map_err(|_| Error::Network)?;
-            let mut request = Request::post(format!("/mobile{path}"))
+            let mut request = Request::builder()
+                .method(method)
+                .uri(format!("/mobile{path}"))
                 .header("Host", HOST)
                 .header("Accept", "application/json")
                 .header("Content-Type", "application/json")
@@ -118,7 +154,10 @@ impl Api for Site {
                 value.set_sensitive(true);
                 request = request.header("Authorization", value);
             }
-            let data = Zeroizing::new(serde_json::to_vec(&body).map_err(|_| Error::Invalid)?);
+            let data = Zeroizing::new(match &body {
+                Some(body) => serde_json::to_vec(body).map_err(|_| Error::Invalid)?,
+                None => Vec::new(),
+            });
             let request = request
                 .body(Full::new(Bytes::from_owner(data)))
                 .map_err(|_| Error::Invalid)?;
@@ -133,6 +172,9 @@ impl Api for Site {
             let status = reply.status();
             if status.as_u16() == 401 {
                 return Err(Error::Refused);
+            }
+            if status.as_u16() == 409 {
+                return Err(Error::Conflict);
             }
             if !status.is_success() {
                 return Err(Error::Network);
@@ -413,6 +455,39 @@ impl NativeProfile {
                 Err(Error::Refused) if attempt == 0 => self.rotate(&mut state, api).await?,
                 Err(error) => return Err(error),
                 Ok(value) => return Ok(Zeroizing::new(field(&value, "pass")?)),
+            }
+        }
+        Err(Error::Refused)
+    }
+
+    /// An authenticated request for the signed-in account, refreshing the
+    /// access token once when the website no longer accepts it.
+    pub(crate) async fn authorised(
+        &self,
+        api: &impl Api,
+        user: u64,
+        method: hyper::Method,
+        path: String,
+        body: Option<Value>,
+    ) -> Result<Value, Error> {
+        let mut state = self.account.lock().await;
+        self.restore(&mut state).await?;
+        let active = state
+            .active
+            .as_ref()
+            .filter(|a| a.stored.user.id == user)
+            .ok_or(Error::Expired)?;
+        if active.access.is_empty() {
+            self.rotate(&mut state, api).await?;
+        }
+        for attempt in 0..2 {
+            let active = state.active.as_ref().ok_or(Error::Expired)?;
+            match api
+                .call(method.clone(), path.clone(), body.clone(), &active.access)
+                .await
+            {
+                Err(Error::Refused) if attempt == 0 => self.rotate(&mut state, api).await?,
+                other => return other,
             }
         }
         Err(Error::Refused)

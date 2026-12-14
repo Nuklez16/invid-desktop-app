@@ -1,6 +1,7 @@
 //! Desktop session policy independent of the UI, transport and timer executor.
 #![forbid(unsafe_code)]
 pub mod account;
+pub mod bookmarks_sync;
 mod device;
 pub mod discovery;
 pub mod migration;
@@ -166,6 +167,47 @@ impl Servers {
         entry.pin = Some(pin);
         entry.server_id = Some(server_id.to_owned());
         entry.name = name.to_owned();
+        Self::checked(saved, self.resume.clone())
+    }
+
+    /// The list after a sync with the account: servers without an identity
+    /// stay as they are, synced ones keep their place and local trust, ones
+    /// removed elsewhere go, and new ones arrive last with no trust.
+    pub(crate) fn synced<'a>(
+        &self,
+        result: impl Iterator<Item = (&'a str, &'a str, &'a str, u16)> + Clone,
+    ) -> Result<Self, ImportError> {
+        let mut saved = Vec::new();
+        for b in &self.saved {
+            match &b.server_id {
+                None => saved.push(b.clone()),
+                Some(id) => {
+                    if let Some((_, name, ..)) = result.clone().find(|(other, ..)| other == id) {
+                        saved.push(Bookmark {
+                            name: name.to_owned(),
+                            ..b.clone()
+                        });
+                    }
+                }
+            }
+        }
+        for (id, name, host, port) in result {
+            if self
+                .saved
+                .iter()
+                .any(|b| b.server_id.as_deref() == Some(id))
+            {
+                continue;
+            }
+            saved.push(Bookmark {
+                host: host.to_owned(),
+                port: NonZeroU16::new(port).ok_or(ImportError::InvalidRecord)?,
+                name: name.to_owned(),
+                pin: None,
+                server_id: Some(id.to_owned()),
+                startup: false,
+            });
+        }
         Self::checked(saved, self.resume.clone())
     }
 

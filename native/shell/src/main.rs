@@ -29,6 +29,8 @@ struct ServerList {
     pending: Option<gpui::Task<()>>,
     status: String,
     generation: u64,
+    /// Whether saved servers sync with the account; None before it is chosen.
+    sync: Option<bool>,
 }
 
 impl ServerList {
@@ -73,6 +75,10 @@ impl ServerList {
                 "o" => {
                     self.prompt = Some(Prompt::new(Step::Logout));
                     cx.notify();
+                    return;
+                }
+                "y" => {
+                    self.sync_servers(Some(self.sync != Some(true)), cx);
                     return;
                 }
                 _ => {}
@@ -216,6 +222,57 @@ impl ServerList {
         .detach();
         cx.notify();
     }
+    /// Bring the saved servers in line with the account's other devices,
+    /// first recording a new choice. Skipped while connected or busy: a
+    /// session addresses its server by position in the list.
+    fn sync_servers(&mut self, choice: Option<bool>, cx: &mut Context<Self>) {
+        use invid_core::bookmarks_sync::SyncError;
+        if self.pending.is_some() || self.prompt.is_some() || self.account_busy {
+            return;
+        }
+        if choice.is_none() && self.sync != Some(true) {
+            return;
+        }
+        let job = self.discovery.sync(choice);
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |view, cx| {
+                if let Some(on) = choice
+                    && !matches!(result, Err(SyncError::Storage | SyncError::SignedOut))
+                {
+                    view.sync = Some(on);
+                    view.status = if on {
+                        "Saved servers sync with your account · names and addresses only"
+                    } else {
+                        "Saved servers stay on this computer"
+                    }
+                    .into();
+                }
+                match result {
+                    Ok(true) if view.pending.is_none() => {
+                        view.names = view.discovery.names();
+                        view.selected = None;
+                        view.status = "Saved servers updated from your account".into();
+                    }
+                    Err(SyncError::Conflict) => {
+                        view.status =
+                            "A saved server changed here and on another device · remove it on one"
+                                .into();
+                    }
+                    Err(SyncError::SignedOut) if choice.is_some() => {
+                        view.status = "Sign in to sync saved servers".into();
+                    }
+                    Err(SyncError::Storage) if choice.is_some() => {
+                        view.status = "Cannot save to the protected profile".into();
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Save the certificate just confirmed, then connect with it.
     fn trust(&mut self, index: usize, fingerprint: [u8; 32], cx: &mut Context<Self>) {
         if self.selected != Some(index) {
@@ -296,6 +353,8 @@ impl ServerList {
                     Err(_) => "Unable to remove this server",
                 }
                 .into();
+                // The removal reaches the account's other devices.
+                view.sync_servers(None, cx);
                 cx.notify();
             });
         }));
@@ -815,6 +874,19 @@ impl Render for ServerList {
                                 cx.notify();
                             }))
                             .child("Sign out · Ctrl+O"),
+                    )
+                    .child(
+                        div()
+                            .id("sync")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.sync_servers(Some(v.sync != Some(true)), cx);
+                            }))
+                            .child(if self.sync == Some(true) {
+                                "☑ Sync servers · Ctrl+Y"
+                            } else {
+                                "☐ Sync servers · Ctrl+Y"
+                            }),
                     ),
             )
         })
@@ -881,22 +953,48 @@ fn main() -> ExitCode {
                 window.set_window_title("Invid");
                 let focus = cx.focus_handle();
                 window.focus(&focus, cx);
-                cx.new(|_| ServerList {
-                    prompt: None,
-                    account_busy: false,
-                    remember: false,
-                    focus,
-                    scroll: gpui::UniformListScrollHandle::new(),
-                    selected: None,
-                    names,
-                    channels: Default::default(),
-                    members: Default::default(),
-                    connected: false,
-                    unconfigured,
-                    discovery,
-                    generation: 0,
-                    pending: None,
-                    status: initial_status,
+                cx.new(|cx| {
+                    // The choice is read from the protected profile, then
+                    // the list is kept in step about once a minute.
+                    let choice = discovery.sync_choice();
+                    let timer = cx.background_executor().clone();
+                    cx.spawn(async move |this, cx| {
+                        let choice = choice.await;
+                        if this
+                            .update(cx, |view: &mut ServerList, _| view.sync = choice)
+                            .is_err()
+                        {
+                            return;
+                        }
+                        loop {
+                            if this
+                                .update(cx, |view, cx| view.sync_servers(None, cx))
+                                .is_err()
+                            {
+                                return;
+                            }
+                            timer.timer(std::time::Duration::from_secs(60)).await;
+                        }
+                    })
+                    .detach();
+                    ServerList {
+                        prompt: None,
+                        account_busy: false,
+                        remember: false,
+                        focus,
+                        scroll: gpui::UniformListScrollHandle::new(),
+                        selected: None,
+                        names,
+                        channels: Default::default(),
+                        members: Default::default(),
+                        connected: false,
+                        unconfigured,
+                        discovery,
+                        generation: 0,
+                        pending: None,
+                        status: initial_status,
+                        sync: None,
+                    }
                 })
             },
         )

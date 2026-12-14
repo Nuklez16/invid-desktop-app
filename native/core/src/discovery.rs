@@ -240,6 +240,36 @@ impl Discovery {
         async move { job.await.map_err(|_| Failure::Transport)? }
     }
 
+    /// Whether the signed-in account syncs its saved servers; None before
+    /// the person has chosen.
+    pub fn sync_choice(&self) -> impl Future<Output = Option<bool>> + use<> {
+        let profile = self.profile.clone();
+        let job = self
+            .runtime
+            .spawn(async move { profile.sync_choice().await.ok().flatten() });
+        async move { job.await.ok().flatten() }
+    }
+
+    /// Record the choice, then sync once when it was turned on. Returns
+    /// whether the saved list changed. Refused while a session is open.
+    pub fn sync(
+        &self,
+        choice: Option<bool>,
+    ) -> impl Future<Output = Result<bool, crate::bookmarks_sync::SyncError>> + use<> {
+        use crate::bookmarks_sync::SyncError;
+        let profile = self.profile.clone();
+        let slot = self.slot.clone();
+        let job = self.runtime.spawn(async move {
+            // A session addresses its server by position in the list.
+            let _guard = slot.try_lock_owned().map_err(|_| SyncError::Network)?;
+            if let Some(enabled) = choice {
+                profile.set_sync(enabled).await?;
+            }
+            profile.sync_servers(&crate::account::Site).await
+        });
+        async move { job.await.map_err(|_| SyncError::Network)? }
+    }
+
     pub fn names(&self) -> Vec<String> {
         self.profile.server_names()
     }
