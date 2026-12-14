@@ -37,6 +37,6 @@ pactl set-default-sink smoke_speakers
 pactl set-default-source smoke_mic
 
 case "$app" in
-  *.AppImage) chmod +x "$app"; export APPIMAGE_EXTRACT_AND_RUN=1 ;;
+  *.AppImage) [ -x "$app" ] || chmod +x "$app"; export APPIMAGE_EXTRACT_AND_RUN=1 ;;
 esac
 timeout 150 xvfb-run -a -s "-screen 0 1280x800x24" "$app" --smoke-test=voice

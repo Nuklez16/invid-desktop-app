@@ -46,8 +46,18 @@ done
 # A headless Wayland desktop, one 1280×720 screen, a clock that changes.
 export XDG_CURRENT_DESKTOP=sway XDG_SESSION_TYPE=wayland
 printf 'output HEADLESS-1 resolution 1280x720\n' > "$XDG_RUNTIME_DIR/sway.conf"
-WLR_BACKENDS=headless WLR_RENDERER=${SMOKE_RENDERER:-gles2} WLR_LIBINPUT_NO_DEVICES=1 sway -c "$XDG_RUNTIME_DIR/sway.conf" >"$XDG_RUNTIME_DIR/sway.log" 2>&1 & pids+=($!)
-for _ in $(seq 50); do ls "$XDG_RUNTIME_DIR"/wayland-* >/dev/null 2>&1 && break; sleep 0.2; done
+# GL (Mesa's software rasteriser) first: wlroots' pixman renderer gives
+# the portal's screen copy no format on some versions.
+started=
+for renderer in ${SMOKE_RENDERER:-gles2 pixman}; do
+  WLR_BACKENDS=headless WLR_RENDERER=$renderer WLR_LIBINPUT_NO_DEVICES=1 sway -c "$XDG_RUNTIME_DIR/sway.conf" >"$XDG_RUNTIME_DIR/sway.log" 2>&1 & sway=$!
+  for _ in $(seq 50); do ls "$XDG_RUNTIME_DIR"/wayland-* >/dev/null 2>&1 && { started=$renderer; break; }; kill -0 $sway 2>/dev/null || break; sleep 0.2; done
+  [ -n "$started" ] && { pids+=($sway); break; }
+  kill $sway 2>/dev/null || true
+  echo "sway didn't start with the $renderer renderer:"; tail -20 "$XDG_RUNTIME_DIR/sway.log"
+done
+[ -n "$started" ] || { echo "No Wayland desktop for the share check."; exit 1; }
+echo "sway started with the $started renderer"
 export WAYLAND_DISPLAY
 WAYLAND_DISPLAY=$(basename "$(ls "$XDG_RUNTIME_DIR"/wayland-* | grep -v lock | head -1)")
 dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_CONFIG_HOME 2>/dev/null || true
@@ -65,6 +75,11 @@ PY
 sleep 1
 
 case "$app" in
-  *.AppImage) chmod +x "$app"; export APPIMAGE_EXTRACT_AND_RUN=1 ;;
+  *.AppImage) [ -x "$app" ] || chmod +x "$app"; export APPIMAGE_EXTRACT_AND_RUN=1 ;;
 esac
-GDK_BACKEND=wayland timeout 150 "$app" --smoke-test=share
+GDK_BACKEND=wayland timeout 150 "$app" --smoke-test=share || {
+  status=$?
+  echo "--- sway"; tail -20 "$XDG_RUNTIME_DIR/sway.log"
+  echo "--- xdg-desktop-portal-wlr"; tail -30 "$XDG_RUNTIME_DIR/portal-wlr.log"
+  exit $status
+}

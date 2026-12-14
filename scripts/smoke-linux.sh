@@ -21,7 +21,7 @@ fi
 echo "Emoji font fontconfig offers: $(fc-match 'emoji:charset=1f600' family file color)"
 case "$app" in
   # No FUSE needed: the AppImage unpacks itself to a temporary folder.
-  *.AppImage) chmod +x "$app"; export APPIMAGE_EXTRACT_AND_RUN=1 ;;
+  *.AppImage) [ -x "$app" ] || chmod +x "$app"; export APPIMAGE_EXTRACT_AND_RUN=1 ;;
 esac
 # The app quits on its own (60 s at most); this catches a hang before it starts.
 timeout 120 dbus-run-session -- "$app" --smoke-test
