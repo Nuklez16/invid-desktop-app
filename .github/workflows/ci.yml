@@ -130,3 +130,18 @@ jobs:
       - name: Test the app crate
         working-directory: src-tauri
         run: cargo test --locked
+
+  session-policy:
+    # Public pull requests stay on disposable hosted infrastructure.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: native
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked -p invid-core --all-targets -- -D warnings
+      - run: cargo test --locked -p invid-core
