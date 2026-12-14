@@ -11,7 +11,7 @@ use std::{net::SocketAddr, time::Duration};
 use tokio::time::timeout;
 use zeroize::Zeroizing;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     Account(crate::account::Error),
     Discovery(Failure),
@@ -188,4 +188,123 @@ impl Pending {
         .await
         .map_err(|_| Error::Timeout)?
     }
+}
+
+/// One latest view per connection. A slow window never holds the network
+/// reader up or builds a queue of obsolete permission snapshots.
+#[derive(Clone)]
+pub enum Update {
+    Ready(std::sync::Arc<Vec<crate::sidebar::Row>>),
+    Synchronising,
+    Ended(Error),
+}
+
+pub struct Feed(tokio::sync::watch::Receiver<Option<Update>>);
+impl Feed {
+    /// Dropping the feed cancels login or closes the existing connection.
+    pub async fn next(&mut self) -> Option<Update> {
+        self.0.changed().await.ok()?;
+        self.0.borrow_and_update().clone()
+    }
+
+    pub(crate) fn start(
+        runtime: &tokio::runtime::Handle,
+        login: impl Future<Output = Result<Connected, Error>> + Send + 'static,
+    ) -> Self {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        runtime.spawn(async move {
+            let login = tokio::select! {
+                biased;
+                _ = tx.closed()=>return,
+                login = login=>login,
+            };
+            let error = match login {
+                Err(error) => error,
+                Ok(mut peer) => {
+                    let result = tokio::select! {
+                        biased;
+                        _ = tx.closed()=>Ok(()),
+                        result = peer.follow(&tx)=>result,
+                    };
+                    peer.transport
+                        .connection
+                        .close(0u32.into(), b"session ended");
+                    result.err().unwrap_or(Error::Transport)
+                }
+            };
+            let _ = tx.send(Some(Update::Ended(error)));
+        });
+        Self(rx)
+    }
+}
+
+impl Connected {
+    /// Transfer a registered connection to the read-only control loop.
+    pub fn follow_channels(self) -> Feed {
+        Feed::start(&tokio::runtime::Handle::current(), async move { Ok(self) })
+    }
+
+    async fn follow(
+        &mut self,
+        tx: &tokio::sync::watch::Sender<Option<Update>>,
+    ) -> Result<(), Error> {
+        for event in std::mem::take(&mut self.initial_events) {
+            apply_event(&mut self.hello, event)?;
+        }
+        tx.send(Some(Update::Ready(self.sidebar()?.into())))
+            .map_err(|_| Error::Transport)?;
+        let connection = self.transport.connection.clone();
+        let control = async {
+            let mut deadline = None;
+            loop {
+                let read = Transport::read(&mut self.transport.recv);
+                let bytes = if let Some(end) = deadline {
+                    tokio::time::timeout_at(end, read)
+                        .await
+                        .map_err(|_| Error::Invalid)?
+                } else {
+                    read.await
+                }
+                .map_err(|_| Error::Transport)?;
+                let event = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+                if !apply_event(&mut self.hello, event)? {
+                    continue;
+                }
+                let update = match self.sidebar() {
+                    Ok(rows) => {
+                        deadline = None;
+                        Update::Ready(rows.into())
+                    }
+                    Err(_) => {
+                        // Protocol 2 sends channels, categories and grants
+                        // separately. Hide the previous view during transition.
+                        deadline.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + Duration::from_secs(3)
+                        });
+                        Update::Synchronising
+                    }
+                };
+                tx.send(Some(update)).map_err(|_| Error::Transport)?;
+            }
+        };
+        // This client has not subscribed to text. Never acknowledge a text
+        // record or advance a read marker on the user's behalf.
+        tokio::select! {
+            result=control=>result,
+            _=connection.closed()=>Err(Error::Transport),
+        }
+    }
+}
+
+fn apply_event(hello: &mut serde_json::Value, mut event: serde_json::Value) -> Result<bool, Error> {
+    let (src, dst) = match event["event"].as_str() {
+        Some("channels") => ("channels", "channels"),
+        Some("categories") => ("categories", "categories"),
+        Some("permissions") => ("permissions", "channelPermissions"),
+        Some("hello" | "kick" | "kicked" | "disconnect") => return Err(Error::Identity),
+        Some(name) if !name.is_empty() && !name.starts_with("native.") => return Ok(false),
+        _ => return Err(Error::Invalid),
+    };
+    hello[dst] = event.get_mut(src).ok_or(Error::Invalid)?.take();
+    Ok(true)
 }

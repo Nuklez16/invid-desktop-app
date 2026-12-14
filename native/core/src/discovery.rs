@@ -124,31 +124,19 @@ impl Discovery {
             .build()?;
         Ok(Self { runtime, profile })
     }
-    /// Explicit sign-in rehearsal. Keep the pass, session and private
-    /// account state off the UI thread. This does not join a voice room.
-    pub fn register_device(
-        &self,
-        index: usize,
-    ) -> impl Future<Output = Result<Vec<crate::sidebar::Row>, crate::session::Error>> + use<> {
+    /// Sign in explicitly and follow the authorised channel list on
+    /// the core runtime. This does not subscribe to voice or text.
+    pub fn connect(&self, index: usize) -> crate::session::Feed {
         use crate::session::Error;
         let profile = self.profile.clone();
-        let job = self.runtime.spawn(async move {
+        crate::session::Feed::start(self.runtime.handle(), async move {
             let user = profile
                 .remembered()
                 .await
                 .map_err(Error::Account)?
                 .ok_or(Error::Account(crate::account::Error::Expired))?;
-            let peer = profile.connect_account(index, user.id, None).await?;
-            peer.transport
-                .connection
-                .close(0u32.into(), b"registration complete");
-            peer.sidebar()
-        });
-        let cancel = Cancel(job.abort_handle());
-        async move {
-            let _cancel = cancel;
-            job.await.map_err(|_| Error::Transport)?
-        }
+            profile.connect_account(index, user.id, None).await
+        })
     }
 
     pub fn check(&self, index: usize) -> impl Future<Output = Result<Status, Failure>> + use<> {

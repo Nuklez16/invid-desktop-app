@@ -17,7 +17,8 @@ struct ServerList {
     scroll: gpui::UniformListScrollHandle,
     selected: Option<usize>,
     names: Vec<String>,
-    channels: Vec<Row>,
+    channels: std::sync::Arc<Vec<Row>>,
+    connected: bool,
     unconfigured: bool,
     discovery: Discovery,
     pending: Option<gpui::Task<()>>,
@@ -59,18 +60,15 @@ impl ServerList {
                 return;
             }
             "escape" if self.pending.is_some() => {
-                self.pending.take();
-                self.generation += 1;
-                self.channels.clear();
-                self.status = "Request cancelled".into();
-                cx.notify();
+                self.stop(cx);
                 return;
             }
             _ => return,
         };
         if self.selected != Some(index) {
             self.generation += 1;
-            self.channels.clear();
+            self.channels = Default::default();
+            self.connected = false;
             self.pending.take();
             self.status = "Press Enter to check this server".into();
         }
@@ -80,55 +78,95 @@ impl ServerList {
         cx.notify();
     }
 
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        self.pending.take();
+        self.generation += 1;
+        self.channels = Default::default();
+        self.status = if self.connected {
+            "Disconnected"
+        } else {
+            "Request cancelled"
+        }
+        .into();
+        self.connected = false;
+        cx.notify();
+    }
+
     fn register(&mut self, cx: &mut Context<Self>) {
-        use invid_core::{account, session::Error};
+        use invid_core::{
+            account,
+            session::{Error, Update},
+        };
         let Some(index) = self.selected else { return };
         if self.pending.is_some() {
+            self.stop(cx);
             return;
         }
         self.generation += 1;
-        self.channels.clear();
         let generation = self.generation;
-        let request = self.discovery.register_device(index);
+        let mut feed = self.discovery.connect(index);
         self.status = "Signing in and registering this device…".into();
         self.pending = Some(cx.spawn(async move |this, cx| {
-            let mut channels = Vec::new();
-            let status = match request.await {
-                Ok(rows) => {
-                    channels = rows;
-                    "Device registered · disconnected"
-                }
-                Err(Error::Account(account::Error::Expired)) => {
-                    "Sign in required · no active account"
-                }
-                Err(Error::Account(account::Error::Storage)) => "Cannot open the protected account",
-                Err(Error::Account(_)) => "Unable to obtain a voice pass",
-                Err(Error::Credential) => "Unable to open this account’s device",
-                Err(Error::PasswordRequired) => "Server password required",
-                Err(Error::Discovery(_) | Error::Identity) => "Unable to verify this server",
-                Err(Error::Full) => "Server full",
-                Err(Error::Banned) => "Access denied",
-                Err(Error::SlowDown) => "Too many attempts · try again later",
-                Err(Error::Timeout) => "Connection timed out",
-                Err(_) => "Device registration failed",
-            };
-            let _ = this.update(cx, |view, cx| {
-                if generation == view.generation {
-                    view.pending.take();
+            loop {
+                let update = feed.next().await;
+                let connected = matches!(update, Some(Update::Ready(_) | Update::Synchronising));
+                let mut channels = Default::default();
+                let status = match update {
+                    Some(Update::Ready(rows)) => {
+                        channels = rows;
+                        "Connected · no voice channel joined"
+                    }
+                    Some(Update::Synchronising) => "Updating channel access…",
+                    Some(Update::Ended(Error::Account(account::Error::Expired))) => {
+                        "Sign in required · no active account"
+                    }
+                    Some(Update::Ended(Error::Account(account::Error::Storage))) => {
+                        "Cannot open the protected account"
+                    }
+                    Some(Update::Ended(Error::Account(_))) => "Unable to obtain a voice pass",
+                    Some(Update::Ended(Error::Credential)) => {
+                        "Unable to open this account’s device"
+                    }
+                    Some(Update::Ended(Error::PasswordRequired)) => "Server password required",
+                    Some(Update::Ended(Error::Discovery(_) | Error::Identity)) => {
+                        "Unable to verify this server"
+                    }
+                    Some(Update::Ended(Error::Full)) => "Server full",
+                    Some(Update::Ended(Error::Banned)) => "Access denied",
+                    Some(Update::Ended(Error::SlowDown)) => "Too many attempts · try again later",
+                    Some(Update::Ended(Error::Timeout)) => "Connection timed out",
+                    _ => "Disconnected",
+                };
+                let current = this.update(cx, |view, cx| {
+                    if generation != view.generation {
+                        return false;
+                    }
+                    if !connected {
+                        view.pending.take();
+                    }
+                    view.connected = connected;
                     view.channels = channels;
                     view.status = status.into();
                     cx.notify();
+                    connected
+                });
+                if !matches!(current, Ok(true)) {
+                    break;
                 }
-            });
+            }
         }));
         cx.notify();
     }
 
     fn check(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.connected && self.selected == Some(index) {
+            return;
+        }
         self.selected = Some(index);
         self.pending.take();
         self.generation += 1;
-        self.channels.clear();
+        self.channels = Default::default();
+        self.connected = false;
         let generation = self.generation;
         let check = self.discovery.check(index);
         let name = self.names[index].clone();
@@ -240,58 +278,57 @@ impl Render for ServerList {
                 .flex_1(),
             )
             .when(!self.channels.is_empty(), |view| {
-                view.child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(0xc3c3cb))
-                        .child("Channels at sign-in · offline"),
-                )
-                .child(
-                    uniform_list(
-                        "channel-snapshot",
-                        self.channels.len(),
-                        cx.processor(|view, range: std::ops::Range<usize>, _, _| {
-                            range
-                                .map(|index| {
-                                    let (heading, label) = match &view.channels[index] {
-                                        Row::Category(name) => (true, name.clone()),
-                                        Row::Voice { name, can_connect } => (
-                                            false,
-                                            format!(
-                                                "Voice · {name}{}",
-                                                if *can_connect { "" } else { " · restricted" }
+                view.child(div().text_sm().text_color(rgb(0xc3c3cb)).child("Channels"))
+                    .child(
+                        uniform_list(
+                            "channel-snapshot",
+                            self.channels.len(),
+                            cx.processor(|view, range: std::ops::Range<usize>, _, _| {
+                                range
+                                    .map(|index| {
+                                        let (heading, label) = match &view.channels[index] {
+                                            Row::Category(name) => (true, name.clone()),
+                                            Row::Voice { name, can_connect } => (
+                                                false,
+                                                format!(
+                                                    "Voice · {name}{}",
+                                                    if *can_connect {
+                                                        ""
+                                                    } else {
+                                                        " · restricted"
+                                                    }
+                                                ),
                                             ),
-                                        ),
-                                        Row::Text { name, can_send } => (
-                                            false,
-                                            format!(
-                                                "# {name}{}",
-                                                if *can_send { "" } else { " · read only" }
+                                            Row::Text { name, can_send } => (
+                                                false,
+                                                format!(
+                                                    "# {name}{}",
+                                                    if *can_send { "" } else { " · read only" }
+                                                ),
                                             ),
-                                        ),
-                                    };
-                                    div()
-                                        .h_8()
-                                        .px_3()
-                                        .flex()
-                                        .items_center()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .when(heading, |row| row.bg(rgb(0x24242a)))
-                                        .child(label)
-                                })
-                                .collect()
-                        }),
+                                        };
+                                        div()
+                                            .h_8()
+                                            .px_3()
+                                            .flex()
+                                            .items_center()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .when(heading, |row| row.bg(rgb(0x24242a)))
+                                            .child(label)
+                                    })
+                                    .collect()
+                            }),
+                        )
+                        .flex_1(),
                     )
-                    .flex_1(),
-                )
             })
             .when(self.selected.is_some(), |view| {
                 view.child(
                     div()
                         .text_sm()
                         .text_color(rgb(0xc3c3cb))
-                        .child("Uses your saved sign-in. Disconnects before joining voice."),
+                        .child("Uses your saved sign-in. Voice and chat are unavailable."),
                 )
                 .child(
                     div()
@@ -299,16 +336,15 @@ impl Render for ServerList {
                         .p_2()
                         .rounded_md()
                         .bg(rgb(0x303036))
-                        .when(self.pending.is_none(), |button| {
-                            button
-                                .cursor_pointer()
-                                .hover(|style| style.bg(rgb(0x44444c)))
-                                .on_click(cx.listener(|view, _, _, cx| view.register(cx)))
-                        })
-                        .child(if self.pending.is_none() {
-                            "Register device · Ctrl+Enter"
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(0x44444c)))
+                        .on_click(cx.listener(|view, _, _, cx| view.register(cx)))
+                        .child(if self.connected {
+                            "Disconnect · Esc"
+                        } else if self.pending.is_none() {
+                            "Connect · Ctrl+Enter"
                         } else {
-                            "Cancel with Esc"
+                            "Cancel · Esc"
                         }),
                 )
             })
@@ -373,7 +409,8 @@ fn main() -> ExitCode {
                     scroll: gpui::UniformListScrollHandle::new(),
                     selected: None,
                     names,
-                    channels: Vec::new(),
+                    channels: Default::default(),
+                    connected: false,
                     unconfigured,
                     discovery,
                     generation: 0,

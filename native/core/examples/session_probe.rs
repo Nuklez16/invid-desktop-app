@@ -18,6 +18,8 @@ struct Fixture {
     account: u64,
     protected: Option<Vec<String>>,
     sidebar: Option<serde_json::Value>,
+    #[serde(default)]
+    observe: bool,
 }
 
 async fn run(mut fixture: Fixture) -> Result<(), Error> {
@@ -53,7 +55,11 @@ async fn run(mut fixture: Fixture) -> Result<(), Error> {
             "records":[{"store":"devices","slot":format!("127.0.0.1:{}\0{}",fixture.port,7),"data":B64.encode(device.to_string())}],"packs":[]})).unwrap());
         let sealed = handoff::seal(&mut bytes).map_err(|_| Error::Credential)?;
         std::fs::write(&handoff_path, sealed.as_slice()).unwrap();
-        for token in std::iter::once(pass).chain(more.into_iter().map(Zeroizing::new)) {
+        let last = more.len();
+        for (index, token) in std::iter::once(pass)
+            .chain(more.into_iter().map(Zeroizing::new))
+            .enumerate()
+        {
             let profile = NativeProfile::open(root.path()).map_err(|_| Error::Credential)?;
             if handoff_path.exists() {
                 std::fs::remove_file(&handoff_path).unwrap();
@@ -98,10 +104,22 @@ async fn run(mut fixture: Fixture) -> Result<(), Error> {
                     assert!(present, "missing {key}");
                 }
             }
-            peer.transport
-                .connection
-                .close(0u32.into(), b"test complete");
-            peer.transport.connection.closed().await;
+            use invid_core::session::Update;
+            use std::time::Duration;
+            let conn = peer.transport.connection.clone();
+            let mut feed = peer.follow_channels();
+            assert!(matches!(feed.next().await, Some(Update::Ready(_))));
+            if fixture.observe && index == last {
+                println!("Watching");
+                let end = tokio::time::timeout(Duration::from_secs(10), feed.next())
+                    .await
+                    .map_err(|_| Error::Timeout)?;
+                assert!(matches!(end, Some(Update::Ended(Error::Transport))));
+            }
+            drop(feed);
+            tokio::time::timeout(Duration::from_secs(3), conn.closed())
+                .await
+                .map_err(|_| Error::Timeout)?;
         }
         return Ok(());
     }
