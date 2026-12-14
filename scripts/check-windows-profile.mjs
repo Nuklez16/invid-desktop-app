@@ -21,7 +21,8 @@ const digestFile = join(process.env.RUNNER_TEMP, 'bridge-fixture', 'profile.dige
 let browser;
 for (let attempt = 0; attempt < 30; attempt++) {
   try {
-    browser = await chromium.connectOverCDP(`http://127.0.0.1:${Number(process.env.INVID_TEST_PORT)}`, { timeout: 3000 });
+    const host = attempt % 2 ? '[::1]' : '127.0.0.1';
+    browser = await chromium.connectOverCDP(`http://${host}:${Number(process.env.INVID_TEST_PORT)}`, { timeout: 3000 });
     break;
   } catch (err) {
     if (attempt === 29) throw err;

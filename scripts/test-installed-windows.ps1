@@ -61,6 +61,11 @@ try {
   Wait-ForMarker corrupt
   Start-Sleep 6
   if ($app.HasExited -or (Get-FileHash $exe).Hash -ne $before -or (Get-ItemProperty $reg).DisplayVersion -ne '0.7.0' -or (Test-Path restarted)) { throw 'Modified package changed installation' }
+  $webviews = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" |
+    Where-Object { $_.CommandLine -like "*--remote-debugging-port=$env:INVID_TEST_PORT*" })
+  Write-Host "Fixture WebView processes with automation port: $($webviews.Count)"
+  Get-NetTCPConnection -LocalPort $env:INVID_TEST_PORT -State Listen -ErrorAction SilentlyContinue |
+    ForEach-Object { Write-Host "Test listener address: $($_.LocalAddress)" }
   & node (Join-Path $PSScriptRoot 'check-windows-profile.mjs') seed
   if ($LASTEXITCODE) { throw 'Could not prepare isolated profile' }
   Start-Sleep 2
