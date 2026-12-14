@@ -28,4 +28,7 @@ pin=$(openssl x509 -in "$cert" -noout -fingerprint -sha256 | cut -d= -f2)
 result=$(printf '[{"host":"127.0.0.1","port":9987,"pin":"%s","name":"Test"}]' "$pin" | target/debug/examples/probe)
 echo "1.0.0 server discovery result $result"
 [[ $result == "0 64 false" ]]
+if [[ ${INVID_TEST_GPUI:-0} == 1 ]]; then
+  INVID_TEST_LOOPBACK_PIN="$pin" bash ../scripts/test-native-profile.sh
+fi
 TEST

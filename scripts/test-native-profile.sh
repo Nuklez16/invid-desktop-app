@@ -96,5 +96,25 @@ mv "$profile/handoff-v1.sealed" "$HOME/original"
 start reopened
 cmp "$HOME/original" "$profile/native-profile-v1.sealed"
 compare -metric AE target/profile-first.png target/profile-reopened.png null:
+if [[ -n ${INVID_TEST_LOOPBACK_PIN:-} ]]; then
+  xdotool windowfocus "$id" key Tab
+  sleep 0.4
+  import -window "$id" target/profile-focus.png
+  if compare -metric AE target/profile-focus.png target/profile-reopened.png null:; then exit 1; fi
+  xdotool key Return
+  sleep 2
+  kill -0 "$pid"
+  import -window "$id" target/profile-keyboard.png
+  if compare -metric AE target/profile-focus.png target/profile-keyboard.png null:; then exit 1; fi
+  stop_shell
+  unset pid
+  start pointer
+  xdotool windowfocus "$id" mousemove --window "$id" 65 148 click 1
+  xdotool mousemove --window "$id" 240 380
+  sleep 2
+  kill -0 "$pid"
+  import -window "$id" target/profile-pointer-result.png
+  compare -metric AE target/profile-keyboard.png target/profile-pointer-result.png null:
+fi
 echo "Native import, single-instance exclusion and restart after process termination passed."
 TEST

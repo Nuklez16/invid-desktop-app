@@ -12,6 +12,9 @@ use invid_core::{
 use std::{env, io, path::Path, process::ExitCode};
 
 struct ServerList {
+    focus: gpui::FocusHandle,
+    scroll: gpui::UniformListScrollHandle,
+    selected: Option<usize>,
     names: Vec<String>,
     unconfigured: bool,
     discovery: Discovery,
@@ -21,7 +24,46 @@ struct ServerList {
 }
 
 impl ServerList {
+    fn key_down(&mut self, event: &gpui::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(last) = self.names.len().checked_sub(1) else {
+            return;
+        };
+        let key = &event.keystroke;
+        if key.modifiers.control || key.modifiers.alt || key.modifiers.platform {
+            return;
+        }
+        let index = match key.key.as_str() {
+            "up" => self.selected.map_or(last, |i| i.saturating_sub(1)),
+            "down" => self.selected.map_or(0, |i| (i + 1).min(last)),
+            "tab" if key.modifiers.shift => self
+                .selected
+                .map_or(last, |i| i.checked_sub(1).unwrap_or(last)),
+            "tab" => self.selected.map_or(0, |i| (i + 1) % self.names.len()),
+            "home" => 0,
+            "end" => last,
+            "enter" | "space" if !event.is_held => {
+                if let Some(index) = self.selected {
+                    self.check(index, cx);
+                }
+                return;
+            }
+            "escape" if self.pending.is_some() => {
+                self.pending.take();
+                self.generation += 1;
+                self.status = "Check cancelled".into();
+                cx.notify();
+                return;
+            }
+            _ => return,
+        };
+        self.selected = Some(index);
+        self.scroll
+            .scroll_to_item(index, gpui::ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
     fn check(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.selected = Some(index);
         self.pending.take();
         self.generation += 1;
         let generation = self.generation;
@@ -53,6 +95,7 @@ impl ServerList {
             };
             let _ = this.update(cx, |view, cx| {
                 if generation == view.generation {
+                    view.pending.take();
                     view.status = format!("{result} · {name}");
                     cx.notify();
                 }
@@ -65,6 +108,8 @@ impl ServerList {
 impl Render for ServerList {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key_down))
             .size_full()
             .flex()
             .flex_col()
@@ -104,7 +149,14 @@ impl Render for ServerList {
                             .map(|index| {
                                 div()
                                     .id(index)
+                                    .w_full()
                                     .cursor_pointer()
+                                    .border_2()
+                                    .border_color(rgb(if view.selected == Some(index) {
+                                        0xf4f4f5
+                                    } else {
+                                        0x1a1a1e
+                                    }))
                                     .hover(|style| style.bg(rgb(0x303036)))
                                     .on_click(
                                         cx.listener(move |view, _, _, cx| view.check(index, cx)),
@@ -121,6 +173,7 @@ impl Render for ServerList {
                             .collect()
                     }),
                 )
+                .track_scroll(&self.scroll)
                 .flex_1(),
             )
     }
@@ -176,7 +229,12 @@ fn main() -> ExitCode {
             },
             move |window, cx| {
                 window.set_window_title("Invid");
+                let focus = cx.focus_handle();
+                window.focus(&focus, cx);
                 cx.new(|_| ServerList {
+                    focus,
+                    scroll: gpui::UniformListScrollHandle::new(),
+                    selected: None,
                     names,
                     unconfigured,
                     discovery,

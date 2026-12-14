@@ -5,7 +5,17 @@ use std::{env, fs, io, path::PathBuf};
 
 fn main() -> io::Result<()> {
     let dir = PathBuf::from(env::args_os().nth(1).ok_or(io::ErrorKind::InvalidInput)?);
-    let mut data = br#"{"schema":1,"source":"1.0.0","preferences":{"invid.voice.servers":"[{\"name\":\"Test voice server\",\"host\":\"voice.invalid\",\"port\":9987}]"},"records":[],"packs":[]}"#.to_vec();
+    let mut server =
+        serde_json::json!({"name":"Test voice server","host":"voice.invalid","port":9987});
+    if let Ok(pin) = env::var("INVID_TEST_LOOPBACK_PIN") {
+        server["host"] = "127.0.0.1".into();
+        server["pin"] = pin.into();
+    }
+    let mut data = serde_json::to_vec(&serde_json::json!({
+        "schema":1, "source":"1.0.0",
+        "preferences":{"invid.voice.servers":serde_json::json!([server]).to_string()},
+        "records":[], "packs":[]
+    }))?;
     fs::create_dir(&dir)?;
     fs::write(dir.join(handoff::FILE), handoff::seal(&mut data)?)
 }
