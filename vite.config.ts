@@ -7,6 +7,10 @@ const { version } = JSON.parse(readFileSync(new URL("./package.json", import.met
 export default defineConfig({
   define: { __APP_VERSION__: JSON.stringify(version) },
   clearScreen: false,
+  resolve: {
+    // The en-AU dictionary's files, which its package exports only to Node.
+    alias: { "#dictionary": fileURLToPath(new URL("./node_modules/dictionary-en-au", import.meta.url)) },
+  },
   build: {
     rollupOptions: {
       // The main window, and the tray icon's menu window.

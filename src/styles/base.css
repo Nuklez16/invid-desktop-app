@@ -1071,3 +1071,35 @@ input[type="color"]::-webkit-color-swatch {
   border: 0;
   border-radius: inherit;
 }
+
+/* Spell checking (SpellLayer in spellcheck.tsx): a copy of the text box's
+   text, invisible, lying over the box, with the misspelt words underlined. */
+.spell {
+  position: absolute;
+  z-index: 1;
+  overflow: hidden;
+  box-sizing: border-box;
+  border-style: solid;
+  border-color: transparent;
+  background: transparent;
+  color: transparent;
+  pointer-events: none;
+  user-select: none;
+}
+
+.spell[hidden] {
+  display: none;
+}
+
+.spell__text {
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.spell__wrong {
+  text-decoration: underline wavy var(--ui-danger-text);
+  text-decoration-skip-ink: none;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}

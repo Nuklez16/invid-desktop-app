@@ -393,6 +393,64 @@ test("right-click menus in the inbox, a conversation and the message box", async
   await expect(menu).toBeHidden();
 });
 
+test("spelling: misspelt words are underlined, and right-click offers suggestions, Add to dictionary and Ignore", async ({ page }) => {
+  await mockApi(page);
+  await logIn(page);
+  await page.getByRole("complementary", { name: "Conversations" }).getByRole("button", { name: /ANZ Open/ }).click();
+  const thread = page.getByRole("region", { name: "Conversation", exact: true });
+  const box = thread.getByLabel("Message", { exact: true });
+  const menu = page.getByRole("menu");
+  const wrong = thread.locator(".spell__wrong");
+
+  // Australian spelling is right; the word still being typed waits.
+  await box.fill("teh colour of the scrimm is redy");
+  await expect(wrong).toHaveText(["teh", "scrimm"]);
+  await box.press("End");
+  await box.press("Space");
+  await expect(wrong).toHaveText(["teh", "scrimm", "redy"]);
+  // Drawn by the app: a wavy underline in the danger colour, over invisible text.
+  await expect(wrong.first()).toHaveCSS("text-decoration-style", "wavy");
+  await expect(wrong.first()).toHaveCSS("text-decoration-color", "rgb(255, 138, 158)");
+  await expect(wrong.first()).toHaveCSS("color", "rgba(0, 0, 0, 0)");
+  // It lies exactly where the word is in the box.
+  const boxRect = (await box.boundingBox())!;
+  const tehRect = (await wrong.first().boundingBox())!;
+  expect(tehRect.y).toBeGreaterThan(boxRect.y);
+  expect(tehRect.y + tehRect.height).toBeLessThan(boxRect.y + boxRect.height);
+
+  await wrong.first().click({ button: "right", force: true });
+  await expect(menu.getByRole("menuitem", { name: "the", exact: true })).toBeVisible();
+  await expect(menu.getByRole("menuitem", { name: "Add to dictionary" })).toBeVisible();
+  await expect(menu.getByRole("menuitem", { name: /^Paste/ })).toBeVisible();
+  await shot(page, "13-menu-spelling");
+  await menu.getByRole("menuitem", { name: "the", exact: true }).click();
+  await expect(box).toHaveValue("the colour of the scrimm is redy ");
+  await expect(wrong).toHaveText(["scrimm", "redy"]);
+
+  await wrong.first().click({ button: "right", force: true });
+  await menu.getByRole("menuitem", { name: "Add to dictionary" }).click();
+  await expect(wrong).toHaveText(["redy"]);
+  expect(await page.evaluate(() => localStorage.getItem("invid.spell.words"))).toBe('["scrimm"]');
+  await wrong.first().click({ button: "right", force: true });
+  await menu.getByRole("menuitem", { name: "Ignore" }).click();
+  await expect(wrong).toHaveCount(0);
+
+  // The new-message box checks too.
+  await page.getByRole("button", { name: "New message" }).click();
+  const compose = page.getByRole("region", { name: "New message" });
+  await compose.getByLabel("First message").fill("anothr one ");
+  await expect(compose.locator(".spell__wrong")).toHaveText(["anothr"]);
+
+  // Off in Settings: no underlines, and the plain text menu.
+  await openSettings(page);
+  await page.getByRole("switch", { name: /Check spelling/ }).uncheck({ force: true });
+  await page.keyboard.press("Escape");
+  await expect(compose.locator(".spell")).toBeHidden();
+  await compose.getByLabel("First message").click({ button: "right" });
+  await expect(menu.getByRole("menuitem", { name: "Add to dictionary" })).toHaveCount(0);
+  await expect(menu.getByRole("menuitem", { name: /^Paste/ })).toBeVisible();
+});
+
 test("photos attach, preview, upload, send and open", async ({ page }) => {
   const api = await mockApi(page);
   await logIn(page);

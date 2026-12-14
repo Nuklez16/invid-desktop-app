@@ -4,6 +4,7 @@ import { DELETED_TEXT } from "../../components/confirm";
 import { clockTime, dayLabel, relativeTimeInline, sameDay } from "../../components/time";
 import { scrollPlaces, topOnScreen } from "../../components/scrollPlace";
 import { toastError } from "../../components/toast";
+import { SpellLayer } from "../../components/spellcheck";
 import { Avatar, EmptyState, Icon, Spinner } from "../../components/ui";
 import type { VoiceClient, VoiceState } from "../../services/voice/client";
 import { mentionsEqual, mentionsMe, tokenizeMentions, type MentionResolver, type MentionSelf } from "../../services/voice/mentions";
@@ -418,6 +419,7 @@ function PinnedMark({ at, by }: { at: number; by: string | undefined }) {
 
 /** Editing a message where it is: Enter saves, Escape cancels. */
 function EditBox({ editing, limit }: { editing: Editing; limit: number }) {
+  const field = useRef<HTMLTextAreaElement>(null);
   return (
     <div class="line__edit">
       <textarea
@@ -427,6 +429,7 @@ function EditBox({ editing, limit }: { editing: Editing; limit: number }) {
         maxLength={limit}
         value={editing.draft}
         ref={(box) => {
+          field.current = box;
           if (box && document.activeElement !== box && !box.dataset.focused) {
             box.dataset.focused = "1";
             box.focus();
@@ -444,6 +447,7 @@ function EditBox({ editing, limit }: { editing: Editing; limit: number }) {
           }
         }}
       />
+      <SpellLayer field={field} />
       <small>
         Escape to <button type="button" class="link" onClick={editing.cancel}>cancel</button>
         {" · "}Enter to <button type="button" class="link" onClick={editing.save}>save</button>

@@ -2,7 +2,8 @@ import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { openSite, profilePath } from "../../app/native";
 import { ConfirmDialog, DELETED_REPLY_TEXT, DELETED_TEXT, deleteMessageConfirm, type Confirm } from "../../components/confirm";
-import { copyImage, copyText, editEntries, openMenu, saveImage, type MenuEntry } from "../../components/contextMenu";
+import { copyImage, copyText, openFieldMenu, openMenu, saveImage, type MenuEntry } from "../../components/contextMenu";
+import { SpellLayer } from "../../components/spellcheck";
 import { restorePlace, scrollPlaces, topOnScreen } from "../../components/scrollPlace";
 import { clockTime, dayLabel, messageTime, sameDay } from "../../components/time";
 import { toast, toastError } from "../../components/toast";
@@ -829,8 +830,9 @@ export function ThreadView(props: Props) {
                           event.preventDefault();
                           addPhotos(files);
                         }}
-                        onContextMenu={(event) => openMenu(event, editEntries(event.currentTarget, addPhotos))}
+                        onContextMenu={(event) => openFieldMenu(event, event.currentTarget, addPhotos)}
                       />
+                      <SpellLayer field={input} />
                       <span class="popover-toggle" ref={pickerToggle}>
                         <IconButton icon="mood" label="Emoji" size="md" active={picker} onClick={() => setPicker(!picker)} />
                       </span>

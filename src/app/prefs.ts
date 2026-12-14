@@ -11,10 +11,14 @@ export interface Prefs {
   desktop: boolean;
   /** Flash the taskbar button for a message while the window is not in front. */
   flash: boolean;
+  /** Underline misspelt words in the message boxes, with suggestions on right-click. */
+  spellcheck: boolean;
 }
 
 const KEY = "invid.prefs";
-const defaults: Prefs = { muted: false, sound: true, soundFocused: false, desktop: true, flash: true };
+const defaults: Prefs = { muted: false, sound: true, soundFocused: false, desktop: true, flash: true, spellcheck: true };
+/** Tells this window's listeners; other windows hear of it through storage events. */
+const here = new EventTarget();
 
 export function loadPrefs(): Prefs {
   try {
@@ -26,18 +30,24 @@ export function loadPrefs(): Prefs {
 
 export function savePrefs(prefs: Prefs): void {
   localStorage.setItem(KEY, JSON.stringify(prefs));
+  here.dispatchEvent(new Event("change"));
 }
 
 /**
- * Calls back when another window (the tray menu) changes the settings. Both
- * windows share this origin's local storage, which reports the change.
+ * Calls back when the settings change: in this window, or in another (the
+ * tray menu), as the local storage both windows share reports it.
  */
 export function onPrefsChanged(callback: (prefs: Prefs) => void): () => void {
   const listener = (event: StorageEvent) => {
     if (event.key === KEY) callback(loadPrefs());
   };
+  const local = () => callback(loadPrefs());
   window.addEventListener("storage", listener);
-  return () => window.removeEventListener("storage", listener);
+  here.addEventListener("change", local);
+  return () => {
+    window.removeEventListener("storage", listener);
+    here.removeEventListener("change", local);
+  };
 }
 
 export function playMessageSound(prefs: Prefs): void {
