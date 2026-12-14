@@ -70,3 +70,17 @@ python3 scripts/verify-bridge-builds.py 7fc78a8b2e2577f5114f1ff89ea6fa9344f7874a
 The command checked the run identities, commit, branch, manual triggers, successful conclusions, six SHA-256 checksums and four update signatures. The standalone setup bootstrapper and ZIP had checksums only. The verifier also rejected a mismatched commit and a bad checksum in isolated negative checks. These are internal build results. They do not validate an installed client's complete signed upgrade path or a production publication.
 
 A killed QUIC relay cannot deliver a close. The client now uses two-second keepalives and a seven-second idle timeout. This can increase idle traffic and trigger reconnection sooner during an outage. Both versions of the server passed the twelve isolated engine tests with the revised settings. Verify battery and traffic impact on real networks. The separate latency experiment was not part of those results.
+
+### Remaining browser release blocker
+
+On 15 December 2026 the last complete Linux x64 run used the optimised Rust preview, the rebuilt 1.0.0 server and the legacy package fixture. It finished in 9.7 minutes with 56 passes, one timeout and two dependent tests unexecuted. The sixth-device case reached the final count of one device and stalled closing Client info. The subsequent mention and poke cases are serial. They passed separately. This is an open gate under [#64](https://github.com/Nuklez16/invid-desktop-app/issues/64).
+
+After explicitly foregrounding each device, three consecutive community runs with one worker yielded 24 passes, one timeout and two unexecuted cases in three minutes. The first and third passed the sixth-device case. The second stalled at the final context menu after closing the extra devices. An earlier run also stalled reconnecting the previously rejected device. The failure screenshot showed a restarting server, but teardown also stops the server. That screenshot cannot establish causality. No limit was relaxed. Reproduce with the environment above and the following command.
+
+```sh
+scripts/test-voice-preview.sh -g 'voice-community.spec.ts' --repeat-each=3
+```
+
+Correlate the last four device closures with server detach times, client state and Playwright action timing before teardown. Require a clean repeated test and complete run before promotion. The test script now supervises the unlocked test keyring and reports loss instead of silently waiting on a replacement daemon. It needs Bash 5.1 or later and gdbus.
+
+The last complete run passed encrypted history pagination, archive decryption after server upgrade, explicit comparison of changed security codes, history access with the optional history device and device removal. The test microphones now use distinct tones on a 750 ms cycle to avoid sampling only silence on the one-second statistics tick. These synthetic checks cannot establish hardware voice latency. The browser preview and all changes after 7fc78a8 are confined to tests, scripts and documentation.
