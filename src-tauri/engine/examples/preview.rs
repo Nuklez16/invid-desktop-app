@@ -116,8 +116,9 @@ impl Peer {
                         loop {
                             timer.tick().await;
                             let block = std::array::from_fn(|_| {
-                                t = (t + 1) % 48000;
-                                if t < 14400 {
+                                // The one-second stats tick must sample both speech and silence.
+                                t = (t + 1) % 36000;
+                                if t < 16800 {
                                     (t as f32 * std::f32::consts::TAU * hz / 48000.).sin() * 0.3
                                 } else {
                                     0.

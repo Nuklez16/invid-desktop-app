@@ -212,9 +212,9 @@ const shot = async (page: Page, name: string) => {
 };
 
 const channels = (page: Page) => page.getByRole("navigation", { name: "Channels" });
-// Whether someone shows as talking. The preview engine emits a tone once a
-// second and the indicator follows each beep, so these watch every frame:
-// a check made once a second can land in the gap between beeps every time.
+// Whether someone shows as talking. The preview engine emits a tone every
+// 750 ms and the indicator follows each beep, so these watch every frame:
+// a single check can land in the gap between beeps.
 async function talks(page: Page, name: string, timeout = 20_000) {
   await page.waitForFunction((who) => {
     const row = [...document.querySelectorAll('nav[aria-label="Channels"] button.vmember')].find((item) => item.getAttribute("aria-label")?.split(",")[0] === who);
