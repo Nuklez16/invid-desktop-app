@@ -41,10 +41,14 @@ $original = [IO.File]::ReadAllBytes($hostsFile)
 try {
   $server = Start-Process python -ArgumentList "`"$fixture`" `"$package`"" -PassThru -NoNewWindow
   Wait-ForMarker ready
-  $cert = Import-Certificate -FilePath "$PWD\ca.cer" -CertStoreLocation Cert:\CurrentUser\Root
+  # The per-user root store can prompt on an unattended desktop. Only use
+  # this temporary CA on an empty, single-use GitHub VM. Remove its key first.
+  Remove-Item -LiteralPath ca.key
+  $cert = Import-Certificate -FilePath "$PWD\ca.cer" -CertStoreLocation Cert:\LocalMachine\Root
   [IO.File]::AppendAllText($hostsFile, "`r`n127.0.0.1 updates.invid.au`r`n")
   Clear-DnsClientCache
   if (([Net.Dns]::GetHostAddresses('updates.invid.au').IPAddressToString -join ',') -ne '127.0.0.1') { throw 'Unexpected address' }
+  Write-Host 'Disposable guest has loopback-only test resolution'
   $env:NO_PROXY = 'updates.invid.au'
   $app = Start-Process $exe -PassThru
   Wait-ForMarker legacy
@@ -52,7 +56,7 @@ try {
   Start-Sleep 6
   if ($app.HasExited -or (Get-FileHash $exe).Hash -ne $before -or (Get-ItemProperty $reg).DisplayVersion -ne '0.7.0' -or (Test-Path restarted)) { throw 'Modified package changed installation' }
   $app.Kill()
-  $app.WaitForExit()
+  if (!$app.WaitForExit(10000)) { throw 'Legacy app did not close' }
   New-Item retry -ItemType File | Out-Null
   Start-Process $exe
   Wait-ForMarker valid
@@ -61,9 +65,9 @@ try {
   if ($entry.DisplayVersion -ne '1.0.0' -or $entry.InstallLocation.Trim('"') -ne $dir -or (Get-FileHash $exe).Hash -eq $before) { throw 'Wrong installation after restart' }
   Write-Host 'Installed signed 1.0.0 in place after rejecting modified package'
 } finally {
-  Get-Process | Where-Object { $_.Path -eq $exe } | Stop-Process -Force -ErrorAction SilentlyContinue
   [IO.File]::WriteAllBytes($hostsFile, $original)
-  if ($cert) { Remove-Item -LiteralPath "Cert:\CurrentUser\Root\$($cert.Thumbprint)" }
+  if ($cert) { Remove-Item -LiteralPath "Cert:\LocalMachine\Root\$($cert.Thumbprint)" }
+  Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($exe)) -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe } | Stop-Process -Force -ErrorAction SilentlyContinue
   if ($server -and !$server.HasExited) { $server.Kill() }
   Clear-DnsClientCache
 }
