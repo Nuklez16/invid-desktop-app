@@ -1,0 +1,69 @@
+# Run only on a clean, disposable hosted Windows guest with no signing credentials.
+$ErrorActionPreference = 'Stop'
+if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REPOSITORY -ne 'Nuklez16/invid-desktop-app' -or
+    $env:GITHUB_REF -ne 'refs/heads/develop' -or $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch') { throw 'Wrong environment' }
+$installer = @(Get-ChildItem candidate -Recurse -Filter '*_x64-setup.exe')
+if ($installer.Count -ne 1) { throw 'Expected one signed installer' }
+$package = $installer[0].FullName
+if ((Get-FileHash $package).Hash -ne '5451ab1e1ed8b3e5461f6d8fc13cbecfc0869e1db8d60e2e106371fcc1ec83e1' -or
+    (Get-FileHash "$package.sig").Hash -ne '9eca7b49c1cd75f6471fa4e54494d18591778db26993785625a52072740a4057') { throw 'Unexpected bridge artifact' }
+$reg = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Invid Desktop'
+if (Test-Path $reg) { throw 'Existing install' }
+$dir = Join-Path $env:RUNNER_TEMP 'Bridge Check'
+$fixture = Join-Path $PSScriptRoot 'windows-update-fixture.py'
+$work = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'bridge-fixture')
+Set-Location $work.FullName
+Invoke-WebRequest 'https://github.com/Nuklez16/invid-desktop-app/releases/download/v0.7.0/Invid.Desktop_0.7.0_x64-setup.exe' -OutFile old.exe
+if ((Get-FileHash old.exe).Hash -ne '4fc2933bda2b7f0b3960f54299beb2aa96aa104ef96973fa93d628b3c9b678c1') { throw 'Unexpected legacy installer' }
+$legacy = Start-Process -FilePath "$PWD\old.exe" -ArgumentList "/S /D=$dir" -Wait -PassThru
+if ($legacy.ExitCode -ne 0 -or (Get-ItemProperty $reg).DisplayVersion -ne '0.7.0') { throw 'Legacy install failed' }
+$exe = Join-Path $dir (Get-ItemProperty $reg).MainBinaryName
+$before = (Get-FileHash $exe).Hash
+function Wait-ForMarker($name) {
+  for ($i=0; $i -lt 120; $i++) {
+    if ($server.HasExited) { throw 'Fixture stopped' }
+    if (Test-Path $name) { Write-Host "Observed $name"; return }
+    Start-Sleep -Milliseconds 500
+  }
+  throw "Timeout waiting for $name"
+}
+function New-TestCertificate {
+  & openssl @args
+  if ($LASTEXITCODE) { throw 'Certificate generation failed' }
+}
+New-TestCertificate req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=BridgeTest -keyout ca.key -out ca.pem
+New-TestCertificate req -newkey rsa:2048 -nodes -subj /CN=updates.invid.au -keyout leaf.key -out leaf.csr
+"subjectAltName=DNS:updates.invid.au`nextendedKeyUsage=serverAuth" | Set-Content extensions -Encoding ascii
+New-TestCertificate x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 -extfile extensions -out leaf.pem
+New-TestCertificate x509 -in ca.pem -outform DER -out ca.cer
+$hostsFile = "$env:windir\System32\drivers\etc\hosts"
+$original = [IO.File]::ReadAllBytes($hostsFile)
+try {
+  $server = Start-Process python -ArgumentList "`"$fixture`" `"$package`"" -PassThru -NoNewWindow
+  Wait-ForMarker ready
+  $cert = Import-Certificate -FilePath "$PWD\ca.cer" -CertStoreLocation Cert:\CurrentUser\Root
+  [IO.File]::AppendAllText($hostsFile, "`r`n127.0.0.1 updates.invid.au`r`n")
+  Clear-DnsClientCache
+  if (([Net.Dns]::GetHostAddresses('updates.invid.au').IPAddressToString -join ',') -ne '127.0.0.1') { throw 'Unexpected address' }
+  $env:NO_PROXY = 'updates.invid.au'
+  $app = Start-Process $exe -PassThru
+  Wait-ForMarker legacy
+  Wait-ForMarker corrupt
+  Start-Sleep 6
+  if ($app.HasExited -or (Get-FileHash $exe).Hash -ne $before -or (Get-ItemProperty $reg).DisplayVersion -ne '0.7.0' -or (Test-Path restarted)) { throw 'Modified package changed installation' }
+  $app.Kill()
+  $app.WaitForExit()
+  New-Item retry -ItemType File | Out-Null
+  Start-Process $exe
+  Wait-ForMarker valid
+  Wait-ForMarker restarted
+  $entry = Get-ItemProperty $reg
+  if ($entry.DisplayVersion -ne '1.0.0' -or $entry.InstallLocation.Trim('"') -ne $dir -or (Get-FileHash $exe).Hash -eq $before) { throw 'Wrong installation after restart' }
+  Write-Host 'Installed signed 1.0.0 in place after rejecting modified package'
+} finally {
+  Get-Process | Where-Object { $_.Path -eq $exe } | Stop-Process -Force -ErrorAction SilentlyContinue
+  [IO.File]::WriteAllBytes($hostsFile, $original)
+  if ($cert) { Remove-Item -LiteralPath "Cert:\CurrentUser\Root\$($cert.Thumbprint)" }
+  if ($server -and !$server.HasExited) { $server.Kill() }
+  Clear-DnsClientCache
+}

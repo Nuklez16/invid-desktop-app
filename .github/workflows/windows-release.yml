@@ -3,6 +3,10 @@ name: Windows x64 installer
 on:
   workflow_dispatch:
     inputs:
+      test_installed_bridge:
+        description: Only rehearse the pinned signed 0.7.0 to 1.0.0 upgrade on disposable guests
+        type: boolean
+        default: false
       publish_update:
         description: Publish this master build to the Windows update feed
         type: boolean
@@ -12,10 +16,36 @@ permissions:
   contents: read
 
 jobs:
+  installed-bridge:
+    if: >-
+      inputs.test_installed_bridge && github.ref == 'refs/heads/develop' &&
+      github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: 49361642450
+          name: invid-desktop-windows-x64
+          path: candidate
+      - run: ./scripts/test-installed-windows.ps1
+        shell: pwsh
+
   windows-x64:
     # Only a manual dispatch by the repository owner can sign a reviewed bridge.
     if: >-
-      github.event_name == 'workflow_dispatch' &&
+      inputs.test_installed_bridge != true && github.event_name == 'workflow_dispatch' &&
       github.actor == github.repository_owner && github.triggering_actor == github.repository_owner &&
       (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/develop')
     environment: production-signing
