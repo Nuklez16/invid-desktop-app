@@ -39,7 +39,7 @@ export function keepPresence(session: Session): () => void {
     busy = true;
     try {
       const idle = (await systemIdleMs()) ?? Date.now() - lastInput;
-      if (stopped) return;
+      if (stopped || !navigator.onLine) return;
       const active = idle < ACTIVE_WITHIN_MS;
       // On time, or early for someone who has just come back to the computer.
       const due = Date.now() - sentAt >= HEARTBEAT_MS;
@@ -53,11 +53,17 @@ export function keepPresence(session: Session): () => void {
     }
   }
 
+  const resume = () => {
+    sentAt = 0;
+    void check();
+  };
+  window.addEventListener("online", resume);
   void check();
   const timer = setInterval(() => void check(), CHECK_MS);
   return () => {
     stopped = true;
     clearInterval(timer);
+    window.removeEventListener("online", resume);
     INPUT_EVENTS.forEach((type) => window.removeEventListener(type, sawInput, { capture: true }));
   };
 }

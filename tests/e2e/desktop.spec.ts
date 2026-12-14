@@ -1106,3 +1106,23 @@ test("a saved server can be chosen to connect to on startup, one at a time", asy
   await page.getByRole("button", { name: /Home/ }).first().click();
   await expect(page.getByRole("menuitemcheckbox", { name: "Connect to Home on startup" })).toHaveAttribute("aria-checked", "true");
 });
+
+test("background polling pauses offline and resumes immediately when online", async ({ page }) => {
+  const paths: string[] = [];
+  const polls = ["/mobile/unread-summary", "/mobile/presence/heartbeat", "/mobile/messages/conversations", "/mobile/friends/pending"];
+  page.on("request", request => {
+    const path = new URL(request.url()).pathname;
+    if (polls.includes(path)) paths.push(path);
+  });
+  await page.clock.install();
+  await mockApi(page);
+  await logIn(page);
+  await expect.poll(() => paths).toEqual(expect.arrayContaining(polls));
+  await page.context().setOffline(true);
+  await expect.poll(() => page.evaluate(() => navigator.onLine)).toBe(false);
+  paths.length = 0;
+  await page.clock.runFor("02:10");
+  expect(paths).toEqual([]);
+  await page.context().setOffline(false);
+  await expect.poll(() => paths).toEqual(expect.arrayContaining(polls));
+});
