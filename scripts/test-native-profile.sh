@@ -33,7 +33,7 @@ if timeout 10 "$app" "$HOME/empty" 2>"$HOME/missing"; then exit 1; fi
 grep -q 'Cannot open the protected profile' "$HOME/missing"
 target/debug/examples/seed_profile "$profile"
 start() {
-  "$app" "$profile" &
+  "$app" "${2:-$profile}" &
   pid=$!
   id=$(timeout 30 xdotool search --sync --onlyvisible --pid "$pid" --name '^Invid$' | head -1)
   sleep 1
@@ -47,6 +47,18 @@ stop_shell() {
   fi
 }
 trap stop_shell EXIT
+start fresh --first-install
+fresh="$XDG_DATA_HOME/au.invid.desktop"
+test -s "$fresh/native-first-run-v1.sealed"
+test ! -e "$fresh/handoff-v1.sealed"
+stop_shell
+unset pid
+if timeout 10 "$app" --first-install 2>"$HOME/refused"; then exit 1; fi
+grep -q 'Existing data detected' "$HOME/refused"
+start returning "$fresh"
+compare -metric AE target/profile-fresh.png target/profile-returning.png null:
+stop_shell
+unset pid
 start first
 cmp "$profile/handoff-v1.sealed" "$profile/native-profile-v1.sealed"
 if timeout 10 "$app" "$profile" 2>"$HOME/duplicate"; then exit 1; fi

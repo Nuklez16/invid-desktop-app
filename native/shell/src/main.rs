@@ -1,4 +1,4 @@
-//! 1.1.0 development shell. Requires an explicit isolated profile directory.
+//! 1.1.0 offline development shell. Fresh setup must be requested explicitly.
 #![forbid(unsafe_code)]
 use gpui::{
     App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
@@ -9,6 +9,7 @@ use std::{env, io, path::Path, process::ExitCode};
 
 struct ServerList {
     names: Vec<String>,
+    unconfigured: bool,
 }
 
 impl Render for ServerList {
@@ -26,7 +27,13 @@ impl Render for ServerList {
                 "Saved servers ({})   ·   Offline preview",
                 self.names.len()
             )))
-            .when(self.names.is_empty(), |view| view.child("No saved servers"))
+            .when(self.names.is_empty(), |view| {
+                view.child(if self.unconfigured {
+                    "Welcome to Invid"
+                } else {
+                    "No saved servers"
+                })
+            })
             .child(
                 uniform_list(
                     "saved-servers",
@@ -56,18 +63,25 @@ impl Render for ServerList {
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let [dir] = args.as_slice() else {
-        eprintln!("Usage: invid-shell <absolute path to a disposable 1.0.0 profile copy>");
+        eprintln!("Usage: invid-shell --first-install | <absolute profile directory>");
         return ExitCode::from(2);
     };
     // Finish blocking protection work before the GPUI event loop starts.
     // Keep the session alive outside the view, even while windows change.
-    let profile = match NativeProfile::open(Path::new(dir)) {
+    let result = if dir == "--first-install" {
+        NativeProfile::first_install()
+    } else {
+        NativeProfile::open(Path::new(dir))
+    };
+    let profile = match result {
         Ok(profile) => profile,
         Err(e) => {
             eprintln!(
                 "{}",
                 if e.kind() == io::ErrorKind::WouldBlock {
                     "Another instance is using this profile."
+                } else if e.kind() == io::ErrorKind::AlreadyExists {
+                    "Existing data detected. Reopen the native profile or upgrade through 1.0.0."
                 } else {
                     "Cannot open the protected profile. Check the 1.0.0 handoff and unlock the original keyring."
                 }
@@ -75,6 +89,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let unconfigured = profile.is_unconfigured();
     let names = profile.server_names().map(str::to_owned).collect();
     gpui_platform::application().run(move |cx: &mut App| {
         cx.on_window_closed(|cx, _| {
@@ -91,7 +106,10 @@ fn main() -> ExitCode {
             },
             move |window, cx| {
                 window.set_window_title("Invid");
-                cx.new(|_| ServerList { names })
+                cx.new(|_| ServerList {
+                    names,
+                    unconfigured,
+                })
             },
         )
         .detach_and_log_err(cx);

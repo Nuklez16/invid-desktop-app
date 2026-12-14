@@ -1,6 +1,6 @@
 # Desktop upgrade path
 
-The owner requires Desktop 1.0.0 before Desktop 1.1.0. Both releases are pending. The 1.0.0 bridge keeps the current Tauri runtime, WebView origin, application identifier, updater keys and native engine. Desktop 1.1.0 is the GPUI migration target. Do not ship either from develop.
+Existing 0.x installations require Desktop 1.0.0 before Desktop 1.1.0. New users may install 1.1.0 directly once released. Both releases are pending. The 1.0.0 bridge keeps the current Tauri runtime, WebView origin, application identifier, updater keys and native engine. Desktop 1.1.0 is the GPUI migration target. Do not ship either from develop.
 
 ## How each client advances
 
@@ -140,6 +140,12 @@ The installed updater and populated profile jobs run independently on both guest
 
 From the desktop repository run `bash scripts/test-native-profile.sh` on Linux with the native build dependencies, libxkbcommon-x11-dev, Mesa lavapipe, GNOME Keyring, D-Bus, Xvfb, xauth, xdotool and ImageMagick. The test uses a new synthetic profile, disposable keyring and virtual display. Keep production profiles out of this test.
 
-The development shell takes an absolute directory argument and refuses an absent or unreadable profile. The native core locks the directory's `native-profile.lock` for the session and only supplies saved display names to a virtualised GPUI list. The file stays in place after the OS releases the lock. This limits concurrent native instances using one profile. It does not coordinate with a running legacy client.
+For recovery and migration the development shell takes an absolute directory argument and refuses an absent or unreadable profile. The native core locks the directory's `native-profile.lock` for the session and only supplies saved display names to a virtualised GPUI list. The file stays in place after the OS releases the lock. This limits concurrent native instances using one profile. It does not coordinate with a running legacy client.
 
 On Debian 13 x64 the test imported the sealed file, rejected a simultaneous second instance, terminated the original process and reopened the same native file after moving the handoff aside. The before and after window captures matched. This is an offline test of process recovery and rendering. It makes no claims about active voice, device hardware, account sign-in or installed upgrades. Windows and Wayland need their own GPUI startup validation.
+
+### New desktop installations
+
+The offline shell supports explicit `--first-install` for a new user. It checks the per-user data, local data, configuration and cache locations for `au.invid.desktop` and refuses even an empty pre-existing directory. Only a clean first run may create the new directory. The initial unconfigured state has a separate protection domain and creates neither a device identity nor a simulated 1.0.0 handoff. An unreadable profile, conflicting records or failed migration must never trigger this option. Resolve retained data before continuing. Installed package detection and installer rollback still require platform integration.
+
+Run `bash scripts/test-native-profile.sh` for clean setup, repeat setup rejection, reopening and the imported profile checks. Run `bash scripts/check-native-runtime.sh` to check the Windows and Linux normal Cargo dependency graphs for GPUI and excluded WebView dependencies. The engine still lives under src-tauri/engine. The directory name does not add a Tauri dependency. The dependency test does not validate installed package contents.
