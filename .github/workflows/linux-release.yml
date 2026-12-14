@@ -27,7 +27,11 @@ permissions:
 
 jobs:
   linux-x64:
-    if: github.ref == 'refs/heads/master'
+    # Only a manual dispatch by the repository owner can sign a reviewed bridge.
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.actor == github.repository_owner && github.triggering_actor == github.repository_owner &&
+      (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/develop')
     environment: production-signing
     # The oldest supported Ubuntu runner: a binary linked against its glibc
     # runs on every newer distribution, current Fedora included.
@@ -83,6 +87,10 @@ jobs:
           target="Invid.Desktop_${version}_amd64.deb" take "$bundle"/deb/*.deb
           target="Invid.Desktop-${version}-1.x86_64.rpm" take "$bundle"/rpm/*.rpm
           file linux-artifact/*.AppImage | grep -q 'ELF 64-bit.*x86-64' || { echo 'The AppImage is not Linux x64.'; exit 1; }
+          (cd native && cargo build --release --locked -p invid-update)
+          for kind in deb rpm AppImage; do
+            native/target/release/invid-update "${kind,,}" "$version" linux-artifact/*."$kind"
+          done
           cd linux-artifact
           for package in *.AppImage *.deb *.rpm; do sha256sum "$package" > "$package.sha256"; done
           cat ./*.sha256

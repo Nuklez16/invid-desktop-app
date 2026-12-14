@@ -13,7 +13,11 @@ permissions:
 
 jobs:
   windows-x64:
-    if: github.ref == 'refs/heads/master'
+    # Only a manual dispatch by the repository owner can sign a reviewed bridge.
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.actor == github.repository_owner && github.triggering_actor == github.repository_owner &&
+      (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/develop')
     environment: production-signing
     runs-on: windows-2025
     # The Rust tests add a debug build of the app crate before the release build.
@@ -74,6 +78,25 @@ jobs:
           }
           $digest = (Get-FileHash $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           Set-Content -LiteralPath "$($installer.FullName).sha256" -Value "$digest  $($installer.Name)" -Encoding ascii
+      - name: Verify the signed installer and prepare the x64 ZIP
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $release = Resolve-Path 'src-tauri/target/x86_64-pc-windows-msvc/release'
+          $installer = Get-Item "$release/bundle/nsis/*_x64-setup.exe"
+          Push-Location native
+          cargo run --locked --release -p invid-update -- windows $version $installer.FullName
+          if ($LASTEXITCODE -ne 0) { throw "Installer signature verification failed" }
+          Pop-Location
+          New-Item -ItemType Directory -Force zip-artifact | Out-Null
+          $name = "Invid.Desktop_${version}_x64.zip"
+          Compress-Archive -LiteralPath "$release/invid-desktop-app.exe" -DestinationPath "zip-artifact/$name"
+          $digest = (Get-FileHash "zip-artifact/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath "zip-artifact/$name.sha256" -Value "$digest  $name" -Encoding ascii
+          Expand-Archive -LiteralPath "zip-artifact/$name" -DestinationPath "$env:RUNNER_TEMP/InvidZip"
+          if ((Get-FileHash "$env:RUNNER_TEMP/InvidZip/invid-desktop-app.exe").Hash -ne (Get-FileHash "$release/invid-desktop-app.exe").Hash) {
+            throw "ZIP round trip failed"
+          }
       # Installs the NSIS installer silently on the runner the way Invid.au Setup
       # runs it, checks what the template leaves behind, and measures the
       # installed size that setup shows and uses for its progress bar.
@@ -87,6 +110,13 @@ jobs:
           $dir = Join-Path $env:RUNNER_TEMP "$product Check"
           $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$product"
 
+          if ($version -eq '1.0.0') {
+            $old = Join-Path $env:RUNNER_TEMP 'legacy.exe'
+            Invoke-WebRequest 'https://github.com/Nuklez16/invid-desktop-app/releases/download/v0.7.0/Invid.Desktop_0.7.0_x64-setup.exe' -OutFile $old
+            if ((Get-FileHash $old).Hash -ne '4fc2933bda2b7f0b3960f54299beb2aa96aa104ef96973fa93d628b3c9b678c1') { throw 'Unexpected 0.7.0 installer' }
+            $legacy = Start-Process -FilePath $old -ArgumentList "/S /D=$dir" -Wait -PassThru
+            if ($legacy.ExitCode -ne 0 -or (Get-ItemProperty $uninstallKey).DisplayVersion -ne '0.7.0') { throw 'Legacy installation failed' }
+          }
           $run = Start-Process -FilePath $installer.FullName -ArgumentList "/S /D=$dir" -Wait -PassThru
           if ($run.ExitCode -ne 0) { throw "Silent install exited with $($run.ExitCode)." }
           $entry = Get-ItemProperty -LiteralPath $uninstallKey
@@ -142,6 +172,11 @@ jobs:
             src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*_x64-setup.exe
             src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*_x64-setup.exe.sha256
             src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*_x64-setup.exe.sig
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: invid-desktop-windows-x64-zip
+          path: zip-artifact/
           if-no-files-found: error
       # First installs only. The update feed keeps serving the NSIS installer above.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
