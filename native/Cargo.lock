@@ -3197,6 +3197,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "image",
+ "invid-core",
 ]
 
 [[package]]

@@ -1,0 +1,11 @@
+//! Make a synthetic handoff under a new directory in a disposable keyring.
+#![forbid(unsafe_code)]
+use invid_engine::handoff;
+use std::{env, fs, io, path::PathBuf};
+
+fn main() -> io::Result<()> {
+    let dir = PathBuf::from(env::args_os().nth(1).ok_or(io::ErrorKind::InvalidInput)?);
+    let mut data = br#"{"schema":1,"source":"1.0.0","preferences":{"invid.voice.servers":"[{\"name\":\"Test voice server\",\"host\":\"voice.invalid\",\"port\":9987}]"},"records":[],"packs":[]}"#.to_vec();
+    fs::create_dir(&dir)?;
+    fs::write(dir.join(handoff::FILE), handoff::seal(&mut data)?)
+}
