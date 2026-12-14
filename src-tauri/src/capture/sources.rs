@@ -67,9 +67,11 @@ const RENDER_FULL_CONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
 const THUMBNAIL_WAIT: Duration = Duration::from_millis(1500);
 const THUMBNAIL_THREADS: usize = 8;
 const JPEG_QUALITY: u8 = 70;
-/// Capturing one app's sound (process loopback) needs build 20348 (Windows
-/// Server 2022, and every Windows 11); Windows 10 has it only in part.
-const PROCESS_LOOPBACK_BUILD: u32 = 20348;
+/// Capturing one app's sound (process loopback) arrived in Windows 10 2004,
+/// build 19041, though Microsoft documents it from 20348 (Windows Server
+/// 2022). On a build that turns the activation down, the share goes on
+/// without sound and the app says so (see audio::Audio::start).
+const PROCESS_LOOPBACK_BUILD: u32 = 19041;
 
 /// A source as picked, from its id.
 #[derive(Clone, Copy, Debug)]

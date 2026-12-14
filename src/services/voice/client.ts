@@ -17,14 +17,15 @@ import { NativeText } from "./nativeText";
 import { showWindow } from "../../app/native";
 import type { Session } from "../api/auth";
 import { Away, Typing } from "./away";
-import { findBookmark, saveBookmark, type Bookmark } from "./bookmarks";
+import { findBookmark, loadBookmarks, saveBookmark, type Bookmark } from "./bookmarks";
+import { loadResume, saveResume, startupTarget } from "./resume";
 import { resetDeviceKeys } from "./deviceReset";
 import { recordDiagnostic } from "../diagnostics";
 import { retryable, ServerConnection, type Attempt, type Frame } from "./connection";
 import { applyEvent, list, strings, type EventHost } from "./events";
 import { HotkeyActions } from "./hotkeyActions";
 import { KeyManager } from "./keys";
-import { Media, type ShareChoice } from "./media";
+import { Media, type ShareChoice, type ShareInfo } from "./media";
 import { Pokes } from "./pokes";
 import { loadVoicePrefs, onVoicePrefs, saveVoicePrefs } from "./prefs";
 import { ServerLog } from "./serverLog";
@@ -324,6 +325,67 @@ export class VoiceClient {
     if (change.phase && change.phase !== this.state.phase) recordDiagnostic("connection", `phase ${change.phase}`);
     if (change.media && change.media !== this.state.media) recordDiagnostic("connection", `media ${change.media}`);
     this.store.set(change);
+    this.remember();
+  }
+
+  /** The resume point last written, so unchanged state writes nothing. */
+  private remembered = "";
+  /** Set while the connection is being taken down: what changes then is not remembered. */
+  private closing = false;
+
+  /**
+   * While connected, remembers the server and voice channel, so the next
+   * launch can go back to them (connectOnStartup). Only disconnect(), or the
+   * server ending the connection, forgets them: quitting keeps them.
+   */
+  private remember(): void {
+    const { phase, address, channelId, channels } = this.state;
+    if (phase !== "connected" || !address || this.closing) return;
+    const channelName = (channelId && channels.find((channel) => channel.id === channelId)?.name) || null;
+    const point = { host: address.host, port: address.port, channelId: channelId ?? null, channelName };
+    const key = JSON.stringify(point);
+    if (key === this.remembered) return;
+    this.remembered = key;
+    saveResume(point);
+  }
+
+  private forgetResume(): void {
+    this.remembered = "";
+    saveResume(null);
+  }
+
+  private startupTried = false;
+
+  /**
+   * Once per launch: connects back to the server, and rejoins the voice
+   * channel, the person was in when the app closed; or else to the saved
+   * server they chose to connect to on startup. A server that needs a
+   * password is left for them to open, as passwords are never saved.
+   */
+  async connectOnStartup(): Promise<void> {
+    if (this.startupTried) return;
+    this.startupTried = true;
+    const target = startupTarget(loadResume(), loadBookmarks());
+    if (!target || this.state.phase !== "idle") return;
+    const server = target.bookmark.name || target.bookmark.host;
+    try {
+      await this.connect(target.bookmark);
+    } catch (failure) {
+      if (failure instanceof PasswordNeeded) return;
+      // Overtaken: the person connected somewhere else meanwhile.
+      if (failure instanceof VoiceError && failure.code === "cancelled") return;
+      const reason = failure instanceof Error && failure.message ? failure.message : "Open Voice to connect.";
+      this.onNotice(`Couldn't reconnect to ${server}`, failure instanceof TrustNeeded ? "Its certificate changed. Open Voice to check it." : reason);
+      return;
+    }
+    const { channelId, channelName } = target;
+    if (!channelId || (this.state.phase as VoiceState["phase"]) !== "connected" || this.state.service !== "running") return;
+    if (!this.state.channels.some((channel) => channel.id === channelId)) return;
+    await this.join(channelId).catch((failure) => {
+      const name = channelName ?? "your voice channel";
+      if (failure instanceof VoiceError && failure.code === "full") this.onNotice("Not back in voice", `${name} is full, so you weren't put back in voice.`);
+      else this.onNotice("Not back in voice", `Couldn't rejoin ${name}.`);
+    });
   }
 
   /**
@@ -473,7 +535,9 @@ export class VoiceClient {
 
   /** The handshake finished: start everything that runs while connected. */
   private finishConnect(bookmark: Bookmark, password: string | undefined, info: ServerInfo, pin: string | undefined, reconnect: boolean): void {
-    const saved: Bookmark = { host: bookmark.host, port: bookmark.port, name: info.name, pin, serverId: info.serverId };
+    // Connecting on startup is the person's choice for this server: kept.
+    const startup = findBookmark(bookmark)?.startup;
+    const saved: Bookmark = { host: bookmark.host, port: bookmark.port, name: info.name, pin, serverId: info.serverId, ...(startup ? { startup } : {}) };
     saveBookmark(saved);
     this.target = { bookmark: saved, password };
     this.retries.stop();
@@ -507,19 +571,34 @@ export class VoiceClient {
    * any other ended) page.
    */
   async disconnect(): Promise<void> {
+    this.forgetResume();
+    return this.suspend();
+  }
+
+  /**
+   * Disconnects as the app quits or the workspace closes: like disconnect(),
+   * but the server and channel are kept for the next launch.
+   */
+  async suspend(): Promise<void> {
     this.forgetTarget();
     this.connecting = undefined;
     if (this.state.phase === "connected") playSound("disconnected");
-    this.teardown(true);
-    await this.media.leave();
-    if (this.state.phase !== "idle" || this.state.ended) this.set(IDLE);
+    // Leaving clears the channel while the phase still says connected: that is not where the person was.
+    this.closing = true;
+    try {
+      this.teardown(true);
+      await this.media.leave();
+      if (this.state.phase !== "idle" || this.state.ended) this.set(IDLE);
+    } finally {
+      this.closing = false;
+    }
   }
 
   /** Lets go of everything this client holds, for when the session it belongs to ends. */
   dispose(): Promise<void> {
     window.removeEventListener("offline", this.wentOffline);
     window.removeEventListener("online", this.cameOnline);
-    return this.disconnect();
+    return this.suspend();
   }
 
   /** Forgets what to reconnect to, stopping any reconnecting. */
@@ -642,9 +721,13 @@ export class VoiceClient {
       this.forgetTarget();
     }
     this.connecting = undefined;
+    this.closing = true;
     this.teardown(true);
     void this.media.leave();
     this.set({ ...IDLE, ended: connecting ? null : { ...reason, server } });
+    this.closing = false;
+    // Kicked, banned, replaced or refused: the next launch doesn't go back.
+    if (reason.kind !== "gave_up") this.forgetResume();
   }
 
   /** While reconnecting: starts the waiting attempt now. Offline, it tries anyway, without counting. */
@@ -737,13 +820,13 @@ export class VoiceClient {
 
   /**
    * Starts sharing the screen, or switches what is shared, and remembers how
-   * for next time. Resolves whether it is shared: not when the system's
-   * picker was closed.
+   * for next time. Resolves to the share as it started (`audio` false when
+   * Windows refused the sound), or null when the system's picker was closed.
    */
-  async startShare(choice: ShareChoice): Promise<boolean> {
+  async startShare(choice: ShareChoice): Promise<ShareInfo | null> {
     const { height, fps, audio } = choice;
     saveVoicePrefs({ ...loadVoicePrefs(), shareHeight: height, shareFps: fps, shareAudio: audio });
-    return Boolean(await this.media.startShare(choice));
+    return this.media.startShare(choice);
   }
 
   async stopShare(): Promise<void> {
@@ -949,7 +1032,7 @@ export class VoiceClient {
   }
 
   /** Downloads a file, decrypts it here and saves it under its real name. */
-  saveFile(file: ChannelFile): Promise<void> {
+  saveFile(file: ChannelFile): Promise<string | null> {
     return this.transfers.saveFile(file);
   }
 

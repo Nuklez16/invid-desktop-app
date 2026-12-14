@@ -1,4 +1,5 @@
 mod capture;
+mod downloads;
 mod images;
 mod links;
 mod tunnel;
@@ -275,6 +276,8 @@ pub fn run() {
             open_site,
             links::open_external,
             images::load_image,
+            downloads::save_download,
+            downloads::show_download,
             set_unread,
             set_voice_activity,
             quit_app,

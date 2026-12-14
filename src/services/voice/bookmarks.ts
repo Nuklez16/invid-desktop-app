@@ -20,6 +20,8 @@ export interface Bookmark {
    * wants to impersonate) is refused.
    */
   serverId?: string;
+  /** Connect to this server when the app opens. At most one saved server has it. */
+  startup?: true;
 }
 
 const KEY = "invid.voice.servers";
@@ -63,6 +65,12 @@ export function saveBookmark(bookmark: Bookmark): void {
   bookmark = { ...bookmark, host: bookmark.host.toLowerCase() };
   const rest = loadBookmarks().filter((item) => !same(item, bookmark));
   localStorage.setItem(KEY, JSON.stringify([bookmark, ...rest].slice(0, MAX)));
+}
+
+/** Makes `server` the one connected to on startup (on: true), or no server (on: false). */
+export function setStartupServer(server: { host: string; port: number }, on: boolean): void {
+  const updated = loadBookmarks().map(({ startup: _, ...bookmark }) => (on && same(bookmark, server) ? { ...bookmark, startup: true as const } : bookmark));
+  localStorage.setItem(KEY, JSON.stringify(updated));
 }
 
 export function removeBookmark(bookmark: { host: string; port: number }): void {

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { toastError } from "../../components/toast";
+import { toast, toastError } from "../../components/toast";
 import { Icon, IconButton, Spinner, Switch, useDismiss } from "../../components/ui";
 import { canCaptureNatively, listCaptureSources, type CaptureSource } from "../../services/voice/capture";
 import { SHARE_FRAME_RATES, SHARE_HEIGHTS, shareSummary, type ShareSettings } from "../../services/voice/captureWire";
@@ -66,7 +66,10 @@ export function ScreenShareMenu({ voice, state, onClose, anchor }: {
     if (picking && !chosen) return;
     setBusy(true);
     try {
-      const shared = await voice.startShare({ ...settings, audio: settings.audio && audioAvailable, source: picking ? chosen ?? null : null });
+      const audio = settings.audio && audioAvailable;
+      const shared = await voice.startShare({ ...settings, audio, source: picking ? chosen ?? null : null });
+      // Windows can turn the sound down while the picture goes ahead.
+      if (shared && audio && !shared.audio) toast("Sharing without sound", "Windows didn't let Invid capture the sound. The picture is being shared.");
       if (shared) onClose();
     } catch (failure) {
       toastError(sharing ? "Couldn't switch source" : "Couldn't share your screen", failure);
@@ -158,7 +161,7 @@ export function ScreenShareMenu({ voice, state, onClose, anchor }: {
               checked={settings.audio && audioAvailable}
               disabled={!audioAvailable}
               label="Share audio"
-              hint={audioAvailable ? undefined : "Not available on this version of Windows"}
+              hint={audioAvailable ? undefined : "Needs Windows 10 version 2004 or later"}
               onChange={(audio) => setSettings({ ...settings, audio })}
             />
           </div>

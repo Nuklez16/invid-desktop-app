@@ -2,6 +2,8 @@
 // here when they come down, and the decrypted attachments kept as blob: URLs
 // while they are on screen.
 
+import { isTauri } from "@tauri-apps/api/core";
+import { saveDownload } from "../../app/native";
 import type { ServerConnection } from "./connection";
 import { b64, decryptFile, encryptFile, utf8 } from "./e2ee";
 import { ATTACHMENT_KINDS, blobType, EXTENSION_TYPES, looksLike } from "./fileTypes";
@@ -214,13 +216,18 @@ export class Transfers {
     return this.host.connection.request("file.delete", { fileId });
   }
 
-  /** Downloads a file, decrypts it here and saves it under its real name. */
-  async saveFile(file: ChannelFile): Promise<void> {
+  /**
+   * Downloads a file, decrypts it here and saves it under its real name. In
+   * the app it goes straight into Downloads and this resolves to its path;
+   * in a browser the browser's download takes it and this resolves to null.
+   */
+  async saveFile(file: ChannelFile): Promise<string | null> {
     const opened = file.opened;
     if (file.meta && opened?.status !== "ok") throw new VoiceError("invalid", "This file can't be decrypted yet.");
     const bytes = await this.download(`/api/files/${encodeURIComponent(file.id)}`);
     const plain = opened?.status === "ok" ? await decryptFile(bytes, opened.key, opened.iv) : bytes;
     const name = opened?.status === "ok" ? opened.name : file.name;
+    if (isTauri()) return saveDownload(name, new Uint8Array(plain));
     const url = URL.createObjectURL(new Blob([plain], { type: "application/octet-stream" }));
     const link = document.createElement("a");
     link.href = url;
@@ -230,6 +237,7 @@ export class Transfers {
     link.click();
     link.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    return null;
   }
 
   /** Encrypts a file and uploads it to a channel, its name and key sealed beside it. `onProgress` is called with 0 to 1. `signal` cancels. */

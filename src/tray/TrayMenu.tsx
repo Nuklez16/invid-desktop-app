@@ -46,12 +46,27 @@ export function TrayMenu() {
     };
   }, []);
 
-  // The window takes the menu's size; Rust places it by that size.
+  // The window takes the menu's size; Rust places it by that size. Measured
+  // again whenever the menu changes size: the first layout comes before the
+  // fonts load, when the icons are still words and the rows wrap taller, and
+  // a window sized then kept a gap below the last item.
   useLayoutEffect(() => {
-    if (!isTauri() || !box.current) return;
-    const { width, height } = box.current.getBoundingClientRect();
-    void getCurrentWindow().setSize(new LogicalSize(Math.ceil(width), Math.ceil(height))).catch(() => undefined);
-  }, [startup === null]);
+    const menu = box.current;
+    if (!isTauri() || !menu) return undefined;
+    let last = "";
+    const fit = () => {
+      const { width, height } = menu.getBoundingClientRect();
+      const size = `${Math.ceil(width)}x${Math.ceil(height)}`;
+      if (size === last) return;
+      last = size;
+      void getCurrentWindow().setSize(new LogicalSize(Math.ceil(width), Math.ceil(height))).catch(() => undefined);
+    };
+    fit();
+    const watcher = new ResizeObserver(fit);
+    watcher.observe(menu);
+    void document.fonts.ready.then(fit);
+    return () => watcher.disconnect();
+  }, []);
 
   function toggleMute() {
     const prefs = loadPrefs();
