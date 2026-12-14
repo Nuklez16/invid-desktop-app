@@ -51,7 +51,11 @@ try {
   Write-Host 'Disposable guest has loopback-only test resolution'
   $env:NO_PROXY = 'updates.invid.au'
   # Playwright examines only this disposable, synthetic WebView2 profile.
-  $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=19274 --remote-debugging-address=127.0.0.1'
+  $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+  $probe.Start()
+  $env:INVID_TEST_PORT = $probe.LocalEndpoint.Port
+  $probe.Stop()
+  $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$env:INVID_TEST_PORT --remote-debugging-address=127.0.0.1"
   $app = Start-Process $exe -PassThru
   Wait-ForMarker legacy
   Wait-ForMarker corrupt
@@ -59,6 +63,7 @@ try {
   if ($app.HasExited -or (Get-FileHash $exe).Hash -ne $before -or (Get-ItemProperty $reg).DisplayVersion -ne '0.7.0' -or (Test-Path restarted)) { throw 'Modified package changed installation' }
   & node (Join-Path $PSScriptRoot 'check-windows-profile.mjs') seed
   if ($LASTEXITCODE) { throw 'Could not prepare isolated profile' }
+  Start-Sleep 2
   $app.Kill()
   if (!$app.WaitForExit(10000)) { throw 'Legacy app did not close' }
   New-Item retry -ItemType File | Out-Null
@@ -67,6 +72,16 @@ try {
   Wait-ForMarker restarted
   $entry = Get-ItemProperty $reg
   if ($entry.DisplayVersion -ne '1.0.0' -or $entry.InstallLocation.Trim('"') -ne $dir -or (Get-FileHash $exe).Hash -eq $before) { throw 'Wrong installation after restart' }
+  # The updater restarts via the shell. Launch the upgraded exe once more
+  # from this test process to give WebView2 the same automation arguments.
+  Start-Sleep 3
+  $newApp = @(Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($exe)) | Where-Object { $_.Path -eq $exe })
+  if ($newApp.Count -ne 1) { throw 'Expected one restarted client' }
+  $newApp[0].Kill()
+  if (!$newApp[0].WaitForExit(10000)) { throw 'Bridge did not exit' }
+  Start-Sleep 3
+  Start-Process $exe
+  Start-Sleep 5
   & node (Join-Path $PSScriptRoot 'check-windows-profile.mjs') verify
   if ($LASTEXITCODE) { throw 'Profile check failed after update' }
   Write-Host 'Installed signed 1.0.0 in place after rejecting modified package'
