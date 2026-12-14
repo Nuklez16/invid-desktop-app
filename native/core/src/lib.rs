@@ -155,3 +155,6 @@ mod tests {
         assert!(Servers::read(&vec![0; 262145], None).is_err());
     }
 }
+
+#[cfg(target_os = "linux")]
+pub mod ipc;
