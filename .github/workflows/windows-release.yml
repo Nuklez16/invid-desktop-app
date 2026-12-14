@@ -54,7 +54,7 @@ jobs:
         working-directory: native
         shell: pwsh
         run: |
-          cargo test --locked -p invid-core --lib migration::tests -- --include-ignored
+          cargo test --locked -p invid-core --lib -- --include-ignored
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
   native-desktop:

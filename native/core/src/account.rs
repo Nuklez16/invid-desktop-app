@@ -1,0 +1,564 @@
+//! Existing website authentication contract. Voice bookmarks cannot provide
+//! an API origin. Access tokens are never written to disk.
+use crate::{
+    migration::{NativeProfile, exists, read},
+    session::Connected,
+};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{Request, body::Bytes, client::conn::http1};
+use hyper_util::rt::TokioIo;
+use invid_devices::protection::protect;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{io::Write, path::Path, sync::Arc, time::Duration};
+use tokio::time::timeout;
+use zeroize::{Zeroize, Zeroizing};
+
+const HOST: &str = "invid.au";
+const ACCOUNT: &str = "native-session-v1.sealed";
+const DOMAIN: &[u8] = b"au.invid.desktop:account-session:v1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Network,
+    Invalid,
+    Refused,
+    Expired,
+    Storage,
+    Cancelled,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct User {
+    pub id: u64,
+    pub username: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Remembered {
+    user: User,
+    refresh_token: String,
+}
+impl Drop for Remembered {
+    fn drop(&mut self) {
+        self.refresh_token.zeroize();
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct State {
+    active: Option<Active>,
+    loaded: bool,
+}
+struct Active {
+    stored: Remembered,
+    access: Zeroizing<String>,
+    remember: bool,
+}
+
+#[derive(Deserialize)]
+pub struct Challenge {
+    ticket: String,
+    pub method: String,
+}
+pub enum Login {
+    SignedIn(User),
+    TwoFactor(Challenge),
+}
+
+trait Api: Sync {
+    fn post(
+        &self,
+        path: &'static str,
+        body: Value,
+        access: Option<&str>,
+    ) -> impl Future<Output = Result<Value, Error>> + Send;
+}
+
+struct Site;
+impl Api for Site {
+    async fn post(
+        &self,
+        path: &'static str,
+        body: Value,
+        access: Option<&str>,
+    ) -> Result<Value, Error> {
+        timeout(Duration::from_secs(15), async {
+            let roots =
+                rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| Error::Network)?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+            let tcp = tokio::net::TcpStream::connect((HOST, 443))
+                .await
+                .map_err(|_| Error::Network)?;
+            let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+                .connect(HOST.try_into().map_err(|_| Error::Network)?, tcp)
+                .await
+                .map_err(|_| Error::Network)?;
+            let mut request = Request::post(format!("/mobile{path}"))
+                .header("Host", HOST)
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/json")
+                .header("Connection", "close");
+            if let Some(token) = access {
+                let mut value = hyper::header::HeaderValue::from_str(&format!("Bearer {token}"))
+                    .map_err(|_| Error::Invalid)?;
+                value.set_sensitive(true);
+                request = request.header("Authorization", value);
+            }
+            let data = Zeroizing::new(serde_json::to_vec(&body).map_err(|_| Error::Invalid)?);
+            let request = request
+                .body(Full::new(Bytes::from_owner(data)))
+                .map_err(|_| Error::Invalid)?;
+            let (mut tx, conn) = http1::Builder::new()
+                .max_headers(64)
+                .max_buf_size(16384)
+                .handshake(TokioIo::new(tls))
+                .await
+                .map_err(|_| Error::Network)?;
+            let _driver = Driver(tokio::spawn(conn).abort_handle());
+            let reply = tx.send_request(request).await.map_err(|_| Error::Network)?;
+            let status = reply.status();
+            if status.as_u16() == 401 {
+                return Err(Error::Refused);
+            }
+            if !status.is_success() {
+                return Err(Error::Network);
+            }
+            if status.as_u16() == 204 && path == "/auth/logout" {
+                return Ok(Value::Null);
+            }
+            let bytes = Limited::new(reply.into_body(), 65536)
+                .collect()
+                .await
+                .map_err(|_| Error::Invalid)?
+                .to_bytes();
+            let value: Value = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+            if !value.is_object() || value["success"] == false {
+                return Err(Error::Invalid);
+            }
+            Ok(value)
+        })
+        .await
+        .map_err(|_| Error::Network)?
+    }
+}
+struct Driver(tokio::task::AbortHandle);
+impl Drop for Driver {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn valid(saved: &Remembered) -> bool {
+    (1..=9_007_199_254_740_991).contains(&saved.user.id)
+        && !saved.user.username.trim().is_empty()
+        && !saved.refresh_token.is_empty()
+        && saved.refresh_token.len() <= 32768
+}
+
+fn load(root: &Path, legacy: Option<&str>) -> Result<Option<Remembered>, Error> {
+    let path = root.join(ACCOUNT);
+    let data: Option<Remembered> = if exists(&path).map_err(|_| Error::Storage)? {
+        let mut sealed = read(&path).map_err(|_| Error::Storage)?;
+        let plain =
+            protect(&mut sealed, &mut DOMAIN.to_vec(), false).map_err(|_| Error::Storage)?;
+        serde_json::from_slice(&plain).map_err(|_| Error::Storage)?
+    } else if let Some(raw) = legacy {
+        serde_json::from_str(raw).map_err(|_| Error::Invalid)?
+    } else {
+        None
+    };
+    if data.as_ref().is_some_and(|v| !valid(v)) {
+        return Err(Error::Invalid);
+    }
+    Ok(data)
+}
+
+fn save(root: &Path, saved: Option<&Remembered>) -> Result<(), Error> {
+    let mut plain = Zeroizing::new(serde_json::to_vec(&saved).map_err(|_| Error::Invalid)?);
+    let sealed = protect(&mut plain, &mut DOMAIN.to_vec(), true).map_err(|_| Error::Storage)?;
+    let mut temp = tempfile::NamedTempFile::new_in(root).map_err(|_| Error::Storage)?;
+    temp.write_all(&sealed).map_err(|_| Error::Storage)?;
+    temp.as_file().sync_all().map_err(|_| Error::Storage)?;
+    temp.persist(root.join(ACCOUNT))
+        .map_err(|_| Error::Storage)?;
+    #[cfg(unix)]
+    std::fs::File::open(root)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|_| Error::Storage)?;
+    Ok(())
+}
+
+fn field(value: &Value, name: &str) -> Result<String, Error> {
+    value[name]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 32768)
+        .map(str::to_owned)
+        .ok_or(Error::Invalid)
+}
+
+impl Active {
+    fn from_reply(reply: &Value, user: User, remember: bool) -> Result<Self, Error> {
+        let stored = Remembered {
+            user,
+            refresh_token: field(reply, "refreshToken")?,
+        };
+        if !valid(&stored) {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            stored,
+            access: Zeroizing::new(field(reply, "accessToken")?),
+            remember,
+        })
+    }
+}
+
+impl NativeProfile {
+    async fn persist(&self, current: &mut State, next: Option<Active>) -> Result<(), Error> {
+        let root = self.root.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            save(
+                &root,
+                next.as_ref().filter(|a| a.remember).map(|a| &a.stored),
+            )?;
+            Ok::<_, Error>(next)
+        })
+        .await
+        .map_err(|_| Error::Storage)?;
+        current.active = None;
+        current.loaded = true;
+        current.active = result?;
+        Ok(())
+    }
+
+    async fn restore(&self, current: &mut State) -> Result<(), Error> {
+        if current.loaded {
+            return Ok(());
+        }
+        let root = self.root.clone();
+        let legacy = self
+            .imported
+            .as_ref()
+            .and_then(|p| p.preferences.get("invid.session"))
+            .map(|s| Zeroizing::new(s.clone()));
+        let stored =
+            tokio::task::spawn_blocking(move || load(&root, legacy.as_ref().map(|s| s.as_str())))
+                .await
+                .map_err(|_| Error::Storage)??;
+        current.active = stored.map(|stored| Active {
+            stored,
+            access: Zeroizing::default(),
+            remember: true,
+        });
+        current.loaded = true;
+        Ok(())
+    }
+
+    /// Inspect the protected profile without contacting the website.
+    pub async fn remembered(&self) -> Result<Option<User>, Error> {
+        let mut state = self.account.lock().await;
+        self.restore(&mut state).await?;
+        Ok(state.active.as_ref().map(|a| a.stored.user.clone()))
+    }
+
+    async fn finish(&self, state: &mut State, reply: Value, remember: bool) -> Result<User, Error> {
+        let user: User =
+            serde_json::from_value(reply["user"].clone()).map_err(|_| Error::Invalid)?;
+        let next = Active::from_reply(&reply, user.clone(), remember)?;
+        self.persist(state, Some(next)).await?;
+        Ok(user)
+    }
+
+    pub async fn login(
+        self: &Arc<Self>,
+        username: String,
+        password: Zeroizing<String>,
+        remember: bool,
+    ) -> Result<Login, Error> {
+        let profile = self.clone();
+        tokio::spawn(async move {
+            let mut state = profile.account.lock().await;
+            let reply = Site
+                .post(
+                    "/auth/login",
+                    json!({"username":username,"password":password.as_str()}),
+                    None,
+                )
+                .await?;
+            if reply["status"] == "TWOFA_REQUIRED" {
+                let challenge: Challenge =
+                    serde_json::from_value(reply).map_err(|_| Error::Invalid)?;
+                if challenge.ticket.is_empty()
+                    || !matches!(challenge.method.as_str(), "email" | "google")
+                {
+                    return Err(Error::Invalid);
+                }
+                return Ok(Login::TwoFactor(challenge));
+            }
+            profile
+                .finish(&mut state, reply, remember)
+                .await
+                .map(Login::SignedIn)
+        })
+        .await
+        .map_err(|_| Error::Cancelled)?
+    }
+
+    pub async fn verify_code(
+        self: &Arc<Self>,
+        challenge: Challenge,
+        code: Zeroizing<String>,
+        remember: bool,
+    ) -> Result<User, Error> {
+        let profile = self.clone();
+        tokio::spawn(async move {
+            let mut state = profile.account.lock().await;
+            let reply = Site
+                .post(
+                    "/auth/verify-2fa",
+                    json!({"ticket":challenge.ticket,"code":code.as_str()}),
+                    None,
+                )
+                .await?;
+            profile.finish(&mut state, reply, remember).await
+        })
+        .await
+        .map_err(|_| Error::Cancelled)?
+    }
+
+    async fn rotate(&self, state: &mut State, api: &impl Api) -> Result<(), Error> {
+        let old = state.active.as_ref().ok_or(Error::Expired)?;
+        let reply = api
+            .post(
+                "/auth/refresh",
+                json!({"refreshToken":old.stored.refresh_token}),
+                None,
+            )
+            .await;
+        match reply {
+            Err(Error::Refused) => {
+                self.persist(state, None).await?;
+                Err(Error::Expired)
+            }
+            Err(error) => Err(error),
+            Ok(value) => {
+                let active = Active::from_reply(&value, old.stored.user.clone(), old.remember)?;
+                self.persist(state, Some(active)).await
+            }
+        }
+    }
+
+    // Serialize refresh and authenticated requests. A completed rotation must
+    // reach the protected store even if the UI drops the connection attempt.
+    async fn voice_pass(
+        &self,
+        api: &impl Api,
+        user: u64,
+        server: &str,
+    ) -> Result<Zeroizing<String>, Error> {
+        let mut state = self.account.lock().await;
+        self.restore(&mut state).await?;
+        let active = state
+            .active
+            .as_ref()
+            .filter(|a| a.stored.user.id == user)
+            .ok_or(Error::Expired)?;
+        if active.access.is_empty() {
+            self.rotate(&mut state, api).await?;
+        }
+        for attempt in 0..2 {
+            let active = state.active.as_ref().ok_or(Error::Expired)?;
+            match api
+                .post(
+                    "/voice/pass",
+                    json!({"serverId":server}),
+                    Some(&active.access),
+                )
+                .await
+            {
+                Err(Error::Refused) if attempt == 0 => self.rotate(&mut state, api).await?,
+                Err(error) => return Err(error),
+                Ok(value) => return Ok(Zeroizing::new(field(&value, "pass")?)),
+            }
+        }
+        Err(Error::Refused)
+    }
+
+    /// The verified voice server receives a short-lived pass only. Refresh
+    /// and access tokens are scoped to the fixed website origin.
+    pub async fn connect_account(
+        self: &Arc<Self>,
+        index: usize,
+        user: u64,
+        password: Option<&str>,
+    ) -> Result<Connected, crate::session::Error> {
+        self.connect_imported(index, user, password, |server| {
+            let profile = self.clone();
+            async move {
+                tokio::spawn(async move { profile.voice_pass(&Site, user, &server).await })
+                    .await
+                    .map_err(|_| crate::session::Error::Credential)?
+                    .map_err(crate::session::Error::Account)
+            }
+        })
+        .await
+    }
+
+    pub async fn logout(self: &Arc<Self>) -> Result<(), Error> {
+        let profile = self.clone();
+        tokio::spawn(async move {
+            let mut state = profile.account.lock().await;
+            profile.restore(&mut state).await?;
+            let previous = state.active.take();
+            profile.persist(&mut state, None).await?;
+            if let Some(active) = previous {
+                let token = (!active.access.is_empty()).then(|| active.access.as_str());
+                let _ = Site
+                    .post(
+                        "/auth/logout",
+                        json!({"refreshToken":active.stored.refresh_token}),
+                        token,
+                    )
+                    .await;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| Error::Cancelled)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use invid_engine::handoff;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn reject_incomplete_sign_in() {
+        let user = User {
+            id: 7,
+            username: "Sam".into(),
+        };
+        for reply in [
+            json!({}),
+            json!({"accessToken":"one"}),
+            json!({"refreshToken":"two","accessToken":""}),
+        ] {
+            assert!(Active::from_reply(&reply, user.clone(), true).is_err());
+        }
+    }
+
+    struct Fixture {
+        count: AtomicUsize,
+        refuse: Option<Error>,
+    }
+    impl Api for Fixture {
+        async fn post(
+            &self,
+            path: &'static str,
+            body: Value,
+            access: Option<&str>,
+        ) -> Result<Value, Error> {
+            match path {
+                "/auth/refresh" => {
+                    assert!(access.is_none());
+                    let n = self.count.fetch_add(1, Ordering::SeqCst);
+                    if let Some(e) = self.refuse {
+                        return Err(e);
+                    }
+                    assert_eq!(body["refreshToken"], format!("fixture-{n}"));
+                    tokio::task::yield_now().await;
+                    Ok(
+                        json!({"accessToken":format!("access-{n}"),"refreshToken":format!("fixture-{}",n+1)}),
+                    )
+                }
+                "/voice/pass" => {
+                    assert_eq!(body, json!({"serverId":"srv"}));
+                    if access == Some("access-0") {
+                        return Err(Error::Refused);
+                    }
+                    assert_eq!(access, Some("access-1"));
+                    Ok(json!({"pass":"fixture-pass"}))
+                }
+                _ => panic!("unexpected endpoint"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable OS keyring"]
+    async fn protected_rotation_and_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let remembered = json!({"user":{"id":7,"username":"Sam"},"refreshToken":"fixture-0"});
+        let mut profile = serde_json::to_vec(&json!({"schema":1,"source":"1.0.0","preferences":{
+            "invid.session":remembered.to_string()},"records":[],"packs":[]}))
+        .unwrap();
+        std::fs::write(
+            path.join(handoff::FILE),
+            handoff::seal(&mut profile).unwrap().as_slice(),
+        )
+        .unwrap();
+        let native = NativeProfile::open(path).unwrap();
+        let api = Fixture {
+            count: AtomicUsize::new(0),
+            refuse: None,
+        };
+        assert!(matches!(
+            native.voice_pass(&api, 8, "srv").await,
+            Err(Error::Expired)
+        ));
+        assert_eq!(api.count.load(Ordering::SeqCst), 0);
+        let (a, b) = tokio::join!(
+            native.voice_pass(&api, 7, "srv"),
+            native.voice_pass(&api, 7, "srv")
+        );
+        assert_eq!(a.unwrap().as_str(), "fixture-pass");
+        assert_eq!(b.unwrap().as_str(), "fixture-pass");
+        assert_eq!(api.count.load(Ordering::SeqCst), 2);
+        drop(native);
+        let file = path.join(ACCOUNT);
+        let sealed = std::fs::read(&file).unwrap();
+        assert!(
+            !sealed
+                .windows(8)
+                .any(|w| w == b"fixture-" || w == b"access-1")
+        );
+        assert_eq!(
+            load(path, None).unwrap().unwrap().refresh_token,
+            "fixture-2"
+        );
+        for (failure, expected) in [
+            (Error::Network, Error::Network),
+            (Error::Refused, Error::Expired),
+        ] {
+            let api = Fixture {
+                count: AtomicUsize::new(0),
+                refuse: Some(failure),
+            };
+            let profile = NativeProfile::open(path).unwrap();
+            assert_eq!(
+                profile.voice_pass(&api, 7, "srv").await.err(),
+                Some(expected)
+            );
+            if failure == Error::Network {
+                assert_eq!(std::fs::read(&file).unwrap(), sealed)
+            }
+        }
+        let reopened = NativeProfile::open(path).unwrap();
+        assert!(reopened.remembered().await.unwrap().is_none());
+        drop(reopened);
+        std::fs::write(&file, b"truncated").unwrap();
+        let damaged = NativeProfile::open(path).unwrap();
+        assert!(matches!(damaged.remembered().await, Err(Error::Storage)));
+    }
+}

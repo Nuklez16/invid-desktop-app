@@ -1,5 +1,6 @@
 //! Desktop session policy independent of the UI, transport and timer executor.
 #![forbid(unsafe_code)]
+pub mod account;
 mod device;
 pub mod discovery;
 pub mod migration;

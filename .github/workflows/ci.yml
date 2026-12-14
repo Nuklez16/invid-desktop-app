@@ -160,5 +160,5 @@ jobs:
           export HOME=$(mktemp -d) XDG_RUNTIME_DIR=$(mktemp -d)
           dbus-run-session -- bash -ec '
             head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --unlock --components=secrets >/dev/null
-            cargo test --locked -p invid-core --lib migration::tests -- --ignored
+            cargo test --locked -p invid-core --lib -- --ignored
           '

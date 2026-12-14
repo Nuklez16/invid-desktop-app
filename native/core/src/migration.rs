@@ -14,7 +14,7 @@ const EMPTY: &[u8] = br#"{"schema":1,"state":"unconfigured"}"#;
 const NATIVE: &str = "native-profile-v1.sealed";
 const LIMIT: u64 = handoff::MAX as u64 + 65536;
 
-fn read(path: &Path) -> io::Result<Vec<u8>> {
+pub(crate) fn read(path: &Path) -> io::Result<Vec<u8>> {
     let meta = path.symlink_metadata()?;
     #[cfg(windows)]
     {
@@ -38,6 +38,8 @@ fn read(path: &Path) -> io::Result<Vec<u8>> {
 /// Never unlink the lock file. A second process must lock the same inode,
 /// even across an unclean shutdown.
 pub struct NativeProfile {
+    pub(crate) root: std::path::PathBuf,
+    pub(crate) account: tokio::sync::Mutex<crate::account::State>,
     pub(crate) imported: Option<Profile>,
     pub(crate) servers: std::sync::Arc<crate::Servers>,
     _lock: File,
@@ -54,6 +56,8 @@ impl NativeProfile {
             let mut sealed = read(&app_data.join(FRESH))?;
             validate_first_run(&mut sealed)?;
             return Ok(Self {
+                root: app_data.to_owned(),
+                account: Default::default(),
                 imported: None,
                 servers: crate::Servers::read(b"[]", None)
                     .map_err(|_| ErrorKind::InvalidData)?
@@ -63,6 +67,8 @@ impl NativeProfile {
         }
         let (profile, servers) = load_or_import(app_data)?;
         Ok(Self {
+            root: app_data.to_owned(),
+            account: Default::default(),
             imported: Some(profile),
             servers: servers.into(),
             _lock: lock,
@@ -119,7 +125,7 @@ fn application_path(base: Option<std::path::PathBuf>) -> io::Result<std::path::P
     Ok(dir.join("au.invid.desktop"))
 }
 
-fn exists(path: &Path) -> io::Result<bool> {
+pub(crate) fn exists(path: &Path) -> io::Result<bool> {
     match path.symlink_metadata() {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),

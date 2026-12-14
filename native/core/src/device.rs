@@ -131,7 +131,7 @@ impl NativeProfile {
         .map_err(|_| Error::Credential)??;
         let destination = self.servers.verify(index).await.map_err(Error::Discovery)?;
         let pass = tokio::time::timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(65),
             issue(destination.server_id().to_owned()),
         )
         .await

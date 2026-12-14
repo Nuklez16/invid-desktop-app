@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
+    Account(crate::account::Error),
     Discovery(Failure),
     Invalid,
     Timeout,
