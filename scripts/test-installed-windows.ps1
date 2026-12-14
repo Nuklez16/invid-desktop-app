@@ -51,6 +51,9 @@ try {
   Write-Host 'Disposable guest has loopback-only test resolution'
   $env:NO_PROXY = 'updates.invid.au'
   # Playwright examines only this disposable, synthetic WebView2 profile.
+  # Reserve an empty test-only WebView2 directory. Never automate the
+  # default browser profile or pre-existing operator data.
+  $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $work.FullName 'WebView2'
   $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
   $probe.Start()
   $env:INVID_TEST_PORT = $probe.LocalEndpoint.Port
@@ -61,6 +64,7 @@ try {
   Wait-ForMarker corrupt
   Start-Sleep 6
   if ($app.HasExited -or (Get-FileHash $exe).Hash -ne $before -or (Get-ItemProperty $reg).DisplayVersion -ne '0.7.0' -or (Test-Path restarted)) { throw 'Modified package changed installation' }
+  Write-Host "Isolated WebView2 folder created: $(Test-Path $env:WEBVIEW2_USER_DATA_FOLDER)"
   $webviews = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" |
     Where-Object { $_.CommandLine -like "*--remote-debugging-port=$env:INVID_TEST_PORT*" })
   Write-Host "Fixture WebView processes with automation port: $($webviews.Count)"
