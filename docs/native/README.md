@@ -1,0 +1,77 @@
+# Desktop 1.0 migration evidence
+
+[Tracker #63](https://github.com/Nuklez16/invid-desktop-app/issues/63). On 14 December 2026 the fetched develop tip bd349467d1a550376d13c4a772c5ca5569639afe (0.6.8) was an ancestor of master and v0.7.0 at 8e298bdfcbd13c4a93a9a91e5f280e1e603fcc75. Fast-forwarding brought in Linux voice, capture and playback. The original checkout's uncommitted bookmark and signature work is excluded.
+
+## Feature and visual parity matrix
+
+All replacements below are pending acceptance. Match the [existing design](../frontend/README.md) and [preview captures](reference/) before retiring the corresponding screen. Numbers identify PNG names. The source inventory below also covers components without captures.
+
+| 0.7 surface | Reference or fixture | Native replacement and verification |
+|---|---|---|
+| Setup, startup, retry, download, reinstall | setup.spec, 01-options through 09-update-install | Signed installer and GPUI startup state. Exercise interrupted upgrades and untouched preferences |
+| Login, two-factor, refresh, logout | 01-login, desktop.spec | GPUI forms and Rust session owner. Replay mock /mobile requests including 401 and cancellation |
+| Title bar, account, mode switch, presence, tray | 16-tray-menu, 20-account-menu | Native window, single instance, idle status, tray commands, badges and autostart |
+| Inbox, thread, people, pin, mute, archive, edit, delete, reactions | 02-thread, 10–12 menus, 17-message-keyboard | Virtualised GPUI lists with keyboard actions, focus restoration and polling |
+| Friends, requests, block, compose, mentions, emoji, spelling | 03-friends, 04-compose, 13-menu-spelling | Native text input and IME, suggestions, personal dictionary and picker |
+| Photos, GIFs, gallery, drag and drop, downloads | 13-attach, 14-drop, 15-menu-photo | Validated media decoding, Rust transfers and OS save/open |
+| Notifications, unread, sound and taskbar | 05-notifications | Core preferences, native notifications, audio routing and badge updates |
+| Settings, shortcuts, away, security, diagnostics | 18-dialog-short-window, 19-settings-messages | GPUI tab order, scaling, focus, reduced motion, measured stats |
+| Saved servers, trust, resume, cancellation | voice-startup-server, voice-connection.spec | Direct pinned TLS, generation ownership, retry policy and explicit identity change refusal |
+| Channel tree, categories, members, context menus, drag, log | voice-modes and voice-polish specs | Virtualised GPUI panes with stable selection and permission checks |
+| Roles, overrides, bans, timeout, poke, multi-device | voice-community.spec | Typed Protocol 2 commands with refusal handling |
+| Channel chat, replies, threads, history, pins, search, uploads, reactions, read markers | voice-text.spec | Core encrypted store, safe rich text and virtualised history |
+| Voice bar, device monitoring, volumes, activation, hotkeys | voice.spec | Reuse engine, WASAPI and PulseAudio, consent-based GlobalShortcuts portal. Test press and release |
+| Stage, stream audio, capture chooser and share controls | voice.spec, smoke-linux-share.sh | Retain Windows Graphics Capture and PipeWire portal. Test clipped GPUI surface, H.264 fallback and negotiated hardware AV1 |
+| Transport and encryption | engine/tests, e2ee tests | Retain Quinn, rustls hybrid TLS, SFrame, Opus, nnnoiseless, AEC3 and OpenMLS. Keep draft PQ suite review in [existing assessment](../openmls-review.md) |
+
+## Data and upgrade hazards
+
+The [API table](../architecture.md) remains authoritative for the website. Keep the HTTP scope and TLS policies separate. Use the existing 10 s request and probe intervals and 20 s probe timeout in connection.ts as regression fixtures. No new wire format is selected.
+
+Local storage includes invid.session (refresh token and user), invid.details, invid.prefs, invid.spell.words, invid.voice.servers (up to 20 bookmarks with pin and serverId, no password), invid.voice.resume, invid.voice.prefs, per-server notifications and collapsed categories. Preserve account and server boundaries. IndexedDB invid-e2ee holds meta, devices, epochs and pins. The non-extractable wrap-key requires testing an authenticated export within the original origin using the existing decrypt operations. Preserve legacy account promotion. Rewrap directly into protected storage, verify decryption and identity before committing a versioned import marker, retain the source on interruption and refuse replacement identities. Check native DPAPI and Linux keyring records separately.
+
+App updater checks at startup with an eight-second timeout. Preserve configured public keys, signed version policy, updates.invid.au and platform feeds. Test actual signed NSIS, AppImage, DEB and RPM transitions including package manager ownership and rollback. Windows ZIP also needs a standalone build. No signed migration has run.
+
+## Baseline limits
+
+Debian 13 x64, i5-6500, no desktop session. Node 24.22.1. Built both Vite previews and ran npm run test:unit (217 passed). Playwright desktop.spec.ts and setup.spec.ts passed 32 tests with SCREENSHOT_DIR set, a private loopback network and mock API. These are browser visual references only. Voice browser tests encountered missing Tauri transformCallback during native session setup. Keep the failure visible and use an installed native harness for real Protocol 2 tests.
+
+Windows 10/11, Ubuntu and Fedora KDE Wayland remain unvalidated. Distribution versions depend on actual packaging and compositor tests. No production desktop performance comparison yet. Use a clean signed installation on modern hardware, record driver and display versions, cold launch after boot and repeated warm launches to first interactive frame. Sum private and resident memory across the process tree, record CPU, GPU, frame times, tray reopen, connected, minimised, voice and share workloads. Compare identical synthetic workloads with and without each client. Measure physical loopback separately from DSP timings.
+
+## 0.7.0 source index
+
+* **.github/workflows** — ci.yml, linux-release.yml, windows-release.yml, windows-update.yml
+* **scripts** — install-colrv1-emoji.sh, publish-linux-update.sh, publish-local.sh, publish-windows-update.sh, smoke-linux-share.sh, smoke-linux-video.sh, smoke-linux-voice.sh, smoke-linux.sh, tray-icons.py
+* **src** — main.tsx, vite-env.d.ts
+* **src-tauri** — build.rs
+* **src-tauri/engine** — build.rs
+* **src-tauri/engine/devices/src** — lib.rs, protection.rs, protection_linux.rs, pulse.rs, video.rs, video_linux.rs, wasapi_audio.rs
+* **src-tauri/engine/devices/tests** — keyring.rs, sound_server.rs, video_codec.rs
+* **src-tauri/engine/src** — audio.rs, groups.rs, identity.rs, lib.rs, media.rs, monitor.rs, room.rs, session.rs, share.rs, text.rs, transport.rs, voice.rs
+* **src-tauri/engine/tests** — communications.rs, e2e_rotation.rs, e2e_server.rs, e2e_text.rs
+* **src-tauri/engine/tests/e2e** — server.ts
+* **src-tauri/src** — downloads.rs, fonts.rs, images.rs, lib.rs, links.rs, main.rs, native_session.rs, portal.rs, portal_shortcuts.rs, smoke.rs, tray_activity.rs, tunnel.rs, video_codec.rs, video_overlay.rs
+* **src-tauri/src/capture** — app_audio.rs, audio.rs, convert.rs, feed.rs, mod.rs, portal.rs, publish.rs, session.rs, session_linux.rs, sources.rs, video.rs
+* **src/app** — App.tsx, Boot.tsx, Settings.tsx, TitleBar.tsx, native.ts, notify.ts, platform.ts, prefs.ts, presence.ts, updater.ts
+* **src/components** — confirm.tsx, contextMenu.tsx, glyphs.tsx, layers.ts, scrollPlace.ts, spellcheck.tsx, time.ts, toast.tsx, ui.tsx, window.tsx
+* **src/features/auth** — Login.tsx
+* **src/features/friends** — Friends.tsx
+* **src/features/messages** — Compose.tsx, Messages.tsx, Thread.tsx
+* **src/features/voice** — BansDialog.tsx, ChannelComposer.tsx, ChannelHeader.tsx, ChannelInfo.tsx, ChannelMessages.tsx, ChannelPane.tsx, ChannelPermissions.tsx, Chat.tsx, ClientInfo.tsx, ConnectionPane.tsx, Connections.tsx, DeveloperStats.tsx, FilesDialog.tsx, MembersPanel.tsx, MentionPicker.tsx, PinsPanel.tsx, PokePopup.tsx, RolesDialog.tsx, ScreenShareMenu.tsx, SearchPanel.tsx, ThreadPanel.tsx, VoiceBar.tsx, VoiceMain.tsx, VoiceSettings.tsx, VoiceSidebar.tsx, copyDiagnostics.ts, dialogs.tsx, menus.ts, useChannelDrag.tsx, useConversation.tsx, useMemberDrag.tsx, useVoiceUi.ts, util.ts
+* **src/services** — diagnostics.test.ts, diagnostics.ts
+* **src/services/api** — auth.ts, client.ts, messages.ts, social.ts
+* **src/services/spell** — index.ts, spell.worker.ts, words.test.ts, words.ts
+* **src/services/voice** — activation.test.ts, activation.ts, audioDevices.ts, away.ts, bookmarks.ts, capture.ts, captureWire.test.ts, captureWire.ts, channelList.test.ts, channelList.ts, client.ts, connection.ts, developerStats.test.ts, developerStats.ts, deviceReset.test.ts, deviceReset.ts, deviceSelection.test.ts, deviceSelection.ts, events.ts, fileTypes.test.ts, fileTypes.ts, gate.ts, gate.worklet.ts, hotkeyActions.ts, hotkeys.ts, incoming.ts, keys.test.ts, keys.ts, levels.ts, links.test.ts, links.ts, logCount.test.ts, logCount.ts, media.ts, mentions.test.ts, mentions.ts, nativeConnection.ts, nativeShare.ts, nativeText.test.ts, nativeText.ts, notifications.test.ts, notifications.ts, notifier.ts, openFailure.test.ts, openFailure.ts, paging.test.ts, paging.ts, pendingAlerts.test.ts, pendingAlerts.ts, permissions.test.ts, permissions.ts, pokes.ts, prefs.test.ts, prefs.ts, reconnect.test.ts, reconnect.ts, resume.test.ts, resume.ts, rnnoise.ts, screenShare.ts, search.test.ts, search.ts, serverLog.ts, sounds.ts, state.ts, stats.ts, text.ts, threads.ts, transfers.ts, tunnel.ts, types.ts, uploadFailure.test.ts, uploadFailure.ts, userList.test.ts, userList.ts, videoCodec.ts
+* **src/services/voice/e2ee** — codec.ts, commit.test.ts, commit.ts, device.test.ts, device.ts, files.test.ts, files.ts, index.ts, keys.test.ts, keys.ts, message.test.ts, message.ts, nativeDevice.ts, poke.test.ts, poke.ts, primitives.ts, store.test.ts, store.ts, types.ts, wrap.test.ts, wrap.ts
+* **src/setup** — Setup.tsx, main.tsx, native.ts
+* **src/smoke** — main.ts, share.ts, video.ts, voice.ts
+* **src/tray** — TrayMenu.tsx, main.tsx
+* **tests/e2e** — desktop.spec.ts, setup.spec.ts, voice-community.spec.ts, voice-connection.spec.ts, voice-modes.spec.ts, voice-polish.spec.ts, voice-sweep.spec.ts, voice-text.spec.ts, voice.spec.ts, voiceServer.ts
+
+**Prefs** — muted, sound, soundFocused, desktop, flash, spellcheck
+
+**VoicePrefs** — inputId, outputId, noiseSuppression, echoCancellation, autoGainControl, transmit, sensitivity, autoSensitivity, voiceReleaseMs, voiceReleaseVersion, pttReleaseMs, outputVolume, soundPack, soundVolume, soundsOff, mentionSound, mentionVolume, hotkeys, globalHotkeys, userVolume, mutedUsers, rememberMute, muted, deafened, autoAwayMinutes, awayMutes, awayMessage, showLog, showUsers, membersGroup, developerStats, logHidden, logMuted, shareHeight, shareFps, shareAudio
+
+**Tauri commands** — open_site, links::open_external, images::load_image, downloads::save_download, downloads::show_download, set_unread, set_voice_activity, quit_app, request_quit, system_idle_ms, tray_menu, restart_after_update, voice_tunnel_open, voice_tunnel_close, native_session::voice_native_open, native_session::voice_identity, native_session::voice_native_send, native_session::voice_native_text, native_session::voice_native_devices, native_session::voice_monitor_start, native_session::voice_monitor, portal_shortcuts::shortcuts_portal_bind, portal_shortcuts::shortcuts_portal_release, native_session::voice_native_surface, video_codec::voice_video_codec, show_window, capture::capture_sources, capture::capture_start, capture::capture_stop
+
+**Plugins** — single instance, HTTP, notification, global shortcut, autostart and updater.
