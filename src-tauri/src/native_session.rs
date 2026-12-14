@@ -11,7 +11,7 @@ pub type TextGroups = std::sync::Arc<std::sync::Mutex<invid_engine::text::Groups
 pub struct Session {
     pub text: TextGroups,
     pub local: mpsc::Sender<Input>,
-    #[cfg(windows)]
+    #[cfg(devices)]
     pub capture: mpsc::Sender<invid_engine::share::Capture>,
     queues: [mpsc::Sender<String>; 2],
     task: JoinHandle<()>,
@@ -93,7 +93,7 @@ impl Session {
         Self {
             text: TextGroups::default(),
             local,
-            #[cfg(windows)]
+            #[cfg(devices)]
             capture: _capture,
             queues: [control, text],
             task,

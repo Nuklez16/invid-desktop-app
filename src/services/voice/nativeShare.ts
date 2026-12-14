@@ -13,7 +13,8 @@ export class NativeShare {
 
   async start(choice: ShareChoice, ended: () => void): Promise<ShareInfo | null> {
     const { source, fps, audio, height } = choice;
-    if (!source) throw new Error("Choose a screen or window in the Invid picker.");
+    // Linux: the desktop's own picker asks what to share.
+    if (!source && !onLinux) throw new Error("Choose a screen or window in the Invid picker.");
     const generation = ++this.generation;
     // A source can close while capture_start is still answering: remember
     // ended URLs until this share is in place, then check them.
@@ -31,13 +32,21 @@ export class NativeShare {
       unlisten();
       return null;
     }
-    const started = await invoke<{ url: string; audio: boolean }>("capture_start", {
-      ...shareBox(height), source: source.id, fps, audio,
-      native: { port: this.port, channelId: this.channelId, bitrate: shareBitrate(height, fps) },
-    }).catch((failure) => {
+    const native = { port: this.port, channelId: this.channelId, bitrate: shareBitrate(height, fps) };
+    const started = await invoke<{ url: string; audio: boolean; kind?: "screen" | "window" } | null>(
+      "capture_start",
+      source
+        ? { ...shareBox(height), source: source.id, fps, audio, native }
+        : { ...shareBox(height), fps, audio, soundFrom: choice.soundFrom ?? null, native },
+    ).catch((failure) => {
       unlisten();
       throw failure;
     });
+    // The desktop's picker was closed: whatever was shared goes on.
+    if (!started) {
+      unlisten();
+      return null;
+    }
     if (generation !== this.generation) {
       unlisten();
       await invoke("capture_stop", { url: started.url });
@@ -50,7 +59,9 @@ export class NativeShare {
     }
     this.running?.unlisten();
     this.running = { url: started.url, unlisten };
-    return { name: source.name, kind: source.kind, fps, height, audio: started.audio };
+    if (source) return { name: source.name, kind: source.kind, fps, height, audio: started.audio };
+    const kind = started.kind === "window" ? "window" : "screen";
+    return { name: kind === "window" ? "A window" : "Your screen", kind, fps, height, audio: started.audio };
   }
 
   async stop(): Promise<void> {

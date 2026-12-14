@@ -1,6 +1,7 @@
 //! Needs Cisco's OpenH264 binary, so ignored by default:
 //! INVID_OPENH264=/path/libopenh264-2.7.0-linux64.8.so \
-//!   cargo test -p invid-devices --test video_codec -- --ignored
+//!   cargo test --release -p invid-devices --test video_codec -- --ignored --test-threads=1
+//! (one at a time: the presenter is installed once a process, and shared.)
 //! Encodes test frames with the same library and checks what `Viewer`
 //! presents: size, colour, nothing before a keyframe, recovery after a gap.
 #![cfg(target_os = "linux")]
@@ -17,6 +18,20 @@ use std::{
 
 #[derive(Default)]
 struct Recorder(Mutex<Vec<(u64, u32, u32, [u8; 4])>>);
+
+/// The process's one presenter, emptied for the test calling.
+fn recorder() -> Arc<Recorder> {
+    static ONE: std::sync::OnceLock<Arc<Recorder>> = std::sync::OnceLock::new();
+    let recorder = ONE
+        .get_or_init(|| {
+            let recorder = Arc::new(Recorder::default());
+            set_presenter(recorder.clone());
+            recorder
+        })
+        .clone();
+    recorder.0.lock().unwrap().clear();
+    recorder
+}
 impl Presenter for Recorder {
     fn place(&self, _: u64, _: Surface) {}
     fn show(&self, id: u64, width: u32, height: u32, bgra: Vec<u8>) {
@@ -54,8 +69,7 @@ fn stream(library: &str, frames: usize) -> Vec<(bool, Vec<u8>)> {
 fn decodes_presents_and_recovers() {
     let library = std::env::var("INVID_OPENH264").expect("INVID_OPENH264");
     set_codec_library(library.clone().into());
-    let recorder = Arc::new(Recorder::default());
-    set_presenter(recorder.clone());
+    let recorder = recorder();
     let units = stream(&library, 20);
     assert!(units[0].0 && units[10].0, "keyframes first and at the middle");
     let rect = Surface { parent: 0, x: 0, y: 0, width: 640, height: 360 };
@@ -93,4 +107,55 @@ fn wait(recorder: &Recorder, count: usize) -> usize {
         std::thread::sleep(Duration::from_millis(10));
     }
     recorder.0.lock().unwrap().len()
+}
+
+#[test]
+#[ignore = "needs Cisco's OpenH264 binary (INVID_OPENH264)"]
+fn encoder_thread_round_trip() {
+    use invid_devices::video::Encoder;
+    use std::sync::atomic::AtomicU32;
+    let library = std::env::var("INVID_OPENH264").expect("INVID_OPENH264");
+    set_codec_library(library.into());
+    let recorder = recorder();
+    let viewer = Viewer::open(Surface { parent: 0, x: 0, y: 0, width: 640, height: 360 }).unwrap();
+    let (w, h) = (640u32, 360u32);
+    let frames = Arc::new(Mutex::new(Vec::<(bool, usize)>::new()));
+    let seen = frames.clone();
+    let mut sequence = 0u64;
+    let encoder = Encoder::start(30, 2_000_000, Arc::new(AtomicU32::new(100)), move |result| {
+        let frame = result.expect("encoded");
+        assert_eq!(&frame.bytes[..5], &[2, 128, 1, 104, 30], "header: 640, 360, 30 fps");
+        seen.lock().unwrap().push((frame.keyframe, frame.bytes.len()));
+        viewer.frame(sequence, frame.timestamp, frame.keyframe, frame.bytes);
+        sequence += 1;
+        true
+    })
+    .unwrap();
+    // Limited-range BT.709 teal: Y 100, U 150, V 70.
+    let luma = (w * h) as usize;
+    let mut sample = vec![1u8];
+    sample.extend(w.to_le_bytes());
+    sample.extend(h.to_le_bytes());
+    sample.extend(std::iter::repeat_n(100u8, luma));
+    sample.extend(std::iter::repeat_n(150u8, luma / 4));
+    sample.extend(std::iter::repeat_n(70u8, luma / 4));
+    let sample = Arc::new(sample);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(2600) {
+        encoder.push(sample.clone(), (start.elapsed().as_millis() * 90) as u32);
+        std::thread::sleep(Duration::from_millis(33));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let frames = frames.lock().unwrap();
+    let keys = frames.iter().filter(|(key, _)| *key).count();
+    eprintln!("{} frames, {keys} keyframes, first {:?}", frames.len(), frames.first());
+    assert!(frames.len() > 60, "about 30 a second");
+    assert!(frames[0].0, "starts with a keyframe");
+    assert!(keys >= 2, "a fresh keyframe every 2 s");
+    let shown = recorder.0.lock().unwrap();
+    let (_, width, height, [b, g, r, _]) = *shown.last().expect("pictures shown");
+    eprintln!("{} shown; last pixel r{r} g{g} b{b}", shown.len());
+    assert_eq!((width, height), (640, 360));
+    // Y 100, U 150, V 70 in BT.709 limited range is about rgb(31, 123, 165).
+    assert!(r < 60 && (100..150).contains(&g) && (140..190).contains(&b), "teal, got r{r} g{g} b{b}");
 }

@@ -6,11 +6,13 @@
           "libwebkit2gtk-4.1-0",
           "libgtk-3-0",
           "libayatana-appindicator3-1",
-          "libpulse0"
+          "libpulse0",
+          "libpipewire-0.3-0"
         ],
         "recommends": [
           "gnome-keyring | kwalletmanager | keepassxc",
           "xdg-desktop-portal",
+          "pipewire",
           "rtkit"
         ]
       },
@@ -19,7 +21,8 @@
           "webkit2gtk4.1",
           "gtk3",
           "libappindicator-gtk3",
-          "pulseaudio-libs"
+          "pulseaudio-libs",
+          "pipewire-libs"
         ],
         "recommends": [
           "(gnome-keyring or kf6-kwallet)",

@@ -5,6 +5,7 @@
 import "../styles/fonts.css";
 import "../styles/tokens.css";
 import "../styles/base.css";
+import { shareChecks } from "./share";
 import { videoChecks } from "./video";
 import { voiceChecks } from "./voice";
 
@@ -47,6 +48,10 @@ async function run(): Promise<void> {
   if (new URLSearchParams(location.search).has("voice")) {
     document.getElementById("smoke-status")!.textContent = "Checking voice…";
     report(`ok?voice=${encodeURIComponent(await voiceChecks())}`);
+    return;
+  }
+  if (new URLSearchParams(location.search).has("share")) {
+    report(`ok?share=${encodeURIComponent(await shareChecks())}`);
     return;
   }
   if (new URLSearchParams(location.search).has("video")) {

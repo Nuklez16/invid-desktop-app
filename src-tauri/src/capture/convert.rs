@@ -16,6 +16,8 @@ pub fn fit(source: (u32, u32), bounds: (u32, u32)) -> (u32, u32) {
 }
 
 /// The size of a source's picture in the picker: about 320 pixels wide.
+/// Windows only: Linux's picker is the desktop's own.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn thumbnail_size(source: (u32, u32)) -> (u32, u32) {
     let (width, height) = (source.0.max(1) as f64, source.1.max(1) as f64);
     let scale = (320.0 / width).min(320.0 / height).min(1.0);

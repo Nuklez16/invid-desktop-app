@@ -8,6 +8,8 @@ name: Linux x64 packages
 #   emoji (src-tauri/src/fonts.rs);
 # - scripts/smoke-linux-voice.sh: voice works, with PipeWire and a keyring
 #   (audio devices, the voice key, the microphone test);
+# - scripts/smoke-linux-share.sh: sharing through a Wayland desktop's
+#   ScreenCast portal (sway), with another app's sound
 # - scripts/smoke-linux-video.sh: screen share tiles (Cisco's codec downloads
 #   and checks out; a tile shows over the page, and clicks pass through).
 # The packages go on the GitHub release; scripts/publish-local.sh puts this
@@ -44,7 +46,7 @@ jobs:
       - name: Install the system libraries Tauri builds against
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev libpulse-dev libdbus-1-dev patchelf file rpm
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev libpulse-dev libdbus-1-dev libpipewire-0.3-dev libclang-dev patchelf file rpm
       - name: Install Rust
         run: |
           rustup update stable --no-self-update
@@ -147,24 +149,34 @@ jobs:
           else
             echo "::notice::Without the guard the AppImage fails on COLRv1 emoji, as 0.6.5 did. The guard is still needed."
           fi
-      - name: Install PipeWire and a keyring for the voice check
+      - name: Install PipeWire, a keyring and a Wayland desktop for the voice checks
         run: |
-          dnf install -y pipewire pipewire-pulseaudio wireplumber pulseaudio-utils gnome-keyring fuse3 xdotool ImageMagick libcap
-          # Fedora's keyring daemon carries cap_ipc_lock and aborts when, as
-          # root in a container, it can't drop it. Only this container.
-          setcap -r /usr/bin/gnome-keyring-daemon
+          dnf install -y pipewire pipewire-pulseaudio wireplumber pulseaudio-utils gnome-keyring fuse3 xdotool ImageMagick \
+            sway xdg-desktop-portal xdg-desktop-portal-wlr python3 util-linux
+          # The voice checks run as a person would, not as root: the keyring
+          # daemon aborts when root in a container can't drop capabilities.
+          useradd --create-home smoke
+          chmod -R a+rX scripts linux-artifact
+          chmod a+x linux-artifact/*.AppImage
       # Devices from the sound server, a voice key in the keyring, the
       # microphone test: Linux voice from inside the app (smoke.rs).
       - name: Voice in the installed app
-        run: scripts/smoke-linux-voice.sh "$binary"
+        run: runuser -u smoke -- scripts/smoke-linux-voice.sh "$binary"
       - name: Voice in the AppImage
-        run: scripts/smoke-linux-voice.sh linux-artifact/*.AppImage
+        run: runuser -u smoke -- scripts/smoke-linux-voice.sh linux-artifact/*.AppImage
       # Cisco's codec downloads and checks out, and a share tile drawn over
       # the page shows while clicks still reach the page.
       - name: Screen share tiles in the installed app
-        run: scripts/smoke-linux-video.sh "$binary"
+        run: runuser -u smoke -- scripts/smoke-linux-video.sh "$binary"
       - name: Screen share tiles in the AppImage
-        run: scripts/smoke-linux-video.sh linux-artifact/*.AppImage
+        run: runuser -u smoke -- scripts/smoke-linux-video.sh linux-artifact/*.AppImage
+      # Sharing on a Wayland desktop: its ScreenCast portal picks the screen,
+      # the frames come through PipeWire and are encoded, and another app's
+      # sound is recorded.
+      - name: Screen sharing in the installed app
+        run: runuser -u smoke -- scripts/smoke-linux-share.sh "$binary"
+      - name: Screen sharing in the AppImage
+        run: runuser -u smoke -- scripts/smoke-linux-share.sh linux-artifact/*.AppImage
       - name: Remove the .rpm
         run: dnf remove -y "$package"
 
@@ -203,11 +215,15 @@ jobs:
           sudo scripts/install-colrv1-emoji.sh
       - name: Start the installed app and draw emoji
         run: scripts/smoke-linux.sh "$binary"
-      - name: Install PipeWire and a keyring for the voice check
-        run: sudo apt-get install -y pipewire pipewire-pulse wireplumber pulseaudio-utils gnome-keyring xdotool imagemagick
+      - name: Install PipeWire, a keyring and a Wayland desktop for the voice checks
+        run: |
+          sudo apt-get install -y pipewire pipewire-pulse wireplumber pulseaudio-utils gnome-keyring xdotool imagemagick \
+            sway xdg-desktop-portal xdg-desktop-portal-wlr libgl1-mesa-dri
       - name: Voice in the installed app
         run: scripts/smoke-linux-voice.sh "$binary"
       - name: Screen share tiles in the installed app
         run: scripts/smoke-linux-video.sh "$binary"
+      - name: Screen sharing in the installed app
+        run: scripts/smoke-linux-share.sh "$binary"
       - name: Remove the .deb
         run: sudo apt-get remove -y "$package"

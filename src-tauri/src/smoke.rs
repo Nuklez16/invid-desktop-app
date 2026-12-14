@@ -10,6 +10,10 @@
 //! and checks out, and a tile drawn over the page shows while clicks still
 //! reach the page (scripts/smoke-linux-video.sh looks and clicks).
 //!
+//! `--smoke-test=share` checks sharing: the desktop's ScreenCast portal picks
+//! the screen, its PipeWire frames are captured and encoded, and an app's
+//! sound is recorded (scripts/smoke-linux-share.sh runs a desktop for it).
+//!
 //! `--smoke-test=voice` also checks Linux voice from inside the app, through
 //! the same commands the app calls: the sound server's devices, a voice key
 //! created in the keyring and signed with, and the microphone test running
@@ -28,10 +32,11 @@ use tauri::{WebviewUrl, WebviewWindowBuilder};
 pub const FLAG: &str = "--smoke-test";
 const VOICE_FLAG: &str = "--smoke-test=voice";
 const VIDEO_FLAG: &str = "--smoke-test=video";
+const SHARE_FLAG: &str = "--smoke-test=share";
 
 /// Whether the arguments ask for a smoke test, of either kind.
 pub fn asked() -> bool {
-    std::env::args().any(|arg| arg == FLAG || arg == VOICE_FLAG || arg == VIDEO_FLAG)
+    std::env::args().any(|arg| [FLAG, VOICE_FLAG, VIDEO_FLAG, SHARE_FLAG].contains(&arg.as_str()))
 }
 const SCHEME: &str = "invid-smoke";
 const WAIT: Duration = Duration::from_secs(60);
@@ -40,6 +45,7 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
     context.config_mut().app.windows.clear();
     let voice = std::env::args().any(|arg| arg == VOICE_FLAG);
     let video = std::env::args().any(|arg| arg == VIDEO_FLAG);
+    let share = std::env::args().any(|arg| arg == SHARE_FLAG);
     let started = std::time::Instant::now();
     tauri::Builder::default()
         .manage(crate::native_session::Monitor::default())
@@ -52,11 +58,13 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
             crate::native_session::voice_monitor,
             crate::video_codec::voice_video_codec,
             smoke_tile,
+            smoke_share,
         ])
         .setup(move |app| {
-            let (label, page) = match (voice, video) {
-                (true, _) => ("main", "smoke.html?voice"),
-                (_, true) => ("main", "smoke.html?video"),
+            let (label, page) = match (voice, video, share) {
+                (true, ..) => ("main", "smoke.html?voice"),
+                (_, true, _) => ("main", "smoke.html?video"),
+                (.., true) => ("main", "smoke.html?share"),
                 _ => ("smoke", "smoke.html"),
             };
             WebviewWindowBuilder::new(app, label, WebviewUrl::App(page.into()))
@@ -100,4 +108,12 @@ fn smoke_tile(window: tauri::WebviewWindow, rect: [i32; 4], colour: [u8; 3]) -> 
     presenter.show(1, 64, 36, [b, g, r, 255].repeat(64 * 36));
     // The script (smoke-linux-video.sh) waits for this title to look and click.
     window.set_title("Invid smoke: click the tile").map_err(|error| error.to_string())
+}
+
+/// `--smoke-test=share`: sharing through the share's own code (capture/mod.rs).
+#[tauri::command]
+async fn smoke_share(app: tauri::AppHandle, sound_from: String) -> Result<String, String> {
+    // The encoder needs Cisco's codec, as a real share does.
+    crate::video_codec::voice_video_codec(app).await?;
+    crate::capture::smoke_share(sound_from).await
 }

@@ -67,6 +67,8 @@ export class ScreenShares {
 /** What to share: a screen or window picked in the app, or null to ask the system's picker. */
 export interface ShareChoice extends ShareSettings {
   source: CaptureSource | null;
+  /** Linux: the app whose sound goes with the share (with `audio`). */
+  soundFrom?: string | null;
 }
 
 /** This app's own share, while it runs. `audio` is whether its sound is actually sent. */

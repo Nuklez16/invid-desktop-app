@@ -12,15 +12,17 @@ use crate::Result;
 use openh264::{
     OpenH264API,
     decoder::{Decoder, DecoderConfig},
-    formats::YUVSource,
+    encoder::{BitRate, EncoderConfig, FrameRate, FrameType, Profile, RateControlMode, UsageType},
+    formats::{YUVSlices, YUVSource},
 };
 use std::{
     path::PathBuf,
     sync::{
         Arc, OnceLock, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         mpsc::{SyncSender, sync_channel},
     },
+    time::{Duration, Instant},
 };
 
 /// Where a tile sits, in the window's device pixels. `parent` is Windows'
@@ -166,5 +168,115 @@ impl Viewer {
     }
     pub fn frame(&self, seq: u64, time: u32, key: bool, data: Vec<u8>) {
         let _ = self.0.try_send(Work::Frame(seq, time, key, data));
+    }
+}
+
+/// An encoded access unit, as Windows' codec gives it.
+pub struct Frame {
+    pub bytes: Vec<u8>,
+    pub timestamp: u32,
+    pub keyframe: bool,
+}
+
+/// One H.264 encoder for frames of one size.
+struct Encode {
+    encoder: openh264::encoder::Encoder,
+    width: u32,
+    height: u32,
+}
+impl Encode {
+    fn new(width: u32, height: u32, fps: u32, bitrate: u32) -> Result<Self> {
+        if width % 2 != 0 || height % 2 != 0 || !(16..=3840).contains(&width) || !(16..=2160).contains(&height) || !(1..=60).contains(&fps) {
+            return Err("unsupported video format".into());
+        }
+        // Constrained baseline, as Windows sends: every receiver's decoder
+        // takes it. Screen content mode keeps text sharp.
+        let config = EncoderConfig::new()
+            .profile(Profile::Baseline)
+            .usage_type(UsageType::ScreenContentRealTime)
+            .rate_control_mode(RateControlMode::Bitrate)
+            .bitrate(BitRate::from_bps(bitrate.clamp(250_000, 6_000_000)))
+            .max_frame_rate(FrameRate::from_hz(fps as f32))
+            // OpenH264 has no adaptive quantisation for screen content.
+            .adaptive_quantization(false)
+            .skip_frames(false);
+        Ok(Self { encoder: openh264::encoder::Encoder::with_api_config(api()?, config)?, width, height })
+    }
+    /// One I420 picture (no padding) in, one access unit (Annex B) out.
+    fn push(&mut self, planes: &[u8], timestamp: u32) -> Result<Option<Frame>> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let luma = w * h;
+        if planes.len() != luma * 3 / 2 {
+            return Err("invalid video sample".into());
+        }
+        let source = YUVSlices::new(
+            (&planes[..luma], &planes[luma..luma + luma / 4], &planes[luma + luma / 4..]),
+            (w, h),
+            (w, w / 2, w / 2),
+        );
+        let encoded = self.encoder.encode(&source)?;
+        let keyframe = matches!(encoded.frame_type(), FrameType::IDR | FrameType::I);
+        let bytes = encoded.to_vec();
+        Ok((!bytes.is_empty()).then_some(Frame { bytes, timestamp, keyframe }))
+    }
+}
+
+/// The share's encoder thread, as on Windows: samples are `[1, width (LE),
+/// height (LE), I420…]`; frames come out with a 5-byte header (width and
+/// height big-endian, fps). A new encoder every 2 s (and on a size change)
+/// brings parameter sets and an IDR for late joiners and loss, and takes up
+/// the current quality.
+pub struct Encoder(SyncSender<(Arc<Vec<u8>>, u32)>);
+impl Encoder {
+    pub fn start(
+        fps: u32,
+        bitrate: u32,
+        quality: Arc<AtomicU32>,
+        mut output: impl FnMut(Result<Frame>) -> bool + Send + 'static,
+    ) -> Result<Self> {
+        let (tx, rx) = sync_channel::<(Arc<Vec<u8>>, u32)>(1);
+        std::thread::Builder::new().name("invid-encode".into()).spawn(move || {
+            let mut encoder: Option<((u32, u32), Encode, Instant)> = None;
+            for (sample, time) in rx {
+                if sample.len() <= 9 || sample[0] != 1 {
+                    continue;
+                }
+                let w = u32::from_le_bytes(sample[1..5].try_into().unwrap());
+                let h = u32::from_le_bytes(sample[5..9].try_into().unwrap());
+                if encoder.as_ref().is_none_or(|(size, _, born)| *size != (w, h) || born.elapsed() >= Duration::from_secs(2)) {
+                    let percent = quality.load(Ordering::Relaxed).clamp(20, 100);
+                    let limit = bitrate.min(6_000_000) * percent / 100;
+                    match Encode::new(w, h, fps, limit) {
+                        Ok(codec) => encoder = Some(((w, h), codec, Instant::now())),
+                        Err(error) => {
+                            output(Err(error));
+                            break;
+                        }
+                    }
+                }
+                match encoder.as_mut().unwrap().1.push(&sample[9..], time) {
+                    Ok(Some(mut frame)) => {
+                        let mut payload = Vec::with_capacity(5 + frame.bytes.len());
+                        payload.extend_from_slice(&(w as u16).to_be_bytes());
+                        payload.extend_from_slice(&(h as u16).to_be_bytes());
+                        payload.push(fps as u8);
+                        payload.append(&mut frame.bytes);
+                        frame.bytes = payload;
+                        if !output(Ok(frame)) {
+                            break;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        output(Err(error));
+                        break;
+                    }
+                }
+            }
+        })?;
+        Ok(Self(tx))
+    }
+    pub fn push(&self, frame: Arc<Vec<u8>>, time: u32) {
+        let _ = self.0.try_send((frame, time));
     }
 }
