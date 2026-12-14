@@ -390,6 +390,7 @@ test("two people connect, hear each other, chat, share a screen and an admin mod
   await benFiles.getByLabel("Choose files to upload").setInputFiles({ name: "tuesday demo.txt", mimeType: "text/plain", buffer: Buffer.from("round 14 onwards\n".repeat(500)) });
   await expect(benFiles.getByRole("list", { name: "Files" })).toContainText("tuesday demo.txt");
   await expect(benFiles.getByRole("list", { name: "Files" })).toContainText("8.3 KB · ben");
+  await expect(benPage.getByRole("status").filter({ hasText: "Uploaded tuesday demo.txt" })).toBeVisible();
 
   await channels(anaPage).getByRole("button", { name: /^Lobby/ }).click({ button: "right" });
   await anaPage.getByRole("menuitem", { name: "Files" }).click();
@@ -401,6 +402,7 @@ test("two people connect, hear each other, chat, share a screen and an admin mod
   ]);
   expect(download.suggestedFilename()).toBe("tuesday demo.txt");
   expect(readFileSync(await download.path(), "utf8")).toBe("round 14 onwards\n".repeat(500));
+  await expect(anaPage.getByRole("status").filter({ hasText: "Downloaded tuesday demo.txt" })).toBeVisible();
   await shot(anaPage, "26-voice-files");
   // Downloading does not leave the page, so her voice stays up.
   await expect(anaPage.getByRole("status").filter({ hasText: "Voice connected" })).toBeVisible();

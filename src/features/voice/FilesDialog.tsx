@@ -1,7 +1,9 @@
 // A channel's files: the list, uploads and downloads.
 
 import { useEffect, useRef, useState } from "preact/hooks";
+import { showDownload } from "../../app/native";
 import type { Confirm } from "../../components/confirm";
+import { toastDone, toastError } from "../../components/toast";
 import { clockTime, dayLabel } from "../../components/time";
 import { Dialog, EmptyState, errorMessage, Icon, IconButton, Spinner } from "../../components/ui";
 import type { VoiceClient, VoiceState } from "../../services/voice/client";
@@ -9,7 +11,7 @@ import { timedOut } from "../../services/voice/permissions";
 import { describeUpload, uploadRefusal, type UploadFailure } from "../../services/voice/uploadFailure";
 import { UNSHARED_TEXT, VoiceError, type ChannelFile } from "../../services/voice/types";
 import { WAITING_TEXT } from "./Chat";
-import { act, formatBytes, iso } from "./util";
+import { formatBytes, iso } from "./util";
 
 interface Upload {
   key: number;
@@ -78,7 +80,10 @@ export function FilesDialog({ voice, state, channelId, onConfirm, onClose }: {
     const refusal = uploadRefusal(upload.file.size, limit);
     if (refusal) return fail(upload, refusal, "");
     voice.uploadFile(channelId, upload.file, (done) => update(upload.key, { done }), upload.cancel.signal).then(
-      () => setUploads((current) => current.filter((item) => item.key !== upload.key)),
+      () => {
+        setUploads((current) => current.filter((item) => item.key !== upload.key));
+        toastDone(`Uploaded ${upload.file.name}`, "It's in this channel's files.");
+      },
       (failure) => fail(upload, failure instanceof VoiceError ? failure.code : "", errorMessage(failure)),
     );
   }
@@ -88,6 +93,21 @@ export function FilesDialog({ voice, state, channelId, onConfirm, onClose }: {
       const upload: Upload = { key: nextKey.current++, file, done: 0, cancel: new AbortController() };
       start(upload);
     }
+  }
+
+  /** Saves a file, then says where it went, with a way to see it there. */
+  function download(file: ChannelFile, name: string) {
+    voice.saveFile(file).then(
+      (path) => {
+        if (!path) return toastDone(`Downloaded ${name}`);
+        const saved = path.split(/[\\/]/).pop() ?? name;
+        toastDone(`Downloaded ${name}`, saved === name ? "Saved to Downloads." : `Saved to Downloads as ${saved}.`, {
+          label: "Show in folder",
+          run: () => void showDownload(path).catch((failure) => toastError("Couldn't open the folder", failure)),
+        });
+      },
+      (failure) => toastError(`Couldn't download ${name}`, failure),
+    );
   }
 
   const dismiss = (upload: Upload) => setUploads((current) => current.filter((item) => item.key !== upload.key));
@@ -183,7 +203,7 @@ export function FilesDialog({ voice, state, channelId, onConfirm, onClose }: {
                     </small>
                   </span>
                   {readable && (
-                    <IconButton icon="download" label={`Download ${name}`} size="md" onClick={() => act(`Couldn't download ${name}`, voice.saveFile(file))} />
+                    <IconButton icon="download" label={`Download ${name}`} size="md" onClick={() => download(file, name)} />
                   )}
                   {mayDelete(file) && (
                     <IconButton

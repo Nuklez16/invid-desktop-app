@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { Confirm } from "../../components/confirm";
-import { addressOf, loadBookmarks, removeBookmark, type Bookmark } from "../../services/voice/bookmarks";
+import { addressOf, loadBookmarks, removeBookmark, setStartupServer, type Bookmark } from "../../services/voice/bookmarks";
 import { serverLabel, useVoice, type VoiceClient, type VoiceState } from "../../services/voice/client";
 import type { Ended } from "../../services/voice/state";
 import { jumpTo } from "../../services/voice/incoming";
@@ -65,6 +65,8 @@ export interface VoiceUi {
   askLeave(): void;
   /** Asks to remove a saved server (a confirmation), then removes it with `forget`. */
   askRemove(server: Bookmark): void;
+  /** Makes a saved server the one connected to when the app opens, or (off) none. */
+  setStartup(server: Bookmark, on: boolean): void;
   /** Opens the connect dialog: for a new address, or for a saved server, optionally with a certificate to trust or a password. */
   connect(bookmark?: Bookmark, auth?: ConnectAuth): void;
   ask: Ask | null;
@@ -204,6 +206,10 @@ export function useVoiceUi(voice: VoiceClient): VoiceUi {
         label: "Remove",
         run: () => forget(server),
       });
+    },
+    setStartup: (server, on) => {
+      setStartupServer(server, on);
+      setSaved(loadBookmarks());
     },
     connect: (bookmark, auth) => setConnecting({ bookmark, auth }),
     ask, setAsk, confirm, setConfirm,

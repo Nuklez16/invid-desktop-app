@@ -155,8 +155,11 @@ function Workspace({ session, onSignedOut }: { session: Session; onSignedOut: ()
 
   useEffect(() => {
     voice.onNotice = (title, message) => toast(title, message);
+    // Back to the server and voice channel the app closed in, or the server
+    // chosen to connect to on startup. Voice is native: only in the app.
+    if (isTauri()) void voice.connectOnStartup();
     return () => {
-      void voice.disconnect();
+      // Kept for the next launch: signing out disconnects on purpose first.
       void voice.dispose();
     };
   }, [voice]);
@@ -184,7 +187,8 @@ function Workspace({ session, onSignedOut }: { session: Session; onSignedOut: ()
   // Quit drops the person offline straight away. A crash or a sleeping
   // computer leaves the platform to notice the heartbeats have stopped.
   useEffect(() => onQuitRequested(() => {
-    void voice.disconnect();
+    // Not disconnect(): the next launch goes back to this server and channel.
+    void voice.suspend();
     void goOffline(session, QUIT_OFFLINE_MS).catch(() => undefined).then(quitApp);
   }), [session]);
 

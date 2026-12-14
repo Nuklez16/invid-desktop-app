@@ -35,6 +35,8 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
     setSwitcher(false);
     action();
   };
+  // The saved server on screen, for "Connect on startup".
+  const startupServer = viewed ? ui.saved.find((server) => sameAddress(server, viewed)) : undefined;
   const isLive = (server: Bookmark) => state.phase !== "idle" && sameAddress(server, state.address);
   // The switcher's "Manage this server" items, for the server on screen while connected to it.
   const me = state.me;
@@ -255,6 +257,19 @@ export function VoiceSidebar({ ui }: { ui: VoiceUi }) {
             <button type="button" role="menuitem" class="menu__item" onClick={pick(() => ui.connect())}>
               <Icon name="add" size={18} />Connect to a server…
             </button>
+            {startupServer && (
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={Boolean(startupServer.startup)}
+                class="menu__item"
+                title="Connects when Invid Desktop opens, unless you were in another server when it closed: then it goes back there."
+                onClick={pick(() => ui.setStartup(startupServer, !startupServer.startup))}
+              >
+                <Icon name={startupServer.startup ? "check_box" : "check_box_outline_blank"} size={18} />
+                <span>Connect to {serverName(startupServer)} on startup</span>
+              </button>
+            )}
             {manageServer.length > 0 && (
               <>
                 <span class="menu__rule" />

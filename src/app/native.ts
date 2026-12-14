@@ -101,3 +101,19 @@ export function onQuitRequested(handler: () => void): () => void {
   const off = listen("quit-requested", handler);
   return () => void off.then((unlisten) => unlisten(), () => undefined);
 }
+
+/**
+ * Saves bytes into the Downloads folder under `name` (or "name (2)" beside a
+ * file already there) and resolves to where they went. Null outside the app,
+ * where the browser's own download is used instead.
+ */
+export async function saveDownload(name: string, bytes: Uint8Array<ArrayBuffer>): Promise<string | null> {
+  if (!isTauri()) return null;
+  const header = btoa(String.fromCharCode(...new TextEncoder().encode(name)));
+  return invoke<string>("save_download", bytes, { headers: { "x-name": header } });
+}
+
+/** Opens the file manager at a file saveDownload put in Downloads. */
+export function showDownload(path: string): Promise<void> {
+  return invoke<void>("show_download", { path });
+}

@@ -845,6 +845,29 @@ textarea::placeholder {
   color: var(--ui-danger-text);
 }
 
+.toast__icon--success {
+  color: var(--ui-online);
+}
+
+/* A toast's one button, under its text, such as "Show in folder". */
+.toast__action {
+  justify-self: start;
+  margin-top: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--ui-control-border);
+  border-radius: var(--ui-radius-control);
+  background: var(--ui-surface);
+  color: var(--ui-text);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.toast__action:hover,
+.toast__action:focus-visible {
+  background: var(--ui-control-hover);
+}
+
 .toast__text {
   display: grid;
   gap: 2px;

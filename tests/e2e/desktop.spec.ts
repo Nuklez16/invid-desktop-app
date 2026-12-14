@@ -832,6 +832,12 @@ test.describe("tray menu on Windows", () => {
     expect(calls).toContainEqual(["tray_menu", { action: "updates" }]);
     expect(calls).toContainEqual(["plugin:autostart|enable", expect.anything()]);
     expect(calls.some(([command, args]) => command === "plugin:window|set_size" && JSON.stringify(args).includes("248"))).toBe(true);
+    // The window ends at the menu's own height, once the fonts are in: no gap below Quit.
+    const last = await tray.evaluate(() => {
+      const sizes = (window as unknown as { trayCalls: [string, unknown][] }).trayCalls.filter(([command]) => command === "plugin:window|set_size");
+      return (JSON.parse(JSON.stringify(sizes.at(-1)![1])) as { value: { Logical: { height: number } } }).value.Logical.height;
+    });
+    expect(last).toBe(Math.ceil((await menu.boundingBox())!.height));
 
     // The main window picks up the tray's change.
     await openSettings(app);
@@ -981,4 +987,26 @@ test.describe("start-up update on Windows", () => {
     await page.getByRole("button", { name: "Continue without updating" }).click();
     await expect(page.getByRole("heading", { name: "Log in" })).toBeVisible();
   });
+});
+
+test("a saved server can be chosen to connect to on startup, one at a time", async ({ page }) => {
+  await page.addInitScript(() => {
+    if (localStorage.getItem("invid.voice.servers")) return;
+    localStorage.setItem("invid.voice.servers", JSON.stringify([
+      { host: "home.example", port: 9987, name: "Home" },
+      { host: "work.example", port: 9987, name: "Work", startup: true },
+    ]));
+  });
+  await mockApi(page);
+  await logIn(page);
+  await page.getByRole("navigation", { name: "Main" }).getByRole("button", { name: "Voice" }).click();
+  await page.getByRole("button", { name: /Switch server|Home/ }).first().click();
+  const startup = page.getByRole("menuitemcheckbox", { name: "Connect to Home on startup" });
+  await expect(startup).toHaveAttribute("aria-checked", "false");
+  await shot(page, "voice-startup-server");
+  await startup.click();
+  const saved = await page.evaluate(() => JSON.parse(localStorage.getItem("invid.voice.servers") || "[]") as { name: string; startup?: true }[]);
+  expect(saved.map((server) => [server.name, Boolean(server.startup)])).toEqual([["Home", true], ["Work", false]]);
+  await page.getByRole("button", { name: /Home/ }).first().click();
+  await expect(page.getByRole("menuitemcheckbox", { name: "Connect to Home on startup" })).toHaveAttribute("aria-checked", "true");
 });
