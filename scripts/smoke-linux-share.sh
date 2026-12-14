@@ -35,6 +35,12 @@ pids=()
 # SMOKE_LOGS=<dir> keeps the desktop's and portal's logs.
 trap 'kill "${pids[@]}" 2>/dev/null || true; [ -n "${SMOKE_LOGS:-}" ] && cp "$XDG_RUNTIME_DIR"/*.log "$SMOKE_LOGS"/ 2>/dev/null || true' EXIT
 pipewire & pids+=($!)
+# On a cold start the session manager may exit before PipeWire binds.
+for _ in $(seq 100); do
+  [ -S "$XDG_RUNTIME_DIR/pipewire-0" ] && break
+  sleep 0.1
+done
+[ -S "$XDG_RUNTIME_DIR/pipewire-0" ] || { echo "No private PipeWire socket." >&2; exit 1; }
 wireplumber & pids+=($!)
 pipewire-pulse & pids+=($!)
 # The sound server answers before PipeWire is ready for new sinks: retry.
@@ -44,6 +50,8 @@ for _ in $(seq 50); do
   pactl set-default-sink smoke_speakers 2>/dev/null && break
   sleep 0.2
 done
+
+pactl set-default-sink smoke_speakers
 
 # A headless Wayland desktop, one 1280×720 screen, a clock that changes.
 export XDG_CURRENT_DESKTOP=sway XDG_SESSION_TYPE=wayland
