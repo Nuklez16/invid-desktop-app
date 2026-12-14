@@ -1,6 +1,6 @@
 [package]
 name = "invid-desktop-app"
-version = "0.7.0"
+version = "1.0.0"
 description = "Desktop client for Invid.au"
 edition = "2024"
 
@@ -17,6 +17,9 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+invid-devices = { path = "engine/devices" }
+zeroize = "1"
+tempfile = "3"
 invid-engine = { path = "engine" }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-autostart = "2"

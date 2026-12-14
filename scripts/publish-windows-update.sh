@@ -31,12 +31,13 @@ scratch=$(mktemp -d)
 sha=$(sha256sum "$installer" | cut -d ' ' -f 1)
 installer_key="$prefix/${version}/InvidDesktop-${sha}-setup.exe"
 installer_url="$origin/$installer_key"
-feed_key="$prefix/latest.json"
 
 # Read and verify through the R2 API. The public hostname can refuse a CI
 # runner (bot protection answers 403), and that says nothing about the bucket.
 r2() { aws --endpoint-url "$endpoint" "$@"; }
 
+source scripts/upgrade-feed.sh
+select_feed
 if r2 s3api head-object --bucket "$bucket" --key "$feed_key" >/dev/null 2>"$scratch/head.err"; then
   r2 s3 cp "s3://$bucket/$feed_key" "$scratch/current.json" --only-show-errors
   status=200
@@ -82,6 +83,7 @@ r2 s3 cp "$installer" "s3://$bucket/$installer_key" \
 r2 s3 cp "s3://$bucket/$installer_key" "$scratch/remote.exe" --only-show-errors
 printf '%s  %s\n' "$sha" "$scratch/remote.exe" | sha256sum --check
 
+seed_bridge_feed
 r2 s3 cp "$scratch/latest.json" "s3://$bucket/$feed_key" \
   --content-type application/json --cache-control 'no-store' --only-show-errors
 r2 s3 cp "s3://$bucket/$feed_key" "$scratch/published.json" --only-show-errors

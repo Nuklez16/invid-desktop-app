@@ -37,7 +37,8 @@ for kind in appimage deb rpm; do
   keys[$kind]="$prefix/${version}/InvidDesktop-${shas[$kind]}-${suffix[$kind]}"
 done
 
-feed_key="$prefix/latest.json"
+source scripts/upgrade-feed.sh
+select_feed
 if r2 s3api head-object --bucket "$bucket" --key "$feed_key" >/dev/null 2>"$scratch/head.err"; then
   r2 s3 cp "s3://$bucket/$feed_key" "$scratch/current.json" --only-show-errors
   status=200
@@ -90,6 +91,7 @@ for kind in appimage deb rpm; do
   printf 'Uploaded %s\n' "${files[$kind]}"
 done
 
+seed_bridge_feed
 r2 s3 cp "$scratch/latest.json" "s3://$bucket/$feed_key" \
   --content-type application/json --cache-control 'no-store' --only-show-errors
 r2 s3 cp "s3://$bucket/$feed_key" "$scratch/published.json" --only-show-errors
