@@ -146,6 +146,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libpulse-dev libopus-dev gnome-keyring dbus-x11
       # Format workspace members, leaving the external legacy engine under its own checks.
       - run: cargo fmt --check
+      - run: bash ../scripts/check-native-runtime.sh
       - run: cargo clippy --locked -p invid-core -p invid-update --all-targets -- -D warnings
       - run: cargo test --locked -p invid-core -p invid-update
       - name: Import through a disposable Secret Service
@@ -154,5 +155,5 @@ jobs:
           export HOME=$(mktemp -d) XDG_RUNTIME_DIR=$(mktemp -d)
           dbus-run-session -- bash -ec '
             head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --unlock --components=secrets >/dev/null
-            cargo test --locked -p invid-core --lib migration::tests::protected_import -- --ignored --exact
+            cargo test --locked -p invid-core --lib migration::tests -- --ignored
           '

@@ -6,8 +6,8 @@ if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REPOSITORY -ne '
 $installer = @(Get-ChildItem candidate -Recurse -Filter '*_x64-setup.exe')
 if ($installer.Count -ne 1) { throw 'Expected one signed installer' }
 $package = $installer[0].FullName
-if ((Get-FileHash $package).Hash -ne '5451ab1e1ed8b3e5461f6d8fc13cbecfc0869e1db8d60e2e106371fcc1ec83e1' -or
-    (Get-FileHash "$package.sig").Hash -ne '9eca7b49c1cd75f6471fa4e54494d18591778db26993785625a52072740a4057') { throw 'Unexpected bridge artifact' }
+if ((Get-FileHash $package).Hash -ne 'f99c8145d9a6e736cd8f8e023ba29188b7348ec7566384da2bae01a266df891b' -or
+    (Get-FileHash "$package.sig").Hash -ne 'ff9d7044b393a3d9f765ba4fa91881fed58063e19d3348f69b12db5ac79326ce') { throw 'Unexpected bridge artifact' }
 $reg = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Invid Desktop'
 if (Test-Path $reg) { throw 'Existing install' }
 

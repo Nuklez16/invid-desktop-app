@@ -1,5 +1,6 @@
-//! First native startup. Run on a blocking worker after obtaining the
-//! single-instance lock and before opening any account or creating a device.
+//! First native startup. Acquire the single-instance lock before importing
+//! a protected handoff or opening any account. Keep blocking work off the UI.
+use invid_devices::protection::protect;
 use invid_engine::handoff::{self, Profile};
 use std::{
     fs::File,
@@ -7,11 +8,21 @@ use std::{
     path::Path,
 };
 
+const FRESH: &str = "native-first-run-v1.sealed";
+const FRESH_DOMAIN: &[u8] = b"au.invid.desktop:native-first-run:v1";
+const EMPTY: &[u8] = br#"{"schema":1,"state":"unconfigured"}"#;
 const NATIVE: &str = "native-profile-v1.sealed";
 const LIMIT: u64 = handoff::MAX as u64 + 65536;
 
 fn read(path: &Path) -> io::Result<Vec<u8>> {
     let meta = path.symlink_metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+    }
     if !meta.is_file() || meta.len() > LIMIT {
         return Err(ErrorKind::InvalidData.into());
     }
@@ -23,22 +34,182 @@ fn read(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn decode(mut bytes: Vec<u8>) -> io::Result<Profile> {
+/// Keep the OS lock for the entire lifetime of the decrypted session.
+/// Never unlink the lock file. A second process must lock the same inode,
+/// even across an unclean shutdown.
+pub struct NativeProfile {
+    imported: Option<Profile>,
+    servers: crate::Servers,
+    _lock: File,
+}
+
+impl NativeProfile {
+    /// Call before creating a window or starting any connection attempt.
+    pub fn open(app_data: &Path) -> io::Result<Self> {
+        let lock = profile_lock(app_data)?;
+        if exists(&app_data.join(FRESH))? {
+            if exists(&app_data.join(NATIVE))? || exists(&app_data.join(handoff::FILE))? {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            let mut sealed = read(&app_data.join(FRESH))?;
+            validate_first_run(&mut sealed)?;
+            return Ok(Self {
+                imported: None,
+                servers: crate::Servers::read(b"[]", None).map_err(|_| ErrorKind::InvalidData)?,
+                _lock: lock,
+            });
+        }
+        let (profile, servers) = load_or_import(app_data)?;
+        Ok(Self {
+            imported: Some(profile),
+            servers,
+            _lock: lock,
+        })
+    }
+
+    /// Explicit first installation only. Never call as fallback on import errors.
+    /// Check all legacy per-user roots, including the separate Windows WebView store.
+    pub fn first_install() -> io::Result<Self> {
+        let roots = [
+            dirs::data_dir(),
+            dirs::data_local_dir(),
+            dirs::config_dir(),
+            dirs::cache_dir(),
+        ]
+        .map(|path| path.map(|p| p.join("au.invid.desktop")));
+        let paths = roots
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or(ErrorKind::NotFound)?;
+        initialise(&paths)
+    }
+
+    /// An unconfigured profile has no identity and must not auto-connect.
+    pub fn is_unconfigured(&self) -> bool {
+        self.imported.is_none()
+    }
+
+    /// Only server names cross into the initial GPUI view.
+    pub fn server_names(&self) -> impl Iterator<Item = &str> {
+        self.servers
+            .bookmarks()
+            .iter()
+            .map(|server| server.name.as_str())
+    }
+}
+
+fn exists(path: &Path) -> io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn validate_first_run(bytes: &mut [u8]) -> io::Result<()> {
+    if protect(bytes, &mut FRESH_DOMAIN.to_vec(), false)?.as_slice() != EMPTY {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
+fn initialise(paths: &[std::path::PathBuf]) -> io::Result<NativeProfile> {
+    let root = paths.first().ok_or(ErrorKind::InvalidInput)?;
+    for path in paths {
+        if !path.is_absolute() || exists(path)? {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+    }
+    // Use a distinct protection domain. Never synthesise a 1.0.0 handoff.
+    let mut sealed = protect(&mut EMPTY.to_vec(), &mut FRESH_DOMAIN.to_vec(), true)?;
+    validate_first_run(&mut sealed)?;
+    std::fs::create_dir_all(root.parent().ok_or(ErrorKind::InvalidInput)?)?;
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(root)?;
+    for path in paths {
+        if path != root && exists(path)? {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(root)?;
+    temp.write_all(&sealed)?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(root.join(FRESH))
+        .map_err(|e| e.error)?;
+    #[cfg(unix)]
+    File::open(root)?.sync_all()?;
+    NativeProfile::open(root)
+}
+
+fn profile_lock(root: &Path) -> io::Result<File> {
+    if !root.is_absolute() || !root.symlink_metadata()?.is_dir() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let mut opts = File::options();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let meta = root.symlink_metadata()?;
+        if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o022 != 0 {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        opts.mode(0o600).custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        if root.symlink_metadata()?.file_attributes() & 0x400 != 0 {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        opts.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let lock = opts.open(root.join("native-profile.lock"))?;
+    let meta = lock.metadata()?;
+    if !meta.is_file() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != rustix::process::geteuid().as_raw() || meta.nlink() != 1 {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+    }
+    lock.try_lock()?;
+    Ok(lock)
+}
+
+fn decode(mut bytes: Vec<u8>) -> io::Result<(Profile, crate::Servers)> {
     let profile = handoff::parse(&handoff::open(&mut bytes)?)?;
     let stored = |key: &str| profile.preferences.get(key).map(String::as_bytes);
-    crate::Servers::read(
+    let servers = crate::Servers::read(
         stored("invid.voice.servers").unwrap_or(b"[]"),
         stored("invid.voice.resume"),
     )
     .map_err(|_| ErrorKind::InvalidData)?;
-    Ok(profile)
+    Ok((profile, servers))
 }
 
 /// Load the committed native profile or import a verified 1.0.0 envelope.
 /// Only absence of the native file permits import. A locked keyring can
 /// also return NotFound, so never use a decryption error to trigger import.
 /// The original stays in place for recovery until migration is accepted.
-pub fn load_or_import(app_data: &Path) -> io::Result<Profile> {
+fn load_or_import(app_data: &Path) -> io::Result<(Profile, crate::Servers)> {
     if !app_data.symlink_metadata()?.is_dir() {
         return Err(ErrorKind::InvalidInput.into());
     }
@@ -69,11 +240,73 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn profile_lock_is_exclusive_and_reusable() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = profile_lock(dir.path()).unwrap();
+        assert_eq!(
+            profile_lock(dir.path()).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        drop(first);
+        assert!(profile_lock(dir.path()).is_ok());
+        assert!(NativeProfile::open(dir.path()).is_err());
+        assert!(profile_lock(dir.path()).is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lock_rejects_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("native-profile.lock");
+        let other = dir.path().join("other");
+        fs::write(&other, b"preserve").unwrap();
+        std::os::unix::fs::symlink(&other, &lock).unwrap();
+        assert!(profile_lock(dir.path()).is_err());
+        fs::remove_file(&lock).unwrap();
+        fs::hard_link(&other, &lock).unwrap();
+        assert!(profile_lock(dir.path()).is_err());
+        assert_eq!(fs::read(other).unwrap(), b"preserve");
+    }
+
+    #[test]
+    fn existing_or_ambiguous_roots_never_initialise() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = dir.path().join("new");
+        let previous = dir.path().join("legacy");
+        fs::create_dir(&previous).unwrap();
+        assert!(initialise(&[new.clone(), previous.clone()]).is_err());
+        assert!(!new.exists());
+        assert!(initialise(&[previous]).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires disposable OS keyring"]
+    fn first_install_and_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("native");
+        let paths = std::slice::from_ref(&root);
+        let fresh = initialise(paths).unwrap();
+        assert!(fresh.is_unconfigured());
+        assert_eq!(fresh.server_names().count(), 0);
+        assert!(!root.join(handoff::FILE).exists());
+        assert!(!root.join(NATIVE).exists());
+        drop(fresh);
+        assert!(NativeProfile::open(&root).unwrap().is_unconfigured());
+        assert!(initialise(paths).is_err());
+        fs::write(root.join(handoff::FILE), b"recovered").unwrap();
+        assert!(NativeProfile::open(&root).is_err());
+        fs::remove_file(root.join(handoff::FILE)).unwrap();
+        fs::write(root.join(FRESH), b"broken").unwrap();
+        assert!(NativeProfile::open(&root).is_err());
+        assert!(initialise(paths).is_err());
+    }
+
+    #[test]
     fn bridge_required() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(load_or_import(dir.path()).is_err());
+        assert!(NativeProfile::open(dir.path()).is_err());
         fs::create_dir(dir.path().join(handoff::FILE)).unwrap();
-        assert!(load_or_import(dir.path()).is_err());
+        assert!(NativeProfile::open(dir.path()).is_err());
         assert!(!dir.path().join(NATIVE).exists());
     }
 
@@ -93,22 +326,36 @@ mod tests {
                 .to_vec();
         let mut corrupt = br#"{"schema":1,"source":"1.0.0","preferences":{"invid.voice.servers":"[{}]"},"records":[],"packs":[]}"#.to_vec();
         fs::write(&bridge, handoff::seal(&mut corrupt).unwrap()).unwrap();
-        assert!(load_or_import(root).is_err());
+        assert!(NativeProfile::open(root).is_err());
         assert!(!native.exists());
         let sealed = handoff::seal(&mut source).unwrap();
         fs::write(&bridge, &sealed).unwrap();
         assert_eq!(
-            load_or_import(root).unwrap().preferences["invid.name"],
+            NativeProfile::open(root)
+                .unwrap()
+                .imported
+                .as_ref()
+                .unwrap()
+                .preferences["invid.name"],
             "original"
         );
+        let active = NativeProfile::open(root).unwrap();
+        assert!(NativeProfile::open(root).is_err());
+        drop(active);
+        assert!(NativeProfile::open(root).is_ok());
         assert_eq!(read(&native).unwrap(), *sealed);
         fs::remove_file(&bridge).unwrap();
         assert_eq!(
-            load_or_import(root).unwrap().preferences["invid.name"],
+            NativeProfile::open(root)
+                .unwrap()
+                .imported
+                .as_ref()
+                .unwrap()
+                .preferences["invid.name"],
             "original"
         );
-        let reopened = load_or_import(root).unwrap();
-        assert_eq!(reopened.records.len(), 3);
+        let reopened = NativeProfile::open(root).unwrap();
+        assert_eq!(reopened.imported.as_ref().unwrap().records.len(), 3);
         for (idx, (store, slot)) in [
             (handoff::Store::Devices, "account\0device"),
             (handoff::Store::Epochs, "archive"),
@@ -117,21 +364,22 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let record = &reopened.records[idx];
+            let record = &reopened.imported.as_ref().unwrap().records[idx];
             assert!(record.store == store && record.slot == slot);
             assert_eq!(
                 record.decode().unwrap().as_slice(),
                 format!(r#"{{"id":{}}}"#, idx + 1).as_bytes()
             );
         }
+        drop(reopened);
         fs::write(&bridge, &sealed).unwrap();
         let mut modified = sealed.to_vec();
         *modified.last_mut().unwrap() ^= 1;
         fs::write(&native, &modified).unwrap();
-        assert!(load_or_import(root).is_err());
+        assert!(NativeProfile::open(root).is_err());
         assert_eq!(read(&native).unwrap(), modified);
         fs::write(&native, b"broken").unwrap();
-        assert!(load_or_import(root).is_err());
+        assert!(NativeProfile::open(root).is_err());
         assert_eq!(read(&native).unwrap(), b"broken");
     }
 }

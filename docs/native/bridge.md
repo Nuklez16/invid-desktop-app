@@ -1,6 +1,6 @@
 # Desktop upgrade path
 
-The owner requires Desktop 1.0.0 before Desktop 1.1.0. Both releases are pending. The 1.0.0 bridge keeps the current Tauri runtime, WebView origin, application identifier, updater keys and native engine. Desktop 1.1.0 is the GPUI migration target. Do not ship either from develop.
+Existing 0.x installations require Desktop 1.0.0 before Desktop 1.1.0. New users may install 1.1.0 directly once released. Both releases are pending. The 1.0.0 bridge keeps the current Tauri runtime, WebView origin, application identifier, updater keys and native engine. Desktop 1.1.0 is the GPUI migration target. Do not ship either from develop.
 
 ## How each client advances
 
@@ -19,9 +19,9 @@ The publisher builds the Rust verifier from the locked native workspace. It chec
 1. Run the bridge in the original profile. A manual check asks the user to reopen the app. Startup checks precede session restoration to avoid competing writers.
 2. Download and verify the update. Read Invid preferences, saved session, bookmarks, custom sounds and the existing encrypted device, epoch and pin stores. Decrypt in the original browser using its non-exportable wrapping key. Check device signatures, convert legacy secrets through native credential protection and preserve every original storage slot.
 3. Seal the schema 1 payload with the current user's DPAPI or Secret Service protection. The Rust command writes a temporary file, syncs, decrypts and compares it, then atomically replaces `handoff-v1.sealed` in app data. A missing key, invalid record, size over 64 MiB or storage failure blocks installation. Unlock the original keyring and retry. Do not clear WebView data or regenerate device identities.
-4. The native core's `migration::load_or_import` validates source version, protected contents and server trust before committing `native-profile-v1.sealed` without overwriting another import. It refuses a missing handoff on first start and never recovers over an unreadable native profile. Keep originals for recovery. Never replace a current profile with a stale snapshot.
+4. The native core's `migration::NativeProfile::open` validates source version, protected contents and server trust before committing `native-profile-v1.sealed` without overwriting another import. It refuses a missing handoff on first start and never recovers over an unreadable native profile. Keep originals for recovery. Never replace a current profile with a stale snapshot.
 
-The import function still needs integration with the production GPUI startup path, live session services and installer rollback. Test relaunch after failed installation, revoked refresh tokens, missing browser origins, stale handoffs, multi-account devices, empty profiles, large archives, KWallet and Windows DPAPI. Verify device IDs, key access, history, bookmarks and every supported preference on installed copies before retiring legacy storage. No automated deletion of source data is enabled.
+The offline GPUI development shell exercises this import with an explicit disposable directory. Automatic installation discovery, live sessions and installer rollback remain outstanding. Test relaunch after failed installation, revoked refresh tokens, missing browser origins, stale handoffs, multi-account devices, empty profiles, large archives, KWallet and Windows DPAPI. Verify device IDs, key access, history, bookmarks and every supported preference on installed copies before retiring legacy storage. No automated deletion of source data is enabled.
 
 ## Reproduction on Debian 13 x64
 
@@ -135,3 +135,17 @@ The installed updater and populated profile jobs run independently on both guest
 [The standard-user run](https://github.com/Nuklez16/invid-desktop-app/actions/runs/49377251971) passed on the same WebView2 version. On build 26100 and later, the privileged harness prepares the local fixture and creates a temporary standard account for the populated profile test. The worker checks its identity and runs the entire install, update and verification sequence under that one account. The account expires after an hour and the harness removes it on exit. Automation arguments are process-local. No runtime downgrade or change to the shipped application was needed.
 
 [The repeat run](https://github.com/Nuklez16/invid-desktop-app/actions/runs/49377630664) added a truncated download before the corrupt download and authentic retry. Both populated profiles passed signature, archive epoch, pin, bookmark and preference checks after restart. This covers a network interruption before installation. Track Windows 10 and 11 x64, replacement interruption and live account continuity separately in [#66](https://github.com/Nuklez16/invid-desktop-app/issues/66).
+
+### Native 1.1.0 startup rehearsal
+
+From the desktop repository run `bash scripts/test-native-profile.sh` on Linux with the native build dependencies, libxkbcommon-x11-dev, Mesa lavapipe, GNOME Keyring, D-Bus, Xvfb, xauth, xdotool and ImageMagick. The test uses a new synthetic profile, disposable keyring and virtual display. Keep production profiles out of this test.
+
+For recovery and migration the development shell takes an absolute directory argument and refuses an absent or unreadable profile. The native core locks the directory's `native-profile.lock` for the session and only supplies saved display names to a virtualised GPUI list. The file stays in place after the OS releases the lock. This limits concurrent native instances using one profile. It does not coordinate with a running legacy client.
+
+On Debian 13 x64 the test imported the sealed file, rejected a simultaneous second instance, terminated the original process and reopened the same native file after moving the handoff aside. The before and after window captures matched. This is an offline test of process recovery and rendering. It makes no claims about active voice, device hardware, account sign-in or installed upgrades. Windows and Wayland need their own GPUI startup validation.
+
+### New desktop installations
+
+The offline shell supports explicit `--first-install` for a new user. It checks the per-user data, local data, configuration and cache locations for `au.invid.desktop` and refuses even an empty pre-existing directory. Only a clean first run may create the new directory. The initial unconfigured state has a separate protection domain and creates neither a device identity nor a simulated 1.0.0 handoff. An unreadable profile, conflicting records or failed migration must never trigger this option. Resolve retained data before continuing. Installed package detection and installer rollback still require platform integration.
+
+Run `bash scripts/test-native-profile.sh` for clean setup, repeat setup rejection, reopening and the imported profile checks. Run `bash scripts/check-native-runtime.sh` to check the Windows and Linux normal Cargo dependency graphs for GPUI and excluded WebView dependencies. The engine still lives under src-tauri/engine. The directory name does not add a Tauri dependency. The dependency test does not validate installed package contents.

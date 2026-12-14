@@ -3135,6 +3135,8 @@ dependencies = [
 name = "invid-core"
 version = "0.0.0"
 dependencies = [
+ "dirs",
+ "invid-devices",
  "invid-engine",
  "rustix",
  "serde",
@@ -3197,6 +3199,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "image",
+ "invid-core",
 ]
 
 [[package]]
