@@ -5,8 +5,16 @@
 //
 // A system-wide hotkey is taken from other apps for as long as it is
 // registered, so they are registered only while connected to a server.
+//
+// On Linux, X11 takes them through the same plugin. A Wayland session takes
+// them through the desktop's GlobalShortcuts portal (src-tauri's
+// portal_shortcuts.rs), where the desktop may ask the person to confirm each
+// one, and may set another trigger; without that portal they work while the
+// window has the focus.
 
-import { isTauri } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { onLinux } from "../../app/platform.ts";
 import type { Hotkey } from "./prefs";
 
 export interface HotkeyAction {
@@ -80,6 +88,13 @@ export class Hotkeys {
   private generation = 0;
   /** Combinations the system refused, usually because another app holds them. */
   failed: string[] = [];
+  /** Why no key could be system-wide (no hotkey portal on this desktop), or null. */
+  note: string | null = null;
+  /** What the desktop says triggers each combination, where it says (the portal). */
+  triggers: Record<string, string> = {};
+  /** Whether the keys are bound through the portal, and its events' listener. */
+  private portal = false;
+  private unlistenPortal?: () => void;
 
   constructor(private readonly handler: Handler) {}
 
@@ -104,8 +119,12 @@ export class Hotkeys {
     if (generation !== this.generation) return;
     this.bound = hotkeys.filter((hotkey) => typeof hotkey?.keys === "string" && hotkey.keys);
     this.failed = [];
+    this.note = null;
+    this.triggers = {};
     if (this.bound.length === 0) return;
-    if (system && isTauri()) {
+    // Linux in a Wayland session: the portal, or the window's focus. Elsewhere `false`.
+    const handled = system && isTauri() && onLinux && (await this.bindPortal(generation));
+    if (system && isTauri() && !handled) {
       const api = await import("@tauri-apps/plugin-global-shortcut").catch(() => null) as GlobalShortcuts | null;
       for (const keys of new Set(this.bound.map((hotkey) => hotkey.keys))) {
         // Overtaken: the next bind in the queue releases what this one registered.
@@ -126,6 +145,41 @@ export class Hotkeys {
       window.addEventListener("blur", this.onBlur);
       this.listening = true;
     }
+  }
+
+  /**
+   * Binds through the GlobalShortcuts portal. False outside Wayland, where the
+   * plugin's X11 grab works; true once bound, or once the portal turned out
+   * to be missing, leaving the keys to the window's focus.
+   */
+  private async bindPortal(generation: number): Promise<boolean> {
+    const combinations = [...new Set(this.bound.map((hotkey) => hotkey.keys))];
+    const label = (keys: string) =>
+      this.bound.filter((hotkey) => hotkey.keys === keys).map((hotkey) => HOTKEY_ACTIONS.find((action) => action.id === hotkey.action)?.label ?? hotkey.action).join(", ");
+    let bound: { keys: string; trigger: string }[] | null;
+    try {
+      bound = await invoke<{ keys: string; trigger: string }[] | null>("shortcuts_portal_bind", { shortcuts: combinations.map((keys) => [keys, label(keys)]) });
+    } catch {
+      this.note = "Your desktop doesn't offer system-wide hotkeys to apps, so these work while Invid Desktop has the focus. KDE Plasma and GNOME 48 or later offer them.";
+      return true;
+    }
+    if (bound === null) return false;
+    // Bound, so this must be let go even when overtaken: release() does it.
+    this.portal = true;
+    if (generation !== this.generation) return true;
+    this.unlistenPortal = await listen<{ keys: string; down: boolean }>("portal-shortcut", ({ payload }) => {
+      if (this.global.has(payload.keys)) this.fire(payload.keys, payload.down);
+    });
+    for (const keys of combinations) {
+      const given = bound.find((shortcut) => shortcut.keys === keys);
+      if (!given) {
+        this.failed.push(keys);
+        continue;
+      }
+      this.global.add(keys);
+      if (given.trigger) this.triggers[keys] = given.trigger;
+    }
+    return true;
   }
 
   private fire(keys: string, down: boolean): void {
@@ -174,6 +228,14 @@ export class Hotkeys {
       document.removeEventListener("keyup", this.onKeyUp, true);
       window.removeEventListener("blur", this.onBlur);
       this.listening = false;
+    }
+    if (this.portal) {
+      this.portal = false;
+      this.global.clear();
+      this.unlistenPortal?.();
+      this.unlistenPortal = undefined;
+      await invoke("shortcuts_portal_release").catch(() => undefined);
+      return;
     }
     if (this.global.size === 0) return;
     const registered = [...this.global];

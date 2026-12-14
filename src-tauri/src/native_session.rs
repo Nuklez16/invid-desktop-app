@@ -130,7 +130,7 @@ pub fn voice_native_send(
     tunnels.native_send(port, record, text, local)
 }
 
-#[cfg(windows)]
+#[cfg(devices)]
 #[tauri::command]
 pub async fn voice_native_devices(
     window: tauri::WebviewWindow,
@@ -202,7 +202,7 @@ pub fn voice_native_surface(
 
 #[derive(Default)]
 pub struct Monitor {
-    #[cfg(windows)]
+    #[cfg(devices)]
     active: std::sync::Mutex<
         Option<(
             String,
@@ -211,7 +211,7 @@ pub struct Monitor {
     >,
 }
 
-#[cfg(windows)]
+#[cfg(devices)]
 #[tauri::command]
 pub fn voice_monitor_start(
     window: tauri::WebviewWindow,
@@ -245,7 +245,7 @@ pub fn voice_monitor_start(
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(devices)]
 #[tauri::command]
 pub fn voice_monitor(
     window: tauri::WebviewWindow,
@@ -277,11 +277,26 @@ pub async fn voice_identity(
     if window.label() != "main" {
         return Err("Only the main window can access device keys".into());
     }
-    #[cfg(windows)]
+    #[cfg(devices)]
     return tauri::async_runtime::spawn_blocking(move || {
         invid_engine::identity::handle(request).map_err(|error| {
-            if error.is::<invid_engine::identity::Unprotected>() {
-                "Cannot access this device key. Sign in with the original Windows profile.".to_string()
+            if error.is::<invid_engine::identity::NoKeyring>() {
+                "Voice needs a keyring to keep your voice key safe: start GNOME Keyring or KWallet \
+                 (most desktops start one when you sign in), then try again. \
+                 Invid never stores the key unprotected."
+                    .to_string()
+            } else if error.is::<invid_engine::identity::KeyringLocked>() {
+                "Your keyring stayed locked, so Invid couldn't use your voice key. \
+                 Unlock it when your desktop asks, then try again."
+                    .to_string()
+            } else if error.is::<invid_engine::identity::Unprotected>() {
+                if cfg!(windows) {
+                    "Cannot access this device key. Sign in with the original Windows profile.".to_string()
+                } else {
+                    "Cannot access this device key. Unlock the keyring it was made in, \
+                     or sign in with the original account."
+                        .to_string()
+                }
             } else {
                 "This device key could not be used.".to_string()
             }
@@ -289,9 +304,9 @@ pub async fn voice_identity(
     })
     .await
     .map_err(|_| "Device operation failed".to_string())?;
-    #[cfg(not(windows))]
+    #[cfg(not(devices))]
     {
         let _ = request;
-        Err("Windows profile required".into())
+        Err("This system has no protected key storage".into())
     }
 }

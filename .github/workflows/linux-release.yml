@@ -2,12 +2,14 @@ name: Linux x64 packages
 
 # Builds the AppImage, the .deb (Debian, Ubuntu) and the .rpm (Fedora) from
 # master, then installs each package on its own distribution to prove every
-# library the app links to is there, and starts it there (scripts/smoke-linux.sh)
-# to prove it can draw text and emoji. Google's COLRv1 Noto Color Emoji is
-# installed for that: the 0.6.5 AppImage stopped at the first emoji on systems
-# with it (src-tauri/src/fonts.rs). Linux has no update feed: the packages
-# go on the GitHub release, and Linux users update by installing a newer one.
-# Voice is Windows-only for now, so the Linux app has messages without voice.
+# library the app links to is there, and starts it there:
+# - scripts/smoke-linux.sh: it draws text and emoji, with Google's COLRv1 Noto
+#   Color Emoji installed, on which the 0.6.5 AppImage stopped at the first
+#   emoji (src-tauri/src/fonts.rs);
+# - scripts/smoke-linux-voice.sh: voice works, with PipeWire and a keyring
+#   (audio devices, the voice key, the microphone test).
+# The packages go on the GitHub release; scripts/publish-local.sh puts this
+# run's signed packages on the Linux update feed.
 
 # Release pull requests (into master) build and install-test the packages
 # before they merge, as this workflow can't be run by hand until it is there.
@@ -40,7 +42,7 @@ jobs:
       - name: Install the system libraries Tauri builds against
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev patchelf file rpm
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev libpulse-dev libdbus-1-dev patchelf file rpm
       - name: Install Rust
         run: |
           rustup update stable --no-self-update
@@ -143,6 +145,14 @@ jobs:
           else
             echo "::notice::Without the guard the AppImage fails on COLRv1 emoji, as 0.6.5 did. The guard is still needed."
           fi
+      - name: Install PipeWire and a keyring for the voice check
+        run: dnf install -y pipewire pipewire-pulseaudio wireplumber pulseaudio-utils gnome-keyring fuse3
+      # Devices from the sound server, a voice key in the keyring, the
+      # microphone test: Linux voice from inside the app (smoke.rs).
+      - name: Voice in the installed app
+        run: scripts/smoke-linux-voice.sh "$binary"
+      - name: Voice in the AppImage
+        run: scripts/smoke-linux-voice.sh linux-artifact/*.AppImage
       - name: Remove the .rpm
         run: dnf remove -y "$package"
 
@@ -181,5 +191,9 @@ jobs:
           sudo scripts/install-colrv1-emoji.sh
       - name: Start the installed app and draw emoji
         run: scripts/smoke-linux.sh "$binary"
+      - name: Install PipeWire and a keyring for the voice check
+        run: sudo apt-get install -y pipewire pipewire-pulse wireplumber pulseaudio-utils gnome-keyring
+      - name: Voice in the installed app
+        run: scripts/smoke-linux-voice.sh "$binary"
       - name: Remove the .deb
         run: sudo apt-get remove -y "$package"

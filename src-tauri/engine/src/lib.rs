@@ -7,12 +7,12 @@ pub mod room;
 pub mod session;
 pub mod transport;
 pub mod voice;
-#[cfg(windows)]
+#[cfg(devices)]
 pub use invid_devices::endpoints;
 pub mod share;
 pub mod text;
 #[cfg(windows)]
 pub use invid_devices::video;
 pub mod identity;
-#[cfg(windows)]
+#[cfg(devices)]
 pub mod monitor;

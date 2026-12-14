@@ -40,10 +40,13 @@ export class HotkeyActions {
     this.binding = binding;
     this.hotkeys.bind(prefs.hotkeys, prefs.globalHotkeys).then(() => {
       if (this.binding !== binding) return;
-      const failed = this.hotkeys.failed;
-      const shown = this.host.store.state.hotkeysFailed;
-      if (failed.length === shown.length && failed.every((keys) => shown.includes(keys))) return;
-      this.host.store.set({ hotkeysFailed: [...failed] });
+      const { failed, note, triggers } = this.hotkeys;
+      const state = this.host.store.state;
+      const shown = state.hotkeysFailed;
+      const sameFailed = failed.length === shown.length && failed.every((keys) => shown.includes(keys));
+      const sameTriggers = JSON.stringify(triggers) === JSON.stringify(state.hotkeysTriggers);
+      if (sameFailed && note === state.hotkeysNote && sameTriggers) return;
+      this.host.store.set({ hotkeysFailed: [...failed], hotkeysNote: note, hotkeysTriggers: { ...triggers } });
     }).catch(() => undefined);
   }
 

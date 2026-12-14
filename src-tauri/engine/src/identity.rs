@@ -3,8 +3,9 @@
 use crate::groups::Result;
 use serde_json::Value;
 
-/// Windows could not unprotect the stored credential: it was sealed under
-/// another Windows profile or machine, or the blob is damaged.
+/// The stored credential could not be unprotected: on Windows it was sealed
+/// under another Windows profile or machine; on Linux its key is not in this
+/// keyring. Or the blob is damaged.
 #[derive(Debug)]
 pub struct Unprotected;
 impl std::fmt::Display for Unprotected {
@@ -14,7 +15,29 @@ impl std::fmt::Display for Unprotected {
 }
 impl std::error::Error for Unprotected {}
 
-#[cfg(not(windows))]
+/// Linux only: no keyring (Secret Service) is running, so the credential can
+/// neither be sealed nor opened. It is never kept unprotected instead.
+#[derive(Debug)]
+pub struct NoKeyring;
+impl std::fmt::Display for NoKeyring {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no keyring")
+    }
+}
+impl std::error::Error for NoKeyring {}
+
+/// Linux only: the keyring is there but stayed locked (its unlock prompt was
+/// dismissed), so the credential could not be sealed or opened this time.
+#[derive(Debug)]
+pub struct KeyringLocked;
+impl std::fmt::Display for KeyringLocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("keyring locked")
+    }
+}
+impl std::error::Error for KeyringLocked {}
+
+#[cfg(not(devices))]
 pub fn signing_seed(_request: &Value) -> Result<Vec<u8>> {
     // Test builds only: a plain seed stands in for the protected credential.
     #[cfg(feature = "testing")]
@@ -22,13 +45,13 @@ pub fn signing_seed(_request: &Value) -> Result<Vec<u8>> {
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
         return Ok(B64.decode(seed)?);
     }
-    Err("Windows profile required".into())
+    Err("This system has no protected key storage".into())
 }
 
-#[cfg(windows)]
-pub use windows::{handle, signing_seed};
-#[cfg(windows)]
-mod windows {
+#[cfg(devices)]
+pub use protected::{handle, signing_seed};
+#[cfg(devices)]
+mod protected {
     use super::*;
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
     use ed25519_dalek::{Signer, SigningKey};
@@ -50,7 +73,15 @@ mod windows {
             seal,
         )
         .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
-            if seal { error.into() } else { Unprotected.into() }
+            if error.kind() == std::io::ErrorKind::NotConnected {
+                NoKeyring.into()
+            } else if error.kind() == std::io::ErrorKind::PermissionDenied {
+                KeyringLocked.into()
+            } else if seal {
+                error.into()
+            } else {
+                Unprotected.into()
+            }
         })
     }
     fn open(v: &Value) -> Result<Zeroizing<Vec<u8>>> {
@@ -65,6 +96,11 @@ mod windows {
         Ok(bytes)
     }
     pub fn signing_seed(v: &Value) -> Result<Vec<u8>> {
+        // Test builds only: a plain seed stands in for the protected credential.
+        #[cfg(feature = "testing")]
+        if let Some(seed) = v["testSeed"].as_str() {
+            return Ok(B64.decode(seed)?);
+        }
         Ok(open(v)?[..32].to_vec())
     }
 

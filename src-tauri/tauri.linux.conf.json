@@ -5,14 +5,26 @@
         "depends": [
           "libwebkit2gtk-4.1-0",
           "libgtk-3-0",
-          "libayatana-appindicator3-1"
+          "libayatana-appindicator3-1",
+          "libpulse0"
+        ],
+        "recommends": [
+          "gnome-keyring | kwalletmanager | keepassxc",
+          "xdg-desktop-portal",
+          "rtkit"
         ]
       },
       "rpm": {
         "depends": [
           "webkit2gtk4.1",
           "gtk3",
-          "libappindicator-gtk3"
+          "libappindicator-gtk3",
+          "pulseaudio-libs"
+        ],
+        "recommends": [
+          "(gnome-keyring or kf6-kwallet)",
+          "xdg-desktop-portal",
+          "rtkit"
         ]
       }
     },

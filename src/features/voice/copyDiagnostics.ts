@@ -1,11 +1,10 @@
+import { systemName } from "../../app/platform";
 import { copyText } from "../../components/contextMenu";
 import { buildReport, diagnosticEvents } from "../../services/diagnostics";
 import { voiceDevices } from "../../services/voice/audioDevices";
 import { loadVoicePrefs } from "../../services/voice/bookmarks";
 import type { VoiceClient } from "../../services/voice/client";
 
-/** "Windows NT 10.0" from the WebView, or "Unknown". */
-const windowsVersion = () => /Windows NT [\d.]+/.exec(navigator.userAgent)?.[0] ?? (navigator.userAgent.includes("Windows") ? "Windows" : "Unknown");
 
 /**
  * Builds the diagnostics report (see services/diagnostics.ts) and copies it.
@@ -24,7 +23,7 @@ export async function copyDiagnostics(voice: VoiceClient): Promise<boolean> {
   ];
   const report = buildReport({
     appVersion: __APP_VERSION__,
-    os: windowsVersion(),
+    os: systemName(),
     server,
     connection: { phase, media, native },
     media: await voice.mediaFigures(),

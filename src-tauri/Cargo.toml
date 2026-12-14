@@ -45,6 +45,13 @@ webpki-roots = "1"
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 tauri-plugin-updater = "2"
 
+# System-wide hotkeys on Wayland through the GlobalShortcuts portal
+# (src/portal_shortcuts.rs); the X11 grab of the global-shortcut plugin
+# doesn't reach Wayland apps.
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "global_shortcuts"] }
+futures-util = "0.3"
+
 [target.'cfg(windows)'.dependencies]
 # Screen sharing (src/capture): Windows Graphics Capture for the picture,
 # WASAPI process loopback for the sound, scaling and BGRA to I420 for the

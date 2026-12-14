@@ -91,7 +91,7 @@ export function Settings({ tab: initial, prefs, onPrefs, voice, onConfirm, onClo
             tabs.current?.querySelector<HTMLElement>("#settings-tab-hotkeys")?.focus();
           }} />}
           {tab === "sounds" && <VoiceSounds {...voicePrefs} />}
-          {tab === "hotkeys" && <Hotkeys {...voicePrefs} failed={state.hotkeysFailed} connected={state.phase === "connected"} />}
+          {tab === "hotkeys" && <Hotkeys {...voicePrefs} failed={state.hotkeysFailed} note={state.hotkeysNote} triggers={state.hotkeysTriggers} connected={state.phase === "connected"} />}
           {tab === "away" && <Away {...voicePrefs} />}
           {tab === "notifications" && <VoiceNotifications server={state.phase !== "idle" ? state.server : undefined} />}
           {tab === "security" && <Security voice={voice} state={state} onConfirm={onConfirm} />}

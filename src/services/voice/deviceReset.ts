@@ -1,12 +1,13 @@
 // Resetting this computer's encryption keys for one server: the way back when
 // the protected identity or the stored device can't be used any more (a
-// Windows profile change, a reinstall, a DPAPI failure, a damaged record).
+// Windows profile change or a reset keyring on Linux, a reinstall, a damaged
+// record).
+import { onLinux } from "../../app/platform.ts";
 
 /** The VoiceError code for a device whose keys can't be used here. */
 export const DEVICE_KEYS_CODE = "device_keys";
 
-export const DEVICE_KEYS_MESSAGE =
-  "This computer's encryption keys for this server can't be used. That happens after a Windows profile change, a reinstall or a damaged key record. Reset the keys for this server to continue.";
+export const DEVICE_KEYS_MESSAGE = `This computer's encryption keys for this server can't be used. That happens after ${onLinux ? "a keyring reset or a new keyring" : "a Windows profile change"}, a reinstall or a damaged key record. Reset the keys for this server to continue.`;
 
 /** What the native identity and the key store say when a device can't be used. */
 const PATTERNS = [

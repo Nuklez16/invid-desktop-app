@@ -5,9 +5,24 @@ publish = false
 edition = "2024"
 
 [dependencies]
-wasapi = "0.28"
 crossbeam-queue = "0.3"
-windows = { version = "0.62", features = ["Win32_Media_MediaFoundation","Win32_System_Com","Win32_UI_WindowsAndMessaging","Win32_Graphics_Gdi","Win32_System_Threading"] }
 yuv = "0.8"
-windows-sys = { version = "0.61", features = ["Win32_Foundation","Win32_Security_Cryptography"] }
 zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+wasapi = "0.28"
+windows = { version = "0.62", features = ["Win32_Media_MediaFoundation","Win32_System_Com","Win32_UI_WindowsAndMessaging","Win32_Graphics_Gdi","Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation","Win32_Security_Cryptography"] }
+
+# Audio through PulseAudio's API (pulse.rs), which PipeWire also serves; the
+# credential's wrapping key in the desktop keyring (protection_linux.rs);
+# thread priority from RTKit over D-Bus.
+[target.'cfg(target_os = "linux")'.dependencies]
+libpulse-binding = "2.28"
+libpulse-simple-binding = "2.28"
+libc = "0.2"
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+secret-service = { version = "5", features = ["rt-async-io-crypto-rust"] }
+chacha20poly1305 = "0.11"
+getrandom = "0.4"
+sha2 = "0.11"

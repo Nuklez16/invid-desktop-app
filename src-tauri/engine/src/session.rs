@@ -62,9 +62,9 @@ struct Audio {
     bitrate: u32,
     allowed: bool,
     local: bool,
-    #[cfg(windows)]
+    #[cfg(devices)]
     input: Option<invid_devices::Stream>,
-    #[cfg(windows)]
+    #[cfg(devices)]
     output: Option<invid_devices::Stream>,
 }
 
@@ -209,7 +209,7 @@ impl State {
                         self.retries = [0; 2];
                         self.retry_at = [None; 2];
                         self.serial = self.serial.wrapping_add(1);
-                        #[cfg(windows)]
+                        #[cfg(devices)]
                         if let Some((audio, _)) = self.sending() {
                             audio.mic.authorise(Permission::default())?;
                             audio.input = None;
@@ -340,9 +340,9 @@ impl State {
                         bitrate,
                         allowed: false,
                         local: false,
-                        #[cfg(windows)]
+                        #[cfg(devices)]
                         input: None,
-                        #[cfg(windows)]
+                        #[cfg(devices)]
                         output: None,
                     };
                     // Switch: from here on only this generation captures and
@@ -353,7 +353,7 @@ impl State {
                         previous.until = previous.until.min(Instant::now() + GRACE);
                         audio.local = previous.audio.local;
                         // The open devices carry over: no reopen, no gap.
-                        #[cfg(windows)]
+                        #[cfg(devices)]
                         {
                             audio.input = previous.audio.input.take();
                             audio.output = previous.audio.output.take();
@@ -425,8 +425,11 @@ impl State {
                 false
             }
         };
-        #[cfg(windows)]
-        {
+        // Test builds play the microphone themselves and open no devices,
+        // unless INVID_TEST_DEVICES asks for the system's (a sound server's
+        // virtual devices, say).
+        #[cfg(devices)]
+        if !cfg!(feature = "testing") || std::env::var_os("INVID_TEST_DEVICES").is_some() {
             let serial = self.serial;
             for (input, slot, id, enable) in [
                 (true, &mut audio.input, &config.input_id, _capture),
@@ -492,7 +495,7 @@ impl State {
         let Some(config) = config else {
             return Ok(());
         };
-        #[cfg(windows)]
+        #[cfg(devices)]
         if let Some(input) = &audio.input {
             for _ in 0..8 {
                 let Some((era, block)) = input.read() else {
@@ -553,14 +556,14 @@ impl State {
             }))
             .is_err()
         {
-            #[cfg(windows)]
+            #[cfg(devices)]
             if let Some(input) = &audio.input {
                 input.authorise(false);
             }
             audio.mic.authorise(Permission::default())?;
             emit(json!({"event":"native.failure","channelId":self.channel,"input":true}));
         }
-        #[cfg(windows)]
+        #[cfg(devices)]
         if let Some(output) = &audio.output {
             output.write(_pcm)
         }
@@ -711,15 +714,15 @@ pub async fn run(
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
             // Ask Windows to wake this process on time while it handles voice.
-            #[cfg(windows)]
+            #[cfg(devices)]
             let _resolution = invid_devices::TimerResolution::new();
-            #[cfg(windows)]
+            #[cfg(devices)]
             let _priority = invid_devices::AudioPriority::new(false);
-            #[cfg(windows)]
+            #[cfg(devices)]
             let granted = (_resolution.active(), _priority.active());
             let work = async move {
                 let mut state = State::default();
-                #[cfg(windows)]
+                #[cfg(devices)]
                 {
                     state.timer_1ms = Some(granted.0);
                     state.audio_priority = Some(granted.1);
@@ -841,12 +844,12 @@ impl State {
                             config.muted = true;
                         }
                         audio.mic.authorise(Permission::default())?;
-                        #[cfg(windows)]
+                        #[cfg(devices)]
                         {
                             audio.input = None;
                         }
                     } else {
-                        #[cfg(windows)]
+                        #[cfg(devices)]
                         {
                             audio.output = None;
                         }
@@ -893,7 +896,7 @@ impl State {
             self.loss = smoothed_loss(self.loss, lost as f64 * 100. / sent as f64);
             audio.mic.loss(self.loss.round() as i32);
         }
-        #[cfg(windows)]
+        #[cfg(devices)]
         for (i, stream) in [audio.output.as_ref(), audio.input.as_ref()]
             .into_iter()
             .enumerate()

@@ -67,7 +67,7 @@ export function redactText(text: string, scrub: readonly string[] = []): string 
 
 export interface DiagnosticsInput {
   appVersion: string;
-  /** "Windows NT 10.0", or what is known. */
+  /** "Windows NT 10.0", "Linux x86_64", or what is known. */
   os: string;
   server: { host: string; port: number; protocol: number | null; features: readonly string[] } | null;
   /** The connection phase, media status and the native session ("open", "closed" or "none"). */
