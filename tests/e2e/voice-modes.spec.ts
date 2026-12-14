@@ -11,7 +11,7 @@ import { expect, request as httpClient, test, type APIRequestContext, type Brows
 import { channels, person, redeemAdmin, shot, voiceServer, voiceServerAvailable, voiceTestOptions, type TestUser } from "./voiceServer";
 
 const SERVER = "Modes Server";
-const server = voiceServer({ name: SERVER });
+const server = voiceServer({ name: SERVER, independentPages: true });
 test.skip(!voiceServerAvailable, "No voice server with invid-relay beside this checkout");
 test.use(voiceTestOptions);
 

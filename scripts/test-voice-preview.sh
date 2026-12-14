@@ -5,7 +5,14 @@ cd "$(dirname "$0")/.."
 engine=src-tauri/engine
 server=${INVID_VOICE_SERVER_DIR:-../invid-voice-server}
 [[ -x "$server/bin/invid-relay" && -f "$server/src/main.ts" ]] || { echo "Build the voice server relay first" >&2; exit 1; }
-(cd "$engine" && cargo build --locked --features testing --example preview)
+# Multiple MLS devices and real-time audio can saturate a debug build.
+export INVID_PREVIEW_PROFILE=${INVID_PREVIEW_PROFILE:-release}
+case "$INVID_PREVIEW_PROFILE" in
+  debug) flags=() ;;
+  release) flags=(--release) ;;
+  *) echo 'Expected debug or release' >&2; exit 1 ;;
+esac
+(cd "$engine" && cargo build --locked "${flags[@]}" --features testing --example preview)
 temp=$(mktemp -d)
 cleanup() {
   for _ in {1..50}; do

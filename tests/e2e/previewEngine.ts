@@ -6,6 +6,10 @@ import { resolve } from "node:path";
 import type { Page } from "@playwright/test";
 
 const routes = new WeakMap<Page, (record: string) => string>();
+const secured = new WeakMap<Page, boolean>();
+export function voiceSecured(page: Page) {
+  return secured.get(page) === true;
+}
 const disconnect = new WeakMap<Page, () => void>();
 
 export function routeRecord(page: Page, route: (record: string) => string) {
@@ -19,7 +23,8 @@ export function dropConnection(page: Page) {
 }
 
 export async function attachEngine(page: Page, port: number, certificate: string, opened?: () => void) {
-  const binary = resolve("src-tauri/engine/target/debug/examples/preview" + (process.platform === "win32" ? ".exe" : ""));
+  const profile = process.env.INVID_PREVIEW_PROFILE === "release" ? "release" : "debug";
+  const binary = resolve("src-tauri/engine/target", profile, "examples/preview" + (process.platform === "win32" ? ".exe" : ""));
   function launch() {
     const child = spawn(binary, [String(port), certificate], { stdio: ["pipe", "pipe", "inherit"] });
     let sequence = 0;
@@ -29,9 +34,15 @@ export async function attachEngine(page: Page, port: number, certificate: string
     function stop() {
       if (stopped) return;
       stopped = true;
+      secured.delete(page);
       for (const promise of pending.values()) promise.reject(new Error("Preview engine closed"));
       pending.clear();
-      if (child.exitCode === null && child.signalCode === null) child.kill();
+      if (child.exitCode === null && child.signalCode === null) {
+        child.stdin.end();
+        const timer = setTimeout(() => child.kill(), 1500);
+        timer.unref();
+        child.once("exit", () => clearTimeout(timer));
+      }
     }
     let channel: number | undefined;
     disconnect.set(page, () => {
@@ -55,6 +66,11 @@ export async function attachEngine(page: Page, port: number, certificate: string
       }
       if (data.channel !== undefined) {
         channel = data.channel;
+        if (data.message === null) secured.delete(page);
+        else if (typeof data.message === "string" && data.message.includes("native.secured")) {
+          const event = JSON.parse(data.message);
+          if (event.event === "native.secured") secured.set(page, event.active === true);
+        }
         const route = routes.get(page);
         if (route && typeof data.message === "string") data.message = route(data.message);
         void page.evaluate(({ channel, message }) => {
@@ -82,6 +98,7 @@ export async function attachEngine(page: Page, port: number, certificate: string
     if (frame !== page.mainFrame() || new URL(frame.url()).origin !== "http://localhost:4173") throw Error("Invalid preview request");
     const { child, pending, next } = engine ??= launch();
     if (child.exitCode !== null || child.killed || pending.size >= 256) throw Error("Preview engine unavailable");
+    if (method === "voice_native_open" || method === "voice_tunnel_close") secured.delete(page);
     if (method === "voice_native_open") opened?.();
     const id = next();
     const request = JSON.stringify({ id, method, args });

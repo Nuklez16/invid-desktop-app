@@ -34,7 +34,7 @@ function conversation(id: string, name: string, people: object[], extra: object 
 
 interface Api {
   calls: string[];
-  messages: Record<string, object>[];
+  messages: Record<string, unknown>[];
   pinned: boolean;
   read: boolean;
   readBody: unknown;

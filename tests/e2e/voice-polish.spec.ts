@@ -10,7 +10,7 @@ import { expect, request as httpClient, test, type APIRequestContext, type Brows
 import { channels, person, redeemAdmin, shot, voiceServer, voiceServerAvailable, voiceTestOptions, type TestUser } from "./voiceServer";
 
 const SERVER = "Polish Server";
-const server = voiceServer({ name: SERVER });
+const server = voiceServer({ name: SERVER, independentPages: true });
 test.skip(!voiceServerAvailable, "No voice server with invid-relay beside this checkout");
 test.use(voiceTestOptions);
 
@@ -245,7 +245,10 @@ test("Members: groups by presence that follow people live, search, grouping by r
   const count = async (name: string) => Number((await group(name).getByRole("heading").textContent())!.replace(/\D/g, ""));
   expect(await count("Online")).toBe(await group("Online").getByRole("listitem").count());
   expect(await count("Offline")).toBe(await group("Offline").getByRole("listitem").count());
-  await expect(group("Online").getByRole("button", { name: /^dana/ })).toContainText("Online, not in a channel");
+  const danaRow = group("Online").getByRole("button", { name: /^dana/ });
+  await expect(danaRow).toContainText("In Lobby");
+  await danaPage.getByRole("button", { name: "Leave voice" }).click();
+  await expect(danaRow).toContainText("Online, not in a channel");
   await shot(anaPage, "polish-members");
 
   // Search keeps matching names; grouping by role puts Admins first and the choice is remembered.
@@ -262,6 +265,9 @@ test("Members: groups by presence that follow people live, search, grouping by r
   expect(await anaPage.evaluate(() => JSON.parse(localStorage.getItem("invid.voice.prefs") ?? "{}").membersGroup)).toBe("role");
   await list.getByRole("button", { name: "Status", exact: true }).click();
 
+  await channel(danaPage, "Lobby").dblclick();
+  await voiceUp(danaPage);
+  await expect(danaRow).toContainText("In Lobby");
   // Someone going away moves to Idle, with their message, and back.
   await person(danaPage, "dana").click();
   await danaPage.getByRole("menuitem", { name: "Set away" }).click();

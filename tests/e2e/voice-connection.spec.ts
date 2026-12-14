@@ -56,9 +56,10 @@ async function startServer(): Promise<void> {
   daemon = started;
   let output = "";
   await new Promise<void>((done, fail) => {
-    const timer = setTimeout(() => fail(new Error(`The voice server did not start:\n${output}`)), 30_000);
+    const timer = setTimeout(() => fail(new Error("The voice server did not start")), 30_000);
     const read = (chunk: Buffer) => {
-      output += chunk;
+      if (output.includes("Apps connect on port")) return;
+      output = (output + chunk).slice(-8192);
       if (output.includes("Apps connect on port")) {
         clearTimeout(timer);
         done();
@@ -66,7 +67,7 @@ async function startServer(): Promise<void> {
     };
     started.stdout!.on("data", read);
     started.stderr!.on("data", read);
-    started.once("exit", () => fail(new Error(`The voice server stopped:\n${output}`)));
+    started.once("exit", () => fail(new Error("The voice server stopped during startup")));
   });
 }
 

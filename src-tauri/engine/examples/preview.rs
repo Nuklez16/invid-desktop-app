@@ -182,6 +182,14 @@ fn main() -> Result<()> {
     loop {
         let mut line = String::new();
         if input.by_ref().take(4 * 1024 * 1024).read_line(&mut line)? == 0 {
+            // Allow Quinn to transmit its close before dropping the runtime.
+            if let Some(task) = peer.task.take() {
+                task.abort();
+                runtime.block_on(async {
+                    let _ = task.await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                });
+            }
             break;
         }
         if !line.ends_with('\n') {

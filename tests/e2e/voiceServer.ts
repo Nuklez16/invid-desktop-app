@@ -97,7 +97,7 @@ export interface VoiceServer {
 }
 
 /** Starts a voice server for the spec that calls it (in beforeAll) and stops it after. */
-export function voiceServer(settings: { name?: string; legacyPackage?: string } = {}): VoiceServer {
+export function voiceServer(settings: { name?: string; legacyPackage?: string; independentPages?: boolean } = {}): VoiceServer {
   let directory = settings.legacyPackage ? join(settings.legacyPackage, "app") : serverDir;
   const runtime = () => settings.legacyPackage ? resolve(directory, "../node/bin/node") : process.execPath;
   let daemon: ChildProcess | undefined;
@@ -160,6 +160,18 @@ export function voiceServer(settings: { name?: string; legacyPackage?: string } 
       daemon.kill("SIGTERM");
       await gone;
     }
+  }
+
+  if (settings.independentPages) {
+    // Preserve each user’s IndexedDB but release every connection before the
+    // next test. Otherwise an old peer can still occupy a channel or role.
+    test.afterEach(async () => {
+      for (const context of profiles.values()) {
+        for (const page of context.pages()) {
+          if (!page.isClosed()) await page.close();
+        }
+      }
+    });
   }
 
   test.afterAll(async () => {

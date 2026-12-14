@@ -8,7 +8,7 @@
 // tunnel and its certificate prompt are not covered here (see
 // src-tauri/src/tunnel.rs and its tests).
 
-import { attachEngine } from "./previewEngine";
+import { attachEngine, voiceSecured } from "./previewEngine";
 import { readdirSync, readFileSync } from "node:fs";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
@@ -94,9 +94,10 @@ test.beforeAll(async () => {
   daemon = spawn(process.execPath, ["src/main.ts", "--data", dataDir, "--keys", keys], { cwd: serverDir });
   let output = "";
   await new Promise<void>((done, fail) => {
-    const timer = setTimeout(() => fail(new Error(`The voice server did not start:\n${output}`)), 30_000);
+    const timer = setTimeout(() => fail(new Error("The voice server did not start")), 30_000);
     const read = (chunk: Buffer) => {
-      output += chunk;
+      if (output.includes("Apps connect on port")) return;
+      output = (output + chunk).slice(-8192);
       if (output.includes("Apps connect on port")) {
         clearTimeout(timer);
         done();
@@ -104,7 +105,7 @@ test.beforeAll(async () => {
     };
     daemon!.stdout!.on("data", read);
     daemon!.stderr!.on("data", read);
-    daemon!.once("exit", () => fail(new Error(`The voice server stopped:\n${output}`)));
+    daemon!.once("exit", () => fail(new Error("The voice server stopped during startup")));
   });
 });
 
@@ -123,6 +124,13 @@ test.afterAll(async () => {
  * encryption keys (in IndexedDB) between runs of the app.
  */
 const profiles = new Map<number, BrowserContext>();
+
+test.afterEach(async () => {
+  // End the QUIC session while retaining the device's key store for the next launch.
+  for (const profile of profiles.values()) {
+    for (const page of profile.pages()) if (!page.isClosed()) await page.close();
+  }
+});
 
 /** The app, signed in as `user` through a remembered session, on a mocked Invid.au. */
 async function openApp(browser: Browser, user: typeof ana): Promise<Page> {
@@ -1203,10 +1211,10 @@ test("end-to-end encryption: nothing readable at rest, security codes, encrypted
   const benChat = () => benPage.getByRole("log", { name: "Lobby text chat" });
   const line = (chat: ReturnType<typeof benChat>, text: string) => chat.locator(".line").filter({ has: chat.page().locator(".line__text", { hasText: text }) }).last();
 
-  // Voice is encrypted in a worker, and still heard both ways.
+  // Check the Rust engine’s negotiated state on both sides.
   for (const page of [anaPage, benPage]) {
     await expect(page.getByRole("status").filter({ hasText: "Voice connected" })).toBeVisible({ timeout: 20_000 });
-    expect(page.workers().some((worker) => worker.url().includes("e2ee.worker"))).toBe(true);
+    await expect.poll(() => voiceSecured(page), { timeout: 20_000 }).toBe(true);
   }
   // (Ben is still muted by an admin from the first test, which heard both ways.)
   await talks(benPage, "ana", 20_000);

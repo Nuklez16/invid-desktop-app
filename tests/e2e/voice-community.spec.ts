@@ -215,6 +215,12 @@ test("bans: listed with the reason, and unbanned after a confirmation", async ({
   await anaPage.getByRole("button", { name: "Ban", exact: true }).click();
   await expect(person(anaPage, "cara")).toHaveCount(0);
 
+  const counts: number[] = [];
+  routeRecord(anaPage, frame => {
+    const event = JSON.parse(frame);
+    if (event.event === "bans") counts.push(event.bans.length);
+    return frame;
+  });
   await manageServer(anaPage, "Bans");
   const bans = anaPage.getByRole("dialog", { name: "Bans" });
   const row = bans.getByRole("list", { name: "Banned people" }).getByRole("listitem").filter({ hasText: "cara" });
@@ -223,7 +229,9 @@ test("bans: listed with the reason, and unbanned after a confirmation", async ({
   await shot(anaPage, "75-voice-bans");
   await row.getByRole("button", { name: "Unban cara" }).click();
   await anaPage.getByRole("dialog", { name: "Unban" }).getByRole("button", { name: "Unban" }).click();
-  // The list follows the `bans` event.
+  // Check delivery as well as the visible result.
+  await expect.poll(() => counts.at(-1)).toEqual(0);
+  routeRecord(anaPage, frame => frame);
   await expect(bans).toContainText("Nobody is banned");
   await bans.getByRole("button", { name: "Close" }).last().click();
 
@@ -241,7 +249,10 @@ test("several devices: both get messages, and voice moves between them", async (
   await connect(laptop, server.address);
   // Already in voice on the first computer, so connecting doesn't land in the Lobby;
   // joining it takes voice over from the first.
-  await expect(laptop.getByRole("group", { name: "Voice" })).toContainText("Not in a channel");
+  await expect(laptop.getByRole("group", { name: "Voice" })).toContainText("Voice is on your other device");
+  await expect(laptop.getByRole("status").filter({ hasText: "Voice connected" })).toHaveCount(0);
+  await expect(laptop.getByRole("button", { name: "Take voice back" })).toBeVisible();
+  await voiceUp(benPage);
   await channel(laptop, "Lobby").dblclick();
   await voiceUp(laptop);
   await expect(benPage.getByRole("group", { name: "Voice" })).toContainText("Voice is on your other device", { timeout: 20_000 });

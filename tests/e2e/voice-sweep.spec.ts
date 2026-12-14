@@ -78,9 +78,10 @@ test.beforeAll(async () => {
   daemon = spawn(process.execPath, ["src/main.ts", "--data", dataDir, "--keys", keys], { cwd: serverDir });
   let output = "";
   await new Promise<void>((done, fail) => {
-    const timer = setTimeout(() => fail(new Error(`The voice server did not start:\n${output}`)), 30_000);
+    const timer = setTimeout(() => fail(new Error("The voice server did not start")), 30_000);
     const read = (chunk: Buffer) => {
-      output += chunk;
+      if (output.includes("Apps connect on port")) return;
+      output = (output + chunk).slice(-8192);
       if (output.includes("Apps connect on port")) {
         clearTimeout(timer);
         done();
@@ -88,7 +89,7 @@ test.beforeAll(async () => {
     };
     daemon!.stdout!.on("data", read);
     daemon!.stderr!.on("data", read);
-    daemon!.once("exit", () => fail(new Error(`The voice server stopped:\n${output}`)));
+    daemon!.once("exit", () => fail(new Error("The voice server stopped during startup")));
   });
 });
 
