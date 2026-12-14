@@ -174,7 +174,7 @@ pub async fn voice_native_text(
     .map_err(|error| error.to_string())?
 }
 
-#[cfg(windows)]
+#[cfg(devices)]
 #[tauri::command]
 pub fn voice_native_surface(
     tunnels: tauri::State<'_, Tunnels>,
@@ -186,7 +186,12 @@ pub fn voice_native_surface(
     if window.label() != "main" {
         return Err("Only the main window can show a share".into());
     }
+    // Windows parents the tile to the app's window; Linux draws tiles over
+    // the page in the one window (video_overlay.rs).
+    #[cfg(windows)]
     let parent = window.hwnd().map_err(|error| error.to_string())?.0 as isize;
+    #[cfg(not(windows))]
+    let parent = 0;
     let surface = rect.map(|[x, y, width, height]| invid_engine::video::Surface {
         parent,
         x,

@@ -8,6 +8,10 @@ mod smoke;
 mod portal;
 #[cfg(target_os = "linux")]
 mod portal_shortcuts;
+#[cfg(target_os = "linux")]
+mod video_codec;
+#[cfg(target_os = "linux")]
+mod video_overlay;
 mod images;
 mod links;
 mod tunnel;
@@ -345,8 +349,10 @@ pub fn run() {
             portal_shortcuts::shortcuts_portal_bind,
             #[cfg(target_os = "linux")]
             portal_shortcuts::shortcuts_portal_release,
-            #[cfg(windows)]
+            #[cfg(devices)]
             native_session::voice_native_surface,
+            #[cfg(target_os = "linux")]
+            video_codec::voice_video_codec,
             show_window,
             capture::capture_sources,
             capture::capture_start,
@@ -355,6 +361,11 @@ pub fn run() {
         .setup(|app| {
             #[cfg(target_os = "linux")]
             app.manage(portal_shortcuts::PortalShortcuts::default());
+            // Screen share tiles are drawn over the main window's page.
+            #[cfg(target_os = "linux")]
+            if let Some(window) = app.get_webview_window("main") {
+                video_overlay::install(&window);
+            }
             let tray = TrayIconBuilder::with_id(TRAY_ID)
                 .icon(Image::new(Activity::default().pixels(), 32, 32))
                 .tooltip("Invid Desktop")

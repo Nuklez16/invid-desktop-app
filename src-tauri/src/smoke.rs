@@ -6,6 +6,10 @@
 //! stopped at once on systems with Google's COLRv1 Noto Color Emoji
 //! (see fonts.rs).
 //!
+//! `--smoke-test=video` checks screen share tiles: Cisco's codec downloads
+//! and checks out, and a tile drawn over the page shows while clicks still
+//! reach the page (scripts/smoke-linux-video.sh looks and clicks).
+//!
 //! `--smoke-test=voice` also checks Linux voice from inside the app, through
 //! the same commands the app calls: the sound server's devices, a voice key
 //! created in the keyring and signed with, and the microphone test running
@@ -23,10 +27,11 @@ use tauri::{WebviewUrl, WebviewWindowBuilder};
 
 pub const FLAG: &str = "--smoke-test";
 const VOICE_FLAG: &str = "--smoke-test=voice";
+const VIDEO_FLAG: &str = "--smoke-test=video";
 
 /// Whether the arguments ask for a smoke test, of either kind.
 pub fn asked() -> bool {
-    std::env::args().any(|arg| arg == FLAG || arg == VOICE_FLAG)
+    std::env::args().any(|arg| arg == FLAG || arg == VOICE_FLAG || arg == VIDEO_FLAG)
 }
 const SCHEME: &str = "invid-smoke";
 const WAIT: Duration = Duration::from_secs(60);
@@ -34,6 +39,7 @@ const WAIT: Duration = Duration::from_secs(60);
 pub fn run(mut context: tauri::Context<tauri::Wry>) {
     context.config_mut().app.windows.clear();
     let voice = std::env::args().any(|arg| arg == VOICE_FLAG);
+    let video = std::env::args().any(|arg| arg == VIDEO_FLAG);
     let started = std::time::Instant::now();
     tauri::Builder::default()
         .manage(crate::native_session::Monitor::default())
@@ -44,9 +50,15 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
             crate::native_session::voice_identity,
             crate::native_session::voice_monitor_start,
             crate::native_session::voice_monitor,
+            crate::video_codec::voice_video_codec,
+            smoke_tile,
         ])
         .setup(move |app| {
-            let (label, page) = if voice { ("main", "smoke.html?voice") } else { ("smoke", "smoke.html") };
+            let (label, page) = match (voice, video) {
+                (true, _) => ("main", "smoke.html?voice"),
+                (_, true) => ("main", "smoke.html?video"),
+                _ => ("smoke", "smoke.html"),
+            };
             WebviewWindowBuilder::new(app, label, WebviewUrl::App(page.into()))
                 .title("Invid Desktop smoke test")
                 .inner_size(640.0, 360.0)
@@ -63,6 +75,9 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
                     std::process::exit(if passed { 0 } else { 1 });
                 })
                 .build()?;
+            if video && let Some(window) = tauri::Manager::get_webview_window(app, "main") {
+                crate::video_overlay::install(&window);
+            }
             std::thread::spawn(|| {
                 std::thread::sleep(WAIT);
                 eprintln!("smoke test failed: no answer in {} s (the page crashed or never drew)", WAIT.as_secs());
@@ -72,4 +87,17 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
         })
         .run(context)
         .expect("failed to start the smoke test");
+}
+
+/// `--smoke-test=video`: one solid frame drawn over the page at `rect`
+/// (device pixels), through the same presenter screen shares use.
+#[tauri::command]
+fn smoke_tile(window: tauri::WebviewWindow, rect: [i32; 4], colour: [u8; 3]) -> Result<(), String> {
+    let presenter = invid_engine::video::presenter().ok_or("no presenter")?;
+    let [x, y, width, height] = rect;
+    presenter.place(1, invid_engine::video::Surface { parent: 0, x, y, width, height });
+    let [r, g, b] = colour;
+    presenter.show(1, 64, 36, [b, g, r, 255].repeat(64 * 36));
+    // The script (smoke-linux-video.sh) waits for this title to look and click.
+    window.set_title("Invid smoke: click the tile").map_err(|error| error.to_string())
 }

@@ -151,3 +151,6 @@ pub mod protection;
 pub mod protection;
 #[cfg(windows)]
 pub mod video;
+#[cfg(target_os = "linux")]
+#[path = "video_linux.rs"]
+pub mod video;

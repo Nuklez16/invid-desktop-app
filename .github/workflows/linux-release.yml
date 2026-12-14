@@ -7,7 +7,9 @@ name: Linux x64 packages
 #   Color Emoji installed, on which the 0.6.5 AppImage stopped at the first
 #   emoji (src-tauri/src/fonts.rs);
 # - scripts/smoke-linux-voice.sh: voice works, with PipeWire and a keyring
-#   (audio devices, the voice key, the microphone test).
+#   (audio devices, the voice key, the microphone test);
+# - scripts/smoke-linux-video.sh: screen share tiles (Cisco's codec downloads
+#   and checks out; a tile shows over the page, and clicks pass through).
 # The packages go on the GitHub release; scripts/publish-local.sh puts this
 # run's signed packages on the Linux update feed.
 
@@ -146,13 +148,23 @@ jobs:
             echo "::notice::Without the guard the AppImage fails on COLRv1 emoji, as 0.6.5 did. The guard is still needed."
           fi
       - name: Install PipeWire and a keyring for the voice check
-        run: dnf install -y pipewire pipewire-pulseaudio wireplumber pulseaudio-utils gnome-keyring fuse3
+        run: |
+          dnf install -y pipewire pipewire-pulseaudio wireplumber pulseaudio-utils gnome-keyring fuse3 xdotool ImageMagick libcap
+          # Fedora's keyring daemon carries cap_ipc_lock and aborts when, as
+          # root in a container, it can't drop it. Only this container.
+          setcap -r /usr/bin/gnome-keyring-daemon
       # Devices from the sound server, a voice key in the keyring, the
       # microphone test: Linux voice from inside the app (smoke.rs).
       - name: Voice in the installed app
         run: scripts/smoke-linux-voice.sh "$binary"
       - name: Voice in the AppImage
         run: scripts/smoke-linux-voice.sh linux-artifact/*.AppImage
+      # Cisco's codec downloads and checks out, and a share tile drawn over
+      # the page shows while clicks still reach the page.
+      - name: Screen share tiles in the installed app
+        run: scripts/smoke-linux-video.sh "$binary"
+      - name: Screen share tiles in the AppImage
+        run: scripts/smoke-linux-video.sh linux-artifact/*.AppImage
       - name: Remove the .rpm
         run: dnf remove -y "$package"
 
@@ -192,8 +204,10 @@ jobs:
       - name: Start the installed app and draw emoji
         run: scripts/smoke-linux.sh "$binary"
       - name: Install PipeWire and a keyring for the voice check
-        run: sudo apt-get install -y pipewire pipewire-pulse wireplumber pulseaudio-utils gnome-keyring
+        run: sudo apt-get install -y pipewire pipewire-pulse wireplumber pulseaudio-utils gnome-keyring xdotool imagemagick
       - name: Voice in the installed app
         run: scripts/smoke-linux-voice.sh "$binary"
+      - name: Screen share tiles in the installed app
+        run: scripts/smoke-linux-video.sh "$binary"
       - name: Remove the .deb
         run: sudo apt-get remove -y "$package"

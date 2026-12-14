@@ -16,7 +16,7 @@ use std::{
 use tokio::sync::mpsc;
 
 pub enum Input {
-    #[cfg(windows)]
+    #[cfg(devices)]
     Surface(u64, Option<invid_devices::video::Surface>),
     Local(String),
     Server(Value),
@@ -805,7 +805,7 @@ impl State {
     ) -> Result<()> {
         let active = self.secured();
         match command {
-            #[cfg(windows)]
+            #[cfg(devices)]
             Input::Surface(user, rect) => {
                 if let Some((audio, _)) = self.sending() {
                     audio.shares.display(user, rect)

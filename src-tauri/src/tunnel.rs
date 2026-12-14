@@ -360,7 +360,7 @@ impl Tunnels {
         Ok(())
     }
 
-    #[cfg(windows)]
+    #[cfg(devices)]
     pub fn native_input(&self, port: u16) -> Result<tokio::sync::mpsc::Sender<invid_engine::session::Input>, String> {
         self.open
             .lock()

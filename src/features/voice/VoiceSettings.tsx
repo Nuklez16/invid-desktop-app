@@ -579,10 +579,32 @@ export function VoiceNotifications({ server }: { server?: { id: string; name: st
   );
 }
 
+/**
+ * Linux only: screen share video uses Cisco's OpenH264, which the app
+ * downloads from Cisco (src-tauri/src/video_codec.rs). Cisco's terms for
+ * that binary ask apps to credit it like this.
+ */
+function CodecNotice() {
+  if (!onLinux) return null;
+  return (
+    <p class="voice-form__hint">
+      Screen shares use the OpenH264 Video Codec provided by Cisco Systems, Inc. Invid Desktop downloads it from Cisco the first time you
+      watch or share a screen, and checks it before use.
+    </p>
+  );
+}
+
 /** Your own security code and devices on the connected server, as your Client info shows them. */
 export function Security({ voice, state, onConfirm }: { voice: VoiceClient; state: VoiceState; onConfirm: (confirm: Confirm) => void }) {
   const me = state.phase === "connected" ? state.me : undefined;
-  if (!me) return <p class="voice-form__hint">Connect to a server to see your security code and devices there.</p>;
+  if (!me) {
+    return (
+      <>
+        <p class="voice-form__hint">Connect to a server to see your security code and devices there.</p>
+        <CodecNotice />
+      </>
+    );
+  }
   return (
     <>
       <SecurityCode voice={voice} state={state} member={me} />
@@ -602,6 +624,7 @@ export function Security({ voice, state, onConfirm }: { voice: VoiceClient; stat
           >Reset keys for this server</button>
         </div>
       )}
+      <CodecNotice />
     </>
   );
 }

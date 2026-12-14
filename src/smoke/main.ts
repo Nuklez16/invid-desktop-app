@@ -5,6 +5,7 @@
 import "../styles/fonts.css";
 import "../styles/tokens.css";
 import "../styles/base.css";
+import { videoChecks } from "./video";
 import { voiceChecks } from "./voice";
 
 const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
@@ -46,6 +47,11 @@ async function run(): Promise<void> {
   if (new URLSearchParams(location.search).has("voice")) {
     document.getElementById("smoke-status")!.textContent = "Checking voice…";
     report(`ok?voice=${encodeURIComponent(await voiceChecks())}`);
+    return;
+  }
+  if (new URLSearchParams(location.search).has("video")) {
+    document.getElementById("smoke-status")!.textContent = "Checking video…";
+    report(`ok?video=${encodeURIComponent(await videoChecks())}`);
     return;
   }
   report("ok");

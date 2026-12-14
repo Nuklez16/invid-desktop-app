@@ -11,7 +11,7 @@ pub mod voice;
 pub use invid_devices::endpoints;
 pub mod share;
 pub mod text;
-#[cfg(windows)]
+#[cfg(devices)]
 pub use invid_devices::video;
 pub mod identity;
 #[cfg(devices)]

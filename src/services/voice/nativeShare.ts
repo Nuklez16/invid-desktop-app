@@ -2,6 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { shareBitrate, shareBox } from "./captureWire";
 import type { ShareChoice, ShareInfo } from "./screenShare";
+import { videoCodec } from "./videoCodec";
+import { onLinux } from "../../app/platform.ts";
 
 /** Only the picker selection and tile geometry cross IPC. */
 export class NativeShare {
@@ -67,7 +69,24 @@ export class NativeShare {
 
   attach(user: number, element: HTMLVideoElement): () => void {
     let last = "";
+    // The tile says what it waits for, or what went wrong (stage.css).
+    const tile = element.closest("figure") ?? element;
+    let codec: "waiting" | "ready" | "failed" = "waiting";
+    // Only Linux downloads a codec; elsewhere this resolves at once.
+    if (onLinux) tile.setAttribute("data-status", "Getting the video codec…");
+    videoCodec().then(
+      () => {
+        codec = "ready";
+        tile.removeAttribute("data-status");
+        refresh();
+      },
+      (failure: Error) => {
+        codec = "failed";
+        tile.setAttribute("data-status", failure.message);
+      },
+    );
     const show = (rect: number[] | null) => {
+      if (codec !== "ready") return;
       const key = JSON.stringify(rect);
       if (last === key) return;
       last = key;
