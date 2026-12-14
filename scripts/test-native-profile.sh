@@ -33,12 +33,30 @@ if timeout 10 "$app" "$HOME/empty" 2>"$HOME/missing"; then exit 1; fi
 grep -q 'Cannot open the protected profile' "$HOME/missing"
 target/debug/examples/seed_profile "$profile"
 start() {
-  "$app" "${2:-$profile}" &
+  local label="$1"
+  shift
+  "$app" "$@" &
   pid=$!
   id=$(timeout 30 xdotool search --sync --onlyvisible --pid "$pid" --name '^Invid$' | head -1)
-  sleep 1
-  kill -0 "$pid"
-  import -window "$id" "target/profile-$1.png"
+  # A mapped window may still be blank while Vulkan starts. Require two
+  # consecutive non-blank, identical paints before comparing across launches.
+  local image="target/profile-$label.png" previous="$HOME/$label.png" painted=0
+  for _ in {1..80}; do
+    sleep 0.25
+    kill -0 "$pid"
+    import -window "$id" "$image"
+    if (( $(identify -format '%k' "$image") > 2 )); then
+      if (( painted )) && compare -metric AE "$previous" "$image" null: 2>/dev/null; then
+        return 0
+      fi
+      cp "$image" "$previous"
+      painted=1
+    else
+      painted=0
+    fi
+  done
+  echo "Timed out waiting for stable content in $label" >&2
+  return 1
 }
 stop_shell() {
   if [[ -n ${pid:-} ]]; then
@@ -55,10 +73,18 @@ stop_shell
 unset pid
 if timeout 10 "$app" --first-install 2>"$HOME/refused"; then exit 1; fi
 grep -q 'Existing data detected' "$HOME/refused"
-start returning "$fresh"
+start returning
 compare -metric AE target/profile-fresh.png target/profile-returning.png null:
 stop_shell
 unset pid
+# Emulate another OS account with a legacy profile in the standard location.
+export XDG_DATA_HOME="$HOME/legacy-data"
+mkdir -m 700 "$XDG_DATA_HOME"
+if timeout 10 "$app" 2>"$HOME/no-handoff"; then exit 1; fi
+grep -q 'Cannot open the protected profile' "$HOME/no-handoff"
+test ! -e "$XDG_DATA_HOME/au.invid.desktop"
+mv "$profile" "$XDG_DATA_HOME/au.invid.desktop"
+profile="$XDG_DATA_HOME/au.invid.desktop"
 start first
 cmp "$profile/handoff-v1.sealed" "$profile/native-profile-v1.sealed"
 if timeout 10 "$app" "$profile" 2>"$HOME/duplicate"; then exit 1; fi

@@ -62,16 +62,16 @@ impl Render for ServerList {
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let [dir] = args.as_slice() else {
-        eprintln!("Usage: invid-shell --first-install | <absolute profile directory>");
-        return ExitCode::from(2);
-    };
-    // Finish blocking protection work before the GPUI event loop starts.
-    // Keep the session alive outside the view, even while windows change.
-    let result = if dir == "--first-install" {
-        NativeProfile::first_install()
-    } else {
-        NativeProfile::open(Path::new(dir))
+    // Resolve and unlock the profile before opening a window. Never use an
+    // import error as a signal to create a replacement account.
+    let result = match args.as_slice() {
+        [] => NativeProfile::open_installed(),
+        [flag] if flag == "--first-install" => NativeProfile::first_install(),
+        [dir] if Path::new(dir).is_absolute() => NativeProfile::open(Path::new(dir)),
+        _ => {
+            eprintln!("Usage: invid-shell [--first-install | <absolute profile directory>]");
+            return ExitCode::from(2);
+        }
     };
     let profile = match result {
         Ok(profile) => profile,

@@ -67,21 +67,28 @@ impl NativeProfile {
         })
     }
 
+    /// Resolve the same per-user data location as the installed bridge.
+    /// Opening an existing installation never falls back to clean setup.
+    pub fn open_installed() -> io::Result<Self> {
+        let root = application_path(dirs::data_dir())?;
+        if !exists(&root.join(NATIVE))?
+            && !exists(&root.join(FRESH))?
+            && !exists(&root.join(handoff::FILE))?
+        {
+            return Err(ErrorKind::NotFound.into());
+        }
+        Self::open(&root)
+    }
+
     /// Explicit first installation only. Never call as fallback on import errors.
     /// Check all legacy per-user roots, including the separate Windows WebView store.
     pub fn first_install() -> io::Result<Self> {
-        let roots = [
-            dirs::data_dir(),
-            dirs::data_local_dir(),
-            dirs::config_dir(),
-            dirs::cache_dir(),
-        ]
-        .map(|path| path.map(|p| p.join("au.invid.desktop")));
-        let paths = roots
-            .into_iter()
-            .collect::<Option<Vec<_>>>()
-            .ok_or(ErrorKind::NotFound)?;
-        initialise(&paths)
+        initialise(&[
+            application_path(dirs::data_dir())?,
+            application_path(dirs::data_local_dir())?,
+            application_path(dirs::config_dir())?,
+            application_path(dirs::cache_dir())?,
+        ])
     }
 
     /// An unconfigured profile has no identity and must not auto-connect.
@@ -96,6 +103,13 @@ impl NativeProfile {
             .iter()
             .map(|server| server.name.as_str())
     }
+}
+
+fn application_path(base: Option<std::path::PathBuf>) -> io::Result<std::path::PathBuf> {
+    let dir = base
+        .filter(|p| p.is_absolute())
+        .ok_or(ErrorKind::NotFound)?;
+    Ok(dir.join("au.invid.desktop"))
 }
 
 fn exists(path: &Path) -> io::Result<bool> {
