@@ -12,17 +12,33 @@ const report = (path: string) => {
   location.href = `invid-smoke://${path}`;
 };
 
+/** What the page's fonts are doing, for a failure's reason. */
+const fontStates = () => [...document.fonts].map((face) => `${face.family.replace(/"/g, "")} ${face.status}`).join("; ");
+
 async function run(): Promise<void> {
-  const loaded = async (font: string, text: string) => (await document.fonts.load(font, text)).length > 0;
-  const missing: string[] = [];
-  if (!(await loaded('16px "Inter Variable"', "Invid"))) missing.push("Inter");
-  if (!(await loaded('16px "Invid Emoji"', "😀👍🏽🇦🇺"))) missing.push("Invid Emoji");
+  // The stylesheet that declares the fonts may still be loading when this
+  // module runs; until it is in, the page knows of no such fonts.
+  if (document.readyState !== "complete") await new Promise((resolve) => addEventListener("load", resolve, { once: true }));
+  const wanted: [string, string, string][] = [
+    ["Inter", '16px "Inter Variable"', "Invid"],
+    ["Invid Emoji", '16px "Invid Emoji"', "😀👍🏽🇦🇺"],
+  ];
+  let missing: string[] = [];
+  const until = Date.now() + 10_000;
+  do {
+    missing = [];
+    for (const [name, font, text] of wanted) {
+      const faces = await document.fonts.load(font, text).catch(() => []);
+      if (!faces.length || !document.fonts.check(font, text)) missing.push(name);
+    }
+    if (missing.length) await new Promise((resolve) => setTimeout(resolve, 250));
+  } while (missing.length && Date.now() < until);
   await document.fonts.ready;
   // Two frames, then a moment more, so the glyphs above have been painted.
   await frame();
   await frame();
   await new Promise((resolve) => setTimeout(resolve, 750));
-  if (missing.length) report(`failed?reason=${encodeURIComponent(`not loaded: ${missing.join(", ")}`)}`);
+  if (missing.length) report(`failed?reason=${encodeURIComponent(`not loaded: ${missing.join(", ")} (fonts: ${fontStates()}; stylesheets: ${document.styleSheets.length})`)}`);
   else report("ok");
 }
 
