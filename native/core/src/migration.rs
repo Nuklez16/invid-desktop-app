@@ -84,7 +84,13 @@ mod tests {
         let root = dir.path();
         let bridge = root.join(handoff::FILE);
         let native = root.join(NATIVE);
-        let mut source = br#"{"schema":1,"source":"1.0.0","preferences":{"invid.name":"original"},"records":[],"packs":[]}"#.to_vec();
+        let mut source =
+            br#"{"schema":1,"source":"1.0.0","preferences":{"invid.name":"original"},"records":[
+            {"store":"devices","slot":"account\u0000device","data":"eyJpZCI6MX0"},
+            {"store":"epochs","slot":"archive","data":"eyJpZCI6Mn0"},
+            {"store":"pins","slot":"server","data":"eyJpZCI6M30"}
+        ],"packs":[]}"#
+                .to_vec();
         let mut corrupt = br#"{"schema":1,"source":"1.0.0","preferences":{"invid.voice.servers":"[{}]"},"records":[],"packs":[]}"#.to_vec();
         fs::write(&bridge, handoff::seal(&mut corrupt).unwrap()).unwrap();
         assert!(load_or_import(root).is_err());
@@ -101,7 +107,29 @@ mod tests {
             load_or_import(root).unwrap().preferences["invid.name"],
             "original"
         );
+        let reopened = load_or_import(root).unwrap();
+        assert_eq!(reopened.records.len(), 3);
+        for (idx, (store, slot)) in [
+            (handoff::Store::Devices, "account\0device"),
+            (handoff::Store::Epochs, "archive"),
+            (handoff::Store::Pins, "server"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let record = &reopened.records[idx];
+            assert!(record.store == store && record.slot == slot);
+            assert_eq!(
+                record.decode().unwrap().as_slice(),
+                format!(r#"{{"id":{}}}"#, idx + 1).as_bytes()
+            );
+        }
         fs::write(&bridge, &sealed).unwrap();
+        let mut modified = sealed.to_vec();
+        *modified.last_mut().unwrap() ^= 1;
+        fs::write(&native, &modified).unwrap();
+        assert!(load_or_import(root).is_err());
+        assert_eq!(read(&native).unwrap(), modified);
         fs::write(&native, b"broken").unwrap();
         assert!(load_or_import(root).is_err());
         assert_eq!(read(&native).unwrap(), b"broken");

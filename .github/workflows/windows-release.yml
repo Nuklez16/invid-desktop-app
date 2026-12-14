@@ -28,7 +28,7 @@ jobs:
       matrix:
         os: [windows-2022, windows-2025]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -41,6 +41,14 @@ jobs:
           path: candidate
       - run: ./scripts/test-installed-windows.ps1
         shell: pwsh
+
+      - name: Exercise protected profile import with current-user DPAPI
+        if: matrix.os == 'windows-2025'
+        working-directory: native
+        shell: pwsh
+        run: |
+          cargo test --locked -p invid-core --lib migration::tests -- --include-ignored
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
   windows-x64:
     # Only a manual dispatch by the repository owner can sign a reviewed bridge.
