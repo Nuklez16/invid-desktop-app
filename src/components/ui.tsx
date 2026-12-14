@@ -1,4 +1,4 @@
-import type { ComponentChildren } from "preact";
+import type { ComponentChildren, InputHTMLAttributes } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import defaultAvatar from "../assets/brand/default-avatar.png";
 import { loadAvatar } from "../services/api/client";
@@ -166,6 +166,16 @@ export function errorMessage(error: unknown, fallback = "Something went wrong. T
 export const isAbort = (error: unknown) => error instanceof DOMException && error.name === "AbortError";
 
 /** A labelled on/off switch, with an optional line of explanation under the label. */
+/**
+ * A slider the app draws itself (base.css): left to the system, Windows paints
+ * it in the user's accent colour. The filled part is the value's share of the
+ * range, kept in --fill for the track's gradient.
+ */
+export function Range({ value, min, max, ...rest }: Omit<InputHTMLAttributes, "type" | "role" | "value" | "min" | "max" | "style"> & { value: number; min: number; max: number }) {
+  const fill = max > min ? Math.min(100, Math.max(0, ((value - min) / (max - min)) * 100)) : 0;
+  return <input {...rest} type="range" min={min} max={max} value={value} style={{ "--fill": `${fill}%` }} />;
+}
+
 export function Switch({ checked, label, hint, disabled, onChange }: { checked: boolean; label: string; hint?: string; disabled?: boolean; onChange: (checked: boolean) => void }) {
   return (
     <label class="switch">

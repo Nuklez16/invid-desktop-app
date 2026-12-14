@@ -13,12 +13,8 @@
 
 .voice-form input[type="range"] {
   width: 100%;
-  accent-color: var(--ui-accent);
 }
 
-.voice-form select.input {
-  appearance: auto;
-}
 
 .fingerprint {
   margin-top: 16px;

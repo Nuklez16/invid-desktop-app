@@ -286,6 +286,7 @@ export class VoiceClient {
       disconnect: () => this.disconnect(),
       notice: (title, message) => this.onNotice(title, message),
     });
+    const client = this; // for the host's getter
     this.events = {
       store,
       media: this.media,
@@ -309,6 +310,7 @@ export class VoiceClient {
       holdKnownChange: (change) => void this.knownChanges?.push(change),
       refreshKnown: () => void this.listMembers().catch(() => undefined),
       startMedia: (channelId) => this.startMedia(channelId),
+      get joining(): boolean { return client.joins > 0; },
     };
   }
 
@@ -349,12 +351,25 @@ export class VoiceClient {
     saveResume(point);
   }
 
+  /**
+   * The voice channel another of this person's devices is in, or null. The
+   * member list shows a person once, in the channel of their device in voice;
+   * before this device joins, that can only be another device's.
+   */
+  private voiceOnOtherDevice(): string | null {
+    const { me, members, channelId } = this.state;
+    const theirs = members.find((member) => member.id === me?.id)?.channelId;
+    return theirs && theirs !== channelId ? theirs : null;
+  }
+
   private forgetResume(): void {
     this.remembered = "";
     saveResume(null);
   }
 
   private startupTried = false;
+  /** channel.join requests of this device in flight (EventHost.joining). */
+  private joins = 0;
 
   /**
    * Once per launch: connects back to the server, and rejoins the voice
@@ -381,6 +396,9 @@ export class VoiceClient {
     const { channelId, channelName } = target;
     if (!channelId || (this.state.phase as VoiceState["phase"]) !== "connected" || this.state.service !== "running") return;
     if (!this.state.channels.some((channel) => channel.id === channelId)) return;
+    // Opening the app never takes voice from another device: the voice bar
+    // offers "Take voice back" instead.
+    if (this.state.voiceElsewhere) return;
     await this.join(channelId).catch((failure) => {
       const name = channelName ?? "your voice channel";
       if (failure instanceof VoiceError && failure.code === "full") this.onNotice("Not back in voice", `${name} is full, so you weren't put back in voice.`);
@@ -543,7 +561,9 @@ export class VoiceClient {
     this.retries.stop();
     this.rejoin = null;
     this.restarting = null;
-    this.set({ phase: "connected", reconnect: null });
+    // Registering replaced any stale connection of this device, so a channel
+    // the member list still shows is another device's (see voiceOnOtherDevice).
+    this.set({ phase: "connected", reconnect: null, voiceElsewhere: this.voiceOnOtherDevice() });
     this.stats.start();
     this.text.start();
     this.stopPrefs?.();
@@ -683,7 +703,8 @@ export class VoiceClient {
       else this.end(refusal(failure));
       return;
     }
-    if (rejoin && this.state.service === "running") {
+    // Another device joined voice while this one was away: it keeps it.
+    if (rejoin && this.state.service === "running" && !this.state.voiceElsewhere) {
       this.join(rejoin.id).catch((failure) => {
         // Filled up while this person was away: say so, rather than leave them wondering.
         if (failure instanceof VoiceError && failure.code === "full") {
@@ -779,7 +800,12 @@ export class VoiceClient {
     if (!this.connection.native) throw new VoiceError("unsupported", "Native voice is unavailable.");
     // Taken before asking: the server's presence update, which comes first, moves it.
     const was = this.state.channelId;
-    await this.connection.request("channel.join", { channelId });
+    this.joins += 1;
+    try {
+      await this.connection.request("channel.join", { channelId });
+    } finally {
+      this.joins -= 1;
+    }
     if (was && was !== channelId) playSound("channel_switched");
     await this.startMedia(channelId);
   }

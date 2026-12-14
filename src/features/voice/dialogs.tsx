@@ -2,7 +2,7 @@
 // settings and one person's volume.
 
 import { useState } from "preact/hooks";
-import { Dialog, errorMessage, Icon, Switch } from "../../components/ui";
+import { Dialog, errorMessage, Icon, Range, Switch } from "../../components/ui";
 import { loadVoicePrefs, saveVoicePrefs } from "../../services/voice/bookmarks";
 import { SHARE_FRAME_RATES, SHARE_HEIGHTS } from "../../services/voice/captureWire";
 import { CATEGORY_ICON_LABELS, categoryIcon, categoryOf } from "../../services/voice/channelList";
@@ -223,7 +223,7 @@ export function ChannelDialog({ voice, state, channel, category, kind: initialKi
               <>
                 <div class="field">
                   <label for="voice-channel-quality">Voice quality: {form.kbps} kbps</label>
-                  <input id="voice-channel-quality" type="range" min={16} max={128} step={8} value={form.kbps} onInput={(event) => setForm({ ...form, kbps: Number(event.currentTarget.value) })} />
+                  <Range id="voice-channel-quality" min={16} max={128} step={8} value={form.kbps} onInput={(event) => setForm({ ...form, kbps: Number(event.currentTarget.value) })} />
                   <small>Opus. 64 kbps suits speech; higher uses more bandwidth for everyone in the channel. Applies straight away to the people inside.</small>
                 </div>
                 {channel && hasFeature(state, "channel.limit") && (
@@ -260,7 +260,7 @@ export function VolumeDialog({ member, onClose }: { member: Member; onClose: () 
       <div class="voice-form">
         <div class="field">
           <label for="voice-user-volume">{member.username}'s volume: {Math.round(volume * 100)}%</label>
-          <input id="voice-user-volume" type="range" min={0} max={1} step={0.05} value={volume} onInput={(event) => change(Number(event.currentTarget.value))} />
+          <Range id="voice-user-volume" min={0} max={1} step={0.05} value={volume} onInput={(event) => change(Number(event.currentTarget.value))} />
           <small class="voice-form__hint">Only changes how loud they are for you.</small>
         </div>
       </div>

@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { nameColour } from "../../services/voice/permissions";
 import { DELETED_TEXT } from "../../components/confirm";
 import { clockTime, dayLabel, relativeTimeInline, sameDay } from "../../components/time";
+import { scrollPlaces, topOnScreen } from "../../components/scrollPlace";
 import { toastError } from "../../components/toast";
 import { Avatar, EmptyState, Icon, Spinner } from "../../components/ui";
 import type { VoiceClient, VoiceState } from "../../services/voice/client";
@@ -90,6 +91,31 @@ export function ChannelMessages({ voice, state, channelId, name, editing, reacti
     place.current = topOnScreen(scroller.current);
   }
 
+  // Opening this channel's chat again (it unmounts while direct messages are
+  // on screen): back where the reader left it, at the newest message or on
+  // the one they were reading. The anchor it had already followed then is
+  // not followed again; one asked for while away (a jump) still is.
+  // (ChannelPane is keyed by channel, so this runs once per channel shown.)
+  const restored = useRef(false);
+  if (!restored.current) {
+    restored.current = true;
+    const saved = scrollPlaces.get(`voice:${channelId}`);
+    if (saved) {
+      handledAnchor.current = saved.seq ?? 0;
+      pinned.current = saved.pinned;
+      place.current = !saved.pinned && saved.id !== null ? { id: saved.id, top: saved.top } : null;
+    }
+  }
+  // Unmount hooks run while the list is still on the page, so it can be measured.
+  useLayoutEffect(() => {
+    const list = scroller.current;
+    return () => {
+      if (!list) return;
+      const top = pinned.current ? null : topOnScreen(list);
+      scrollPlaces.set(`voice:${channelId}`, { pinned: pinned.current, id: top?.id ?? null, top: top?.top ?? 0, seq: handledAnchor.current });
+    };
+  }, []);
+
   const atBottom = (list: HTMLElement) => list.scrollHeight - list.scrollTop - list.clientHeight < BOTTOM_PX;
 
   /** At the bottom of the present with the window focused: what's here has been read. */
@@ -135,6 +161,11 @@ export function ChannelMessages({ voice, state, channelId, name, editing, reacti
     } else if (place.current) {
       const kept = list.querySelector<HTMLElement>(`[data-message="${place.current.id}"]`);
       if (kept) list.scrollTop += kept.getBoundingClientRect().top - list.getBoundingClientRect().top - place.current.top;
+      // A place kept from before switching away, no longer in the loaded window: the newest instead.
+      else if (list.scrollTop === 0 && !text.hasAfter) {
+        list.scrollTop = list.scrollHeight;
+        pinned.current = true;
+      }
     }
     place.current = null;
     markIfRead();
@@ -261,17 +292,6 @@ export function ChannelMessages({ voice, state, channelId, name, editing, reacti
       )}
     </div>
   );
-}
-
-/** The first message whose bottom is on screen, and how far its top is from the list's. */
-function topOnScreen(list: HTMLElement | null): { id: number; top: number } | null {
-  if (!list) return null;
-  const box = list.getBoundingClientRect();
-  for (const line of list.querySelectorAll<HTMLElement>("[data-message]")) {
-    const rect = line.getBoundingClientRect();
-    if (rect.bottom > box.top) return { id: Number(line.dataset.message), top: rect.top - box.top };
-  }
-  return null;
 }
 
 /** "3 messages · last 5 minutes ago" for a thread chip. */

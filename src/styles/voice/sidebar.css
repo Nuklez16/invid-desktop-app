@@ -502,6 +502,31 @@
   opacity: 0.55;
 }
 
+/* Your own row while voice is on another of your devices: listed in the
+   channel, but this device isn't in it. Greyed, with a small chip saying so. */
+.vmember.is-elsewhere .vmember__name,
+.vmember.is-elsewhere .avatar {
+  opacity: 0.45;
+}
+
+.vmember.is-elsewhere .vmember__name {
+  font-style: italic;
+}
+
+.vmember__device {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px 1px 4px;
+  border: 1px solid var(--ui-border);
+  border-radius: 999px;
+  color: var(--ui-text-3);
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
 /* A voice channel a held person is over */
 .channel {
   border-radius: var(--ui-radius-control);

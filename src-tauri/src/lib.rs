@@ -53,6 +53,30 @@ fn show_window(app: AppHandle) {
     show_main_window(&app);
 }
 
+/// Windows 11 draws a frameless window's 1px border itself, in the user's
+/// accent colour when "Show accent colour on title bars and window borders" is
+/// on. The app's own control border (#2E2E31, --ui-control-border) instead.
+/// Windows 10 has no such attribute, and the call changes nothing there.
+#[cfg(windows)]
+fn own_window_border(window: &tauri::WebviewWindow) {
+    use windows::Win32::Foundation::{COLORREF, HWND};
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR};
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    // COLORREF is 0x00BBGGRR.
+    let colour = COLORREF(0x0031_2E2E);
+    // SAFETY: a live window handle, and a COLORREF the size given.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            HWND(hwnd.0),
+            DWMWA_BORDER_COLOR,
+            std::ptr::from_ref(&colour).cast(),
+            std::mem::size_of::<COLORREF>() as u32,
+        );
+    }
+}
+
 /// Opens the tray menu beside the pointer, as Windows places its own: above
 /// and to the right, flipped to stay inside the screen's work area.
 fn show_tray_menu(app: &AppHandle, cursor: PhysicalPosition<f64>) {
@@ -341,6 +365,12 @@ pub fn run() {
                     })
             };
             tray.build(app)?;
+            #[cfg(windows)]
+            for label in ["main", TRAY_MENU] {
+                if let Some(window) = app.get_webview_window(label) {
+                    own_window_border(&window);
+                }
+            }
             // The window is created hidden. A launch at sign-in stays in the
             // tray; every other launch shows it.
             if !std::env::args().any(|arg| arg == HIDDEN_ARG) {
