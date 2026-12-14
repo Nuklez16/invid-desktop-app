@@ -38,8 +38,8 @@ fn read(path: &Path) -> io::Result<Vec<u8>> {
 /// Never unlink the lock file. A second process must lock the same inode,
 /// even across an unclean shutdown.
 pub struct NativeProfile {
-    imported: Option<Profile>,
-    servers: std::sync::Arc<crate::Servers>,
+    pub(crate) imported: Option<Profile>,
+    pub(crate) servers: std::sync::Arc<crate::Servers>,
     _lock: File,
 }
 

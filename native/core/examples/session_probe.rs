@@ -1,7 +1,10 @@
 //! Integration fixture for the sibling server repository. All credentials
 //! come from a disposable issuer over stdin. Never print a ticket or pass.
-use invid_core::{Servers, session::Error};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use invid_core::{Servers, migration::NativeProfile, session::Error};
+use invid_engine::{handoff, identity};
 use serde::Deserialize;
+use serde_json::json;
 use std::io::{self, Read};
 use zeroize::Zeroizing;
 
@@ -13,6 +16,7 @@ struct Fixture {
     pass: String,
     password: Option<String>,
     account: u64,
+    protected: Option<Vec<String>>,
 }
 
 async fn run(mut fixture: Fixture) -> Result<(), Error> {
@@ -21,6 +25,59 @@ async fn run(mut fixture: Fixture) -> Result<(), Error> {
     let saved=serde_json::to_vec(&serde_json::json!([{
         "host":"127.0.0.1","name":"Test","port":fixture.port,"serverId":fixture.server,"pin":fixture.pin
     }])).unwrap();
+    if let Some(more) = fixture.protected {
+        let root = tempfile::tempdir().unwrap();
+        let handoff_path = root.path().join(handoff::FILE);
+        let id = B64.encode([7; 16]);
+        let keys =
+            identity::handle(json!({"op":"create","device":id})).map_err(|_| Error::Credential)?;
+        let mut input = b"invid-e2ee-device-v1\n".to_vec();
+        serde_json::to_writer(
+            &mut input,
+            &(
+                1,
+                7,
+                &id,
+                &keys["x25519"],
+                &keys["mlkem"],
+                &keys["ed25519"],
+                1000,
+            ),
+        )
+        .unwrap();
+        let sig=identity::handle(json!({"op":"sign","device":id,"credential":keys["credential"],"data":B64.encode(input)})).map_err(|_|Error::Credential)?;
+        let device = json!({"credential":keys["credential"],"bundle":{"v":1,"userId":7,"deviceId":id,"x25519":keys["x25519"],
+            "mlkem":keys["mlkem"],"ed25519":keys["ed25519"],"createdAt":1000,"sig":sig}});
+        let mut bytes=Zeroizing::new(serde_json::to_vec(&json!({"schema":1,"source":"1.0.0","preferences":{"invid.voice.servers":String::from_utf8(saved).unwrap()},
+            "records":[{"store":"devices","slot":format!("127.0.0.1:{}\0{}",fixture.port,7),"data":B64.encode(device.to_string())}],"packs":[]})).unwrap());
+        let sealed = handoff::seal(&mut bytes).map_err(|_| Error::Credential)?;
+        std::fs::write(&handoff_path, sealed.as_slice()).unwrap();
+        for token in std::iter::once(pass).chain(more.into_iter().map(Zeroizing::new)) {
+            let profile = NativeProfile::open(root.path()).map_err(|_| Error::Credential)?;
+            if handoff_path.exists() {
+                std::fs::remove_file(&handoff_path).unwrap();
+            }
+            let peer = profile
+                .connect_imported(
+                    0,
+                    fixture.account,
+                    password.as_ref().map(|p| p.as_str()),
+                    |audience| {
+                        std::future::ready(if audience == fixture.server {
+                            Ok(token)
+                        } else {
+                            Err(Error::Identity)
+                        })
+                    },
+                )
+                .await?;
+            peer.transport
+                .connection
+                .close(0u32.into(), b"test complete");
+            peer.transport.connection.closed().await;
+        }
+        return Ok(());
+    }
     let servers = Servers::read(&saved, None).map_err(|_| Error::Invalid)?;
     let verified = servers.verify(0).await.map_err(Error::Discovery)?;
     let pending = verified

@@ -24,6 +24,8 @@ pub enum Error {
     SlowDown,
     Unavailable,
     Identity,
+    Credential,
+    Registration,
     Transport,
 }
 
@@ -68,6 +70,7 @@ pub struct Pending {
 pub struct Connected {
     pub transport: Transport,
     pub hello: serde_json::Value,
+    pub initial_events: Vec<serde_json::Value>,
     pub token: Zeroizing<String>,
 }
 
@@ -177,6 +180,7 @@ impl Pending {
             Ok(Connected {
                 transport,
                 hello,
+                initial_events: Vec::new(),
                 token: self.token,
             })
         })
