@@ -84,3 +84,23 @@ scripts/test-voice-preview.sh -g 'voice-community.spec.ts' --repeat-each=3
 Correlate the last four device closures with server detach times, client state and Playwright action timing before teardown. Require a clean repeated test and complete run before promotion. The test script now supervises the unlocked test keyring and reports loss instead of silently waiting on a replacement daemon. It needs Bash 5.1 or later and gdbus.
 
 The last complete run passed encrypted history pagination, archive decryption after server upgrade, explicit comparison of changed security codes, history access with the optional history device and device removal. The test microphones now use distinct tones on a 750 ms cycle to avoid sampling only silence on the one-second statistics tick. These synthetic checks cannot establish hardware voice latency. The browser preview and all changes after 7fc78a8 are confined to tests, scripts and documentation.
+
+### Installed Linux desktop upgrades
+
+On 15 December 2026 (Melbourne) the signed [Linux build at d2627f7](https://github.com/Nuklez16/invid-desktop-app/actions/runs/49361648133) passed the following isolated x64 checks. All guests used the Debian host kernel. The Ubuntu and Fedora environments were disposable systemd-nspawn filesystems. Each app ran unprivileged on Xvfb.
+
+| Check from released 0.7.0 to 1.0.0 | Debian 13 | Ubuntu 24.04.5 | Fedora 44 |
+|---|---|---|---|
+| Modified AppImage rejected, original binary unchanged | Passed | Passed | Passed |
+| Retry, signed AppImage installed byte for byte and restarted on stable-v1.json | Passed | Passed | Passed |
+| Package manager upgrade and rendering smoke test on both versions | Untested | Passed with dpkg | Passed with RPM |
+
+Build the verifier from a reviewed checkout with `cd native && cargo build --locked --release -p invid-update`. Place the binary at `native/target/release/invid-update` in the guest checkout. Keep both AppImages and the candidate's adjacent .sig outside /tmp. The candidate SHA-256 was `2e2ff22c9bcd70313b16909b1ece89ed0004674375f586c69cf571e272d9d769`. In a clean disposable guest with no production network access run as root from the checkout.
+
+```sh
+scripts/test-installed-appimage.sh /bridge/old.AppImage /bridge/new.AppImage
+```
+
+Install the regular application dependencies, util-linux, iproute2, diffutils, OpenSSL, Python 3, Xvfb, xauth, xdotool and dbus-run-session. The script needs private mount, PID and network namespaces and a writable tmpfs. It pins the released binary hash, serves a local HTTPS fixture, changes name resolution only inside the mount namespace and sets SSL_CERT_FILE only for the disposable app session. The installed updater receives a package with one changed byte before the test clicks Retry. No signing keys or live updates are involved. The legacy WebView profile starts empty. The test uses extract-and-run, without FUSE.
+
+For package manager checks, verify the legacy release checksum and use `native/target/release/invid-update deb 1.0.0 PATH` or the equivalent `rpm` command with the adjacent signature. Install the legacy package with dependencies. Run `scripts/smoke-linux.sh /usr/bin/invid-desktop-app` as an unprivileged user, install the candidate over it with `dpkg -i` or `rpm -U`, check the installed version and rerun the smoke test with the same home. These runs used DejaVu Sans and software rendering. Ubuntu had no accessibility bus. Real desktop sessions, KDE Wayland, screen readers, populated credential stores, hardware acceleration and interrupted installation require separate tests.
