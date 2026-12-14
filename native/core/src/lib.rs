@@ -5,13 +5,48 @@ pub mod reconnect;
 use serde::Deserialize;
 use std::num::NonZeroU16;
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum IdentityError {
+    ChangedCertificate,
+    ChangedServer,
+    ClaimedElsewhere,
+}
+
+// Omitted fields represent a legacy bookmark. Explicit nulls and malformed
+// values require investigation instead of silently dropping trust material.
+fn read_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+fn read_pin<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<[u8; 32]>, D::Error> {
+    use serde::de::Error;
+    let s = String::deserialize(d)?;
+    let mut pin = [0; 32];
+    let mut digits = s.bytes().filter(|c| *c != b':');
+    for byte in &mut pin {
+        let mut digit = || {
+            digits
+                .next()
+                .and_then(|c| char::from(c).to_digit(16))
+                .ok_or_else(|| D::Error::custom("invalid SHA-256 pin"))
+        };
+        *byte = (digit()? * 16 + digit()?) as u8;
+    }
+    if digits.next().is_some() {
+        return Err(D::Error::custom("invalid SHA-256 pin"));
+    }
+    Ok(Some(pin))
+}
+
 #[derive(Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Bookmark {
     pub host: String,
     pub port: NonZeroU16,
     pub name: String,
-    pub pin: Option<String>,
+    #[serde(default, deserialize_with = "read_pin")]
+    pub pin: Option<[u8; 32]>,
+    #[serde(default, deserialize_with = "read_id")]
     pub server_id: Option<String>,
     #[serde(default)]
     pub startup: bool,
@@ -68,7 +103,6 @@ impl Servers {
                     .host
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || b".-:".contains(&c))
-                || b.pin.as_ref().is_some_and(|s| s.trim().is_empty())
                 || b.server_id.as_ref().is_some_and(|s| s.trim().is_empty())
             {
                 return Err(ImportError::InvalidRecord);
@@ -81,6 +115,36 @@ impl Servers {
             }
         }
         Ok(Self { saved, resume })
+    }
+
+    /// Additional identity checks after a successful, policy-compliant TLS
+    /// handshake and before requesting a website voice pass. The handshake
+    /// must separately verify public trust or explicit self-signed consent.
+    pub fn verify_identity(
+        &self,
+        destination: &Bookmark,
+        peer_pin: &[u8; 32],
+        claimed: &str,
+    ) -> Result<(), IdentityError> {
+        if claimed.trim().is_empty() {
+            return Err(IdentityError::ChangedServer);
+        }
+        let same = |b: &Bookmark| {
+            b.port == destination.port && b.host.eq_ignore_ascii_case(&destination.host)
+        };
+        for b in self.saved.iter().chain(std::iter::once(destination)) {
+            if same(b) {
+                if b.pin.as_ref().is_some_and(|pin| pin != peer_pin) {
+                    return Err(IdentityError::ChangedCertificate);
+                }
+                if b.server_id.as_deref().is_some_and(|id| id != claimed) {
+                    return Err(IdentityError::ChangedServer);
+                }
+            } else if b.server_id.as_deref() == Some(claimed) {
+                return Err(IdentityError::ClaimedElsewhere);
+            }
+        }
+        Ok(())
     }
 
     pub fn bookmarks(&self) -> &[Bookmark] {
@@ -114,7 +178,7 @@ impl Servers {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const SAVED:&[u8]=br#"[{"host":"home","port":9987,"name":"Home","startup":true},{"host":"work","port":9000,"name":"Work","pin":"original","serverId":"srv"}]"#;
+    const SAVED:&[u8]=br#"[{"host":"home","port":9987,"name":"Home","startup":true},{"host":"work","port":9000,"name":"Work","pin":"AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB","serverId":"srv"}]"#;
     #[test]
     fn resume_uses_saved_trust() {
         let servers = Servers::read(
@@ -123,10 +187,38 @@ mod tests {
         )
         .unwrap();
         let t = servers.startup().unwrap();
-        assert_eq!(t.server.pin.as_deref(), Some("original"));
+        assert_eq!(t.server.pin, Some([0xab; 32]));
         assert_eq!(t.server.server_id.as_deref(), Some("srv"));
         assert_eq!(t.channel_id, Some("c"));
     }
+    #[test]
+    fn cannot_hide_pins_or_claim_another_bookmark() {
+        let servers = Servers::read(SAVED, None).unwrap();
+        let mut destination: Bookmark =
+            serde_json::from_str(r#"{"host":"WORK","port":9000,"name":"Direct"}"#).unwrap();
+        assert_eq!(
+            servers.verify_identity(&destination, &[0xab; 32], "srv"),
+            Ok(())
+        );
+        assert_eq!(
+            servers.verify_identity(&destination, &[0xcd; 32], "srv"),
+            Err(IdentityError::ChangedCertificate)
+        );
+        assert_eq!(
+            servers.verify_identity(&destination, &[0xab; 32], "other"),
+            Err(IdentityError::ChangedServer)
+        );
+        destination.host = "other".into();
+        assert_eq!(
+            servers.verify_identity(&destination, &[0xab; 32], "srv"),
+            Err(IdentityError::ClaimedElsewhere)
+        );
+        for pin in ["null", r#""no""#, r#""ab:cd""#] {
+            let data = format!(r#"[{{"host":"a","port":1,"name":"A","pin":{pin}}}]"#);
+            assert!(Servers::read(data.as_bytes(), None).is_err());
+        }
+    }
+
     #[test]
     fn removed_destination_cannot_supply_channel() {
         let servers = Servers::read(
