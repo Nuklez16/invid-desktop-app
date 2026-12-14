@@ -1,5 +1,6 @@
 //! Desktop session policy independent of the UI, transport and timer executor.
 #![forbid(unsafe_code)]
+pub mod migration;
 pub mod reconnect;
 
 use serde::Deserialize;
