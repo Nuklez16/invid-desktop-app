@@ -3,6 +3,7 @@
 pub mod discovery;
 pub mod migration;
 pub mod reconnect;
+pub mod session;
 #[path = "../../../src-tauri/src/voice_tls.rs"]
 mod voice_tls;
 

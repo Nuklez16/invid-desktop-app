@@ -1,7 +1,7 @@
 //! Direct Protocol 2 discovery. No website credentials, cookies, proxy,
 //! redirects or loopback tunnel are involved.
 use crate::{IdentityError, Servers, voice_tls::Target};
-use http_body_util::{BodyExt, Empty, Limited};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, StatusCode, body::Bytes, client::conn::http1};
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
@@ -51,63 +51,38 @@ impl Drop for Cancel {
     }
 }
 
+/// The only way to construct a verified destination is a fresh discovery.
+pub struct Verified<'a> {
+    pub(crate) bookmark: &'a crate::Bookmark,
+    pub(crate) fingerprint: [u8; 32],
+    pub(crate) id: String,
+    pub status: Status,
+}
+
+impl Verified<'_> {
+    pub fn server_id(&self) -> &str {
+        &self.id
+    }
+}
+
 impl Servers {
     /// Check a saved server under a single deadline covering DNS through body.
     pub async fn discover(&self, index: usize) -> Result<Status, Failure> {
+        Ok(self.verify(index).await?.status)
+    }
+
+    pub async fn verify(&self, index: usize) -> Result<Verified<'_>, Failure> {
         timeout(Duration::from_secs(10), self.fetch_info(index))
             .await
             .map_err(|_| Failure::Timeout)?
     }
 
-    async fn fetch_info(&self, index: usize) -> Result<Status, Failure> {
+    async fn fetch_info(&self, index: usize) -> Result<Verified<'_>, Failure> {
         let bookmark = self.saved.get(index).ok_or(Failure::InvalidBookmark)?;
-        let target = Target::new(&bookmark.host, bookmark.port.get(), bookmark.pin)
-            .map_err(|_| Failure::InvalidBookmark)?;
-        let connected = target.connect().await;
-        let seen = target
-            .checker
-            .seen
-            .lock()
-            .map_err(|_| Failure::Transport)?
-            .ok_or(Failure::Transport)?;
-        if let Some(pin) = bookmark.pin {
-            if pin != seen.fingerprint {
-                return Err(Failure::Identity(IdentityError::ChangedCertificate));
-            }
-        } else if !seen.trusted {
-            return Err(Failure::Untrusted(seen.fingerprint));
-        }
-        let tls = connected.map_err(|_| Failure::Transport)?;
-        let authority = if let Ok(address) = bookmark.host.parse::<Ipv6Addr>() {
-            format!("[{address}]:{}", bookmark.port)
-        } else {
-            format!("{}:{}", bookmark.host, bookmark.port)
-        };
-        let request = Request::get("/api/info")
-            .header("Host", authority)
-            .header("Accept", "application/json")
-            .header("Connection", "close")
-            .body(Empty::<Bytes>::new())
-            .map_err(|_| Failure::InvalidBookmark)?;
-        let (mut send, connection) = http1::Builder::new()
-            .max_headers(64)
-            .max_buf_size(16384)
-            .handshake(TokioIo::new(tls))
-            .await
-            .map_err(|_| Failure::Transport)?;
-        let _cancel = Cancel(tokio::spawn(connection).abort_handle());
-        let response = send
-            .send_request(request)
-            .await
-            .map_err(|_| Failure::Transport)?;
-        if response.status() != StatusCode::OK {
+        let (status, body, fingerprint, _) = exchange(bookmark, bookmark.pin, None).await?;
+        if status != StatusCode::OK {
             return Err(Failure::InvalidResponse);
         }
-        let body = Limited::new(response.into_body(), MAX_RESPONSE)
-            .collect()
-            .await
-            .map_err(|_| Failure::InvalidResponse)?
-            .to_bytes();
         let info: Info = serde_json::from_slice(&body).map_err(|_| Failure::InvalidResponse)?;
         if info.protocol != 2 {
             return Err(Failure::Protocol);
@@ -119,12 +94,17 @@ impl Servers {
         {
             return Err(Failure::InvalidResponse);
         }
-        self.verify_identity(bookmark, &seen.fingerprint, &info.server_id)
+        self.verify_identity(bookmark, &fingerprint, &info.server_id)
             .map_err(Failure::Identity)?;
-        Ok(Status {
-            password_required: info.password_required,
-            online: info.online,
-            max_users: info.max_users,
+        Ok(Verified {
+            bookmark,
+            fingerprint,
+            id: info.server_id,
+            status: Status {
+                password_required: info.password_required,
+                online: info.online,
+                max_users: info.max_users,
+            },
         })
     }
 }
@@ -155,4 +135,69 @@ impl Discovery {
             job.await.map_err(|_| Failure::Transport)?
         }
     }
+}
+
+pub(crate) async fn exchange(
+    bookmark: &crate::Bookmark,
+    pin: Option<[u8; 32]>,
+    payload: Option<Bytes>,
+) -> Result<(StatusCode, Bytes, [u8; 32], std::net::SocketAddr), Failure> {
+    let target = Target::new(&bookmark.host, bookmark.port.get(), pin)
+        .map_err(|_| Failure::InvalidBookmark)?;
+    let connected = target.connect().await;
+    let seen = target
+        .checker
+        .seen
+        .lock()
+        .map_err(|_| Failure::Transport)?
+        .ok_or(Failure::Transport)?;
+    if let Some(pin) = pin {
+        if pin != seen.fingerprint {
+            return Err(Failure::Identity(IdentityError::ChangedCertificate));
+        }
+    } else if !seen.trusted {
+        return Err(Failure::Untrusted(seen.fingerprint));
+    }
+    let tls = connected.map_err(|_| Failure::Transport)?;
+    let authority = if let Ok(address) = bookmark.host.parse::<Ipv6Addr>() {
+        format!("[{address}]:{}", bookmark.port)
+    } else {
+        format!("{}:{}", bookmark.host, bookmark.port)
+    };
+    let addr = tls
+        .get_ref()
+        .0
+        .peer_addr()
+        .map_err(|_| Failure::Transport)?;
+    let (builder, data) = match payload {
+        Some(data) => (
+            Request::post("/api/session").header("Content-Type", "application/json"),
+            data,
+        ),
+        None => (Request::get("/api/info"), Bytes::new()),
+    };
+    let request = builder
+        .header("Host", authority)
+        .header("Accept", "application/json")
+        .header("Connection", "close")
+        .body(Full::new(data))
+        .map_err(|_| Failure::InvalidBookmark)?;
+    let (mut send, connection) = http1::Builder::new()
+        .max_headers(64)
+        .max_buf_size(16384)
+        .handshake(TokioIo::new(tls))
+        .await
+        .map_err(|_| Failure::Transport)?;
+    let _cancel = Cancel(tokio::spawn(connection).abort_handle());
+    let response = send
+        .send_request(request)
+        .await
+        .map_err(|_| Failure::Transport)?;
+    let status = response.status();
+    let body = Limited::new(response.into_body(), MAX_RESPONSE)
+        .collect()
+        .await
+        .map_err(|_| Failure::InvalidResponse)?
+        .to_bytes();
+    Ok((status, body, seen.fingerprint, addr))
 }

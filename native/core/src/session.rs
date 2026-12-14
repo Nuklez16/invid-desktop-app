@@ -1,0 +1,186 @@
+//! Direct Protocol 2 session establishment. No proxy, webview or local listener.
+use crate::{
+    discovery::{Failure, Verified, exchange},
+    voice_tls::Target,
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use hyper::{StatusCode, body::Bytes};
+use invid_engine::transport::Transport;
+use serde::{Deserialize, Serialize};
+use std::{net::SocketAddr, time::Duration};
+use tokio::time::timeout;
+use zeroize::Zeroizing;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    Discovery(Failure),
+    Invalid,
+    Timeout,
+    PasswordRequired,
+    WrongPassword,
+    BadPass,
+    Banned,
+    Full,
+    SlowDown,
+    Unavailable,
+    Identity,
+    Transport,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Login<'a> {
+    protocol: u8,
+    pass: &'a str,
+    password: Option<&'a str>,
+    device_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Grant {
+    ok: bool,
+    protocol: u8,
+    token: String,
+    ticket: String,
+    port: u16,
+    sender: u64,
+    expires_at: u64,
+}
+
+#[derive(Deserialize)]
+struct Refusal {
+    error: String,
+}
+
+/// A single-use grant. Dropping this before open discards the ticket.
+pub struct Pending {
+    host: String,
+    address: SocketAddr,
+    fingerprint: [u8; 32],
+    ticket: Zeroizing<String>,
+    token: Zeroizing<String>,
+    id: String,
+    account: u64,
+}
+
+/// Both streams are open. Device proof is still required before joining a channel.
+pub struct Connected {
+    pub transport: Transport,
+    pub hello: serde_json::Value,
+    pub token: Zeroizing<String>,
+}
+
+impl Verified<'_> {
+    /// Request a website pass for server_id() only after discovery. Consume this
+    /// destination once and pin both subsequent handshakes to the same leaf.
+    pub async fn login(
+        self,
+        account: u64,
+        device: [u8; 16],
+        pass: &str,
+        password: Option<&str>,
+    ) -> Result<Pending, Error> {
+        if !(1..=9_007_199_254_740_991).contains(&account)
+            || pass.is_empty()
+            || pass.len() > 4096
+            || password.is_some_and(|s| s.len() > 65536)
+        {
+            return Err(Error::Invalid);
+        }
+        let body = Zeroizing::new(
+            serde_json::to_vec(&Login {
+                protocol: 2,
+                pass,
+                password,
+                device_id: B64.encode(device),
+            })
+            .map_err(|_| Error::Invalid)?,
+        );
+        if body.len() > 65536 {
+            return Err(Error::Invalid);
+        }
+        let (status, body, _, address) = timeout(
+            Duration::from_secs(10),
+            exchange(
+                self.bookmark,
+                Some(self.fingerprint),
+                Some(Bytes::from_owner(body)),
+            ),
+        )
+        .await
+        .map_err(|_| Error::Timeout)?
+        .map_err(Error::Discovery)?;
+        if status != StatusCode::OK {
+            let refusal: Refusal = serde_json::from_slice(&body).map_err(|_| Error::Invalid)?;
+            return Err(match refusal.error.as_str() {
+                "password_required" => Error::PasswordRequired,
+                "wrong_password" => Error::WrongPassword,
+                "bad_pass" => Error::BadPass,
+                "banned" => Error::Banned,
+                "full" => Error::Full,
+                "slow_down" => Error::SlowDown,
+                "unavailable" => Error::Unavailable,
+                _ => Error::Invalid,
+            });
+        }
+        let grant: Grant = serde_json::from_slice(&body).map_err(|_| Error::Invalid)?;
+        let ticket = Zeroizing::new(grant.ticket);
+        let token = Zeroizing::new(grant.token);
+        if !grant.ok
+            || grant.protocol != 2
+            || grant.port != self.bookmark.port.get()
+            || !(1..(1 << 48)).contains(&grant.sender)
+            || grant.expires_at == 0
+            || ticket.len() != 64
+            || !ticket.bytes().all(|c| c.is_ascii_hexdigit())
+            || !B64.decode(token.as_bytes()).is_ok_and(|v| v.len() == 32)
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(Pending {
+            host: self.bookmark.host.clone(),
+            address,
+            fingerprint: self.fingerprint,
+            ticket,
+            token,
+            id: self.id,
+            account,
+        })
+    }
+}
+
+impl Pending {
+    pub async fn open(self) -> Result<Connected, Error> {
+        timeout(Duration::from_secs(12), async move {
+            let target = Target::new(&self.host, self.address.port(), Some(self.fingerprint))
+                .map_err(|_| Error::Invalid)?;
+            let mut transport =
+                Transport::open(self.address, &self.host, target.checker, self.ticket)
+                    .await
+                    .map_err(|_| Error::Transport)?;
+            let bytes = Transport::read(&mut transport.recv)
+                .await
+                .map_err(|_| Error::Transport)?;
+            let hello: serde_json::Value =
+                serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+            if hello["event"] != "hello"
+                || hello["protocol"] != 2
+                || hello["server"]["id"] != self.id
+                || hello["me"]["id"] != self.account
+                || !hello["challenge"]
+                    .as_str()
+                    .is_some_and(|s| B64.decode(s).is_ok_and(|v| v.len() == 32))
+            {
+                return Err(Error::Identity);
+            }
+            Ok(Connected {
+                transport,
+                hello,
+                token: self.token,
+            })
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+}
