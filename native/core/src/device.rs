@@ -89,7 +89,8 @@ impl Device {
 
 impl NativeProfile {
     fn device(&self, index: usize, user: u64) -> Result<Device, Error> {
-        let bookmark = self.servers.bookmarks().get(index).ok_or(Error::Invalid)?;
+        let servers = self.servers();
+        let bookmark = servers.bookmarks().get(index).ok_or(Error::Invalid)?;
         let address = format!("{}:{}", bookmark.host.to_ascii_lowercase(), bookmark.port);
         let slot = format!("{address}\0{user}");
         let records = &self.imported.as_ref().ok_or(Error::Credential)?.records;
@@ -129,7 +130,8 @@ impl NativeProfile {
         })
         .await
         .map_err(|_| Error::Credential)??;
-        let destination = self.servers.verify(index).await.map_err(Error::Discovery)?;
+        let servers = self.servers();
+        let destination = servers.verify(index).await.map_err(Error::Discovery)?;
         let pass = tokio::time::timeout(
             Duration::from_secs(65),
             issue(destination.server_id().to_owned()),

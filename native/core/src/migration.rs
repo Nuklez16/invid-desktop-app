@@ -12,6 +12,8 @@ const FRESH: &str = "native-first-run-v1.sealed";
 const FRESH_DOMAIN: &[u8] = b"au.invid.desktop:native-first-run:v1";
 const EMPTY: &[u8] = br#"{"schema":1,"state":"unconfigured"}"#;
 const NATIVE: &str = "native-profile-v1.sealed";
+const SERVERS: &str = "native-servers-v1.sealed";
+const SERVERS_DOMAIN: &[u8] = b"au.invid.desktop:native-servers:v1";
 const LIMIT: u64 = handoff::MAX as u64 + 65536;
 
 pub(crate) fn read(path: &Path) -> io::Result<Vec<u8>> {
@@ -41,7 +43,7 @@ pub struct NativeProfile {
     pub(crate) root: std::path::PathBuf,
     pub(crate) account: tokio::sync::Mutex<crate::account::State>,
     pub(crate) imported: Option<Profile>,
-    pub(crate) servers: std::sync::Arc<crate::Servers>,
+    servers: std::sync::RwLock<std::sync::Arc<crate::Servers>>,
     _lock: File,
 }
 
@@ -59,18 +61,18 @@ impl NativeProfile {
                 root: app_data.to_owned(),
                 account: Default::default(),
                 imported: None,
-                servers: crate::Servers::read(b"[]", None)
-                    .map_err(|_| ErrorKind::InvalidData)?
-                    .into(),
+                servers: std::sync::Arc::new(current(app_data, None, b"[]")?).into(),
                 _lock: lock,
             });
         }
         let (profile, servers) = load_or_import(app_data)?;
+        let resume = profile.preferences.get("invid.voice.resume");
+        let servers = current(app_data, resume.map(String::as_bytes), &servers.to_json())?;
         Ok(Self {
             root: app_data.to_owned(),
             account: Default::default(),
             imported: Some(profile),
-            servers: servers.into(),
+            servers: std::sync::Arc::new(servers).into(),
             _lock: lock,
         })
     }
@@ -110,12 +112,52 @@ impl NativeProfile {
     }
 
     /// Only server names cross into the initial GPUI view.
-    pub fn server_names(&self) -> impl Iterator<Item = &str> {
+    /// The saved servers as they stand now. A session keeps the list it started with.
+    pub(crate) fn servers(&self) -> std::sync::Arc<crate::Servers> {
         self.servers
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Commit a changed list to its own protected file before using it. The
+    /// imported profile is never rewritten, so it stays valid for recovery.
+    pub(crate) fn replace_servers(&self, next: crate::Servers) -> io::Result<()> {
+        let mut plain = next.to_json();
+        let sealed = protect(&mut plain, &mut SERVERS_DOMAIN.to_vec(), true)?;
+        let mut temp = tempfile::NamedTempFile::new_in(&self.root)?;
+        temp.write_all(&sealed)?;
+        temp.as_file().sync_all()?;
+        temp.persist(self.root.join(SERVERS)).map_err(|e| e.error)?;
+        #[cfg(unix)]
+        File::open(&self.root)?.sync_all()?;
+        *self
+            .servers
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = next.into();
+        Ok(())
+    }
+
+    pub fn server_names(&self) -> Vec<String> {
+        self.servers()
             .bookmarks()
             .iter()
-            .map(|server| server.name.as_str())
+            .map(|b| b.name.clone())
+            .collect()
     }
+}
+
+/// The list a person last changed here, else the imported one. A file that
+/// cannot be opened is an error: never fall back to older trust silently.
+fn current(root: &Path, resume: Option<&[u8]>, imported: &[u8]) -> io::Result<crate::Servers> {
+    let path = root.join(SERVERS);
+    let saved = if exists(&path)? {
+        let mut sealed = read(&path)?;
+        protect(&mut sealed, &mut SERVERS_DOMAIN.to_vec(), false)?.to_vec()
+    } else {
+        imported.to_vec()
+    };
+    crate::Servers::read(&saved, resume).map_err(|_| ErrorKind::InvalidData.into())
 }
 
 fn application_path(base: Option<std::path::PathBuf>) -> io::Result<std::path::PathBuf> {
@@ -314,7 +356,7 @@ mod tests {
         let paths = std::slice::from_ref(&root);
         let fresh = initialise(paths).unwrap();
         assert!(fresh.is_unconfigured());
-        assert_eq!(fresh.server_names().count(), 0);
+        assert_eq!(fresh.server_names().len(), 0);
         assert!(!root.join(handoff::FILE).exists());
         assert!(!root.join(NATIVE).exists());
         drop(fresh);
@@ -335,6 +377,38 @@ mod tests {
         fs::create_dir(dir.path().join(handoff::FILE)).unwrap();
         assert!(NativeProfile::open(dir.path()).is_err());
         assert!(!dir.path().join(NATIVE).exists());
+    }
+
+    #[test]
+    #[ignore = "requires disposable OS keyring"]
+    fn changed_servers_persist_beside_the_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut source = br#"{"schema":1,"source":"1.0.0","preferences":{"invid.voice.servers":"[{\"host\":\"home\",\"port\":9987,\"name\":\"Home\"},{\"host\":\"work\",\"port\":9000,\"name\":\"Work\",\"pin\":\"AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB\",\"serverId\":\"srv\"}]"},"records":[],"packs":[]}"#.to_vec();
+        let sealed = handoff::seal(&mut source).unwrap();
+        fs::write(root.join(handoff::FILE), &sealed).unwrap();
+        let profile = NativeProfile::open(root).unwrap();
+        let next = profile
+            .servers()
+            .trusted(1, [0xcd; 32], "rebuilt", "Work")
+            .unwrap();
+        profile.replace_servers(next).unwrap();
+        profile
+            .replace_servers(profile.servers().without(0).unwrap())
+            .unwrap();
+        assert_eq!(profile.server_names(), ["Work"]);
+        drop(profile);
+        // The import is untouched and the changed list wins on the next start.
+        assert_eq!(read(&root.join(NATIVE)).unwrap(), *sealed);
+        let profile = NativeProfile::open(root).unwrap();
+        let servers = profile.servers();
+        assert_eq!(servers.bookmarks().len(), 1);
+        assert_eq!(servers.bookmarks()[0].pin, Some([0xcd; 32]));
+        assert_eq!(servers.bookmarks()[0].server_id.as_deref(), Some("rebuilt"));
+        drop(profile);
+        // A damaged list is an error, never a return to the older trust.
+        fs::write(root.join(SERVERS), b"broken").unwrap();
+        assert!(NativeProfile::open(root).is_err());
     }
 
     #[test]

@@ -6,7 +6,6 @@ use gpui::{
     uniform_list,
 };
 use invid_core::{
-    IdentityError,
     discovery::{Discovery, Failure},
     migration::NativeProfile,
     sidebar::Row,
@@ -114,6 +113,13 @@ impl ServerList {
                 self.stop(cx);
                 return;
             }
+            "delete" if !event.is_held => {
+                if let Some(index) = self.selected {
+                    self.prompt = Some(Prompt::new(Step::Remove(index)));
+                    cx.notify();
+                }
+                return;
+            }
             _ => return,
         };
         if self.selected != Some(index) {
@@ -151,7 +157,7 @@ impl ServerList {
             discovery::AccountRequest,
         };
         let Some(p) = self.prompt.take() else { return };
-        if p.composing() || (p.value.is_empty() && !matches!(p.step, Step::Logout)) {
+        if p.composing() || (p.value.is_empty() && !p.confirms()) {
             self.prompt = Some(p);
             return;
         }
@@ -165,6 +171,16 @@ impl ServerList {
                 if self.selected == Some(index) {
                     self.start(Some(p.value), cx);
                 }
+                return;
+            }
+            Step::Trust {
+                index, fingerprint, ..
+            } => {
+                self.trust(index, fingerprint, cx);
+                return;
+            }
+            Step::Remove(index) => {
+                self.remove(index, cx);
                 return;
             }
             Step::Password(name) => AccountRequest::Login(name, p.value, self.remember),
@@ -200,6 +216,92 @@ impl ServerList {
         .detach();
         cx.notify();
     }
+    /// Save the certificate just confirmed, then connect with it.
+    fn trust(&mut self, index: usize, fingerprint: [u8; 32], cx: &mut Context<Self>) {
+        if self.selected != Some(index) {
+            return;
+        }
+        self.pending.take();
+        self.generation += 1;
+        let generation = self.generation;
+        let job = self.discovery.trust(index, fingerprint);
+        self.status = "Checking the certificate you confirmed…".into();
+        self.pending = Some(cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |view, cx| {
+                if generation != view.generation {
+                    return;
+                }
+                view.pending.take();
+                match result {
+                    Ok(_) => {
+                        view.names = view.discovery.names();
+                        view.start(None, cx);
+                    }
+                    Err(failure) => {
+                        view.status = match failure {
+                            Failure::Changed(_) | Failure::Untrusted(_) => {
+                                "The server presented another certificate · not saved"
+                            }
+                            Failure::Identity(_) => {
+                                "Another saved server has this identity · not saved"
+                            }
+                            Failure::Busy => "Disconnect before changing a saved server",
+                            Failure::Storage => "Cannot save to the protected profile",
+                            _ => "Unable to reach this server · not saved",
+                        }
+                        .into();
+                        cx.notify();
+                    }
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Remove a saved server, leaving it first when connected.
+    fn remove(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.pending.take();
+        self.generation += 1;
+        self.channels = Default::default();
+        self.members = Default::default();
+        self.connected = false;
+        let generation = self.generation;
+        let discovery = self.discovery.clone();
+        self.status = "Removing…".into();
+        let timer = cx.background_executor().clone();
+        self.pending = Some(cx.spawn(async move |this, cx| {
+            // A session being left gives up its place within moments.
+            let mut result = discovery.remove(index).await;
+            for _ in 0..30 {
+                if result != Err(Failure::Busy) {
+                    break;
+                }
+                timer.timer(std::time::Duration::from_millis(100)).await;
+                result = discovery.remove(index).await;
+            }
+            let _ = this.update(cx, |view, cx| {
+                if generation != view.generation {
+                    return;
+                }
+                view.pending.take();
+                view.status = match result {
+                    Ok(()) => {
+                        view.names = view.discovery.names();
+                        view.selected = None;
+                        "Removed from saved servers"
+                    }
+                    Err(Failure::Busy) => "Disconnect before removing this server",
+                    Err(Failure::Storage) => "Cannot save to the protected profile",
+                    Err(_) => "Unable to remove this server",
+                }
+                .into();
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     fn register(&mut self, cx: &mut Context<Self>) {
         self.start(None, cx);
     }
@@ -229,6 +331,13 @@ impl ServerList {
                         Error::PasswordRequired | Error::WrongPassword
                     ))
                 );
+                let trust = match update {
+                    Some(Update::Ended(Error::Discovery(Failure::Untrusted(f)))) => {
+                        Some((f, false))
+                    }
+                    Some(Update::Ended(Error::Discovery(Failure::Changed(f)))) => Some((f, true)),
+                    _ => None,
+                };
                 let status = match update {
                     Some(Update::Ready(rows)) => {
                         channels = rows.channels;
@@ -266,6 +375,13 @@ impl ServerList {
                     if prompt_password {
                         view.prompt = Some(Prompt::new(Step::Server(index)));
                     }
+                    if let Some((fingerprint, changed)) = trust {
+                        view.prompt = Some(Prompt::new(Step::Trust {
+                            index,
+                            fingerprint,
+                            changed,
+                        }));
+                    }
                     view.connected = connected;
                     view.channels = channels;
                     view.members = members;
@@ -296,7 +412,13 @@ impl ServerList {
         let name = self.names[index].clone();
         self.status = format!("Checking {name}…");
         self.pending = Some(cx.spawn(async move |this, cx| {
-            let result = match check.await {
+            let outcome = check.await;
+            let trust = match outcome {
+                Err(Failure::Untrusted(f)) => Some((f, false)),
+                Err(Failure::Changed(f)) => Some((f, true)),
+                _ => None,
+            };
+            let result = match outcome {
                 Ok(info) => format!(
                     "{}/{} online · {}",
                     info.online,
@@ -308,10 +430,12 @@ impl ServerList {
                     }
                 ),
                 Err(Failure::Untrusted(_)) => "Certificate is untrusted".into(),
-                Err(Failure::Identity(IdentityError::ChangedCertificate)) => {
-                    "Certificate changed".into()
+                Err(Failure::Changed(_)) => "Certificate changed".into(),
+                Err(Failure::Identity(_)) => {
+                    "Server identity mismatch · remove it with Delete to add it again".into()
                 }
-                Err(Failure::Identity(_)) => "Server identity mismatch".into(),
+                Err(Failure::Busy) => "Busy".into(),
+                Err(Failure::Storage) => "Cannot open the protected profile".into(),
                 Err(Failure::Timeout) => "Check timed out".into(),
                 Err(Failure::Protocol) => "Unsupported server protocol".into(),
                 Err(Failure::InvalidResponse) => "Invalid server response".into(),
@@ -322,6 +446,13 @@ impl ServerList {
                 if generation == view.generation {
                     view.pending.take();
                     view.status = format!("{result} · {name}");
+                    if let Some((fingerprint, changed)) = trust {
+                        view.prompt = Some(Prompt::new(Step::Trust {
+                            index,
+                            fingerprint,
+                            changed,
+                        }));
+                    }
                     cx.notify();
                 }
             });
@@ -357,7 +488,49 @@ impl Render for ServerList {
                         "Use this server’s own password. Never enter your Invid.au password here.",
                     );
             }
-            if !matches!(p.step, Step::Logout) {
+            let mut go = "Continue · Enter";
+            let mut removable = None;
+            match p.step {
+                Step::Trust {
+                    index,
+                    fingerprint,
+                    changed,
+                } => {
+                    go = "Trust and connect · Enter";
+                    removable = Some(index);
+                    let hex: Vec<String> = fingerprint.iter().map(|b| format!("{b:02X}")).collect();
+                    form = form
+                        .child(self.discovery.address(index).unwrap_or_default())
+                        .child(if changed {
+                            "It presents a different certificate from the one you trusted. That happens when the server was reinstalled, and also when someone is intercepting the connection. Only continue if its owner confirms this fingerprint. A reinstalled server is joined as a new one."
+                        } else {
+                            "It uses its own certificate, so nobody else vouches for it. Ask its owner for the fingerprint in their web panel and check that it matches."
+                        })
+                        .child(
+                            div()
+                                .text_sm()
+                                .p_2()
+                                .bg(rgb(0x1a1a1e))
+                                .child(format!("{}\n{}", hex[..16].join(":"), hex[16..].join(":"))),
+                        );
+                }
+                Step::Remove(index) => {
+                    go = "Remove · Enter";
+                    form = form
+                        .child(format!(
+                            "{} · {}",
+                            self.names.get(index).cloned().unwrap_or_default(),
+                            self.discovery.address(index).unwrap_or_default()
+                        ))
+                        .child(if self.connected && self.selected == Some(index) {
+                            "You are connected to it, so you will be disconnected first. This computer’s keys for it are kept. Add it again later by connecting to its address."
+                        } else {
+                            "This computer’s keys for it are kept. Add it again later by connecting to its address."
+                        });
+                }
+                _ => {}
+            }
+            if !p.confirms() {
                 form = form.child(
                     div()
                         .relative()
@@ -407,8 +580,21 @@ impl Render for ServerList {
                         .p_2()
                         .bg(rgb(0x303036))
                         .on_click(cx.listener(|view, _, _, cx| view.submit(cx)))
-                        .child("Continue · Enter"),
+                        .child(go),
                 )
+                .when_some(removable, |form, index| {
+                    form.child(
+                        div()
+                            .id("remove-untrusted")
+                            .cursor_pointer()
+                            .p_2()
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.prompt = Some(Prompt::new(Step::Remove(index)));
+                                cx.notify();
+                            }))
+                            .child("Remove this saved server"),
+                    )
+                })
                 .child(
                     div()
                         .id("cancel")
@@ -589,6 +775,20 @@ impl Render for ServerList {
                         "Cancel · Esc"
                     }),
             )
+            // Offered in every state: a server that cannot be joined can still be removed.
+            .child(
+                div()
+                    .id("remove")
+                    .text_sm()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        if let Some(index) = v.selected {
+                            v.prompt = Some(Prompt::new(Step::Remove(index)));
+                            cx.notify();
+                        }
+                    }))
+                    .child("Remove server · Del"),
+            )
         })
         .when(self.pending.is_none(), |view| {
             view.child(
@@ -658,7 +858,7 @@ fn main() -> ExitCode {
     let worker = std::sync::Arc::new(discovery);
     let discovery = worker.clone();
     let unconfigured = profile.is_unconfigured();
-    let names: Vec<_> = profile.server_names().map(str::to_owned).collect();
+    let names = profile.server_names();
     let initial_status = if names.is_empty() {
         String::new()
     } else {

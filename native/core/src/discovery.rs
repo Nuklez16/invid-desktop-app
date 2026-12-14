@@ -14,7 +14,12 @@ const MAX_RESPONSE: usize = 64 * 1024;
 pub enum Failure {
     InvalidBookmark,
     Untrusted([u8; 32]),
+    /// The certificate is not the saved one. Carries the one presented.
+    Changed([u8; 32]),
     Identity(IdentityError),
+    /// A session or another change is in progress.
+    Busy,
+    Storage,
     Transport,
     Timeout,
     InvalidResponse,
@@ -56,6 +61,7 @@ pub struct Verified<'a> {
     pub(crate) bookmark: &'a crate::Bookmark,
     pub(crate) fingerprint: [u8; 32],
     pub(crate) id: String,
+    pub(crate) name: String,
     pub status: Status,
 }
 
@@ -72,14 +78,29 @@ impl Servers {
     }
 
     pub async fn verify(&self, index: usize) -> Result<Verified<'_>, Failure> {
-        timeout(Duration::from_secs(10), self.fetch_info(index))
+        self.verify_trusting(index, None).await
+    }
+
+    /// As `verify`, for a certificate a person has just confirmed by its
+    /// fingerprint: only that certificate is accepted.
+    pub async fn verify_trusting(
+        &self,
+        index: usize,
+        trusted: Option<[u8; 32]>,
+    ) -> Result<Verified<'_>, Failure> {
+        timeout(Duration::from_secs(10), self.fetch_info(index, trusted))
             .await
             .map_err(|_| Failure::Timeout)?
     }
 
-    async fn fetch_info(&self, index: usize) -> Result<Verified<'_>, Failure> {
+    async fn fetch_info(
+        &self,
+        index: usize,
+        trusted: Option<[u8; 32]>,
+    ) -> Result<Verified<'_>, Failure> {
         let bookmark = self.saved.get(index).ok_or(Failure::InvalidBookmark)?;
-        let (status, body, fingerprint, _) = exchange(bookmark, bookmark.pin, None).await?;
+        let (status, body, fingerprint, _) =
+            exchange(bookmark, trusted.or(bookmark.pin), None).await?;
         if status != StatusCode::OK {
             return Err(Failure::InvalidResponse);
         }
@@ -94,12 +115,13 @@ impl Servers {
         {
             return Err(Failure::InvalidResponse);
         }
-        self.verify_identity(bookmark, &fingerprint, &info.server_id)
+        self.verify_identity(bookmark, &fingerprint, &info.server_id, trusted.as_ref())
             .map_err(Failure::Identity)?;
         Ok(Verified {
             bookmark,
             fingerprint,
             id: info.server_id,
+            name: info.name.trim().chars().take(100).collect(),
             status: Status {
                 password_required: info.password_required,
                 online: info.online,
@@ -166,7 +188,7 @@ impl Discovery {
     }
 
     pub fn check(&self, index: usize) -> impl Future<Output = Result<Status, Failure>> + use<> {
-        let servers = self.profile.servers.clone();
+        let servers = self.profile.servers();
         let job = self
             .runtime
             .spawn(async move { servers.discover(index).await });
@@ -175,6 +197,51 @@ impl Discovery {
             let _cancel = cancel;
             job.await.map_err(|_| Failure::Transport)?
         }
+    }
+
+    /// Save the certificate a person confirmed by its fingerprint, after
+    /// checking that the server still presents it and that no other saved
+    /// server holds its identity. A rebuilt server is saved as it is now.
+    pub fn trust(
+        &self,
+        index: usize,
+        fingerprint: [u8; 32],
+    ) -> impl Future<Output = Result<Status, Failure>> + use<> {
+        let profile = self.profile.clone();
+        let slot = self.slot.clone();
+        let job = self.runtime.spawn(async move {
+            let _guard = slot.try_lock_owned().map_err(|_| Failure::Busy)?;
+            let servers = profile.servers();
+            let seen = servers.verify_trusting(index, Some(fingerprint)).await?;
+            let next = servers
+                .trusted(index, seen.fingerprint, &seen.id, &seen.name)
+                .map_err(|_| Failure::InvalidBookmark)?;
+            profile
+                .replace_servers(next)
+                .map_err(|_| Failure::Storage)?;
+            Ok(seen.status)
+        });
+        async move { job.await.map_err(|_| Failure::Transport)? }
+    }
+
+    /// Remove a saved server. Disconnect first: an open session keeps its
+    /// place. This computer's keys for the server are kept.
+    pub fn remove(&self, index: usize) -> impl Future<Output = Result<(), Failure>> + use<> {
+        let profile = self.profile.clone();
+        let slot = self.slot.clone();
+        let job = self.runtime.spawn(async move {
+            let _guard = slot.try_lock_owned().map_err(|_| Failure::Busy)?;
+            let next = profile
+                .servers()
+                .without(index)
+                .map_err(|_| Failure::InvalidBookmark)?;
+            profile.replace_servers(next).map_err(|_| Failure::Storage)
+        });
+        async move { job.await.map_err(|_| Failure::Transport)? }
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.profile.server_names()
     }
 }
 
@@ -194,7 +261,7 @@ pub(crate) async fn exchange(
         .ok_or(Failure::Transport)?;
     if let Some(pin) = pin {
         if pin != seen.fingerprint {
-            return Err(Failure::Identity(IdentityError::ChangedCertificate));
+            return Err(Failure::Changed(seen.fingerprint));
         }
     } else if !seen.trusted {
         return Err(Failure::Untrusted(seen.fingerprint));
@@ -252,7 +319,8 @@ pub enum AccountRequest {
 
 impl Discovery {
     pub fn address(&self, index: usize) -> Option<String> {
-        let b = self.profile.servers.bookmarks().get(index)?;
+        let servers = self.profile.servers();
+        let b = servers.bookmarks().get(index)?;
         Some(format!("{}:{}", b.host, b.port))
     }
 

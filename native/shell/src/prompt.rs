@@ -12,6 +12,13 @@ pub enum Step {
     Code(Challenge),
     Server(usize),
     Logout,
+    /// A certificate to accept by its fingerprint: new, or changed since it was saved.
+    Trust {
+        index: usize,
+        fingerprint: [u8; 32],
+        changed: bool,
+    },
+    Remove(usize),
 }
 
 pub struct Prompt {
@@ -52,7 +59,17 @@ impl Prompt {
             .into(),
             Step::Server(_) => "Voice server password".into(),
             Step::Logout => "Sign out of Invid.au on this device?".into(),
+            Step::Trust { changed: true, .. } => "This server’s identity changed".into(),
+            Step::Trust { .. } => "Check this server’s identity".into(),
+            Step::Remove(_) => "Remove this saved server?".into(),
         }
+    }
+    /// A question answered with Enter or Escape: nothing is typed.
+    pub fn confirms(&self) -> bool {
+        matches!(
+            self.step,
+            Step::Logout | Step::Trust { .. } | Step::Remove(_)
+        )
     }
     pub fn display(&self) -> String {
         if matches!(self.step, Step::Username) {
@@ -79,7 +96,7 @@ impl Prompt {
         let r = range
             .or_else(|| self.marked.clone())
             .unwrap_or_else(|| self.selected.clone());
-        if matches!(self.step, Step::Logout)
+        if self.confirms()
             || text.len() > 65536
             || text.chars().any(char::is_control)
             || !self.valid(&r)
