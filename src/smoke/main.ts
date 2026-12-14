@@ -5,6 +5,9 @@
 import "../styles/fonts.css";
 import "../styles/tokens.css";
 import "../styles/base.css";
+import { shareChecks } from "./share";
+import { videoChecks } from "./video";
+import { voiceChecks } from "./voice";
 
 const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 const report = (path: string) => {
@@ -38,8 +41,25 @@ async function run(): Promise<void> {
   await frame();
   await frame();
   await new Promise((resolve) => setTimeout(resolve, 750));
-  if (missing.length) report(`failed?reason=${encodeURIComponent(`not loaded: ${missing.join(", ")} (fonts: ${fontStates()}; stylesheets: ${document.styleSheets.length})`)}`);
-  else report("ok");
+  if (missing.length) {
+    report(`failed?reason=${encodeURIComponent(`not loaded: ${missing.join(", ")} (fonts: ${fontStates()}; stylesheets: ${document.styleSheets.length})`)}`);
+    return;
+  }
+  if (new URLSearchParams(location.search).has("voice")) {
+    document.getElementById("smoke-status")!.textContent = "Checking voice…";
+    report(`ok?voice=${encodeURIComponent(await voiceChecks())}`);
+    return;
+  }
+  if (new URLSearchParams(location.search).has("share")) {
+    report(`ok?share=${encodeURIComponent(await shareChecks())}`);
+    return;
+  }
+  if (new URLSearchParams(location.search).has("video")) {
+    document.getElementById("smoke-status")!.textContent = "Checking video…";
+    report(`ok?video=${encodeURIComponent(await videoChecks())}`);
+    return;
+  }
+  report("ok");
 }
 
 run().catch((failure: unknown) => report(`failed?reason=${encodeURIComponent(String(failure))}`));

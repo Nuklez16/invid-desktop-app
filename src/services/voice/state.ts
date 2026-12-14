@@ -121,6 +121,10 @@ export interface VoiceState {
   filesChanged: Record<string, number>;
   /** Hotkeys the system would not register, usually because another app holds them. */
   hotkeysFailed: string[];
+  /** Why no hotkey could be system-wide on this desktop, or null. */
+  hotkeysNote: string | null;
+  /** What the desktop says triggers each combination (Linux's hotkey portal). */
+  hotkeysTriggers: Record<string, string>;
   /** Whether this person shows as away, and why. */
   away: boolean;
   awayMessage: string;
@@ -230,6 +234,8 @@ export const IDLE: VoiceState = {
   fileLimit: { maxBytes: 0, enabled: false },
   filesChanged: {},
   hotkeysFailed: [],
+  hotkeysNote: null,
+  hotkeysTriggers: {},
   away: false,
   awayMessage: "",
   quality: {},

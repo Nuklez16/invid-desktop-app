@@ -6,6 +6,7 @@
 // of one, and work whether or not a server is connected.
 
 import { useEffect, useRef, useState } from "preact/hooks";
+import { onLinux } from "../../app/platform";
 import type { Confirm } from "../../components/confirm";
 import { toast, toastError } from "../../components/toast";
 import { Icon, IconButton, Range, Switch } from "../../components/ui";
@@ -410,7 +411,14 @@ export function VoiceSounds({ prefs, change }: VoicePrefsProps) {
   );
 }
 
-export function Hotkeys({ prefs, change, failed, connected }: VoicePrefsProps & { failed: string[]; connected: boolean }) {
+export function Hotkeys({
+  prefs,
+  change,
+  failed,
+  note = null,
+  triggers = {},
+  connected,
+}: VoicePrefsProps & { failed: string[]; note?: string | null; triggers?: Record<string, string>; connected: boolean }) {
   const [capturing, setCapturing] = useState<number | null>(null);
   const set = (hotkeys: Hotkey[]) => change({ hotkeys });
   const update = (index: number, patch: Partial<Hotkey>) => set(prefs.hotkeys.map((hotkey, at) => (at === index ? { ...hotkey, ...patch } : hotkey)));
@@ -421,6 +429,7 @@ export function Hotkeys({ prefs, change, failed, connected }: VoicePrefsProps & 
       <fieldset class="vsettings__group">
         <legend>Hotkeys</legend>
         {prefs.hotkeys.length === 0 && <p class="voice-form__hint">No hotkeys yet. Add one to mute, talk or switch microphone from the keyboard.</p>}
+        {note && prefs.globalHotkeys && <p class="voice-form__hint">{note}</p>}
         <ul class="vhotkeys" aria-label="Hotkeys">
           {prefs.hotkeys.map((hotkey, index) => {
             const label = HOTKEY_ACTIONS.find((action) => action.id === hotkey.action)?.label ?? hotkey.action;
@@ -452,7 +461,8 @@ export function Hotkeys({ prefs, change, failed, connected }: VoicePrefsProps & 
                 </button>
                 <IconButton icon="delete" label={`Remove hotkey for ${label}`} size="md" onClick={() => set(prefs.hotkeys.filter((_, at) => at !== index))} />
                 {clash && <small class="vhotkeys__note">These keys are bound twice; both actions will run.</small>}
-                {hotkey.keys && failed.includes(hotkey.keys) && <small class="vhotkeys__note">Another app holds these keys, so they only work while Invid Desktop has the focus.</small>}
+                {hotkey.keys && failed.includes(hotkey.keys) && <small class="vhotkeys__note">{onLinux ? "Your desktop didn't take these keys" : "Another app holds these keys"}, so they only work while Invid Desktop has the focus.</small>}
+                {hotkey.keys && triggers[hotkey.keys] && <small class="vhotkeys__note">Your desktop triggers this with {triggers[hotkey.keys]}. Change it in your desktop's keyboard settings.</small>}
                 {prefs.globalHotkeys && isBareKey(hotkey.keys) && <small class="vhotkeys__note">A single key is taken from other apps while you are connected. Pick a key you don't type with, or add Ctrl, Alt or Shift.</small>}
               </li>
             );
@@ -569,10 +579,32 @@ export function VoiceNotifications({ server }: { server?: { id: string; name: st
   );
 }
 
+/**
+ * Linux only: screen share video uses Cisco's OpenH264, which the app
+ * downloads from Cisco (src-tauri/src/video_codec.rs). Cisco's terms for
+ * that binary ask apps to credit it like this.
+ */
+function CodecNotice() {
+  if (!onLinux) return null;
+  return (
+    <p class="voice-form__hint">
+      Screen shares use the OpenH264 Video Codec provided by Cisco Systems, Inc. Invid Desktop downloads it from Cisco the first time you
+      watch or share a screen, and checks it before use.
+    </p>
+  );
+}
+
 /** Your own security code and devices on the connected server, as your Client info shows them. */
 export function Security({ voice, state, onConfirm }: { voice: VoiceClient; state: VoiceState; onConfirm: (confirm: Confirm) => void }) {
   const me = state.phase === "connected" ? state.me : undefined;
-  if (!me) return <p class="voice-form__hint">Connect to a server to see your security code and devices there.</p>;
+  if (!me) {
+    return (
+      <>
+        <p class="voice-form__hint">Connect to a server to see your security code and devices there.</p>
+        <CodecNotice />
+      </>
+    );
+  }
   return (
     <>
       <SecurityCode voice={voice} state={state} member={me} />
@@ -581,7 +613,7 @@ export function Security({ voice, state, onConfirm }: { voice: VoiceClient; stat
       {state.address && (
         <div class="vcode">
           <h3 class="vcode__title"><Icon name="key" size={16} />Reset keys for this server</h3>
-          <p class="voice-form__hint">If this computer's keys for {serverLabel(state)} stop working (after a Windows profile change or a reinstall), give it a new device here. You are reconnected.</p>
+          <p class="voice-form__hint">If this computer's keys for {serverLabel(state)} stop working (after {onLinux ? "a keyring reset" : "a Windows profile change"} or a reinstall), give it a new device here. You are reconnected.</p>
           <button
             type="button"
             class="button button--sm"
@@ -592,6 +624,7 @@ export function Security({ voice, state, onConfirm }: { voice: VoiceClient; stat
           >Reset keys for this server</button>
         </div>
       )}
+      <CodecNotice />
     </>
   );
 }

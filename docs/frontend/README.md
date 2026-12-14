@@ -212,7 +212,7 @@ There are three sets of figures. None of them include audio, names, keys or mess
 | `lateTicks` | Late ticks | Ticks in the last second that came late and caught up on more than one block. | 50 a second |
 | `mostBlocksPerTick` | Most blocks in one tick | The most blocks one tick caught up on in the last second. 1 is on time; 3 matches Windows' 15.6 ms timer. Past 8 the engine skips ahead instead. | 4 |
 | `timer1ms` | 1 ms timers | Windows granted 1 ms timer resolution in voice. Windows only. | No |
-| `audioPriority` | Audio priority (MMCSS) | MMCSS took the voice worker. Windows only; no if the service is disabled. | No |
+| `audioPriority` | Audio priority (MMCSS, RTKit on Linux) | MMCSS (Windows) or RTKit (Linux) raised the voice worker's priority. No if the service is missing or refused. | No |
 
 None of these measure microphone-to-listener latency. They leave out sound device buffers and display delay; see Native latency below.
 

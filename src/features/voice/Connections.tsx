@@ -1,4 +1,5 @@
 import { isTauri } from "@tauri-apps/api/core";
+import { onLinux, onWindows } from "../../app/platform";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { toastError } from "../../components/toast";
 import { Dialog, errorMessage } from "../../components/ui";
@@ -8,8 +9,8 @@ import { isDeviceKeyFailure, resetConfirmText } from "../../services/voice/devic
 import { PasswordNeeded, TrustNeeded } from "../../services/voice/types";
 import type { ConnectAuth } from "./useVoiceUi";
 
-/** WASAPI and native capture ship on Windows. Keep browser UI previews available. */
-export const voiceSupported = isTauri() ? navigator.userAgent.includes("Windows") : Boolean(navigator.mediaDevices);
+/** Native voice ships on Windows (WASAPI) and Linux (PulseAudio/PipeWire). Keep browser UI previews available. */
+export const voiceSupported = isTauri() ? onWindows || onLinux : Boolean(navigator.mediaDevices);
 
 /**
  * Connects to a server by address. A self-signed server is shown by its

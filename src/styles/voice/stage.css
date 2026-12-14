@@ -44,3 +44,16 @@
   font-size: 12px;
   font-weight: 600;
 }
+
+/* What a tile waits for, or what went wrong (services/voice/nativeShare.ts):
+   Linux fetches its video codec from Cisco before the first picture. */
+.stage__tile[data-status]::after {
+  content: attr(data-status);
+  position: absolute;
+  inset: 0 0 auto;
+  padding: 12px;
+  color: var(--ui-text-3);
+  font-size: 12px;
+  text-align: center;
+  pointer-events: none;
+}

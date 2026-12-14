@@ -4,7 +4,7 @@ use crate::{
     groups::{Device, Group, Result},
     media::{Receiver, Sender},
 };
-#[cfg(windows)]
+#[cfg(devices)]
 use invid_devices::video::{Surface, Viewer};
 use opus::{Application, Bitrate, Channels, Encoder};
 use quinn::Connection;
@@ -39,7 +39,7 @@ struct Remote {
     rx: Receiver,
     last: Option<Instant>,
     pending: std::collections::BTreeMap<u64, (Instant, crate::media::Decoded)>,
-    #[cfg(windows)]
+    #[cfg(devices)]
     viewer: Option<Viewer>,
 }
 pub struct Shares {
@@ -48,9 +48,9 @@ pub struct Shares {
     encoder: Encoder,
     source: Weak<AtomicBool>,
     peers: HashMap<u64, Remote>,
-    #[cfg(windows)]
+    #[cfg(devices)]
     preview: Option<Viewer>,
-    #[cfg(windows)]
+    #[cfg(devices)]
     sequence: u64,
     pub allowed: bool,
     quality: u32,
@@ -72,7 +72,7 @@ impl Shares {
                     rx: Receiver::new(group, device, handle, 3)?,
                     last: None,
                     pending: Default::default(),
-                    #[cfg(windows)]
+                    #[cfg(devices)]
                     viewer: None,
                 },
             );
@@ -86,9 +86,9 @@ impl Shares {
             encoder,
             source: Weak::new(),
             peers,
-            #[cfg(windows)]
+            #[cfg(devices)]
             preview: None,
-            #[cfg(windows)]
+            #[cfg(devices)]
             sequence: 0,
             allowed: false,
             quality: 100,
@@ -130,7 +130,7 @@ impl Shares {
                 self.need_keyframe = false;
                 self.video
                     .seal(&frame.data, frame.time, frame.keyframe, transmit)?;
-                #[cfg(windows)]
+                #[cfg(devices)]
                 if let Some(viewer) = &self.preview {
                     viewer.frame(self.sequence, frame.time, frame.keyframe, frame.data);
                     self.sequence = self.sequence.wrapping_add(1);
@@ -190,7 +190,7 @@ impl Shares {
                     break;
                 }
                 let (_, (_, _frame)) = remote.pending.pop_first().unwrap();
-                #[cfg(windows)]
+                #[cfg(devices)]
                 if let Some(viewer) = &remote.viewer {
                     viewer.frame(
                         _frame.sequence,
@@ -205,7 +205,7 @@ impl Shares {
                 .is_some_and(|t| t.elapsed() > Duration::from_secs(3))
             {
                 remote.last = None;
-                #[cfg(windows)]
+                #[cfg(devices)]
                 {
                     remote.viewer = None;
                 }
@@ -213,7 +213,7 @@ impl Shares {
             }
         }
     }
-    #[cfg(windows)]
+    #[cfg(devices)]
     pub fn display(&mut self, user: u64, rect: Option<Surface>) {
         let target = if user == 0 {
             &mut self.preview

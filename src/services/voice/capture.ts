@@ -2,6 +2,7 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { errorMessage } from "../../components/ui";
 import { thumbnailBytes } from "./captureWire";
+import { onLinux, onWindows } from "../../app/platform.ts";
 
 export interface CaptureSource {
   id: string;
@@ -13,14 +14,26 @@ export interface CaptureSource {
   thumbnail: Uint8Array | null;
 }
 
+/** An app playing sound, whose sound can go with a share (Linux). */
+export interface SoundApp {
+  id: string;
+  name: string;
+}
+
 export interface CaptureList {
   sources: CaptureSource[];
   /** Whether the system's sound can be shared. */
   audio: boolean;
+  /**
+   * Linux: the desktop asks what to share (no sources here), and the sound
+   * comes from one of these apps.
+   */
+  portal: boolean;
+  apps: SoundApp[];
 }
 
 export function canCaptureNatively(): boolean {
-  return isTauri() && navigator.userAgent.includes("Windows");
+  return isTauri() && (onWindows || onLinux);
 }
 
 /** The screens and windows that can be shared. Rejects when capture is unavailable. */
@@ -32,10 +45,14 @@ export async function listCaptureSources(): Promise<CaptureList> {
   } catch (failure) {
     throw new Error(errorMessage(failure, "Couldn't list your screens and windows."));
   }
-  const { sources, audio } = (raw ?? {}) as { sources?: unknown; audio?: unknown };
+  const { sources, audio, portal, apps } = (raw ?? {}) as { sources?: unknown; audio?: unknown; portal?: unknown; apps?: unknown };
   const list = Array.isArray(sources) ? sources : [];
   return {
     audio: audio === true,
+    portal: portal === true,
+    apps: (Array.isArray(apps) ? apps : [])
+      .filter((app) => typeof app?.id === "string" && app.id && typeof app.name === "string")
+      .map((app) => ({ id: app.id, name: app.name || app.id })),
     sources: list
       .filter((item) => typeof item?.id === "string" && (item.kind === "screen" || item.kind === "window"))
       .map((item) => ({

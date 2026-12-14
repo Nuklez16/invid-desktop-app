@@ -2,6 +2,7 @@
 // a warning where a value points at trouble. The figures come from
 // `mediaFigures()` (numbers only); docs/frontend/README.md explains each.
 
+import { onLinux } from "../../app/platform.ts";
 export interface StatLine {
   key: string;
   label: string;
@@ -40,7 +41,17 @@ export function describeStats(figures: Record<string, number>): StatLine[] {
   if (has("maxAudioTickUs")) add("maxAudioTickUs", "Slowest audio tick", `${(figures.maxAudioTickUs / 1000).toFixed(1)} ms`, "The longest the engine took for one audio tick in the last second. Each tick has 5 ms; more than about 4 ms risks gaps.", figures.maxAudioTickUs > 4000);
   if (has("lateTicks")) add("lateTicks", "Late ticks", `${figures.lateTicks} a second`, "Audio ticks in the last second that came late and caught up on missed blocks. A few are normal; many mean the system's timer is coarse or the computer is busy.", figures.lateTicks > 50);
   if (has("mostBlocksPerTick")) add("mostBlocksPerTick", "Most blocks in one tick", String(figures.mostBlocksPerTick), "The most 5 ms audio blocks one tick had to catch up on in the last second. 1 is on time; 3 matches a 15.6 ms timer.", figures.mostBlocksPerTick > 4);
-  if (has("timer1ms")) add("timer1ms", "1 ms timers", yesNo(figures.timer1ms), "Whether Windows granted this app 1 ms timer resolution while in voice.", !figures.timer1ms);
-  if (has("audioPriority")) add("audioPriority", "Audio priority (MMCSS)", yesNo(figures.audioPriority), "Whether Windows' Multimedia Class Scheduler took the voice worker. Off if the service is disabled.", !figures.audioPriority);
+  // Linux timers are always fine-grained, so that line is Windows' alone.
+  if (has("timer1ms") && !onLinux) add("timer1ms", "1 ms timers", yesNo(figures.timer1ms), "Whether Windows granted this app 1 ms timer resolution while in voice.", !figures.timer1ms);
+  if (has("audioPriority"))
+    add(
+      "audioPriority",
+      onLinux ? "Audio priority (RTKit)" : "Audio priority (MMCSS)",
+      yesNo(figures.audioPriority),
+      onLinux
+        ? "Whether RTKit raised the voice worker's priority. Off when RTKit isn't installed or running."
+        : "Whether Windows' Multimedia Class Scheduler took the voice worker. Off if the service is disabled.",
+      !figures.audioPriority,
+    );
   return lines;
 }

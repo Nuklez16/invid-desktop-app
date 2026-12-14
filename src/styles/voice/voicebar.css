@@ -237,6 +237,16 @@
   font-size: 12px;
 }
 
+/* Linux: the app whose sound goes with the share */
+.vshare__option select {
+  width: 100%;
+}
+
+.vshare__hint {
+  color: var(--ui-text-3);
+  font-size: 12px;
+}
+
 /* Source tiles: a 16:9 thumbnail, the name and a detail line */
 .vshare__sources {
   display: grid;

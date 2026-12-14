@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { toast, toastError } from "../../components/toast";
 import { Icon, IconButton, Spinner, Switch, useDismiss } from "../../components/ui";
-import { canCaptureNatively, listCaptureSources, type CaptureSource } from "../../services/voice/capture";
+import { canCaptureNatively, listCaptureSources, type CaptureSource, type SoundApp } from "../../services/voice/capture";
 import { SHARE_FRAME_RATES, SHARE_HEIGHTS, shareSummary, type ShareSettings } from "../../services/voice/captureWire";
 import type { VoiceClient, VoiceState } from "../../services/voice/client";
 import { loadVoicePrefs } from "../../services/voice/prefs";
+import { onLinux } from "../../app/platform.ts";
 
 /** How often the thumbnails are taken again while the picker is open. */
 const REFRESH_MS = 3000;
@@ -22,7 +23,8 @@ interface Tile extends CaptureSource {
  * The screen share popover above the voice bar. Before sharing it picks a
  * screen or window and how to share it; while sharing it shows what is sent,
  * and can switch the source or stop. Where the app can't list sources itself
- * it offers only the quality, and the system's picker asks what to share.
+ * it offers only the quality, and the system's picker asks what to share. On
+ * Linux the desktop always asks, and the sound comes from an app picked here.
  */
 export function ScreenShareMenu({ voice, state, onClose, anchor }: {
   voice: VoiceClient;
@@ -40,6 +42,9 @@ export function ScreenShareMenu({ voice, state, onClose, anchor }: {
     return { height: prefs.shareHeight, fps: prefs.shareFps, audio: prefs.shareAudio };
   });
   const [native] = useState(canCaptureNatively);
+  // Linux: the desktop's picker asks what to share; the app lists only the sound.
+  const portal = native && onLinux;
+  const [soundFrom, setSoundFrom] = useState<string | null>(null);
   const sources = useSources(native && view === "pick", sharing ? LIVE_REFRESH_MS : REFRESH_MS);
   const [kind, setKind] = useState<Kind>("screen");
   const [picked, setPicked] = useState<string | null>(null);
@@ -55,21 +60,31 @@ export function ScreenShareMenu({ voice, state, onClose, anchor }: {
   }, [view]);
 
   // Listing failed: the system picker it is, as without native capture.
-  const picking = native && !sources.failed;
+  const picking = native && !sources.failed && !portal;
   const shown = sources.list?.sources.filter((source) => source.kind === kind) ?? [];
   // A picked source that went away (closed, minimised) is not swapped for another: nothing is chosen.
   const chosen = picked === null ? shown[0] : shown.find((source) => source.id === picked);
   const audioAvailable = !picking || Boolean(sources.list?.audio);
   const share = state.share;
+  const apps = sources.list?.apps ?? [];
+  // An app that stopped playing is not swapped for another.
+  const soundApp = apps.find((app) => app.id === soundFrom) ?? null;
 
   const go = async () => {
     if (picking && !chosen) return;
     setBusy(true);
     try {
-      const audio = settings.audio && audioAvailable;
-      const shared = await voice.startShare({ ...settings, audio, source: picking ? chosen ?? null : null });
-      // Windows can turn the sound down while the picture goes ahead.
-      if (shared && audio && !shared.audio) toast("Sharing without sound", "Windows didn't let Invid capture the sound. The picture is being shared.");
+      const audio = portal ? soundApp !== null : settings.audio && audioAvailable;
+      const shared = await voice.startShare({ ...settings, audio, source: picking ? chosen ?? null : null, soundFrom: soundApp?.id ?? null });
+      // The system can turn the sound down while the picture goes ahead.
+      if (shared && audio && !shared.audio) {
+        toast(
+          "Sharing without sound",
+          portal
+            ? `Invid couldn't capture ${soundApp?.name ?? "that app"}'s sound. The picture is being shared.`
+            : "Windows didn't let Invid capture the sound. The picture is being shared.",
+        );
+      }
       if (shared) onClose();
     } catch (failure) {
       toastError(sharing ? "Couldn't switch source" : "Couldn't share your screen", failure);
@@ -135,7 +150,7 @@ export function ScreenShareMenu({ voice, state, onClose, anchor }: {
                 )}
               </>
             ) : (
-              <p class="vshare__note"><Icon name="info" size={16} />Your system will ask what to share.</p>
+              <p class="vshare__note"><Icon name="info" size={16} />{portal ? "Your desktop will ask what to share." : "Your system will ask what to share."}</p>
             )}
             <div class="vshare__quality">
               <div class="vshare__option">
@@ -157,13 +172,17 @@ export function ScreenShareMenu({ voice, state, onClose, anchor }: {
                 />
               </div>
             </div>
-            <Switch
-              checked={settings.audio && audioAvailable}
-              disabled={!audioAvailable}
-              label="Share audio"
-              hint={audioAvailable ? undefined : "Needs Windows 10 version 2004 or later"}
-              onChange={(audio) => setSettings({ ...settings, audio })}
-            />
+            {portal ? (
+              <SoundFrom apps={apps} loading={!sources.list && !sources.failed} value={soundApp?.id ?? null} onChange={setSoundFrom} />
+            ) : (
+              <Switch
+                checked={settings.audio && audioAvailable}
+                disabled={!audioAvailable}
+                label="Share audio"
+                hint={audioAvailable ? undefined : "Needs Windows 10 version 2004 or later"}
+                onChange={(audio) => setSettings({ ...settings, audio })}
+              />
+            )}
           </div>
           <div class="vshare__foot">
             <button type="button" class="button button--sm" onClick={() => (sharing ? setView("live") : onClose())}>Cancel</button>
@@ -173,6 +192,28 @@ export function ScreenShareMenu({ voice, state, onClose, anchor }: {
           </div>
         </>
       )}
+    </div>
+  );
+}
+
+/**
+ * Linux: which app's sound goes with the share. Only one app's, never
+ * everything: everything includes the call, which would echo back to it.
+ */
+function SoundFrom({ apps, loading, value, onChange }: {
+  apps: SoundApp[];
+  loading: boolean;
+  value: string | null;
+  onChange: (id: string | null) => void;
+}) {
+  return (
+    <div class="vshare__option">
+      <label class="overline" for="vshare-sound">Share sound from</label>
+      <select id="vshare-sound" class="input" value={value ?? ""} disabled={loading} onChange={(event) => onChange(event.currentTarget.value || null)}>
+        <option value="">No sound</option>
+        {apps.map((app) => <option key={app.id} value={app.id}>{app.name}</option>)}
+      </select>
+      <small class="vshare__hint">{apps.length ? "Only that app's sound is shared." : "Apps playing sound show up here."}</small>
     </div>
   );
 }
@@ -265,8 +306,15 @@ function LivePreview({ voice }: { voice: VoiceClient }) {
  * The screens and windows to share, listed again every `refreshMs` while
  * `active` so the thumbnails stay current. `failed` once listing is refused.
  */
-function useSources(active: boolean, refreshMs: number): { list: { sources: Tile[]; audio: boolean } | null; failed: boolean } {
-  const [list, setList] = useState<{ sources: Tile[]; audio: boolean } | null>(null);
+interface Listing {
+  sources: Tile[];
+  audio: boolean;
+  /** Linux: the apps playing sound. */
+  apps: SoundApp[];
+}
+
+function useSources(active: boolean, refreshMs: number): { list: Listing | null; failed: boolean } {
+  const [list, setList] = useState<Listing | null>(null);
   const [failed, setFailed] = useState(false);
   const pictures = useRef<string[]>([]);
   const listed = useRef(false);
@@ -290,7 +338,7 @@ function useSources(active: boolean, refreshMs: number): { list: { sources: Tile
         for (const url of pictures.current) URL.revokeObjectURL(url);
         pictures.current = urls;
         listed.current = true;
-        setList({ sources, audio: found.audio });
+        setList({ sources, audio: found.audio, apps: found.apps });
       } catch {
         // Once a list was shown, a failed refresh keeps it; a first failure means no listing here.
         if (current && !listed.current) setFailed(true);

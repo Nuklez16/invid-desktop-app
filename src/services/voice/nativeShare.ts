@@ -2,6 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { shareBitrate, shareBox } from "./captureWire";
 import type { ShareChoice, ShareInfo } from "./screenShare";
+import { videoCodec } from "./videoCodec";
+import { onLinux } from "../../app/platform.ts";
 
 /** Only the picker selection and tile geometry cross IPC. */
 export class NativeShare {
@@ -11,7 +13,8 @@ export class NativeShare {
 
   async start(choice: ShareChoice, ended: () => void): Promise<ShareInfo | null> {
     const { source, fps, audio, height } = choice;
-    if (!source) throw new Error("Choose a screen or window in the Invid picker.");
+    // Linux: the desktop's own picker asks what to share.
+    if (!source && !onLinux) throw new Error("Choose a screen or window in the Invid picker.");
     const generation = ++this.generation;
     // A source can close while capture_start is still answering: remember
     // ended URLs until this share is in place, then check them.
@@ -29,13 +32,21 @@ export class NativeShare {
       unlisten();
       return null;
     }
-    const started = await invoke<{ url: string; audio: boolean }>("capture_start", {
-      ...shareBox(height), source: source.id, fps, audio,
-      native: { port: this.port, channelId: this.channelId, bitrate: shareBitrate(height, fps) },
-    }).catch((failure) => {
+    const native = { port: this.port, channelId: this.channelId, bitrate: shareBitrate(height, fps) };
+    const started = await invoke<{ url: string; audio: boolean; kind?: "screen" | "window" } | null>(
+      "capture_start",
+      source
+        ? { ...shareBox(height), source: source.id, fps, audio, native }
+        : { ...shareBox(height), fps, audio, soundFrom: choice.soundFrom ?? null, native },
+    ).catch((failure) => {
       unlisten();
       throw failure;
     });
+    // The desktop's picker was closed: whatever was shared goes on.
+    if (!started) {
+      unlisten();
+      return null;
+    }
     if (generation !== this.generation) {
       unlisten();
       await invoke("capture_stop", { url: started.url });
@@ -48,7 +59,9 @@ export class NativeShare {
     }
     this.running?.unlisten();
     this.running = { url: started.url, unlisten };
-    return { name: source.name, kind: source.kind, fps, height, audio: started.audio };
+    if (source) return { name: source.name, kind: source.kind, fps, height, audio: started.audio };
+    const kind = started.kind === "window" ? "window" : "screen";
+    return { name: kind === "window" ? "A window" : "Your screen", kind, fps, height, audio: started.audio };
   }
 
   async stop(): Promise<void> {
@@ -67,7 +80,24 @@ export class NativeShare {
 
   attach(user: number, element: HTMLVideoElement): () => void {
     let last = "";
+    // The tile says what it waits for, or what went wrong (stage.css).
+    const tile = element.closest("figure") ?? element;
+    let codec: "waiting" | "ready" | "failed" = "waiting";
+    // Only Linux downloads a codec; elsewhere this resolves at once.
+    if (onLinux) tile.setAttribute("data-status", "Getting the video codec…");
+    videoCodec().then(
+      () => {
+        codec = "ready";
+        tile.removeAttribute("data-status");
+        refresh();
+      },
+      (failure: Error) => {
+        codec = "failed";
+        tile.setAttribute("data-status", failure.message);
+      },
+    );
     const show = (rect: number[] | null) => {
+      if (codec !== "ready") return;
       const key = JSON.stringify(rect);
       if (last === key) return;
       last = key;

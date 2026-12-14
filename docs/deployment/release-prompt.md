@@ -57,7 +57,7 @@ The merge starts both builds. Don't start them again by hand.
   - Invid.Desktop_$VERSION_amd64.AppImage
 - Write the notes with these sections:
   - **What's new**: user-facing changes in plain language;
-  - **Install**: a table of the 5 files with the install command for each. Say that installs update themselves, and that the .deb and .rpm ask for an administrator password to update. Keep "voice is Windows-only for now" until Linux voice ships. Mention the GNOME AppIndicator extension.
+  - **Install**: a table of the 5 files with the install command for each. Say that installs update themselves, and that the .deb and .rpm ask for an administrator password to update. Say what Linux voice needs (a keyring, PulseAudio or PipeWire, the desktop's ScreenCast portal for sharing). Mention the GNOME AppIndicator extension.
   - **Server**: supported Invid Voice Server versions, and that TCP and UDP must both be open on the app port. Don't link the server repo: it is private.
   - **Security**: MLS with a draft post-quantum hybrid suite. **No independent audit of it has been done yet.** Devices are trusted on first use, and server passwords and bans decide who joins.
   - **Checksums (SHA-256)**: one line per file.

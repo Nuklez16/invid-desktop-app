@@ -22,8 +22,8 @@ export interface MediaCounters {
   voiceBitrate: number;
   /**
    * With Developer statistics on, or in debug builds. Local to the native
-   * session, excluded from stats.report. timer1ms and audioPriority are
-   * Windows only (null elsewhere).
+   * session, excluded from stats.report. timer1ms is Windows only (null
+   * elsewhere).
    */
   diagnostics?: {
     maxAudioTickUs: number; jitterTargetMs: number; concealmentRequests: number; rttMs: number;

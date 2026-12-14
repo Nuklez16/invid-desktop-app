@@ -360,7 +360,7 @@ impl Tunnels {
         Ok(())
     }
 
-    #[cfg(windows)]
+    #[cfg(devices)]
     pub fn native_input(&self, port: u16) -> Result<tokio::sync::mpsc::Sender<invid_engine::session::Input>, String> {
         self.open
             .lock()
@@ -371,7 +371,7 @@ impl Tunnels {
             .ok_or_else(|| "Closed native connection".to_owned())
     }
 
-    #[cfg(windows)]
+    #[cfg(devices)]
     pub fn native_capture(&self, port: u16) -> Result<tokio::sync::mpsc::Sender<invid_engine::share::Capture>, String> {
         self.open
             .lock()

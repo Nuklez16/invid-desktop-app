@@ -43,7 +43,7 @@ required-features = ["testing"]
 name = "e2e_text"
 required-features = ["testing"]
 
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 invid-devices = { path = "devices" }
 getrandom = "0.4"
 x25519-dalek = "3"

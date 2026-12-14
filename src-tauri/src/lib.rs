@@ -4,6 +4,14 @@ mod downloads;
 mod fonts;
 #[cfg(target_os = "linux")]
 mod smoke;
+#[cfg(target_os = "linux")]
+mod portal;
+#[cfg(target_os = "linux")]
+mod portal_shortcuts;
+#[cfg(target_os = "linux")]
+mod video_codec;
+#[cfg(target_os = "linux")]
+mod video_overlay;
 mod images;
 mod links;
 mod tunnel;
@@ -278,7 +286,7 @@ pub fn run() {
     let context = tauri::generate_context!();
     // CI's check that the app can start and draw (smoke.rs).
     #[cfg(target_os = "linux")]
-    if std::env::args().any(|arg| arg == smoke::FLAG) {
+    if smoke::asked() {
         smoke::run(context);
         return;
     }
@@ -331,20 +339,33 @@ pub fn run() {
             native_session::voice_identity,
             native_session::voice_native_send,
             native_session::voice_native_text,
-            #[cfg(windows)]
+            #[cfg(devices)]
             native_session::voice_native_devices,
-            #[cfg(windows)]
+            #[cfg(devices)]
             native_session::voice_monitor_start,
-            #[cfg(windows)]
+            #[cfg(devices)]
             native_session::voice_monitor,
-            #[cfg(windows)]
+            #[cfg(target_os = "linux")]
+            portal_shortcuts::shortcuts_portal_bind,
+            #[cfg(target_os = "linux")]
+            portal_shortcuts::shortcuts_portal_release,
+            #[cfg(devices)]
             native_session::voice_native_surface,
+            #[cfg(target_os = "linux")]
+            video_codec::voice_video_codec,
             show_window,
             capture::capture_sources,
             capture::capture_start,
             capture::capture_stop
         ])
         .setup(|app| {
+            #[cfg(target_os = "linux")]
+            app.manage(portal_shortcuts::PortalShortcuts::default());
+            // Screen share tiles are drawn over the main window's page.
+            #[cfg(target_os = "linux")]
+            if let Some(window) = app.get_webview_window("main") {
+                video_overlay::install(&window);
+            }
             let tray = TrayIconBuilder::with_id(TRAY_ID)
                 .icon(Image::new(Activity::default().pixels(), 32, 32))
                 .tooltip("Invid Desktop")
