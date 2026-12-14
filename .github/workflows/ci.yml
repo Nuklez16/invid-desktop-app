@@ -45,6 +45,7 @@ jobs:
       # the types without checking them; tsc skips *.test.ts because there are
       # no Node type definitions in the project.
       - run: npm run test:unit
+      - run: bash scripts/test-upgrade-feed.sh
       - run: npx playwright install --with-deps chromium
       # Type-checks and builds both frontends, then runs the browser suite.
       # tests/e2e/voice.spec.ts skips itself: it needs a voice server checkout.

@@ -1,8 +1,6 @@
 name: Windows x64 installer
 
 on:
-  push:
-    branches: [master]
   workflow_dispatch:
     inputs:
       publish_update:
@@ -15,6 +13,8 @@ permissions:
 
 jobs:
   windows-x64:
+    if: github.ref == 'refs/heads/master'
+    environment: production-signing
     runs-on: windows-2025
     # The Rust tests add a debug build of the app crate before the release build.
     timeout-minutes: 60
@@ -153,6 +153,7 @@ jobs:
           if-no-files-found: error
 
   publish:
+    environment: production-publishing
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.publish_update
     needs: windows-x64
     runs-on: ubuntu-latest

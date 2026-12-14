@@ -15,13 +15,7 @@ name: Linux x64 packages
 # The packages go on the GitHub release; scripts/publish-local.sh puts this
 # run's signed packages on the Linux update feed.
 
-# Release pull requests (into master) build and install-test the packages
-# before they merge, as this workflow can't be run by hand until it is there.
 on:
-  pull_request:
-    branches: [master]
-  push:
-    branches: [master]
   workflow_dispatch:
 
 concurrency:
@@ -33,6 +27,8 @@ permissions:
 
 jobs:
   linux-x64:
+    if: github.ref == 'refs/heads/master'
+    environment: production-signing
     # The oldest supported Ubuntu runner: a binary linked against its glibc
     # runs on every newer distribution, current Fedora included.
     runs-on: ubuntu-22.04
