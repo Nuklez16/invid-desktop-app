@@ -1,5 +1,6 @@
 //! 1.1.0 development shell. Fresh setup must be requested explicitly.
 #![forbid(unsafe_code)]
+mod prompt;
 use gpui::{
     App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
     uniform_list,
@@ -10,9 +11,13 @@ use invid_core::{
     migration::NativeProfile,
     sidebar::Row,
 };
+use prompt::{Prompt, Step};
 use std::{env, io, path::Path, process::ExitCode};
 
 struct ServerList {
+    prompt: Option<Prompt>,
+    account_busy: bool,
+    remember: bool,
     focus: gpui::FocusHandle,
     scroll: gpui::UniformListScrollHandle,
     selected: Option<usize>,
@@ -29,10 +34,55 @@ struct ServerList {
 
 impl ServerList {
     fn key_down(&mut self, event: &gpui::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.account_busy {
+            return;
+        }
+        let key = &event.keystroke;
+        if let Some(p) = &mut self.prompt {
+            if p.composing() {
+                return;
+            }
+            match key.key.as_str() {
+                "escape" => {
+                    self.prompt = None;
+                    self.remember = false;
+                    self.status = "Cancelled".into();
+                }
+                "enter" if !event.is_held => self.submit(cx),
+                "backspace" => p.backspace(),
+                "a" if key.modifiers.control => p.select_all(),
+                "v" if key.modifiers.control => {
+                    if let Some(value) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                        p.edit(None, &value, false, None);
+                    }
+                }
+                "r" if key.modifiers.control && matches!(p.step, Step::Password(_)) => {
+                    self.remember = !self.remember
+                }
+                _ => return,
+            }
+            cx.notify();
+            return;
+        }
+        if key.modifiers.control && !event.is_held && self.pending.is_none() {
+            match key.key.as_str() {
+                "l" => {
+                    self.prompt = Some(Prompt::new(Step::Username));
+                    cx.notify();
+                    return;
+                }
+                "o" => {
+                    self.prompt = Some(Prompt::new(Step::Logout));
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
         let Some(last) = self.names.len().checked_sub(1) else {
             return;
         };
-        let key = &event.keystroke;
+
         if key.modifiers.control
             && !key.modifiers.alt
             && !key.modifiers.platform
@@ -95,7 +145,65 @@ impl ServerList {
         cx.notify();
     }
 
+    fn submit(&mut self, cx: &mut Context<Self>) {
+        use invid_core::{
+            account::{Error, Login},
+            discovery::AccountRequest,
+        };
+        let Some(p) = self.prompt.take() else { return };
+        if p.composing() || (p.value.is_empty() && !matches!(p.step, Step::Logout)) {
+            self.prompt = Some(p);
+            return;
+        }
+        let request = match p.step {
+            Step::Username => {
+                self.prompt = Some(Prompt::new(Step::Password(p.value.to_string())));
+                cx.notify();
+                return;
+            }
+            Step::Server(index) => {
+                if self.selected == Some(index) {
+                    self.start(Some(p.value), cx);
+                }
+                return;
+            }
+            Step::Password(name) => AccountRequest::Login(name, p.value, self.remember),
+            Step::Code(c) => AccountRequest::Verify(c, p.value, self.remember),
+            Step::Logout => AccountRequest::Logout,
+        };
+        self.account_busy = true;
+        let job = self.discovery.account(request);
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |view, cx| {
+                view.account_busy = false;
+                view.status = match result {
+                    Ok(Some(Login::TwoFactor(c))) => {
+                        view.prompt = Some(Prompt::new(Step::Code(c)));
+                        "Verification required".into()
+                    }
+                    Ok(Some(Login::SignedIn(u))) => format!("Signed in as {}", u.username),
+                    Ok(None) => "Signed out".into(),
+                    Err(Error::AlreadySignedIn) => {
+                        "Already signed in · sign out to switch accounts".into()
+                    }
+                    Err(Error::Refused) => "Sign-in refused".into(),
+                    Err(Error::Storage) => "Cannot access the protected account".into(),
+                    Err(_) => "Account request failed".into(),
+                };
+                if view.prompt.is_none() {
+                    view.remember = false;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
     fn register(&mut self, cx: &mut Context<Self>) {
+        self.start(None, cx);
+    }
+    fn start(&mut self, password: Option<zeroize::Zeroizing<String>>, cx: &mut Context<Self>) {
         use invid_core::{
             account,
             session::{Error, Update},
@@ -107,7 +215,7 @@ impl ServerList {
         }
         self.generation += 1;
         let generation = self.generation;
-        let mut feed = self.discovery.connect(index);
+        let mut feed = self.discovery.connect(index, password);
         self.status = "Signing in and registering this device…".into();
         self.pending = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -115,6 +223,12 @@ impl ServerList {
                 let connected = matches!(update, Some(Update::Ready(_) | Update::Synchronising));
                 let mut channels = Default::default();
                 let mut members = Default::default();
+                let prompt_password = matches!(
+                    update,
+                    Some(Update::Ended(
+                        Error::PasswordRequired | Error::WrongPassword
+                    ))
+                );
                 let status = match update {
                     Some(Update::Ready(rows)) => {
                         channels = rows.channels;
@@ -148,6 +262,9 @@ impl ServerList {
                     }
                     if !connected {
                         view.pending.take();
+                    }
+                    if prompt_password {
+                        view.prompt = Some(Prompt::new(Step::Server(index)));
                     }
                     view.connected = connected;
                     view.channels = channels;
@@ -215,7 +332,7 @@ impl ServerList {
 
 impl Render for ServerList {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let base = div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
             .size_full()
@@ -225,141 +342,168 @@ impl Render for ServerList {
             .text_color(rgb(0xf4f4f5))
             .p_4()
             .gap_3()
-            .child(div().text_xl().child("Invid"))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(0xc3c3cb))
-                    .child(format!("Saved servers ({})", self.names.len())),
-            )
-            .when(!self.names.is_empty(), |view| {
-                view.child(
+            .child(div().text_xl().child("Invid"));
+        if self.account_busy {
+            return base.child("Contacting Invid.au…");
+        }
+        if let Some(p) = &self.prompt {
+            let handle = cx.entity();
+            let focus = self.focus.clone();
+            let mut form = base.child(p.label());
+            if let Step::Server(i) = p.step {
+                form = form
+                    .child(self.discovery.address(i).unwrap_or_default())
+                    .child(
+                        "Use this server’s own password. Never enter your Invid.au password here.",
+                    );
+            }
+            if !matches!(p.step, Step::Logout) {
+                form = form.child(
                     div()
-                        .text_sm()
+                        .relative()
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .child(self.status.clone()),
-                )
-            })
-            .when(self.names.is_empty(), |view| {
-                view.child(if self.unconfigured {
-                    "Welcome to Invid"
-                } else {
-                    "No saved servers"
-                })
-            })
-            .child(
-                uniform_list(
-                    "saved-servers",
-                    self.names.len(),
-                    cx.processor(|view, range: std::ops::Range<usize>, _, cx| {
-                        range
-                            .map(|index| {
-                                div()
-                                    .id(index)
-                                    .w_full()
-                                    .cursor_pointer()
-                                    .border_2()
-                                    .border_color(rgb(if view.selected == Some(index) {
-                                        0xf4f4f5
-                                    } else {
-                                        0x1a1a1e
-                                    }))
-                                    .hover(|style| style.bg(rgb(0x303036)))
-                                    .on_click(
-                                        cx.listener(move |view, _, _, cx| view.check(index, cx)),
-                                    )
-                                    .px_3()
-                                    .h_10()
-                                    .flex()
-                                    .items_center()
-                                    .bg(rgb(0x1a1a1e))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .child(view.names[index].clone())
-                            })
-                            .collect()
-                    }),
-                )
-                .track_scroll(&self.scroll)
-                .flex_1(),
-            )
-            .when(!self.channels.is_empty(), |view| {
-                view.child(div().text_sm().text_color(rgb(0xc3c3cb)).child("Channels"))
-                    .child(
-                        uniform_list(
-                            "channel-snapshot",
-                            self.channels.len(),
-                            cx.processor(|view, range: std::ops::Range<usize>, _, _| {
-                                range
-                                    .map(|index| {
-                                        let (heading, label) = match &view.channels[index] {
-                                            Row::Category(name) => (true, name.clone()),
-                                            Row::Voice { name, can_connect } => (
-                                                false,
-                                                format!(
-                                                    "Voice · {name}{}",
-                                                    if *can_connect {
-                                                        ""
-                                                    } else {
-                                                        " · restricted"
-                                                    }
-                                                ),
-                                            ),
-                                            Row::Text { name, can_send } => (
-                                                false,
-                                                format!(
-                                                    "# {name}{}",
-                                                    if *can_send { "" } else { " · read only" }
-                                                ),
-                                            ),
-                                        };
-                                        div()
-                                            .h_8()
-                                            .px_3()
-                                            .flex()
-                                            .items_center()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .when(heading, |row| row.bg(rgb(0x24242a)))
-                                            .child(label)
-                                    })
-                                    .collect()
-                            }),
-                        )
-                        .flex_1(),
-                    )
-            })
-            .when(!self.members.is_empty(), |view| {
-                view.child(
+                        .border_2()
+                        .border_color(rgb(0x9bbafa))
+                        .p_2()
+                        .child(format!("{}│", p.display()))
+                        .child(
+                            gpui::canvas(
+                                |_, _, _| (),
+                                move |bounds, _, w, cx| {
+                                    w.handle_input(
+                                        &focus,
+                                        gpui::ElementInputHandler::new(bounds, handle),
+                                        cx,
+                                    );
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        ),
+                );
+            }
+            if matches!(p.step, Step::Password(_)) {
+                form = form.child(
                     div()
-                        .text_sm()
-                        .text_color(rgb(0xc3c3cb))
-                        .child(format!("Online ({})", self.members.len())),
+                        .id("remember")
+                        .cursor_pointer()
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.remember = !view.remember;
+                            cx.notify();
+                        }))
+                        .child(if self.remember {
+                            "☑ Remember me · Ctrl+R"
+                        } else {
+                            "☐ Remember me · Ctrl+R"
+                        }),
+                );
+            }
+            return form
+                .child(
+                    div()
+                        .id("submit")
+                        .cursor_pointer()
+                        .p_2()
+                        .bg(rgb(0x303036))
+                        .on_click(cx.listener(|view, _, _, cx| view.submit(cx)))
+                        .child("Continue · Enter"),
                 )
                 .child(
+                    div()
+                        .id("cancel")
+                        .cursor_pointer()
+                        .p_2()
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.prompt = None;
+                            view.remember = false;
+                            cx.notify();
+                        }))
+                        .child("Cancel · Esc"),
+                );
+        }
+        base.child(
+            div()
+                .text_sm()
+                .text_color(rgb(0xc3c3cb))
+                .child(format!("Saved servers ({})", self.names.len())),
+        )
+        .when(!self.names.is_empty() || !self.status.is_empty(), |view| {
+            view.child(
+                div()
+                    .text_sm()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(self.status.clone()),
+            )
+        })
+        .when(self.names.is_empty(), |view| {
+            view.child(if self.unconfigured {
+                "Welcome to Invid"
+            } else {
+                "No saved servers"
+            })
+        })
+        .child(
+            uniform_list(
+                "saved-servers",
+                self.names.len(),
+                cx.processor(|view, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .map(|index| {
+                            div()
+                                .id(index)
+                                .w_full()
+                                .cursor_pointer()
+                                .border_2()
+                                .border_color(rgb(if view.selected == Some(index) {
+                                    0xf4f4f5
+                                } else {
+                                    0x1a1a1e
+                                }))
+                                .hover(|style| style.bg(rgb(0x303036)))
+                                .on_click(cx.listener(move |view, _, _, cx| view.check(index, cx)))
+                                .px_3()
+                                .h_10()
+                                .flex()
+                                .items_center()
+                                .bg(rgb(0x1a1a1e))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(view.names[index].clone())
+                        })
+                        .collect()
+                }),
+            )
+            .track_scroll(&self.scroll)
+            .flex_1(),
+        )
+        .when(!self.channels.is_empty(), |view| {
+            view.child(div().text_sm().text_color(rgb(0xc3c3cb)).child("Channels"))
+                .child(
                     uniform_list(
-                        "members",
-                        self.members.len(),
+                        "channel-snapshot",
+                        self.channels.len(),
                         cx.processor(|view, range: std::ops::Range<usize>, _, _| {
                             range
                                 .map(|index| {
-                                    let member = &view.members[index];
-                                    let mut parts = vec![member.username.as_str()];
-                                    if member.admin {
-                                        parts.push("Admin");
-                                    }
-                                    if member.away {
-                                        parts.push("Away");
-                                    }
-                                    if member.server_muted {
-                                        parts.push("Server muted");
-                                    } else if member.muted {
-                                        parts.push("Muted");
-                                    }
-                                    if member.deafened {
-                                        parts.push("Deafened");
-                                    }
+                                    let (heading, label) = match &view.channels[index] {
+                                        Row::Category(name) => (true, name.clone()),
+                                        Row::Voice { name, can_connect } => (
+                                            false,
+                                            format!(
+                                                "Voice · {name}{}",
+                                                if *can_connect { "" } else { " · restricted" }
+                                            ),
+                                        ),
+                                        Row::Text { name, can_send } => (
+                                            false,
+                                            format!(
+                                                "# {name}{}",
+                                                if *can_send { "" } else { " · read only" }
+                                            ),
+                                        ),
+                                    };
                                     div()
                                         .h_8()
                                         .px_3()
@@ -367,39 +511,113 @@ impl Render for ServerList {
                                         .items_center()
                                         .overflow_hidden()
                                         .whitespace_nowrap()
-                                        .child(parts.join(" · "))
+                                        .when(heading, |row| row.bg(rgb(0x24242a)))
+                                        .child(label)
                                 })
                                 .collect()
                         }),
                     )
                     .flex_1(),
                 )
-            })
-            .when(self.selected.is_some(), |view| {
-                view.child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(0xc3c3cb))
-                        .child("Uses your saved sign-in. Voice and chat are unavailable."),
+        })
+        .when(!self.members.is_empty(), |view| {
+            view.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(0xc3c3cb))
+                    .child(format!("Online ({})", self.members.len())),
+            )
+            .child(
+                uniform_list(
+                    "members",
+                    self.members.len(),
+                    cx.processor(|view, range: std::ops::Range<usize>, _, _| {
+                        range
+                            .map(|index| {
+                                let member = &view.members[index];
+                                let mut parts = vec![member.username.as_str()];
+                                if member.admin {
+                                    parts.push("Admin");
+                                }
+                                if member.away {
+                                    parts.push("Away");
+                                }
+                                if member.server_muted {
+                                    parts.push("Server muted");
+                                } else if member.muted {
+                                    parts.push("Muted");
+                                }
+                                if member.deafened {
+                                    parts.push("Deafened");
+                                }
+                                div()
+                                    .h_8()
+                                    .px_3()
+                                    .flex()
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(parts.join(" · "))
+                            })
+                            .collect()
+                    }),
                 )
-                .child(
-                    div()
-                        .id("register")
-                        .p_2()
-                        .rounded_md()
-                        .bg(rgb(0x303036))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgb(0x44444c)))
-                        .on_click(cx.listener(|view, _, _, cx| view.register(cx)))
-                        .child(if self.connected {
-                            "Disconnect · Esc"
-                        } else if self.pending.is_none() {
-                            "Connect · Ctrl+Enter"
-                        } else {
-                            "Cancel · Esc"
-                        }),
-                )
-            })
+                .flex_1(),
+            )
+        })
+        .when(self.selected.is_some(), |view| {
+            view.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(0xc3c3cb))
+                    .child("Uses your saved sign-in. Voice and chat are unavailable."),
+            )
+            .child(
+                div()
+                    .id("register")
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(0x303036))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0x44444c)))
+                    .on_click(cx.listener(|view, _, _, cx| view.register(cx)))
+                    .child(if self.connected {
+                        "Disconnect · Esc"
+                    } else if self.pending.is_none() {
+                        "Connect · Ctrl+Enter"
+                    } else {
+                        "Cancel · Esc"
+                    }),
+            )
+        })
+        .when(self.pending.is_none(), |view| {
+            view.child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .text_sm()
+                    .child(
+                        div()
+                            .id("login")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.prompt = Some(Prompt::new(Step::Username));
+                                cx.notify();
+                            }))
+                            .child("Sign in · Ctrl+L"),
+                    )
+                    .child(
+                        div()
+                            .id("logout")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.prompt = Some(Prompt::new(Step::Logout));
+                                cx.notify();
+                            }))
+                            .child("Sign out · Ctrl+O"),
+                    ),
+            )
+        })
     }
 }
 
@@ -440,7 +658,12 @@ fn main() -> ExitCode {
     let worker = std::sync::Arc::new(discovery);
     let discovery = worker.clone();
     let unconfigured = profile.is_unconfigured();
-    let names = profile.server_names().map(str::to_owned).collect();
+    let names: Vec<_> = profile.server_names().map(str::to_owned).collect();
+    let initial_status = if names.is_empty() {
+        String::new()
+    } else {
+        "Select a server to check its status".into()
+    };
     gpui_platform::application().run(move |cx: &mut App| {
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
@@ -459,6 +682,9 @@ fn main() -> ExitCode {
                 let focus = cx.focus_handle();
                 window.focus(&focus, cx);
                 cx.new(|_| ServerList {
+                    prompt: None,
+                    account_busy: false,
+                    remember: false,
                     focus,
                     scroll: gpui::UniformListScrollHandle::new(),
                     selected: None,
@@ -470,7 +696,7 @@ fn main() -> ExitCode {
                     discovery,
                     generation: 0,
                     pending: None,
-                    status: "Select a server to check its status".into(),
+                    status: initial_status,
                 })
             },
         )

@@ -26,6 +26,7 @@ pub enum Error {
     Expired,
     Storage,
     Cancelled,
+    AlreadySignedIn,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -61,6 +62,11 @@ struct Active {
 pub struct Challenge {
     ticket: String,
     pub method: String,
+}
+impl Drop for Challenge {
+    fn drop(&mut self) {
+        self.ticket.zeroize();
+    }
 }
 pub enum Login {
     SignedIn(User),
@@ -283,10 +289,20 @@ impl NativeProfile {
         password: Zeroizing<String>,
         remember: bool,
     ) -> Result<Login, Error> {
+        self.login_with(Site, username, password, remember).await
+    }
+
+    async fn login_with(
+        self: &Arc<Self>,
+        api: impl Api + Send + 'static,
+        username: String,
+        password: Zeroizing<String>,
+        remember: bool,
+    ) -> Result<Login, Error> {
         let profile = self.clone();
         tokio::spawn(async move {
             let mut state = profile.account.lock().await;
-            let reply = Site
+            let reply = api
                 .post(
                     "/auth/login",
                     json!({"username":username,"password":password.as_str()}),
@@ -318,10 +334,20 @@ impl NativeProfile {
         code: Zeroizing<String>,
         remember: bool,
     ) -> Result<User, Error> {
+        self.verify_code_with(Site, challenge, code, remember).await
+    }
+
+    async fn verify_code_with(
+        self: &Arc<Self>,
+        api: impl Api + Send + 'static,
+        challenge: Challenge,
+        code: Zeroizing<String>,
+        remember: bool,
+    ) -> Result<User, Error> {
         let profile = self.clone();
         tokio::spawn(async move {
             let mut state = profile.account.lock().await;
-            let reply = Site
+            let reply = api
                 .post(
                     "/auth/verify-2fa",
                     json!({"ticket":challenge.ticket,"code":code.as_str()}),
@@ -413,6 +439,10 @@ impl NativeProfile {
     }
 
     pub async fn logout(self: &Arc<Self>) -> Result<(), Error> {
+        self.logout_with(Site).await
+    }
+
+    async fn logout_with(self: &Arc<Self>, api: impl Api + Send + 'static) -> Result<(), Error> {
         let profile = self.clone();
         tokio::spawn(async move {
             let mut state = profile.account.lock().await;
@@ -421,7 +451,7 @@ impl NativeProfile {
             profile.persist(&mut state, None).await?;
             if let Some(active) = previous {
                 let token = (!active.access.is_empty()).then(|| active.access.as_str());
-                let _ = Site
+                let _ = api
                     .post(
                         "/auth/logout",
                         json!({"refreshToken":active.stored.refresh_token}),
@@ -560,5 +590,78 @@ mod tests {
         std::fs::write(&file, b"truncated").unwrap();
         let damaged = NativeProfile::open(path).unwrap();
         assert!(matches!(damaged.remembered().await, Err(Error::Storage)));
+    }
+
+    struct Auth;
+    impl Api for Auth {
+        async fn post(
+            &self,
+            path: &'static str,
+            body: Value,
+            access: Option<&str>,
+        ) -> Result<Value, Error> {
+            match path {
+                "/auth/login" => {
+                    assert!(access.is_none());
+                    assert_eq!(body, json!({"username":"Sam","password":"fixture"}));
+                    Ok(json!({"status":"TWOFA_REQUIRED","method":"email","ticket":"challenge"}))
+                }
+                "/auth/verify-2fa" => {
+                    assert!(access.is_none());
+                    assert_eq!(body, json!({"ticket":"challenge","code":"012345"}));
+                    Ok(
+                        json!({"user":{"id":7,"username":"Sam"},"accessToken":"session","refreshToken":"rotating"}),
+                    )
+                }
+                "/auth/logout" => {
+                    assert_eq!(access, Some("session"));
+                    assert_eq!(body, json!({"refreshToken":"rotating"}));
+                    Err(Error::Network)
+                }
+                _ => panic!("unexpected account operation"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable OS keyring"]
+    async fn two_factor_and_offline_sign_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut raw =
+            br#"{"schema":1,"source":"1.0.0","preferences":{},"records":[],"packs":[]}"#.to_vec();
+        std::fs::write(root.join(handoff::FILE), handoff::seal(&mut raw).unwrap()).unwrap();
+        for remember in [false, true] {
+            let profile = Arc::new(NativeProfile::open(root).unwrap());
+            let Login::TwoFactor(c) = profile
+                .login_with(
+                    Auth,
+                    "Sam".into(),
+                    Zeroizing::new("fixture".into()),
+                    remember,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("challenge required")
+            };
+            assert!(profile.remembered().await.unwrap().is_none());
+            let user = profile
+                .verify_code_with(Auth, c, Zeroizing::new("012345".into()), remember)
+                .await
+                .unwrap();
+            assert_eq!(user.id, 7);
+            assert_eq!(load(root, None).unwrap().is_some(), remember);
+            profile.logout_with(Auth).await.unwrap();
+            drop(profile);
+            assert!(
+                NativeProfile::open(root)
+                    .unwrap()
+                    .remembered()
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 }

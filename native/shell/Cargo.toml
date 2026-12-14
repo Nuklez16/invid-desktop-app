@@ -7,4 +7,5 @@ publish.workspace = true
 gpui = "=0.3.0"
 image = { version = "0.25", default-features = false }
 invid-core = { path = "../core" }
+zeroize = "1"
 gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }

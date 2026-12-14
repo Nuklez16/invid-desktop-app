@@ -3262,6 +3262,7 @@ dependencies = [
  "gpui_platform",
  "image",
  "invid-core",
+ "zeroize",
 ]
 
 [[package]]

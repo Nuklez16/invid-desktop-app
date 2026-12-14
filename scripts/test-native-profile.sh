@@ -122,11 +122,30 @@ if [[ -n ${INVID_TEST_LOOPBACK_PIN:-} ]]; then
   kill -0 "$pid"
   import -window "$id" target/profile-pointer-result.png
   compare -metric AE target/profile-keyboard.png target/profile-pointer-result.png null:
-  xdotool mousemove --window "$id" 85 526 click 1
+  xdotool mousemove --window "$id" 85 492 click 1
   xdotool mousemove --window "$id" 240 380
   sleep 1
   import -window "$id" target/profile-no-account-click.png
   compare -metric AE target/profile-no-account.png target/profile-no-account-click.png null:
+  test ! -e "$profile/native-session-v1.sealed"
+  xdotool key ctrl+l
+  sleep 0.4
+  xdotool type --delay 50 fixture
+  sleep 0.3
+  import -window "$id" target/profile-username.png
+  xdotool key Return
+  sleep 0.4
+  import -window "$id" target/profile-empty-secret.png
+  xdotool type --delay 50 banana
+  sleep 0.3
+  import -window "$id" target/profile-masked.png
+  if compare -metric AE target/profile-empty-secret.png target/profile-masked.png null:; then exit 1; fi
+  xdotool key ctrl+a
+  xdotool type --delay 50 cherry
+  sleep 0.3
+  import -window "$id" target/profile-masked-other.png
+  compare -metric AE target/profile-masked.png target/profile-masked-other.png null:
+  xdotool key Escape
   test ! -e "$profile/native-session-v1.sealed"
 fi
 echo "Native import, single-instance exclusion and restart after process termination passed."

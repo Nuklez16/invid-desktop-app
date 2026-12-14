@@ -141,7 +141,11 @@ impl Discovery {
     }
     /// Sign in explicitly and follow the authorised channel list on
     /// the core runtime. This does not subscribe to voice or text.
-    pub fn connect(&self, index: usize) -> crate::session::Feed {
+    pub fn connect(
+        &self,
+        index: usize,
+        password: Option<zeroize::Zeroizing<String>>,
+    ) -> crate::session::Feed {
         use crate::session::Error;
         let profile = self.profile.clone();
         crate::session::Feed::start(
@@ -154,7 +158,9 @@ impl Discovery {
                     .await
                     .map_err(Error::Account)?
                     .ok_or(Error::Account(crate::account::Error::Expired))?;
-                profile.connect_account(index, user.id, None).await
+                profile
+                    .connect_account(index, user.id, password.as_ref().map(|p| p.as_str()))
+                    .await
             },
         )
     }
@@ -235,4 +241,49 @@ pub(crate) async fn exchange(
         .map_err(|_| Failure::InvalidResponse)?
         .to_bytes();
     Ok((status, body, seen.fingerprint, addr))
+}
+
+/// Only the fixed website client accepts these account operations.
+pub enum AccountRequest {
+    Login(String, zeroize::Zeroizing<String>, bool),
+    Verify(crate::account::Challenge, zeroize::Zeroizing<String>, bool),
+    Logout,
+}
+
+impl Discovery {
+    pub fn address(&self, index: usize) -> Option<String> {
+        let b = self.profile.servers.bookmarks().get(index)?;
+        Some(format!("{}:{}", b.host, b.port))
+    }
+
+    pub fn account(
+        &self,
+        request: AccountRequest,
+    ) -> impl Future<Output = Result<Option<crate::account::Login>, crate::account::Error>> + use<>
+    {
+        use crate::account::{Error, Login};
+        let profile = self.profile.clone();
+        let slot = self.slot.clone();
+        let job = self.runtime.spawn(async move {
+            let _guard = slot.try_lock_owned().map_err(|_| Error::Cancelled)?;
+            // Do not replace or clear an account underneath a voice session.
+            let result = match request {
+                AccountRequest::Login(username, password, remember) => {
+                    if profile.remembered().await?.is_some() {
+                        return Err(Error::AlreadySignedIn);
+                    }
+                    Some(profile.login(username, password, remember).await?)
+                }
+                AccountRequest::Verify(challenge, code, remember) => Some(Login::SignedIn(
+                    profile.verify_code(challenge, code, remember).await?,
+                )),
+                AccountRequest::Logout => {
+                    profile.logout().await?;
+                    None
+                }
+            };
+            Ok(result)
+        });
+        async move { job.await.map_err(|_| Error::Cancelled)? }
+    }
 }

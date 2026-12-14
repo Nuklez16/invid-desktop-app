@@ -1,0 +1,244 @@
+//! Single-line GPUI text entry. Secret bytes never become GPUI text or
+//! surrounding text supplied to the compositor.
+use super::ServerList;
+use gpui::{Bounds, Context, EntityInputHandler, Pixels, Point, UTF16Selection, Window};
+use invid_core::account::Challenge;
+use std::ops::Range;
+use zeroize::Zeroizing;
+
+pub enum Step {
+    Username,
+    Password(String),
+    Code(Challenge),
+    Server(usize),
+    Logout,
+}
+
+pub struct Prompt {
+    pub step: Step,
+    pub value: Zeroizing<String>,
+    selected: Range<usize>,
+    marked: Option<Range<usize>>,
+}
+fn byte(text: &str, offset: usize) -> Option<usize> {
+    let mut n = 0;
+    for (i, c) in text.char_indices() {
+        if n == offset {
+            return Some(i);
+        }
+        n += c.len_utf16();
+    }
+    (offset == n).then_some(text.len())
+}
+
+impl Prompt {
+    pub fn new(step: Step) -> Self {
+        Self {
+            step,
+            value: Default::default(),
+            selected: 0..0,
+            marked: None,
+        }
+    }
+    pub fn label(&self) -> String {
+        match &self.step {
+            Step::Username => "Invid.au username".into(),
+            Step::Password(_) => "Invid.au password".into(),
+            Step::Code(c) => if c.method == "email" {
+                "Email verification code"
+            } else {
+                "Authenticator code"
+            }
+            .into(),
+            Step::Server(_) => "Voice server password".into(),
+            Step::Logout => "Sign out of Invid.au on this device?".into(),
+        }
+    }
+    pub fn display(&self) -> String {
+        if matches!(self.step, Step::Username) {
+            self.value.to_string()
+        } else {
+            "•".repeat(self.value.chars().count())
+        }
+    }
+    fn len(&self) -> usize {
+        self.value.encode_utf16().count()
+    }
+    fn valid(&self, range: &Range<usize>) -> bool {
+        range.start <= range.end
+            && byte(&self.value, range.start).is_some()
+            && byte(&self.value, range.end).is_some()
+    }
+    pub fn edit(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        mark: bool,
+        selected: Option<Range<usize>>,
+    ) {
+        let r = range
+            .or_else(|| self.marked.clone())
+            .unwrap_or_else(|| self.selected.clone());
+        if matches!(self.step, Step::Logout)
+            || text.len() > 65536
+            || text.chars().any(char::is_control)
+            || !self.valid(&r)
+        {
+            return;
+        }
+        let start = byte(&self.value, r.start).unwrap();
+        let end = byte(&self.value, r.end).unwrap();
+        let size = self.value.len() - (end - start) + text.len();
+        if size > 65536 {
+            return;
+        }
+        let mut value = Zeroizing::new(String::with_capacity(size));
+        value.push_str(&self.value[..start]);
+        value.push_str(text);
+        value.push_str(&self.value[end..]);
+        self.value = value;
+        let finish = r.start + text.encode_utf16().count();
+        self.marked = mark.then_some(r.start..finish);
+        self.selected = selected
+            .filter(|s| s.start <= s.end && s.end <= finish - r.start)
+            .map(|s| r.start + s.start..r.start + s.end)
+            .filter(|s| self.valid(s))
+            .unwrap_or(finish..finish);
+    }
+    pub fn composing(&self) -> bool {
+        self.marked.is_some()
+    }
+    pub fn select_all(&mut self) {
+        self.selected = 0..self.len();
+    }
+    pub fn backspace(&mut self) {
+        let mut r = self.selected.clone();
+        if r.is_empty() && r.start > 0 {
+            r.start -= 1;
+            if byte(&self.value, r.start).is_none() {
+                r.start -= 1;
+            }
+        }
+        self.edit(Some(r), "", false, None);
+    }
+}
+
+impl EntityInputHandler for ServerList {
+    fn text_for_range(
+        &mut self,
+        r: Range<usize>,
+        actual: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let p = self.prompt.as_ref()?;
+        if !p.valid(&r) {
+            return None;
+        }
+        *actual = Some(r.clone());
+        if matches!(p.step, Step::Username) {
+            Some(p.value[byte(&p.value, r.start)?..byte(&p.value, r.end)?].to_owned())
+        } else {
+            Some("•".repeat(r.len()))
+        }
+    }
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.prompt.as_ref()?.selected.clone(),
+            reversed: false,
+        })
+    }
+    fn set_selected_text_range(&mut self, r: Range<usize>, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.prompt
+            && p.valid(&r)
+        {
+            p.selected = r;
+            w.notify_text_selection_changed(&self.focus);
+            cx.notify();
+        }
+    }
+    fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        Some(self.prompt.as_ref()?.len())
+    }
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.prompt.as_ref()?.marked.clone()
+    }
+    fn unmark_text(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.prompt {
+            p.marked = None;
+            w.notify_text_input_changed(&self.focus);
+            cx.notify();
+        }
+    }
+    fn replace_text_in_range(
+        &mut self,
+        r: Option<Range<usize>>,
+        text: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(p) = &mut self.prompt {
+            p.edit(r, text, false, None);
+            w.notify_text_input_changed(&self.focus);
+            cx.notify();
+        }
+    }
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        r: Option<Range<usize>>,
+        text: &str,
+        selection: Option<Range<usize>>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(p) = &mut self.prompt {
+            p.edit(r, text, true, selection);
+            w.notify_text_input_changed(&self.focus);
+            cx.notify();
+        }
+    }
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(bounds)
+    }
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.prompt.as_ref()?.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn secrets_mask_composition_and_reject_split_surrogates() {
+        let mut input = Prompt::new(Step::Server(1));
+        input.edit(None, "🍒", true, None);
+        input.edit(None, "🦀", false, None);
+        assert_eq!(input.display(), "•");
+        input.edit(Some(1..2), "x", false, None);
+        assert_eq!(input.value.as_str(), "🦀");
+        input.backspace();
+        assert!(input.value.is_empty());
+        input.edit(None, "one", false, None);
+        input.select_all();
+        input.edit(None, "two", false, None);
+        assert_eq!(input.display(), "•••");
+        input.edit(None, "\n", false, None);
+        assert_eq!(input.value.as_str(), "two");
+    }
+}
