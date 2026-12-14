@@ -1,4 +1,5 @@
 # Run only on a clean, disposable hosted Windows guest with no signing credentials.
+param([Parameter(Mandatory)][ValidateSet('profile','installed')][string]$Check)
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REPOSITORY -ne 'Nuklez16/invid-desktop-app' -or
     $env:GITHUB_REF -ne 'refs/heads/develop' -or $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch') { throw 'Wrong environment' }
@@ -50,71 +51,63 @@ try {
   if (([Net.Dns]::GetHostAddresses('updates.invid.au').IPAddressToString -join ',') -ne '127.0.0.1') { throw 'Unexpected address' }
   Write-Host 'Disposable guest has loopback-only test resolution'
   $env:NO_PROXY = 'updates.invid.au'
-  # Playwright examines only this disposable, synthetic WebView2 profile.
-  # Reserve an empty test-only WebView2 directory. Never automate the
-  # default browser profile or pre-existing operator data.
-  $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $work.FullName 'WebView2'
-  $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
-  $probe.Start()
-  $env:INVID_TEST_PORT = $probe.LocalEndpoint.Port
-  $probe.Stop()
-  $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$env:INVID_TEST_PORT --remote-debugging-address=127.0.0.1"
-  function Start-TestClient {
-    if ([Environment]::OSVersion.Version.Build -lt 26100) { return Start-Process $exe -PassThru }
-    # Launch with the signed-in account's desktop token. Do not automate an
-    # elevated browser or change Edge policy on the runner.
-    $shell = New-Object -ComObject Shell.Application
-    $shell.Open($work.FullName)
-    for ($i=0; $i -lt 40; $i++) {
-      $window = $shell.Windows() | Where-Object { $_.Document.Folder.Self.Path -eq $work.FullName } | Select-Object -First 1
-      if ($window) { break }
-      Start-Sleep -Milliseconds 250
-    }
-    $desktop = $window.Document.Application
-    if (!$desktop) { throw 'Interactive desktop required' }
-    $launch = Join-Path $PSScriptRoot 'windows-profile-launch.ps1'
-    $desktop.ShellExecute((Get-Process -Id $PID).Path, "-NoProfile -File `"$launch`" -Client `"$exe`" -ProfileDir `"$env:WEBVIEW2_USER_DATA_FOLDER`" -Port $env:INVID_TEST_PORT", $work.FullName, 'open', 1)
-    for ($i=0; $i -lt 60; $i++) {
-      $client = Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($exe)) -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe }
-      if ($client) { return $client }
-      Start-Sleep -Milliseconds 250
-    }
-    throw 'Desktop launch failed'
+  if ($Check -eq 'profile') {
+    # Playwright examines only this disposable, synthetic WebView2 profile.
+    # Reserve an empty test-only WebView2 directory. Never automate the
+    # default browser profile or pre-existing operator data.
+    $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $work.FullName 'WebView2'
+    $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+    $probe.Start()
+    $env:INVID_TEST_PORT = $probe.LocalEndpoint.Port
+    $probe.Stop()
+    $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$env:INVID_TEST_PORT --remote-debugging-address=127.0.0.1"
   }
-  $app = Start-TestClient
+  $app = Start-Process $exe -PassThru
   Wait-ForMarker legacy
   Wait-ForMarker corrupt
   Start-Sleep 6
   if ($app.HasExited -or (Get-FileHash $exe).Hash -ne $before -or (Get-ItemProperty $reg).DisplayVersion -ne '0.7.0' -or (Test-Path restarted)) { throw 'Modified package changed installation' }
-  Write-Host "Isolated WebView2 folder created: $(Test-Path $env:WEBVIEW2_USER_DATA_FOLDER)"
-  $webviews = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" |
-    Where-Object { $_.CommandLine -like "*--remote-debugging-port=$env:INVID_TEST_PORT*" })
-  Write-Host "Fixture WebView processes with automation port: $($webviews.Count)"
-  Get-NetTCPConnection -LocalPort $env:INVID_TEST_PORT -State Listen -ErrorAction SilentlyContinue |
-    ForEach-Object { Write-Host "Test listener address: $($_.LocalAddress)" }
-  & node (Join-Path $PSScriptRoot 'check-windows-profile.mjs') seed
-  if ($LASTEXITCODE) { throw 'Could not prepare isolated profile' }
-  Start-Sleep 2
+  if ($Check -eq 'profile') {
+    Write-Host "Isolated WebView2 folder created: $(Test-Path $env:WEBVIEW2_USER_DATA_FOLDER)"
+    $webviews = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" |
+      Where-Object { $_.CommandLine -like "*--remote-debugging-port=$env:INVID_TEST_PORT*" })
+    $runtime = @(Get-Process -Name msedgewebview2 -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProductVersion -Unique)
+    Write-Host "WebView2 versions: $runtime"
+    foreach ($base in @('HKLM:', 'HKCU:')) {
+      foreach ($product in @('Edge', 'EdgeWebView')) {
+        $policy = Get-ItemProperty "$base\Software\Policies\Microsoft\$product" -ErrorAction SilentlyContinue
+        if ($policy) { Write-Host "$base $product RemoteDebuggingAllowed=$($policy.RemoteDebuggingAllowed) DeveloperToolsAvailability=$($policy.DeveloperToolsAvailability)" }
+      }
+    }
+    Write-Host "Fixture WebView processes with automation port: $($webviews.Count)"
+    Get-NetTCPConnection -LocalPort $env:INVID_TEST_PORT -State Listen -ErrorAction SilentlyContinue |
+      ForEach-Object { Write-Host "Test listener address: $($_.LocalAddress)" }
+    & node (Join-Path $PSScriptRoot 'check-windows-profile.mjs') seed
+    if ($LASTEXITCODE) { throw 'Could not prepare isolated profile' }
+    Start-Sleep 2
+  }
   $app.Kill()
   if (!$app.WaitForExit(10000)) { throw 'Legacy app did not close' }
   New-Item retry -ItemType File | Out-Null
-  $null = Start-TestClient
+  Start-Process $exe
   Wait-ForMarker valid
   Wait-ForMarker restarted
   $entry = Get-ItemProperty $reg
   if ($entry.DisplayVersion -ne '1.0.0' -or $entry.InstallLocation.Trim('"') -ne $dir -or (Get-FileHash $exe).Hash -eq $before) { throw 'Wrong installation after restart' }
-  # The updater restarts via the shell. Launch the upgraded exe once more
-  # from this test process to give WebView2 the same automation arguments.
-  Start-Sleep 3
-  $newApp = @(Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($exe)) | Where-Object { $_.Path -eq $exe })
-  if ($newApp.Count -ne 1) { throw 'Expected one restarted client' }
-  $newApp[0].Kill()
-  if (!$newApp[0].WaitForExit(10000)) { throw 'Bridge did not exit' }
-  Start-Sleep 3
-  $null = Start-TestClient
-  Start-Sleep 5
-  & node (Join-Path $PSScriptRoot 'check-windows-profile.mjs') verify
-  if ($LASTEXITCODE) { throw 'Profile check failed after update' }
+  if ($Check -eq 'profile') {
+    # The updater restarts via the shell. Launch the upgraded exe once more
+    # from this test process to give WebView2 the same automation arguments.
+    Start-Sleep 3
+    $newApp = @(Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($exe)) | Where-Object { $_.Path -eq $exe })
+    if ($newApp.Count -ne 1) { throw 'Expected one restarted client' }
+    $newApp[0].Kill()
+    if (!$newApp[0].WaitForExit(10000)) { throw 'Bridge did not exit' }
+    Start-Sleep 3
+    Start-Process $exe
+    Start-Sleep 5
+    & node (Join-Path $PSScriptRoot 'check-windows-profile.mjs') verify
+    if ($LASTEXITCODE) { throw 'Profile check failed after update' }
+  }
   Write-Host 'Installed signed 1.0.0 in place after rejecting modified package'
 } finally {
   [IO.File]::WriteAllBytes($hostsFile, $original)
