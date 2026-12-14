@@ -1,0 +1,50 @@
+[
+  {
+    "offline_prompt_ms": 2086.73,
+    "processes": [
+      "WebKitNetworkPr",
+      "WebKitWebProces",
+      "WebKitWebProces",
+      "invid-desktop-a"
+    ],
+    "rss_KiB": 826044,
+    "private_KiB": 348788,
+    "idle_one_core_pct": 3.09
+  },
+  {
+    "offline_prompt_ms": 635.5,
+    "processes": [
+      "WebKitNetworkPr",
+      "WebKitWebProces",
+      "WebKitWebProces",
+      "invid-desktop-a"
+    ],
+    "rss_KiB": 794464,
+    "private_KiB": 334832,
+    "idle_one_core_pct": 2.493
+  },
+  {
+    "offline_prompt_ms": 664.2,
+    "processes": [
+      "WebKitNetworkPr",
+      "WebKitWebProces",
+      "WebKitWebProces",
+      "invid-desktop-a"
+    ],
+    "rss_KiB": 803492,
+    "private_KiB": 343980,
+    "idle_one_core_pct": 2.785
+  },
+  {
+    "offline_prompt_ms": 612.62,
+    "processes": [
+      "WebKitNetworkPr",
+      "WebKitWebProces",
+      "WebKitWebProces",
+      "invid-desktop-a"
+    ],
+    "rss_KiB": 799980,
+    "private_KiB": 340280,
+    "idle_one_core_pct": 2.89
+  }
+]

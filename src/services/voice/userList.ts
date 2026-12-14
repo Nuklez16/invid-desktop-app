@@ -29,9 +29,9 @@ export function cleanKnownMember(raw: unknown): KnownMember | null {
  * keeps the time-out the live member had. Someone not yet known is added
  * from their live member. The same list back when nobody left.
  */
-export function withLeavers(known: KnownMember[], before: readonly Member[], after: readonly Member[], now: number): KnownMember[] {
+export function withLeavers(known: KnownMember[], before: readonly Member[], after: readonly Member[], now: number, forgotten?: ReadonlySet<number>): KnownMember[] {
   const present = new Set(after.map((member) => member.id));
-  const gone = new Map(before.filter((member) => !present.has(member.id)).map((member) => [member.id, member]));
+  const gone = new Map(before.filter((member) => !present.has(member.id) && !forgotten?.has(member.id)).map((member) => [member.id, member]));
   if (!gone.size) return known;
   const left = (member: Member, entry?: KnownMember): KnownMember => {
     const next: KnownMember = entry

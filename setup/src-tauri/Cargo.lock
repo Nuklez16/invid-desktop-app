@@ -1493,7 +1493,7 @@ dependencies = [
 
 [[package]]
 name = "invid-setup"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "auto-launch",
  "serde",

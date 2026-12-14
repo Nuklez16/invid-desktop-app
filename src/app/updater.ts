@@ -5,7 +5,8 @@ export type UpdateState =
   | { phase: "checking" }
   | { phase: "downloading"; received: number; total: number | null }
   | { phase: "installing"; from: string; to: string }
-  | { phase: "error"; stage: "check" | "download" };
+  | { phase: "protecting" }
+  | { phase: "error"; stage: "check" | "download" | "migration" };
 
 const windows = navigator.userAgent.includes("Windows");
 
@@ -20,7 +21,7 @@ export const updatesSupported = isTauri() && (windows || navigator.userAgent.inc
  * there is nothing newer, "restarting" once the installer has taken over, and
  * "failed" after reporting an error state for the user to retry or skip.
  */
-export async function runStartupUpdate(report: (state: UpdateState) => void): Promise<"current" | "restarting" | "failed"> {
+export async function runStartupUpdate(report: (state: UpdateState) => void, manual = false): Promise<"current" | "restarting" | "failed" | "available"> {
   report({ phase: "checking" });
   let update: Update | null;
   try {
@@ -32,23 +33,35 @@ export async function runStartupUpdate(report: (state: UpdateState) => void): Pr
   if (!update) return "current";
 
   const { currentVersion: from, version: to } = update;
+  // A running workspace can still change device keys and preferences.
+  if (manual) {
+    await update.close().catch(() => undefined);
+    return "available";
+  }
+  let stage: "download" | "migration" = "download";
   let received = 0;
   let total: number | null = null;
   report({ phase: "downloading", received, total });
   try {
-    await update.downloadAndInstall((event) => {
+    await update.download((event) => {
       if (event.event === "Started") {
         total = event.data.contentLength ?? null;
       } else if (event.event === "Progress") {
         received += event.data.chunkLength;
         report({ phase: "downloading", received, total });
-      } else {
-        report({ phase: "installing", from, to });
       }
     }, { timeout: 120_000 });
+    // Download verifies the signed version, and install re-verifies the bytes.
+    stage = "migration";
+    report({ phase: "protecting" });
+    const { stageHandoff } = await import("./handoff");
+    await stageHandoff();
+    stage = "download";
+    report({ phase: "installing", from, to });
+    await update.install();
   } catch {
     await update.close().catch(() => undefined);
-    report({ phase: "error", stage: "download" });
+    report({ phase: "error", stage });
     return "failed";
   }
   // The Windows installer closes and restarts the app; on Linux the new

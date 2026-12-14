@@ -16,3 +16,6 @@ pub use invid_devices::video;
 pub mod identity;
 #[cfg(devices)]
 pub mod monitor;
+
+#[cfg(devices)]
+pub mod handoff;

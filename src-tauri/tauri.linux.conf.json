@@ -37,7 +37,7 @@
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEU3QzZDNkVGMUNBODAwNTEKUldSUkFLZ2M3OGJHNTNtOXBHM1BGaFFBdGhmWFREYkYrdnRQYmV1dXhOQWU1Q0ZldXJtVXhEY0UK",
       "endpoints": [
-        "https://updates.invid.au/linux-x64/latest.json"
+        "https://updates.invid.au/linux-x64/stable-v1.json"
       ],
       "requireSignedVersion": true
     }

@@ -13,6 +13,7 @@ permissions:
 jobs:
   build:
     if: github.ref == 'refs/heads/master'
+    environment: production-signing
     runs-on: windows-2025
     # The Rust tests add a debug build of the app crate before the release build.
     timeout-minutes: 60
@@ -78,6 +79,7 @@ jobs:
           if-no-files-found: error
 
   publish:
+    environment: production-publishing
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10

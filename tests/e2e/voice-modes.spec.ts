@@ -1,3 +1,4 @@
+import { routeRecord } from "./previewEngine";
 // What the Modes redesign added to Voice mode, against a real voice server
 // (see voiceServer.ts): categories, reordering channels, Channel info with a
 // description, user limits, the server log's options, the Files dialog's
@@ -10,7 +11,7 @@ import { expect, request as httpClient, test, type APIRequestContext, type Brows
 import { channels, person, redeemAdmin, shot, voiceServer, voiceServerAvailable, voiceTestOptions, type TestUser } from "./voiceServer";
 
 const SERVER = "Modes Server";
-const server = voiceServer({ name: SERVER });
+const server = voiceServer({ name: SERVER, independentPages: true });
 test.skip(!voiceServerAvailable, "No voice server with invid-relay beside this checkout");
 test.use(voiceTestOptions);
 
@@ -759,21 +760,15 @@ test("voice bar: the options menu, sharing through the system picker, and Discon
   await expect(person(caraPage, "ben")).toHaveCount(0, { timeout: 20_000 });
 });
 
-/**
- * The capture test seam (capture.ts): two screens and two windows with JPEG
- * thumbnails (base64, as the app sends them), and a socket that streams
- * 320×180 I420 frames of one colour at 10 a second. Like the app, every start
- * answers a new socket address, and a switch closes the running capture's
- * socket before it answers. `window.__endCapture(reason)` sends the "ended"
- * message; `window.__hideSource(id, hidden)` takes a source out of the list
- * (a window minimised or closed) or puts it back.
- */
+// The source picker uses synthetic thumbnails. The preview engine owns
+// the I420 source, encoder, encrypted transport and decoder.
 function fakeCapture() {
+  // Exercise the Windows picker UI in Chromium. The Linux UI always uses a portal.
+  Object.defineProperty(navigator, "userAgent", { value: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" });
   const w = window as unknown as Record<string, unknown>;
   const starts: unknown[] = [];
   const stops: string[] = [];
   const hidden = new Set<string>();
-  let live: { send(data: ArrayBuffer): void; close(): void } | null = null;
   w.__captureStarts = starts;
   w.__captureStops = () => stops.length;
   w.__hideSource = (id: string, hide: boolean) => (hide ? hidden.add(id) : hidden.delete(id));
@@ -784,56 +779,6 @@ function fakeCapture() {
     context.fillRect(0, 0, 32, 18);
     const bytes = new Uint8Array(await (await canvas.convertToBlob({ type: "image/jpeg" })).arrayBuffer());
     return btoa(String.fromCharCode(...bytes));
-  };
-  const frame = () => {
-    const width = 320;
-    const height = 180;
-    const luma = width * height;
-    const chroma = (width / 2) * (height / 2);
-    const buffer = new ArrayBuffer(9 + luma + 2 * chroma);
-    const view = new DataView(buffer);
-    view.setUint8(0, 1);
-    view.setUint32(1, width, true);
-    view.setUint32(5, height, true);
-    const body = new Uint8Array(buffer, 9);
-    body.fill(81, 0, luma);
-    body.fill(90, luma, luma + chroma);
-    body.fill(240, luma + chroma);
-    return buffer;
-  };
-  class FakeSocket {
-    binaryType = "blob";
-    readyState = 0;
-    onopen: ((event: unknown) => void) | null = null;
-    onmessage: ((event: { data: unknown }) => void) | null = null;
-    onclose: ((event: unknown) => void) | null = null;
-    private timer = 0;
-    constructor(readonly url: string) {
-      setTimeout(() => {
-        if (this.readyState !== 0) return;
-        this.readyState = 1;
-        this.onopen?.({});
-        this.timer = window.setInterval(() => this.send(frame()), 100);
-        live = this;
-      }, 0);
-    }
-    send(data: ArrayBuffer) {
-      if (this.readyState === 1) this.onmessage?.({ data });
-    }
-    close() {
-      if (this.readyState > 1) return;
-      this.readyState = 3;
-      clearInterval(this.timer);
-      if (live === this) live = null;
-      setTimeout(() => this.onclose?.({}), 0);
-    }
-  }
-  w.__endCapture = (reason: string) => {
-    const bytes = new TextEncoder().encode(reason);
-    const message = new Uint8Array(bytes.length + 1);
-    message[0] = 3;
-    message.set(bytes, 1);
-    live?.send(message.buffer);
   };
   const all = [
     { id: "screen:1", kind: "screen", name: "Main display", detail: "1920 × 1080 · Main", hue: 200 },
@@ -848,13 +793,9 @@ function fakeCapture() {
     }),
     start: async (options: { source: string }) => {
       starts.push(options);
-      // The new capture runs before the old one stops, whose socket closes before this answers.
-      live?.close();
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      return { url: `ws://capture.test/${starts.length}/${options.source}`, width: 320, height: 180, audio: false };
+      return `capture:${starts.length}/${options.source}`;
     },
-    stop: async (url: string) => { stops.push(url); },
-    socket: (url: string) => new FakeSocket(url),
+    stop: (url: string) => stops.push(url),
   };
 }
 
@@ -863,21 +804,13 @@ test("in-app picker: fake screens and windows, a live share the other side sees,
   const anaPage = await online(browser, ana, fakeCapture);
   const benPage = await online(browser, ben);
   await expect(block(anaPage, "Lobby")).toContainText("ben");
-  const native = await anaPage.evaluate(() => typeof (window as unknown as { MediaStreamTrackGenerator?: unknown }).MediaStreamTrackGenerator === "function"
-    && typeof VideoFrame === "function" && typeof AudioWorkletNode === "function");
+  // Enable native source listing only after the direct test connection.
+  await anaPage.evaluate(() => { Object.assign(window, { isTauri: true }); });
 
   const bar = voiceBar(anaPage);
   await bar.getByRole("button", { name: "More voice options" }).click();
   await anaPage.getByRole("menu", { name: "Voice options" }).getByRole("menuitem", { name: "Share your screen" }).click();
   const popover = anaPage.getByRole("dialog", { name: "Share your screen" });
-  if (!native) {
-    // Without MediaStreamTrackGenerator and VideoFrame the seam is not used: the system picker it is.
-    console.warn("[voice-modes] MediaStreamTrackGenerator/VideoFrame unavailable: checked the system-picker fallback only.");
-    await expect(popover).toContainText("Your system will ask what to share.");
-    await expect(popover.getByRole("radiogroup")).toHaveCount(0);
-    return;
-  }
-
   // Screens and Windows, each a radio group of tiles with the first chosen.
   await expect(popover).not.toContainText("Your system will ask what to share.");
   const kinds = popover.getByRole("group", { name: "Source type" });
@@ -922,7 +855,7 @@ test("in-app picker: fake screens and windows, a live share the other side sees,
   await shot(benPage, "105-voice-share-from-picker");
 
   // Change source: the picker again, then Switch source keeps the share live,
-  // though the first capture's socket closes while the switch is answered.
+  // though the first capture ends while the switch is answered.
   await bar.getByRole("button", { name: "More voice options" }).click();
   await anaPage.getByRole("menu", { name: "Voice options" }).getByRole("menuitem", { name: "Screen share (live)" }).click();
   const live = anaPage.getByRole("dialog", { name: "You're sharing" });
@@ -951,8 +884,8 @@ test("in-app picker: fake screens and windows, a live share the other side sees,
   await expect(live).toHaveCount(0);
 
   // The capture ends by itself (the window closed): the share stops and says why.
-  await anaPage.evaluate(() => (window as unknown as { __endCapture: (reason: string) => void }).__endCapture("The shared window was closed."));
-  await expect(toasts(anaPage, "Screen share ended")).toContainText("The shared window was closed.");
+  await anaPage.evaluate(() => (window as unknown as { __endCapture: () => Promise<void> }).__endCapture());
+  await expect(toasts(anaPage, "Screen share ended")).toContainText("The screen or window is no longer available.");
   await expect(bar.getByTitle("You're sharing your screen")).toHaveCount(0);
   await expect(stage).toHaveCount(0, { timeout: 20_000 });
   await expect.poll(() => anaPage.evaluate(() => (window as unknown as { __captureStops: () => number }).__captureStops())).toBeGreaterThan(0);
@@ -964,21 +897,13 @@ test("a server without the new features: no Category type, no Description or Use
   const page = await server.openApp(browser, ana);
   // An older server: its hello has no features and no categories.
   let rewritten = 0;
-  await page.routeWebSocket(/\/api\/ws/, (socket) => {
-    const real = socket.connectToServer();
-    real.onMessage((message) => {
-      if (typeof message === "string" && message.includes('"event":"hello"')) {
-        const hello = JSON.parse(message) as Record<string, unknown>;
-        if (hello.event === "hello") {
-          delete hello.features;
-          delete hello.categories;
-          rewritten += 1;
-          socket.send(JSON.stringify(hello));
-          return;
-        }
-      }
-      socket.send(message);
-    });
+  routeRecord(page, message => {
+    const hello = JSON.parse(message);
+    if (hello.event !== "hello") return message;
+    delete hello.features;
+    delete hello.categories;
+    rewritten++;
+    return JSON.stringify(hello);
   });
   await connectTo(page);
   await voiceUp(page);

@@ -66,8 +66,12 @@ export function App() {
     toast("Checking for updates");
     const result = await runStartupUpdate((state) => {
       if (state.phase !== "checking") setManual(state);
-    });
+    }, true);
     checking.current = false;
+    if (result === "available") {
+      setManual(null);
+      toast("Update available", "Quit and reopen Invid to upgrade safely.");
+    }
     if (result === "current") {
       setManual(null);
       toast("You're up to date", `Invid Desktop v${__APP_VERSION__} is the latest version.`);
@@ -144,11 +148,16 @@ function Workspace({ session, onSignedOut }: { session: Session; onSignedOut: ()
       });
     };
     refresh.current();
-    const poll = setInterval(() => refresh.current(), SUMMARY_POLL_MS);
+    // Suspend background requests during an outage. Refresh immediately
+    // when connectivity returns without changing explicit user requests.
+    const refreshOnline = () => { if (navigator.onLine) refresh.current(); };
+    window.addEventListener("online", refreshOnline);
+    const poll = setInterval(refreshOnline, SUMMARY_POLL_MS);
     const stopPresence = keepPresence(session);
     return () => {
       view.abort();
       clearInterval(poll);
+      window.removeEventListener("online", refreshOnline);
       stopPresence();
     };
   }, [session]);

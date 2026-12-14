@@ -8,6 +8,7 @@
 // tunnel and its certificate prompt are not covered here (see
 // src-tauri/src/tunnel.rs and its tests).
 
+import { attachEngine, voiceSecured } from "./previewEngine";
 import { readdirSync, readFileSync } from "node:fs";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
@@ -59,6 +60,7 @@ let passesIssued = 0;
 test.skip(!available, `No voice server with invid-relay at ${serverDir}`);
 test.describe.configure({ mode: "serial" });
 test.use({
+  actionTimeout: 20_000,
   viewport: { width: 1280, height: 800 },
   // The test server's certificate is self-signed.
   ignoreHTTPSErrors: true,
@@ -93,9 +95,10 @@ test.beforeAll(async () => {
   daemon = spawn(process.execPath, ["src/main.ts", "--data", dataDir, "--keys", keys], { cwd: serverDir });
   let output = "";
   await new Promise<void>((done, fail) => {
-    const timer = setTimeout(() => fail(new Error(`The voice server did not start:\n${output}`)), 30_000);
+    const timer = setTimeout(() => fail(new Error("The voice server did not start")), 30_000);
     const read = (chunk: Buffer) => {
-      output += chunk;
+      if (output.includes("Apps connect on port")) return;
+      output = (output + chunk).slice(-8192);
       if (output.includes("Apps connect on port")) {
         clearTimeout(timer);
         done();
@@ -103,7 +106,7 @@ test.beforeAll(async () => {
     };
     daemon!.stdout!.on("data", read);
     daemon!.stderr!.on("data", read);
-    daemon!.once("exit", () => fail(new Error(`The voice server stopped:\n${output}`)));
+    daemon!.once("exit", () => fail(new Error("The voice server stopped during startup")));
   });
 });
 
@@ -123,6 +126,13 @@ test.afterAll(async () => {
  */
 const profiles = new Map<number, BrowserContext>();
 
+test.afterEach(async () => {
+  // End the QUIC session while retaining the device's key store for the next launch.
+  for (const profile of profiles.values()) {
+    for (const page of profile.pages()) if (!page.isClosed()) await page.close();
+  }
+});
+
 /** The app, signed in as `user` through a remembered session, on a mocked Invid.au. */
 async function openApp(browser: Browser, user: typeof ana): Promise<Page> {
   let context = profiles.get(user.id);
@@ -133,6 +143,7 @@ async function openApp(browser: Browser, user: typeof ana): Promise<Page> {
   }
   for (const open of context.pages()) await open.close();
   const page = await context.newPage();
+  await attachEngine(page, Number(address.split(":")[1]), join(dataDir, "tls", "self-signed.crt"));
   await page.addInitScript((account) => {
     // Settings and saved servers start afresh in each test; the device's keys stay.
     if (!sessionStorage.getItem("e2e.started")) {
@@ -140,7 +151,7 @@ async function openApp(browser: Browser, user: typeof ana): Promise<Page> {
       localStorage.clear();
     }
     localStorage.setItem("invid.session", JSON.stringify({ refreshToken: "refresh", user: account }));
-    // Chromium's fake microphone beeps steadily, which noise suppression and
+    // The preview engine generates a periodic tone, which noise suppression and
     // automatic gain learn to fade out as background noise. Off, the beep
     // stays a voice for as long as the test runs.
     if (!localStorage.getItem("invid.voice.prefs")) {
@@ -201,9 +212,9 @@ const shot = async (page: Page, name: string) => {
 };
 
 const channels = (page: Page) => page.getByRole("navigation", { name: "Channels" });
-// Whether someone shows as talking. Chromium's fake microphone beeps once a
-// second and the indicator follows each beep, so these watch every frame:
-// a check made once a second can land in the gap between beeps every time.
+// Whether someone shows as talking. The preview engine emits a tone every
+// 750 ms and the indicator follows each beep, so these watch every frame:
+// a single check can land in the gap between beeps.
 async function talks(page: Page, name: string, timeout = 20_000) {
   await page.waitForFunction((who) => {
     const row = [...document.querySelectorAll('nav[aria-label="Channels"] button.vmember')].find((item) => item.getAttribute("aria-label")?.split(",")[0] === who);
@@ -737,8 +748,8 @@ const EMOJI_PNG = png(32, 32, (x, y) => {
   return d > 15 ? [0, 0, 0, 0] : d > 11 ? [242, 32, 67, 255] : [255, 200, 60, 255];
 });
 const PNG = png(320, 180, (x, y) => [40 + Math.round(x / 2), 30 + Math.round(y / 3), 120 - Math.round(y / 3), 255]);
-/** The red of your own name, as in direct messages. */
-const OWN_RED = "rgb(242, 32, 67)";
+/** The configured server default for names without a role colour. */
+const SERVER_NAME_COLOUR = "rgb(153, 170, 181)";
 
 test("chat: custom emoji from the panel, shortcuts, uploads, typing, away, the server log and connection quality", async ({ browser }) => {
   test.setTimeout(120_000);
@@ -750,7 +761,7 @@ test("chat: custom emoji from the panel, shortcuts, uploads, typing, away, the s
   const added = await operator.post("/api/emojis", { data: { name: "pog", data: EMOJI_PNG.toString("base64") } });
   expect(added.ok(), await added.text()).toBe(true);
   expect((await operator.post("/api/emojis", { data: { name: "nope", data: Buffer.from("<svg/>").toString("base64") } })).status()).toBe(400);
-  expect((await operator.put("/api/settings", { data: { maxVideoMb: 0 } })).ok()).toBe(true);
+  expect((await operator.put("/api/settings", { data: { maxVideoMb: 0, nameColour: "#99aab5" } })).ok()).toBe(true);
 
   const anaPage = await openApp(browser, ana);
   const benPage = await openApp(browser, ben);
@@ -766,7 +777,7 @@ test("chat: custom emoji from the panel, shortcuts, uploads, typing, away, the s
   const anaTyping = anaPage.locator(".vtyping");
   await expect(anaTyping).toContainText("ben is typing…");
   const benColour = await anaTyping.locator("strong").evaluate((name) => getComputedStyle(name).color);
-  expect(benColour).not.toBe(OWN_RED);
+  expect(benColour).toBe(SERVER_NAME_COLOUR);
   await expect(benPage.locator(".vtyping")).toBeEmpty();
 
   // A shortcut being typed offers emoji, the server's own first.
@@ -785,9 +796,9 @@ test("chat: custom emoji from the panel, shortcuts, uploads, typing, away, the s
   await expect.poll(() => line.getByRole("img", { name: ":pog:" }).evaluate((image: HTMLImageElement) => image.complete && image.naturalWidth)).toBe(32);
   await expect(line).toContainText("🔥");
   await expect(anaTyping).toBeEmpty();
-  // Names keep their colours in the chat; your own is red.
+  // The server colour applies to both the sender and the recipient.
   expect(await line.locator(".line__meta strong").evaluate((name) => getComputedStyle(name).color)).toBe(benColour);
-  await expect(benPage.locator(".line").filter({ hasText: "well played" }).locator(".line__meta strong")).toHaveCSS("color", OWN_RED);
+  await expect(benPage.locator(".line").filter({ hasText: "well played" }).locator(".line__meta strong")).toHaveCSS("color", SERVER_NAME_COLOUR);
 
   // The picker inserts the server's emoji too.
   await anaPage.getByRole("button", { name: "Emoji" }).click();
@@ -1201,10 +1212,10 @@ test("end-to-end encryption: nothing readable at rest, security codes, encrypted
   const benChat = () => benPage.getByRole("log", { name: "Lobby text chat" });
   const line = (chat: ReturnType<typeof benChat>, text: string) => chat.locator(".line").filter({ has: chat.page().locator(".line__text", { hasText: text }) }).last();
 
-  // Voice is encrypted in a worker, and still heard both ways.
+  // Check the Rust engine’s negotiated state on both sides.
   for (const page of [anaPage, benPage]) {
     await expect(page.getByRole("status").filter({ hasText: "Voice connected" })).toBeVisible({ timeout: 20_000 });
-    expect(page.workers().some((worker) => worker.url().includes("e2ee.worker"))).toBe(true);
+    await expect.poll(() => voiceSecured(page), { timeout: 20_000 }).toBe(true);
   }
   // (Ben is still muted by an admin from the first test, which heard both ways.)
   await talks(benPage, "ana", 20_000);
@@ -1250,7 +1261,7 @@ test("end-to-end encryption: nothing readable at rest, security codes, encrypted
   await anaPage.getByRole("menuitem", { name: "Client info" }).click();
   const benAsSeen = anaPage.getByRole("region", { name: "ben's security code" });
   await expect(benAsSeen.locator(".vcode__digits")).toHaveText(/^(\d{5}){12}$/);
-  await expect(benAsSeen).toContainText("Compare this with what ben sees as their own code");
+  await expect(benAsSeen).toContainText("Compare this code with ben over a separate trusted channel before confirming.");
   await shot(anaPage, "46-voice-security-code");
   const seenByAna = await benAsSeen.locator(".vcode__digits").getAttribute("aria-label");
   await anaPage.keyboard.press("Escape");
@@ -1292,10 +1303,25 @@ test("end-to-end encryption: nothing readable at rest, security codes, encrypted
   await expect(line(newBenChat, "while you were out")).toBeVisible({ timeout: 60_000 });
   await expect(line(newBenChat, "secret words")).toBeVisible();
   await shot(newBen, "49-voice-keys-shared");
-  // Looking at his client info is how Ana checks; the mark goes.
+  // Opening the dialog must not implicitly approve a changed device.
   await person(anaPage, "ben").click({ button: "right" });
   await anaPage.getByRole("menuitem", { name: "Client info" }).click();
-  await expect(anaPage.getByRole("region", { name: "ben's security code" }).getByRole("alert")).toContainText("security keys changed");
+  await expect(benAsSeen.getByRole("alert").filter({ hasText: "security keys changed" })).toBeVisible();
+  await anaPage.keyboard.press("Escape");
+  await expect(person(anaPage, "ben")).toHaveAttribute("aria-label", /security keys changed/);
+  await person(newBen, "ben").click({ button: "right" });
+  await newBen.getByRole("menuitem", { name: "Client info" }).click();
+  const replacement = newBen.getByRole("region", { name: "Your security code" }).locator(".vcode__digits");
+  await expect(replacement).toHaveText(/^(\d{5}){12}$/);
+  const changedCode = await replacement.getAttribute("aria-label");
+  expect(changedCode).toBeTruthy();
+  expect(changedCode).not.toBe(seenByAna);
+  await newBen.keyboard.press("Escape");
+  await person(anaPage, "ben").click({ button: "right" });
+  await anaPage.getByRole("menuitem", { name: "Client info" }).click();
+  await expect(benAsSeen.locator(".vcode__digits")).toHaveAttribute("aria-label", changedCode!);
+  await benAsSeen.getByRole("button", { name: "I compared the code and it matches" }).click();
+  await expect(benAsSeen).toContainText("Security code verified");
   await anaPage.keyboard.press("Escape");
   await expect(person(anaPage, "ben")).not.toHaveAttribute("aria-label", /security keys changed/);
 
@@ -1303,7 +1329,8 @@ test("end-to-end encryption: nothing readable at rest, security codes, encrypted
   // a history device, which everyone's apps share their keys with, and the
   // header says the operator could read text history.
   const operator = await httpClient.newContext({ baseURL: panel });
-  expect((await operator.post("/api/login", { data: { password: "panel-password-1" } })).ok()).toBe(true);
+  const setup = await operator.post("/api/setup", { data: { code: setupCode, password: "panel-password-1" } });
+  if (!setup.ok()) expect((await operator.post("/api/login", { data: { password: "panel-password-1" } })).ok()).toBe(true);
   expect((await operator.put("/api/settings", { data: { historyEscrow: true } })).ok()).toBe(true);
   const notice = anaPage.locator(".voice__channel-head").getByRole("img", { name: "History on this server can be read by its operator" });
   await expect(notice).toBeVisible();

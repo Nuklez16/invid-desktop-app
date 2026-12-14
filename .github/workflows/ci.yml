@@ -45,6 +45,7 @@ jobs:
       # the types without checking them; tsc skips *.test.ts because there are
       # no Node type definitions in the project.
       - run: npm run test:unit
+      - run: bash scripts/test-upgrade-feed.sh
       - run: npx playwright install --with-deps chromium
       # Type-checks and builds both frontends, then runs the browser suite.
       # tests/e2e/voice.spec.ts skips itself: it needs a voice server checkout.
@@ -130,3 +131,28 @@ jobs:
       - name: Test the app crate
         working-directory: src-tauri
         run: cargo test --locked
+
+  session-policy:
+    # Public pull requests stay on disposable hosted infrastructure.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: native
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y libpulse-dev libopus-dev gnome-keyring dbus-x11
+      # Format workspace members, leaving the external legacy engine under its own checks.
+      - run: cargo fmt --check
+      - run: cargo clippy --locked -p invid-core -p invid-update --all-targets -- -D warnings
+      - run: cargo test --locked -p invid-core -p invid-update
+      - name: Import through a disposable Secret Service
+        run: |
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          export HOME=$(mktemp -d) XDG_RUNTIME_DIR=$(mktemp -d)
+          dbus-run-session -- bash -ec '
+            head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+            cargo test --locked -p invid-core --lib migration::tests::protected_import -- --ignored --exact
+          '

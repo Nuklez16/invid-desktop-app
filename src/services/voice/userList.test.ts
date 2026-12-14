@@ -125,6 +125,13 @@ test('a time-out sent with a known member is kept', () => {
   assert.equal(cleanKnownMember({ userId: 4, name: 'di', roleIds: [], lastSeen: null, timeoutUntil: 'x' })?.timeoutUntil, undefined);
 });
 
+test('delayed presence after a ban only adds ordinary leavers to the offline list', () => {
+  const knownBefore = [known(1, 'ana', [], 5), known(2, 'bo', [], 5)];
+  const knownAfter = withoutKnownMember(knownBefore, 1);
+  const before = [live(1, 'ana'), live(2, 'bo')];
+  assert.deepEqual(withLeavers(knownAfter, before, [], 7000, new Set([1])), [known(2, 'bo', [], 7000)]);
+});
+
 test('member.forgotten takes someone who left or was banned off the list, and nobody else', () => {
   const list = [known(1, 'ana'), known(2, 'ben'), known(3, 'cy')];
   assert.deepEqual(withoutKnownMember(list, 2).map((member) => member.userId), [1, 3]);

@@ -100,7 +100,11 @@ impl Transport {
         let mut config = quinn::ClientConfig::new(Arc::new(crypto));
         let mut transport = quinn::TransportConfig::default();
         transport
-            .keep_alive_interval(Some(Duration::from_secs(5)))
+            // A killed relay sends no close. A first unacknowledged ping can
+            // restart QUIC's idle clock once. Leave time for that ping within
+            // the desktop's ten-second loss detection budget on healthy paths.
+            .keep_alive_interval(Some(Duration::from_secs(2)))
+            .max_idle_timeout(Some(Duration::from_secs(7).try_into()?))
             .datagram_send_buffer_size(1024 * 1024)
             .datagram_receive_buffer_size(Some(2 * 1024 * 1024));
         config.transport_config(Arc::new(transport));
@@ -116,12 +120,18 @@ impl Transport {
         // The handshake: no answer at all is almost always UDP blocked on the
         // way (only TCP forwarded), as the sign-in before it worked over TCP.
         let connection = match timeout(OPEN_TIMEOUT, endpoint.connect(addr, host)?).await {
-            Err(_) | Ok(Err(quinn::ConnectionError::TimedOut)) => return Err(OpenFailure::Unreachable.into()),
-            Ok(Err(quinn::ConnectionError::TransportError(error))) if is_crypto(error.code.into()) => {
+            Err(_) | Ok(Err(quinn::ConnectionError::TimedOut)) => {
+                return Err(OpenFailure::Unreachable.into());
+            }
+            Ok(Err(quinn::ConnectionError::TransportError(error)))
+                if is_crypto(error.code.into()) =>
+            {
                 // This side refused the server's certificate.
                 return Err(OpenFailure::Certificate.into());
             }
-            Ok(Err(quinn::ConnectionError::ConnectionClosed(close))) if is_crypto(close.error_code.into()) => {
+            Ok(Err(quinn::ConnectionError::ConnectionClosed(close)))
+                if is_crypto(close.error_code.into()) =>
+            {
                 // The server refused this side's TLS: no suite or group in common.
                 return Err(OpenFailure::Incompatible.into());
             }
@@ -143,7 +153,9 @@ impl Transport {
             if text_recv.read_u8().await? != 2 {
                 return Ok(Err(OpenFailure::Incompatible));
             }
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Ok((send, recv, text_send, text_recv)))
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Ok((
+                send, recv, text_send, text_recv,
+            )))
         })
         .await;
         let (send, recv, text_send, text_recv) = match streams {
@@ -192,7 +204,9 @@ impl Transport {
         Ok(())
     }
     pub async fn read(recv: &mut RecvStream) -> Result<Vec<u8>> {
-        Self::next(recv).await?.ok_or_else(|| "stream finished".into())
+        Self::next(recv)
+            .await?
+            .ok_or_else(|| "stream finished".into())
     }
     /// The next record, or None when the stream finished cleanly between
     /// records. A finish inside a record is an error.
@@ -253,7 +267,10 @@ mod tests {
             Err(rustls::Error::General("test".into()))
         }
         fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            vec![SignatureScheme::ED25519, SignatureScheme::ECDSA_NISTP256_SHA256]
+            vec![
+                SignatureScheme::ED25519,
+                SignatureScheme::ECDSA_NISTP256_SHA256,
+            ]
         }
     }
 

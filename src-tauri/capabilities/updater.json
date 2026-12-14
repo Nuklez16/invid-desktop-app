@@ -11,7 +11,8 @@
   ],
   "permissions": [
     "updater:allow-check",
-    "updater:allow-download-and-install",
+    "updater:allow-download",
+    "updater:allow-install",
     "core:resources:allow-close"
   ]
 }

@@ -2652,7 +2652,7 @@ dependencies = [
 
 [[package]]
 name = "invid-desktop-app"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "ashpd",
  "aws-lc-rs",
@@ -2678,6 +2678,7 @@ dependencies = [
  "tauri-plugin-notification",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "wasapi",
@@ -2685,6 +2686,7 @@ dependencies = [
  "windows",
  "windows-capture",
  "yuv",
+ "zeroize",
 ]
 
 [[package]]

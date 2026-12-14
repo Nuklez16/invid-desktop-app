@@ -307,6 +307,7 @@ export class VoiceClient {
         }, RESTARTING_FORGET_MS);
       },
       left: () => this.forgetTarget(),
+      forgotten: new Set(),
       holdKnownChange: (change) => void this.knownChanges?.push(change),
       refreshKnown: () => void this.listMembers().catch(() => undefined),
       startMedia: (channelId) => this.startMedia(channelId),
@@ -636,6 +637,7 @@ export class VoiceClient {
    * held in memory and the decrypted attachments.
    */
   private teardown(forget: boolean): void {
+    this.events.forgotten.clear();
     this.voiceRoster = undefined;
     this.voiceGeneration = undefined;
     this.nativeText?.close();

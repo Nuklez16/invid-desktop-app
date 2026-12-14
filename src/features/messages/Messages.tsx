@@ -144,11 +144,16 @@ export function Messages({ session, hidden, home, voice, voiceOpen, onMode, pref
   useEffect(() => {
     peopleRun.current = new AbortController();
     loadPeople();
+    const pollList = () => { if (navigator.onLine && !document.hidden) void loadList(); };
+    const pollPeople = () => { if (navigator.onLine) loadPeople(); };
+    const resume = () => { pollList(); pollPeople(); };
+    window.addEventListener("online", resume);
     const timers = [
-      setInterval(() => { if (!document.hidden) void loadList(); }, LIST_POLL_MS),
-      setInterval(loadPeople, FRIENDS_POLL_MS),
+      setInterval(pollList, LIST_POLL_MS),
+      setInterval(pollPeople, FRIENDS_POLL_MS),
     ];
     return () => {
+      window.removeEventListener("online", resume);
       timers.forEach(clearInterval);
       listRun.current?.abort();
       peopleRun.current.abort();

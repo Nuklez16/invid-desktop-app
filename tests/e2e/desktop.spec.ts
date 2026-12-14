@@ -34,7 +34,7 @@ function conversation(id: string, name: string, people: object[], extra: object 
 
 interface Api {
   calls: string[];
-  messages: Record<string, object>[];
+  messages: Record<string, unknown>[];
   pinned: boolean;
   read: boolean;
   readBody: unknown;
@@ -997,7 +997,7 @@ test.describe("start-up update on Windows", () => {
   test.use({ userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130 Safari/537.36" });
 
   // Stands in for the Tauri runtime: the first update check fails, the second
-  // finds 0.2.2 and streams a 4 MB download that pauses half way.
+  // finds 1.1.0 and streams a 4 MB download that pauses half way.
   const fakeTauri = (page: Page) => page.addInitScript(() => {
     const callbacks = new Map<number, (message: unknown) => void>();
     let nextId = 1;
@@ -1014,9 +1014,18 @@ test.describe("start-up update on Windows", () => {
       async invoke(command: string, args: { onEvent?: { id: number } }) {
         if (command === "plugin:updater|check") {
           if (checks++ === 0) throw new Error("offline");
-          return { rid: 1, currentVersion: "0.2.1", version: "0.2.2", rawJson: {} };
+          return { rid: 1, currentVersion: "1.0.0", version: "1.1.0", rawJson: {} };
         }
-        if (command === "plugin:updater|download_and_install") {
+        if (command === "stage_handoff") {
+          if (localStorage.getItem("test-refuse")) throw new Error("keyring unavailable");
+          const data = JSON.parse(new TextDecoder().decode(args as unknown as Uint8Array));
+          view.protectedSchema = data.schema;
+        }
+        if (command === "plugin:updater|install") {
+          view.installerStarted = true;
+          return new Promise(() => undefined);
+        }
+        if (command === "plugin:updater|download") {
           const send = callbacks.get(args.onEvent!.id)!;
           const half = 2 * 1_048_576;
           send({ index: 0, message: { event: "Started", data: { contentLength: 2 * half } } });
@@ -1024,7 +1033,7 @@ test.describe("start-up update on Windows", () => {
           await new Promise<void>((resume) => { view.finishDownload = resume; });
           send({ index: 2, message: { event: "Progress", data: { chunkLength: half } } });
           send({ index: 3, message: { event: "Finished" } });
-          return new Promise(() => undefined); // the installer takes over from here
+          return 2;
         }
         return null;
       },
@@ -1047,8 +1056,25 @@ test.describe("start-up update on Windows", () => {
 
     await page.evaluate(() => (window as unknown as { finishDownload: () => void }).finishDownload());
     await expect(status).toContainText("Installing update");
-    await expect(status).toContainText("v0.2.1 → v0.2.2");
+    await expect(status).toContainText("v1.0.0 → v1.1.0");
     await shot(page, "09-update-install");
+    expect(await page.evaluate(() => (window as unknown as Record<string, unknown>).protectedSchema)).toBe(1);
+    expect(await page.evaluate(() => (window as unknown as Record<string, unknown>).installerStarted)).toBe(true);
+  });
+
+  test("a failed keyring handoff prevents installation and preserves the original profile", async ({ page }) => {
+    await fakeTauri(page);
+    await page.goto("/");
+    await page.evaluate(() => {
+      localStorage.setItem("test-refuse", "yes");
+      localStorage.setItem("invid.spell.words", '["unchanged"]');
+    });
+    await page.getByRole("button", { name: "Try again" }).click();
+    await expect(page.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "50");
+    await page.evaluate(() => (window as unknown as { finishDownload: () => void }).finishDownload());
+    await expect(page.locator(".boot")).toContainText("Upgrade paused");
+    expect(await page.evaluate(() => (window as unknown as Record<string, unknown>).installerStarted)).toBeUndefined();
+    expect(await page.evaluate(() => localStorage.getItem("invid.spell.words"))).toBe('["unchanged"]');
   });
 
   test("a failed check can be skipped", async ({ page }) => {
@@ -1079,4 +1105,24 @@ test("a saved server can be chosen to connect to on startup, one at a time", asy
   expect(saved.map((server) => [server.name, Boolean(server.startup)])).toEqual([["Home", true], ["Work", false]]);
   await page.getByRole("button", { name: /Home/ }).first().click();
   await expect(page.getByRole("menuitemcheckbox", { name: "Connect to Home on startup" })).toHaveAttribute("aria-checked", "true");
+});
+
+test("background polling pauses offline and resumes immediately when online", async ({ page }) => {
+  const paths: string[] = [];
+  const polls = ["/mobile/unread-summary", "/mobile/presence/heartbeat", "/mobile/messages/conversations", "/mobile/friends/pending"];
+  page.on("request", request => {
+    const path = new URL(request.url()).pathname;
+    if (polls.includes(path)) paths.push(path);
+  });
+  await page.clock.install();
+  await mockApi(page);
+  await logIn(page);
+  await expect.poll(() => paths).toEqual(expect.arrayContaining(polls));
+  await page.context().setOffline(true);
+  await expect.poll(() => page.evaluate(() => navigator.onLine)).toBe(false);
+  paths.length = 0;
+  await page.clock.runFor("02:10");
+  expect(paths).toEqual([]);
+  await page.context().setOffline(false);
+  await expect.poll(() => paths).toEqual(expect.arrayContaining(polls));
 });

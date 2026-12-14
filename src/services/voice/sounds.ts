@@ -91,6 +91,11 @@ async function store<T>(mode: IDBTransactionMode, work: (store: IDBObjectStore) 
 
 let packs: Promise<CustomPack[]> | undefined;
 
+/** Migration must distinguish an unreadable store from an empty one. */
+export function packsForMigration(): Promise<CustomPack[]> {
+  return store<CustomPack[]>("readonly", (items) => items.getAll());
+}
+
 export function customPacks(): Promise<CustomPack[]> {
   packs ??= store<CustomPack[]>("readonly", (items) => items.getAll()).catch(() => []);
   return packs;

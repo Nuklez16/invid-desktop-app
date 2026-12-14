@@ -29,15 +29,18 @@ trap 'rm -rf "$scratch"' EXIT
 r2() { aws --endpoint-url "$endpoint" "$@"; }
 
 declare -A keys shas
+(cd native && cargo build --release --locked -p invid-update)
 for kind in appimage deb rpm; do
   file="$artifact_dir/${files[$kind]}"
   [[ -s $file && -s $file.sig && -s $file.sha256 ]] || { printf 'Missing %s, its .sig or its .sha256 for version %s.\n' "${files[$kind]}" "$version" >&2; exit 1; }
   (cd "$artifact_dir" && sha256sum --check --quiet "${files[$kind]}.sha256")
+  native/target/release/invid-update "$kind" "$version" "$file"
   shas[$kind]=$(sha256sum "$file" | cut -d ' ' -f 1)
   keys[$kind]="$prefix/${version}/InvidDesktop-${shas[$kind]}-${suffix[$kind]}"
 done
 
-feed_key="$prefix/latest.json"
+source scripts/upgrade-feed.sh
+select_feed
 if r2 s3api head-object --bucket "$bucket" --key "$feed_key" >/dev/null 2>"$scratch/head.err"; then
   r2 s3 cp "s3://$bucket/$feed_key" "$scratch/current.json" --only-show-errors
   status=200
@@ -90,16 +93,13 @@ for kind in appimage deb rpm; do
   printf 'Uploaded %s\n' "${files[$kind]}"
 done
 
+seed_bridge_feed
 r2 s3 cp "$scratch/latest.json" "s3://$bucket/$feed_key" \
   --content-type application/json --cache-control 'no-store' --only-show-errors
 r2 s3 cp "s3://$bucket/$feed_key" "$scratch/published.json" --only-show-errors
 cmp "$scratch/latest.json" "$scratch/published.json"
-printf 'Published Linux x64 update %s to %s/%s\n' "$version" "$bucket" "$feed_key"
-
-public=$(curl --silent --max-time 20 --output /dev/null --write-out '%{http_code}' \
-  "$origin/$feed_key?published=$(date +%s)" || true)
-if [[ $public == 200 ]]; then
-  printf 'The feed is public at %s/%s\n' "$origin" "$feed_key"
-else
-  printf 'Warning: %s/%s answered %s. Check it from a normal network before relying on the update.\n' "$origin" "$feed_key" "$public"
-fi
+# A successful bucket read alone does not establish public availability.
+curl --fail --silent --show-error --max-time 20 \
+  "$origin/$feed_key?published=$(date +%s)" -o "$scratch/public.json"
+cmp "$scratch/latest.json" "$scratch/public.json"
+printf 'Verified %s update %s at %s/%s\n' "$prefix" "$version" "$origin" "$feed_key"

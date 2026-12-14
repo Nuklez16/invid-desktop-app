@@ -38,3 +38,4 @@ dist-ssr
 # Local Claude Code skills
 .claude/skills/
 skills-lock.json
+/native/target/
