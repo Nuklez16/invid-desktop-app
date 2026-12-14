@@ -2,7 +2,10 @@ name: Linux x64 packages
 
 # Builds the AppImage, the .deb (Debian, Ubuntu) and the .rpm (Fedora) from
 # master, then installs each package on its own distribution to prove every
-# library the app links to is there. Linux has no update feed: the packages
+# library the app links to is there, and starts it there (scripts/smoke-linux.sh)
+# to prove it can draw text and emoji. Google's COLRv1 Noto Color Emoji is
+# installed for that: the 0.6.5 AppImage stopped at the first emoji on systems
+# with it (src-tauri/src/fonts.rs). Linux has no update feed: the packages
 # go on the GitHub release, and Linux users update by installing a newer one.
 # Voice is Windows-only for now, so the Linux app has messages without voice.
 
@@ -93,8 +96,15 @@ jobs:
     needs: linux-x64
     runs-on: ubuntu-latest
     container: fedora:latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    env:
+      # The container runs as root, without the user namespaces WebKit's
+      # sandbox needs. Only here, for the smoke test.
+      WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS: "1"
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          sparse-checkout: scripts
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: invid-desktop-linux-x64
@@ -112,14 +122,39 @@ jobs:
           rpm -ql "$name" | grep -q '\.desktop$'
           rpm -q libappindicator-gtk3
           echo "Installed $(rpm -q "$name") at $binary"
-          dnf remove -y "$name"
+          echo "binary=$binary" >> "$GITHUB_ENV"
+          echo "package=$name" >> "$GITHUB_ENV"
+      - name: Install Xvfb and a COLRv1 emoji font
+        run: |
+          set -euo pipefail
+          dnf install -y xorg-x11-server-Xvfb xorg-x11-xauth dbus-daemon dbus-tools mesa-dri-drivers fontconfig curl
+          scripts/install-colrv1-emoji.sh
+      - name: Start the installed app and draw emoji
+        run: scripts/smoke-linux.sh "$binary"
+      # The AppImage carries its own WebKitGTK (Ubuntu 22.04's), the one that crashed.
+      - name: Start the AppImage and draw emoji
+        run: scripts/smoke-linux.sh linux-artifact/*.AppImage
+      # Not a pass or fail: whether the AppImage's WebKitGTK still crashes
+      # without the app's guard, which shows the test above can catch it.
+      - name: Without the colour font guard (for information)
+        run: |
+          if INVID_SYSTEM_COLOUR_FONTS=1 scripts/smoke-linux.sh linux-artifact/*.AppImage; then
+            echo "::notice::Without the guard the AppImage drew COLRv1 emoji: its WebKitGTK no longer crashes on them."
+          else
+            echo "::notice::Without the guard the AppImage fails on COLRv1 emoji, as 0.6.5 did. The guard is still needed."
+          fi
+      - name: Remove the .rpm
+        run: dnf remove -y "$package"
 
   # The same for the .deb, with apt on the newest Ubuntu runner.
   ubuntu:
     needs: linux-x64
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          sparse-checkout: scripts
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: invid-desktop-linux-x64
@@ -138,4 +173,13 @@ jobs:
           test -x "$binary"
           if ldd "$binary" | grep 'not found'; then echo "Missing libraries on Ubuntu"; exit 1; fi
           echo "Installed $(dpkg-query -W "$name") at $binary"
-          sudo apt-get remove -y "$name"
+          echo "binary=$binary" >> "$GITHUB_ENV"
+          echo "package=$name" >> "$GITHUB_ENV"
+      - name: Install Xvfb and a COLRv1 emoji font
+        run: |
+          sudo apt-get install -y xvfb xauth dbus
+          sudo scripts/install-colrv1-emoji.sh
+      - name: Start the installed app and draw emoji
+        run: scripts/smoke-linux.sh "$binary"
+      - name: Remove the .deb
+        run: sudo apt-get remove -y "$package"

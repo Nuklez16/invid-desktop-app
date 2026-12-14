@@ -13,10 +13,12 @@ export default defineConfig({
   },
   build: {
     rollupOptions: {
-      // The main window, and the tray icon's menu window.
+      // The main window, the tray icon's menu window, and the smoke test page.
       input: {
         main: fileURLToPath(new URL("./index.html", import.meta.url)),
         tray: fileURLToPath(new URL("./tray-menu.html", import.meta.url)),
+        // `--smoke-test` (src-tauri/src/smoke.rs): CI's check that the app can draw.
+        smoke: fileURLToPath(new URL("./smoke.html", import.meta.url)),
       },
     },
   },

@@ -2,6 +2,8 @@ mod capture;
 mod downloads;
 #[cfg(target_os = "linux")]
 mod fonts;
+#[cfg(target_os = "linux")]
+mod smoke;
 mod images;
 mod links;
 mod tunnel;
@@ -273,6 +275,14 @@ pub fn run() {
     #[cfg(target_os = "linux")]
     fonts::avoid_system_colour_fonts();
 
+    let context = tauri::generate_context!();
+    // CI's check that the app can start and draw (smoke.rs).
+    #[cfg(target_os = "linux")]
+    if std::env::args().any(|arg| arg == smoke::FLAG) {
+        smoke::run(context);
+        return;
+    }
+
     // HTTPS to invid.au (tauri-plugin-http) and to the update feed
     // (tauri-plugin-updater) goes through reqwest 0.12 with rustls, which
     // takes the process-wide default provider when one is installed and only
@@ -407,6 +417,6 @@ pub fn run() {
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
 
     builder
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("failed to run Invid Desktop");
 }
