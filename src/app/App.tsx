@@ -66,8 +66,12 @@ export function App() {
     toast("Checking for updates");
     const result = await runStartupUpdate((state) => {
       if (state.phase !== "checking") setManual(state);
-    });
+    }, true);
     checking.current = false;
+    if (result === "available") {
+      setManual(null);
+      toast("Update available", "Quit and reopen Invid to upgrade safely.");
+    }
     if (result === "current") {
       setManual(null);
       toast("You're up to date", `Invid Desktop v${__APP_VERSION__} is the latest version.`);

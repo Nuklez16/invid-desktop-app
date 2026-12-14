@@ -15,11 +15,14 @@ function describe(state: BootState): { title: string; sub: string } {
         title: "Downloading update",
         sub: state.total ? `${megabytes(state.received)} of ${megabytes(state.total)} MB` : `${megabytes(state.received)} MB`,
       };
+    case "protecting":
+      return { title: "Preparing your upgrade", sub: "Protecting settings and encryption keys" };
     case "installing":
       return { title: "Installing update", sub: `v${state.from} → v${state.to}` };
     case "starting":
       return { title: "Starting Invid Desktop", sub: "" };
     case "error":
+      if (state.stage === "migration") return { title: "Upgrade paused", sub: "Couldn’t protect your data. Unlock your keyring and retry, or continue on this version." };
       return state.stage === "check"
         ? { title: "Couldn't check for updates", sub: "Check your connection and try again." }
         : { title: "Couldn't download the update", sub: "Check your connection and try again." };

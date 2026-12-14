@@ -1,5 +1,7 @@
 mod capture;
 mod downloads;
+#[cfg(devices)]
+mod handoff;
 #[cfg(target_os = "linux")]
 mod fonts;
 #[cfg(target_os = "linux")]
@@ -321,6 +323,8 @@ pub fn run() {
         .manage(native_session::Monitor::default())
         .manage(capture::Capture::default())
         .invoke_handler(tauri::generate_handler![
+            #[cfg(devices)]
+            handoff::stage_handoff,
             open_site,
             links::open_external,
             images::load_image,
@@ -435,7 +439,13 @@ pub fn run() {
         });
 
     #[cfg(any(windows, target_os = "linux"))]
-    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new()
+        .default_version_comparator(|current, release| {
+            let next = release.version;
+            next > current && next.pre.is_empty() && next.build.is_empty()
+                && next.major == 1 && next.minor >= 1
+        })
+        .build());
 
     builder
         .run(context)
