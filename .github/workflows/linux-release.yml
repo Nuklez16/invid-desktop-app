@@ -173,10 +173,19 @@ jobs:
       # Sharing on a Wayland desktop: its ScreenCast portal picks the screen,
       # the frames come through PipeWire and are encoded, and another app's
       # sound is recorded.
+      # sway needs a GPU render node, which a container may not have (77).
       - name: Screen sharing in the installed app
-        run: runuser -u smoke -- scripts/smoke-linux-share.sh "$binary"
+        run: |
+          status=0; runuser -u smoke -- scripts/smoke-linux-share.sh "$binary" || status=$?
+          if [ "$status" = 77 ]; then
+            echo "::warning::sway can't start here (no usable GPU render node), so screen sharing wasn't checked on this runner. Run scripts/smoke-linux-share.sh where there is one."
+          elif [ "$status" != 0 ]; then exit "$status"; fi
       - name: Screen sharing in the AppImage
-        run: runuser -u smoke -- scripts/smoke-linux-share.sh linux-artifact/*.AppImage
+        run: |
+          status=0; runuser -u smoke -- scripts/smoke-linux-share.sh linux-artifact/*.AppImage || status=$?
+          if [ "$status" = 77 ]; then
+            echo "::warning::sway can't start here (no usable GPU render node), so screen sharing wasn't checked on this runner. Run scripts/smoke-linux-share.sh where there is one."
+          elif [ "$status" != 0 ]; then exit "$status"; fi
       - name: Remove the .rpm
         run: dnf remove -y "$package"
 
@@ -219,11 +228,20 @@ jobs:
         run: |
           sudo apt-get install -y pipewire pipewire-pulse wireplumber pulseaudio-utils gnome-keyring xdotool imagemagick \
             sway xdg-desktop-portal xdg-desktop-portal-wlr libgl1-mesa-dri
+          # sway draws with the GPU's render node; the runner has no GPU, and
+          # the virtual GEM driver gives Mesa's software rendering one.
+          sudo modprobe vgem || sudo apt-get install -y "linux-modules-extra-$(uname -r)" && sudo modprobe vgem || true
+          sudo chmod a+rw /dev/dri/renderD* 2>/dev/null || true
+          ls -l /dev/dri || true
       - name: Voice in the installed app
         run: scripts/smoke-linux-voice.sh "$binary"
       - name: Screen share tiles in the installed app
         run: scripts/smoke-linux-video.sh "$binary"
       - name: Screen sharing in the installed app
-        run: scripts/smoke-linux-share.sh "$binary"
+        run: |
+          status=0; scripts/smoke-linux-share.sh "$binary" || status=$?
+          if [ "$status" = 77 ]; then
+            echo "::warning::sway can't start here (no usable GPU render node), so screen sharing wasn't checked on this runner. Run scripts/smoke-linux-share.sh where there is one."
+          elif [ "$status" != 0 ]; then exit "$status"; fi
       - name: Remove the .deb
         run: sudo apt-get remove -y "$package"

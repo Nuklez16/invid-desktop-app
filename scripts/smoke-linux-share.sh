@@ -8,6 +8,8 @@
 #
 #   scripts/smoke-linux-share.sh /usr/bin/invid-desktop-app
 #
+# Exits 77 when sway can't start here (it needs a GPU render node).
+#
 # Needs: sway, xdg-desktop-portal, xdg-desktop-portal-wlr, pipewire,
 # pipewire-pulse, wireplumber, pactl, paplay, python3; network to Cisco.
 set -euo pipefail
@@ -46,17 +48,19 @@ done
 # A headless Wayland desktop, one 1280×720 screen, a clock that changes.
 export XDG_CURRENT_DESKTOP=sway XDG_SESSION_TYPE=wayland
 printf 'output HEADLESS-1 resolution 1280x720\n' > "$XDG_RUNTIME_DIR/sway.conf"
-# GL (Mesa's software rasteriser) first: wlroots' pixman renderer gives
-# the portal's screen copy no format on some versions.
+# GL, on the GPU's render node (or Mesa's software rendering through it):
+# with wlroots' pixman renderer the portal's screen copy gets no format.
 started=
-for renderer in ${SMOKE_RENDERER:-gles2 pixman}; do
+for renderer in ${SMOKE_RENDERER:-gles2}; do
   WLR_BACKENDS=headless WLR_RENDERER=$renderer WLR_LIBINPUT_NO_DEVICES=1 sway -c "$XDG_RUNTIME_DIR/sway.conf" >"$XDG_RUNTIME_DIR/sway.log" 2>&1 & sway=$!
   for _ in $(seq 50); do ls "$XDG_RUNTIME_DIR"/wayland-* >/dev/null 2>&1 && { started=$renderer; break; }; kill -0 $sway 2>/dev/null || break; sleep 0.2; done
   [ -n "$started" ] && { pids+=($sway); break; }
   kill $sway 2>/dev/null || true
   echo "sway didn't start with the $renderer renderer:"; tail -20 "$XDG_RUNTIME_DIR/sway.log"
 done
-[ -n "$started" ] || { echo "No Wayland desktop for the share check."; exit 1; }
+# 77: this machine can't run the desktop the check needs (no usable GPU
+# render node), which says nothing about the app.
+[ -n "$started" ] || { echo "No Wayland desktop for the share check."; exit 77; }
 echo "sway started with the $started renderer"
 export WAYLAND_DISPLAY
 WAYLAND_DISPLAY=$(basename "$(ls "$XDG_RUNTIME_DIR"/wayland-* | grep -v lock | head -1)")
@@ -75,7 +79,9 @@ PY
 sleep 1
 
 case "$app" in
-  *.AppImage) [ -x "$app" ] || chmod +x "$app"; export APPIMAGE_EXTRACT_AND_RUN=1 ;;
+  *.AppImage) [ -x "$app" ] || chmod +x "$app"
+    # Its own place to unpack: another user's run may have left /tmp's.
+    export APPIMAGE_EXTRACT_AND_RUN=1 TMPDIR; TMPDIR=$(mktemp -d) ;;
 esac
 GDK_BACKEND=wayland timeout 150 "$app" --smoke-test=share || {
   status=$?

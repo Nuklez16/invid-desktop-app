@@ -21,7 +21,9 @@ if [ -z "${SMOKE_IN_XVFB:-}" ]; then
 fi
 
 case "$app" in
-  *.AppImage) [ -x "$app" ] || chmod +x "$app"; export APPIMAGE_EXTRACT_AND_RUN=1 ;;
+  *.AppImage) [ -x "$app" ] || chmod +x "$app"
+    # Its own place to unpack: another user's run may have left /tmp's.
+    export APPIMAGE_EXTRACT_AND_RUN=1 TMPDIR; TMPDIR=$(mktemp -d) ;;
 esac
 "$app" --smoke-test=video &
 pid=$!
