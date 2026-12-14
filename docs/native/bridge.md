@@ -33,13 +33,13 @@ The import function still needs integration with the production GPUI startup pat
 
 ## Open acceptance gates
 
-See the [parity matrix](README.md) and [voice harness issue](https://github.com/Nuklez16/invid-desktop-app/issues/64). The browser suite now connects to the engine over a test adapter. Remaining browser failures and installed Tauri behaviour require separate validation. Require signed 0.7.0 → 1.0.0 → 1.1.0 installations on Windows, Ubuntu and Fedora KDE, including interruption, rollback, package ownership and proof that skipping 1.0.0 fails safely. Windows 10 and 11 installation, hardware audio and video tests, native GPUI parity and performance acceptance remain outstanding.
+See the [parity matrix](README.md) and [voice harness issue](https://github.com/Nuklez16/invid-desktop-app/issues/64). The browser suite now connects to the engine over a test adapter. Browser tests and installed Tauri behaviour require separate validation. Require signed 0.7.0 → 1.0.0 → 1.1.0 installations on Windows, Ubuntu and Fedora KDE, including interruption, rollback, package ownership and proof that skipping 1.0.0 fails safely. Windows 10 and 11 installation, hardware audio and video tests, native GPUI parity and performance acceptance remain outstanding.
 
 ## Development evidence on 15 December 2026
 
 Desktop develop a32089d. Node 24.22.1 and Rust on Debian 13.7 x64. Built the locked release binary and unsigned DEB, RPM and AppImage under `src-tauri/target/release/bundle`. The three checksums verified locally. The temporary signing test verified all three packages with a disposable key and rejected that key in production mode. No production signatures were created.
 
-- 219 frontend unit tests and 33 Playwright desktop and setup tests passed. The separate voice browser suite remains blocked under #64.
+- 222 frontend unit tests and 34 Playwright desktop and setup tests passed. The separate voice browser suite is tracked under #64.
 - 10 native core tests and one updater fixture passed. The protected import and engine round trip ran separately against disposable Linux keyrings. Tested refusal of bad trust data, wrong source version, missing keys, modified sealed data and re-import over corrupt native data.
 - 16 engine library and communications tests passed. Twelve more integration tests passed against each of Voice Server 0.5.4 and 1.0.0 on isolated loopback. They cover encrypted voice, text, roster changes, revocation, kick and mute. The separate timing experiment was excluded from these counts.
 - The extracted DEB passed display and emoji, virtual microphone and output, keyring signing, H.264 tile and click-through, and screen sharing with application sound. The AppImage passed the display and emoji test. These were smoke checks on an isolated user profile. No system package was installed.
@@ -57,4 +57,16 @@ Each page runs the testing-only Rust example over standard input and output. The
 
 To exercise a populated upgrade, set `INVID_LEGACY_PACKAGE` to the root of a verified extracted 0.5.4 Debian package and `INVID_VOICE_SERVER_DIR` to the verified extracted 1.0.0 package's app directory. Run `scripts/test-voice-preview.sh -g 'a returning device'`. On Debian 13 the two packaged runtimes shared the same disposable data directory across a clean stop and start. After closing both pages and reopening only the recipient, the recipient decrypted the previous message and decoded the picture. The server ID, both public device bundles and certificate digest matched. This complements the signed installer and rollback rehearsal in the server repository.
 
-With the rebuilt server package, 12 engine integration tests passed in isolation. The separate timing experiment was excluded. During concurrent browser and packaging work one rotation test recorded gaps of 254 and 218 ms against the debug limit of 250 ms. The isolated rerun passed. Repeat with controlled load before release. The thread count regression passed with two clients after the fix. All 221 frontend unit tests passed.
+With the rebuilt server package, 12 engine integration tests passed in isolation. The separate timing experiment was excluded. During concurrent browser and packaging work one rotation test recorded gaps of 254 and 218 ms against the debug limit of 250 ms. The isolated rerun passed. Repeat with controlled load before release. The thread count regression passed with two clients after the fix.
+
+### Reviewed development builds
+
+The [Windows](https://github.com/Nuklez16/invid-desktop-app/actions/runs/49346783188) and [Linux](https://github.com/Nuklez16/invid-desktop-app/actions/runs/49346790764) jobs passed on 7fc78a8, including Ubuntu and Fedora checks. Windows publication was skipped. Recheck the same workflow outputs from a trusted checkout with Python 3, Cargo and authenticated read access through the GitHub CLI.
+
+```sh
+python3 scripts/verify-bridge-builds.py 7fc78a8b2e2577f5114f1ff89ea6fa9344f7874a 49346783188 49346790764
+```
+
+The command checked the run identities, commit, branch, manual triggers, successful conclusions, six SHA-256 checksums and four update signatures. The standalone setup bootstrapper and ZIP had checksums only. The verifier also rejected a mismatched commit and a bad checksum in isolated negative checks. These are internal build results. They do not validate an installed client's complete signed upgrade path or a production publication.
+
+A killed QUIC relay cannot deliver a close. The client now uses two-second keepalives and a seven-second idle timeout. This can increase idle traffic and trigger reconnection sooner during an outage. Both versions of the server passed the twelve isolated engine tests with the revised settings. Verify battery and traffic impact on real networks. The separate latency experiment was not part of those results.
