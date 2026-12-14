@@ -114,6 +114,8 @@ impl Servers {
 pub struct Discovery {
     runtime: tokio::runtime::Runtime,
     profile: Arc<crate::migration::NativeProfile>,
+    slot: Arc<tokio::sync::Mutex<()>>,
+    stopping: tokio::sync::watch::Sender<bool>,
 }
 
 impl Discovery {
@@ -122,21 +124,39 @@ impl Discovery {
             .worker_threads(1)
             .enable_all()
             .build()?;
-        Ok(Self { runtime, profile })
+        Ok(Self {
+            runtime,
+            profile,
+            slot: Default::default(),
+            stopping: tokio::sync::watch::channel(false).0,
+        })
+    }
+
+    /// Call after the application event loop exits, outside the runtime.
+    pub fn shutdown(&self) {
+        self.stopping.send_replace(true);
+        self.runtime.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(3), self.slot.lock()).await;
+        });
     }
     /// Sign in explicitly and follow the authorised channel list on
     /// the core runtime. This does not subscribe to voice or text.
     pub fn connect(&self, index: usize) -> crate::session::Feed {
         use crate::session::Error;
         let profile = self.profile.clone();
-        crate::session::Feed::start(self.runtime.handle(), async move {
-            let user = profile
-                .remembered()
-                .await
-                .map_err(Error::Account)?
-                .ok_or(Error::Account(crate::account::Error::Expired))?;
-            profile.connect_account(index, user.id, None).await
-        })
+        crate::session::Feed::start(
+            self.runtime.handle(),
+            self.slot.clone(),
+            Some(self.stopping.subscribe()),
+            async move {
+                let user = profile
+                    .remembered()
+                    .await
+                    .map_err(Error::Account)?
+                    .ok_or(Error::Account(crate::account::Error::Expired))?;
+                profile.connect_account(index, user.id, None).await
+            },
+        )
     }
 
     pub fn check(&self, index: usize) -> impl Future<Output = Result<Status, Failure>> + use<> {

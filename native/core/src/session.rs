@@ -176,6 +176,7 @@ impl Pending {
                     .as_str()
                     .is_some_and(|s| B64.decode(s).is_ok_and(|v| v.len() == 32))
             {
+                transport.shutdown().await;
                 return Err(Error::Identity);
             }
             Ok(Connected {
@@ -190,16 +191,54 @@ impl Pending {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Member {
+    pub id: u64,
+    pub username: String,
+    pub devices: u32,
+    pub muted: bool,
+    pub deafened: bool,
+    pub server_muted: bool,
+    pub away: bool,
+    pub admin: bool,
+}
+
+#[derive(Clone)]
+pub struct View {
+    pub channels: std::sync::Arc<Vec<crate::sidebar::Row>>,
+    pub members: std::sync::Arc<Vec<Member>>,
+}
+
+fn members(value: &serde_json::Value) -> Result<std::sync::Arc<Vec<Member>>, Error> {
+    let list = Vec::<Member>::deserialize(value).map_err(|_| Error::Invalid)?;
+    let mut ids = std::collections::HashSet::new();
+    for member in &list {
+        if !(1..=9_007_199_254_740_991).contains(&member.id)
+            || !ids.insert(member.id)
+            || member.devices == 0
+            || member.username.trim().is_empty()
+            || member.username.chars().any(char::is_control)
+        {
+            return Err(Error::Invalid);
+        }
+    }
+    Ok(list.into())
+}
+
 /// One latest view per connection. A slow window never holds the network
 /// reader up or builds a queue of obsolete permission snapshots.
 #[derive(Clone)]
 pub enum Update {
-    Ready(std::sync::Arc<Vec<crate::sidebar::Row>>),
+    Ready(View),
     Synchronising,
     Ended(Error),
 }
 
-pub struct Feed(tokio::sync::watch::Receiver<Option<Update>>);
+pub struct Feed(
+    tokio::sync::watch::Receiver<Option<Update>>,
+    tokio::task::JoinHandle<()>,
+);
 impl Feed {
     /// Dropping the feed cancels login or closes the existing connection.
     pub async fn next(&mut self) -> Option<Update> {
@@ -207,14 +246,39 @@ impl Feed {
         self.0.borrow_and_update().clone()
     }
 
+    /// Wait for the endpoint to drain before shutting the runtime down.
+    pub async fn disconnect(self) -> Result<(), Error> {
+        drop(self.0);
+        self.1.await.map_err(|_| Error::Transport)
+    }
+
     pub(crate) fn start(
         runtime: &tokio::runtime::Handle,
+        slot: std::sync::Arc<tokio::sync::Mutex<()>>,
+        stopping: Option<tokio::sync::watch::Receiver<bool>>,
         login: impl Future<Output = Result<Connected, Error>> + Send + 'static,
     ) -> Self {
         let (tx, rx) = tokio::sync::watch::channel(None);
-        runtime.spawn(async move {
+        let job = runtime.spawn(async move {
+            let stop = async move {
+                let Some(mut stopping) = stopping else {
+                    return std::future::pending::<()>().await;
+                };
+                if !*stopping.borrow_and_update() {
+                    let _ = stopping.changed().await;
+                }
+            };
+            tokio::pin!(stop);
+            // Never overlap two live sessions during a rapid server switch.
+            let _guard = tokio::select! {
+                biased;
+                _ = &mut stop=>return,
+                _ = tx.closed()=>return,
+                guard=slot.lock_owned()=>guard,
+            };
             let login = tokio::select! {
                 biased;
+                _ = &mut stop=>return,
                 _ = tx.closed()=>return,
                 login = login=>login,
             };
@@ -223,25 +287,29 @@ impl Feed {
                 Ok(mut peer) => {
                     let result = tokio::select! {
                         biased;
+                        _ = &mut stop=>Ok(()),
                         _ = tx.closed()=>Ok(()),
                         result = peer.follow(&tx)=>result,
                     };
-                    peer.transport
-                        .connection
-                        .close(0u32.into(), b"session ended");
+                    peer.transport.shutdown().await;
                     result.err().unwrap_or(Error::Transport)
                 }
             };
             let _ = tx.send(Some(Update::Ended(error)));
         });
-        Self(rx)
+        Self(rx, job)
     }
 }
 
 impl Connected {
     /// Transfer a registered connection to the read-only control loop.
     pub fn follow_channels(self) -> Feed {
-        Feed::start(&tokio::runtime::Handle::current(), async move { Ok(self) })
+        Feed::start(
+            &tokio::runtime::Handle::current(),
+            Default::default(),
+            None,
+            async move { Ok(self) },
+        )
     }
 
     async fn follow(
@@ -251,7 +319,16 @@ impl Connected {
         for event in std::mem::take(&mut self.initial_events) {
             apply_event(&mut self.hello, event)?;
         }
-        tx.send(Some(Update::Ready(self.sidebar()?.into())))
+        let mut view = View {
+            channels: self.sidebar()?.into(),
+            members: self
+                .hello
+                .get("members")
+                .map(members)
+                .transpose()?
+                .unwrap_or_default(),
+        };
+        tx.send(Some(Update::Ready(view.clone())))
             .map_err(|_| Error::Transport)?;
         let connection = self.transport.connection.clone();
         let control = async {
@@ -266,14 +343,24 @@ impl Connected {
                     read.await
                 }
                 .map_err(|_| Error::Transport)?;
-                let event = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+                let event: serde_json::Value =
+                    serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+                if event["event"] == "presence" {
+                    view.members = members(&event["members"])?;
+                    if deadline.is_none() {
+                        tx.send(Some(Update::Ready(view.clone())))
+                            .map_err(|_| Error::Transport)?;
+                    }
+                    continue;
+                }
                 if !apply_event(&mut self.hello, event)? {
                     continue;
                 }
                 let update = match self.sidebar() {
                     Ok(rows) => {
                         deadline = None;
-                        Update::Ready(rows.into())
+                        view.channels = rows.into();
+                        Update::Ready(view.clone())
                     }
                     Err(_) => {
                         // Protocol 2 sends channels, categories and grants
@@ -298,6 +385,7 @@ impl Connected {
 
 fn apply_event(hello: &mut serde_json::Value, mut event: serde_json::Value) -> Result<bool, Error> {
     let (src, dst) = match event["event"].as_str() {
+        Some("presence") => ("members", "members"),
         Some("channels") => ("channels", "channels"),
         Some("categories") => ("categories", "categories"),
         Some("permissions") => ("permissions", "channelPermissions"),
@@ -307,4 +395,62 @@ fn apply_event(hello: &mut serde_json::Value, mut event: serde_json::Value) -> R
     };
     hello[dst] = event.get_mut(src).ok_or(Error::Invalid)?.take();
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn cancelling_a_waiting_connection_never_starts_login() {
+        let slot = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let guard = slot.lock().await;
+        let feed = Feed::start(
+            &tokio::runtime::Handle::current(),
+            slot.clone(),
+            None,
+            async { panic!("cancelled login ran") },
+        );
+        tokio::task::yield_now().await;
+        timeout(Duration::from_secs(1), feed.disconnect())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn application_shutdown_releases_the_active_slot() {
+        let (stop, rx) = tokio::sync::watch::channel(false);
+        let slot = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let mut feed = Feed::start(
+            &tokio::runtime::Handle::current(),
+            slot.clone(),
+            Some(rx),
+            std::future::pending(),
+        );
+        tokio::task::yield_now().await;
+        assert!(slot.try_lock().is_err());
+        stop.send(true).unwrap();
+        assert!(
+            timeout(Duration::from_secs(1), feed.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(slot.try_lock().is_ok());
+    }
+
+    #[test]
+    fn invalid_presence_and_repeated_hello_are_rejected() {
+        let member = json!({"id":5,"username":"Sam","devices":1,"muted":false,"deafened":false,"serverMuted":false,"away":false,"admin":false});
+        assert!(members(&json!([member, member])).is_err());
+        assert!(members(&json!([{"username":"Sam"}])).is_err());
+        let mut hello = json!({});
+        assert!(apply_event(&mut hello, json!({"event":"hello"})).is_err());
+        assert!(apply_event(&mut hello, json!({"event":"native.fake"})).is_err());
+        assert!(apply_event(&mut hello, json!({"event":"presence","members":[member]})).unwrap());
+        assert_eq!(members(&hello["members"]).unwrap()[0].id, 5);
+    }
 }

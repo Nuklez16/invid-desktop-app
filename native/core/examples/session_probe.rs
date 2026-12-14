@@ -20,6 +20,8 @@ struct Fixture {
     sidebar: Option<serde_json::Value>,
     #[serde(default)]
     observe: bool,
+    #[serde(default)]
+    secondary: bool,
 }
 
 async fn run(mut fixture: Fixture) -> Result<(), Error> {
@@ -31,7 +33,7 @@ async fn run(mut fixture: Fixture) -> Result<(), Error> {
     if let Some(more) = fixture.protected {
         let root = tempfile::tempdir().unwrap();
         let handoff_path = root.path().join(handoff::FILE);
-        let id = B64.encode([7; 16]);
+        let id = B64.encode([if fixture.secondary { 8 } else { 7 }; 16]);
         let keys =
             identity::handle(json!({"op":"create","device":id})).map_err(|_| Error::Credential)?;
         let mut input = b"invid-e2ee-device-v1\n".to_vec();
@@ -108,15 +110,46 @@ async fn run(mut fixture: Fixture) -> Result<(), Error> {
             use std::time::Duration;
             let conn = peer.transport.connection.clone();
             let mut feed = peer.follow_channels();
-            assert!(matches!(feed.next().await, Some(Update::Ready(_))));
+            let Some(Update::Ready(mut state)) = feed.next().await else {
+                return Err(Error::Invalid);
+            };
+            if state.members.is_empty() {
+                let Some(Update::Ready(next)) =
+                    tokio::time::timeout(Duration::from_secs(4), feed.next())
+                        .await
+                        .map_err(|_| Error::Timeout)?
+                else {
+                    return Err(Error::Invalid);
+                };
+                state = next;
+            }
+            assert_eq!(state.members.len(), 1);
+            assert_eq!(state.members[0].id, 7);
+            assert_eq!(
+                state.members[0].devices,
+                if fixture.secondary { 2 } else { 1 }
+            );
             if fixture.observe && index == last {
                 println!("Watching");
+                for count in [2, 1] {
+                    let Some(Update::Ready(view)) =
+                        tokio::time::timeout(Duration::from_secs(10), feed.next())
+                            .await
+                            .map_err(|_| Error::Timeout)?
+                    else {
+                        return Err(Error::Invalid);
+                    };
+                    assert_eq!(view.members.len(), 1);
+                    assert_eq!(view.members[0].id, 7);
+                    assert_eq!(view.members[0].devices, count);
+                }
+                println!("Detached");
                 let end = tokio::time::timeout(Duration::from_secs(10), feed.next())
                     .await
                     .map_err(|_| Error::Timeout)?;
                 assert!(matches!(end, Some(Update::Ended(Error::Transport))));
             }
-            drop(feed);
+            feed.disconnect().await?;
             tokio::time::timeout(Duration::from_secs(3), conn.closed())
                 .await
                 .map_err(|_| Error::Timeout)?;
@@ -134,11 +167,7 @@ async fn run(mut fixture: Fixture) -> Result<(), Error> {
         )
         .await?;
     let connected = pending.open().await?;
-    connected
-        .transport
-        .connection
-        .close(0u32.into(), b"test complete");
-    connected.transport.connection.closed().await;
+    connected.transport.shutdown().await;
     Ok(())
 }
 

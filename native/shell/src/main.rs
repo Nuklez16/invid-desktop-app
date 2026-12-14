@@ -18,9 +18,10 @@ struct ServerList {
     selected: Option<usize>,
     names: Vec<String>,
     channels: std::sync::Arc<Vec<Row>>,
+    members: std::sync::Arc<Vec<invid_core::session::Member>>,
     connected: bool,
     unconfigured: bool,
-    discovery: Discovery,
+    discovery: std::sync::Arc<Discovery>,
     pending: Option<gpui::Task<()>>,
     status: String,
     generation: u64,
@@ -68,6 +69,7 @@ impl ServerList {
         if self.selected != Some(index) {
             self.generation += 1;
             self.channels = Default::default();
+            self.members = Default::default();
             self.connected = false;
             self.pending.take();
             self.status = "Press Enter to check this server".into();
@@ -82,6 +84,7 @@ impl ServerList {
         self.pending.take();
         self.generation += 1;
         self.channels = Default::default();
+        self.members = Default::default();
         self.status = if self.connected {
             "Disconnected"
         } else {
@@ -111,9 +114,11 @@ impl ServerList {
                 let update = feed.next().await;
                 let connected = matches!(update, Some(Update::Ready(_) | Update::Synchronising));
                 let mut channels = Default::default();
+                let mut members = Default::default();
                 let status = match update {
                     Some(Update::Ready(rows)) => {
-                        channels = rows;
+                        channels = rows.channels;
+                        members = rows.members;
                         "Connected · no voice channel joined"
                     }
                     Some(Update::Synchronising) => "Updating channel access…",
@@ -146,6 +151,7 @@ impl ServerList {
                     }
                     view.connected = connected;
                     view.channels = channels;
+                    view.members = members;
                     view.status = status.into();
                     cx.notify();
                     connected
@@ -166,6 +172,7 @@ impl ServerList {
         self.pending.take();
         self.generation += 1;
         self.channels = Default::default();
+        self.members = Default::default();
         self.connected = false;
         let generation = self.generation;
         let check = self.discovery.check(index);
@@ -323,6 +330,51 @@ impl Render for ServerList {
                         .flex_1(),
                     )
             })
+            .when(!self.members.is_empty(), |view| {
+                view.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0xc3c3cb))
+                        .child(format!("Online ({})", self.members.len())),
+                )
+                .child(
+                    uniform_list(
+                        "members",
+                        self.members.len(),
+                        cx.processor(|view, range: std::ops::Range<usize>, _, _| {
+                            range
+                                .map(|index| {
+                                    let member = &view.members[index];
+                                    let mut parts = vec![member.username.as_str()];
+                                    if member.admin {
+                                        parts.push("Admin");
+                                    }
+                                    if member.away {
+                                        parts.push("Away");
+                                    }
+                                    if member.server_muted {
+                                        parts.push("Server muted");
+                                    } else if member.muted {
+                                        parts.push("Muted");
+                                    }
+                                    if member.deafened {
+                                        parts.push("Deafened");
+                                    }
+                                    div()
+                                        .h_8()
+                                        .px_3()
+                                        .flex()
+                                        .items_center()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(parts.join(" · "))
+                                })
+                                .collect()
+                        }),
+                    )
+                    .flex_1(),
+                )
+            })
             .when(self.selected.is_some(), |view| {
                 view.child(
                     div()
@@ -385,6 +437,8 @@ fn main() -> ExitCode {
         eprintln!("Unable to start the network worker.");
         return ExitCode::FAILURE;
     };
+    let worker = std::sync::Arc::new(discovery);
+    let discovery = worker.clone();
     let unconfigured = profile.is_unconfigured();
     let names = profile.server_names().map(str::to_owned).collect();
     gpui_platform::application().run(move |cx: &mut App| {
@@ -410,6 +464,7 @@ fn main() -> ExitCode {
                     selected: None,
                     names,
                     channels: Default::default(),
+                    members: Default::default(),
                     connected: false,
                     unconfigured,
                     discovery,
@@ -422,6 +477,7 @@ fn main() -> ExitCode {
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+    worker.shutdown();
     drop(profile);
     ExitCode::SUCCESS
 }
