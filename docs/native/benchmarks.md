@@ -30,3 +30,13 @@ From native with a private XDG_RUNTIME_DIR run cargo run --locked --release -p i
 Both p99 samples are below 1 ms for this small operation. The private socket directory and socket use modes 0700 and 0600. Both ends check the effective UID via kernel peer credentials. Frames are limited to 4096 bytes with a two-second read deadline. Use a dedicated blocking worker. Only ping and pong are defined. The temporary endpoint is cleaned up on normal listener drop. Crash cleanup, authenticated GUI reattachment, credentials and media are outside this probe.
 
 No architecture decision yet. Compare equivalent single and split builds including total private memory, idle CPU, actual control traffic, voice continuity after GUI failure, sustained gaming load and Windows named pipes before adopting a persistent process.
+
+## Packaged desktop 0.7.0
+
+The [upstream DEB](https://github.com/Nuklez16/invid-desktop-app/releases/tag/v0.7.0) matched GitHub's asset SHA-256 3824f06cfb402aeeeab76ac08c6ca84a6403c7fb486e9d0455b0aa77b20d069e. Extracted with dpkg-deb -x without running installation scripts. Test the real binary from an isolated network namespace. The launcher uses a temporary home under the unprivileged nobody account. Dependencies include Python Pillow, xdotool, Xvfb and D-Bus.
+
+    unshare -n bash -c 'ip link set lo up && runuser -u nobody -- env -i PATH=/usr/bin:/bin bash benchmarks/desktop.sh native/target/legacy/usr/bin/invid-desktop-app'
+
+WebKitGTK 2.54.3, GTK 3.24.49, Xvfb 21.1.16 at 1280 by 1024, no GPU device access. [Raw results](../../benchmarks/desktop-0.7.0.json) include one fresh profile and three restarts without flushing OS caches. Time from spawn until the red retry button first appears at (550,495), sampled at 20 ms plus capture cost. [Offline prompt](reference/production-deb-offline.png) appeared at 2086.73 ms initially, median 635.50 ms on restart. The probe clicks Continue without updating and waits three seconds before measuring ten seconds at [login](reference/production-deb-login.png).
+
+All four samples include the desktop, WebKit network process and two WebKit web processes. Warm medians were 340280 KiB private clean plus dirty and 799980 KiB summed RSS (counts shared pages repeatedly), with 2.785% of one core from process ticks. Excludes the display server and bus services. These are offline signed-out observations using a virtual display. They do not establish online startup, connected resource use or GPU performance. Repeat using the native client under matched conditions before estimating savings.
