@@ -1,7 +1,6 @@
 import { chromium } from '@playwright/test';
 import { build } from 'vite';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const [mode] = process.argv.slice(2);
@@ -17,7 +16,7 @@ if (!['seed', 'verify'].includes(mode) || process.env.RUNNER_ENVIRONMENT !== 'gi
     process.env.GITHUB_REPOSITORY !== 'Nuklez16/invid-desktop-app' || process.platform !== 'win32') {
   throw Error('Expected disposable Windows runner');
 }
-const digestFile = join(process.env.RUNNER_TEMP, 'bridge-fixture', 'profile.digest');
+const digestFile = process.env.INVID_PROFILE_DIGEST;
 let browser;
 for (let attempt = 0; attempt < 30; attempt++) {
   try {

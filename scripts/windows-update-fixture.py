@@ -25,7 +25,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/bridge.exe":
             data = bytearray(package.read_bytes())
             marker = "valid"
-            if not Path("retry").exists():
+            if not (Path("retry").exists() or Path("client/retry").exists()):
                 data[-1] ^= 1
                 marker = "corrupt"
         else:
