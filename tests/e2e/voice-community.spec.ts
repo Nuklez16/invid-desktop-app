@@ -8,7 +8,7 @@ import { channels, connect, person, redeemAdmin, shot, voiceServer, voiceServerA
 const server = voiceServer();
 test.skip(!voiceServerAvailable, "No voice server with invid-relay beside this checkout");
 test.describe.configure({ mode: "serial" });
-test.use(voiceTestOptions);
+test.use({ ...voiceTestOptions, actionTimeout: 20_000 });
 
 const ana = { id: 1, username: "ana" };
 const ben = { id: 2, username: "ben" };
@@ -278,8 +278,17 @@ test("several devices: both get messages, and voice moves between them", async (
   await voiceUp(benPage);
   await expect(laptop.getByRole("group", { name: "Voice" })).toContainText("Voice is on your other device", { timeout: 20_000 });
   await expect(benPage.getByRole("button", { name: "Take voice back" })).toHaveCount(0);
-  await laptop.context().close();
+  await closeDevice(laptop);
 });
+
+// Stop the page's IPC producer before disposing its browser context. Keep
+// device teardown visible as a separate step if a worker stalls.
+async function closeDevice(page: Page) {
+  await test.step("Close device and release its native session", async () => {
+    await page.close();
+    await page.context().close();
+  }, { timeout: 20_000 });
+}
 
 test("a sixth device at once is turned away, and gets in once another leaves", async ({ browser }) => {
   test.setTimeout(180_000);
@@ -290,11 +299,13 @@ test("a sixth device at once is turned away, and gets in once another leaves", a
     await connect(page, server.address);
     more.push(page);
   }
+  await anaPage.bringToFront();
   await openMenuOf(anaPage, "ben");
   await anaPage.getByRole("menuitem", { name: "Client info" }).click();
   const info = anaPage.getByRole("dialog", { name: "Client info: ben" });
   await expect(info).toContainText("Connected on 5 devices");
   await info.getByRole("button", { name: "Close" }).last().click();
+  await expect(info).toHaveCount(0);
 
   // The sixth connects, is told why it can't stay, and is not left half-connected.
   const sixth = await server.openApp(browser, ben, { profile: "ben-device-6" });
@@ -310,21 +321,26 @@ test("a sixth device at once is turned away, and gets in once another leaves", a
   for (const page of [benPage, ...more]) await expect(page.getByRole("region", { name: "Friday Night Squad" })).toBeVisible();
 
   // One leaves; the sixth can now connect.
-  await more.pop()!.context().close();
-  await expect(async () => {
-    await openMenuOf(anaPage, "ben");
-    await anaPage.getByRole("menuitem", { name: "Client info" }).click();
-    const again = anaPage.getByRole("dialog", { name: "Client info: ben" });
-    try {
-      await expect(again).toContainText("Connected on 4 devices", { timeout: 1_000 });
-    } finally {
-      await again.getByRole("button", { name: "Close" }).last().click();
-    }
-  }).toPass({ timeout: 20_000 });
+  await closeDevice(more.pop()!);
+  // Client info refreshes while open. Observe the transition without
+  // repeatedly opening and closing the dialog while the relay detaches.
+  await anaPage.bringToFront();
+  await openMenuOf(anaPage, "ben");
+  await anaPage.getByRole("menuitem", { name: "Client info" }).click();
+  await expect(info).toContainText("Connected on 4 devices", { timeout: 20_000 });
+  await info.getByRole("button", { name: "Close" }).last().click();
+  await expect(info).toHaveCount(0);
   // The dialog is still open with the reason; trying again now gets in.
+  await sixth.bringToFront();
   await dialog.getByRole("button", { name: "Connect" }).click();
   await expect(sixth.getByRole("region", { name: "Friday Night Squad" })).toBeVisible({ timeout: 20_000 });
-  for (const page of [...more, sixth]) await page.context().close();
+  for (const page of [...more, sixth]) await closeDevice(page);
+  await anaPage.bringToFront();
+  await openMenuOf(anaPage, "ben");
+  await anaPage.getByRole("menuitem", { name: "Client info" }).click();
+  await expect(info).toContainText("Connected on 1 device", { timeout: 20_000 });
+  await info.getByRole("button", { name: "Close" }).last().click();
+  await expect(info).toHaveCount(0);
 });
 
 test("a mention notifies with the server and channel, apart from Invid.au", async ({ browser }) => {
