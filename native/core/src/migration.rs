@@ -404,3 +404,35 @@ mod tests {
         assert_eq!(read(&native).unwrap(), b"broken");
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "requires disposable OS keyring"]
+fn concurrent_first_seal_preserves_every_ciphertext() {
+    use invid_devices::protection::protect;
+    let domain = tempfile::tempdir().unwrap();
+    let entropy = domain.path().as_os_str().as_encoded_bytes();
+    let start = std::sync::Barrier::new(6);
+    let sealed = std::thread::scope(|scope| {
+        let jobs: Vec<_> = (0..6u8)
+            .map(|n| {
+                let barrier = &start;
+                scope.spawn(move || {
+                    barrier.wait();
+                    protect(&mut [n], &mut entropy.to_vec(), true).unwrap()
+                })
+            })
+            .collect();
+        jobs.into_iter()
+            .map(|job| job.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    for (n, mut data) in sealed.into_iter().enumerate() {
+        assert_eq!(
+            protect(&mut data, &mut entropy.to_vec(), false)
+                .unwrap()
+                .as_slice(),
+            &[n as u8]
+        );
+    }
+}

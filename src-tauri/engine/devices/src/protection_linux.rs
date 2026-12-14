@@ -42,7 +42,7 @@ fn key(service: &SecretService, entropy: &[u8], create: bool) -> io::Result<Opti
     let mut search: HashMap<&str, &str> = fixed.into_iter().collect();
     search.insert("domain", &domain);
     let found = service.search_items(search.clone()).map_err(no_keyring)?;
-    for item in found.locked.iter().chain(&found.unlocked) {
+    if let Some(item) = found.locked.iter().chain(&found.unlocked).next() {
         if item.is_locked().map_err(no_keyring)? {
             item.unlock().map_err(no_keyring)?;
         }
@@ -50,9 +50,29 @@ fn key(service: &SecretService, entropy: &[u8], create: bool) -> io::Result<Opti
         if secret.len() == 32 {
             return Ok(Some(secret));
         }
+        return Err(io::ErrorKind::InvalidData.into());
     }
     if !create {
         return Ok(None);
+    }
+    // Serialise first use across threads and processes in this desktop
+    // session. CreateItem(replace=true) can otherwise orphan the first
+    // ciphertext. The bus releases the name even on process failure.
+    let lock = zbus::blocking::Connection::session().map_err(io::Error::other)?;
+    let name = format!("au.invid.desktop.Key.d{domain}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match lock.request_name_with_flags(name.as_str(), zbus::fdo::RequestNameFlags::DoNotQueue.into()) {
+            Ok(zbus::fdo::RequestNameReply::PrimaryOwner) => break,
+            Ok(_) => return Err(io::ErrorKind::WouldBlock.into()),
+            Err(zbus::Error::NameTaken) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(e) => return Err(io::Error::other(e)),
+        }
+    }
+    if let Some(existing) = key(service, entropy, false)? {
+        return Ok(Some(existing));
     }
     let mut fresh = Zeroizing::new(vec![0u8; 32]);
     getrandom::fill(&mut fresh).map_err(|_| io::Error::other("randomness unavailable"))?;
@@ -61,7 +81,7 @@ fn key(service: &SecretService, entropy: &[u8], create: bool) -> io::Result<Opti
         collection.unlock().map_err(no_keyring)?;
     }
     collection
-        .create_item(LABEL, search, &fresh, true, "application/octet-stream")
+        .create_item(LABEL, search, &fresh, false, "application/octet-stream")
         .map_err(no_keyring)?;
     Ok(Some(fresh))
 }
