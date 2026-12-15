@@ -111,6 +111,7 @@ pub fn notifications(state: &Entity<AppState>, window: &mut Window, cx: &mut App
         view: view(&screen),
         notifications: Some(panel),
         after: None,
+        bare: false,
     }
 }
 
@@ -120,6 +121,7 @@ pub fn conversation_menu(state: &Entity<AppState>, window: &mut Window, cx: &mut
     Built {
         view: view(&screen),
         notifications: None,
+        bare: false,
         after: Some(Box::new(move |window, cx| {
             if let Some(sidebar) = sidebar {
                 sidebar.update(cx, |s, cx| {
@@ -141,6 +143,7 @@ pub fn message_menu(state: &Entity<AppState>, window: &mut Window, cx: &mut App)
     Built {
         view: view(&screen),
         notifications: None,
+        bare: false,
         after: Some(Box::new(move |window, cx| {
             if let Some(thread) = thread {
                 thread.update(cx, |t, cx| {
@@ -343,4 +346,16 @@ pub fn update_error(state: &Entity<AppState>, _: &mut Window, cx: &mut App) -> B
         },
         cx,
     )
+}
+
+pub fn tray_menu(_: &Entity<AppState>, _: &mut Window, cx: &mut App) -> Built {
+    use invid_shell::screens::tray_menu::{TrayItems, TrayMenu};
+    let items = TrayItems {
+        muted: true,
+        autostart: Some(true),
+        updates: true,
+    };
+    let mut built = Built::view(cx.new(|cx| TrayMenu::new(items, |_, _, _| {}, cx)).into());
+    built.bare = true;
+    built
 }

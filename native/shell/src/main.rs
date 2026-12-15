@@ -1548,6 +1548,26 @@ fn wire_messages(
     root
 }
 
+/// The tray's Check for updates: run the check and show its result in
+/// Settings' Advanced tab.
+fn check_updates(handle: gpui::WindowHandle<invid_shell::root::Root>, cx: &mut App) {
+    let _ = handle.update(cx, |root, window, cx| {
+        if let Some(list) = root
+            .voice_view()
+            .and_then(|v| v.downcast::<ServerList>().ok())
+        {
+            list.update(cx, |v, cx| v.check_updates(cx));
+        }
+        if let Ok(screen) = root
+            .messages()
+            .clone()
+            .downcast::<invid_shell::screens::messages::screen::MessagesScreen>()
+        {
+            screen.update(cx, |s, cx| s.open_settings("advanced", window, cx));
+        }
+    });
+}
+
 /// Mute or unmute every notification from the tray menu.
 fn set_muted(muted: bool, cx: &mut App) {
     use invid_shell::screens::messages::model::Current;
@@ -1561,8 +1581,10 @@ fn set_muted(muted: bool, cx: &mut App) {
         .try_global::<invid_shell::screens::messages::model::PrefsHook>()
         .map(|h| h.0.clone())
     {
-        let mut prefs = invid_core::settings::MessagePrefs::default();
-        prefs.muted = muted;
+        let prefs = invid_core::settings::MessagePrefs {
+            muted,
+            ..Default::default()
+        };
         hook(prefs, cx);
     }
 }
@@ -1719,20 +1741,31 @@ fn launch(
     };
     let muted = alerts::load_quiet(&root).unwrap_or_else(|| profile.mute_notifications());
     let saved = profile.clone();
-    integration::open_on_launch(cx, root.clone(), hidden, muted, open, move |window, app| {
-        if let Some(handle) = window {
-            let _ = handle.update(app, |_, _, cx| {
-                set_muted(!tray::notifications_muted(cx), cx)
-            });
-        } else {
-            let muted = !tray::notifications_muted(app);
-            let mut prefs = saved.message_prefs();
-            prefs.muted = muted;
-            if saved.save_message_prefs(prefs).is_ok() && alerts::save_quiet(&root, muted).is_ok() {
-                tray::set_notifications_muted(app, muted);
+    let checks = updates.is_some();
+    integration::open_on_launch(
+        cx,
+        root.clone(),
+        hidden,
+        muted,
+        open,
+        move |window, app| {
+            if let Some(handle) = window {
+                let _ = handle.update(app, |_, _, cx| {
+                    set_muted(!tray::notifications_muted(cx), cx)
+                });
             } else {
-                eprintln!("Could not save the notification preference.");
+                let muted = !tray::notifications_muted(app);
+                let mut prefs = saved.message_prefs();
+                prefs.muted = muted;
+                if saved.save_message_prefs(prefs).is_ok()
+                    && alerts::save_quiet(&root, muted).is_ok()
+                {
+                    tray::set_notifications_muted(app, muted);
+                } else {
+                    eprintln!("Could not save the notification preference.");
+                }
             }
-        }
-    });
+        },
+        checks.then_some(check_updates),
+    );
 }

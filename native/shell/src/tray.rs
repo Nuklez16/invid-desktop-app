@@ -30,6 +30,7 @@ mod platform {
             _: Arc<AtomicBool>,
             _: Arc<AtomicBool>,
             _: Arc<AtomicU64>,
+            _: bool,
         ) -> Option<Self> {
             None
         }
@@ -48,19 +49,33 @@ const ICON: &[u8; 32 * 32 * 4] = include_bytes!("../../../src-tauri/icons/tray.r
 const UNREAD_ICON: &[u8; 32 * 32 * 4] = include_bytes!("../../../src-tauri/icons/tray-unread.rgba");
 #[cfg(any(target_os = "linux", windows))]
 const TITLE: &str = "Invid";
-#[cfg(any(target_os = "linux", windows))]
-const OPEN: &str = "Open Invid";
-#[cfg(any(target_os = "linux", windows))]
+// 1.0.0's tray menu (TrayMenu.tsx); Windows draws it itself
+// (screens::tray_menu), Linux hands the same items to the desktop.
+#[cfg(target_os = "linux")]
+const BRAND: &str = concat!("Invid Desktop v", env!("CARGO_PKG_VERSION"));
+#[cfg(target_os = "linux")]
+const OPEN: &str = "Open Invid Desktop";
+#[cfg(target_os = "linux")]
 const MUTE: &str = "Mute notifications";
-#[cfg(any(target_os = "linux", windows))]
-const QUIT: &str = "Quit";
+#[cfg(target_os = "linux")]
+const AUTOSTART: &str = "Open when I sign in";
+#[cfg(target_os = "linux")]
+const UPDATES: &str = "Check for updates…";
+#[cfg(target_os = "linux")]
+const QUIT: &str = "Quit Invid Desktop";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 pub enum Action {
     Open,
     ToggleNotifications,
+    ToggleAutostart,
+    CheckUpdates,
     Quit,
+    /// Windows: the icon was right-clicked at this point (physical pixels);
+    /// show the menu window there.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Menu(f64, f64),
 }
 
 struct NotificationsMuted(Arc<AtomicBool>);
@@ -112,7 +127,8 @@ pub struct Tray {
 }
 
 impl Tray {
-    pub fn start(cx: &mut App, initially_muted: bool, installed: bool) -> Self {
+    /// `updates`: the menu offers Check for updates.
+    pub fn start(cx: &mut App, initially_muted: bool, installed: bool, updates: bool) -> Self {
         let muted = Arc::new(AtomicBool::new(initially_muted));
         let unread = Arc::new(AtomicU64::new(0));
         let online = Arc::new(AtomicBool::new(false));
@@ -130,9 +146,13 @@ impl Tray {
         // Windows creates its native window on the UI thread. On Linux the
         // D-Bus initialization yields while the desktop shell responds.
         cx.spawn(async move |_| {
-            let tray =
-                platform::Tray::start(online_for_service, muted_for_service, unread_for_service)
-                    .await;
+            let tray = platform::Tray::start(
+                online_for_service,
+                muted_for_service,
+                unread_for_service,
+                updates,
+            )
+            .await;
             let _ = sender.send(tray);
         })
         .detach();

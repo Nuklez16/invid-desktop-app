@@ -24,12 +24,16 @@ use invid_shell::{
 };
 
 /// What a state shows, and what it does once the frame exists.
+pub type After = Box<dyn FnOnce(&mut gpui::Window, &mut App)>;
+
 pub struct Built {
     pub view: AnyView,
     /// The title bar's notifications panel.
     pub notifications: Option<AnyView>,
     /// Run after the first frame (menus open at a place on screen).
-    pub after: Option<Box<dyn FnOnce(&mut gpui::Window, &mut App)>>,
+    pub after: Option<After>,
+    /// Shown alone, without the app frame (the tray menu's own window).
+    pub bare: bool,
 }
 
 impl Built {
@@ -38,6 +42,7 @@ impl Built {
             view,
             notifications: None,
             after: None,
+            bare: false,
         }
     }
 }
@@ -86,6 +91,11 @@ const STATES: &[(&str, &str, Build)] = &[
         screens::emoji_picker,
     ),
     ("toast", "extra-toast.png", screens::toast),
+    (
+        "tray-menu",
+        "16-tray-menu.png (at 248x250)",
+        screens::tray_menu,
+    ),
     ("update-error", "07-update-error.png", screens::update_error),
     (
         "update-download",
@@ -152,6 +162,9 @@ fn main() {
                 window.set_window_title(&format!("Invid preview: {name}"));
                 let state = cx.new(|_| fixture_state());
                 let built = build(&state, window, cx);
+                if built.bare {
+                    return cx.new(|_| Bare(built.view));
+                }
                 let root = cx.new(|cx| Root::new(state, built.view, None, cx));
                 if let Some(panel) = built.notifications {
                     let bar = root.read(cx).titlebar().clone();
@@ -160,7 +173,7 @@ fn main() {
                 if let Some(after) = built.after {
                     window.on_next_frame(move |window, cx| after(window, cx));
                 }
-                root
+                cx.new(|_| Bare(root.into()))
             });
             cx.spawn(async move |cx| {
                 if let Err(error) = opening.await {
@@ -171,6 +184,20 @@ fn main() {
             .detach();
             cx.activate(true);
         });
+}
+
+/// The window's root: the frame, or a state shown alone.
+struct Bare(AnyView);
+
+impl gpui::Render for Bare {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        _: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        use gpui::{ParentElement as _, Styled as _};
+        gpui::div().size_full().child(self.0.clone())
+    }
 }
 
 /// What the title bar shows in 02-thread.png: signed in, three unread

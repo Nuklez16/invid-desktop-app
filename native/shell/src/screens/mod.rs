@@ -5,4 +5,5 @@
 pub mod boot;
 pub mod messages;
 pub mod settings;
+pub mod tray_menu;
 pub mod voice;
