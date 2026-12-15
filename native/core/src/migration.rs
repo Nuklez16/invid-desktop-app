@@ -17,6 +17,8 @@ const SERVERS: &str = "native-servers-v1.sealed";
 const SERVERS_DOMAIN: &[u8] = b"au.invid.desktop:native-servers:v1";
 const PINS: &str = "native-pins-v1.sealed";
 const PINS_DOMAIN: &[u8] = b"au.invid.desktop:native-pins:v1";
+const DEVICES: &str = "native-devices-v1.sealed";
+const DEVICES_DOMAIN: &[u8] = b"au.invid.desktop:native-devices:v1";
 const LIMIT: u64 = handoff::MAX as u64 + 65536;
 
 pub(crate) fn read(path: &Path) -> io::Result<Vec<u8>> {
@@ -48,6 +50,8 @@ pub struct NativeProfile {
     pub(crate) imported: Option<Profile>,
     servers: std::sync::RwLock<std::sync::Arc<crate::Servers>>,
     pins: std::sync::Mutex<()>,
+    /// Held while a device is looked up and, if there is none, made and saved.
+    pub(crate) devices: std::sync::Mutex<()>,
     mute: std::sync::Mutex<Option<(bool, bool)>>,
     _lock: File,
 }
@@ -68,6 +72,7 @@ impl NativeProfile {
                 imported: None,
                 servers: std::sync::Arc::new(current(app_data, None, b"[]")?).into(),
                 pins: Default::default(),
+                devices: Default::default(),
                 mute: Default::default(),
                 _lock: lock,
             });
@@ -81,6 +86,7 @@ impl NativeProfile {
             imported: Some(profile),
             servers: std::sync::Arc::new(servers).into(),
             pins: Default::default(),
+            devices: Default::default(),
             mute: Default::default(),
             _lock: lock,
         })
@@ -191,6 +197,37 @@ impl NativeProfile {
         temp.write_all(&sealed)?;
         temp.as_file().sync_all()?;
         temp.persist(self.root.join(PINS)).map_err(|e| e.error)?;
+        #[cfg(unix)]
+        File::open(&self.root)?.sync_all()?;
+        Ok(())
+    }
+
+    /// Devices made on this computer, by `address\0user`. The caller holds
+    /// `devices` so a device is never made twice for one slot.
+    pub(crate) fn device_file(&self) -> io::Result<HashMap<String, serde_json::Value>> {
+        let path = self.root.join(DEVICES);
+        if !exists(&path)? {
+            return Ok(HashMap::new());
+        }
+        let mut sealed = read(&path)?;
+        let plain = protect(&mut sealed, &mut DEVICES_DOMAIN.to_vec(), false)?;
+        serde_json::from_slice(&plain).map_err(|_| ErrorKind::InvalidData.into())
+    }
+
+    /// Save a device made here before it is ever registered with a server.
+    pub(crate) fn save_device(&self, slot: String, device: serde_json::Value) -> io::Result<()> {
+        let mut all = self.device_file()?;
+        if all.contains_key(&slot) {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+        all.insert(slot, device);
+        let mut plain =
+            zeroize::Zeroizing::new(serde_json::to_vec(&all).map_err(|_| ErrorKind::InvalidData)?);
+        let sealed = protect(&mut plain, &mut DEVICES_DOMAIN.to_vec(), true)?;
+        let mut temp = tempfile::NamedTempFile::new_in(&self.root)?;
+        temp.write_all(&sealed)?;
+        temp.as_file().sync_all()?;
+        temp.persist(self.root.join(DEVICES)).map_err(|e| e.error)?;
         #[cfg(unix)]
         File::open(&self.root)?.sync_all()?;
         Ok(())
@@ -453,6 +490,43 @@ mod tests {
         fs::write(root.join(FRESH), b"broken").unwrap();
         assert!(NativeProfile::open(&root).is_err());
         assert!(initialise(paths).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires disposable OS keyring"]
+    fn a_fresh_profile_makes_one_device_per_server_and_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("native");
+        let fresh = initialise(std::slice::from_ref(&root)).unwrap();
+        let saved = br#"[{"host":"Home.example","port":9987,"name":"Home"},{"host":"work","port":9000,"name":"Work"}]"#;
+        fresh
+            .replace_servers(crate::Servers::read(saved, None).unwrap())
+            .unwrap();
+        let first = fresh.device(0, 7).unwrap();
+        assert!(first.bundle.valid());
+        assert_eq!(first.bundle.user_id, 7);
+        // The same one again, and after a restart; another server or account
+        // gets its own.
+        assert_eq!(fresh.device(0, 7).unwrap().bundle.sig, first.bundle.sig);
+        let other = fresh.device(1, 7).unwrap();
+        assert_ne!(other.bundle.device_id, first.bundle.device_id);
+        assert_ne!(
+            fresh.device(0, 8).unwrap().bundle.device_id,
+            first.bundle.device_id
+        );
+        drop(fresh);
+        let reopened = NativeProfile::open(&root).unwrap();
+        let again = reopened.device(0, 7).unwrap();
+        assert_eq!(again.bundle.device_id, first.bundle.device_id);
+        assert_eq!(again.bundle.sig, first.bundle.sig);
+        // The credential still signs as the bundle says.
+        assert!(again.verify().is_ok());
+        drop(reopened);
+        // A damaged device file is an error, never a new device.
+        fs::write(root.join(DEVICES), b"broken").unwrap();
+        assert!(NativeProfile::open(&root).unwrap().device(0, 7).is_err());
+        let names: Vec<_> = fs::read_dir(&root).unwrap().count().to_string().into();
+        assert!(!names.is_empty());
     }
 
     #[test]

@@ -1,5 +1,7 @@
-//! Bind a protected 1.0.0 identity to its original account and server. Never
-//! create a key or select another account if an imported identity fails.
+//! Bind a protected device identity to its account and server: one imported
+//! from 1.0.0, or one made here when this computer has none for that server
+//! and account. Never create a key or select another account if an existing
+//! identity fails.
 use crate::{
     migration::NativeProfile,
     session::{Connected, Error},
@@ -12,7 +14,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use zeroize::Zeroize;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Device {
     pub(crate) credential: String,
@@ -89,6 +91,41 @@ impl Bundle {
 }
 
 impl Device {
+    /// New protected keys for `user`, with a bundle signed by them, as 1.0.0
+    /// makes them (`protectedDevice`).
+    fn create(user: u64, created_at: u64) -> Result<Self, Error> {
+        let mut id = [0u8; 16];
+        aws_lc_rs::rand::fill(&mut id).map_err(|_| Error::Credential)?;
+        let device_id = B64.encode(id);
+        let made = identity::handle(json!({"op":"create","device":device_id}))
+            .map_err(|_| Error::Credential)?;
+        let field = |name: &str| {
+            made[name]
+                .as_str()
+                .map(String::from)
+                .ok_or(Error::Credential)
+        };
+        let mut device = Device {
+            credential: field("credential")?,
+            bundle: Bundle {
+                v: 1,
+                user_id: user,
+                device_id,
+                x25519: field("x25519")?,
+                mlkem: field("mlkem")?,
+                ed25519: field("ed25519")?,
+                created_at,
+                sig: String::new(),
+            },
+        };
+        let input = device.bundle.signed().ok_or(Error::Credential)?;
+        device.bundle.sig = device.sign(&input)?;
+        if !device.bundle.valid() {
+            return Err(Error::Credential);
+        }
+        Ok(device)
+    }
+
     fn sign(&self, input: &[u8]) -> Result<String, Error> {
         let signature = identity::handle(json!({"op":"sign","credential":self.credential,
             "device":self.bundle.device_id,"data":B64.encode(input)}))
@@ -99,7 +136,7 @@ impl Device {
             .ok_or(Error::Credential)
     }
 
-    fn verify(&self) -> Result<[u8; 16], Error> {
+    pub(crate) fn verify(&self) -> Result<[u8; 16], Error> {
         let b = &self.bundle;
         if b.v != 1
             || b.created_at > 9_007_199_254_740_991
@@ -126,25 +163,46 @@ impl Device {
 }
 
 impl NativeProfile {
-    fn device(&self, index: usize, user: u64) -> Result<Device, Error> {
+    pub(crate) fn device(&self, index: usize, user: u64) -> Result<Device, Error> {
         let servers = self.servers();
         let bookmark = servers.bookmarks().get(index).ok_or(Error::Invalid)?;
         let address = format!("{}:{}", bookmark.host.to_ascii_lowercase(), bookmark.port);
         let slot = format!("{address}\0{user}");
-        let records = &self.imported.as_ref().ok_or(Error::Credential)?.records;
+        let _guard = self.devices.lock().unwrap_or_else(|p| p.into_inner());
+        // One made on this computer comes first: an imported device is not
+        // written again, and one made here replaces no imported device.
+        let mut made = self.device_file().map_err(|_| Error::Credential)?;
+        if let Some(value) = made.remove(&slot) {
+            let device: Device = serde_json::from_value(value).map_err(|_| Error::Credential)?;
+            if device.bundle.user_id != user {
+                return Err(Error::Credential);
+            }
+            return Ok(device);
+        }
+        let records = self.imported.iter().flat_map(|p| &p.records);
         let find = |key: &str| {
             records
-                .iter()
+                .clone()
                 .find(|r| r.store == Store::Devices && r.slot == key)
         };
-        let record = find(&slot)
-            .or_else(|| find(&address))
-            .ok_or(Error::Credential)?;
-        let data = record.decode().map_err(|_| Error::Credential)?;
-        let device: Device = serde_json::from_slice(&data).map_err(|_| Error::Credential)?;
-        if device.bundle.user_id != user {
-            return Err(Error::Credential);
+        if let Some(record) = find(&slot).or_else(|| find(&address)) {
+            // An imported identity that fails stops here; it is never replaced.
+            let data = record.decode().map_err(|_| Error::Credential)?;
+            let device: Device = serde_json::from_slice(&data).map_err(|_| Error::Credential)?;
+            if device.bundle.user_id != user {
+                return Err(Error::Credential);
+            }
+            return Ok(device);
         }
+        // None for this server and account: make one, and keep it before use.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| Error::Credential)?
+            .as_millis() as u64;
+        let device = Device::create(user, now)?;
+        let value = serde_json::to_value(&device).map_err(|_| Error::Credential)?;
+        self.save_device(slot, value)
+            .map_err(|_| Error::Credential)?;
         Ok(device)
     }
 
