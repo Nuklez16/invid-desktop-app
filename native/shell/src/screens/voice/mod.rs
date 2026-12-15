@@ -14,6 +14,7 @@ pub mod panels;
 pub mod pictures;
 #[cfg(target_os = "linux")]
 pub mod portal;
+pub mod roles;
 pub mod screen;
 pub mod session;
 pub mod settings;

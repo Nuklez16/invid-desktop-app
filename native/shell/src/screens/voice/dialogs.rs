@@ -283,7 +283,7 @@ pub fn render(
         Ask::Info(user) => client_info(screen, user, dismiss, cx),
         Ask::Bans => bans(screen, dismiss, cx),
         Ask::MemberRoles(user) => member_roles(screen, user, dismiss, cx),
-        Ask::Roles => roles(screen, dismiss, cx),
+        Ask::Roles => super::roles::render(screen, dismiss, cx),
         Ask::Files(channel) => files(screen, channel, dismiss, cx),
         Ask::Permissions(channel) => permissions(screen, channel, dismiss, cx),
     }
@@ -585,128 +585,105 @@ fn member_roles(
     dismiss: impl Fn(&mut Window, &mut gpui::App) + 'static,
     cx: &mut Context<VoiceScreen>,
 ) -> AnyElement {
+    use super::roles::{ADMIN, EVERYONE, can_touch, ranked, role_dot};
     let session = screen.session.read(cx);
     let Some(view) = session.connected_view() else {
         return div().into_any_element();
     };
-    let held: Vec<String> = view
-        .members
+    // The list follows the server: someone else may change their roles
+    // meanwhile; someone offline follows the known list instead.
+    let online = view.members.iter().find(|m| m.id == user);
+    let known = view
+        .community
+        .known
         .iter()
-        .find(|m| m.id == user)
+        .flatten()
+        .find(|k| k.user_id == user);
+    let held: Vec<String> = online
         .map(|m| m.roles.clone())
-        .or_else(|| {
-            view.community
-                .known
-                .iter()
-                .flatten()
-                .find(|k| k.user_id == user)
-                .map(|k| k.role_ids.clone())
-        })
+        .or_else(|| known.map(|k| k.role_ids.clone()))
+        .unwrap_or_default();
+    let admin = online.is_some_and(|m| m.admin)
+        || known.is_some_and(|k| k.role_ids.iter().any(|r| r == ADMIN));
+    let name = online
+        .map(|m| m.username.clone())
+        .or_else(|| known.map(|k| k.name.clone()))
         .unwrap_or_default();
     let standing = &view.board.standing;
-    let mut body = div().flex().flex_col().gap(theme::sp(6.));
-    for (i, role) in view.community.roles.iter().rev().enumerate() {
-        if role.id == "everyone" {
-            continue;
-        }
-        let on = held.contains(&role.id);
-        let mine_above =
-            model::is_admin(standing) || standing.positions.iter().any(|(_, p)| *p > role.position);
-        let rid = role.id.clone();
-        let current = held.clone();
+    let roles: Vec<_> = ranked(&view.community.roles)
+        .into_iter()
+        .filter(|r| r.id != EVERYONE)
+        .collect();
+    let mut body = div().flex().flex_col().gap(theme::sp(2.));
+    if roles.len() <= 1 {
         body = body.child(
-            Checkbox::new(("vrole", i), on, role.name.clone())
-                .disabled(!mine_above)
-                .on_change(style::owned(cx.listener(
-                    move |this, checked: &bool, _, cx| {
-                        let mut next = current.clone();
-                        if *checked {
-                            next.push(rid.clone());
-                        } else {
-                            next.retain(|r| r != &rid);
-                        }
-                        this.session
-                            .update(cx, |s, _| s.request(Request::MemberRoles(user, next)));
-                    },
-                ))),
+            div()
+                .text_color(theme::TEXT_3)
+                .text_size(theme::TEXT_CONTROL)
+                .pb(theme::sp(8.))
+                .child("There are no roles to give yet. Create them under Roles, in the server switcher."),
         );
     }
-    Dialog::new("vmember-roles", "Roles", dismiss)
-        .child(body)
+    let mut list = div()
+        .id("vmember-roles-list")
+        .flex()
+        .flex_col()
+        .gap(theme::sp(2.))
+        .role(gpui::Role::List)
+        .aria_label(format!("{name}'s roles"));
+    for (i, role) in roles.iter().enumerate() {
+        let is_admin_role = role.id == ADMIN;
+        let on = if is_admin_role {
+            admin
+        } else {
+            held.contains(&role.id)
+        };
+        let locked = if is_admin_role {
+            !model::is_admin(standing)
+        } else {
+            !can_touch(standing, role)
+        };
+        let rid = role.id.clone();
+        let current = held.clone();
+        list = list.child(
+            div()
+                .id(("vmember-role", i))
+                .flex()
+                .items_center()
+                .gap(theme::sp(10.))
+                .py(theme::sp(6.))
+                .when(locked, |d| {
+                    d.tooltip(crate::ui::tooltip(
+                        "This role is at or above your highest role.",
+                    ))
+                })
+                .child(
+                    Checkbox::new(("vrole", i), on, role.name.clone())
+                        .disabled(locked)
+                        .on_change(style::owned(cx.listener(
+                            move |this, checked: &bool, _, cx| {
+                                let request = if rid == ADMIN {
+                                    Request::MemberAdmin(user, *checked)
+                                } else {
+                                    let mut next = current.clone();
+                                    next.retain(|r| r != &rid && r != ADMIN && r != EVERYONE);
+                                    if *checked {
+                                        next.push(rid.clone());
+                                    }
+                                    Request::MemberRoles(user, next)
+                                };
+                                this.session.update(cx, |s, _| s.request(request));
+                            },
+                        ))),
+                )
+                .child(role_dot(role.colour.as_deref())),
+        );
+    }
+    Dialog::new("vmember-roles", format!("Roles: {name}"), dismiss)
+        .child(body.child(list))
         .footer(
             Button::new("vmember-roles-close", "Done")
                 .primary()
-                .on_click(cx.listener(|this, _, _, cx| close(this, cx))),
-        )
-        .into_any_element()
-}
-
-fn roles(
-    screen: &mut VoiceScreen,
-    dismiss: impl Fn(&mut Window, &mut gpui::App) + 'static,
-    cx: &mut Context<VoiceScreen>,
-) -> AnyElement {
-    let session = screen.session.read(cx);
-    let Some(view) = session.connected_view() else {
-        return div().into_any_element();
-    };
-    let mut body = div().flex().flex_col().gap(theme::sp(2.));
-    for (i, role) in view.community.roles.iter().rev().enumerate() {
-        let colour = role
-            .colour
-            .as_deref()
-            .and_then(style::hex_colour)
-            .unwrap_or(theme::TEXT_2);
-        let id = role.id.clone();
-        let name = role.name.clone();
-        let fixed = role.id == "everyone" || role.id == "admin";
-        body = body.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(theme::sp(8.))
-                .h(theme::sp(36.))
-                .child(style::dot(10., colour))
-                .child(
-                    div()
-                        .flex_1()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(role.name.clone()),
-                )
-                .child(
-                    div()
-                        .text_size(theme::TEXT_META)
-                        .text_color(theme::TEXT_3)
-                        .child(format!("{} permissions", role.permissions.len())),
-                )
-                .when(!fixed, |d| {
-                    d.child(
-                        crate::ui::IconButton::new(
-                            ("vrole-delete", i),
-                            "delete",
-                            format!("Delete {name}"),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_confirm(
-                                Confirm {
-                                    title: "Delete role".into(),
-                                    body: format!("Delete {name}? Everyone with it loses it.")
-                                        .into(),
-                                    label: "Delete".into(),
-                                },
-                                ConfirmRun::DeleteRole(id.clone()),
-                                cx,
-                            )
-                        })),
-                    )
-                }),
-        );
-    }
-    Dialog::new("vroles", "Roles", dismiss)
-        .width(theme::sp(560.))
-        .child(body)
-        .footer(
-            Button::new("vroles-close", "Close")
                 .on_click(cx.listener(|this, _, _, cx| close(this, cx))),
         )
         .into_any_element()

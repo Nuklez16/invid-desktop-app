@@ -109,6 +109,8 @@ pub struct VoiceScreen {
     collapsed_for: String,
     pub(super) channels_scroll: ScrollHandle,
     pub(super) ask: Option<Ask>,
+    /// The Roles dialog's state while it is open.
+    pub(super) roles: Option<super::roles::RolesEditor>,
     pub(super) confirm: Option<(Confirm, ConfirmRun)>,
     pub(super) fields: Fields,
     pub(super) drag: super::sidebar::Drag,
@@ -233,6 +235,7 @@ impl VoiceScreen {
             collapsed_for: String::new(),
             channels_scroll: ScrollHandle::new(),
             ask: None,
+            roles: None,
             confirm: None,
             fields,
             drag: Default::default(),
@@ -267,6 +270,17 @@ impl VoiceScreen {
     /// Keeps what depends on the session in step: the folded categories of
     /// the server on screen, the countdown's timer.
     fn sync(&mut self, cx: &mut Context<Self>) {
+        if self.roles.is_some() {
+            let community = self
+                .session
+                .read(cx)
+                .connected_view()
+                .map(|v| v.community.clone());
+            match (self.roles.as_mut(), community) {
+                (Some(r), Some(c)) => r.sync(&c, cx),
+                _ => self.roles = None,
+            }
+        }
         let session = self.session.read(cx);
         let server = session
             .connected_view()
@@ -347,12 +361,19 @@ impl VoiceScreen {
             });
             window.focus(&self.fields.ask.focus_handle(cx), cx);
         }
+        if ask == Ask::Roles {
+            let view = self.session.read(cx).connected_view().cloned();
+            self.roles = view.map(|v| {
+                super::roles::RolesEditor::new(&v.community, &v.board.standing, window, cx)
+            });
+        }
         self.ask = Some(ask);
         cx.notify();
     }
 
     pub(super) fn close_ask(&mut self, cx: &mut Context<Self>) {
         self.ask = None;
+        self.roles = None;
         cx.notify();
     }
 
