@@ -1,6 +1,6 @@
 # Invid 1.1.0 — development and release checklist
 
-Moves Invid Desktop (Tauri + Preact → native Rust/GPUI, `native/`) and Invid Voice Server (Node.js → native Rust, `/srv/invid-voice-server/native/`) to 1.1.0. Status as of 15 December 2026: 66 of 84 work items implemented (79%), including 30 tested on Linux. Counts exclude standing rules and give each item equal weight. Both repositories' `develop` branches hold all finished work; nothing is on `master`.
+Moves Invid Desktop (Tauri + Preact → native Rust/GPUI, `native/`) and Invid Voice Server (Node.js → native Rust, `/srv/invid-voice-server/native/`) to 1.1.0. Status as of 15 December 2026: 67 of 85 work items implemented (79%), including 30 tested on Linux. Counts exclude standing rules and give each item equal weight. Both repositories' `develop` branches hold all finished work; nothing is on `master`.
 
 Evidence for each item lives in `docs/native/README.md` (desktop, including the feature parity matrix) and `docs/native-migration.md` in the server repository.
 
@@ -123,7 +123,8 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 ## Packaging, migration and release
 
 - [ ] Set version 1.1.0 in both repositories (including `native/control/Cargo.toml`).
-- [ ] Desktop native installers for Linux and Windows, signed with the existing keys.
+- [~] Windows native installer source compiled against a synthetic executable. Real Windows installation and recovery pending.
+- [ ] Build and sign the desktop Linux and Windows release installers with the existing keys.
 - [ ] Server packages: Linux (Debian 12 sysroot via `packaging/sysroot.sh`), Windows zip and Setup.exe (`node packaging/build.ts`).
 - [ ] Upgrade tests from 1.0.0 on each platform, with preferences and data intact.
 - [ ] CI green (GitHub Actions is blocked by billing; run the checks locally meanwhile).
