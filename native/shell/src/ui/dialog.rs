@@ -28,6 +28,7 @@ struct State {
 pub struct Dialog {
     id: ElementId,
     title: SharedString,
+    framed: Option<Pixels>,
     on_close: Close,
     width: Pixels,
     body: Vec<AnyElement>,
@@ -46,6 +47,7 @@ impl Dialog {
             title: title.into(),
             on_close: Rc::new(on_close),
             width: theme::DIALOG_WIDTH,
+            framed: None,
             body: Vec::new(),
             footer: Vec::new(),
             autofocus: None,
@@ -55,6 +57,14 @@ impl Dialog {
     /// The widest the dialog gets (520px by default); it shrinks to fit the window.
     pub fn width(mut self, width: Pixels) -> Self {
         self.width = width;
+        self
+    }
+
+    /// The Settings layout (`.dialog:has(.vsettings)`): `height` tall at
+    /// most, rules under the head and over the buttons, and a body without
+    /// padding or scrolling that the content lays out itself.
+    pub fn framed(mut self, height: Pixels) -> Self {
+        self.framed = Some(height);
         self
     }
 
@@ -139,6 +149,7 @@ impl RenderOnce for Dialog {
             });
         }
         let viewport = window.viewport_size();
+        let framed = self.framed.is_some();
         let on_close = self.on_close.clone();
         let (press, release) = (state.clone(), state.clone());
         let trap_region = region.clone();
@@ -188,6 +199,7 @@ impl RenderOnce for Dialog {
                     .rounded(theme::RADIUS_PANEL)
                     .bg(theme::SURFACE)
                     .shadow(theme::shadow_dialog())
+                    .when_some(self.framed, |d, height| d.h(height))
                     .child(
                         div()
                             .flex()
@@ -197,6 +209,15 @@ impl RenderOnce for Dialog {
                             .pt(px(20.))
                             .px(px(24.))
                             .pb(px(16.))
+                            .when(framed, |d| {
+                                d.items_center()
+                                    .pt(px(16.))
+                                    .pr(px(16.))
+                                    .pb(px(12.))
+                                    .pl(px(20.))
+                                    .border_b_1()
+                                    .border_color(theme::BORDER)
+                            })
                             .child(div().flex_1().min_w_0().child(display_title(self.title)))
                             .child({
                                 let on_close = self.on_close.clone();
@@ -212,10 +233,10 @@ impl RenderOnce for Dialog {
                             .flex_col()
                             .min_h_0()
                             .flex_shrink(1.)
-                            .pt(px(4.))
-                            .px(px(24.))
-                            .pb(px(20.))
-                            .overflow_y_scroll()
+                            .when(!framed, |d| {
+                                d.pt(px(4.)).px(px(24.)).pb(px(20.)).overflow_y_scroll()
+                            })
+                            .when(framed, |d| d.flex_1().overflow_hidden())
                             .children(self.body),
                     )
                     .when(!self.footer.is_empty(), |d| {
@@ -228,6 +249,13 @@ impl RenderOnce for Dialog {
                                 .pt(px(8.))
                                 .px(px(24.))
                                 .pb(px(20.))
+                                .when(framed, |d| {
+                                    d.items_center()
+                                        .py(px(12.))
+                                        .px(px(20.))
+                                        .border_t_1()
+                                        .border_color(theme::BORDER)
+                                })
                                 .children(self.footer),
                         )
                     }),

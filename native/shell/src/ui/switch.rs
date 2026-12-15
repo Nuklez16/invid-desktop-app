@@ -95,6 +95,8 @@ impl RenderOnce for Switch {
                 div()
                     .flex()
                     .flex_col()
+                    .flex_1()
+                    .min_w_0()
                     .gap(px(2.))
                     .child(self.label)
                     .when_some(self.hint, |d, hint| {

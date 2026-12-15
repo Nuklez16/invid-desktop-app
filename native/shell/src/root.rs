@@ -19,6 +19,7 @@ pub struct Root {
     titlebar: Entity<TitleBar>,
     messages: AnyView,
     voice: Option<AnyView>,
+    focus_messages: Option<std::rc::Rc<dyn Fn(&mut Window, &mut App)>>,
     _tracker: Option<Entity<Tracker>>,
 }
 
@@ -55,6 +56,7 @@ impl Root {
             titlebar,
             messages,
             voice: None,
+            focus_messages: None,
             _tracker: tracker,
         }
     }
@@ -89,10 +91,34 @@ impl Root {
         }
     }
 
+    /// Called after Ctrl+1 shows messages mode, to put the keyboard there.
+    pub fn on_messages_shortcut(&mut self, run: impl Fn(&mut Window, &mut App) + 'static) {
+        self.focus_messages = Some(std::rc::Rc::new(run));
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
         if key.key == "escape" && !key.modifiers.modified() && ui::layers::escape(window, cx) {
             cx.stop_propagation();
+            return;
+        }
+        // Ctrl+1 and Ctrl+2 switch modes, as in 1.0.0 (Ctrl+2 only where
+        // this build can do voice).
+        let m = key.modifiers;
+        if (m.control || m.platform) && !m.alt && !m.shift && !event.is_held {
+            let state = self.state.read(cx);
+            let mode = match key.key.as_str() {
+                "1" => Mode::Messages,
+                "2" if state.voice.is_some() && state.signed_in => Mode::Voice,
+                _ => return,
+            };
+            cx.stop_propagation();
+            self.state.update(cx, |s, cx| s.set_mode(mode, cx));
+            if mode == Mode::Messages
+                && let Some(run) = self.focus_messages.clone()
+            {
+                window.defer(cx, move |window, cx| run(window, cx));
+            }
         }
     }
 }
@@ -203,6 +229,10 @@ impl Render for Root {
             .text_size(theme::TEXT_BODY)
             .line_height(relative(theme::LINE_HEIGHT))
             .on_key_down(cx.listener(Self::key_down))
+            // Presence counts keyboard and mouse use anywhere in the window.
+            .capture_key_down(|_, _, cx| crate::screens::messages::model::input(cx))
+            .capture_any_mouse_down(|_, _, cx| crate::screens::messages::model::input(cx))
+            .on_mouse_move(|_, _, cx| crate::screens::messages::model::input(cx))
             .child(self.titlebar.clone())
             .child(div().flex().flex_1().min_h_0().child(content))
             .child(toasts)

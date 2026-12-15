@@ -332,6 +332,35 @@ impl TextField {
         self
     }
 
+    /// `on_key` for a field already made.
+    pub fn set_key_hook(
+        &mut self,
+        hook: impl Fn(FieldKey, &mut Window, &mut Context<TextField>) -> bool + 'static,
+    ) {
+        self.on_key = Some(Box::new(hook));
+    }
+
+    /// `on_paste` for a field already made.
+    pub fn set_paste_hook(
+        &mut self,
+        hook: impl Fn(&ClipboardItem, &mut Window, &mut Context<TextField>) -> bool + 'static,
+    ) {
+        self.on_paste = Some(Box::new(hook));
+    }
+
+    /// `on_context_menu` for a field already made.
+    pub fn set_menu_hook(
+        &mut self,
+        hook: impl Fn(usize, &mut Window, &mut Context<TextField>) -> Vec<context_menu::Item> + 'static,
+    ) {
+        self.on_menu = Some(Box::new(hook));
+    }
+
+    /// The ranges given to `set_underlines`.
+    pub fn underlines(&self) -> &[Range<usize>] {
+        &self.underlines
+    }
+
     /// The box's fill, when it sits on a surface other than the page (the
     /// sidebar's search is on the canvas colour).
     pub fn background(mut self, colour: gpui::Rgba) -> Self {

@@ -89,20 +89,23 @@ impl TitleBar {
             state.voice,
             state.notifications_open,
         );
-        let messages =
-            Self::tool(
-                "tool-messages",
-                "chat_bubble",
-                "Messages",
-                "Messages (Ctrl+1)".into(),
-                mode == Mode::Messages,
-                window,
-                cx,
-            )
-            .when(unread > 0, |d| d.child(ToolBadge::new(unread)))
-            .on_click(cx.listener(|bar, _, _, cx| {
-                bar.state.update(cx, |s, cx| s.set_mode(Mode::Messages, cx))
-            }));
+        let messages = Self::tool(
+            "tool-messages",
+            "chat_bubble",
+            "Messages",
+            "Messages (Ctrl+1)".into(),
+            mode == Mode::Messages,
+            window,
+            cx,
+        )
+        .when(unread > 0, |d| d.child(ToolBadge::new(unread)))
+        .on_click(cx.listener(|bar, _, _, cx| {
+            // As the brand does: back to the conversation list.
+            bar.state.update(cx, |s, cx| {
+                s.set_mode(Mode::Messages, cx);
+                cx.emit(StateEvent::Home);
+            })
+        }));
         let voice_tool = voice.map(|signal| {
             let status = match signal {
                 VoiceSignal::Lost => " · connection lost",

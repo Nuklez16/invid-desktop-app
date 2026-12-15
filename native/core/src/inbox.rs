@@ -1635,6 +1635,18 @@ impl Inbox {
         self.run(move |c, _| async move { send(&c, &id, &text, reply_to, &client_id).await })
     }
 
+    /// `send` under a client id chosen beforehand (from `client_msg_id`),
+    /// so a message shown while sending can be matched when it lands.
+    pub fn send_as(
+        &self,
+        id: String,
+        text: String,
+        reply_to: Option<u64>,
+        client_id: String,
+    ) -> impl Future<Output = Result<Message, Error>> + use<> {
+        self.run(move |c, _| async move { send(&c, &id, &text, reply_to, &client_id).await })
+    }
+
     pub fn edit(
         &self,
         id: String,
