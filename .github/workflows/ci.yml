@@ -44,6 +44,7 @@ jobs:
       # no Node type definitions in the project.
       - run: npm run test:unit
       - run: bash scripts/test-upgrade-feed.sh
+      - run: python3 -B -m unittest discover -s scripts/release
       - run: npx playwright install --with-deps chromium
       # Type-checks and builds both frontends, then runs the browser suite.
       # tests/e2e/voice.spec.ts skips itself: it needs a voice server checkout.

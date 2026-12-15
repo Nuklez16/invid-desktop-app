@@ -4,11 +4,11 @@
 # the Tauri signing key; this downloads that build and publishes it with the
 # R2 keys from the release env file:
 #
-#   scripts/publish-local.sh <run id>
+#   scripts/publish-local.sh <run id> <verified directory>
 #
-# A "Windows x64 installer" run goes to windows-x64/latest.json
+# A "Windows x64 installer" run goes to windows-x64/stable-v1.json
 # (publish-windows-update.sh), a "Linux x64 packages" run to
-# linux-x64/latest.json (publish-linux-update.sh).
+# linux-x64/stable-v1.json (publish-linux-update.sh).
 #
 # The env file (INVID_RELEASE_ENV, by default /root/.config/invid/release.env)
 # must be readable only by its owner and set R2_ACCOUNT_ID, R2_ACCESS_KEY_ID
@@ -59,6 +59,11 @@ cleanup() { git -C "$here" worktree remove --force "$scratch/source" 2>/dev/null
 trap cleanup EXIT
 git -C "$here" worktree add -q --detach "$scratch/source" "$sha"
 gh run download "$run_id" --repo "$repo" --name "$artifact" --dir "$scratch/artifact"
+rehearsed=${2:?Provide the directory of verified candidates}
+for file in "$scratch/artifact"/*; do
+  [[ -f $file && ! -L $file ]]
+  cmp "$file" "$rehearsed/${file##*/}"
+done
 cd "$scratch/source"
 [[ -f $publish ]] || { printf '%s built %s, which has no %s.\n' "$run_id" "${sha:0:7}" "$publish" >&2; exit 1; }
 bash "$publish" "$scratch/artifact"

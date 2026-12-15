@@ -30,6 +30,7 @@ native/target/release/invid-update windows "$version" "$installer"
 )
 
 scratch=$(mktemp -d)
+trap 'find "$scratch" -depth -delete' EXIT
 sha=$(sha256sum "$installer" | cut -d ' ' -f 1)
 installer_key="$prefix/${version}/InvidDesktop-${sha}-setup.exe"
 installer_url="$origin/$installer_key"
@@ -84,6 +85,8 @@ r2 s3 cp "$installer" "s3://$bucket/$installer_key" \
   --content-type application/octet-stream --cache-control 'public,max-age=31536000,immutable' --only-show-errors
 r2 s3 cp "s3://$bucket/$installer_key" "$scratch/remote.exe" --only-show-errors
 printf '%s  %s\n' "$sha" "$scratch/remote.exe" | sha256sum --check
+curl --proto '=https' -fsS --max-time 180 --max-filesize 536870912 --retry 3 "$installer_url" -o "$scratch/public.bin"
+cmp "$scratch/remote.exe" "$scratch/public.bin"
 
 seed_bridge_feed
 r2 s3 cp "$scratch/latest.json" "s3://$bucket/$feed_key" \
