@@ -437,10 +437,16 @@ mod thread_name_tests {
 
     #[test]
     fn names_come_from_the_first_words() {
-        assert_eq!(thread_name_from("  hi <@12>  there ", "New thread"), "hi there");
+        assert_eq!(
+            thread_name_from("  hi <@12>  there ", "New thread"),
+            "hi there"
+        );
         assert_eq!(thread_name_from("<@&mods>", "New thread"), "New thread");
         let long = "look at this picture with a very long caption that goes on";
-        assert_eq!(thread_name_from(long, "New thread"), "look at this picture with a very long…");
+        assert_eq!(
+            thread_name_from(long, "New thread"),
+            "look at this picture with a very long…"
+        );
     }
 }
 

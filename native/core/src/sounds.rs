@@ -345,20 +345,20 @@ fn speak(phrase: &str) -> Option<Vec<f32>> {
     None
 }
 
-/// The longest sound attachment played in the app; longer ones are saved
-/// to listen to elsewhere.
-pub const ATTACHMENT_SECONDS: usize = 5 * 60;
+/// Decoded sound held ahead of an attachment playing: about a second.
+const AHEAD: usize = 48_000 * 2;
 
-/// A sound attachment playing (1.0.0's inline audio player): decoded on its
-/// own thread to 48 kHz stereo, then played to an output with pause, seek
-/// and volume. Dropping it stops the sound.
+/// A sound attachment playing (1.0.0's inline audio player, which had no
+/// length limit): decoded on its own thread as it plays, a second ahead at
+/// most, to 48 kHz stereo, and played to an output with pause, seek and
+/// volume. Dropping it stops the sound.
 pub struct Playback(Arc<PlayState>);
 
 #[derive(Default)]
 pub struct PlayState {
     /// Frames played, at 48 kHz.
     position: std::sync::atomic::AtomicU64,
-    /// Frames in all; 0 until decoded.
+    /// Frames in all; 0 until known (from the file, or once played to the end).
     length: std::sync::atomic::AtomicU64,
     playing: std::sync::atomic::AtomicBool,
     failed: std::sync::atomic::AtomicBool,
@@ -380,13 +380,13 @@ impl Playback {
         let spawned = std::thread::Builder::new()
             .name("invid-audio-attachment".into())
             .spawn(move || {
-                let Some(samples) = decode::decode_for(bytes, ATTACHMENT_SECONDS) else {
+                let Some(source) = decode::Streaming::new(bytes) else {
                     shared.failed.store(true, Relaxed);
                     shared.playing.store(false, Relaxed);
                     return;
                 };
-                shared.length.store(samples.len() as u64 / 2, Relaxed);
-                run(&shared, &output, &samples);
+                shared.length.store(source.length.unwrap_or(0), Relaxed);
+                run(&shared, &output, source);
             });
         if spawned.is_err() {
             state.failed.store(true, Relaxed);
@@ -410,7 +410,8 @@ impl Playback {
     pub fn set_playing(&self, on: bool) {
         use std::sync::atomic::Ordering::Relaxed;
         // Playing again after the end starts over.
-        if on && self.0.position.load(Relaxed) >= self.0.length.load(Relaxed) {
+        let length = self.0.length.load(Relaxed);
+        if on && length > 0 && self.0.position.load(Relaxed) >= length {
             self.0.seek.store(0, Relaxed);
         }
         self.0.playing.store(on, Relaxed);
@@ -437,19 +438,51 @@ impl Drop for Playback {
     }
 }
 
-fn run(state: &PlayState, output: &str, samples: &[f32]) {
+fn run(state: &PlayState, output: &str, mut source: decode::Streaming) {
     use std::sync::atomic::Ordering::Relaxed;
-    let frames = samples.len() / 2;
+    let mut ahead = std::collections::VecDeque::with_capacity(AHEAD + 12_000);
+    let mut ended = false;
     let mut stream: Option<invid_devices::Stream> = None;
     let mut due = Instant::now();
     while !state.stop.load(Relaxed) {
         let seek = state.seek.swap(u64::MAX, Relaxed);
         if seek != u64::MAX {
-            state.position.store(seek.min(frames as u64), Relaxed);
+            ahead.clear();
+            let length = state.length.load(Relaxed);
+            let target = if length > 0 { seek.min(length) } else { seek };
+            match source.seek(target) {
+                Some(at) => {
+                    state.position.store(at, Relaxed);
+                    ended = false;
+                }
+                // A file that cannot seek starts over and plays on to there.
+                None => {
+                    if let Some(at) = source.seek(0) {
+                        state.position.store(at, Relaxed);
+                        ended = false;
+                        let mut skip = target;
+                        while skip > 0 && source.next(&mut ahead) {
+                            let frames = (ahead.len() / 2) as u64;
+                            let drop = frames.min(skip);
+                            ahead.drain(..(drop * 2) as usize);
+                            skip -= drop;
+                            state.position.fetch_add(drop, Relaxed);
+                        }
+                    }
+                }
+            }
         }
-        let at = state.position.load(Relaxed) as usize;
-        if !state.playing.load(Relaxed) || at >= frames {
-            if at >= frames {
+        while !ended && ahead.len() < AHEAD {
+            if !source.next(&mut ahead) {
+                ended = true;
+            }
+        }
+        if ended && ahead.is_empty() {
+            // The end: its length is now known.
+            state.length.store(state.position.load(Relaxed), Relaxed);
+        }
+        if !state.playing.load(Relaxed) || (ended && ahead.is_empty()) {
+            if ended && ahead.is_empty() {
                 state.playing.store(false, Relaxed);
             }
             // Pausing closes the output, as a paused player holds none.
@@ -478,12 +511,16 @@ fn run(state: &PlayState, output: &str, samples: &[f32]) {
         }
         let level = f32::from_bits(state.volume.load(Relaxed));
         let mut frame = [0.; 480];
-        let chunk = &samples[at * 2..(at * 2 + 480).min(samples.len())];
-        for (v, x) in frame.iter_mut().zip(chunk) {
-            *v = x.clamp(-1., 1.) * level;
+        let n = ahead.len().min(480);
+        for (v, x) in frame.iter_mut().zip(ahead.drain(..n)) {
+            *v = x * level;
         }
         s.write(frame);
-        state.position.store((at + chunk.len() / 2) as u64, Relaxed);
+        let at = state.position.fetch_add(n as u64 / 2, Relaxed) + n as u64 / 2;
+        // A file that misstated its length grows to what plays.
+        if state.length.load(Relaxed) < at {
+            state.length.store(at, Relaxed);
+        }
         due += Duration::from_millis(5);
         std::thread::sleep(due.saturating_duration_since(Instant::now()));
     }

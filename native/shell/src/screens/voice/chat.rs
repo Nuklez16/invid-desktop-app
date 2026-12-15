@@ -58,7 +58,6 @@ struct Audio {
     key: Key,
     playback: Option<Playback>,
     loading: bool,
-    volume: f32,
     _tick: Task<()>,
 }
 
@@ -69,6 +68,9 @@ pub struct Chat {
     /// The Members panel's search and grouping (`MembersPanel`).
     pub(super) members_query: Entity<TextField>,
     pub(super) members_by_role: bool,
+    /// The sound players' volume, and what Unmute goes back to.
+    audio_volume: f32,
+    audio_unmuted: f32,
     list: ListState,
     /// The channel and messages the list was last told about.
     shown: Option<String>,
@@ -151,6 +153,8 @@ impl Chat {
             search,
             members_query,
             members_by_role: false,
+            audio_volume: 1.,
+            audio_unmuted: 1.,
             list,
             shown: None,
             messages: Arc::new(Vec::new()),
@@ -611,26 +615,16 @@ impl Chat {
     }
 
     fn save(&mut self, key: Key, name: &str, cx: &mut Context<Self>) {
-        let Some(dir) = dirs::download_dir()
-            .filter(|d| d.is_dir())
-            .or_else(dirs::home_dir)
-        else {
-            return;
-        };
         let Some(channel) = self.shown.clone() else {
             return;
         };
-        let dialog = cx.prompt_for_new_path(&dir, Some(name));
-        let session = self.session.clone();
-        cx.spawn(async move |_, cx| {
-            let Ok(Ok(Some(path))) = dialog.await else {
-                return;
-            };
-            session.update(cx, |s, _| {
-                s.send(Command::SaveAttachment(channel, key.0, key.1, path))
-            });
-        })
-        .detach();
+        let source = super::video::BytesSource::Attachment {
+            session: self.session.clone(),
+            channel,
+            message: key.0,
+            index: key.1,
+        };
+        super::video::save_as(name, source, cx);
     }
 
     fn play(&mut self, key: Key, cx: &mut Context<Self>) {
@@ -653,7 +647,7 @@ impl Chat {
             .unwrap_or_default();
         let (command, reply) = Command::media(channel, key.0, key.1);
         session.send(command);
-        let volume = self.audio.as_ref().map_or(1., |a| a.volume);
+        let volume = self.audio_volume;
         let tick = cx.spawn(async move |this, cx| {
             let media = reply.await.ok().and_then(Result::ok);
             let ok = this.update(cx, |chat, cx| {
@@ -709,7 +703,6 @@ impl Chat {
             key,
             playback: None,
             loading: true,
-            volume,
             _tick: tick,
         });
         cx.notify();
@@ -1564,7 +1557,23 @@ impl Chat {
                     );
                 }
                 MediaKind::Audio => out.push(self.audio_player(m.id, i, &a.name, a.size, cx)),
-                MediaKind::Video => out.push(self.video_card(key, &a.name, a.size, cx)),
+                MediaKind::Video => {
+                    if let Some(channel) = self.shown.clone() {
+                        out.push(super::video::video_card(
+                            format!("vvideo-save-{}-{}", key.0, key.1),
+                            &super::video::FileDetails {
+                                name: a.name.clone(),
+                                size: a.size as u64,
+                            },
+                            super::video::BytesSource::Attachment {
+                                session: self.session.clone(),
+                                channel,
+                                message: key.0,
+                                index: key.1,
+                            },
+                        ))
+                    }
+                }
             }
         }
         if any_image {
@@ -1574,6 +1583,18 @@ impl Chat {
     }
 
     /// The inline sound player (`.vaudio`): play, time, seek, volume, menu.
+    fn set_audio_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
+        let volume = volume.clamp(0., 1.);
+        if volume > 0. {
+            self.audio_unmuted = volume;
+        }
+        self.audio_volume = volume;
+        if let Some(p) = self.audio.as_ref().and_then(|a| a.playback.as_ref()) {
+            p.set_volume(volume);
+        }
+        cx.notify();
+    }
+
     fn audio_player(
         &mut self,
         id: u64,
@@ -1591,7 +1612,7 @@ impl Chat {
         let (at, length) = state
             .and_then(|a| a.playback.as_ref())
             .map_or((0., 0.), |p| p.times());
-        let volume = state.map_or(1., |a| a.volume);
+        let volume = self.audio_volume;
         let fraction = if length > 0. {
             (at / length) as f32
         } else {
@@ -1641,6 +1662,8 @@ impl Chat {
                     .child(
                         div().flex_1().min_w_0().px(theme::sp(8.)).child(
                             crate::ui::Slider::new(("vaudio-seek", n), fraction, 0., 1.)
+                                .step(0.001)
+                                .track(gpui::rgb(0x5f5f66))
                                 .label("Seek")
                                 .disabled(length <= 0.)
                                 .on_change(style::owned(cx.listener(
@@ -1668,14 +1691,24 @@ impl Chat {
                             if volume > 0. { "Mute" } else { "Unmute" },
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(a) = this.audio.as_mut().filter(|a| a.key == key) {
-                                a.volume = if a.volume > 0. { 0. } else { 1. };
-                                if let Some(p) = &a.playback {
-                                    p.set_volume(a.volume);
-                                }
-                            }
-                            cx.notify();
+                            let to = if this.audio_volume > 0. {
+                                0.
+                            } else {
+                                this.audio_unmuted.max(0.05)
+                            };
+                            this.set_audio_volume(to, cx);
                         })),
+                    )
+                    .child(
+                        div().flex_none().w(theme::sp(64.)).child(
+                            crate::ui::Slider::new(("vaudio-level", n), volume, 0., 1.)
+                                .step(0.01)
+                                .track(gpui::rgb(0x5f5f66))
+                                .label("Volume")
+                                .on_change(style::owned(cx.listener(
+                                    move |this, v: &f32, _, cx| this.set_audio_volume(*v, cx),
+                                ))),
+                        ),
                     )
                     .child(
                         IconButton::new(("vaudio-more", n), "more_horiz", "More").on_click(
@@ -1729,55 +1762,6 @@ impl Chat {
 
     /// A video: its name, size and Save. Playing it in the app is not built
     /// yet; the card keeps its place.
-    fn video_card(
-        &mut self,
-        key: Key,
-        name: &str,
-        size: usize,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let save_name = name.to_owned();
-        div()
-            .flex()
-            .items_center()
-            .gap(theme::sp(10.))
-            .w(theme::sp(400.))
-            .max_w_full()
-            .p(theme::sp(10.))
-            .border_1()
-            .border_color(theme::BORDER)
-            .rounded(theme::RADIUS_PANEL)
-            .bg(theme::SURFACE)
-            .child(Icon::new("movie").size(theme::sp(24.)).color(theme::TEXT_3))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(theme::TEXT_CONTROL)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(name.to_owned()),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme::TEXT_META)
-                            .text_color(theme::TEXT_3)
-                            .child(model::format_bytes(size as u64)),
-                    ),
-            )
-            .child(
-                Button::new(("vvideo-save", key.0 as usize * 8 + key.1), "Save")
-                    .small()
-                    .icon("download")
-                    .on_click(cx.listener(move |this, _, _, cx| this.save(key, &save_name, cx))),
-            )
-            .into_any_element()
-    }
-
     fn reactions(
         &mut self,
         m: &Message,

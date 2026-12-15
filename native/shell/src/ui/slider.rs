@@ -27,6 +27,7 @@ pub struct Slider {
     step: f32,
     label: SharedString,
     disabled: bool,
+    track: gpui::Rgba,
     on_change: Option<Change>,
 }
 
@@ -40,8 +41,15 @@ impl Slider {
             step: 1.,
             label: SharedString::default(),
             disabled: false,
+            track: theme::CONTROL_BORDER,
             on_change: None,
         }
+    }
+
+    /// The unfilled track's colour, for a slider on a fill of that colour.
+    pub fn track(mut self, colour: gpui::Rgba) -> Self {
+        self.track = colour;
+        self
     }
 
     pub fn step(mut self, step: f32) -> Self {
@@ -97,6 +105,7 @@ impl RenderOnce for Slider {
                 dragging: false,
             },
         );
+        let track = self.track;
         let share = fraction(self.value, self.min, self.max);
         let (min, max, step, value) = (self.min, self.max, self.step, self.value);
         let change = self.on_change.filter(|_| !self.disabled);
@@ -161,7 +170,7 @@ impl RenderOnce for Slider {
                     .right_0()
                     .h(sp(4.))
                     .rounded(theme::RADIUS_PILL)
-                    .bg(theme::CONTROL_BORDER)
+                    .bg(track)
                     .child(
                         div()
                             .h_full()

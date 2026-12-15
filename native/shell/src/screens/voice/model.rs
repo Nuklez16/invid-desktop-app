@@ -1567,14 +1567,20 @@ pub fn thousands(n: usize) -> String {
 /// The search panel's line: "3 results · Searched 1,240 messages in 3
 /// channels · Stopped" (`SearchPanel`).
 pub fn search_summary(status: &invid_core::text::search::Status) -> String {
-    let plural = |n: usize, one: &str, many: &str| format!("{} {}", thousands(n), if n == 1 { one } else { many });
+    let plural = |n: usize, one: &str, many: &str| {
+        format!("{} {}", thousands(n), if n == 1 { one } else { many })
+    };
     let mut out = String::new();
     if !status.running {
         out.push_str(&format!(
             "{}{} {} · ",
             thousands(status.results.len()),
             if status.capped { "+" } else { "" },
-            if status.results.len() == 1 { "result" } else { "results" }
+            if status.results.len() == 1 {
+                "result"
+            } else {
+                "results"
+            }
         ));
     }
     out.push_str(&format!(
@@ -1604,7 +1610,10 @@ mod search_summary_tests {
         assert_eq!(search_summary(&s), "Searched 1 message in 3 channels");
         s.running = false;
         s.stopped = true;
-        assert_eq!(search_summary(&s), "0 results · Searched 1 message in 3 channels · Stopped");
+        assert_eq!(
+            search_summary(&s),
+            "0 results · Searched 1 message in 3 channels · Stopped"
+        );
     }
 }
 

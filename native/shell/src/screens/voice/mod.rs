@@ -20,6 +20,7 @@ pub mod sidebar;
 pub mod sounds;
 pub mod stage;
 pub mod style;
+pub mod video;
 pub mod voice_bar;
 
 pub use screen::VoiceScreen;
