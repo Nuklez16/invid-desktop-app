@@ -56,6 +56,7 @@ pub struct Open {
 
 pub struct State {
     pub open: bool,
+    gone: bool,
     core: Option<Inbox>,
     me: Option<u64>,
     pub pane: Pane,
@@ -83,6 +84,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             open: false,
+            gone: false,
             core: None,
             me: None,
             pane: Pane::default(),
@@ -134,6 +136,7 @@ impl State {
     /// header's unread count stays current; everything else stops.
     fn close(&mut self) {
         self.open = false;
+        self.gone = false;
         self.people_poll = None;
         self.thread = None;
         self.compose = None;
@@ -155,6 +158,7 @@ impl State {
 pub fn say(error: Error) -> &'static str {
     match error {
         Error::SignedOut => "Sign in to Invid.au to see your messages · Ctrl+L",
+        Error::Gone => "This conversation no longer exists or you no longer have access.",
         Error::Network => "Cannot reach Invid.au · retrying",
         Error::Invalid => "Invid.au sent something this app cannot show",
         Error::Rejected => "That cannot be sent",
@@ -392,6 +396,13 @@ impl ServerList {
     }
 
     fn inbox_failed(&mut self, error: Error) {
+        if error == Error::Gone {
+            self.inbox.thread = None;
+            self.inbox.confirm = None;
+            self.inbox.gone = true;
+            self.inbox.status.clear();
+            return;
+        }
         self.inbox.status = say(error).into();
         if error == Error::SignedOut {
             // Nothing of the account stays on screen after it signs out.
@@ -403,6 +414,7 @@ impl ServerList {
 
     pub(super) fn open_conversation(&mut self, id: String, name: String, cx: &mut Context<Self>) {
         let Some(core) = &self.inbox.core else { return };
+        self.inbox.gone = false;
         self.inbox.reading.store(true, Ordering::Relaxed);
         let mut poll = core.watch_thread(id.clone(), self.inbox.reading.clone());
         let task = cx.spawn(async move |this, cx| {
@@ -494,7 +506,7 @@ impl ServerList {
                         open.shown = open.messages.len();
                         open.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
                     }
-                    Err(e) => view.inbox.status = say(e).into(),
+                    Err(e) => view.inbox_failed(e),
                 }
                 cx.notify();
             });
@@ -819,6 +831,12 @@ impl ServerList {
         cx: &mut Context<Self>,
     ) -> bool {
         let fresh = !event.is_held;
+        if self.inbox.gone {
+            if k == "escape" {
+                self.inbox.gone = false;
+            }
+            return !ctrl;
+        }
         if self.inbox.confirm.is_some() {
             match k {
                 "enter" if fresh => self.run_confirm(cx),
@@ -1033,6 +1051,12 @@ impl ServerList {
 
     /// The inbox, in place of the server list.
     pub(super) fn inbox_panel(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        if self.inbox.gone {
+            return div()
+                .p_3()
+                .child(format!("{} Esc goes back", say(Error::Gone)))
+                .into_any_element();
+        }
         let status = self.inbox.status.clone();
         let mut panel = div()
             .flex()

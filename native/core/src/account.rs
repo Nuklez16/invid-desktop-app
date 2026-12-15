@@ -20,6 +20,7 @@ const DOMAIN: &[u8] = b"au.invid.desktop:account-session:v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
+    Inaccessible,
     Network,
     Invalid,
     Refused,
@@ -178,6 +179,9 @@ impl Site {
             let status = reply.status();
             if status.as_u16() == 401 {
                 return Err(Error::Refused);
+            }
+            if matches!(status.as_u16(), 403 | 404) {
+                return Err(Error::Inaccessible);
             }
             if status.as_u16() == 409 {
                 return Err(Error::Conflict);

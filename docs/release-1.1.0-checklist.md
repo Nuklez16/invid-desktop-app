@@ -82,7 +82,7 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 - [ ] Text channel extras: attachment transfers and threads.
 - [~] Invid.au messaging: inbox, threads, send/edit/delete/react, pin/mute/archive, friends and requests, block, compose from friends; polling with backoff.
 - [ ] Messaging extras: reply control, group participants, "To:" people picker, unblock control, multi-line composer, mention and emoji pickers, spelling, photos and GIFs (upload, fetch, gallery), drag and drop, downloads.
-- [ ] Clear error for a conversation that no longer exists (currently shown as a network error).
+- [x] Closed or inaccessible conversation ends polling and shows a dedicated error (fixture tested).
 - [ ] Notifications, unread badges, sounds, taskbar.
 
 ## M7 — Networking and security

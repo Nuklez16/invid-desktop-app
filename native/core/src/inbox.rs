@@ -53,6 +53,7 @@ pub const DEFAULT_REACTIONS: [&str; 3] = ["👍", "🔥", "💀"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
+    Gone,
     /// Nobody is signed in, the sign-in expired, or the account signed out.
     SignedOut,
     Network,
@@ -917,7 +918,13 @@ pub(crate) async fn open_thread(
     if before.is_some() || !mark_read {
         path.push_str("&markRead=false");
     }
-    let reply = c.request(Method::GET, path, None).await?;
+    let reply = c
+        .request(Method::GET, path, None)
+        .await
+        .map_err(|e| match e {
+            AccountError::Inaccessible => Error::Gone,
+            other => Error::from(other),
+        })?;
     let thread = thread(&reply)?;
     if thread.id != id || before.is_some_and(|b| thread.messages.last().is_some_and(|m| m.id >= b))
     {
@@ -1181,7 +1188,7 @@ pub(crate) async fn poll_loop<T, F, Fut>(
         // Nothing to retry without an account or its protected store.
         let stop = matches!(
             result,
-            Err(Error::SignedOut | Error::Storage | Error::Cancelled)
+            Err(Error::SignedOut | Error::Storage | Error::Cancelled | Error::Gone)
         );
         failures = if result.is_ok() { 0 } else { failures + 1 };
         if tx.send(result).await.is_err() || stop {
@@ -1672,6 +1679,21 @@ mod tests {
                 "{url}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn missing_thread_stops_polling_without_signing_out() {
+        let site = Fixture::new(|_, _, _| Err(AccountError::Inaccessible));
+        assert_eq!(
+            open_thread(&site, "group-1", None, true).await,
+            Err(Error::Gone)
+        );
+        assert_eq!(Error::from(AccountError::Inaccessible), Error::Network);
+        let (_signal, ended) = watch::channel(0u64);
+        let (mut rx, task) = scripted(vec![Err(Error::Gone), Ok(2)], ended);
+        assert_eq!(rx.recv().await, Some(Err(Error::Gone)));
+        assert_eq!(rx.recv().await, None);
+        task.await.unwrap();
     }
 
     #[tokio::test]
