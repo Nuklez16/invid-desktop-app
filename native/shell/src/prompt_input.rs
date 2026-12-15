@@ -7,12 +7,8 @@ use invid_core::AddError;
 use std::ops::Range;
 
 impl ServerList {
-    /// The prompt when one is open, else the inbox's box while it is open,
-    /// else the open text channel's message box.
+    /// The prompt when one is open, else the open text channel's message box.
     pub(super) fn editor(&self) -> Option<&Prompt> {
-        if self.prompt.is_none() && self.inbox.open {
-            return self.inbox.editor();
-        }
         if self.prompt.is_none() && self.people.channel_form.is_some() {
             return self.people.editor();
         }
@@ -24,7 +20,6 @@ impl ServerList {
     pub(super) fn editor_mut(&mut self) -> Option<&mut Prompt> {
         match &mut self.prompt {
             Some(p) => Some(p),
-            None if self.inbox.open => self.inbox.editor_mut(),
             None if self.people.channel_form.is_some() || self.people.ask.is_some() => {
                 self.people.editor_mut()
             }

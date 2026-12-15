@@ -52,7 +52,7 @@ impl DisplayPreferences {
         display
     }
 
-    fn save(self, folder: &Path) -> io::Result<()> {
+    pub(crate) fn save(self, folder: &Path) -> io::Result<()> {
         let mut temporary = tempfile::NamedTempFile::new_in(folder)?;
         serde_json::to_writer(temporary.as_file_mut(), &self)?;
         temporary.as_file().sync_all()?;
@@ -60,8 +60,15 @@ impl DisplayPreferences {
         Ok(())
     }
 
+    /// The legacy voice panel's text follows the scale (the new interface
+    /// follows the system's display scaling).
     pub(crate) fn apply_scale(self, window: &mut Window) {
         window.set_rem_size(px(DEFAULT_REM * f32::from(self.scale) / 100.0));
+    }
+
+    pub(crate) fn with_reduce_motion(mut self, on: bool) -> Self {
+        self.reduce_motion = on;
+        self
     }
 
     pub(crate) fn reduce_motion(self) -> bool {

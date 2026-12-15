@@ -1,6 +1,6 @@
 //! Offline spelling for message drafts. Only explicitly added words are saved.
-mod dictionary;
 use crate::focus::KeyboardButton as _;
+use invid_shell::screens::messages::spelling::dictionary;
 
 use super::{ServerList, prompt::Prompt};
 use gpui::{
