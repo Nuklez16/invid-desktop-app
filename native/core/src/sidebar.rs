@@ -27,8 +27,17 @@ enum Kind {
 #[derive(Debug, PartialEq)]
 pub enum Row {
     Category(String),
-    Voice { name: String, can_connect: bool },
-    Text { name: String, can_send: bool },
+    Voice {
+        id: String,
+        name: String,
+        can_connect: bool,
+        can_speak: bool,
+    },
+    Text {
+        id: String,
+        name: String,
+        can_send: bool,
+    },
 }
 
 impl Connected {
@@ -39,7 +48,7 @@ impl Connected {
     }
 }
 
-fn snapshot(hello: &Value, events: &[Value]) -> Result<Vec<Row>, Error> {
+pub(crate) fn snapshot(hello: &Value, events: &[Value]) -> Result<Vec<Row>, Error> {
     let mut channels = &hello["channels"];
     let mut categories = &hello["categories"];
     let mut grants = &hello["channelPermissions"];
@@ -72,15 +81,18 @@ fn snapshot(hello: &Value, events: &[Value]) -> Result<Vec<Row>, Error> {
         }
         let row = match ch.kind {
             Kind::Text => Row::Text {
+                id: ch.id,
                 name: ch.name,
                 can_send: keys.contains("text.send"),
             },
             Kind::Voice => Row::Voice {
+                id: ch.id,
                 name: ch.name,
                 can_connect: keys.contains("voice.connect"),
+                can_speak: keys.contains("voice.speak"),
             },
         };
-        if let Some(id) = ch.category_id {
+        if let Some(id) = &ch.category_id {
             groups.get_mut(id.as_str()).ok_or(Error::Invalid)?.push(row);
         } else {
             rows.push(row);
@@ -121,8 +133,10 @@ mod tests {
             vec![
                 Row::Category("Team".into()),
                 Row::Voice {
+                    id: "v".into(),
                     name: "Chat".into(),
-                    can_connect: false
+                    can_connect: false,
+                    can_speak: false
                 }
             ]
         );

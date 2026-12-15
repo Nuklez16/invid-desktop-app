@@ -501,16 +501,19 @@ impl NativeProfile {
         user: u64,
         password: Option<&str>,
     ) -> Result<Connected, crate::session::Error> {
-        self.connect_imported(index, user, password, |server| {
-            let profile = self.clone();
-            async move {
-                tokio::spawn(async move { profile.voice_pass(&Site, user, &server).await })
-                    .await
-                    .map_err(|_| crate::session::Error::Credential)?
-                    .map_err(crate::session::Error::Account)
-            }
-        })
-        .await
+        let mut peer = self
+            .connect_imported(index, user, password, |server| {
+                let profile = self.clone();
+                async move {
+                    tokio::spawn(async move { profile.voice_pass(&Site, user, &server).await })
+                        .await
+                        .map_err(|_| crate::session::Error::Credential)?
+                        .map_err(crate::session::Error::Account)
+                }
+            })
+            .await?;
+        peer.profile = Some(self.clone());
+        Ok(peer)
     }
 
     pub async fn logout(self: &Arc<Self>) -> Result<(), Error> {

@@ -989,8 +989,19 @@ pub async fn connect(
     queues: Queues,
     events: impl Fn(String) -> Result<()> + Clone + Send + Sync + 'static,
 ) -> Result<()> {
-    let Queues { local, local_rx, capture_rx, control, control_rx, text_rx } = queues;
     let mut link = crate::transport::Transport::open(addr, host, verifier, ticket).await?;
+    attach(&mut link, queues, events).await
+}
+
+/// As `connect`, on a transport that is already open: one whose owner has
+/// read the server's hello and registered its device on the control stream.
+/// Records the server sent before this was called are the caller's to keep.
+pub async fn attach(
+    link: &mut crate::transport::Transport,
+    queues: Queues,
+    events: impl Fn(String) -> Result<()> + Clone + Send + Sync + 'static,
+) -> Result<()> {
+    let Queues { local, local_rx, capture_rx, control, control_rx, text_rx } = queues;
     let forward = events.clone();
     let receive = |data: String| -> Result<()> {
         let value: Value = serde_json::from_str(&data)?;

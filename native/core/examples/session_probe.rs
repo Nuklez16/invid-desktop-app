@@ -147,7 +147,12 @@ async fn run(mut fixture: Fixture) -> Result<(), Error> {
                 let end = tokio::time::timeout(Duration::from_secs(10), feed.next())
                     .await
                     .map_err(|_| Error::Timeout)?;
-                assert!(matches!(end, Some(Update::Ended(Error::Transport))));
+                match end {
+                    Some(Update::Ended(Error::Transport)) => {}
+                    Some(Update::Ended(error)) => panic!("ended with {error:?}"),
+                    Some(Update::Ready(view)) => panic!("still open: {:?}", view.voice),
+                    _ => panic!("no end"),
+                }
             }
             feed.disconnect().await?;
             tokio::time::timeout(Duration::from_secs(3), conn.closed())

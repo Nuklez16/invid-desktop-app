@@ -5,9 +5,11 @@ pub mod bookmarks_sync;
 mod device;
 pub mod discovery;
 pub mod migration;
+mod pins;
 pub mod reconnect;
 pub mod session;
 pub mod sidebar;
+pub mod voice;
 #[path = "../../../src-tauri/src/voice_tls.rs"]
 mod voice_tls;
 

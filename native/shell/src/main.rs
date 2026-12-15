@@ -8,7 +8,9 @@ use gpui::{
 use invid_core::{
     discovery::{Discovery, Failure},
     migration::NativeProfile,
+    session::{Member, Remote},
     sidebar::Row,
+    voice::{Command, Voice},
 };
 use prompt::{Prompt, Step};
 use std::{env, io, path::Path, process::ExitCode};
@@ -22,7 +24,11 @@ struct ServerList {
     selected: Option<usize>,
     names: Vec<String>,
     channels: std::sync::Arc<Vec<Row>>,
-    members: std::sync::Arc<Vec<invid_core::session::Member>>,
+    members: std::sync::Arc<Vec<Member>>,
+    /// Channels with the people in each voice channel beneath it.
+    lines: Vec<Line>,
+    voice: Voice,
+    remote: Option<Remote>,
     connected: bool,
     unconfigured: bool,
     discovery: std::sync::Arc<Discovery>,
@@ -33,7 +39,100 @@ struct ServerList {
     sync: Option<bool>,
 }
 
+enum Line {
+    Heading(String),
+    /// A voice channel: its ID, label and whether a click may join it.
+    Voice(String, String, bool),
+    Text(String),
+    Person(String),
+}
+
+/// What the status line says about voice. Encryption is claimed only once
+/// every member has confirmed the same group.
+fn voice_status(voice: &Voice) -> String {
+    let state = if voice.joining {
+        "Joining voice…"
+    } else if voice.channel.is_none() {
+        "Connected · no voice channel joined"
+    } else if !voice.secured {
+        "Securing voice…"
+    } else if voice.deafened {
+        "Voice secured · end-to-end encrypted · deafened"
+    } else if voice.server_muted {
+        "Voice secured · end-to-end encrypted · muted by the server"
+    } else if voice.muted {
+        "Voice secured · end-to-end encrypted · muted"
+    } else if voice.talking {
+        "Voice secured · end-to-end encrypted · speaking"
+    } else {
+        "Voice secured · end-to-end encrypted"
+    };
+    match &voice.notice {
+        Some(notice) => format!("{state} · {notice}"),
+        None => state.into(),
+    }
+}
+
+fn lines(channels: &[Row], members: &[Member], voice: &Voice) -> Vec<Line> {
+    let mut lines = Vec::new();
+    for row in channels {
+        match row {
+            Row::Category(name) => lines.push(Line::Heading(name.clone())),
+            Row::Text { name, can_send, .. } => lines.push(Line::Text(format!(
+                "# {name}{}",
+                if *can_send { "" } else { " · read only" }
+            ))),
+            Row::Voice {
+                id,
+                name,
+                can_connect,
+                ..
+            } => {
+                let joined = voice.channel.as_deref() == Some(id);
+                lines.push(Line::Voice(
+                    id.clone(),
+                    format!(
+                        "Voice · {name}{}",
+                        match (joined, *can_connect) {
+                            (true, _) => " · joined",
+                            (false, true) => "",
+                            (false, false) => " · restricted",
+                        }
+                    ),
+                    *can_connect && !joined,
+                ));
+                for member in members
+                    .iter()
+                    .filter(|m| m.channel_id.as_deref() == Some(id))
+                {
+                    let mut parts = vec![member.username.as_str()];
+                    if joined && voice.speaking.contains(&member.id) {
+                        parts.push("speaking");
+                    }
+                    if member.server_muted {
+                        parts.push("server muted");
+                    } else if member.muted {
+                        parts.push("muted");
+                    }
+                    if member.deafened {
+                        parts.push("deafened");
+                    }
+                    lines.push(Line::Person(parts.join(" · ")));
+                }
+            }
+        }
+    }
+    lines
+}
+
 impl ServerList {
+    fn say(&mut self, command: Command, cx: &mut Context<Self>) {
+        if let Some(remote) = self.remote.as_ref().filter(|_| self.connected) {
+            remote.voice(command);
+            cx.notify();
+        }
+    }
+
     fn key_down(&mut self, event: &gpui::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.account_busy {
             return;
@@ -64,6 +163,25 @@ impl ServerList {
             }
             cx.notify();
             return;
+        }
+        if key.modifiers.control && !event.is_held && self.connected {
+            let voice = &self.voice;
+            let command = match key.key.as_str() {
+                "m" => Some(Command::State {
+                    muted: !voice.muted,
+                    deafened: false,
+                }),
+                "d" => Some(Command::State {
+                    muted: voice.muted || !voice.deafened,
+                    deafened: !voice.deafened,
+                }),
+                "h" => Some(Command::Leave),
+                _ => None,
+            };
+            if let Some(command) = command {
+                self.say(command, cx);
+                return;
+            }
         }
         if key.modifiers.control && !event.is_held && self.pending.is_none() {
             match key.key.as_str() {
@@ -147,6 +265,9 @@ impl ServerList {
         self.generation += 1;
         self.channels = Default::default();
         self.members = Default::default();
+        self.lines.clear();
+        self.voice = Voice::default();
+        self.remote = None;
         self.status = if self.connected {
             "Disconnected"
         } else {
@@ -377,6 +498,7 @@ impl ServerList {
         self.generation += 1;
         let generation = self.generation;
         let mut feed = self.discovery.connect(index, password);
+        self.remote = Some(feed.remote());
         self.status = "Signing in and registering this device…".into();
         self.pending = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -384,6 +506,7 @@ impl ServerList {
                 let connected = matches!(update, Some(Update::Ready(_) | Update::Synchronising));
                 let mut channels = Default::default();
                 let mut members = Default::default();
+                let mut voice = Voice::default();
                 let prompt_password = matches!(
                     update,
                     Some(Update::Ended(
@@ -401,7 +524,8 @@ impl ServerList {
                     Some(Update::Ready(rows)) => {
                         channels = rows.channels;
                         members = rows.members;
-                        "Connected · no voice channel joined"
+                        voice = rows.voice;
+                        ""
                     }
                     Some(Update::Synchronising) => "Updating channel access…",
                     Some(Update::Ended(Error::Account(account::Error::Expired))) => {
@@ -422,6 +546,11 @@ impl ServerList {
                     Some(Update::Ended(Error::Banned)) => "Access denied",
                     Some(Update::Ended(Error::SlowDown)) => "Too many attempts · try again later",
                     Some(Update::Ended(Error::Timeout)) => "Connection timed out",
+                    Some(Update::Ended(Error::Kicked(_))) => "You were removed from the server",
+                    Some(Update::Ended(Error::Replaced)) => {
+                        "This device connected from another window"
+                    }
+                    Some(Update::Ended(Error::Closing)) => "The server is restarting",
                     _ => "Disconnected",
                 };
                 let current = this.update(cx, |view, cx| {
@@ -442,9 +571,18 @@ impl ServerList {
                         }));
                     }
                     view.connected = connected;
+                    view.lines = lines(&channels, &members, &voice);
+                    view.status = if status.is_empty() {
+                        voice_status(&voice)
+                    } else {
+                        status.into()
+                    };
+                    if !connected {
+                        view.remote = None;
+                    }
                     view.channels = channels;
                     view.members = members;
-                    view.status = status.into();
+                    view.voice = voice;
                     cx.notify();
                     connected
                 });
@@ -728,36 +866,39 @@ impl Render for ServerList {
                 .child(
                     uniform_list(
                         "channel-snapshot",
-                        self.channels.len(),
-                        cx.processor(|view, range: std::ops::Range<usize>, _, _| {
+                        self.lines.len(),
+                        cx.processor(|view, range: std::ops::Range<usize>, _, cx| {
                             range
                                 .map(|index| {
-                                    let (heading, label) = match &view.channels[index] {
-                                        Row::Category(name) => (true, name.clone()),
-                                        Row::Voice { name, can_connect } => (
-                                            false,
-                                            format!(
-                                                "Voice · {name}{}",
-                                                if *can_connect { "" } else { " · restricted" }
-                                            ),
-                                        ),
-                                        Row::Text { name, can_send } => (
-                                            false,
-                                            format!(
-                                                "# {name}{}",
-                                                if *can_send { "" } else { " · read only" }
-                                            ),
-                                        ),
-                                    };
-                                    div()
+                                    let row = div()
+                                        .id(("channel", index))
                                         .h_8()
                                         .px_3()
                                         .flex()
                                         .items_center()
                                         .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .when(heading, |row| row.bg(rgb(0x24242a)))
-                                        .child(label)
+                                        .whitespace_nowrap();
+                                    match &view.lines[index] {
+                                        Line::Heading(name) => {
+                                            row.bg(rgb(0x24242a)).child(name.clone())
+                                        }
+                                        Line::Text(label) => row.child(label.clone()),
+                                        Line::Person(label) => row
+                                            .pl_8()
+                                            .text_color(rgb(0xc3c3cb))
+                                            .child(label.clone()),
+                                        Line::Voice(id, label, joinable) => {
+                                            let id = id.clone();
+                                            row.when(*joinable, |row| {
+                                                row.cursor_pointer().on_click(cx.listener(
+                                                    move |view, _, _, cx| {
+                                                        view.say(Command::Join(id.clone()), cx)
+                                                    },
+                                                ))
+                                            })
+                                            .child(label.clone())
+                                        }
+                                    }
                                 })
                                 .collect()
                         }),
@@ -765,6 +906,64 @@ impl Render for ServerList {
                     .flex_1(),
                 )
         })
+        .when(
+            self.connected && (self.voice.channel.is_some() || self.voice.joining),
+            |view| {
+                let voice = self.voice.clone();
+                let (muted, deafened) = (voice.muted, voice.deafened);
+                view.child(
+                    div()
+                        .flex()
+                        .gap_3()
+                        .text_sm()
+                        .child(
+                            div()
+                                .id("mute")
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.say(
+                                        Command::State {
+                                            muted: !muted,
+                                            deafened: false,
+                                        },
+                                        cx,
+                                    )
+                                }))
+                                .child(if muted {
+                                    "☑ Muted · Ctrl+M"
+                                } else {
+                                    "☐ Mute · Ctrl+M"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("deafen")
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.say(
+                                        Command::State {
+                                            muted: muted || !deafened,
+                                            deafened: !deafened,
+                                        },
+                                        cx,
+                                    )
+                                }))
+                                .child(if deafened {
+                                    "☑ Deafened · Ctrl+D"
+                                } else {
+                                    "☐ Deafen · Ctrl+D"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("leave")
+                                .cursor_pointer()
+                                .on_click(cx.listener(|v, _, _, cx| v.say(Command::Leave, cx)))
+                                .child("Leave voice · Ctrl+H"),
+                        ),
+                )
+            },
+        )
         .when(!self.members.is_empty(), |view| {
             view.child(
                 div()
@@ -987,6 +1186,9 @@ fn main() -> ExitCode {
                         names,
                         channels: Default::default(),
                         members: Default::default(),
+                        lines: Vec::new(),
+                        voice: Voice::default(),
+                        remote: None,
                         connected: false,
                         unconfigured,
                         discovery,

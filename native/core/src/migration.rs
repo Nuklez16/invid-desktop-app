@@ -3,6 +3,7 @@
 use invid_devices::protection::protect;
 use invid_engine::handoff::{self, Profile};
 use std::{
+    collections::HashMap,
     fs::File,
     io::{self, ErrorKind, Read, Write},
     path::Path,
@@ -14,6 +15,8 @@ const EMPTY: &[u8] = br#"{"schema":1,"state":"unconfigured"}"#;
 const NATIVE: &str = "native-profile-v1.sealed";
 const SERVERS: &str = "native-servers-v1.sealed";
 const SERVERS_DOMAIN: &[u8] = b"au.invid.desktop:native-servers:v1";
+const PINS: &str = "native-pins-v1.sealed";
+const PINS_DOMAIN: &[u8] = b"au.invid.desktop:native-pins:v1";
 const LIMIT: u64 = handoff::MAX as u64 + 65536;
 
 pub(crate) fn read(path: &Path) -> io::Result<Vec<u8>> {
@@ -44,6 +47,8 @@ pub struct NativeProfile {
     pub(crate) account: tokio::sync::Mutex<crate::account::State>,
     pub(crate) imported: Option<Profile>,
     servers: std::sync::RwLock<std::sync::Arc<crate::Servers>>,
+    pins: std::sync::Mutex<()>,
+    mute: std::sync::Mutex<Option<(bool, bool)>>,
     _lock: File,
 }
 
@@ -62,6 +67,8 @@ impl NativeProfile {
                 account: Default::default(),
                 imported: None,
                 servers: std::sync::Arc::new(current(app_data, None, b"[]")?).into(),
+                pins: Default::default(),
+                mute: Default::default(),
                 _lock: lock,
             });
         }
@@ -73,6 +80,8 @@ impl NativeProfile {
             account: Default::default(),
             imported: Some(profile),
             servers: std::sync::Arc::new(servers).into(),
+            pins: Default::default(),
+            mute: Default::default(),
             _lock: lock,
         })
     }
@@ -136,6 +145,82 @@ impl NativeProfile {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = next.into();
         Ok(())
+    }
+
+    /// Device pins and confirmed security codes whose slot starts with
+    /// `prefix`: those written here, else the ones the import carried.
+    pub(crate) fn pin_slots(&self, prefix: &str) -> io::Result<HashMap<String, serde_json::Value>> {
+        let mut found = HashMap::new();
+        let invalid = |_| io::Error::from(ErrorKind::InvalidData);
+        for record in self.imported.iter().flat_map(|p| &p.records) {
+            if record.store == handoff::Store::Pins && record.slot.starts_with(prefix) {
+                let value = serde_json::from_slice(&record.decode()?).map_err(invalid)?;
+                found.insert(record.slot.clone(), value);
+            }
+        }
+        let _guard = self.pins.lock().unwrap_or_else(|p| p.into_inner());
+        for (slot, value) in self.pin_file()? {
+            if slot.starts_with(prefix) {
+                found.insert(slot, value);
+            }
+        }
+        Ok(found)
+    }
+
+    fn pin_file(&self) -> io::Result<HashMap<String, serde_json::Value>> {
+        let path = self.root.join(PINS);
+        if !exists(&path)? {
+            return Ok(HashMap::new());
+        }
+        let mut sealed = read(&path)?;
+        let plain = protect(&mut sealed, &mut PINS_DOMAIN.to_vec(), false)?;
+        serde_json::from_slice(&plain).map_err(|_| ErrorKind::InvalidData.into())
+    }
+
+    /// Record newly pinned devices before they are trusted in a roster.
+    pub(crate) fn save_pins(&self, changes: Vec<(String, serde_json::Value)>) -> io::Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let _guard = self.pins.lock().unwrap_or_else(|p| p.into_inner());
+        let mut all = self.pin_file()?;
+        all.extend(changes);
+        let mut plain = serde_json::to_vec(&all).map_err(|_| ErrorKind::InvalidData)?;
+        let sealed = protect(&mut plain, &mut PINS_DOMAIN.to_vec(), true)?;
+        let mut temp = tempfile::NamedTempFile::new_in(&self.root)?;
+        temp.write_all(&sealed)?;
+        temp.as_file().sync_all()?;
+        temp.persist(self.root.join(PINS)).map_err(|e| e.error)?;
+        #[cfg(unix)]
+        File::open(&self.root)?.sync_all()?;
+        Ok(())
+    }
+
+    /// Whether voice starts muted and deafened. Push to talk has no key in
+    /// this client yet, so a person who used it starts muted and never
+    /// with an open microphone.
+    pub(crate) fn starts_muted(&self) -> (bool, bool) {
+        if let Some(saved) = *self.mute.lock().unwrap_or_else(|p| p.into_inner()) {
+            return saved;
+        }
+        let prefs = (self.imported.as_ref())
+            .and_then(|p| p.preferences.get("invid.voice.prefs"))
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+            .unwrap_or_default();
+        let kept = prefs["rememberMute"] != false;
+        let deafened = kept && prefs["deafened"] == true;
+        let open = prefs["transmit"]
+            .as_str()
+            .is_none_or(|mode| mode == "voice");
+        (
+            deafened || !open || (kept && prefs["muted"] == true),
+            deafened,
+        )
+    }
+
+    /// Carry mute and deafen across servers and reconnects in this run.
+    pub(crate) fn remember_mute(&self, muted: bool, deafened: bool) {
+        *self.mute.lock().unwrap_or_else(|p| p.into_inner()) = Some((muted, deafened));
     }
 
     pub fn server_names(&self) -> Vec<String> {
@@ -397,10 +482,19 @@ mod tests {
             .replace_servers(profile.servers().without(0).unwrap())
             .unwrap();
         assert_eq!(profile.server_names(), ["Work"]);
+        // Pins written here are kept beside the import too.
+        let slot = "h:1\u{0}2".to_owned();
+        let pinned = serde_json::json!([1]);
+        profile
+            .save_pins(vec![(slot.clone(), pinned.clone())])
+            .unwrap();
+        assert_eq!(profile.pin_slots("h:1\0").unwrap()[&slot], pinned);
+        assert!(profile.pin_slots("h:2\0").unwrap().is_empty());
         drop(profile);
         // The import is untouched and the changed list wins on the next start.
         assert_eq!(read(&root.join(NATIVE)).unwrap(), *sealed);
         let profile = NativeProfile::open(root).unwrap();
+        assert_eq!(profile.pin_slots("h:1\0").unwrap().len(), 1);
         let servers = profile.servers();
         assert_eq!(servers.bookmarks().len(), 1);
         assert_eq!(servers.bookmarks()[0].pin, Some([0xcd; 32]));

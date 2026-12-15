@@ -28,6 +28,12 @@ pub enum Error {
     Credential,
     Registration,
     Transport,
+    /// Removed by a moderator, with the reason given.
+    Kicked(String),
+    /// The same device connected again elsewhere.
+    Replaced,
+    /// The server is shutting down or restarting.
+    Closing,
 }
 
 #[derive(Serialize)]
@@ -73,6 +79,11 @@ pub struct Connected {
     pub hello: serde_json::Value,
     pub initial_events: Vec<serde_json::Value>,
     pub token: Zeroizing<String>,
+    /// This computer's registered identity. Voice needs it to join a group.
+    pub(crate) device: Option<crate::device::Device>,
+    pub(crate) pins: Option<crate::pins::Pins>,
+    /// Where newly pinned devices and voice preferences are kept.
+    pub(crate) profile: Option<std::sync::Arc<crate::migration::NativeProfile>>,
 }
 
 impl Verified<'_> {
@@ -184,6 +195,9 @@ impl Pending {
                 hello,
                 initial_events: Vec::new(),
                 token: self.token,
+                device: None,
+                pins: None,
+                profile: None,
             })
         })
         .await
@@ -202,15 +216,19 @@ pub struct Member {
     pub server_muted: bool,
     pub away: bool,
     pub admin: bool,
+    /// The voice channel this person is in, if any.
+    #[serde(default)]
+    pub channel_id: Option<String>,
 }
 
 #[derive(Clone)]
 pub struct View {
     pub channels: std::sync::Arc<Vec<crate::sidebar::Row>>,
     pub members: std::sync::Arc<Vec<Member>>,
+    pub voice: crate::voice::Voice,
 }
 
-fn members(value: &serde_json::Value) -> Result<std::sync::Arc<Vec<Member>>, Error> {
+pub(crate) fn members(value: &serde_json::Value) -> Result<std::sync::Arc<Vec<Member>>, Error> {
     let list = Vec::<Member>::deserialize(value).map_err(|_| Error::Invalid)?;
     let mut ids = std::collections::HashSet::new();
     for member in &list {
@@ -235,15 +253,37 @@ pub enum Update {
     Ended(Error),
 }
 
+#[derive(Clone)]
+pub struct Remote(tokio::sync::mpsc::Sender<crate::voice::Command>);
+impl Remote {
+    pub fn voice(&self, command: crate::voice::Command) {
+        let _ = self.0.try_send(command);
+    }
+}
+
 pub struct Feed(
     tokio::sync::watch::Receiver<Option<Update>>,
     tokio::task::JoinHandle<()>,
+    tokio::sync::mpsc::Sender<crate::voice::Command>,
 );
 impl Feed {
     /// Dropping the feed cancels login or closes the existing connection.
     pub async fn next(&mut self) -> Option<Update> {
         self.0.changed().await.ok()?;
         self.0.borrow_and_update().clone()
+    }
+
+    /// Ask the session to join or leave voice, or change mute and deafen.
+    /// A request made while the queue is full is dropped; the view shows
+    /// what took effect.
+    pub fn voice(&self, command: crate::voice::Command) {
+        let _ = self.2.try_send(command);
+    }
+
+    /// A handle for the same requests, for a window that gave the feed to
+    /// its reader. It does nothing once the session has ended.
+    pub fn remote(&self) -> Remote {
+        Remote(self.2.clone())
     }
 
     /// Wait for the endpoint to drain before shutting the runtime down.
@@ -259,6 +299,7 @@ impl Feed {
         login: impl Future<Output = Result<Connected, Error>> + Send + 'static,
     ) -> Self {
         let (tx, rx) = tokio::sync::watch::channel(None);
+        let (commands, mut requests) = tokio::sync::mpsc::channel(16);
         let job = runtime.spawn(async move {
             let stop = async move {
                 let Some(mut stopping) = stopping else {
@@ -289,7 +330,7 @@ impl Feed {
                         biased;
                         _ = &mut stop=>Ok(()),
                         _ = tx.closed()=>Ok(()),
-                        result = peer.follow(&tx)=>result,
+                        result = peer.follow(&tx, &mut requests)=>result,
                     };
                     peer.transport.shutdown().await;
                     result.err().unwrap_or(Error::Transport)
@@ -297,7 +338,7 @@ impl Feed {
             };
             let _ = tx.send(Some(Update::Ended(error)));
         });
-        Self(rx, job)
+        Self(rx, job, commands)
     }
 }
 
@@ -311,85 +352,18 @@ impl Connected {
             async move { Ok(self) },
         )
     }
-
-    async fn follow(
-        &mut self,
-        tx: &tokio::sync::watch::Sender<Option<Update>>,
-    ) -> Result<(), Error> {
-        for event in std::mem::take(&mut self.initial_events) {
-            apply_event(&mut self.hello, event)?;
-        }
-        let mut view = View {
-            channels: self.sidebar()?.into(),
-            members: self
-                .hello
-                .get("members")
-                .map(members)
-                .transpose()?
-                .unwrap_or_default(),
-        };
-        tx.send(Some(Update::Ready(view.clone())))
-            .map_err(|_| Error::Transport)?;
-        let connection = self.transport.connection.clone();
-        let control = async {
-            let mut deadline = None;
-            loop {
-                let read = Transport::read(&mut self.transport.recv);
-                let bytes = if let Some(end) = deadline {
-                    tokio::time::timeout_at(end, read)
-                        .await
-                        .map_err(|_| Error::Invalid)?
-                } else {
-                    read.await
-                }
-                .map_err(|_| Error::Transport)?;
-                let event: serde_json::Value =
-                    serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
-                if event["event"] == "presence" {
-                    view.members = members(&event["members"])?;
-                    if deadline.is_none() {
-                        tx.send(Some(Update::Ready(view.clone())))
-                            .map_err(|_| Error::Transport)?;
-                    }
-                    continue;
-                }
-                if !apply_event(&mut self.hello, event)? {
-                    continue;
-                }
-                let update = match self.sidebar() {
-                    Ok(rows) => {
-                        deadline = None;
-                        view.channels = rows.into();
-                        Update::Ready(view.clone())
-                    }
-                    Err(_) => {
-                        // Protocol 2 sends channels, categories and grants
-                        // separately. Hide the previous view during transition.
-                        deadline.get_or_insert_with(|| {
-                            tokio::time::Instant::now() + Duration::from_secs(3)
-                        });
-                        Update::Synchronising
-                    }
-                };
-                tx.send(Some(update)).map_err(|_| Error::Transport)?;
-            }
-        };
-        // This client has not subscribed to text. Never acknowledge a text
-        // record or advance a read marker on the user's behalf.
-        tokio::select! {
-            result=control=>result,
-            _=connection.closed()=>Err(Error::Transport),
-        }
-    }
 }
 
-fn apply_event(hello: &mut serde_json::Value, mut event: serde_json::Value) -> Result<bool, Error> {
+pub(crate) fn apply_event(
+    hello: &mut serde_json::Value,
+    mut event: serde_json::Value,
+) -> Result<bool, Error> {
     let (src, dst) = match event["event"].as_str() {
         Some("presence") => ("members", "members"),
         Some("channels") => ("channels", "channels"),
         Some("categories") => ("categories", "categories"),
         Some("permissions") => ("permissions", "channelPermissions"),
-        Some("hello" | "kick" | "kicked" | "disconnect") => return Err(Error::Identity),
+        Some("hello" | "kick" | "disconnect") => return Err(Error::Identity),
         Some(name) if !name.is_empty() && !name.starts_with("native.") => return Ok(false),
         _ => return Err(Error::Invalid),
     };

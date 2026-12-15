@@ -143,12 +143,15 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y libpulse-dev libopus-dev gnome-keyring dbus-x11
+      - run: sudo apt-get update && sudo apt-get install -y libpulse-dev libopus-dev gnome-keyring dbus-x11 libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libfontconfig1-dev libfreetype-dev
       # Format workspace members, leaving the external legacy engine under its own checks.
       - run: cargo fmt --check
       - run: bash ../scripts/check-native-runtime.sh
       - run: cargo clippy --locked -p invid-core -p invid-update --all-targets -- -D warnings
       - run: cargo test --locked -p invid-core -p invid-update
+      - name: Lint the window shell
+        run: cargo clippy --locked -p invid-shell --all-targets -- -D warnings
+      - run: cargo build --locked -p invid-core --example voice_probe --example session_probe
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 24

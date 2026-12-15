@@ -14,9 +14,9 @@ use zeroize::Zeroize;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Device {
-    credential: String,
-    bundle: Bundle,
+pub(crate) struct Device {
+    pub(crate) credential: String,
+    pub(crate) bundle: Bundle,
 }
 impl Drop for Device {
     fn drop(&mut self) {
@@ -24,17 +24,68 @@ impl Drop for Device {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Bundle {
-    v: u8,
-    user_id: u64,
-    device_id: String,
-    x25519: String,
-    mlkem: String,
-    ed25519: String,
-    created_at: u64,
-    sig: String,
+pub(crate) struct Bundle {
+    pub(crate) v: u8,
+    pub(crate) user_id: u64,
+    pub(crate) device_id: String,
+    pub(crate) x25519: String,
+    pub(crate) mlkem: String,
+    pub(crate) ed25519: String,
+    pub(crate) created_at: u64,
+    pub(crate) sig: String,
+}
+
+impl Bundle {
+    /// The three public keys, when each has its exact length.
+    pub(crate) fn keys(&self) -> Option<[Vec<u8>; 3]> {
+        let key = |text: &str, len| B64.decode(text).ok().filter(|v| v.len() == len);
+        Some([
+            key(&self.ed25519, 32)?,
+            key(&self.x25519, 32)?,
+            key(&self.mlkem, 1184)?,
+        ])
+    }
+
+    fn signed(&self) -> Option<Vec<u8>> {
+        let mut input = b"invid-e2ee-device-v1\n".to_vec();
+        serde_json::to_writer(
+            &mut input,
+            &(
+                self.v,
+                self.user_id,
+                &self.device_id,
+                &self.x25519,
+                &self.mlkem,
+                &self.ed25519,
+                self.created_at,
+            ),
+        )
+        .ok()?;
+        Some(input)
+    }
+
+    /// Another device's bundle as the server lists it: well formed and
+    /// signed by the key it names. Whose it is stays for the pins to decide.
+    pub(crate) fn valid(&self) -> bool {
+        const SAFE: u64 = 9_007_199_254_740_991;
+        let Some([ed, ..]) = self.keys() else {
+            return false;
+        };
+        self.v == 1
+            && self.user_id <= SAFE
+            && self.created_at <= SAFE
+            && B64.decode(&self.device_id).is_ok_and(|v| v.len() == 16)
+            && self.signed().is_some_and(|input| {
+                B64.decode(&self.sig).is_ok_and(|sig| {
+                    sig.len() == 64
+                        && UnparsedPublicKey::new(&ED25519, ed)
+                            .verify(&input, &sig)
+                            .is_ok()
+                })
+            })
+    }
 }
 
 impl Device {
@@ -58,20 +109,7 @@ impl Device {
         {
             return Err(Error::Credential);
         }
-        let mut input = b"invid-e2ee-device-v1\n".to_vec();
-        serde_json::to_writer(
-            &mut input,
-            &(
-                b.v,
-                b.user_id,
-                &b.device_id,
-                &b.x25519,
-                &b.mlkem,
-                &b.ed25519,
-                b.created_at,
-            ),
-        )
-        .map_err(|_| Error::Credential)?;
+        let input = b.signed().ok_or(Error::Credential)?;
         let ed = B64.decode(&b.ed25519).map_err(|_| Error::Credential)?;
         let sig = B64.decode(&b.sig).map_err(|_| Error::Credential)?;
         UnparsedPublicKey::new(&ED25519, ed)
@@ -131,6 +169,11 @@ impl NativeProfile {
         .await
         .map_err(|_| Error::Credential)??;
         let servers = self.servers();
+        let address = servers
+            .bookmarks()
+            .get(index)
+            .map(|b| format!("{}:{}", b.host.to_ascii_lowercase(), b.port))
+            .ok_or(Error::Invalid)?;
         let destination = servers.verify(index).await.map_err(Error::Discovery)?;
         let pass = tokio::time::timeout(
             Duration::from_secs(65),
@@ -147,15 +190,23 @@ impl NativeProfile {
             &(&device.bundle.device_id, &peer.hello["challenge"]),
         )
         .map_err(|_| Error::Invalid)?;
-        let request = tokio::task::spawn_blocking(move || {
+        let (request, device) = tokio::task::spawn_blocking(move || {
             let proof = device.sign(&input)?;
-            serde_json::to_vec(
+            let request = serde_json::to_vec(
                 &json!({"id":1,"op":"device.register","bundle":device.bundle,"proof":proof}),
             )
-            .map_err(|_| Error::Invalid)
+            .map_err(|_| Error::Invalid)?;
+            Ok::<_, Error>((request, device))
         })
         .await
         .map_err(|_| Error::Credential)??;
+        // Pins this computer already holds for the server, read before any
+        // roster can arrive. A damaged pin file ends the attempt.
+        peer.pins = Some(
+            crate::pins::Pins::open(self, &address, user, device.bundle.clone())
+                .map_err(|_| Error::Credential)?,
+        );
+        peer.device = Some(device);
         tokio::time::timeout(Duration::from_secs(10), async {
             Transport::write(&mut peer.transport.send, &request)
                 .await

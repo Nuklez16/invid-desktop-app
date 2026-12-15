@@ -1,0 +1,507 @@
+//! The registered session: channel and member lists, and encrypted voice.
+//! The engine owns MLS, media keys and audio. This module decides when it
+//! may form a group: only in a channel the server admitted this device to,
+//! and only with devices whose signing keys are pinned here.
+use crate::{
+    pins::Verdict,
+    session::{Connected, Error, Update, View, apply_event, members},
+    sidebar::{Row, snapshot},
+};
+use invid_engine::session::{Input, Queues, attach};
+use serde_json::{Value, json};
+use std::time::Duration;
+use tokio::{
+    sync::{mpsc, watch},
+    time::Instant,
+};
+
+pub enum Command {
+    Join(String),
+    Leave,
+    /// The person's own mute and deafen. Deafened implies no microphone.
+    State {
+        muted: bool,
+        deafened: bool,
+    },
+}
+
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct Voice {
+    /// The channel this device is in, once the server has admitted it.
+    pub channel: Option<String>,
+    /// A join request is waiting for the server's answer.
+    pub joining: bool,
+    /// Every member confirmed the same group and media keys are in use.
+    pub secured: bool,
+    pub muted: bool,
+    pub deafened: bool,
+    pub server_muted: bool,
+    /// This device's microphone is sending speech.
+    pub talking: bool,
+    /// Other people heard speaking now.
+    pub speaking: Vec<u64>,
+    /// The last thing that went wrong, in words for the person.
+    pub notice: Option<String>,
+}
+
+/// How long a roster may wait for the device list that names its members.
+const PINS: Duration = Duration::from_secs(5);
+
+struct Session<'a> {
+    hello: &'a mut Value,
+    pins: Option<&'a mut crate::pins::Pins>,
+    device: Option<&'a crate::device::Device>,
+    profile: Option<&'a crate::migration::NativeProfile>,
+    tx: &'a watch::Sender<Option<Update>>,
+    control: mpsc::Sender<String>,
+    local: mpsc::Sender<Input>,
+    view: View,
+    me: u64,
+    server: String,
+    next: u64,
+    /// The request ID and channel of a join the server has not answered.
+    asked: Option<(u64, String)>,
+    /// A roster whose devices are not all listed yet, and when to give up.
+    roster: Option<(Value, Instant)>,
+    /// Channels, categories and grants arrive separately: when an
+    /// inconsistent set must have settled.
+    settling: Option<Instant>,
+}
+
+impl Session<'_> {
+    fn publish(&self) -> Result<(), Error> {
+        let update = if self.settling.is_some() {
+            Update::Synchronising
+        } else {
+            Update::Ready(self.view.clone())
+        };
+        self.tx.send(Some(update)).map_err(|_| Error::Transport)
+    }
+
+    fn request(&mut self, mut record: Value) -> Result<u64, Error> {
+        self.next += 1;
+        record["id"] = json!(self.next);
+        self.control
+            .try_send(record.to_string())
+            .map_err(|_| Error::Transport)?;
+        Ok(self.next)
+    }
+
+    fn engine(&self, record: Value) -> Result<(), Error> {
+        self.local
+            .try_send(Input::Local(record.to_string()))
+            .map_err(|_| Error::Transport)
+    }
+
+    fn row(&self, channel: &str) -> Option<(bool, bool)> {
+        self.view.channels.iter().find_map(|row| match row {
+            Row::Voice {
+                id,
+                can_connect,
+                can_speak,
+                ..
+            } if id == channel => Some((*can_connect, *can_speak)),
+            _ => None,
+        })
+    }
+
+    /// Tell the engine what it may capture and play. The relay enforces the
+    /// same microphone rule; this keeps the device closed as well.
+    fn configure(&self, channel: &str) -> Result<(), Error> {
+        let voice = &self.view.voice;
+        let may_talk = self.row(channel).is_some_and(|(_, speak)| speak) && !voice.server_muted;
+        self.engine(json!({"op":"local.config","channelId":channel,
+            "muted":voice.muted,"deafened":voice.deafened,"mayTalk":may_talk,
+            "held":false,"pushMuted":false,"transmit":"voice","sensitivity":-45,
+            "autoSensitivity":false,"voiceReleaseMs":500,"pttReleaseMs":200,
+            "noiseSuppression":true,"echoCancellation":true,"autoGainControl":true,
+            "outputVolume":1.0,"userVolume":{},"mutedUsers":[],"quietShares":[],
+            "quietAll":false,"inputId":"","outputId":""}))
+    }
+
+    /// Out of voice on this device: stop capture and playback and drop keys.
+    fn silence(&mut self, notice: Option<String>) -> Result<(), Error> {
+        self.roster = None;
+        self.asked = None;
+        let voice = &mut self.view.voice;
+        voice.channel = None;
+        voice.joining = false;
+        voice.secured = false;
+        voice.talking = false;
+        voice.speaking.clear();
+        if notice.is_some() {
+            voice.notice = notice;
+        }
+        self.engine(json!({"op":"local.leave"}))
+    }
+
+    fn command(&mut self, command: Command) -> Result<(), Error> {
+        match command {
+            Command::Join(channel) => {
+                if self.asked.is_some() || self.view.voice.channel.as_deref() == Some(&channel) {
+                    return Ok(());
+                }
+                if self.device.is_none() || self.pins.is_none() {
+                    self.view.voice.notice = Some("This device cannot join voice.".into());
+                    return self.publish();
+                }
+                if !self.row(&channel).is_some_and(|(connect, _)| connect) {
+                    self.view.voice.notice = Some("You cannot join this channel.".into());
+                    return self.publish();
+                }
+                // The engine has its settings before any roster can arrive.
+                self.configure(&channel)?;
+                let id = self.request(json!({"op":"channel.join","channelId":channel}))?;
+                self.asked = Some((id, channel));
+                self.view.voice.joining = true;
+                self.view.voice.notice = None;
+            }
+            Command::Leave => {
+                if self.view.voice.channel.is_none() && self.asked.is_none() {
+                    return Ok(());
+                }
+                self.request(json!({"op":"channel.leave"}))?;
+                self.silence(None)?;
+            }
+            Command::State { muted, deafened } => {
+                let voice = &mut self.view.voice;
+                if (voice.muted, voice.deafened) == (muted, deafened) {
+                    return Ok(());
+                }
+                (voice.muted, voice.deafened) = (muted, deafened);
+                self.request(json!({"op":"voice.state","muted":muted,"deafened":deafened}))?;
+                if let Some(profile) = self.profile {
+                    profile.remember_mute(muted, deafened);
+                }
+                if let Some(channel) = self.view.voice.channel.clone() {
+                    self.configure(&channel)?;
+                }
+            }
+        }
+        self.publish()
+    }
+
+    fn answered(&mut self, reply: &Value) -> Result<(), Error> {
+        let Some((id, channel)) = self.asked.take_if(|(id, _)| reply["re"] == *id) else {
+            return Ok(());
+        };
+        let _ = id;
+        self.view.voice.joining = false;
+        if reply["ok"] == true {
+            self.view.voice.channel = Some(channel);
+            self.view.voice.secured = false;
+            return self.publish();
+        }
+        let notice = match reply["error"].as_str() {
+            Some("full") => "This channel is full.".to_owned(),
+            Some("forbidden") => "You cannot join this channel.".to_owned(),
+            Some("not_found") => "This channel no longer exists.".to_owned(),
+            Some("busy") => match reply["retryAfter"].as_u64() {
+                Some(seconds) => format!("Voice could not be secured. Try again in {seconds} s."),
+                None => "Voice is busy. Try again shortly.".to_owned(),
+            },
+            _ => "The server refused the join.".to_owned(),
+        };
+        self.view.voice.notice = Some(notice);
+        // A refused switch leaves this device where it was.
+        match self.view.voice.channel.clone() {
+            Some(current) => self.configure(&current)?,
+            None => self.engine(json!({"op":"local.leave"}))?,
+        }
+        self.publish()
+    }
+
+    fn devices(&mut self, list: &Value) -> Result<(), Error> {
+        let Some(pins) = self.pins.as_deref_mut() else {
+            return Ok(());
+        };
+        let change = pins.set(list)?;
+        if let Some(profile) = self.profile {
+            // An unsaved pin would be trusted again as new after a restart.
+            profile
+                .save_pins(change.writes)
+                .map_err(|_| Error::Credential)?;
+        }
+        if !change.changed.is_empty() {
+            let names: Vec<_> = (self.view.members.iter())
+                .filter(|m| change.changed.contains(&m.id))
+                .map(|m| m.username.as_str())
+                .collect();
+            self.view.voice.notice = Some(if names.is_empty() {
+                "Someone's devices changed.".into()
+            } else {
+                format!("Devices changed for {}.", names.join(", "))
+            });
+            self.publish()?;
+        }
+        self.approve()
+    }
+
+    /// Hand a roster to the engine once every member's key is pinned.
+    fn approve(&mut self) -> Result<(), Error> {
+        let Some((event, until)) = self.roster.take() else {
+            return Ok(());
+        };
+        let (Some(pins), Some(device)) = (self.pins.as_deref(), self.device) else {
+            return Ok(());
+        };
+        match pins.approves(&event["roster"]) {
+            Verdict::Approved => self.engine(json!({"op":"local.roster","server":self.server,
+                "channelId":event["channelId"],"generation":event["generation"],
+                "roster":event["roster"],"device":device.bundle.device_id,
+                "credential":device.credential})),
+            Verdict::Waiting if Instant::now() < until => {
+                self.roster = Some((event, until));
+                Ok(())
+            }
+            _ => {
+                self.request(json!({"op":"channel.leave"}))?;
+                self.silence(Some("A voice device could not be verified.".into()))?;
+                self.publish()
+            }
+        }
+    }
+
+    fn record(&mut self, data: &str) -> Result<(), Error> {
+        let mut event: Value = serde_json::from_str(data).map_err(|_| Error::Invalid)?;
+        if event.get("re").is_some() {
+            return self.answered(&event);
+        }
+        let reason = || event["reason"].as_str().unwrap_or("").to_owned();
+        let here = |voice: &Voice| {
+            voice.channel.is_some() && event["channelId"].as_str() == voice.channel.as_deref()
+        };
+        match event["event"].as_str().unwrap_or("") {
+            "presence" => {
+                self.view.members = members(&event["members"])?;
+                let me = self.view.members.iter().find(|m| m.id == self.me);
+                let muted = me.is_some_and(|m| m.server_muted);
+                if muted != self.view.voice.server_muted {
+                    self.view.voice.server_muted = muted;
+                    if let Some(channel) = self.view.voice.channel.clone() {
+                        self.configure(&channel)?;
+                    }
+                }
+            }
+            "devices" => return self.devices(&event["devices"]),
+            "voice.roster" => {
+                // Only for the channel this device asked for or is in.
+                let wanted = self.asked.as_ref().map(|(_, channel)| channel.as_str());
+                let channel = event["channelId"].as_str();
+                if channel.is_none()
+                    || (channel != wanted && channel != self.view.voice.channel.as_deref())
+                {
+                    return Ok(());
+                }
+                // The engine keeps the confirmed group in use while the
+                // next is agreed, and reports only a change.
+                self.roster = Some((event, Instant::now() + PINS));
+                self.approve()?;
+            }
+            "voice.elsewhere" => {
+                self.silence(Some("Voice moved to your other device.".into()))?;
+            }
+            "moved" => match event["channelId"].as_str() {
+                Some(channel) => {
+                    self.asked = None;
+                    self.view.voice.joining = false;
+                    self.view.voice.channel = Some(channel.to_owned());
+                    self.view.voice.secured = false;
+                    self.view.voice.notice = Some("You were moved to another channel.".into());
+                    self.configure(channel)?;
+                }
+                None => {
+                    let reason = reason();
+                    self.silence(Some(if reason.is_empty() {
+                        "You were removed from the channel.".into()
+                    } else {
+                        format!("You were removed from the channel: {reason}")
+                    }))?;
+                }
+            },
+            "kicked" => return Err(Error::Kicked(reason())),
+            "banned" => return Err(Error::Banned),
+            "replaced" => return Err(Error::Replaced),
+            "closing" => return Err(Error::Closing),
+            "native.secured" => {
+                if !here(&self.view.voice) {
+                    return Ok(());
+                }
+                self.view.voice.secured = event["active"] == true;
+                if self.view.voice.secured {
+                    self.view.voice.notice = None;
+                }
+            }
+            "native.speech" => {
+                if !here(&self.view.voice) {
+                    return Ok(());
+                }
+                let speaking = event["speaking"] == true;
+                let voice = &mut self.view.voice;
+                if event["local"] == true {
+                    voice.talking = speaking;
+                } else if let Some(user) = event["user"].as_u64() {
+                    voice.speaking.retain(|id| *id != user);
+                    if speaking {
+                        voice.speaking.push(user);
+                    }
+                }
+            }
+            "native.failure" => {
+                if !here(&self.view.voice) {
+                    return Ok(());
+                }
+                // A failed group is retried by the server with a new roster.
+                self.view.voice.notice = Some(
+                    if event["group"] == true {
+                        "Securing voice again."
+                    } else if event["input"] == true {
+                        "The microphone could not be opened."
+                    } else {
+                        "The speakers could not be opened."
+                    }
+                    .into(),
+                );
+            }
+            name if name.starts_with("native.") => return Ok(()),
+            _ => {
+                if !apply_event(self.hello, event.take())? {
+                    return Ok(());
+                }
+                match snapshot(self.hello, &[]) {
+                    Ok(rows) => {
+                        self.settling = None;
+                        self.view.channels = rows.into();
+                    }
+                    // Hide the previous view until the set is consistent.
+                    Err(_) => {
+                        self.settling
+                            .get_or_insert_with(|| Instant::now() + Duration::from_secs(3));
+                    }
+                }
+            }
+        }
+        self.publish()
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        [self.settling, self.roster.as_ref().map(|(_, until)| *until)]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    fn overdue(&mut self) -> Result<(), Error> {
+        if self.settling.is_some_and(|at| at <= Instant::now()) {
+            return Err(Error::Invalid);
+        }
+        self.approve()
+    }
+}
+
+impl Connected {
+    /// Run the registered connection until it ends or the feed is dropped.
+    pub(crate) async fn follow(
+        &mut self,
+        tx: &watch::Sender<Option<Update>>,
+        commands: &mut mpsc::Receiver<Command>,
+    ) -> Result<(), Error> {
+        let initial = std::mem::take(&mut self.initial_events);
+        let me = self.hello["me"]["id"].as_u64().ok_or(Error::Invalid)?;
+        let server = (self.hello["server"]["id"].as_str())
+            .ok_or(Error::Invalid)?
+            .to_owned();
+        let (muted, deafened) =
+            (self.profile.as_deref()).map_or((false, false), |p| p.starts_muted());
+        let (control, control_rx) = mpsc::channel(256);
+        // Text is not subscribed: nothing is sent or acknowledged on it.
+        let (_text, text_rx) = mpsc::channel(1);
+        let (local, local_rx) = mpsc::channel(1024);
+        let (_capture, capture_rx) = mpsc::channel(8);
+        let (events, mut records) = mpsc::channel::<String>(1024);
+        let mut session = Session {
+            hello: &mut self.hello,
+            pins: self.pins.as_mut(),
+            device: self.device.as_ref(),
+            profile: self.profile.as_deref(),
+            tx,
+            control: control.clone(),
+            local: local.clone(),
+            view: View {
+                channels: Default::default(),
+                members: Default::default(),
+                voice: Voice {
+                    muted,
+                    deafened,
+                    ..Default::default()
+                },
+            },
+            me,
+            server,
+            next: 1,
+            asked: None,
+            roster: None,
+            settling: None,
+        };
+        if let Some(list) = session.hello.get("devices").cloned() {
+            session.devices(&list)?;
+        }
+        for event in initial {
+            if event["event"] == "devices" {
+                session.devices(&event["devices"])?;
+            } else {
+                apply_event(session.hello, event)?;
+            }
+        }
+        session.view.channels = snapshot(session.hello, &[])?.into();
+        if let Some(list) = session.hello.get("members") {
+            session.view.members = members(list)?;
+        }
+        session.view.voice.server_muted =
+            (session.view.members.iter()).any(|m| m.id == me && m.server_muted);
+        if muted || deafened {
+            session.request(json!({"op":"voice.state","muted":muted,"deafened":deafened}))?;
+        }
+        session.publish()?;
+        let queues = Queues {
+            local,
+            local_rx,
+            capture_rx,
+            control,
+            control_rx,
+            text_rx,
+        };
+        // A full queue means this loop stalled: end rather than lose a record.
+        let engine = attach(&mut self.transport, queues, move |record| {
+            events
+                .try_send(record)
+                .map_err(|_| "session stalled".into())
+        });
+        tokio::pin!(engine);
+        loop {
+            let wake = session.deadline();
+            tokio::select! {
+                biased;
+                record = records.recv() => match record {
+                    Some(record) => session.record(&record)?,
+                    None => return Err(Error::Transport),
+                },
+                // Records already queued are handled first, so a kick or ban
+                // is reported as itself and not as a lost connection.
+                _ = &mut engine => {
+                    while let Ok(record) = records.try_recv() {
+                        session.record(&record)?;
+                    }
+                    return Err(Error::Transport);
+                }
+                command = commands.recv() => match command {
+                    Some(command) => session.command(command)?,
+                    None => return Ok(()),
+                },
+                _ = async { tokio::time::sleep_until(wake.unwrap_or_else(Instant::now)).await }, if wake.is_some() => {
+                    session.overdue()?
+                }
+            }
+        }
+    }
+}
