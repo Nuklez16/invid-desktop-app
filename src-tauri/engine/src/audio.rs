@@ -264,6 +264,8 @@ pub struct Playout {
     start: Option<Instant>,
     last: Option<(u64, Instant, u32)>,
     jitter: f64,
+    /// The delay playout starts from, before measured jitter is added.
+    base: Duration,
     missing: usize,
 }
 impl Playout {
@@ -286,11 +288,19 @@ impl Playout {
             start: None,
             last: None,
             jitter: 0.,
+            base: Self::BASE,
             missing: 0,
         })
     }
+    /// The starting delay without a voice profile.
+    pub const BASE: Duration = Duration::from_millis(25);
+    /// Set the delay playout starts from (a voice profile's jitter target).
+    /// It applies from the next talk spurt; one under way keeps its timing.
+    pub fn set_base(&mut self, base: Duration) {
+        self.base = base.clamp(Duration::from_millis(20), Duration::from_millis(120));
+    }
     pub fn target(&self) -> Duration {
-        Duration::from_secs_f64((0.025 + 4. * self.jitter).clamp(0.02, 0.12))
+        Duration::from_secs_f64((self.base.as_secs_f64() + 4. * self.jitter).clamp(0.02, 0.12))
     }
     pub fn push(&mut self, seq: u64, timestamp: u32, packet: Vec<u8>, now: Instant) {
         if packet.is_empty() || packet.len() > 1120 {
@@ -405,6 +415,62 @@ impl Duplex {
         let input = *samples;
         if !self.pipeline.process_capture_frame(&input, samples)? {
             samples.fill(0.)
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod playout_tests {
+    use super::{FrameSize, Playout, VoiceEncoder};
+    use std::time::{Duration, Instant};
+
+    /// One encoded 10 ms packet.
+    fn packet() -> Vec<u8> {
+        let mut encoder = VoiceEncoder::new(FrameSize::Ten, 48_000).unwrap();
+        let mut out = [0; 512];
+        let tone: Vec<f32> = (0..480).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
+        let n = encoder.encode(&tone, &mut out).unwrap();
+        out[..n].to_vec()
+    }
+
+    #[test]
+    fn the_target_starts_from_the_base_and_adds_jitter() -> opus::Result<()> {
+        let mut playout = Playout::new(FrameSize::Ten, false)?;
+        assert_eq!(playout.target(), Playout::BASE);
+        for (ms, expected) in [(20, 20), (35, 35), (60, 60), (5, 20), (500, 120)] {
+            playout.set_base(Duration::from_millis(ms));
+            assert_eq!(playout.target(), Duration::from_millis(expected));
+        }
+        // Packets 10 ms apart that arrive 15 ms apart: jitter raises the
+        // target above the base, up to 120 ms.
+        playout.set_base(Duration::from_millis(35));
+        let start = Instant::now();
+        for seq in 0..20u64 {
+            let now = start + Duration::from_millis(seq * 15);
+            playout.push(seq, seq as u32 * 480, packet(), now);
+        }
+        assert!(playout.target() > Duration::from_millis(35), "{:?}", playout.target());
+        assert!(playout.target() <= Duration::from_millis(120));
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_talk_spurt_waits_for_the_profile_target() -> opus::Result<()> {
+        for (ms, pulls) in [(20, 2), (35, 4), (60, 6)] {
+            let mut playout = Playout::new(FrameSize::Ten, false)?;
+            playout.set_base(Duration::from_millis(ms));
+            let start = Instant::now();
+            playout.push(0, 0, packet(), start);
+            let mut out = [0.; 480];
+            // Nothing plays until the target has passed.
+            let waited = (0..10)
+                .take_while(|i| {
+                    let now = start + Duration::from_millis(i * 10);
+                    playout.pull(now, &mut out).unwrap() == 0
+                })
+                .count();
+            assert_eq!(waited, pulls, "{ms} ms");
         }
         Ok(())
     }

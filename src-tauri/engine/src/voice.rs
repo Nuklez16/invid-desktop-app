@@ -8,7 +8,11 @@ use crate::{
     media::{Receiver, Sender},
 };
 use quinn::Connection;
-use std::{collections::HashMap, sync::Weak, time::Instant};
+use std::{
+    collections::HashMap,
+    sync::Weak,
+    time::{Duration, Instant},
+};
 
 pub type Block = [f32; 240];
 
@@ -264,6 +268,15 @@ impl Mixer {
             } else {
                 0.
             };
+        }
+    }
+    /// The playout delay voice streams start from: the voice profile's
+    /// jitter target. Shared screen audio keeps its own, as it follows video.
+    pub fn jitter_target(&mut self, base: Duration) {
+        for (&(_, kind), stream) in &mut self.streams {
+            if kind == 1 {
+                stream.audio.set_base(base)
+            }
         }
     }
     pub fn receive(&mut self, packet: &[u8], now: Instant) -> Result<()> {

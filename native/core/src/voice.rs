@@ -3,6 +3,7 @@
 //! may form a group: only in a channel the server admitted this device to,
 //! and only with devices whose signing keys are pinned here.
 use crate::{
+    audio_profile::Profile,
     pins::Verdict,
     session::{Connected, Error, Update, View, apply_event, members},
     sidebar::{Row, snapshot},
@@ -23,6 +24,8 @@ pub enum Command {
         muted: bool,
         deafened: bool,
     },
+    /// The voice profile, saved for later sessions and applied at once.
+    Profile(Profile),
 }
 
 #[derive(Clone, Default, Debug, PartialEq)]
@@ -42,6 +45,9 @@ pub struct Voice {
     pub speaking: Vec<u64>,
     /// The last thing that went wrong, in words for the person.
     pub notice: Option<String>,
+    /// The chosen voice profile. It lowers the bitrate the channel grants
+    /// and sets the playout delay; it never raises either beyond the grant.
+    pub profile: Profile,
 }
 
 /// How long a roster may wait for the device list that names its members.
@@ -116,7 +122,7 @@ impl Session<'_> {
             "autoSensitivity":false,"voiceReleaseMs":500,"pttReleaseMs":200,
             "noiseSuppression":true,"echoCancellation":true,"autoGainControl":true,
             "outputVolume":1.0,"userVolume":{},"mutedUsers":[],"quietShares":[],
-            "quietAll":false,"inputId":"","outputId":""}))
+            "quietAll":false,"inputId":"","outputId":"","profile":voice.profile}))
     }
 
     /// Out of voice on this device: stop capture and playback and drop keys.
@@ -174,6 +180,24 @@ impl Session<'_> {
                     profile.remember_mute(muted, deafened);
                 }
                 if let Some(channel) = self.view.voice.channel.clone() {
+                    self.configure(&channel)?;
+                }
+            }
+            Command::Profile(profile) => {
+                if self.view.voice.profile == profile {
+                    return Ok(());
+                }
+                self.view.voice.profile = profile;
+                if let Some(saved) = self.profile
+                    && saved.save_voice_profile(profile).is_err()
+                {
+                    self.view.voice.notice =
+                        Some("The audio profile applies until Invid closes.".into());
+                }
+                // A join waiting for its answer already has the old settings.
+                let channel = (self.view.voice.channel.clone())
+                    .or_else(|| self.asked.as_ref().map(|(_, c)| c.clone()));
+                if let Some(channel) = channel {
                     self.configure(&channel)?;
                 }
             }
@@ -413,6 +437,8 @@ impl Connected {
             .to_owned();
         let (muted, deafened) =
             (self.profile.as_deref()).map_or((false, false), |p| p.starts_muted());
+        let profile =
+            (self.profile.as_deref()).map_or_else(Profile::default, |p| p.voice_profile());
         let (control, control_rx) = mpsc::channel(256);
         // Text is not subscribed: nothing is sent or acknowledged on it.
         let (_text, text_rx) = mpsc::channel(1);
@@ -433,6 +459,7 @@ impl Connected {
                 voice: Voice {
                     muted,
                     deafened,
+                    profile,
                     ..Default::default()
                 },
             },

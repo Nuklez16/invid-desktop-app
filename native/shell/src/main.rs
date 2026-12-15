@@ -922,7 +922,7 @@ impl Render for ServerList {
             self.connected && (self.voice.channel.is_some() || self.voice.joining),
             |view| {
                 let voice = self.voice.clone();
-                let (muted, deafened) = (voice.muted, voice.deafened);
+                let (muted, deafened, profile) = (voice.muted, voice.deafened, voice.profile);
                 view.child(
                     div()
                         .flex()
@@ -965,6 +965,16 @@ impl Render for ServerList {
                                 } else {
                                     "☐ Deafen · Ctrl+D"
                                 }),
+                        )
+                        .child(
+                            // Cycles Competitive, Balanced, Studio, Unstable.
+                            div()
+                                .id("audio-profile")
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.say(Command::Profile(profile.next()), cx)
+                                }))
+                                .child(format!("Audio: {} ▸", profile.label())),
                         )
                         .child(
                             div()
