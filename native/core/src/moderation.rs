@@ -509,6 +509,7 @@ mod tests {
                 standing,
                 ..Default::default()
             }),
+            community: Default::default(),
         }
     }
 

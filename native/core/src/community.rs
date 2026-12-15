@@ -1,0 +1,1325 @@
+//! The server as a community: its name and features, roles, everyone it
+//! knows (online or not), bans, connection quality, custom emoji, typing,
+//! and the administration requests 1.0.0's VoiceClient made (roles, member
+//! roles and Admin, bans, privilege keys, leaving the server).
+//!
+//! Everything here is presentation read from a server that may be hostile.
+//! A malformed entry is left out or shown plainly; it never ends the
+//! session. Permissions are still decided by the server and by
+//! `moderation::Standing`, which reads the raw state as before.
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+
+/// The most roles, known members, bans and emoji kept.
+const MAX_ROLES: usize = 250;
+const MAX_KNOWN: usize = 100_000;
+const MAX_BANS: usize = 10_000;
+const MAX_EMOJI: usize = 1000;
+/// The most `member.list` pages asked for in one listing (as 1.0.0).
+const MEMBER_PAGES: u32 = 100;
+/// How long someone shows as typing without another `typing` event.
+pub const TYPING_FOR: Duration = Duration::from_secs(6);
+/// The shortest gap between two `typing` requests from this device.
+const TYPING_EVERY: Duration = Duration::from_secs(2);
+/// The longest away message the server takes, in characters.
+pub const AWAY_MAX: usize = 80;
+/// The longest role name the server takes, in characters.
+pub const ROLE_NAME_MAX: usize = 32;
+const MAX_ID: u64 = 9_007_199_254_740_991;
+
+/// Text from the server for display: control and direction characters
+/// dropped, line breaks as spaces, cut to `max` characters.
+pub(crate) fn display(value: &Value, max: usize) -> String {
+    value
+        .as_str()
+        .map(|t| crate::inbox::display_text(t, max))
+        .unwrap_or_default()
+}
+
+/// `#rrggbb`, lower-cased, or None.
+pub(crate) fn colour(value: &Value) -> Option<String> {
+    let s = value.as_str()?;
+    (s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| s.to_ascii_lowercase())
+}
+
+/// An id the server names a role, channel or emoji by: printable ASCII.
+pub(crate) fn plain_id(value: &Value, max: usize) -> Option<String> {
+    let s = value.as_str()?;
+    ((1..=max).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_graphic())).then(|| s.to_owned())
+}
+
+pub(crate) fn user_id(value: &Value) -> Option<u64> {
+    value.as_u64().filter(|n| (1..=MAX_ID).contains(n))
+}
+
+fn strings(value: &Value, max: usize, each: usize) -> Vec<String> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| plain_id(v, each))
+        .take(max)
+        .collect()
+}
+
+/// A role: higher `position` is higher; `everyone` is 0 and `admin` the top.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Role {
+    pub id: String,
+    pub name: String,
+    /// `#rrggbb`, or None for no colour.
+    pub colour: Option<String>,
+    pub position: i64,
+    pub permissions: Vec<String>,
+    pub mentionable: bool,
+    /// Holders are listed apart from everyone else.
+    pub hoist: bool,
+}
+
+impl Role {
+    fn read(v: &Value) -> Option<Self> {
+        Some(Self {
+            id: plain_id(&v["id"], 64)?,
+            name: display(&v["name"], 64),
+            colour: colour(&v["colour"]),
+            position: v["position"].as_i64()?,
+            permissions: strings(&v["permissions"], 64, 64),
+            mentionable: v["mentionable"] == true,
+            hoist: v["hoist"] == true,
+        })
+    }
+
+    /// Whether this is one of the two built-in roles.
+    pub fn built_in(&self) -> bool {
+        self.id == "everyone" || self.id == "admin"
+    }
+}
+
+/// Roles from a `roles` list, bottom to top, each id once.
+pub(crate) fn roles(value: &Value) -> Vec<Role> {
+    let mut out: Vec<Role> = Vec::new();
+    for role in value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Role::read)
+    {
+        if out.len() < MAX_ROLES && !out.iter().any(|r| r.id == role.id) {
+            out.push(role);
+        }
+    }
+    out.sort_by_key(|r| r.position);
+    out
+}
+
+/// Someone the server knows, online or not (`member.list`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KnownMember {
+    pub user_id: u64,
+    pub name: String,
+    /// Role ids held; Admin is among them.
+    pub role_ids: Vec<String>,
+    /// When their last connection closed (ms), or None.
+    pub last_seen: Option<u64>,
+    /// When a time-out ends (ms), carried from the live member who left.
+    pub timeout_until: Option<u64>,
+}
+
+impl KnownMember {
+    fn read(v: &Value) -> Option<Self> {
+        Some(Self {
+            user_id: user_id(&v["userId"])?,
+            name: display(&v["name"], 64),
+            role_ids: strings(&v["roleIds"], MAX_ROLES, 64),
+            last_seen: v["lastSeen"].as_u64(),
+            timeout_until: None,
+        })
+    }
+}
+
+/// A banned person, for the bans dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ban {
+    pub member_id: u64,
+    pub username: String,
+    pub reason: String,
+    pub banned_by: String,
+    /// Milliseconds since the Unix epoch.
+    pub created_at: u64,
+}
+
+fn bans(value: &Value) -> Vec<Ban> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| {
+            Some(Ban {
+                member_id: user_id(&v["memberId"])?,
+                username: display(&v["username"], 64),
+                reason: display(&v["reason"], 200),
+                banned_by: display(&v["bannedBy"], 64),
+                created_at: v["createdAt"].as_u64().unwrap_or(0),
+            })
+        })
+        .take(MAX_BANS)
+        .collect()
+}
+
+/// Someone's connection: ping in ms, loss in percent (None outside a channel).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Quality {
+    pub ping: Option<u32>,
+    pub loss: Option<f32>,
+}
+
+/// A server's own emoji, typed as `:name:`; its picture is `/api/emojis/{id}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Emoji {
+    pub id: String,
+    pub name: String,
+}
+
+fn emojis(value: &Value) -> Vec<Emoji> {
+    let ok = |n: &str| {
+        (2..=32).contains(&n.len())
+            && n.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    };
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| {
+            let name = v["name"].as_str().filter(|n| ok(n))?.to_owned();
+            let id = plain_id(&v["id"], 64)?;
+            id.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                .then_some(Emoji { id, name })
+        })
+        .take(MAX_EMOJI)
+        .collect()
+}
+
+/// The server's own description of itself, live.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServerInfo {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    /// The name colour for people whose roles have none, or None.
+    pub name_colour: Option<String>,
+    /// Optional abilities, such as `members.list`, `member.leave`, `categories`.
+    pub features: Vec<String>,
+}
+
+impl ServerInfo {
+    /// Whether the server lists a feature.
+    pub fn has(&self, feature: &str) -> bool {
+        self.features.iter().any(|f| f == feature)
+    }
+    fn read(&mut self, v: &Value) {
+        self.name = display(&v["name"], 100);
+        self.version = display(&v["version"], 64);
+        self.name_colour = colour(&v["nameColour"]);
+    }
+}
+
+/// The server's voice service, as the `voice` event reports it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Service {
+    #[default]
+    Running,
+    Starting,
+    Stopped,
+    Failed,
+}
+
+/// This app's own media figures, as reported to the server each second and
+/// shown in client info. Rates in bytes a second, losses in percent.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MediaStats {
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+    pub rate_sent: f64,
+    pub rate_received: f64,
+    pub loss_sent: f64,
+    pub loss_received: f64,
+    pub voice_bitrate: u64,
+}
+
+/// What the server said about a connected member (`member.info`), with
+/// their app's media figures when they are in a channel.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MemberInfo {
+    pub id: u64,
+    pub username: String,
+    pub admin: bool,
+    pub channel_id: Option<String>,
+    pub connected_ms: u64,
+    pub idle_ms: u64,
+    pub ping: Option<u64>,
+    pub devices: Option<u64>,
+    pub stats: Option<MediaStats>,
+}
+
+fn finite(v: &Value, max: f64) -> f64 {
+    v.as_f64()
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.)
+        .clamp(0., max)
+}
+
+pub(crate) fn media_stats(v: &Value) -> Option<MediaStats> {
+    v.is_object().then(|| MediaStats {
+        bytes_sent: v["bytesSent"].as_u64().unwrap_or(0),
+        bytes_received: v["bytesReceived"].as_u64().unwrap_or(0),
+        rate_sent: finite(&v["rateSent"], 1e12),
+        rate_received: finite(&v["rateReceived"], 1e12),
+        loss_sent: finite(&v["lossSent"], 100.),
+        loss_received: finite(&v["lossReceived"], 100.),
+        voice_bitrate: v["voiceBitrate"].as_u64().unwrap_or(0).min(10_000_000),
+    })
+}
+
+pub(crate) fn member_info(v: &Value) -> Option<MemberInfo> {
+    Some(MemberInfo {
+        id: user_id(&v["id"])?,
+        username: display(&v["username"], 64),
+        admin: v["admin"] == true,
+        channel_id: plain_id(&v["channelId"], 128),
+        connected_ms: v["connectedMs"].as_u64().unwrap_or(0),
+        idle_ms: v["idleMs"].as_u64().unwrap_or(0),
+        ping: v["ping"].as_u64(),
+        devices: v["devices"].as_u64(),
+        stats: media_stats(&v["stats"]),
+    })
+}
+
+/// A request for the server, answered in `Community::result`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Request {
+    /// A new role just above everyone: name (up to 32), colour `#rrggbb`,
+    /// permissions, mentionable, hoist.
+    CreateRole(RoleDraft),
+    /// Change a role; only the fields set are sent.
+    UpdateRole(String, RoleChange),
+    DeleteRole(String),
+    /// Every role but everyone and Admin, bottom to top.
+    ReorderRoles(Vec<String>),
+    /// Give someone exactly these roles (not everyone).
+    MemberRoles(u64, Vec<String>),
+    /// Add or take the Admin role.
+    MemberAdmin(u64, bool),
+    /// Load everyone the server knows into `known` (`members.list` servers).
+    ListMembers,
+    /// Load the ban list into `bans`.
+    ListBans,
+    Unban(u64),
+    /// Redeem a privilege key for the Admin role. Never logged.
+    RedeemKey(zeroize::Zeroizing<String>),
+    /// Leave the server for good; this computer's device and keys for the
+    /// account there are deleted once the server agrees (as 1.0.0 did).
+    Leave,
+    /// Remove one of this person's devices, or with `member.ban` anyone's
+    /// that is not connected.
+    RemoveDevice(String),
+    /// Ask what the server knows of a connected person; answered in `info`.
+    Info(u64),
+    /// Say that this person is typing in a channel (sent at most every 2 s).
+    Typing(String),
+    /// The away message sent with the away state (up to 80 characters).
+    AwayMessage(String),
+    /// Show the engine's developer figures in `developer`.
+    DeveloperStats(bool),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoleDraft {
+    pub name: String,
+    pub colour: Option<String>,
+    pub permissions: Vec<String>,
+    pub mentionable: bool,
+    pub hoist: bool,
+}
+
+/// Fields of a role to change; None leaves one as it is. `colour:
+/// Some(None)` removes the colour.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoleChange {
+    pub name: Option<String>,
+    pub colour: Option<Option<String>>,
+    pub permissions: Option<Vec<String>>,
+    pub mentionable: Option<bool>,
+    pub hoist: Option<bool>,
+}
+
+/// Which request an outcome answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    CreateRole,
+    UpdateRole,
+    DeleteRole,
+    ReorderRoles,
+    MemberRoles,
+    MemberAdmin,
+    ListMembers,
+    ListBans,
+    Unban,
+    RedeemKey,
+    Leave,
+    RemoveDevice,
+    Info,
+}
+
+/// The answer to one request, in words for the person.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Outcome {
+    pub kind: Kind,
+    pub ok: bool,
+    pub message: String,
+    /// The role made or changed, for CreateRole and UpdateRole.
+    pub role: Option<Role>,
+}
+
+/// The community part of a session's view.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Community {
+    pub server: ServerInfo,
+    /// Every role, bottom (everyone) to top (Admin).
+    pub roles: Vec<Role>,
+    /// Everyone the server knows, once listed; None before `ListMembers`.
+    pub known: Option<Vec<KnownMember>>,
+    pub listing: bool,
+    /// The ban list, once listed (and kept current for those who may ban).
+    pub bans: Option<Vec<Ban>>,
+    /// Everyone's connection, by user id.
+    pub quality: HashMap<u64, Quality>,
+    pub service: Service,
+    /// The voice channel another of this person's devices took voice to.
+    /// Joining a channel here takes voice back.
+    pub elsewhere: Option<String>,
+    /// People whose devices changed since their code was last confirmed.
+    pub keys_changed: Vec<u64>,
+    pub emojis: Vec<Emoji>,
+    /// Who is typing where: (channel, user, until).
+    pub typing: Vec<(String, u64, Instant)>,
+    /// The away message last set here.
+    pub away_message: String,
+    /// This app's own media figures, while in a channel.
+    pub stats: Option<MediaStats>,
+    /// The engine's developer figures, when turned on: name and value.
+    pub developer: Vec<(String, f64)>,
+    pub developer_on: bool,
+    /// The latest `member.info` answer.
+    pub info: Option<MemberInfo>,
+    /// The latest outcome and its sequence number, which grows with each.
+    pub result: Option<(u64, Outcome)>,
+}
+
+impl Community {
+    /// Who is typing in a channel now (not this person).
+    pub fn typing_in(&self, channel: &str) -> Vec<u64> {
+        let now = Instant::now();
+        self.typing
+            .iter()
+            .filter(|(c, _, until)| c == channel && *until > now)
+            .map(|(_, user, _)| *user)
+            .collect()
+    }
+
+    /// A role by id.
+    pub fn role(&self, id: &str) -> Option<&Role> {
+        self.roles.iter().find(|r| r.id == id)
+    }
+
+    /// The colour to draw someone's name in: their highest coloured role,
+    /// else the server's default, else None (the app's text colour).
+    pub fn name_colour(&self, role_ids: &[String], admin: bool) -> Option<String> {
+        self.roles
+            .iter()
+            .rev()
+            .filter(|r| role_ids.contains(&r.id) || (admin && r.id == "admin"))
+            .find_map(|r| r.colour.clone())
+            .or_else(|| self.server.name_colour.clone())
+    }
+
+    /// The highest hoisted role someone holds, for grouping the member list.
+    pub fn hoisted(&self, role_ids: &[String], admin: bool) -> Option<&Role> {
+        self.roles
+            .iter()
+            .rev()
+            .filter(|r| r.hoist && r.id != "everyone")
+            .find(|r| role_ids.contains(&r.id) || (admin && r.id == "admin"))
+    }
+}
+
+/// What the session does after a reply.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Follow {
+    Nothing,
+    /// Send this request next (another member.list page).
+    Send(Value, Pending),
+    /// The server agreed to `member.leave`.
+    Left,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Pending {
+    /// Nothing is awaited (typing).
+    None,
+    Plain(Kind),
+    Page {
+        after: Option<u64>,
+        page: u32,
+    },
+}
+
+/// Requests in flight and the member list being fetched.
+#[derive(Default)]
+pub(crate) struct Tracker {
+    pending: HashMap<u64, Pending>,
+    seq: u64,
+    paging: Option<Vec<KnownMember>>,
+    typed: Option<(String, Instant)>,
+}
+
+fn known_upsert(list: &mut Vec<KnownMember>, member: KnownMember) {
+    if let Some(old) = list.iter_mut().find(|m| m.user_id == member.user_id) {
+        let timeout = old.timeout_until;
+        *old = member;
+        old.timeout_until = old.timeout_until.or(timeout);
+    } else if list.len() < MAX_KNOWN {
+        let at = list.partition_point(|m| m.user_id < member.user_id);
+        list.insert(at, member);
+    }
+}
+
+fn refusal(reply: &Value) -> String {
+    let message = display(&reply["message"], 300);
+    if !message.trim().is_empty() {
+        return message;
+    }
+    match reply["error"].as_str().unwrap_or("") {
+        "forbidden" => "You don't have permission to do that.",
+        "not_found" => "That no longer exists.",
+        "invalid" => "The server did not accept that.",
+        "invalid_key" => "That key is not valid.",
+        "slow_down" => "Wait a moment and try again.",
+        "full" => "The limit has been reached.",
+        "unknown_op" => "This server cannot do that.",
+        _ => "The server refused that.",
+    }
+    .into()
+}
+
+fn done(kind: Kind) -> &'static str {
+    match kind {
+        Kind::CreateRole => "Role created.",
+        Kind::UpdateRole => "Role saved.",
+        Kind::DeleteRole => "Role deleted.",
+        Kind::ReorderRoles => "Role order saved.",
+        Kind::MemberRoles => "Roles updated.",
+        Kind::MemberAdmin => "Admin updated.",
+        Kind::ListMembers | Kind::ListBans | Kind::Info => "",
+        Kind::Unban => "Unbanned.",
+        Kind::RedeemKey => "Key redeemed: you are an Admin.",
+        Kind::Leave => "You left the server.",
+        Kind::RemoveDevice => "Device removed.",
+    }
+}
+
+fn role_name(name: &str) -> Result<String, &'static str> {
+    // As the server cleans names: no control or invisible characters.
+    let name: String = name
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+        })
+        .collect();
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > ROLE_NAME_MAX {
+        return Err("A role's name is 1 to 32 characters.");
+    }
+    Ok(name.to_owned())
+}
+
+fn checked_colour(c: &Option<String>) -> Result<Value, &'static str> {
+    match c {
+        None => Ok(Value::Null),
+        Some(c) => colour(&json!(c))
+            .map(Value::from)
+            .ok_or("A colour is #rrggbb."),
+    }
+}
+
+fn keys(list: &[String]) -> Result<Vec<String>, &'static str> {
+    if list.len() > 64
+        || !list
+            .iter()
+            .all(|k| (1..=64).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_graphic()))
+    {
+        return Err("Those permissions are not valid.");
+    }
+    Ok(list.to_vec())
+}
+
+impl Tracker {
+    fn finish(
+        &mut self,
+        view: &mut Community,
+        kind: Kind,
+        ok: bool,
+        message: String,
+        role: Option<Role>,
+    ) {
+        self.seq += 1;
+        view.result = Some((
+            self.seq,
+            Outcome {
+                kind,
+                ok,
+                message,
+                role,
+            },
+        ));
+    }
+
+    /// Build the record for a request, or refuse it here. Typing, away
+    /// messages and developer figures change the view without a reply.
+    pub(crate) fn prepare(
+        &mut self,
+        view: &mut Community,
+        request: Request,
+    ) -> Option<(Value, Pending)> {
+        let plain = |kind| Pending::Plain(kind);
+        let built: Result<(Value, Pending), (Kind, &'static str)> = match request {
+            Request::CreateRole(d) => (|| {
+                let name = role_name(&d.name)?;
+                Ok((json!({"op":"role.create","name":name,"colour":checked_colour(&d.colour)?,
+                    "permissions":keys(&d.permissions)?,"mentionable":d.mentionable,"hoist":d.hoist}),
+                    plain(Kind::CreateRole)))
+            })()
+            .map_err(|e| (Kind::CreateRole, e)),
+            Request::UpdateRole(id, c) => (|| {
+                let mut record = json!({"op":"role.update","roleId":id});
+                if let Some(name) = &c.name {
+                    record["name"] = role_name(name)?.into();
+                }
+                if let Some(colour) = &c.colour {
+                    record["colour"] = checked_colour(colour)?;
+                }
+                if let Some(p) = &c.permissions {
+                    record["permissions"] = keys(p)?.into();
+                }
+                if let Some(m) = c.mentionable {
+                    record["mentionable"] = m.into();
+                }
+                if let Some(h) = c.hoist {
+                    record["hoist"] = h.into();
+                }
+                Ok((record, plain(Kind::UpdateRole)))
+            })()
+            .map_err(|e| (Kind::UpdateRole, e)),
+            Request::DeleteRole(id) => Ok((json!({"op":"role.delete","roleId":id}), plain(Kind::DeleteRole))),
+            Request::ReorderRoles(ids) => keys(&ids)
+                .map(|ids| (json!({"op":"role.reorder","roleIds":ids}), plain(Kind::ReorderRoles)))
+                .map_err(|_| (Kind::ReorderRoles, "That order is not valid.")),
+            Request::MemberRoles(user, ids) => keys(&ids)
+                .map(|ids| (json!({"op":"member.roles","userId":user,"roleIds":ids}), plain(Kind::MemberRoles)))
+                .map_err(|_| (Kind::MemberRoles, "Those roles are not valid.")),
+            Request::MemberAdmin(user, admin) => Ok((json!({"op":"member.admin","userId":user,"admin":admin}), plain(Kind::MemberAdmin))),
+            // Not gated on `features`: the native server answers member.list
+            // and member.leave but lists no features. One that cannot is
+            // refused by the server (`unknown_op`).
+            Request::ListMembers => {
+                if self.paging.is_some() {
+                    return None;
+                }
+                self.paging = Some(Vec::new());
+                view.listing = true;
+                Ok((json!({"op":"member.list"}), Pending::Page { after: None, page: 0 }))
+            }
+            Request::ListBans => Ok((json!({"op":"bans.list"}), plain(Kind::ListBans))),
+            Request::Unban(user) => Ok((json!({"op":"member.unban","userId":user}), plain(Kind::Unban))),
+            Request::RedeemKey(key) => {
+                let key = key.trim();
+                if key.is_empty() || key.len() > 256 {
+                    Err((Kind::RedeemKey, "That key is not valid."))
+                } else {
+                    Ok((json!({"op":"key.redeem","key":key}), plain(Kind::RedeemKey)))
+                }
+            }
+            Request::Leave => Ok((json!({"op":"member.leave"}), plain(Kind::Leave))),
+            Request::RemoveDevice(device) => {
+                if (1..=64).contains(&device.len())
+                    && device.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    Ok((json!({"op":"device.remove","deviceId":device}), plain(Kind::RemoveDevice)))
+                } else {
+                    Err((Kind::RemoveDevice, "That device is not valid."))
+                }
+            }
+            Request::Info(user) => Ok((json!({"op":"member.info","userId":user}), plain(Kind::Info))),
+            Request::Typing(channel) => {
+                let now = Instant::now();
+                if self
+                    .typed
+                    .as_ref()
+                    .is_some_and(|(c, at)| *c == channel && now.duration_since(*at) < TYPING_EVERY)
+                {
+                    return None;
+                }
+                self.typed = Some((channel.clone(), now));
+                // No answer is awaited.
+                return Some((json!({"op":"typing","channelId":channel}), Pending::None));
+            }
+            Request::AwayMessage(text) => {
+                view.away_message = crate::inbox::display_text(text.trim(), AWAY_MAX);
+                return None;
+            }
+            Request::DeveloperStats(on) => {
+                view.developer_on = on;
+                if !on {
+                    view.developer.clear();
+                }
+                return None;
+            }
+        };
+        match built {
+            Ok(done) => Some(done),
+            Err((kind, why)) => {
+                self.finish(view, kind, false, why.into(), None);
+                None
+            }
+        }
+    }
+
+    pub(crate) fn sent(&mut self, id: u64, pending: Pending) {
+        if pending != Pending::None {
+            self.pending.insert(id, pending);
+        }
+    }
+
+    /// An answer to one of these requests; None when it was not one.
+    pub(crate) fn reply(&mut self, view: &mut Community, reply: &Value) -> Option<Follow> {
+        let pending = reply["re"]
+            .as_u64()
+            .and_then(|id| self.pending.remove(&id))?;
+        let ok = reply["ok"] == true;
+        match pending {
+            Pending::None => Some(Follow::Nothing),
+            Pending::Page { after, page } => {
+                let Some(mut list) = self.paging.take() else {
+                    return Some(Follow::Nothing);
+                };
+                if !ok {
+                    view.listing = false;
+                    self.finish(view, Kind::ListMembers, false, refusal(reply), None);
+                    return Some(Follow::Nothing);
+                }
+                let members: Vec<KnownMember> = reply["members"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(KnownMember::read)
+                    .take(1000)
+                    .collect();
+                let last = members.iter().map(|m| m.user_id).max();
+                for m in members {
+                    known_upsert(&mut list, m);
+                }
+                let more = reply["more"] == true
+                    && page + 1 < MEMBER_PAGES
+                    && last.is_some_and(|l| after.is_none_or(|a| l > a));
+                if more {
+                    self.paging = Some(list);
+                    let after = last;
+                    return Some(Follow::Send(
+                        json!({"op":"member.list","after":after}),
+                        Pending::Page {
+                            after,
+                            page: page + 1,
+                        },
+                    ));
+                }
+                // Keep the time-outs carried from people who left.
+                if let Some(old) = &view.known {
+                    for m in &mut list {
+                        m.timeout_until = old
+                            .iter()
+                            .find(|o| o.user_id == m.user_id)
+                            .and_then(|o| o.timeout_until);
+                    }
+                }
+                view.known = Some(list);
+                view.listing = false;
+                Some(Follow::Nothing)
+            }
+            Pending::Plain(kind) => {
+                if !ok {
+                    self.finish(view, kind, false, refusal(reply), None);
+                    return Some(Follow::Nothing);
+                }
+                match kind {
+                    Kind::ListBans => view.bans = Some(bans(&reply["bans"])),
+                    Kind::Info => view.info = member_info(&reply["info"]),
+                    _ => {}
+                }
+                let role = matches!(kind, Kind::CreateRole | Kind::UpdateRole)
+                    .then(|| Role::read(&reply["role"]))
+                    .flatten();
+                if let Some(role) = &role {
+                    match view.roles.iter_mut().find(|r| r.id == role.id) {
+                        Some(old) => *old = role.clone(),
+                        None => view.roles.push(role.clone()),
+                    }
+                    view.roles.sort_by_key(|r| r.position);
+                }
+                self.finish(view, kind, true, done(kind).into(), role);
+                Some(if kind == Kind::Leave {
+                    Follow::Left
+                } else {
+                    Follow::Nothing
+                })
+            }
+        }
+    }
+
+    /// An event this part of the view follows; true when it changed it.
+    /// `relist` is set when the whole member list must be fetched again.
+    pub(crate) fn event(&mut self, view: &mut Community, event: &Value, relist: &mut bool) -> bool {
+        match event["event"].as_str().unwrap_or("") {
+            "server" => view.server.read(&event["server"]),
+            "roles" => view.roles = roles(&event["roles"]),
+            "bans" => view.bans = Some(bans(&event["bans"])),
+            "emojis" => view.emojis = emojis(&event["emojis"]),
+            "quality" => {
+                view.quality = event["members"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|q| {
+                        Some((
+                            user_id(&q["id"])?,
+                            Quality {
+                                ping: q["ping"].as_u64().map(|p| p.min(600_000) as u32),
+                                loss: q["loss"]
+                                    .as_f64()
+                                    .filter(|l| l.is_finite())
+                                    .map(|l| l.clamp(0., 100.) as f32),
+                            },
+                        ))
+                    })
+                    .take(MAX_KNOWN)
+                    .collect()
+            }
+            "voice" => {
+                view.service = match event["voice"].as_str() {
+                    Some("running") => Service::Running,
+                    Some("starting") => Service::Starting,
+                    Some("stopped") => Service::Stopped,
+                    _ => Service::Failed,
+                }
+            }
+            "typing" => {
+                let (Some(channel), Some(user)) = (
+                    plain_id(&event["channelId"], 128),
+                    user_id(&event["userId"]),
+                ) else {
+                    return false;
+                };
+                let now = Instant::now();
+                view.typing
+                    .retain(|(c, u, until)| *until > now && !(*c == channel && *u == user));
+                if view.typing.len() < 256 {
+                    view.typing.push((channel, user, now + TYPING_FOR));
+                }
+            }
+            "message" => {
+                // Their message arrived: they stopped typing.
+                let m = &event["message"];
+                let (channel, author) = (m["channelId"].as_str(), m["author"]["id"].as_u64());
+                let before = view.typing.len();
+                view.typing
+                    .retain(|(c, u, _)| Some(c.as_str()) != channel || Some(*u) != author);
+                return before != view.typing.len();
+            }
+            "member.known" => {
+                let Some(member) = KnownMember::read(&event["member"]) else {
+                    return false;
+                };
+                if let Some(list) = self.paging.as_mut() {
+                    known_upsert(list, member.clone());
+                }
+                match view.known.as_mut() {
+                    Some(list) => known_upsert(list, member),
+                    None => return false,
+                }
+            }
+            "member.forgotten" => {
+                let Some(id) = user_id(&event["userId"]) else {
+                    return false;
+                };
+                if let Some(list) = self.paging.as_mut() {
+                    list.retain(|m| m.user_id != id);
+                }
+                match view.known.as_mut() {
+                    Some(list) => list.retain(|m| m.user_id != id),
+                    None => return false,
+                }
+            }
+            "member.refresh" => {
+                if view.known.is_some() && self.paging.is_none() {
+                    *relist = true;
+                }
+                return false;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Read the state `hello` carries.
+    pub(crate) fn hello(&mut self, view: &mut Community, hello: &Value) {
+        view.server.id = hello["server"]["id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        view.server.read(&hello["server"]);
+        view.server.features = strings(&hello["features"], 64, 64);
+        view.roles = roles(&hello["roles"]);
+        view.emojis = emojis(&hello["emojis"]);
+    }
+
+    /// People who left since the last presence were last seen now; their
+    /// time-out is kept from the live entry (as 1.0.0 did).
+    pub(crate) fn presence(
+        &mut self,
+        view: &mut Community,
+        before: &[crate::session::Member],
+        after: &[crate::session::Member],
+        now_ms: u64,
+    ) {
+        let Some(known) = view.known.as_mut() else {
+            return;
+        };
+        for gone in before
+            .iter()
+            .filter(|b| !after.iter().any(|a| a.id == b.id))
+        {
+            if let Some(entry) = known.iter_mut().find(|k| k.user_id == gone.id) {
+                entry.last_seen = Some(now_ms);
+                entry.timeout_until = gone.timeout_until;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roles_are_read_leniently_and_sorted() {
+        let list = roles(&json!([
+            {"id":"admin","name":"Admin","colour":"#FF0000","position":9,"permissions":["*"],"mentionable":false,"hoist":true},
+            {"id":"everyone","name":"everyone","colour":null,"position":0,"permissions":["text.send"]},
+            {"id":"mods","name":"Mods\u{202E}\n","colour":"red","position":3,"permissions":["member.kick", 5],"mentionable":true,"hoist":"yes"},
+            {"id":"mods","name":"dup","position":4},
+            {"name":"no id","position":1},
+            {"id":"bad\nid","position":1},
+            "junk"
+        ]));
+        assert_eq!(
+            list.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["everyone", "mods", "admin"]
+        );
+        assert_eq!(list[2].colour.as_deref(), Some("#ff0000"));
+        assert_eq!(list[1].name, "Mods ");
+        assert_eq!(list[1].colour, None);
+        assert_eq!(list[1].permissions, ["member.kick"]);
+        assert!(list[1].mentionable && !list[1].hoist && list[2].hoist);
+    }
+
+    #[test]
+    fn name_colours_and_hoisting_follow_the_highest_role() {
+        let mut c = Community {
+            roles: roles(&json!([
+                {"id":"everyone","position":0,"colour":"#111111"},
+                {"id":"a","position":1,"colour":"#aaaaaa","hoist":true},
+                {"id":"b","position":2},
+                {"id":"admin","position":3,"colour":"#ff0000","hoist":true}
+            ])),
+            ..Default::default()
+        };
+        let ids = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            c.name_colour(&ids(&["a", "b"]), false).as_deref(),
+            Some("#aaaaaa")
+        );
+        assert_eq!(
+            c.name_colour(&ids(&["a"]), true).as_deref(),
+            Some("#ff0000")
+        );
+        assert_eq!(c.name_colour(&[], false), None);
+        c.server.name_colour = Some("#123456".into());
+        assert_eq!(
+            c.name_colour(&ids(&["b"]), false).as_deref(),
+            Some("#123456")
+        );
+        assert_eq!(c.hoisted(&ids(&["a", "b"]), false).unwrap().id, "a");
+        assert_eq!(c.hoisted(&ids(&["b"]), false), None);
+    }
+
+    fn reply(t: &mut Tracker, view: &mut Community, id: u64, body: Value) -> Option<Follow> {
+        let mut body = body;
+        body["re"] = id.into();
+        t.reply(view, &body)
+    }
+
+    #[test]
+    fn member_list_pages_and_follows_changes() {
+        let mut t = Tracker::default();
+        let mut view = Community::default();
+        let (record, pending) = t.prepare(&mut view, Request::ListMembers).unwrap();
+        assert_eq!(record, json!({"op":"member.list"}));
+        // One listing at a time.
+        assert!(t.prepare(&mut view, Request::ListMembers).is_none());
+        t.sent(2, pending);
+        let mut relist = false;
+        // A change during the fetch is applied over it.
+        t.event(&mut view, &json!({"event":"member.known","member":{"userId":9,"name":"Late","roleIds":[],"lastSeen":null}}), &mut relist);
+        let next = reply(
+            &mut t,
+            &mut view,
+            2,
+            json!({"ok":true,"more":true,"members":[
+                {"userId":5,"name":"Sam","roleIds":["mods"],"lastSeen":1000},
+                {"userId":7,"name":"Bad\u{7}","roleIds":[1,"a"],"lastSeen":"x"},
+                {"userId":0,"name":"zero"}, {"name":"none"}
+            ]}),
+        );
+        let Some(Follow::Send(record, pending)) = next else {
+            panic!("{next:?}")
+        };
+        assert_eq!(record, json!({"op":"member.list","after":7}));
+        t.sent(3, pending);
+        assert_eq!(
+            reply(
+                &mut t,
+                &mut view,
+                3,
+                json!({"ok":true,"more":true,"members":[]})
+            ),
+            Some(Follow::Nothing)
+        );
+        let known = view.known.clone().unwrap();
+        assert_eq!(
+            known.iter().map(|m| m.user_id).collect::<Vec<_>>(),
+            [5, 7, 9]
+        );
+        assert_eq!(
+            (
+                known[1].name.as_str(),
+                known[1].role_ids.clone(),
+                known[1].last_seen
+            ),
+            ("Bad", vec!["a".to_string()], None)
+        );
+        assert!(!view.listing);
+        assert!(t.event(
+            &mut view,
+            &json!({"event":"member.forgotten","userId":5}),
+            &mut relist
+        ));
+        assert_eq!(view.known.as_ref().unwrap().len(), 2);
+        t.event(&mut view, &json!({"event":"member.refresh"}), &mut relist);
+        assert!(relist);
+    }
+
+    #[test]
+    fn a_page_that_does_not_move_on_ends_the_listing() {
+        let mut t = Tracker::default();
+        let mut view = Community::default();
+        view.server.features = vec!["members.list".into()];
+        let (_, p) = t.prepare(&mut view, Request::ListMembers).unwrap();
+        t.sent(1, p);
+        let Some(Follow::Send(_, p)) = reply(
+            &mut t,
+            &mut view,
+            1,
+            json!({"ok":true,"more":true,"members":[{"userId":8,"name":"a","roleIds":[]}]}),
+        ) else {
+            panic!()
+        };
+        t.sent(2, p);
+        // The same last id again: stop rather than ask forever.
+        assert_eq!(
+            reply(
+                &mut t,
+                &mut view,
+                2,
+                json!({"ok":true,"more":true,"members":[{"userId":8,"name":"a","roleIds":[]}]})
+            ),
+            Some(Follow::Nothing)
+        );
+        assert_eq!(view.known.as_ref().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn role_requests_are_checked_and_answered() {
+        let mut t = Tracker::default();
+        let mut view = Community::default();
+        let (record, p) = t
+            .prepare(
+                &mut view,
+                Request::CreateRole(RoleDraft {
+                    name: "  Mods\u{200B} ".into(),
+                    colour: Some("#00FF00".into()),
+                    permissions: vec!["member.kick".into()],
+                    mentionable: true,
+                    hoist: false,
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            record,
+            json!({"op":"role.create","name":"Mods","colour":"#00ff00","permissions":["member.kick"],"mentionable":true,"hoist":false})
+        );
+        t.sent(4, p);
+        reply(
+            &mut t,
+            &mut view,
+            4,
+            json!({"ok":true,"role":{"id":"r1","name":"Mods","colour":"#00ff00","position":1,"permissions":["member.kick"],"mentionable":true,"hoist":false}}),
+        );
+        let (_, outcome) = view.result.clone().unwrap();
+        assert!(outcome.ok && outcome.kind == Kind::CreateRole && outcome.role.is_some());
+        assert_eq!(view.roles.len(), 1);
+        for bad in [
+            RoleDraft {
+                name: " ".into(),
+                ..Default::default()
+            },
+            RoleDraft {
+                name: "x".repeat(33),
+                ..Default::default()
+            },
+            RoleDraft {
+                name: "a".into(),
+                colour: Some("red".into()),
+                ..Default::default()
+            },
+        ] {
+            assert!(t.prepare(&mut view, Request::CreateRole(bad)).is_none());
+            assert!(!view.result.as_ref().unwrap().1.ok);
+        }
+        let (record, p) = t
+            .prepare(
+                &mut view,
+                Request::UpdateRole(
+                    "r1".into(),
+                    RoleChange {
+                        colour: Some(None),
+                        hoist: Some(true),
+                        ..Default::default()
+                    },
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            record,
+            json!({"op":"role.update","roleId":"r1","colour":null,"hoist":true})
+        );
+        t.sent(5, p);
+        reply(
+            &mut t,
+            &mut view,
+            5,
+            json!({"ok":false,"error":"forbidden","message":"Mods is as high as your highest role or higher.\u{202E}"}),
+        );
+        let (_, outcome) = view.result.clone().unwrap();
+        assert!(!outcome.ok);
+        assert_eq!(
+            outcome.message,
+            "Mods is as high as your highest role or higher."
+        );
+        let (record, _) = t
+            .prepare(&mut view, Request::MemberRoles(5, vec!["r1".into()]))
+            .unwrap();
+        assert_eq!(
+            record,
+            json!({"op":"member.roles","userId":5,"roleIds":["r1"]})
+        );
+        let (record, _) = t
+            .prepare(
+                &mut view,
+                Request::ReorderRoles(vec!["a".into(), "b".into()]),
+            )
+            .unwrap();
+        assert_eq!(record, json!({"op":"role.reorder","roleIds":["a","b"]}));
+        let (record, _) = t.prepare(&mut view, Request::MemberAdmin(5, true)).unwrap();
+        assert_eq!(record, json!({"op":"member.admin","userId":5,"admin":true}));
+        let (record, _) = t
+            .prepare(&mut view, Request::DeleteRole("r1".into()))
+            .unwrap();
+        assert_eq!(record, json!({"op":"role.delete","roleId":"r1"}));
+    }
+
+    #[test]
+    fn bans_keys_leaving_and_devices() {
+        let mut t = Tracker::default();
+        let mut view = Community::default();
+        let (record, p) = t.prepare(&mut view, Request::ListBans).unwrap();
+        assert_eq!(record, json!({"op":"bans.list"}));
+        t.sent(1, p);
+        reply(
+            &mut t,
+            &mut view,
+            1,
+            json!({"ok":true,"bans":[{"memberId":5,"username":"Sam","reason":"spam\nspam","bannedBy":"Ann","createdAt":7},{"memberId":"x"}]}),
+        );
+        assert_eq!(view.bans.as_ref().unwrap().len(), 1);
+        assert_eq!(view.bans.as_ref().unwrap()[0].reason, "spam spam");
+        let (record, _) = t.prepare(&mut view, Request::Unban(5)).unwrap();
+        assert_eq!(record, json!({"op":"member.unban","userId":5}));
+        assert!(
+            t.prepare(
+                &mut view,
+                Request::RedeemKey(zeroize::Zeroizing::new(" ".into()))
+            )
+            .is_none()
+        );
+        let (record, _) = t
+            .prepare(
+                &mut view,
+                Request::RedeemKey(zeroize::Zeroizing::new(" k ".into())),
+            )
+            .unwrap();
+        assert_eq!(record, json!({"op":"key.redeem","key":"k"}));
+        let (record, p) = t.prepare(&mut view, Request::Leave).unwrap();
+        assert_eq!(record, json!({"op":"member.leave"}));
+        t.sent(9, p);
+        assert_eq!(
+            reply(&mut t, &mut view, 9, json!({"ok":true})),
+            Some(Follow::Left)
+        );
+        assert!(
+            t.prepare(&mut view, Request::RemoveDevice("../x".into()))
+                .is_none()
+        );
+        let (record, _) = t
+            .prepare(
+                &mut view,
+                Request::RemoveDevice("AAAAAAAAAAAAAAAAAAAAAA".into()),
+            )
+            .unwrap();
+        assert_eq!(
+            record,
+            json!({"op":"device.remove","deviceId":"AAAAAAAAAAAAAAAAAAAAAA"})
+        );
+        // An answer to something else is not ours.
+        assert_eq!(t.reply(&mut view, &json!({"re":77,"ok":true})), None);
+    }
+
+    #[test]
+    fn live_events_are_read_leniently() {
+        let mut t = Tracker::default();
+        let mut view = Community::default();
+        let mut relist = false;
+        t.hello(&mut view, &json!({"server":{"id":"s","name":"Home\u{202E}","version":"1.1.0","nameColour":"#ABCDEF"},
+            "features":["members.list",7,"member.leave"],"roles":[],"emojis":[{"id":"e1","name":"gg"},{"id":"e/2","name":"no"},{"id":"e3","name":"Bad"}]}));
+        assert_eq!(
+            (
+                view.server.name.as_str(),
+                view.server.name_colour.as_deref()
+            ),
+            ("Home", Some("#abcdef"))
+        );
+        assert!(view.server.has("member.leave") && !view.server.has("categories"));
+        assert_eq!(
+            view.emojis,
+            vec![Emoji {
+                id: "e1".into(),
+                name: "gg".into()
+            }]
+        );
+        t.event(&mut view, &json!({"event":"quality","members":[{"id":5,"ping":40,"loss":1.5},{"id":6,"ping":null,"loss":900},{"id":"x"}]}), &mut relist);
+        assert_eq!(
+            view.quality[&5],
+            Quality {
+                ping: Some(40),
+                loss: Some(1.5)
+            }
+        );
+        assert_eq!(
+            view.quality[&6],
+            Quality {
+                ping: None,
+                loss: Some(100.)
+            }
+        );
+        assert_eq!(view.quality.len(), 2);
+        t.event(
+            &mut view,
+            &json!({"event":"voice","voice":"stopped"}),
+            &mut relist,
+        );
+        assert_eq!(view.service, Service::Stopped);
+        t.event(
+            &mut view,
+            &json!({"event":"typing","channelId":"c","userId":5}),
+            &mut relist,
+        );
+        t.event(
+            &mut view,
+            &json!({"event":"typing","channelId":"c","userId":5}),
+            &mut relist,
+        );
+        assert_eq!(view.typing_in("c"), vec![5]);
+        assert!(t.event(
+            &mut view,
+            &json!({"event":"message","message":{"channelId":"c","author":{"id":5}}}),
+            &mut relist
+        ));
+        assert!(view.typing_in("c").is_empty());
+        // Typing is sent at most every two seconds per channel.
+        assert!(t.prepare(&mut view, Request::Typing("c".into())).is_some());
+        assert!(t.prepare(&mut view, Request::Typing("c".into())).is_none());
+        assert!(t.prepare(&mut view, Request::Typing("d".into())).is_some());
+        t.prepare(
+            &mut view,
+            Request::AwayMessage(format!("  brb\u{202E} {}", "x".repeat(100))),
+        );
+        assert_eq!(view.away_message.chars().count(), AWAY_MAX);
+        assert!(view.away_message.starts_with("brb "));
+    }
+
+    #[test]
+    fn member_info_carries_their_stats() {
+        let info = member_info(&json!({"id":5,"username":"Sam","admin":false,"channelId":"c","connectedMs":10,"idleMs":2,"ping":30,"devices":2,
+            "stats":{"bytesSent":1,"bytesReceived":2,"rateSent":3.5,"rateReceived":"x","lossSent":250,"lossReceived":-1,"voiceBitrate":64000}})).unwrap();
+        let s = info.stats.unwrap();
+        assert_eq!(
+            (
+                s.rate_sent,
+                s.rate_received,
+                s.loss_sent,
+                s.loss_received,
+                s.voice_bitrate
+            ),
+            (3.5, 0., 100., 0., 64000)
+        );
+        assert_eq!(
+            member_info(&json!({"id":5,"stats":null})).unwrap().stats,
+            None
+        );
+        assert_eq!(member_info(&json!({"id":0})), None);
+    }
+}

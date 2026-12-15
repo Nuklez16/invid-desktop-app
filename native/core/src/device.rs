@@ -185,7 +185,12 @@ impl NativeProfile {
                 .clone()
                 .find(|r| r.store == Store::Devices && r.slot == key)
         };
-        if let Some(record) = find(&slot).or_else(|| find(&address)) {
+        // A device forgotten here (left the server, reset keys) is not used again.
+        let forgotten = made.contains_key(&format!("\u{1}forgotten\0{slot}"));
+        if let Some(record) = (!forgotten)
+            .then(|| find(&slot).or_else(|| find(&address)))
+            .flatten()
+        {
             // An imported identity that fails stops here; it is never replaced.
             let data = record.decode().map_err(|_| Error::Credential)?;
             let device: Device = serde_json::from_slice(&data).map_err(|_| Error::Credential)?;

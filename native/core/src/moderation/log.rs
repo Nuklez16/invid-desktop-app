@@ -353,6 +353,7 @@ mod tests {
             board: Default::default(),
             text: Default::default(),
             voice: Default::default(),
+            community: Default::default(),
         };
         let mut mod_actions = Moderation::default();
         mod_actions.log_start(&mut view, &json!({"server":{"name":"Test"}}));

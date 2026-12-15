@@ -69,6 +69,8 @@ node native/core/tests/text.mjs "$control" "$peer" "$probes/text_probe"
 check_keyring
 node native/core/tests/moderation.mjs "$control" "$probes/moderation_probe"
 check_keyring
+node native/core/tests/community.mjs "$control" "$probes/community_probe"
+check_keyring
 node native/core/tests/share.mjs "$control" "$probes/share_probe"
 check_keyring
 TEST

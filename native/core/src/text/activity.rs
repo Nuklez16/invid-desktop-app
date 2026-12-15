@@ -31,17 +31,17 @@ fn imported(profile: Option<&NativeProfile>, key: &str) -> Value {
 
 impl NativeProfile {
     pub fn message_sound(&self) -> bool {
-        imported(Some(self), "invid.prefs")["sound"] != false
+        self.message_prefs().sound
             && imported(Some(self), "invid.voice.prefs")["mentionSound"] != false
     }
     pub fn flash_on_message(&self) -> bool {
-        imported(Some(self), "invid.prefs")["flash"] != false
+        self.message_prefs().flash
     }
     pub fn mute_notifications(&self) -> bool {
-        imported(Some(self), "invid.prefs")["muted"] == true
+        self.message_prefs().muted
     }
     pub fn desktop_notifications(&self) -> bool {
-        imported(Some(self), "invid.prefs")["desktop"] != false
+        self.message_prefs().desktop
     }
 }
 

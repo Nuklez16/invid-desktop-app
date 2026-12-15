@@ -90,6 +90,9 @@ pub enum Command {
         user: Option<u64>,
         area: Option<Area>,
     },
+    /// Roles, members, bans, keys, leaving, typing, away message, developer
+    /// figures: see `community::Request`. Answers arrive in `View::community`.
+    Community(crate::community::Request),
 }
 
 impl Command {
@@ -187,6 +190,9 @@ struct Session<'a> {
     grant: Option<bool>,
     /// Where shares are shown, as the window last said.
     area: Option<Area>,
+    community: crate::community::Tracker,
+    /// The last media counters from the engine, for `stats.report`.
+    counters: Option<(std::time::Instant, Value)>,
 }
 
 impl Session<'_> {
@@ -246,7 +252,8 @@ impl Session<'_> {
             && !voice.server_muted;
         let mut config = json!({"op":"local.config","channelId":channel,
             "muted":voice.muted,"deafened":voice.deafened,"mayTalk":may_talk,
-            "held":self.hold == Some(true),"pushMuted":voice.audio.activation == crate::audio_profile::Activation::Ptt && self.hold.is_none(),"profile":voice.profile});
+            "held":self.hold == Some(true),"pushMuted":voice.audio.activation == crate::audio_profile::Activation::Ptt && self.hold.is_none(),"profile":voice.profile,
+            "debug":self.view.community.developer_on});
         if let (Some(base), Some(audio)) = (
             config.as_object_mut(),
             voice
@@ -537,7 +544,13 @@ impl Session<'_> {
                 self.away.set(&mut self.view.voice, status, mute);
                 self.reconfigure()?;
                 let v = &self.view.voice;
-                self.request(json!({"op":"voice.state","away":status!=crate::away::Status::Here,"awayMessage":"","muted":v.muted,"deafened":v.deafened}))?;
+                let away = status != crate::away::Status::Here;
+                let message = if away {
+                    self.view.community.away_message.clone()
+                } else {
+                    String::new()
+                };
+                self.request(json!({"op":"voice.state","away":away,"awayMessage":message,"muted":v.muted,"deafened":v.deafened}))?;
             }
             Command::State { muted, deafened } => {
                 if self.away.locked() {
@@ -651,6 +664,25 @@ impl Session<'_> {
                 return Ok(());
             }
             Command::Moderate { user, action } => return self.moderate(user, action),
+            Command::Community(request) => {
+                let developer = matches!(request, crate::community::Request::DeveloperStats(_));
+                let away = matches!(request, crate::community::Request::AwayMessage(_));
+                if let Some((record, pending)) =
+                    self.community.prepare(&mut self.view.community, request)
+                {
+                    let id = self.request(record)?;
+                    self.community.sent(id, pending);
+                }
+                if developer {
+                    self.reconfigure()?;
+                }
+                // A new message while away is sent at once.
+                if away && self.view.voice.away != crate::away::Status::Here {
+                    let v = &self.view.voice;
+                    self.request(json!({"op":"voice.state","away":true,
+                        "awayMessage":self.view.community.away_message,"muted":v.muted,"deafened":v.deafened}))?;
+                }
+            }
             Command::ShareSources => {
                 self.sharing.list();
                 return Ok(());
@@ -796,6 +828,75 @@ impl Session<'_> {
         self.moderation.poked(&mut self.view, event, open);
     }
 
+    /// After `member.leave`: delete this computer's device and text keys
+    /// for the account on this server, as 1.0.0's `forgetAccount` did.
+    fn forget_account(&mut self) {
+        if let (Some(profile), Some(pins)) = (self.profile, self.pins.as_deref()) {
+            let _ = profile.forget_account(pins.server(), self.me);
+        }
+    }
+
+    /// The engine's media counters: report them to the server as 1.0.0's
+    /// StatsReporter did, and keep the developer figures when asked.
+    fn stats(&mut self, counters: &Value) -> Result<(), Error> {
+        let now = std::time::Instant::now();
+        let n = |key: &str| counters[key].as_u64().unwrap_or(0);
+        let last = self.counters.replace((now, counters.clone()));
+        if self.view.community.developer_on {
+            self.view.community.developer = counters["diagnostics"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(k, v)| {
+                    let value = v
+                        .as_f64()
+                        .or_else(|| v.as_bool().map(|b| f64::from(u8::from(b))))?;
+                    (k.len() <= 32 && value.is_finite()).then(|| (k.clone(), value))
+                })
+                .take(32)
+                .collect();
+        }
+        let Some((at, last)) = last else {
+            return Ok(());
+        };
+        let l = |key: &str| last[key].as_u64().unwrap_or(0);
+        // Totals that went down mean a new media connection: start again.
+        if n("bytesSent") < l("bytesSent") || n("bytesReceived") < l("bytesReceived") {
+            return Ok(());
+        }
+        let seconds = now.duration_since(at).as_secs_f64();
+        if seconds <= 0. {
+            return Ok(());
+        }
+        let sent = n("packetsSent").saturating_sub(l("packetsSent")) as f64;
+        let lost_sent = n("lostSent").saturating_sub(l("lostSent")) as f64;
+        let received = n("packetsReceived").saturating_sub(l("packetsReceived")) as f64;
+        let lost_received = n("lostReceived").saturating_sub(l("lostReceived")) as f64;
+        let stats = crate::community::MediaStats {
+            bytes_sent: n("bytesSent"),
+            bytes_received: n("bytesReceived"),
+            rate_sent: n("bytesSent").saturating_sub(l("bytesSent")) as f64 / seconds,
+            rate_received: n("bytesReceived").saturating_sub(l("bytesReceived")) as f64 / seconds,
+            loss_sent: if sent > 0. {
+                (lost_sent / sent * 100.).clamp(0., 100.)
+            } else {
+                0.
+            },
+            loss_received: if lost_received + received > 0. {
+                lost_received / (lost_received + received) * 100.
+            } else {
+                0.
+            },
+            voice_bitrate: n("voiceBitrate"),
+        };
+        self.view.community.stats = Some(stats);
+        self.request(json!({"op":"stats.report","bytesSent":stats.bytes_sent,
+            "bytesReceived":stats.bytes_received,"rateSent":stats.rate_sent,
+            "rateReceived":stats.rate_received,"lossSent":stats.loss_sent,
+            "lossReceived":stats.loss_received,"voiceBitrate":stats.voice_bitrate}))?;
+        Ok(())
+    }
+
     fn standing(&mut self) {
         self.view.board.standing = crate::moderation::Standing::read(self.hello, self.me);
     }
@@ -853,6 +954,7 @@ impl Session<'_> {
         self.view.voice.joining = false;
         if reply["ok"] == true {
             self.end_shares();
+            self.view.community.elsewhere = None;
             self.view.voice.channel = Some(channel);
             self.view.voice.secured = false;
             return self.publish();
@@ -892,6 +994,13 @@ impl Session<'_> {
             text.trust(trust);
         }
         if !change.changed.is_empty() {
+            let me = self.me;
+            let changed = &mut self.view.community.keys_changed;
+            for id in change.changed.iter().filter(|id| **id != me) {
+                if !changed.contains(id) {
+                    changed.push(*id);
+                }
+            }
             self.moderation
                 .log_security(&mut self.view, &change.changed);
             let names: Vec<_> = (self.view.members.iter())
@@ -945,6 +1054,17 @@ impl Session<'_> {
             if self.moderation.reply(&mut self.view, &event) {
                 return self.publish();
             }
+            if let Some(follow) = self.community.reply(&mut self.view.community, &event) {
+                match follow {
+                    crate::community::Follow::Nothing => {}
+                    crate::community::Follow::Send(record, pending) => {
+                        let id = self.request(record)?;
+                        self.community.sent(id, pending);
+                    }
+                    crate::community::Follow::Left => self.forget_account(),
+                }
+                return self.publish();
+            }
             return self.answered(&event);
         }
         if let Some(text) = self.text.as_mut()
@@ -971,12 +1091,46 @@ impl Session<'_> {
         let here = |voice: &Voice| {
             voice.channel.is_some() && event["channelId"].as_str() == voice.channel.as_deref()
         };
+        let mut relist = false;
+        let community = self
+            .community
+            .event(&mut self.view.community, &event, &mut relist);
+        if relist
+            && let Some((record, pending)) = self.community.prepare(
+                &mut self.view.community,
+                crate::community::Request::ListMembers,
+            )
+        {
+            let id = self.request(record)?;
+            self.community.sent(id, pending);
+        }
         let logged = self
             .moderation
             .log_event(&mut self.view, &event, self.settling.is_none());
         match event["event"].as_str().unwrap_or("") {
             "presence" => {
                 let next = members(&event["members"])?;
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64);
+                self.community.presence(
+                    &mut self.view.community,
+                    &self.view.members,
+                    &next,
+                    now_ms,
+                );
+                // Listed in voice while this device is in none and is not
+                // joining: another of this person's devices is (as 1.0.0).
+                let theirs = next
+                    .iter()
+                    .find(|m| m.id == self.me)
+                    .and_then(|m| m.channel_id.clone());
+                let voice = &self.view.voice;
+                self.view.community.elsewhere = theirs.filter(|c| {
+                    Some(c.as_str()) != voice.channel.as_deref()
+                        && (self.view.community.elsewhere.is_some()
+                            || (voice.channel.is_none() && self.asked.is_none()))
+                });
                 self.moderation.log_presence(&mut self.view, next, &event);
                 let me = self.view.members.iter().find(|m| m.id == self.me);
                 let muted = me.is_some_and(|m| m.server_muted);
@@ -1013,7 +1167,34 @@ impl Session<'_> {
                 self.approve()?;
             }
             "voice.elsewhere" => {
+                self.view.community.elsewhere = event["channelId"].as_str().map(str::to_owned);
                 self.silence(Some("Voice moved to your other device.".into()))?;
+            }
+            "voice" if self.view.community.service != crate::community::Service::Running => {
+                // Everyone is out of their channel while voice is not running.
+                if self.view.voice.channel.is_some() || self.asked.is_some() {
+                    self.silence(Some(
+                        "The server's voice service stopped. Text chat still works.".into(),
+                    ))?;
+                }
+            }
+            "left" => {
+                self.forget_account();
+                return Err(Error::Left);
+            }
+            "too_many_devices" => {
+                let message = crate::community::display(&event["message"], 300);
+                return Err(Error::TooManyDevices(if message.trim().is_empty() {
+                    "You can be connected from up to 5 devices at once. Disconnect one first."
+                        .into()
+                } else {
+                    message
+                }));
+            }
+            "native.stats" => {
+                if here(&self.view.voice) {
+                    self.stats(&event["counters"])?;
+                }
             }
             "moved" => match event["channelId"].as_str() {
                 Some(channel) => {
@@ -1036,11 +1217,19 @@ impl Session<'_> {
                 }
             },
             "kicked" => return Err(Error::Kicked(reason())),
-            "banned" => return Err(Error::Banned),
+            "banned" => {
+                return Err(Error::Banned(crate::community::display(
+                    &event["reason"],
+                    200,
+                )));
+            }
             "replaced" => return Err(Error::Replaced),
             "closing" => {
                 self.publish()?;
-                return Err(Error::Closing);
+                return Err(Error::Closing(crate::community::display(
+                    &event["reason"],
+                    300,
+                )));
             }
             "files" | "voice" if logged => {}
             "native.secured" => {
@@ -1118,6 +1307,7 @@ impl Session<'_> {
                 );
             }
             name if name.starts_with("native.") => return Ok(()),
+            _ if community => {}
             _ => {
                 if !apply_event(self.hello, event.take())? {
                     return Ok(());
@@ -1229,6 +1419,7 @@ impl Connected {
                 members: Default::default(),
                 text: Default::default(),
                 board: Default::default(),
+                community: Default::default(),
                 voice: Voice {
                     muted,
                     deafened,
@@ -1249,6 +1440,8 @@ impl Connected {
             generation: None,
             grant: None,
             area: None,
+            community: Default::default(),
+            counters: None,
         };
         if let Some(text) = session.text.as_mut() {
             text.hello(session.hello);
@@ -1276,6 +1469,9 @@ impl Connected {
             }
         }
         session.standing();
+        session
+            .community
+            .hello(&mut session.view.community, session.hello);
         session.view.channels = snapshot(session.hello, &[])?.into();
         if let Some(list) = session.hello.get("members") {
             session.view.members = members(list)?;

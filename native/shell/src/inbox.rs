@@ -1706,6 +1706,8 @@ mod tests {
             media: vec![],
             sender_id: Some(1),
             sender: Some("NuKleZ".into()),
+            sender_avatar: None,
+            pending_attachments: 0,
             created_at: 0,
             system: false,
             client_msg_id: None,
