@@ -36,6 +36,8 @@ pub enum Command {
     Devices(Vec<AudioDevice>),
     /// Show a text channel: its history, then its new messages.
     OpenText(String),
+    OlderText(String),
+    MarkRead(String, u64),
     /// Encrypt and send a message to the open text channel.
     SendText {
         channel: String,
@@ -376,6 +378,16 @@ impl Session<'_> {
                     self.configure(&channel)?;
                 }
             }
+            Command::OlderText(channel) => {
+                if let Some(text) = self.text.as_mut() {
+                    text.request(crate::text::Request::Older(channel))
+                }
+            }
+            Command::MarkRead(channel, id) => {
+                if let Some(text) = self.text.as_mut() {
+                    text.request(crate::text::Request::Mark(channel, id))
+                }
+            }
             Command::OpenText(channel) => {
                 let readable = self.view.channels.iter().any(|row| match row {
                     Row::Text { id, .. } | Row::Voice { id, .. } => *id == channel,
@@ -654,7 +666,13 @@ impl Session<'_> {
                 || name.starts_with("e2ee.")
                 || matches!(
                     name,
-                    "message" | "message.updated" | "history" | "roles" | "overrides" | "presence"
+                    "message"
+                        | "message.updated"
+                        | "read"
+                        | "history"
+                        | "roles"
+                        | "overrides"
+                        | "presence"
                 ))
         {
             text.event(event.clone());

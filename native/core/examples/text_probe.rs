@@ -30,6 +30,7 @@ struct Fixture {
     pin: String,
     server: String,
     channel: String,
+    archive: String,
     clients: Vec<Client>,
 }
 #[derive(Deserialize)]
@@ -163,6 +164,28 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
     let channel = fixture.channel.clone();
     let (first, second) = (fixture.clients[0].account, fixture.clients[1].account);
     let mut a = connect(&fixture, 0).await?;
+    let archive = &fixture.archive;
+    a.feed.voice(Command::OpenText(archive.clone()));
+    a.until("first history page", 20, |v| opened(v, archive))
+        .await?;
+    assert!(a.view.text.has_before);
+    assert_eq!(a.view.text.messages.len(), 50);
+    a.feed.voice(Command::OlderText(archive.clone()));
+    a.until("oldest page", 20, |v| {
+        v.text.messages.len() == 53 && !v.text.has_before
+    })
+    .await?;
+    assert!(
+        a.view
+            .text
+            .messages
+            .iter()
+            .enumerate()
+            .all(|(i, m)| m.id == i as u64 + 1)
+    );
+    a.feed.voice(Command::MarkRead(archive.clone(), 53));
+    a.until("read marker", 20, |v| v.text.last_read == 53)
+        .await?;
     let mut b = connect(&fixture, 1).await?;
     for peer in [&mut a, &mut b] {
         peer.feed.voice(Command::OpenText(channel.clone()));

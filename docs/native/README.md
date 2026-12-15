@@ -139,3 +139,7 @@ While Settings is open or voice is joining or joined, a background worker checks
 ### Sensitivity and share audio
 
 Settings exposes automatic sensitivity and the manual voice threshold from −70 through 0 dB in 1 dB steps. Mute all share audio and the entries for current sharers affect shared sound only. Those choices stay in memory until exit. A shell test checks the threshold, automatic mode and the separation of voice mute and share mute. Check with two simultaneous shares and a live microphone.
+
+### Channel history and search
+
+Page Up or Load older messages requests the previous 50 records. Live records take precedence over history. Ctrl+F searches the loaded messages and their authors locally. Enter advances through matches and Esc restores the draft. Mark channel as read sends the latest displayed list's last ID and follows read events across devices. The protected text fixture now loads 53 deleted records from a separate test channel across two pages, verifies their order and checks the stored read marker before running the encrypted exchange, newcomer history and rekey checks. Verify keyboard navigation and scroll position on a desktop.

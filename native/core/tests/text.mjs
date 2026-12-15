@@ -43,7 +43,12 @@ try {
   const keepers = store.createRole({ name: "Keepers", colour: null, permissions: ["member.ban"], mentionable: false, hoist: false });
   store.grantRole(20, keepers.id, "fixture");
   store.setOverride(notes.id, keepers.id, [], ["channel.view"]);
+  const archive = store.createChannel({ name: "Archive", kind: "text" });
   store.close();
+  const seed = new DatabaseSync(db);
+  const insert = seed.prepare("INSERT INTO messages(channel_id,author_id,body,created_at,deleted_at) VALUES (?,20,'',1,2)");
+  for (let i = 0; i < 53; i++) insert.run(archive.id);
+  seed.close();
   const pair = await makeSelfSigned(["127.0.0.1"]);
   mkdirSync(join(dir, "tls"));
   writeFileSync(join(dir, "tls/cert"), pair.cert);
@@ -90,7 +95,7 @@ try {
     return { ask: async record => { const id = ++n; send({ id, ...record }); return next(r => r.re === id); } };
   }
 
-  const fixture = { port, server: serverId, channel: notes.id, pin: new X509Certificate(pair.cert).fingerprint256,
+  const fixture = { port, server: serverId, channel: notes.id, archive: archive.id, pin: new X509Certificate(pair.cert).fingerprint256,
     clients: [11, 12, 13].map(id => ({ account: id, passes: [issuer.pass(serverId, { id, name: `probe${id}` })] })) };
   const text = spawn(probe, [], { stdio: ["pipe", "pipe", "inherit"] });
   children.push(text);
@@ -123,6 +128,8 @@ try {
   const check = new DatabaseSync(db, { readOnly: true });
   const epochs = check.prepare("SELECT epoch FROM text_epochs WHERE channel_id = ? ORDER BY epoch").all(notes.id).map(r => r.epoch);
   const last = check.prepare("SELECT * FROM messages WHERE channel_id = ? ORDER BY id DESC LIMIT 1").get(notes.id);
+  const marker = check.prepare("SELECT last_read_id FROM read_markers WHERE channel_id=? AND member_id=11").get(archive.id);
+  assert.equal(marker.last_read_id, 53);
   check.close();
   assert.deepEqual(epochs, [1, 2]);
   assert.equal(JSON.parse(last.sealed).epoch, 2);

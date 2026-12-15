@@ -14,9 +14,13 @@ pub struct Panel {
     pub channel: String,
     pub name: String,
     pub draft: Prompt,
+    /// While finding in loaded history the editor holds only the local query.
+    saved: Option<Prompt>,
+    found: Option<u64>,
     scroll: gpui::UniformListScrollHandle,
     /// How many messages were shown, to follow new ones to the bottom.
     shown: usize,
+    first: Option<u64>,
 }
 
 /// One message as a line of text.
@@ -47,6 +51,22 @@ pub fn line(m: &Message) -> String {
     format!("{}: {body}{edited}", m.author)
 }
 
+fn find_next(messages: &[Message], query: &str, after: Option<u64>) -> Option<usize> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return None;
+    }
+    let start = after.map_or(0, |id| messages.partition_point(|m| m.id <= id));
+    (start..messages.len()).chain(0..start).find(|&i| {
+        let m = &messages[i];
+        let body = match &m.content {
+            Content::Text { body, .. } | Content::Unencrypted(body) => body,
+            _ => return false,
+        };
+        body.to_lowercase().contains(&query) || m.author.to_lowercase().contains(&query)
+    })
+}
+
 impl ServerList {
     pub(super) fn open_text(&mut self, channel: String, name: String, cx: &mut Context<Self>) {
         if self.text.as_ref().is_some_and(|t| t.channel == channel) {
@@ -57,13 +77,28 @@ impl ServerList {
             name,
             draft: Prompt::new(Step::Message),
             scroll: gpui::UniformListScrollHandle::new(),
+            saved: None,
+            found: None,
             shown: 0,
+            first: None,
         });
         self.say(Command::OpenText(channel), cx);
     }
 
     fn send_text(&mut self, cx: &mut Context<Self>) {
         let Some(panel) = &mut self.text else { return };
+        if panel.saved.is_some() {
+            if !panel.draft.composing() && self.text_view.channel.as_ref() == Some(&panel.channel) {
+                let messages = &self.text_view.messages;
+                let at = find_next(messages, &panel.draft.value, panel.found);
+                panel.found = at.map(|i| messages[i].id);
+                if let Some(i) = at {
+                    panel.scroll.scroll_to_item(i, gpui::ScrollStrategy::Center);
+                }
+                cx.notify();
+            }
+            return;
+        }
         if panel.draft.composing() || panel.draft.value.trim().is_empty() || self.text_view.sending
         {
             return;
@@ -84,6 +119,25 @@ impl ServerList {
         }
         let key = &event.keystroke;
         match key.key.as_str() {
+            "f" if key.modifiers.control && !event.is_held => {
+                if panel.saved.is_none() {
+                    panel.saved = Some(std::mem::replace(
+                        &mut panel.draft,
+                        Prompt::new(Step::Message),
+                    ));
+                }
+                panel.draft.select_all();
+            }
+            "escape" if panel.saved.is_some() => {
+                if let Some(draft) = panel.saved.take() {
+                    panel.draft = draft;
+                }
+                panel.found = None;
+            }
+            "pageup" if !event.is_held => {
+                let channel = panel.channel.clone();
+                self.say(Command::OlderText(channel), cx);
+            }
             "enter" if !event.is_held && !key.modifiers.control => self.send_text(cx),
             "backspace" => panel.draft.backspace(),
             "escape" => self.text = None,
@@ -111,13 +165,47 @@ impl ServerList {
         let view = &self.text_view;
         let current = view.channel.as_deref() == Some(panel.channel.as_str());
         let count = if current { view.messages.len() } else { 0 };
-        if count != panel.shown && count > 0 {
-            panel
-                .scroll
-                .scroll_to_item(count - 1, gpui::ScrollStrategy::Bottom);
+        let first = view.messages.first().filter(|_| current).map(|m| m.id);
+        if count > 0 && count != panel.shown {
+            if let Some(old) = panel.first
+                && first != Some(old)
+                && let Ok(added) = view.messages.binary_search_by_key(&old, |m| m.id)
+            {
+                let top = {
+                    let state = panel.scroll.0.borrow();
+                    state
+                        .last_item_size
+                        .filter(|s| s.item.height > gpui::px(0.))
+                        .map_or(0, |s| {
+                            (-state.base_handle.offset().y / s.item.height) as usize
+                        })
+                };
+                panel
+                    .scroll
+                    .scroll_to_item_strict((top + added).min(count - 1), gpui::ScrollStrategy::Top);
+            } else if panel.shown == 0 || panel.scroll.is_scrolled_to_end() != Some(false) {
+                panel
+                    .scroll
+                    .scroll_to_item(count - 1, gpui::ScrollStrategy::Bottom);
+            }
         }
+        panel.first = first;
+        let channel = panel.channel.clone();
+        let read_channel = channel.clone();
+        let unread = view
+            .messages
+            .last()
+            .filter(|m| current && m.id > view.last_read)
+            .map(|m| m.id);
         panel.shown = count;
+        let found = panel.found;
+        let searching = panel.saved.is_some();
         let mut state = vec!["End-to-end encrypted"];
+        state.push(if searching {
+            "Find in loaded messages · Esc returns to draft"
+        } else {
+            "Ctrl+F to find"
+        });
         if current && view.loading {
             state.push("loading history…");
         }
@@ -141,12 +229,36 @@ impl ServerList {
                     panel.name,
                     state.join(" · ")
                 )))
+                .when(current && view.has_before && !view.loading, |p| {
+                    p.child(
+                        div()
+                            .id("older-text")
+                            .cursor_pointer()
+                            .text_sm()
+                            .child("Load older messages · Page Up")
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.say(Command::OlderText(channel.clone()), cx)
+                            })),
+                    )
+                })
+                .when_some(unread, |p, id| {
+                    p.child(
+                        div()
+                            .id("read-text")
+                            .cursor_pointer()
+                            .text_sm()
+                            .child("Mark channel as read")
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.say(Command::MarkRead(read_channel.clone(), id), cx)
+                            })),
+                    )
+                })
                 .when_some(notice, |p, notice| p.child(div().text_sm().child(notice)))
                 .child(
                     uniform_list(
                         "text-messages",
                         count,
-                        cx.processor(|view, range: std::ops::Range<usize>, _, _| {
+                        cx.processor(move |view, range: std::ops::Range<usize>, _, _| {
                             let messages = view.text_view.messages.clone();
                             range
                                 .filter_map(|i| messages.get(i))
@@ -162,6 +274,7 @@ impl ServerList {
                                             Content::Text { .. } => 0xf4f4f5,
                                             _ => 0xc3c3cb,
                                         }))
+                                        .when(found == Some(m.id), |d| d.bg(rgb(0x454563)))
                                         .child(line(m))
                                 })
                                 .collect()
@@ -200,7 +313,11 @@ impl ServerList {
                         .cursor_pointer()
                         .text_sm()
                         .on_click(cx.listener(|v, _, _, cx| v.send_text(cx)))
-                        .child("Send · Enter"),
+                        .child(if searching {
+                            "Find next · Enter"
+                        } else {
+                            "Send · Enter"
+                        }),
                 ),
         )
     }
@@ -209,6 +326,31 @@ impl ServerList {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_find_wraps_and_skips_deleted_messages() {
+        let rows: Vec<_> = (1..=3)
+            .map(|id| Message {
+                id,
+                author_id: 4,
+                author: "sam".into(),
+                created_at: 1,
+                edited: false,
+                content: if id == 2 {
+                    Content::Deleted
+                } else {
+                    Content::Text {
+                        body: "Café".into(),
+                        verified: true,
+                        attachments: 0,
+                    }
+                },
+            })
+            .collect();
+        assert_eq!(find_next(&rows, "CAFÉ", None), Some(0));
+        assert_eq!(find_next(&rows, "sam", Some(1)), Some(2));
+        assert_eq!(find_next(&rows, "sam", Some(3)), Some(0));
+        assert_eq!(find_next(&rows, "missing", None), None);
+    }
     #[test]
     fn lines_say_what_could_not_be_read() {
         let mut m = Message {

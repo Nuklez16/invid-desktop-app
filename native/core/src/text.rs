@@ -50,6 +50,8 @@ pub struct TextView {
     pub messages: Arc<Vec<Message>>,
     /// History is being fetched.
     pub loading: bool,
+    pub has_before: bool,
+    pub last_read: u64,
     /// A message is on its way.
     pub sending: bool,
     /// The last thing that went wrong, in words for the person.
@@ -89,6 +91,8 @@ pub enum Content {
 
 pub enum Request {
     Open(String),
+    Older(String),
+    Mark(String, u64),
     Send { channel: String, body: String },
 }
 
@@ -222,6 +226,8 @@ impl Access {
 /// The open channel's messages as the server sent them, re-read whenever a
 /// key arrives.
 struct Open {
+    owner: Arc<()>,
+    before: Option<u64>,
     channel: String,
     raw: BTreeMap<u64, Value>,
     /// SHA-384 of each live record's authenticated MLS plaintext.
@@ -233,6 +239,7 @@ struct Open {
 
 #[derive(Default)]
 struct State {
+    reads: HashMap<String, u64>,
     trust: Arc<Trust>,
     history: Option<Bundle>,
     access: Access,
@@ -393,6 +400,13 @@ impl Text {
     /// The server's hello: roles, overrides, who is online, the history device.
     pub(crate) fn hello(&mut self, hello: &Value) {
         let mut state = self.shared.lock();
+        for entry in hello["reads"].as_array().into_iter().flatten() {
+            if let (Some(id), Some(last)) =
+                (entry["channelId"].as_str(), entry["lastReadId"].as_u64())
+            {
+                state.reads.insert(id.to_owned(), last);
+            }
+        }
         state.access.roles(&hello["roles"]);
         state.access.overrides(&hello["overrides"], None);
         state.access.members(&hello["members"]);
@@ -440,6 +454,19 @@ impl Text {
             }),
             "e2ee.need" => self.spawn(async move { shared.need(&event).await }),
             "e2ee.rekey" => self.spawn(async move { shared.rekey(&event).await }),
+            "read" => {
+                if let (Some(id), Some(last)) =
+                    (event["channelId"].as_str(), event["lastReadId"].as_u64())
+                {
+                    let mut state = shared.lock();
+                    let value = state.reads.entry(id.to_owned()).or_default();
+                    *value = last.max(*value);
+                    if state.open.as_ref().is_some_and(|o| o.channel == id) {
+                        drop(state);
+                        shared.publish();
+                    }
+                }
+            }
             "history" => self.history(&event["history"]),
             "roles" => self.shared.lock().access.roles(&event["roles"]),
             "presence" => self.shared.lock().access.members(&event["members"]),
@@ -454,13 +481,58 @@ impl Text {
     pub(crate) fn request(&mut self, request: Request) {
         let shared = self.shared.clone();
         match request {
+            Request::Older(channel) => {
+                let (before, owner) = {
+                    let mut state = shared.lock();
+                    let Some(open) = state
+                        .open
+                        .as_mut()
+                        .filter(|o| o.channel == channel && !o.loading)
+                    else {
+                        return;
+                    };
+                    let Some(before) = open.before else { return };
+                    open.loading = true;
+                    open.notice = None;
+                    (before, open.owner.clone())
+                };
+                shared.publish();
+                self.spawn(async move { shared.load_history(channel, Some(before), owner).await });
+            }
+            Request::Mark(channel, id) => {
+                let state = shared.lock();
+                if !state
+                    .open
+                    .as_ref()
+                    .is_some_and(|o| o.channel == channel && o.raw.contains_key(&id))
+                {
+                    return;
+                }
+                drop(state);
+                self.spawn(async move {
+                    let result = shared
+                        .ask(json!({"op":"read.mark","channelId":channel,"messageId":id}))
+                        .await;
+                    if !result.is_ok_and(|reply| reply["ok"] == true) {
+                        if let Some(open) =
+                            shared.lock().open.as_mut().filter(|o| o.channel == channel)
+                        {
+                            open.notice = Some("Could not mark this channel as read.".into());
+                        }
+                        shared.publish();
+                    }
+                });
+            }
             Request::Open(channel) => {
+                let owner = Arc::new(());
                 {
                     let mut state = shared.lock();
                     if state.open.as_ref().is_some_and(|o| o.channel == channel) {
                         return;
                     }
                     state.open = Some(Open {
+                        owner: owner.clone(),
+                        before: None,
                         channel: channel.clone(),
                         raw: BTreeMap::new(),
                         live: HashMap::new(),
@@ -470,7 +542,7 @@ impl Text {
                     });
                 }
                 shared.publish();
-                self.spawn(async move { shared.load_history(channel).await });
+                self.spawn(async move { shared.load_history(channel, None, owner).await });
             }
             Request::Send { channel, body } => {
                 let body = body.trim().to_owned();
@@ -585,6 +657,8 @@ impl Shared {
             channel: Some(channel.clone()),
             messages: Arc::new(messages),
             loading: open.loading,
+            has_before: open.before.is_some(),
+            last_read: state.reads.get(&channel).copied().unwrap_or_default(),
             sending: open.sending,
             notice: open.notice.clone(),
             operator_reads: state.history.is_some(),
@@ -677,26 +751,34 @@ async fn blocking<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -
 }
 
 impl Shared {
-    async fn load_history(self: &Arc<Self>, channel: String) {
-        // Keys first, so the page opens in one pass when they are here.
-        let _ = self.sync(&channel, false).await;
-        let reply = self
-            .ask(json!({"op":"text.history","channelId":channel,"limit":50}))
-            .await;
+    async fn load_history(self: &Arc<Self>, channel: String, before: Option<u64>, owner: Arc<()>) {
+        let mut query = json!({"op":"text.history","channelId":channel,"limit":50});
+        if let Some(cursor) = before {
+            query["before"] = json!(cursor);
+        } else {
+            let _ = self.sync(&channel, false).await;
+        }
+        let reply = self.ask(query).await;
         {
             let mut state = self.lock();
-            let Some(open) = state.open.as_mut().filter(|o| o.channel == channel) else {
+            let Some(open) = state
+                .open
+                .as_mut()
+                .filter(|o| Arc::ptr_eq(&owner, &o.owner))
+            else {
                 return;
             };
             open.loading = false;
             match reply {
-                Ok(reply) if reply["ok"] == true => {
-                    for message in reply["messages"].as_array().into_iter().flatten() {
-                        if let Some(id) = message["id"].as_u64() {
-                            open.raw.entry(id).or_insert_with(|| message.clone());
+                Ok(reply) if reply["ok"] == true => match page(&reply, &channel, before) {
+                    Ok((messages, cursor)) => {
+                        open.before = cursor;
+                        for (id, m) in messages {
+                            open.raw.entry(id).or_insert_with(|| m.clone());
                         }
                     }
-                }
+                    Err(Fail(text)) => open.notice = Some(text),
+                },
                 Ok(reply) => {
                     open.notice = Some(
                         reply["message"]
@@ -1255,6 +1337,33 @@ impl Shared {
     }
 }
 
+/// Only a validated history page advances the cursor. An update for an
+/// older, unloaded message must not skip the intervening history.
+type Page<'a> = (Vec<(u64, &'a Value)>, Option<u64>);
+fn page<'a>(reply: &'a Value, channel: &str, before: Option<u64>) -> Result<Page<'a>> {
+    let invalid = || Fail("The server returned an invalid history page.".into());
+    let messages = reply["messages"]
+        .as_array()
+        .filter(|a| a.len() <= 50)
+        .ok_or_else(invalid)?;
+    let mut last = 0;
+    let mut items = Vec::new();
+    for message in messages {
+        let id = message["id"].as_u64().ok_or_else(invalid)?;
+        if id <= last || before.is_some_and(|n| id >= n) || message["channelId"] != channel {
+            return Err(invalid());
+        }
+        items.push((id, message));
+        last = id;
+    }
+    let cursor = if reply["hasBefore"] == true {
+        Some(items.first().ok_or_else(invalid)?.0)
+    } else {
+        None
+    };
+    Ok((items, cursor))
+}
+
 fn merge(into: &mut Value, from: &Value) {
     if let (Some(into), Some(from)) = (into.as_object_mut(), from.as_object()) {
         for (k, v) in from {
@@ -1266,6 +1375,16 @@ fn merge(into: &mut Value, from: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_checks_order_scope_and_cursor() {
+        let mut response = json!({"hasBefore":true,"messages":[{"id":8,"channelId":"x"},{"id":12,"channelId":"x"}]});
+        assert_eq!(page(&response, "x", Some(13)).unwrap().1, Some(8));
+        assert!(page(&response, "x", Some(12)).is_err());
+        assert!(page(&response, "y", None).is_err());
+        response["messages"][1]["id"] = json!(8);
+        assert!(page(&response, "x", None).is_err());
+    }
 
     #[test]
     fn who_may_read_follows_roles_and_overrides() {
