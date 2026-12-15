@@ -639,6 +639,24 @@ impl NativeProfile {
         Ok(peer)
     }
 
+    /// Best effort on app exit. Never restore a session or rotate credentials
+    /// during shutdown. The caller bounds the wait.
+    pub(crate) async fn offline(&self) {
+        let state = self.account.lock().await;
+        if let Some(active) = &state.active
+            && !active.access.is_empty()
+        {
+            let _ = Site
+                .call(
+                    hyper::Method::POST,
+                    "/presence/offline".into(),
+                    None,
+                    &active.access,
+                )
+                .await;
+        }
+    }
+
     pub async fn logout(self: &Arc<Self>) -> Result<(), Error> {
         self.logout_with(Site).await
     }

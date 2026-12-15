@@ -154,6 +154,13 @@ impl Discovery {
         })
     }
 
+    /// Called by the desktop outside the runtime after its window loop ends.
+    pub fn offline(&self) {
+        self.runtime.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.profile.offline()).await;
+        });
+    }
+
     /// Call after the application event loop exits, outside the runtime.
     pub fn shutdown(&self) {
         self.stopping.send_replace(true);

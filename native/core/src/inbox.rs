@@ -785,6 +785,17 @@ impl<A: Api + Send> Client for Signed<A> {
     }
 }
 
+async fn heartbeat(client: &impl Client, active: bool) -> Result<(), Error> {
+    client
+        .request(
+            Method::POST,
+            "/presence/heartbeat".into(),
+            Some(json!({"active": active})),
+        )
+        .await?;
+    Ok(())
+}
+
 /// Percent-encoding for a query value.
 fn encode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -1296,6 +1307,23 @@ impl Inbox {
         }
     }
 
+    /// Only report a boolean, never input events or the duration of inactivity.
+    pub fn heartbeat(
+        &self,
+        user: u64,
+        active: bool,
+    ) -> impl Future<Output = Result<(), Error>> + use<> {
+        self.run(move |signed, me| async move {
+            if me.id != user {
+                return Err(Error::SignedOut);
+            }
+            // Finish any token rotation even if the UI closes during the request.
+            tokio::spawn(async move { heartbeat(&signed, active).await })
+                .await
+                .map_err(|_| Error::Cancelled)?
+        })
+    }
+
     /// Who is signed in, without contacting the website.
     pub fn me(&self) -> impl Future<Output = Result<Option<User>, Error>> + use<> {
         let profile = self.profile.clone();
@@ -1486,6 +1514,22 @@ mod tests {
                 .unwrap()
                 .push((method.clone(), path.clone(), body.clone()));
             (self.reply)(&method, &path, body.as_ref())
+        }
+    }
+
+    #[tokio::test]
+    async fn presence_only_reports_activity() {
+        for active in [true, false] {
+            let fixture = Fixture::answering(json!({}));
+            heartbeat(&fixture, active).await.unwrap();
+            assert_eq!(
+                fixture.only(),
+                (
+                    Method::POST,
+                    "/presence/heartbeat".into(),
+                    Some(json!({"active":active}))
+                )
+            );
         }
     }
 
