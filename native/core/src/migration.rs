@@ -306,7 +306,7 @@ impl NativeProfile {
         prefix: &str,
     ) -> io::Result<HashMap<String, zeroize::Zeroizing<String>>> {
         let mut found = HashMap::new();
-        let gone = self.forgotten(prefix);
+        let gone = self.forgotten(prefix)?;
         for record in self.imported.iter().flat_map(|p| &p.records) {
             if !gone && record.store == handoff::Store::Epochs && record.slot.starts_with(prefix) {
                 let secret: String = serde_json::from_slice(&record.decode()?)
@@ -424,16 +424,21 @@ impl NativeProfile {
     }
 
     /// Whether an imported slot was forgotten here (see `forget_account`).
-    pub(crate) fn forgotten(&self, slot: &str) -> bool {
-        let devices = self.device_file().unwrap_or_default();
-        let epochs = self.epoch_file().unwrap_or_default();
-        devices
+    /// Markers match whole `\0`-separated components, so forgetting user 7
+    /// never touches user 70. A file that cannot be read is an error: a
+    /// locked keyring never brings a forgotten identity or its keys back.
+    pub(crate) fn forgotten(&self, slot: &str) -> io::Result<bool> {
+        let devices = self.device_file()?;
+        let epochs = self.epoch_file()?;
+        let slot = format!("{slot}\0");
+        Ok(devices
             .keys()
             .chain(epochs.iter().map(|(k, _)| k))
-            .any(|key| {
-                key.strip_prefix(FORGOTTEN)
-                    .is_some_and(|gone| slot == gone || slot.starts_with(gone))
-            })
+            .filter_map(|key| key.strip_prefix(FORGOTTEN))
+            .any(|gone| {
+                let gone = format!("{}\0", gone.trim_end_matches('\0'));
+                slot.starts_with(&gone)
+            }))
     }
 
     /// Mark one saved server to connect to on startup, or none. Only one
@@ -785,6 +790,55 @@ mod tests {
 
     #[test]
     #[ignore = "requires disposable OS keyring"]
+    fn forgetting_one_account_leaves_similar_ids_alone_and_fails_closed() {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let epoch = |user: u64| {
+            serde_json::json!({"store":"epochs","slot":format!("home:9987\x00{user}\x00text\x00c\x00000000000001"),
+                "data":B64.encode(b"\"secret\"")})
+        };
+        let mut raw = serde_json::to_vec(&serde_json::json!({"schema":1,"source":"1.0.0",
+            "preferences":{"invid.voice.servers":r#"[{"host":"home","port":9987,"name":"Home"}]"#},
+            "records":[epoch(7), epoch(70), epoch(700)],"packs":[]}))
+        .unwrap();
+        fs::write(root.join(handoff::FILE), handoff::seal(&mut raw).unwrap()).unwrap();
+        let profile = NativeProfile::open(root).unwrap();
+        let slots = |user: u64| {
+            profile
+                .epoch_slots(&format!("home:9987\x00{user}\x00text\x00"))
+                .map(|s| s.len())
+        };
+        assert_eq!(
+            (slots(7).unwrap(), slots(70).unwrap(), slots(700).unwrap()),
+            (1, 1, 1)
+        );
+        profile.forget_account("home:9987", 7).unwrap();
+        assert_eq!(
+            (slots(7).unwrap(), slots(70).unwrap(), slots(700).unwrap()),
+            (0, 1, 1)
+        );
+        assert!(profile.forgotten("home:9987\x007").unwrap());
+        assert!(!profile.forgotten("home:9987\x0070").unwrap());
+        assert!(!profile.forgotten("home:99870\x007").unwrap());
+        drop(profile);
+        // An unreadable file never brings the forgotten keys back.
+        for name in [EPOCHS, DEVICES] {
+            let kept = fs::read(root.join(name)).unwrap();
+            fs::write(root.join(name), b"locked").unwrap();
+            let profile = NativeProfile::open(root).unwrap();
+            assert!(profile.forgotten("home:9987\x007").is_err());
+            assert!(profile.epoch_slots("home:9987\x007\x00text\x00").is_err());
+            if name == DEVICES {
+                assert!(profile.device(0, 7).is_err());
+            }
+            drop(profile);
+            fs::write(root.join(name), kept).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires disposable OS keyring"]
     fn leaving_forgets_the_device_and_keys_and_startup_follows_choices() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("native");
@@ -817,8 +871,8 @@ mod tests {
         );
         let new = fresh.device(0, 7).unwrap();
         assert_ne!(new.bundle.device_id, first.bundle.device_id);
-        assert!(fresh.forgotten("home:9987\x007\x00text\x00"));
-        assert!(!fresh.forgotten("work:9000\x007\x00text\x00"));
+        assert!(fresh.forgotten("home:9987\x007\x00text\x00").unwrap());
+        assert!(!fresh.forgotten("work:9000\x007\x00text\x00").unwrap());
 
         // Connect on startup: one server at most, and the place the app
         // closed in comes first while that server is saved.
