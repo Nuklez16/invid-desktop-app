@@ -133,13 +133,22 @@ pub struct ContextMenu {
     items: Vec<Item>,
     focus: FocusHandle,
     active: Option<usize>,
-    position: Point<Pixels>,
-    return_to: Option<FocusHandle>,
 }
 
 #[derive(Default)]
 struct Host {
-    open: Option<(WindowId, Entity<ContextMenu>)>,
+    open: Option<Open>,
+}
+
+/// Kept outside the menu's entity so the menu can close itself while it is
+/// being updated.
+#[derive(Clone)]
+struct Open {
+    window: WindowId,
+    menu: Entity<ContextMenu>,
+    focus: FocusHandle,
+    return_to: Option<FocusHandle>,
+    position: Point<Pixels>,
 }
 
 impl Global for Host {}
@@ -172,26 +181,30 @@ fn show(
     } else {
         None
     };
-    let menu = cx.new(|cx| ContextMenu {
+    let focus = cx.focus_handle();
+    let menu = cx.new(|_| ContextMenu {
         items,
-        focus: cx.focus_handle(),
+        focus: focus.clone(),
         active,
-        position,
-        return_to,
     });
-    window.focus(&menu.read(cx).focus.clone(), cx);
-    cx.default_global::<Host>().open = Some((window.window_handle().window_id(), menu));
+    window.focus(&focus, cx);
+    cx.default_global::<Host>().open = Some(Open {
+        window: window.window_handle().window_id(),
+        menu,
+        focus,
+        return_to,
+        position,
+    });
     window.refresh();
 }
 
 /// Closes the open menu, giving focus back.
 pub fn close(window: &mut Window, cx: &mut App) {
-    let Some((_, menu)) = cx.default_global::<Host>().open.take() else {
+    let Some(open) = cx.default_global::<Host>().open.take() else {
         return;
     };
-    let menu = menu.read(cx);
-    let had_focus = menu.focus.contains_focused(window, cx) || window.focused(cx).is_none();
-    if let (true, Some(target)) = (had_focus, menu.return_to.clone()) {
+    let had_focus = open.focus.contains_focused(window, cx) || window.focused(cx).is_none();
+    if let (true, Some(target)) = (had_focus, open.return_to) {
         window.focus(&target, cx);
     }
     window.refresh();
@@ -200,16 +213,20 @@ pub fn close(window: &mut Window, cx: &mut App) {
 pub fn is_open(window: &Window, cx: &App) -> bool {
     cx.try_global::<Host>()
         .and_then(|h| h.open.as_ref())
-        .is_some_and(|(id, _)| *id == window.window_handle().window_id())
+        .is_some_and(|open| open.window == window.window_handle().window_id())
 }
 
 /// The open menu, for the root view to draw over everything else.
 pub fn render_host(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
-    let (id, menu) = cx.try_global::<Host>()?.open.clone()?;
+    let Open {
+        window: id,
+        menu,
+        position,
+        ..
+    } = cx.try_global::<Host>()?.open.clone()?;
     if id != window.window_handle().window_id() {
         return None;
     }
-    let position = menu.read(cx).position;
     Some(
         deferred(
             anchored()
