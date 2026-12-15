@@ -24,6 +24,8 @@ pub enum Step {
     /// A new saved server: its address, then an optional display name.
     Address,
     Name(String),
+    /// A moderation question: a note, a reason or minutes, shown as typed.
+    Ask(&'static str),
 }
 
 pub struct Prompt {
@@ -73,6 +75,7 @@ impl Prompt {
             Step::Message => "Message".into(),
             Step::Address => "Server address · example.com, example.com:9000 or [::1]:9987".into(),
             Step::Name(_) => "Display name · optional, Enter to skip".into(),
+            Step::Ask(label) => (*label).into(),
         }
     }
     /// A question answered with Enter or Escape: nothing is typed.
@@ -86,7 +89,7 @@ impl Prompt {
     fn plain(&self) -> bool {
         matches!(
             self.step,
-            Step::Username | Step::Message | Step::Address | Step::Name(_)
+            Step::Username | Step::Message | Step::Address | Step::Name(_) | Step::Ask(_)
         )
     }
     pub fn display(&self) -> String {
@@ -163,11 +166,13 @@ impl ServerList {
     fn editor(&self) -> Option<&Prompt> {
         self.prompt
             .as_ref()
+            .or(self.people.editor())
             .or(self.text.as_ref().map(|t| &t.draft))
     }
     fn editor_mut(&mut self) -> Option<&mut Prompt> {
         match &mut self.prompt {
             Some(p) => Some(p),
+            None if self.people.ask.is_some() => self.people.editor_mut(),
             None => self.text.as_mut().map(|t| &mut t.draft),
         }
     }

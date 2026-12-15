@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 /// Longest reason for a kick or ban, in characters (as the 1.0.0 prompt).
+pub const NOTE_MAX: usize = POKE_TEXT_MAX;
 pub const REASON_MAX: usize = 200;
 /// Longest time-out in minutes: a week. Zero lifts one.
 pub const TIMEOUT_MAX: u32 = 10_080;
@@ -155,7 +156,11 @@ impl Standing {
     pub(crate) fn read(hello: &Value, me: u64) -> Self {
         let strings = |v: &Value| -> Vec<String> {
             v.as_array()
-                .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|s| s.as_str().map(String::from))
+                        .collect()
+                })
                 .unwrap_or_default()
         };
         let mine = &hello["me"];
@@ -183,9 +188,7 @@ impl Standing {
     /// The position of someone's highest role; 0 is everyone's.
     fn position(&self, roles: &[String], admin: bool) -> i64 {
         (self.positions.iter())
-            .filter(|(id, _)| {
-                id != "everyone" && (roles.contains(id) || (admin && id == "admin"))
-            })
+            .filter(|(id, _)| id != "everyone" && (roles.contains(id) || (admin && id == "admin")))
             .map(|(_, position)| *position)
             .max()
             .unwrap_or(0)
@@ -297,7 +300,10 @@ impl Moderation {
             return refuse(self, view, "They are no longer connected.");
         };
         let here = view.voice.channel.clone();
-        let allowed = view.board.standing.allowed(&target, here.as_deref(), now_ms);
+        let allowed = view
+            .board
+            .standing
+            .allowed(&target, here.as_deref(), now_ms);
         let permitted = match &action {
             Action::Poke(_) => allowed.poke,
             Action::ServerMute(_) => allowed.mute,
@@ -366,7 +372,8 @@ impl Moderation {
 
     /// An answer to a moderation request: true if it was one.
     pub(crate) fn reply(&mut self, view: &mut View, reply: &Value) -> bool {
-        let Some(Pending { name, action }) = reply["re"].as_u64().and_then(|id| self.pending.remove(&id))
+        let Some(Pending { name, action }) =
+            reply["re"].as_u64().and_then(|id| self.pending.remove(&id))
         else {
             return false;
         };
@@ -377,7 +384,11 @@ impl Moderation {
             }
         } else {
             let retry = reply["retryAfter"].as_u64();
-            Outcome::Refused(refusal(reply["error"].as_str().unwrap_or(""), retry, &action))
+            Outcome::Refused(refusal(
+                reply["error"].as_str().unwrap_or(""),
+                retry,
+                &action,
+            ))
         };
         self.finish(view, outcome);
         true
@@ -479,16 +490,20 @@ mod tests {
             members: members.into(),
             voice: Voice::default(),
             text: Default::default(),
-            board: Board {
+            board: Box::new(Board {
                 standing,
                 ..Default::default()
-            },
+            }),
         }
     }
 
     #[test]
     fn rank_decides_who_a_moderator_may_act_on() {
-        let s = standing(&["member.kick", "member.mute", "member.move"], &["mod"], false);
+        let s = standing(
+            &["member.kick", "member.mute", "member.move"],
+            &["mod"],
+            false,
+        );
         let peer = member(2, &["mod"], false, None);
         let lower = member(3, &["helper"], false, Some("v1"));
         let plain = member(4, &[], false, None);
@@ -584,7 +599,10 @@ mod tests {
     fn two() -> View {
         let mut v = view(
             standing(&["member.kick", "member.poke"], &["mod"], false),
-            vec![member(1, &["mod"], false, None), member(2, &[], false, None)],
+            vec![
+                member(1, &["mod"], false, None),
+                member(2, &[], false, None),
+            ],
         );
         v.voice.channel = None;
         v
@@ -595,10 +613,15 @@ mod tests {
         let mut m = Moderation::default();
         let mut v = two();
         // Not allowed: no ban key.
-        assert!(m.prepare(&mut v, 2, Action::Ban(String::new()), 0, |_, _| None).is_none());
+        assert!(
+            m.prepare(&mut v, 2, Action::Ban(String::new()), 0, |_, _| None)
+                .is_none()
+        );
         assert_eq!(
             v.board.result.as_ref().map(|r| r.1.clone()),
-            Some(Outcome::Refused("You don't have permission to do that.".into()))
+            Some(Outcome::Refused(
+                "You don't have permission to do that.".into()
+            ))
         );
         // Over-long reason and a gone member are refused before sending.
         let long = Action::Kick("x".repeat(201));
@@ -614,12 +637,23 @@ mod tests {
         m.sent(7, name, action);
         assert!(!m.reply(&mut v, &json!({"re":8,"ok":true})));
         assert!(m.reply(&mut v, &json!({"re":7,"ok":true})));
-        assert_eq!(v.board.result.as_ref().unwrap().1, Outcome::Done("Kicked user2.".into()));
+        assert_eq!(
+            v.board.result.as_ref().unwrap().1,
+            Outcome::Done("Kicked user2.".into())
+        );
         // A refusal carries the server's wait.
-        let (_, name, action) = m.prepare(&mut v, 2, Action::Poke(None), 0, |_, _| None).unwrap();
+        let (_, name, action) = m
+            .prepare(&mut v, 2, Action::Poke(None), 0, |_, _| None)
+            .unwrap();
         m.sent(8, name, action);
-        assert!(m.reply(&mut v, &json!({"re":8,"ok":false,"error":"slow_down","retryAfter":2500})));
-        assert_eq!(v.board.result.as_ref().unwrap().1, Outcome::Refused("Wait 3 s.".into()));
+        assert!(m.reply(
+            &mut v,
+            &json!({"re":8,"ok":false,"error":"slow_down","retryAfter":2500})
+        ));
+        assert_eq!(
+            v.board.result.as_ref().unwrap().1,
+            Outcome::Refused("Wait 3 s.".into())
+        );
         assert_eq!(v.board.result.as_ref().unwrap().0, m.seq);
     }
 
@@ -627,7 +661,15 @@ mod tests {
     fn a_poke_note_is_sealed_only_when_there_is_one() {
         let mut m = Moderation::default();
         let mut v = two();
-        let (record, ..) = m.prepare(&mut v, 2, Action::Poke(Some("  ".into())), 0, |_, _| panic!()).unwrap();
+        let (record, ..) = m
+            .prepare(
+                &mut v,
+                2,
+                Action::Poke(Some("  ".into())),
+                0,
+                |_, _| panic!(),
+            )
+            .unwrap();
         assert_eq!(record, json!({"op":"member.poke","userId":2}));
         let note = Action::Poke(Some("x".repeat(101)));
         assert!(m.prepare(&mut v, 2, note, 0, |_, _| panic!()).is_none());
@@ -639,18 +681,39 @@ mod tests {
     fn incoming_pokes_name_the_sender_and_keep_only_the_latest() {
         let mut m = Moderation::default();
         let mut v = two();
-        m.poked(&mut v, &json!({"event":"poke","from":2,"at":5,"sealed":null}), |_| panic!());
+        m.poked(
+            &mut v,
+            &json!({"event":"poke","from":2,"at":5,"sealed":null}),
+            |_| panic!(),
+        );
         assert_eq!(v.board.pokes[0].text(), "user2 poked you.");
         // A sealed note that cannot be opened is said so, never shown.
-        let sealed = json!({"v":1,"from":2,"to":1,"device":"d","sentAt":1,"wraps":[],"iv":"","ct":""});
-        m.poked(&mut v, &json!({"event":"poke","from":2,"at":6,"sealed":sealed}), |_| None);
+        let sealed =
+            json!({"v":1,"from":2,"to":1,"device":"d","sentAt":1,"wraps":[],"iv":"","ct":""});
+        m.poked(
+            &mut v,
+            &json!({"event":"poke","from":2,"at":6,"sealed":sealed}),
+            |_| None,
+        );
         assert!(v.board.pokes[1].unreadable);
-        m.poked(&mut v, &json!({"event":"poke","from":2,"at":7,"sealed":sealed}), |_| Some("hello".into()));
+        m.poked(
+            &mut v,
+            &json!({"event":"poke","from":2,"at":7,"sealed":sealed}),
+            |_| Some("hello".into()),
+        );
         assert_eq!(v.board.pokes[2].text(), "user2 poked you: hello");
         // Someone not online is still someone; a forged sender is unreadable.
-        m.poked(&mut v, &json!({"event":"poke","from":9,"at":7}), |_| panic!());
+        m.poked(
+            &mut v,
+            &json!({"event":"poke","from":9,"at":7}),
+            |_| panic!(),
+        );
         assert_eq!(v.board.pokes[3].name, "Someone");
-        m.poked(&mut v, &json!({"event":"poke","from":3,"at":7,"sealed":sealed}), |_| panic!());
+        m.poked(
+            &mut v,
+            &json!({"event":"poke","from":3,"at":7,"sealed":sealed}),
+            |_| panic!(),
+        );
         assert!(v.board.pokes[4].unreadable);
         for _ in 0..30 {
             m.poked(&mut v, &json!({"event":"poke","from":2,"at":8}), |_| None);

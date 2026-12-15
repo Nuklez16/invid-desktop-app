@@ -1,5 +1,6 @@
 //! 1.1.0 development shell. Fresh setup must be requested explicitly.
 #![forbid(unsafe_code)]
+mod members;
 mod prompt;
 mod settings;
 mod text;
@@ -44,6 +45,8 @@ struct ServerList {
     /// The open text channel and what the core shows of it.
     text: Option<text::Panel>,
     text_view: invid_core::text::TextView,
+    /// The member chosen in the online list, its actions, and pokes.
+    people: members::State,
 }
 
 enum Line {
@@ -212,7 +215,7 @@ impl ServerList {
             cx.notify();
             return;
         }
-        if self.connected && self.text_key(event, cx) {
+        if self.connected && (self.member_key(event, cx) || self.text_key(event, cx)) {
             return;
         }
         if key.modifiers.control && !event.is_held && self.connected {
@@ -325,6 +328,7 @@ impl ServerList {
         self.lines.clear();
         self.voice = Voice::default();
         self.text = None;
+        self.people.reset();
         self.remote = None;
         self.status = if self.connected {
             "Disconnected"
@@ -377,7 +381,7 @@ impl ServerList {
             Step::Password(name) => AccountRequest::Login(name, p.value, self.remember),
             Step::Code(c) => AccountRequest::Verify(c, p.value, self.remember),
             Step::Logout => AccountRequest::Logout,
-            Step::Message => return,
+            Step::Message | Step::Ask(_) => return,
         };
         self.account_busy = true;
         let job = self.discovery.account(request);
@@ -582,6 +586,7 @@ impl ServerList {
                 let mut members = Default::default();
                 let mut voice = Voice::default();
                 let mut text = invid_core::text::TextView::default();
+                let mut board = Box::<invid_core::moderation::Board>::default();
                 let prompt_password = matches!(
                     update,
                     Some(Update::Ended(
@@ -601,6 +606,7 @@ impl ServerList {
                         members = rows.members;
                         voice = rows.voice;
                         text = rows.text;
+                        board = rows.board;
                         ""
                     }
                     Some(Update::Synchronising) => "Updating channel access…",
@@ -649,6 +655,7 @@ impl ServerList {
                     }
                     view.connected = connected;
                     view.lines = lines(&channels, &members, &voice);
+                    view.people.sync(board);
                     view.status = if !retrying.is_empty() {
                         retrying
                     } else if status.is_empty() {
@@ -656,9 +663,13 @@ impl ServerList {
                     } else {
                         status.into()
                     };
+                    if let Some(result) = view.people.result() {
+                        view.status = format!("{} · {result}", view.status);
+                    }
                     if !connected {
                         view.remote = None;
                         view.text = None;
+                        view.people.reset();
                     }
                     view.text_view = text;
                     view.channels = channels;
@@ -918,6 +929,7 @@ impl Render for ServerList {
                 );
         }
         let text = self.connected.then(|| self.text_panel(cx)).flatten();
+        let people = self.connected.then(|| self.member_panel(cx)).flatten();
         base.child(
             div()
                 .text_sm()
@@ -1093,21 +1105,22 @@ impl Render for ServerList {
             },
         )
         .when_some(text, |view, text| view.child(text))
+        .when_some(people, |view, people| view.child(people))
         .when(!self.members.is_empty(), |view| {
-            view.child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(0xc3c3cb))
-                    .child(format!("Online ({})", self.members.len())),
-            )
+            view.child(div().text_sm().text_color(rgb(0xc3c3cb)).child(format!(
+                "Online ({}) · click, or Page Up/Down then Enter, for actions",
+                self.members.len()
+            )))
             .child(
                 uniform_list(
                     "members",
                     self.members.len(),
-                    cx.processor(|view, range: std::ops::Range<usize>, _, _| {
+                    cx.processor(|view, range: std::ops::Range<usize>, _, cx| {
                         range
                             .map(|index| {
                                 let member = &view.members[index];
+                                let id = member.id;
+                                let chosen = view.people.who == Some(id);
                                 let mut parts = vec![member.username.as_str()];
                                 if member.admin {
                                     parts.push("Admin");
@@ -1124,12 +1137,19 @@ impl Render for ServerList {
                                     parts.push("Deafened");
                                 }
                                 div()
+                                    .id(("member", index))
                                     .h_8()
                                     .px_3()
                                     .flex()
                                     .items_center()
                                     .overflow_hidden()
                                     .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .border_2()
+                                    .border_color(rgb(if chosen { 0xf4f4f5 } else { 0x0b0b0c }))
+                                    .on_click(
+                                        cx.listener(move |view, _, _, cx| view.pick_member(id, cx)),
+                                    )
                                     .child(parts.join(" · "))
                             })
                             .collect()
@@ -1341,6 +1361,7 @@ fn main() -> ExitCode {
                         profile: profile_for_view,
                         text: None,
                         text_view: Default::default(),
+                        people: Default::default(),
                     }
                 })
             },

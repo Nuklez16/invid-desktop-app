@@ -239,7 +239,7 @@ pub struct View {
     /// The text channel open on this device.
     pub text: crate::text::TextView,
     /// Moderation: what this member may do to others, results and pokes.
-    pub board: crate::moderation::Board,
+    pub board: Box<crate::moderation::Board>,
 }
 
 pub(crate) fn members(value: &serde_json::Value) -> Result<std::sync::Arc<Vec<Member>>, Error> {

@@ -993,16 +993,25 @@ pub(crate) mod tests {
             open_poke(&sealed, &bob, 2, Some(&alice_bundle)),
             Ok("hello".into())
         );
-        assert_eq!(open_poke(&sealed, &carol, 3, Some(&alice_bundle)), Err(Invalid));
+        assert_eq!(
+            open_poke(&sealed, &carol, 3, Some(&alice_bundle)),
+            Err(Invalid)
+        );
         // Unknown sender, someone else's bundle, or an altered outside.
         assert_eq!(open_poke(&sealed, &bob, 2, None), Err(Invalid));
-        assert_eq!(open_poke(&sealed, &bob, 2, Some(&carol_bundle)), Err(Invalid));
+        assert_eq!(
+            open_poke(&sealed, &bob, 2, Some(&carol_bundle)),
+            Err(Invalid)
+        );
         let mut late = sealed.clone();
         late.sent_at = 6;
         assert_eq!(open_poke(&late, &bob, 2, Some(&alice_bundle)), Err(Invalid));
         let mut forged = sealed.clone();
         forged.from = 3;
-        assert_eq!(open_poke(&forged, &bob, 2, Some(&alice_bundle)), Err(Invalid));
+        assert_eq!(
+            open_poke(&forged, &bob, 2, Some(&alice_bundle)),
+            Err(Invalid)
+        );
         assert!(seal_poke(&alice, 1, 2, &[&bob_bundle], "  ", 5).is_err());
         assert!(seal_poke(&alice, 1, 2, &[&bob_bundle], &"x".repeat(101), 5).is_err());
         assert!(seal_poke(&alice, 1, 2, &[&carol_bundle], "hi", 5).is_err());
