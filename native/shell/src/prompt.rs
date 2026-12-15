@@ -2,7 +2,7 @@
 //! surrounding text supplied to the compositor.
 use super::ServerList;
 use gpui::{Bounds, Context, EntityInputHandler, Pixels, Point, UTF16Selection, Window};
-use invid_core::account::Challenge;
+use invid_core::{AddError, account::Challenge};
 use std::ops::Range;
 use zeroize::Zeroizing;
 
@@ -21,11 +21,16 @@ pub enum Step {
     Remove(usize),
     /// A message for the open text channel: shown as typed.
     Message,
+    /// A new saved server: its address, then an optional display name.
+    Address,
+    Name(String),
 }
 
 pub struct Prompt {
     pub step: Step,
     pub value: Zeroizing<String>,
+    /// Why the last entry was refused, shown beside the field.
+    pub error: Option<&'static str>,
     selected: Range<usize>,
     marked: Option<Range<usize>>,
 }
@@ -45,6 +50,7 @@ impl Prompt {
         Self {
             step,
             value: Default::default(),
+            error: None,
             selected: 0..0,
             marked: None,
         }
@@ -65,6 +71,8 @@ impl Prompt {
             Step::Trust { .. } => "Check this server’s identity".into(),
             Step::Remove(_) => "Remove this saved server?".into(),
             Step::Message => "Message".into(),
+            Step::Address => "Server address · example.com, example.com:9000 or [::1]:9987".into(),
+            Step::Name(_) => "Display name · optional, Enter to skip".into(),
         }
     }
     /// A question answered with Enter or Escape: nothing is typed.
@@ -76,7 +84,10 @@ impl Prompt {
     }
     /// Typed text that is no secret, shown and given to the compositor as is.
     fn plain(&self) -> bool {
-        matches!(self.step, Step::Username | Step::Message)
+        matches!(
+            self.step,
+            Step::Username | Step::Message | Step::Address | Step::Name(_)
+        )
     }
     pub fn display(&self) -> String {
         if self.plain() {
@@ -159,6 +170,73 @@ impl ServerList {
             Some(p) => Some(p),
             None => self.text.as_mut().map(|t| &mut t.draft),
         }
+    }
+}
+
+/// What a person is told when an address cannot be saved.
+fn refusal(error: AddError) -> &'static str {
+    match error {
+        AddError::Invalid => "Not a valid address or name · try example.com:9987",
+        AddError::Duplicate => "That server is already saved",
+        AddError::Full => "The list is full · remove a server first",
+        AddError::Busy => "Disconnect before adding a server",
+        AddError::Storage => "Cannot save to the protected profile",
+    }
+}
+
+impl ServerList {
+    /// Enter on the address or name field. The address is checked before the
+    /// name is asked for, so a typo is corrected where it was made.
+    pub fn add_step(&mut self, p: Prompt, cx: &mut Context<Self>) {
+        let address = match p.step {
+            Step::Address => {
+                let text = p.value.trim().to_owned();
+                if invid_core::parse_address(&text).is_none() {
+                    let mut again = Prompt::new(Step::Address);
+                    again.edit(None, &text, false, None);
+                    again.error = Some(refusal(AddError::Invalid));
+                    self.prompt = Some(again);
+                } else {
+                    self.prompt = Some(Prompt::new(Step::Name(text)));
+                }
+                cx.notify();
+                return;
+            }
+            Step::Name(address) => address,
+            _ => return,
+        };
+        let name = p.value.trim().to_owned();
+        let job = self.discovery.add(&address, &name);
+        self.status = "Saving…".into();
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(index) => {
+                        view.names = view.discovery.names();
+                        view.generation += 1;
+                        view.channels = Default::default();
+                        view.members = Default::default();
+                        view.selected = Some(index);
+                        view.scroll
+                            .scroll_to_item(index, gpui::ScrollStrategy::Nearest);
+                        view.status =
+                            "Added · press Enter to connect and check its identity".into();
+                    }
+                    Err(error) => {
+                        // Back to the field, with what was typed.
+                        let mut again = Prompt::new(Step::Address);
+                        again.edit(None, &address, false, None);
+                        again.error = Some(refusal(error));
+                        view.prompt = Some(again);
+                        view.status.clear();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 }
 
@@ -267,6 +345,16 @@ impl EntityInputHandler for ServerList {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn address_and_name_are_shown_as_typed_and_accept_an_empty_name() {
+        let mut input = Prompt::new(Step::Address);
+        input.edit(None, "[::1]:9987", false, None);
+        assert_eq!(input.display(), "[::1]:9987");
+        assert!(!input.confirms());
+        let name = Prompt::new(Step::Name("h".into()));
+        assert_eq!(name.display(), "");
+        assert!(name.error.is_none());
+    }
     #[test]
     fn secrets_mask_composition_and_reject_split_surrogates() {
         let mut input = Prompt::new(Step::Server(1));

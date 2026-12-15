@@ -224,9 +224,40 @@ impl Discovery {
             profile
                 .replace_servers(next)
                 .map_err(|_| Failure::Storage)?;
+            // Now it has an identity the account can hold: upload it. Failing
+            // or being signed out changes nothing here; the next round retries.
+            // A list reshuffled by the account would move the entry.
+            let _ = profile.sync_servers(&crate::account::Site).await;
+            if profile
+                .servers()
+                .bookmarks()
+                .get(index)
+                .and_then(|b| b.server_id.as_deref())
+                != Some(seen.id.as_str())
+            {
+                return Err(Failure::InvalidBookmark);
+            }
             Ok(seen.status)
         });
         async move { job.await.map_err(|_| Failure::Transport)? }
+    }
+
+    /// Save a server a person typed in, then report its position. Connecting
+    /// to it asks them to confirm its certificate before anything is trusted.
+    pub fn add(
+        &self,
+        address: &str,
+        name: &str,
+    ) -> impl Future<Output = Result<usize, crate::AddError>> + use<> {
+        use crate::AddError;
+        let profile = self.profile.clone();
+        let slot = self.slot.clone();
+        let (address, name) = (address.to_owned(), name.to_owned());
+        let job = self.runtime.spawn(async move {
+            let _guard = slot.try_lock_owned().map_err(|_| AddError::Busy)?;
+            profile.add_server(&address, &name)
+        });
+        async move { job.await.map_err(|_| AddError::Busy)? }
     }
 
     /// Remove a saved server. Disconnect first: an open session keeps its

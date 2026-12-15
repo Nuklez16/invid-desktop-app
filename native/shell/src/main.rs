@@ -250,6 +250,11 @@ impl ServerList {
                     self.sync_servers(Some(self.sync != Some(true)), cx);
                     return;
                 }
+                "n" => {
+                    self.prompt = Some(Prompt::new(Step::Address));
+                    cx.notify();
+                    return;
+                }
                 _ => {}
             }
         }
@@ -337,7 +342,9 @@ impl ServerList {
             discovery::AccountRequest,
         };
         let Some(p) = self.prompt.take() else { return };
-        if p.composing() || (p.value.is_empty() && !p.confirms()) {
+        if p.composing()
+            || (p.value.is_empty() && !p.confirms() && !matches!(p.step, Step::Name(_)))
+        {
             self.prompt = Some(p);
             return;
         }
@@ -361,6 +368,10 @@ impl ServerList {
             }
             Step::Remove(index) => {
                 self.remove(index, cx);
+                return;
+            }
+            Step::Address | Step::Name(_) => {
+                self.add_step(p, cx);
                 return;
             }
             Step::Password(name) => AccountRequest::Login(name, p.value, self.remember),
@@ -773,6 +784,12 @@ impl Render for ServerList {
             let handle = cx.entity();
             let focus = self.focus.clone();
             let mut form = base.child(p.label());
+            if let Step::Name(address) = &p.step {
+                form = form.child(address.clone());
+            }
+            if let Some(error) = p.error {
+                form = form.child(div().text_color(rgb(0xff8a8a)).child(error));
+            }
             if let Step::Server(i) = p.step {
                 form = form
                     .child(self.discovery.address(i).unwrap_or_default())
@@ -918,7 +935,7 @@ impl Render for ServerList {
         })
         .when(self.names.is_empty(), |view| {
             view.child(if self.unconfigured {
-                "Welcome to Invid"
+                "Welcome to Invid · add a server to get started"
             } else {
                 "No saved servers"
             })
@@ -1172,6 +1189,16 @@ impl Render for ServerList {
                                 cx.notify();
                             }))
                             .child("Sign in · Ctrl+L"),
+                    )
+                    .child(
+                        div()
+                            .id("add-server")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.prompt = Some(Prompt::new(Step::Address));
+                                cx.notify();
+                            }))
+                            .child("Add server · Ctrl+N"),
                     )
                     .child(
                         div()
