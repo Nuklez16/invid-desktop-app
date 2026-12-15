@@ -16,6 +16,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 invid-engine = { path = "../../src-tauri/engine" }
 invid-devices = { path = "../../src-tauri/engine/devices" }
+invid-capture = { path = "../capture" }
 dirs = "6"
 tempfile = "3"
 serde = { version = "1", features = ["derive"] }
@@ -25,3 +26,13 @@ x25519-dalek = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["process", "net", "fs"] }
+# Cisco's OpenH264 for share video, unpacked (src/video_codec.rs).
+bzip2 = "0.6"
+[features]
+# A test pattern among the share sources (examples/share_probe.rs). Never
+# enabled by the app.
+test-source = ["invid-capture/test-source"]
+
+[[example]]
+name = "share_probe"
+required-features = ["test-source"]

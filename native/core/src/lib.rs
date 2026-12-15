@@ -11,8 +11,10 @@ pub mod moderation;
 mod pins;
 pub mod reconnect;
 pub mod session;
+pub mod share;
 pub mod sidebar;
 pub mod text;
+mod video_codec;
 pub mod voice;
 #[path = "../../../src-tauri/src/voice_tls.rs"]
 mod voice_tls;

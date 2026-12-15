@@ -32,6 +32,13 @@ mod portal;
 #[path = "session_linux.rs"]
 mod session;
 
+// What portal.rs needs from the app around it. The native app
+// (native/core/src/capture.rs) shares portal.rs and gives its own.
+#[cfg(target_os = "linux")]
+use crate::portal::register_app;
+#[cfg(target_os = "linux")]
+use tauri::async_runtime::spawn;
+
 use tauri::WebviewWindow;
 
 #[cfg(any(windows, target_os = "linux"))]

@@ -6,6 +6,7 @@ use crate::{
     audio_profile::Profile,
     pins::Verdict,
     session::{Connected, Error, Update, View, apply_event, members},
+    share::{Area, Choice, Event as ShareEvent, Permit, ShareView, Sharing},
     sidebar::{Row, snapshot},
 };
 use invid_engine::session::{Input, Queues, attach};
@@ -38,6 +39,19 @@ pub enum Command {
         user: u64,
         action: crate::moderation::Action,
     },
+    /// List the screens, windows and apps that can be shared.
+    ShareSources,
+    /// Share a screen or window into the voice channel, replacing a share
+    /// already running. Refused here when the grant does not allow it.
+    StartShare(Choice),
+    /// Stop this device's share, or the start in progress.
+    StopShare,
+    /// Show someone's share (this person's own for a preview), or nothing.
+    /// `area` is where, when the window's layout changed.
+    Watch {
+        user: Option<u64>,
+        area: Option<Area>,
+    },
 }
 
 #[derive(Clone, Default, Debug, PartialEq)]
@@ -60,6 +74,9 @@ pub struct Voice {
     /// The chosen voice profile. It lowers the bitrate the channel grants
     /// and sets the playout delay; it never raises either beyond the grant.
     pub profile: Profile,
+    /// Screen sharing: whether this device may share and why not, its own
+    /// share, and whose shares arrive.
+    pub share: Box<ShareView>,
 }
 
 /// How long a roster may wait for the device list that names its members.
@@ -87,10 +104,18 @@ struct Session<'a> {
     /// Encrypted text, when this device has a registered identity.
     text: Option<crate::text::Text>,
     moderation: crate::moderation::Moderation,
+    sharing: Sharing,
+    /// The generation of the last roster handed to the engine.
+    generation: Option<String>,
+    /// The screenshare permission of the last grant for it.
+    grant: Option<bool>,
+    /// Where shares are shown, as the window last said.
+    area: Option<Area>,
 }
 
 impl Session<'_> {
-    fn publish(&self) -> Result<(), Error> {
+    fn publish(&mut self) -> Result<(), Error> {
+        self.refresh_share();
         let update = if self.settling.is_some() {
             Update::Synchronising
         } else {
@@ -153,7 +178,131 @@ impl Session<'_> {
         if notice.is_some() {
             voice.notice = notice;
         }
+        self.leave_group();
         self.engine(json!({"op":"local.leave"}))
+    }
+
+    /// The group is gone: its grant, its shares and this device's own.
+    fn leave_group(&mut self) {
+        self.generation = None;
+        self.grant = None;
+        self.end_shares();
+    }
+
+    /// Another channel: this device's share belongs to the one it started
+    /// in, and the shares there are not this channel's. The new channel's
+    /// roster and grant may already have arrived, so they stay.
+    fn end_shares(&mut self) {
+        let share = &mut self.view.voice.share;
+        if self.sharing.sharing() {
+            self.sharing.stop(share);
+        }
+        share.sharers.clear();
+    }
+
+    /// Whether this device may share now, from the grant and the channel.
+    fn permit(&self) -> Permit {
+        let voice = &self.view.voice;
+        let channel = voice.channel.as_deref().and_then(|id| {
+            (self.hello["channels"].as_array()?.iter())
+                .find(|ch| ch["id"] == id)
+                .and_then(|ch| ch["screenshare"].as_bool())
+        });
+        Permit {
+            in_channel: voice.channel.is_some(),
+            secured: voice.secured,
+            grant: self.grant,
+            channel,
+        }
+    }
+
+    /// Says why sharing is refused, and stops a share that may not go on.
+    fn refresh_share(&mut self) {
+        let refusal = crate::share::refusal(self.permit());
+        let share = &mut self.view.voice.share;
+        share.refusal = refusal.map(|(reason, _)| reason.to_owned());
+        if let Some((reason, true)) = refusal
+            && self.sharing.sharing()
+        {
+            self.sharing.stop(share);
+            if self.view.voice.channel.is_some() {
+                share.notice = Some(reason.to_owned());
+            }
+        }
+    }
+
+    /// Asks the engine to show or stop showing `user`'s share. This
+    /// person's own share is the engine's preview.
+    fn surface(&self, user: u64, shown: bool) -> Result<(), Error> {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            let area = self.area.unwrap_or(Area {
+                width: 1280,
+                height: 720,
+                ..Default::default()
+            });
+            // Only Windows takes a parent window. Elsewhere the presenter
+            // learns whose share a tile shows from it.
+            let parent = if cfg!(windows) {
+                area.parent
+            } else {
+                user as isize
+            };
+            let surface = shown.then_some(invid_engine::video::Surface {
+                parent,
+                x: area.x,
+                y: area.y,
+                width: area.width.max(1),
+                height: area.height.max(1),
+            });
+            let user = if user == self.me { 0 } else { user };
+            self.local
+                .try_send(Input::Surface(user, surface))
+                .map_err(|_| Error::Transport)
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = (user, shown);
+            Ok(())
+        }
+    }
+
+    /// Shows the share being watched, once the codec is ready.
+    fn show(&mut self) -> Result<(), Error> {
+        let Some(user) = self.view.voice.share.watching else {
+            return Ok(());
+        };
+        if self.view.voice.channel.is_none() {
+            return Ok(());
+        }
+        if self.sharing.codec() {
+            self.surface(user, true)
+        } else {
+            self.view.voice.share.notice = Some("Getting the video codec…".into());
+            Ok(())
+        }
+    }
+
+    fn share_event(&mut self, event: ShareEvent) -> Result<(), Error> {
+        let share = &mut self.view.voice.share;
+        match event {
+            ShareEvent::Listed(found) => self.sharing.listed(share, found),
+            ShareEvent::Started(serial, result) => self.sharing.started(share, serial, result),
+            ShareEvent::Ended(serial, reason) => self.sharing.ended(share, serial, reason),
+            ShareEvent::Codec(serial, result) => {
+                if !self.sharing.current_watch(serial) {
+                    return Ok(());
+                }
+                match result {
+                    Ok(()) => {
+                        share.notice = None;
+                        self.show()?;
+                    }
+                    Err(error) => share.notice = Some(error),
+                }
+            }
+        }
+        self.publish()
     }
 
     fn command(&mut self, command: Command) -> Result<(), Error> {
@@ -221,6 +370,42 @@ impl Session<'_> {
                 return Ok(());
             }
             Command::Moderate { user, action } => return self.moderate(user, action),
+            Command::ShareSources => {
+                self.sharing.list();
+                return Ok(());
+            }
+            Command::StartShare(choice) => {
+                let refusal = crate::share::refusal(self.permit());
+                match (refusal, self.view.voice.channel.clone()) {
+                    (None, Some(channel)) => {
+                        self.sharing
+                            .start(&mut self.view.voice.share, choice, channel)
+                    }
+                    (refusal, _) => {
+                        self.view.voice.share.notice = Some(
+                            refusal
+                                .map_or("Join a voice channel to share your screen.", |r| r.0)
+                                .into(),
+                        )
+                    }
+                }
+            }
+            Command::StopShare => {
+                self.sharing.stop(&mut self.view.voice.share);
+                self.view.voice.share.notice = None;
+            }
+            Command::Watch { user, area } => {
+                let share = &mut self.view.voice.share;
+                let previous = share.watching.filter(|old| Some(*old) != user);
+                share.watching = user;
+                if area.is_some() {
+                    self.area = area;
+                }
+                if let Some(old) = previous {
+                    self.surface(old, false)?;
+                }
+                self.show()?;
+            }
             Command::Profile(profile) => {
                 if self.view.voice.profile == profile {
                     return Ok(());
@@ -299,6 +484,7 @@ impl Session<'_> {
         let _ = id;
         self.view.voice.joining = false;
         if reply["ok"] == true {
+            self.end_shares();
             self.view.voice.channel = Some(channel);
             self.view.voice.secured = false;
             return self.publish();
@@ -361,10 +547,13 @@ impl Session<'_> {
             return Ok(());
         };
         match pins.approves(&event["roster"]) {
-            Verdict::Approved => self.engine(json!({"op":"local.roster","server":self.server,
+            Verdict::Approved => {
+                self.generation = event["generation"].as_str().map(str::to_owned);
+                self.engine(json!({"op":"local.roster","server":self.server,
                 "channelId":event["channelId"],"generation":event["generation"],
                 "roster":event["roster"],"device":device.bundle.device_id,
-                "credential":device.credential})),
+                "credential":device.credential}))
+            }
             Verdict::Waiting if Instant::now() < until => {
                 self.roster = Some((event, until));
                 Ok(())
@@ -444,6 +633,7 @@ impl Session<'_> {
             }
             "moved" => match event["channelId"].as_str() {
                 Some(channel) => {
+                    self.end_shares();
                     self.asked = None;
                     self.view.voice.joining = false;
                     self.view.voice.channel = Some(channel.to_owned());
@@ -485,6 +675,37 @@ impl Session<'_> {
                     voice.speaking.retain(|id| *id != user);
                     if speaking {
                         voice.speaking.push(user);
+                    }
+                }
+            }
+            "voice.grant" => {
+                let room = event["room"].as_str();
+                if event["epoch"] == 1 {
+                    // A held generation's grant is the engine's business.
+                    if room.is_some() && room == self.generation.as_deref() {
+                        self.grant = Some(event["screenshare"] == true);
+                    }
+                } else if (event["expired"].as_str())
+                    .is_none_or(|expired| Some(expired) == self.generation.as_deref())
+                {
+                    self.grant = None;
+                }
+            }
+            "native.share" => {
+                if !here(&self.view.voice) {
+                    return Ok(());
+                }
+                let Some(user) = event["user"].as_u64() else {
+                    return Ok(());
+                };
+                let share = &mut self.view.voice.share;
+                share.sharers.retain(|id| *id != user);
+                if event["active"] == true {
+                    share.sharers.push(user);
+                    // The engine opens a viewer only when asked, and a new
+                    // group starts without one.
+                    if share.watching == Some(user) {
+                        self.show()?;
                     }
                 }
             }
@@ -559,7 +780,9 @@ impl Connected {
         let (control, control_rx) = mpsc::channel(256);
         let (text_tx, text_rx) = mpsc::channel(256);
         let (local, local_rx) = mpsc::channel(1024);
-        let (_capture, capture_rx) = mpsc::channel(8);
+        let (capture, capture_rx) = mpsc::channel(8);
+        let (share_events, mut shares) = mpsc::channel(16);
+        let codec = crate::video_codec::folder(self.profile.as_deref().map(|p| p.root.as_path()));
         let (events, mut records) = mpsc::channel::<String>(1024);
         let (text, mut text_view) = match (self.device.as_ref(), self.pins.as_ref()) {
             (Some(device), Some(pins)) => {
@@ -607,6 +830,10 @@ impl Connected {
             settling: None,
             text,
             moderation: Default::default(),
+            sharing: Sharing::new(share_events, capture, codec),
+            generation: None,
+            grant: None,
+            area: None,
         };
         if let Some(text) = session.text.as_mut() {
             text.hello(session.hello);
@@ -682,6 +909,7 @@ impl Connected {
                         }
                         session.publish()?;
                     }
+                    Some(event) = shares.recv() => session.share_event(event)?,
                     command = commands.recv() => match command {
                         Some(command) => session.command(command)?,
                         None => break Ok(()),

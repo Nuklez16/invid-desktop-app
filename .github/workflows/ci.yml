@@ -143,7 +143,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y libpulse-dev libopus-dev gnome-keyring dbus-x11 libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libfontconfig1-dev libfreetype-dev
+      - run: sudo apt-get update && sudo apt-get install -y libpulse-dev libopus-dev gnome-keyring dbus-x11 libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libfontconfig1-dev libfreetype-dev libpipewire-0.3-dev libclang-dev
       # Format workspace members, leaving the external legacy engine under its own checks.
       - run: cargo fmt --check
       - run: bash ../scripts/check-native-runtime.sh

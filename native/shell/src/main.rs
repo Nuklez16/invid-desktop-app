@@ -3,6 +3,7 @@
 mod members;
 mod prompt;
 mod settings;
+mod stage;
 mod text;
 use gpui::{App, Context, Window, WindowOptions, div, prelude::*, rgb, uniform_list};
 use invid_core::{
@@ -47,6 +48,8 @@ struct ServerList {
     text_view: invid_core::text::TextView,
     /// The member chosen in the online list, its actions, and pokes.
     people: members::State,
+    /// Screen sharing: the picker and the share shown.
+    stage: stage::Stage,
 }
 
 enum Line {
@@ -751,7 +754,7 @@ impl ServerList {
 }
 
 impl Render for ServerList {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let base = div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
@@ -930,6 +933,8 @@ impl Render for ServerList {
         }
         let text = self.connected.then(|| self.text_panel(cx)).flatten();
         let people = self.connected.then(|| self.member_panel(cx)).flatten();
+        let share = self.connected.then(|| self.share_bar(cx));
+        let stage = self.stage_view(window, cx);
         base.child(
             div()
                 .text_sm()
@@ -1102,8 +1107,10 @@ impl Render for ServerList {
                                 .child("Leave voice · Ctrl+H"),
                         ),
                 )
+                .when_some(share, |view, share| view.child(share))
             },
         )
+        .when_some(stage, |view, stage| view.child(stage))
         .when_some(text, |view, text| view.child(text))
         .when_some(people, |view, people| view.child(people))
         .when(!self.members.is_empty(), |view| {
@@ -1362,6 +1369,7 @@ fn main() -> ExitCode {
                         text: None,
                         text_view: Default::default(),
                         people: Default::default(),
+                        stage: Default::default(),
                     }
                 })
             },

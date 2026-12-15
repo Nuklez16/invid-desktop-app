@@ -49,7 +49,7 @@ impl Video {
     /// person closed the picker.
     pub async fn start(bounds: (u32, u32), fps: u32, feed: Feed) -> Result<Option<(Self, (u32, u32), Kind)>, String> {
         let failed = |error: ashpd::Error| format!("Your desktop couldn't share the screen ({error}).");
-        crate::portal::register_app().await;
+        super::register_app().await;
         let proxy = Screencast::new().await.map_err(|_| "Your desktop doesn't offer screen sharing to apps (no ScreenCast portal).".to_string())?;
         let session = proxy.create_session(Default::default()).await.map_err(failed)?;
         let cursor = proxy.available_cursor_modes().await.unwrap_or(CursorMode::HIDDEN);
@@ -105,7 +105,7 @@ impl Video {
         }
         // Ending the portal's session takes down the desktop's sharing indicator.
         if let Some((_proxy, session)) = self.portal.take() {
-            tauri::async_runtime::spawn(async move {
+            super::spawn(async move {
                 let _ = session.close().await;
             });
         }

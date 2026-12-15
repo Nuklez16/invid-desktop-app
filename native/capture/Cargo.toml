@@ -1,0 +1,52 @@
+[package]
+name = "invid-capture"
+edition.workspace = true
+publish.workspace = true
+
+# What a screen share captures, apart from invid-core so that it keeps
+# forbidding unsafe code: this crate shares the WebView app's capture code
+# (src-tauri/src/capture), which calls PipeWire, PulseAudio and Windows.
+
+[dependencies]
+invid-engine = { path = "../../src-tauri/engine" }
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+# Scaling and BGRA to I420 (convert.rs).
+fast_image_resize = "6"
+yuv = "0.8"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The ScreenCast portal's picture through PipeWire's C API (portal.rs; the
+# Rust wrapper doesn't build on Ubuntu 22.04's PipeWire), an app's sound
+# through PulseAudio (app_audio.rs).
+# async-io, as GPUI uses it: one build of ashpd takes one runtime.
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "screencast"] }
+pipewire-sys = "0.10"
+libspa-sys = "0.10"
+libpulse-binding = "2.28"
+
+[target.'cfg(windows)'.dependencies]
+# Windows Graphics Capture for the picture (video.rs), WASAPI process
+# loopback for the sound (audio.rs), GDI and JPEG for the picker's
+# thumbnails (sources.rs).
+jpeg-encoder = "0.7"
+wasapi = "0.28"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-capture = "2"
+
+[features]
+# A test pattern among the sources (invid-core's share_probe). Never
+# enabled by the app.
+test-source = []
