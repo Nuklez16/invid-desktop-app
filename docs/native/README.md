@@ -297,3 +297,9 @@ Under Xvfb the AT-SPI cache originally showed two anonymous setup buttons. After
 ### Linux ScreenCast portal
 
 Build `cargo build --locked -p invid-capture --example portal_probe` in `native/` with the usual linker flags. As an unprivileged user with render-node access, run `scripts/smoke-linux-share.sh "$PWD/native/target/debug/examples/portal_probe"` from the repository root. This uses the harness's private Sway display, session bus, ScreenCast portal and PipeWire server. It requires swaybg and swaymsg. The probe checks the I420 header, frame size and luma as the compositor changes from white to black. The GLES2 run passed at 640×360 on Linux. The portal selected only HEADLESS-1 automatically. Interactive consent, the live stage and Windows capture still require desktop checks.
+
+### Returning device after a Linux server upgrade
+
+With the sibling 1.0.0 server and its relay built, set `INVID_NATIVE_CANDIDATE` to the absolute path of the extracted Linux `invid-voice` executable. Run `bash scripts/test-voice-preview.sh --grep 'returning device decrypts'`. Leave `INVID_LEGACY_PACKAGE` unset for this path. The latter variable selects the separate 0.5.4 to 1.0.0 bridge test.
+
+On 15 December 2026 two browser profiles with the protected native engine exchanged encrypted text and an image. The fixture restarted the same data directory with the Debian 12 build of 1.1.0-dev. A returning 1.0.0 client decrypted both items. The certificate, server ID and both device bundles remained identical. This caught a missing empty list in the staged protocol 2 greeting. The native session probe requires the authorized channel snapshot after device proof when the greeting contains an empty list. All five protected native integration tests passed again with the updated server.

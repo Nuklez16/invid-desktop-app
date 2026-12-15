@@ -127,7 +127,7 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 - [~] Windows NSIS installer compiled with the cross-built GPUI executable. Disposable signature tests passed. Real Windows installation and recovery pending.
 - [ ] Build and sign the desktop Linux and Windows release installers with the existing keys.
 - [~] Server development packages built for Linux with the Debian 12 sysroot and Windows zip and Setup.exe. Verify final packages after version approval.
-- [ ] Upgrade tests from 1.0.0 on each platform, with preferences and data intact.
+- [ ] Upgrade tests from 1.0.0 on each platform, with preferences and data intact. The Linux server package preserved the certificate, server ID, both device bundles and access to encrypted text and an image. Installed desktop and Windows checks remain.
 - [ ] CI green (GitHub Actions is blocked by billing; run the checks locally meanwhile).
 - [ ] Upload to R2, sign and publish `stable-v1.json` at 1.1.0 (not `latest.json`).
 - [ ] One `develop → master` PR per repository, approved before merge.

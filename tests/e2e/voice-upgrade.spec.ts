@@ -1,16 +1,18 @@
 // Linux package compatibility. The service installer and signed rollback
 // are exercised independently by the server repository's systemd rehearsal.
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, test } from "@playwright/test";
 import { connect, voiceServer, voiceTestOptions } from "./voiceServer";
 
 const legacyPackage = process.env.INVID_LEGACY_PACKAGE;
-test.skip(!legacyPackage, "Set INVID_LEGACY_PACKAGE and INVID_VOICE_SERVER_DIR to extracted Debian packages");
+const nativeCandidate = process.env.INVID_NATIVE_CANDIDATE;
+test.skip(!legacyPackage && !nativeCandidate, "Set a legacy package or a native candidate binary");
 test.use(voiceTestOptions);
-const server = voiceServer({ legacyPackage });
+const server = voiceServer({ legacyPackage, nativeCandidate });
 
 function identity() {
   const db = new DatabaseSync(join(server.dataDir, "voice.db"), { readOnly: true });
@@ -31,7 +33,11 @@ test("a returning device decrypts its previous message and picture after the ser
     expect(response.ok()).toBe(true);
     return (await response.json()).version;
   }
-  expect(await version()).toBe("0.5.4");
+  const target = nativeCandidate
+    ? execFileSync(resolve(nativeCandidate), ["--version"], { encoding: "utf8" }).trim()
+    : "1.0.0";
+  if (nativeCandidate) expect(target).toMatch(/^1\.1\.0(?:-dev)?$/);
+  expect(await version()).toBe(nativeCandidate ? "1.0.0" : "0.5.4");
   const recipient = { id: 2, username: "ben" };
   const ana = await server.openApp(browser, { id: 1, username: "ana" });
   const ben = await server.openApp(browser, recipient);
@@ -63,7 +69,7 @@ test("a returning device decrypts its previous message and picture after the ser
   await ana.close();
   await ben.close();
   await server.restartOnCandidate();
-  expect(await version()).toBe("1.0.0");
+  expect(await version()).toBe(target);
   expect(identity()).toBe(original);
   const returned = await server.openApp(browser, recipient);
   await connect(returned, server.address);

@@ -93,7 +93,11 @@ async fn run(mut fixture: Fixture) -> Result<(), Error> {
                     ("permissions", "permissions", "channelPermissions"),
                 ] {
                     let mut present = false;
-                    if let Some(value) = peer.hello.get(key) {
+                    // The staged greeting has an empty channel list for 1.0 clients.
+                    // Require the full post-proof event in that case.
+                    if let Some(value) = peer.hello.get(key)
+                        && !(key == "channels" && value.as_array().is_some_and(Vec::is_empty))
+                    {
                         assert_eq!(value, &expected[key], "hello {key}");
                         present = true;
                     }
