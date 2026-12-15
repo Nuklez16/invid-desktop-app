@@ -172,8 +172,7 @@ impl Session<'_> {
             && !voice.server_muted;
         let mut config = json!({"op":"local.config","channelId":channel,
             "muted":voice.muted,"deafened":voice.deafened,"mayTalk":may_talk,
-            "held":self.hold == Some(true),"pushMuted":voice.audio.activation == crate::audio_profile::Activation::Ptt && self.hold.is_none(),"autoSensitivity":false,
-            "quietShares":[],"quietAll":false,"profile":voice.profile});
+            "held":self.hold == Some(true),"pushMuted":voice.audio.activation == crate::audio_profile::Activation::Ptt && self.hold.is_none(),"profile":voice.profile});
         if let (Some(base), Some(audio)) = (
             config.as_object_mut(),
             voice

@@ -20,9 +20,13 @@ pub enum Row {
     Activation,
     Shortcut,
     Release,
+    AutoSensitivity,
+    Sensitivity,
+    QuietAll,
+    Quiet(u64),
 }
 
-const CONTROLS: [Row; 9] = [
+const CONTROLS: [Row; 12] = [
     Row::Input,
     Row::Output,
     Row::Volume,
@@ -32,6 +36,9 @@ const CONTROLS: [Row; 9] = [
     Row::Activation,
     Row::Shortcut,
     Row::Release,
+    Row::AutoSensitivity,
+    Row::Sensitivity,
+    Row::QuietAll,
 ];
 
 fn rows() -> Vec<Row> {
@@ -64,6 +71,7 @@ pub struct Settings {
     pub audio: AudioPrefs,
     /// The endpoints listed when the panel opened.
     pub devices: Vec<AudioDevice>,
+    sharers: Vec<u64>,
     meter: invid_core::audio_profile::Meter,
     test: Option<invid_core::audio_profile::MicTest>,
     failed: bool,
@@ -82,6 +90,7 @@ impl Settings {
             current,
             audio,
             devices,
+            sharers: vec![],
             meter: Default::default(),
             test: None,
             failed: false,
@@ -91,10 +100,15 @@ impl Settings {
         }
     }
 
+    fn rows(&self) -> Vec<Row> {
+        let mut all = rows();
+        all.extend(self.sharers.iter().copied().map(Row::Quiet));
+        all
+    }
     /// Map a key to an action. Held Enter does not re-choose; Left and Right
     /// adjust a control and may repeat.
     pub fn key(&self, key: &str, held: bool) -> Option<Action> {
-        let last = row_count() - 1;
+        let last = row_count() + self.sharers.len() - 1;
         match key {
             "up" => Some(Action::Move(self.row.saturating_sub(1))),
             "down" => Some(Action::Move((self.row + 1).min(last))),
@@ -110,26 +124,41 @@ impl Settings {
 
     /// Enter, Space or a click on a row.
     pub fn activate(&self, index: usize) -> Option<Action> {
-        match rows().get(index)? {
+        match self.rows().get(index)? {
             Row::Profile(p) => Some(Action::Choose(*p)),
-            Row::Input | Row::Output | Row::Activation | Row::Noise | Row::Echo | Row::Gain => {
-                self.adjust(index, 1)
-            }
+            Row::AutoSensitivity
+            | Row::QuietAll
+            | Row::Quiet(_)
+            | Row::Input
+            | Row::Output
+            | Row::Activation
+            | Row::Noise
+            | Row::Echo
+            | Row::Gain => self.adjust(index, 1),
             Row::Shortcut => Some(Action::Record),
-            Row::Volume | Row::Release => None,
+            Row::Sensitivity | Row::Volume | Row::Release => None,
         }
     }
 
     /// Left or Right (`delta` -1 or 1) on a row.
     pub fn adjust(&self, index: usize, delta: i32) -> Option<Action> {
         let mut a = self.audio.clone();
-        match rows().get(index)? {
+        match self.rows().get(index)? {
             Row::Shortcut | Row::Profile(_) => return None,
             Row::Input => a.input_id = cycle_device(&a.input_id, &self.devices, true, delta),
             Row::Output => a.output_id = cycle_device(&a.output_id, &self.devices, false, delta),
             Row::Volume => {
                 a.output_volume =
                     ((a.output_volume * 20.0).round() / 20.0 + 0.05 * delta as f32).clamp(0.0, 1.0)
+            }
+            Row::AutoSensitivity => a.auto_sensitivity = !a.auto_sensitivity,
+            Row::Sensitivity if a.auto_sensitivity => return None,
+            Row::Sensitivity => a.sensitivity += delta.signum() as i16,
+            Row::QuietAll => a.quiet.all = !a.quiet.all,
+            Row::Quiet(id) => {
+                if !a.quiet.users.remove(id) {
+                    a.quiet.users.insert(*id);
+                }
             }
             Row::Noise => a.noise_suppression = !a.noise_suppression,
             Row::Echo => a.echo_cancellation = !a.echo_cancellation,
@@ -183,6 +212,11 @@ pub fn control_label(row: Row, a: &AudioPrefs, devices: &[AudioDevice]) -> Strin
         Row::Input => format!("Microphone: {}", device_name(&a.input_id, devices, true)),
         Row::Output => format!("Speakers: {}", device_name(&a.output_id, devices, false)),
         Row::Volume => format!("Output volume: {}%", (a.output_volume * 100.0).round()),
+        Row::AutoSensitivity => format!("Automatic sensitivity: {}", on_off(a.auto_sensitivity)),
+        Row::Sensitivity if a.auto_sensitivity => "Voice threshold: automatic".into(),
+        Row::Sensitivity => format!("Voice threshold: {} dB", a.sensitivity),
+        Row::QuietAll => format!("Mute all share audio: {}", on_off(a.quiet.all)),
+        Row::Quiet(id) => format!("Mute share audio: {}", on_off(a.quiet.users.contains(&id))),
         Row::Noise => format!("Noise suppression: {}", on_off(a.noise_suppression)),
         Row::Echo => format!("Echo cancellation: {}", on_off(a.echo_cancellation)),
         Row::Gain => format!("Automatic gain: {}", on_off(a.auto_gain_control)),
@@ -289,6 +323,11 @@ impl ServerList {
                 cx.notify();
             }
         }
+        if s.sharers != self.voice.share.sharers {
+            s.sharers.clone_from(&self.voice.share.sharers);
+            s.row = s.row.min(row_count() + s.sharers.len() - 1);
+            cx.notify();
+        }
         let level = s.meter.percent();
         if s.level != level {
             s.level = level;
@@ -358,7 +397,7 @@ pub(super) fn view(
             .hover(|style| style.bg(rgb(0x44444c)))
     };
     let mut items = Vec::new();
-    for (index, row) in rows().into_iter().enumerate() {
+    for (index, row) in settings.rows().into_iter().enumerate() {
         match row {
             Row::Profile(profile) => items.push(
                 line(index)
@@ -372,6 +411,16 @@ pub(super) fn view(
             ),
             _ => {
                 let next = settings.activate(index);
+                let mut label = control_label(row, &settings.audio, &settings.devices);
+                if let Row::Quiet(id) = row {
+                    let name = owner
+                        .members
+                        .iter()
+                        .find(|p| p.id == id)
+                        .map(|p| p.username.clone())
+                        .unwrap_or_else(|| id.to_string());
+                    label = format!("{name} · {label}");
+                }
                 items.push(
                     line(index)
                         .on_click(cx.listener(move |view, _, _, cx| {
@@ -385,7 +434,7 @@ pub(super) fn view(
                                 view.set_audio(a, cx)
                             }
                         }))
-                        .child(control_label(row, &settings.audio, &settings.devices)),
+                        .child(label),
                 )
             }
         }
@@ -600,6 +649,35 @@ mod tests {
         assert!(control_label(Row::Output, &s.audio, &list).contains("not found"));
         s.audio.output_id = "s1".into();
         assert!(control_label(Row::Output, &s.audio, &list).contains("s1 name"));
+    }
+
+    #[test]
+    fn threshold_and_quiet_shares_are_independent() {
+        let mut s = Settings::new(Profile::Balanced, AudioPrefs::default(), vec![]);
+        at(&mut s, Row::Sensitivity);
+        let Some(Action::Audio(a)) = s.key("left", false) else {
+            panic!()
+        };
+        assert_eq!(a.sensitivity, -46);
+        s.audio = a;
+        s.audio.auto_sensitivity = true;
+        assert_eq!(s.key("left", false), None);
+        s.sharers = vec![33];
+        let Some(Action::Audio(a)) = s.activate(row_count()) else {
+            panic!()
+        };
+        assert_eq!(
+            a.engine_fields(None)["quietShares"],
+            serde_json::json!([33])
+        );
+        assert!(a.muted_users.is_empty());
+        assert!(serde_json::to_value(&a).unwrap().get("quiet").is_none());
+        s.audio = a;
+        at(&mut s, Row::QuietAll);
+        let Some(Action::Audio(a)) = s.key("enter", false) else {
+            panic!()
+        };
+        assert!(a.quiet.all && a.quiet.users.contains(&33));
     }
 
     #[test]

@@ -112,6 +112,16 @@ pub struct AudioPrefs {
     pub voice_release_ms: u16,
     /// dB, the voice activation threshold.
     pub sensitivity: i16,
+    pub auto_sensitivity: bool,
+    #[serde(skip)]
+    pub quiet: QuietShares,
+}
+
+/// Local playback choices only, forgotten on exit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QuietShares {
+    pub all: bool,
+    pub users: BTreeSet<u64>,
 }
 
 impl Default for AudioPrefs {
@@ -130,6 +140,8 @@ impl Default for AudioPrefs {
             ptt_release_ms: 200,
             voice_release_ms: 500,
             sensitivity: -45,
+            auto_sensitivity: false,
+            quiet: Default::default(),
         }
     }
 }
@@ -213,6 +225,7 @@ impl AudioPrefs {
             .map(|(u, v)| (u.to_string(), serde_json::json!(v)))
             .collect();
         serde_json::json!({
+            "autoSensitivity":self.auto_sensitivity,"quietAll":self.quiet.all,"quietShares":self.quiet.users,
             "transmit": self.activation.engine(), "sensitivity": self.sensitivity,
             "pttReleaseMs":self.ptt_release_ms, "voiceReleaseMs": self.voice_release_ms,
             "noiseSuppression": self.noise_suppression,
@@ -266,10 +279,13 @@ impl NativeProfile {
 
     /// The audio choices last saved, else the defaults.
     pub fn audio_prefs(&self) -> AudioPrefs {
-        load(&self.root).audio
+        let mut a = load(&self.root).audio;
+        a.quiet = self.quiet.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        a
     }
 
     pub fn save_audio_prefs(&self, audio: &AudioPrefs) -> io::Result<()> {
+        *self.quiet.lock().unwrap_or_else(|e| e.into_inner()) = audio.quiet.clone();
         let saved = load(&self.root);
         store(
             &self.root,

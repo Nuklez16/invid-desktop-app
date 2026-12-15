@@ -135,3 +135,7 @@ On 15 December 2026, Xvfb with software Vulkan showed the GPUI welcome and Audio
 ### Device changes
 
 While Settings is open or voice is joining or joined, a background worker checks endpoints every two seconds. A failed enumeration preserves the last good list. A list change reapplies the saved choices and allows the engine to retry a failed default. In Xvfb, adding a PipeWire sink called HotPlug, selecting it, unloading it and adding it again showed HotPlug, System default (chosen device not found), then HotPlug without reopening Settings. Repeat during a real call with both a microphone and speakers on Windows and Linux.
+
+### Sensitivity and share audio
+
+Settings exposes automatic sensitivity and the manual voice threshold from −70 through 0 dB in 1 dB steps. Mute all share audio and the entries for current sharers affect shared sound only. Those choices stay in memory until exit. A shell test checks the threshold, automatic mode and the separation of voice mute and share mute. Check with two simultaneous shares and a live microphone.

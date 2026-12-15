@@ -65,7 +65,7 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 - [~] Push-to-talk global hotkeys (Wayland portal, X11 and Windows). Check consent, press, release, focus loss and conflicts on a desktop.
 - [~] Input level meter and local mic test (virtual PipeWire input checked on Xvfb, physical calls pending).
 - [~] Device hot-plug during a call. Xvfb with PipeWire verified fallback and restoration in Settings. Physical in-call unplug and replug pending.
-- [ ] Settings rows for sensitivity and quiet shares.
+- [~] Settings rows for sensitivity and quiet shares. Check playback with a live share on both platforms.
 - [ ] Studio stereo (voice is mono; 20 ms frames are not possible with the server's fixed frame sizes).
 
 ## M6 — Messaging and encrypted storage

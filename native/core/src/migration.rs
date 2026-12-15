@@ -56,6 +56,7 @@ pub struct NativeProfile {
     pub(crate) devices: std::sync::Mutex<()>,
     epochs: std::sync::Mutex<()>,
     mute: std::sync::Mutex<Option<(bool, bool)>>,
+    pub(crate) quiet: std::sync::Mutex<crate::audio_profile::QuietShares>,
     _lock: File,
 }
 
@@ -78,6 +79,7 @@ impl NativeProfile {
                 devices: Default::default(),
                 epochs: Default::default(),
                 mute: Default::default(),
+                quiet: Default::default(),
                 _lock: lock,
             });
         }
@@ -93,6 +95,7 @@ impl NativeProfile {
             devices: Default::default(),
             epochs: Default::default(),
             mute: Default::default(),
+            quiet: Default::default(),
             _lock: lock,
         })
     }
@@ -320,9 +323,8 @@ impl NativeProfile {
         Ok(())
     }
 
-    /// Whether voice starts muted and deafened. Push to talk has no key in
-    /// this client yet, so a person who used it starts muted and never
-    /// with an open microphone.
+    /// Whether voice starts muted and deafened. Imported push-to-talk users
+    /// start muted until they explicitly unmute in the native app.
     pub(crate) fn starts_muted(&self) -> (bool, bool) {
         if let Some(saved) = *self.mute.lock().unwrap_or_else(|p| p.into_inner()) {
             return saved;
