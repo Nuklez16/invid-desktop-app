@@ -1,5 +1,6 @@
 //! 1.1.0 development shell. Fresh setup must be requested explicitly.
 #![forbid(unsafe_code)]
+mod inbox;
 mod members;
 mod prompt;
 mod settings;
@@ -47,6 +48,8 @@ struct ServerList {
     text_view: invid_core::text::TextView,
     /// The member chosen in the online list, its actions, and pokes.
     people: members::State,
+    /// Direct messages and friends from Invid.au, shown instead of the list.
+    inbox: inbox::State,
 }
 
 enum Line {
@@ -213,6 +216,9 @@ impl ServerList {
                 _ => return,
             }
             cx.notify();
+            return;
+        }
+        if self.inbox_key(event, cx) {
             return;
         }
         if self.connected && (self.member_key(event, cx) || self.text_key(event, cx)) {
@@ -768,6 +774,7 @@ impl Render for ServerList {
                     .items_center()
                     .justify_between()
                     .child(div().text_xl().child("Invid"))
+                    .child(self.inbox_button(cx))
                     .child(
                         div()
                             .id("settings")
@@ -927,6 +934,9 @@ impl Render for ServerList {
                         }))
                         .child("Cancel · Esc"),
                 );
+        }
+        if self.inbox.open {
+            return base.child(self.inbox_panel(cx));
         }
         let text = self.connected.then(|| self.text_panel(cx)).flatten();
         let people = self.connected.then(|| self.member_panel(cx)).flatten();
@@ -1362,6 +1372,7 @@ fn main() -> ExitCode {
                         text: None,
                         text_view: Default::default(),
                         people: Default::default(),
+                        inbox: Default::default(),
                     }
                 })
             },

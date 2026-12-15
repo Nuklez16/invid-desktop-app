@@ -162,16 +162,19 @@ impl Prompt {
 }
 
 impl ServerList {
-    /// The prompt when one is open, else the open text channel's message box.
+    /// The prompt when one is open, else the inbox's box while it is open,
+    /// else the open text channel's message box.
     fn editor(&self) -> Option<&Prompt> {
         self.prompt
             .as_ref()
+            .or(self.inbox.editor())
             .or(self.people.editor())
             .or(self.text.as_ref().map(|t| &t.draft))
     }
     fn editor_mut(&mut self) -> Option<&mut Prompt> {
         match &mut self.prompt {
             Some(p) => Some(p),
+            None if self.inbox.editor().is_some() => self.inbox.editor_mut(),
             None if self.people.ask.is_some() => self.people.editor_mut(),
             None => self.text.as_mut().map(|t| &mut t.draft),
         }

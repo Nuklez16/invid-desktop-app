@@ -1463,6 +1463,25 @@ mod tests {
         }
     }
 
+    /// JSON with sorted keys, whatever order serde_json keeps maps in.
+    fn canon(value: &Value) -> String {
+        match value {
+            Value::Object(map) => {
+                let mut entries: Vec<_> = map.iter().collect();
+                entries.sort_by(|a, b| a.0.cmp(b.0));
+                let inner: Vec<String> = entries
+                    .into_iter()
+                    .map(|(k, v)| format!("{}:{}", Value::String(k.clone()), canon(v)))
+                    .collect();
+                format!("{{{}}}", inner.join(","))
+            }
+            Value::Array(list) => {
+                format!("[{}]", list.iter().map(canon).collect::<Vec<_>>().join(","))
+            }
+            other => other.to_string(),
+        }
+    }
+
     fn me() -> Value {
         json!({"id":1,"username":"NuKleZ","avatar":null,"presence":"online"})
     }
@@ -1902,7 +1921,7 @@ mod tests {
         let calls: Vec<_> = site
             .calls()
             .into_iter()
-            .map(|(m, p, b)| format!("{m} {p} {}", b.map_or("-".into(), |b| b.to_string())))
+            .map(|(m, p, b)| format!("{m} {p} {}", b.map_or("-".into(), |b| canon(&b))))
             .collect();
         assert_eq!(
             calls,
@@ -1995,7 +2014,7 @@ mod tests {
         let calls: Vec<_> = site
             .calls()
             .into_iter()
-            .map(|(m, p, b)| format!("{m} {p} {}", b.map_or("-".into(), |b| b.to_string())))
+            .map(|(m, p, b)| format!("{m} {p} {}", b.map_or("-".into(), |b| canon(&b))))
             .collect();
         assert_eq!(
             calls,
