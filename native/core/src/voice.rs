@@ -93,6 +93,7 @@ pub struct Voice {
 const PINS: Duration = Duration::from_secs(5);
 
 struct Session<'a> {
+    hold: Option<bool>,
     hello: &'a mut Value,
     pins: Option<&'a mut crate::pins::Pins>,
     device: Option<&'a crate::device::Device>,
@@ -165,10 +166,12 @@ impl Session<'_> {
     /// same microphone rule; this keeps the device closed as well.
     fn configure(&self, channel: &str) -> Result<(), Error> {
         let voice = &self.view.voice;
-        let may_talk = self.row(channel).is_some_and(|(_, speak)| speak) && !voice.server_muted;
+        let may_talk = self.settling.is_none()
+            && self.row(channel).is_some_and(|(_, speak)| speak)
+            && !voice.server_muted;
         let mut config = json!({"op":"local.config","channelId":channel,
             "muted":voice.muted,"deafened":voice.deafened,"mayTalk":may_talk,
-            "held":false,"pushMuted":false,"pttReleaseMs":200,"autoSensitivity":false,
+            "held":self.hold == Some(true),"pushMuted":voice.audio.activation == crate::audio_profile::Activation::Ptt && self.hold.is_none(),"autoSensitivity":false,
             "quietShares":[],"quietAll":false,"profile":voice.profile});
         if let (Some(base), Some(audio)) = (
             config.as_object_mut(),
@@ -186,6 +189,7 @@ impl Session<'_> {
     fn silence(&mut self, notice: Option<String>) -> Result<(), Error> {
         self.roster = None;
         self.asked = None;
+        self.hold = None;
         let voice = &mut self.view.voice;
         voice.channel = None;
         voice.joining = false;
@@ -336,6 +340,7 @@ impl Session<'_> {
                     self.view.voice.notice = Some("You cannot join this channel.".into());
                     return self.publish();
                 }
+                self.hold = None;
                 // The engine has its settings before any roster can arrive.
                 self.configure(&channel)?;
                 let id = self.request(json!({"op":"channel.join","channelId":channel}))?;
@@ -355,6 +360,7 @@ impl Session<'_> {
                 if (voice.muted, voice.deafened) == (muted, deafened) {
                     return Ok(());
                 }
+                self.hold = None;
                 (voice.muted, voice.deafened) = (muted, deafened);
                 self.request(json!({"op":"voice.state","muted":muted,"deafened":deafened}))?;
                 if let Some(profile) = self.profile {
@@ -427,6 +433,11 @@ impl Session<'_> {
                 let audio = audio.sanitised();
                 if *self.view.voice.audio == audio {
                     return Ok(());
+                }
+                if self.view.voice.audio.activation != audio.activation
+                    || self.view.voice.audio.ptt_key != audio.ptt_key
+                {
+                    self.hold = None;
                 }
                 *self.view.voice.audio = audio;
                 if let Some(saved) = self.profile
@@ -671,6 +682,7 @@ impl Session<'_> {
                 let me = self.view.members.iter().find(|m| m.id == self.me);
                 let muted = me.is_some_and(|m| m.server_muted);
                 if muted != self.view.voice.server_muted {
+                    self.hold = None;
                     self.view.voice.server_muted = muted;
                     if let Some(channel) = self.view.voice.channel.clone() {
                         self.configure(&channel)?;
@@ -709,6 +721,7 @@ impl Session<'_> {
                     self.end_shares();
                     self.asked = None;
                     self.view.voice.joining = false;
+                    self.hold = None;
                     self.view.voice.channel = Some(channel.to_owned());
                     self.view.voice.secured = false;
                     self.view.voice.notice = Some("You were moved to another channel.".into());
@@ -732,6 +745,9 @@ impl Session<'_> {
                     return Ok(());
                 }
                 self.view.voice.secured = event["active"] == true;
+                if !self.view.voice.secured && self.hold.take().is_some() {
+                    self.reconfigure()?;
+                }
                 if self.view.voice.secured {
                     self.view.voice.notice = None;
                 }
@@ -803,6 +819,16 @@ impl Session<'_> {
                 if !apply_event(self.hello, event.take())? {
                     return Ok(());
                 }
+                let allowed = |s: &Self| {
+                    s.settling.is_none()
+                        && s.view
+                            .voice
+                            .channel
+                            .as_deref()
+                            .and_then(|id| s.row(id))
+                            .is_some_and(|(_, talk)| talk)
+                };
+                let was = allowed(self);
                 match snapshot(self.hello, &[]) {
                     Ok(rows) => {
                         self.settling = None;
@@ -813,6 +839,10 @@ impl Session<'_> {
                         self.settling
                             .get_or_insert_with(|| Instant::now() + Duration::from_secs(3));
                     }
+                }
+                if was != allowed(self) {
+                    self.hold = None;
+                    self.reconfigure()?;
                 }
             }
         }
@@ -840,6 +870,7 @@ impl Connected {
         &mut self,
         tx: &watch::Sender<Option<Update>>,
         commands: &mut mpsc::Receiver<Command>,
+        held: &mut watch::Receiver<Option<bool>>,
     ) -> Result<(), Error> {
         let initial = std::mem::take(&mut self.initial_events);
         let me = self.hello["me"]["id"].as_u64().ok_or(Error::Invalid)?;
@@ -877,6 +908,7 @@ impl Connected {
             _ => (None, None),
         };
         let mut session = Session {
+            hold: None,
             hello: &mut self.hello,
             pins: self.pins.as_mut(),
             device: self.device.as_ref(),
@@ -956,11 +988,21 @@ impl Connected {
             // Back after a lost connection: the server decides again.
             session.command(Command::Join(channel))?;
         }
+        held.borrow_and_update();
         let result = async {
             loop {
                 let wake = session.deadline();
                 tokio::select! {
                     biased;
+                    change = held.changed() => {
+                        if change.is_err() { break Ok(()) }
+                        let next = *held.borrow_and_update();
+                        let v = &session.view.voice;
+                        if v.audio.activation == crate::audio_profile::Activation::Ptt && v.secured && !v.joining && !v.muted && !v.deafened && !v.server_muted && session.settling.is_none() && v.channel.as_deref().and_then(|id| session.row(id)).is_some_and(|(_,talk)|talk) {
+                            session.hold = next;
+                            session.reconfigure()?;
+                        }
+                    }
                     record = records.recv() => match record {
                         Some(record) => session.record(&record)?,
                         None => break Err(Error::Transport),

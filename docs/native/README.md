@@ -121,3 +121,9 @@ The first refresh reads the 1.0.0 handoff. Subsequent rotations atomically repla
 Run the ignored core tests only in an isolated keyring or disposable Windows account. The account fixture exercises two-factor sign-in, both remember settings, offline sign-out, concurrent refresh, a rejected access token, network failure, expiry and damaged state without calling the live website. The session_probe example is for the voice server repository's protected-session.sh integration fixture. The issuer there is synthetic.
 
 Registration starts read-only, virtualised channel and online member lists. The same account appears once across multiple devices. The core resolves Protocol 2 hello fields and subsequent ordered sidebar events before displaying any rows. Missing categories, duplicate channel IDs and absent view rights reject the snapshot. Changing servers clears it. The core coalesces channel, category and permission updates. It hides inconsistent views and closes the connection if the updates do not converge within three seconds. No voice controls are available yet.
+
+### Push to talk
+
+In Audio settings choose Push to talk, then record a function key or a letter with Ctrl, Alt or Super. Backspace clears the key. The release delay ranges from zero to one second. Wayland uses GlobalShortcuts and shows the desktop's assigned trigger. X11 and Windows use global-hotkey. A failed registration shows a focus-only warning. The previous app's imported push-to-talk setting still starts muted.
+
+The shortcut state travels separately from the bounded command queue. Linux tests cover recording, release limits and revocation with the queue full. On each desktop, check permission denial, a conflicting key, press and release while another app has focus, focus loss in local mode, mute, switching channels and reconnecting while holding the key. Verify with a second listener that revocation stops transmission and that reconnecting requires a fresh press.

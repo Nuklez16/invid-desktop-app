@@ -62,7 +62,7 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 
 - [x] Profiles Competitive, Balanced, Studio, Unstable (bitrate, jitter target).
 - [~] Input and output device choice with fallback, output volume, per-person volume and local mute, noise suppression, echo cancellation, auto gain, voice activation and release.
-- [ ] Push-to-talk global hotkeys (needs the desktop portal on Linux).
+- [~] Push-to-talk global hotkeys (Wayland portal, X11 and Windows). Check consent, press, release, focus loss and conflicts on a desktop.
 - [ ] Input level meter (the engine reports no level yet).
 - [ ] Device hot-plug during a call (the engine has no device-change event).
 - [ ] Settings rows for sensitivity and quiet shares.

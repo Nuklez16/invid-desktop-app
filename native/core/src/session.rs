@@ -270,10 +270,21 @@ pub enum Update {
 }
 
 #[derive(Clone)]
-pub struct Remote(tokio::sync::mpsc::Sender<crate::voice::Command>);
+pub struct Remote(
+    tokio::sync::mpsc::Sender<crate::voice::Command>,
+    tokio::sync::watch::Sender<Option<bool>>,
+);
 impl Remote {
+    /// None revokes the shortcut immediately, bypassing the release tail.
+    pub fn push_to_talk(&self, held: Option<bool>) {
+        self.1.send_replace(held);
+    }
+
     pub fn voice(&self, command: crate::voice::Command) {
-        let _ = self.0.try_send(command);
+        let _ = self.try_voice(command);
+    }
+    pub fn try_voice(&self, command: crate::voice::Command) -> bool {
+        self.0.try_send(command).is_ok()
     }
 }
 
@@ -281,6 +292,7 @@ pub struct Feed(
     tokio::sync::watch::Receiver<Option<Update>>,
     tokio::task::JoinHandle<()>,
     tokio::sync::mpsc::Sender<crate::voice::Command>,
+    tokio::sync::watch::Sender<Option<bool>>,
 );
 impl Feed {
     /// Dropping the feed cancels login or closes the existing connection.
@@ -299,7 +311,7 @@ impl Feed {
     /// A handle for the same requests, for a window that gave the feed to
     /// its reader. It does nothing once the session has ended.
     pub fn remote(&self) -> Remote {
-        Remote(self.2.clone())
+        Remote(self.2.clone(), self.3.clone())
     }
 
     /// Wait for the endpoint to drain before shutting the runtime down.
@@ -343,6 +355,7 @@ impl Feed {
         use crate::reconnect::{Outcome, Retries};
         use std::time::Instant;
         let (tx, rx) = tokio::sync::watch::channel(None);
+        let (hold, mut held) = tokio::sync::watch::channel(None);
         let (commands, mut requests) = tokio::sync::mpsc::channel(16);
         let job = runtime.spawn(async move {
             let stop = async move {
@@ -385,7 +398,7 @@ impl Feed {
                             biased;
                             _ = &mut stop=>Ok(()),
                             _ = tx.closed()=>Ok(()),
-                            result = peer.follow(&tx, &mut requests)=>result,
+                            result = peer.follow(&tx, &mut requests, &mut held)=>result,
                         };
                         peer.transport.shutdown().await;
                         rejoin = peer.rejoin.take();
@@ -429,7 +442,7 @@ impl Feed {
             };
             let _ = tx.send(Some(Update::Ended(error)));
         });
-        Self(rx, job, commands)
+        Self(rx, job, commands, hold)
     }
 }
 
@@ -579,4 +592,20 @@ mod tests {
         ));
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
+}
+
+#[test]
+fn release_survives_a_full_command_queue() {
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    let (hold, mut state) = tokio::sync::watch::channel(None);
+    let remote = Remote(tx, hold);
+    remote.voice(crate::voice::Command::Leave);
+    assert_eq!(remote.0.capacity(), 0);
+    remote.push_to_talk(Some(true));
+    assert_eq!(*state.borrow_and_update(), Some(true));
+    remote.push_to_talk(Some(false));
+    assert_eq!(*state.borrow_and_update(), Some(false));
+    remote.push_to_talk(Some(true));
+    remote.push_to_talk(None);
+    assert_eq!(*state.borrow_and_update(), None);
 }

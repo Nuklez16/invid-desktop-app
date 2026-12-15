@@ -18,10 +18,11 @@ pub enum Row {
     Echo,
     Gain,
     Activation,
+    Shortcut,
     Release,
 }
 
-const CONTROLS: [Row; 8] = [
+const CONTROLS: [Row; 9] = [
     Row::Input,
     Row::Output,
     Row::Volume,
@@ -29,6 +30,7 @@ const CONTROLS: [Row; 8] = [
     Row::Echo,
     Row::Gain,
     Row::Activation,
+    Row::Shortcut,
     Row::Release,
 ];
 
@@ -49,6 +51,7 @@ pub enum Action {
     Choose(Profile),
     /// New audio choices to save and apply.
     Audio(AudioPrefs),
+    Record,
     Back,
 }
 
@@ -98,6 +101,7 @@ impl Settings {
             Row::Input | Row::Output | Row::Activation | Row::Noise | Row::Echo | Row::Gain => {
                 self.adjust(index, 1)
             }
+            Row::Shortcut => Some(Action::Record),
             Row::Volume | Row::Release => None,
         }
     }
@@ -106,7 +110,7 @@ impl Settings {
     pub fn adjust(&self, index: usize, delta: i32) -> Option<Action> {
         let mut a = self.audio.clone();
         match rows().get(index)? {
-            Row::Profile(_) => return None,
+            Row::Shortcut | Row::Profile(_) => return None,
             Row::Input => a.input_id = cycle_device(&a.input_id, &self.devices, true, delta),
             Row::Output => a.output_id = cycle_device(&a.output_id, &self.devices, false, delta),
             Row::Volume => {
@@ -117,6 +121,10 @@ impl Settings {
             Row::Echo => a.echo_cancellation = !a.echo_cancellation,
             Row::Gain => a.auto_gain_control = !a.auto_gain_control,
             Row::Activation => a.activation = a.activation.other(),
+            Row::Release if a.activation == Activation::Ptt => {
+                a.ptt_release_ms = (a.ptt_release_ms as i32 + delta * 50).clamp(0, 1000) as u16
+            }
+            Row::Release if a.activation == Activation::Continuous => return None,
             Row::Release => {
                 a.voice_release_ms = (a.voice_release_ms as i32 + 50 * delta)
                     .clamp(RELEASE_MIN as i32, RELEASE_MAX as i32)
@@ -166,7 +174,16 @@ pub fn control_label(row: Row, a: &AudioPrefs, devices: &[AudioDevice]) -> Strin
         Row::Echo => format!("Echo cancellation: {}", on_off(a.echo_cancellation)),
         Row::Gain => format!("Automatic gain: {}", on_off(a.auto_gain_control)),
         Row::Activation => format!("Microphone: {}", a.activation.label()),
+        Row::Shortcut => format!(
+            "Push-to-talk shortcut: {}",
+            if a.ptt_key.is_empty() {
+                "Choose a key"
+            } else {
+                &a.ptt_key
+            }
+        ),
         Row::Release => match a.activation {
+            Activation::Ptt => format!("Push-to-talk release: {} ms", a.ptt_release_ms),
             Activation::Voice => format!("Voice release: {} ms", a.voice_release_ms),
             Activation::Continuous => "Voice release: not used when always on".into(),
         },
@@ -188,13 +205,26 @@ impl ServerList {
         Settings::new(self.profile.voice_profile(), audio, devices)
     }
 
+    pub(super) fn record(&mut self, cx: &mut Context<Self>) {
+        self.recording = true;
+        self.bind(&AudioPrefs::default(), cx);
+        cx.notify();
+    }
+
     /// Save and apply new audio choices: a live session does both itself.
     pub(super) fn set_audio(&mut self, audio: AudioPrefs, cx: &mut Context<Self>) {
-        if self.remote.is_some() && self.connected {
-            self.say(invid_core::voice::Command::Audio(audio.clone()), cx);
+        self.recording = false;
+        if let Some(remote) = self.remote.as_ref().filter(|_| self.connected) {
+            if !remote.try_voice(invid_core::voice::Command::Audio(audio.clone())) {
+                self.status = "Audio change failed · try again".into();
+                self.bind(&self.voice.audio.clone(), cx);
+                cx.notify();
+                return;
+            }
         } else if self.profile.save_audio_prefs(&audio).is_err() {
             self.status = "Cannot save the audio settings".into();
         }
+        self.bind(&audio, cx);
         if let Some(s) = &mut self.settings {
             s.audio = audio.sanitised();
         }
@@ -202,15 +232,13 @@ impl ServerList {
     }
 }
 
-/// Draw the panel. `back`, `choose` and `change` are called on clicks; a
-/// click also highlights the row.
-pub fn view<T: 'static>(
+pub(super) fn view(
+    owner: &ServerList,
     settings: &Settings,
-    cx: &mut Context<T>,
-    back: fn(&mut T, &mut Context<T>),
-    choose: fn(&mut T, Profile, &mut Context<T>),
-    change: fn(&mut T, AudioPrefs, &mut Context<T>),
+    cx: &mut Context<ServerList>,
 ) -> gpui::Div {
+    let recording = owner.recording;
+    let status = &owner.ptt.status;
     let line = |index: usize| {
         div()
             .id(("setting", index))
@@ -229,7 +257,9 @@ pub fn view<T: 'static>(
             Row::Profile(profile) => {
                 profiles = profiles.child(
                     line(index)
-                        .on_click(cx.listener(move |view, _, _, cx| choose(view, profile, cx)))
+                        .on_click(
+                            cx.listener(move |view, _, _, cx| view.choose_profile(profile, cx)),
+                        )
                         .child(row_label(profile, profile == settings.current)),
                 )
             }
@@ -238,8 +268,10 @@ pub fn view<T: 'static>(
                 controls = controls.child(
                     line(index)
                         .on_click(cx.listener(move |view, _, _, cx| {
-                            if let Some(Action::Audio(a)) = next.clone() {
-                                change(view, a, cx)
+                            if matches!(next, Some(Action::Record)) {
+                                view.record(cx)
+                            } else if let Some(Action::Audio(a)) = next.clone() {
+                                view.set_audio(a, cx)
                             }
                         }))
                         .child(control_label(row, &settings.audio, &settings.devices)),
@@ -256,15 +288,21 @@ pub fn view<T: 'static>(
                 .id("settings-back")
                 .text_sm()
                 .cursor_pointer()
-                .on_click(cx.listener(move |view, _, _, cx| back(view, cx)))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if view.recording {view.bind(&view.profile.audio_prefs(),cx);}
+                    view.recording=false;
+                    view.settings=None;
+                    cx.notify();
+                }))
                 .child("◂ Back · Esc"),
         )
         .child(div().text_lg().child("Settings"))
         .child(div().text_sm().text_color(rgb(0xc3c3cb)).child("Audio"))
         .child(profiles)
         .child(controls)
+        .child(if recording {"Press F1–F24 or Ctrl/Alt/Super + letter · Backspace clears · Esc cancels".to_owned()}else{status.clone()})
         .child(div().text_sm().text_color(rgb(0xc3c3cb)).child(
-            "Up/Down to move, Enter to choose or switch, Left/Right to adjust. Applies to a voice session at once. Push to talk is not available yet.",
+            "Up/Down to move, Enter to choose or switch, Left/Right to adjust. Applies to a voice session at once.",
         ))
 }
 
@@ -349,6 +387,28 @@ mod tests {
         assert!((a.output_volume - 0.95).abs() < 1e-6);
         assert_eq!(s.key("enter", false), None);
         s.audio.output_volume = 0.0;
+        assert_eq!(s.key("left", false), None);
+    }
+
+    #[test]
+    fn push_to_talk_has_a_separate_bounded_release() {
+        let mut s = Settings::new(
+            Profile::Balanced,
+            AudioPrefs {
+                activation: Activation::Ptt,
+                ..Default::default()
+            },
+            vec![],
+        );
+        at(&mut s, Row::Release);
+        let Some(Action::Audio(a)) = s.key("left", false) else {
+            panic!()
+        };
+        assert_eq!((a.ptt_release_ms, a.voice_release_ms), (150, 500));
+        assert_eq!(a.engine_fields(None)["transmit"], "ptt");
+        s.audio.ptt_release_ms = 1000;
+        assert_eq!(s.key("right", false), None);
+        s.audio.ptt_release_ms = 0;
         assert_eq!(s.key("left", false), None);
     }
 

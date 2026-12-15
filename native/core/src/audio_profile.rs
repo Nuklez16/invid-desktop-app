@@ -49,7 +49,7 @@ pub enum Activation {
     /// Only while speech is heard, held open for the release time.
     #[default]
     Voice,
-    /// Always on. Push to talk needs a global hotkey and is not offered.
+    Ptt,
     Continuous,
 }
 
@@ -57,6 +57,7 @@ impl Activation {
     pub fn label(self) -> &'static str {
         match self {
             Self::Voice => "Voice activation",
+            Self::Ptt => "Push to talk",
             Self::Continuous => "Always on",
         }
     }
@@ -64,13 +65,15 @@ impl Activation {
     pub fn other(self) -> Self {
         match self {
             Self::Voice => Self::Continuous,
-            Self::Continuous => Self::Voice,
+            Self::Continuous => Self::Ptt,
+            Self::Ptt => Self::Voice,
         }
     }
 
     fn engine(self) -> &'static str {
         match self {
             Self::Voice => "voice",
+            Self::Ptt => "ptt",
             Self::Continuous => "continuous",
         }
     }
@@ -99,6 +102,8 @@ pub struct AudioPrefs {
     pub echo_cancellation: bool,
     pub auto_gain_control: bool,
     pub activation: Activation,
+    pub ptt_key: String,
+    pub ptt_release_ms: u16,
     pub voice_release_ms: u16,
     /// dB, the voice activation threshold.
     pub sensitivity: i16,
@@ -116,6 +121,8 @@ impl Default for AudioPrefs {
             echo_cancellation: true,
             auto_gain_control: true,
             activation: Activation::Voice,
+            ptt_key: String::new(),
+            ptt_release_ms: 200,
             voice_release_ms: 500,
             sensitivity: -45,
         }
@@ -138,6 +145,7 @@ impl AudioPrefs {
             .map(|(u, v)| (u, fix(v, USER_VOLUME_MAX, 1.0)))
             .filter(|(_, v)| *v != 1.0)
             .collect();
+        self.ptt_release_ms = self.ptt_release_ms.min(1000);
         self.voice_release_ms = self.voice_release_ms.clamp(RELEASE_MIN, RELEASE_MAX);
         self.sensitivity = self.sensitivity.clamp(SENSITIVITY_MIN, 0);
         self
@@ -201,7 +209,7 @@ impl AudioPrefs {
             .collect();
         serde_json::json!({
             "transmit": self.activation.engine(), "sensitivity": self.sensitivity,
-            "voiceReleaseMs": self.voice_release_ms,
+            "pttReleaseMs":self.ptt_release_ms, "voiceReleaseMs": self.voice_release_ms,
             "noiseSuppression": self.noise_suppression,
             "echoCancellation": self.echo_cancellation,
             "autoGainControl": self.auto_gain_control,

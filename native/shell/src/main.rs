@@ -3,6 +3,7 @@
 mod inbox;
 mod members;
 mod prompt;
+mod ptt;
 mod settings;
 mod stage;
 mod text;
@@ -18,6 +19,8 @@ use prompt::{Prompt, Step};
 use std::{env, io, path::Path, process::ExitCode};
 
 struct ServerList {
+    ptt: ptt::Binding,
+    recording: bool,
     /// Saves where the window is; dropped with the view.
     _window_state: Option<gpui::Entity<invid_shell::window_state::Tracker>>,
     prompt: Option<Prompt>,
@@ -184,12 +187,16 @@ impl ServerList {
         if self.account_busy {
             return;
         }
+        if self.ptt_key(event, cx) {
+            return;
+        }
         let key = &event.keystroke;
         if let Some(s) = &mut self.settings {
             match s.key(key.key.as_str(), event.is_held) {
                 Some(settings::Action::Move(row)) => s.row = row,
                 Some(settings::Action::Choose(p)) => self.choose_profile(p, cx),
                 Some(settings::Action::Audio(a)) => self.set_audio(a, cx),
+                Some(settings::Action::Record) => self.record(cx),
                 Some(settings::Action::Back) => self.settings = None,
                 None => return,
             }
@@ -765,6 +772,7 @@ impl Render for ServerList {
         let base = div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
+            .on_key_up(cx.listener(|v, _, _, _| v.key_released()))
             .size_full()
             .flex()
             .flex_col()
@@ -792,16 +800,12 @@ impl Render for ServerList {
             return base.child("Contacting Invid.au…");
         }
         if let Some(s) = &self.settings {
-            return base.child(settings::view(
-                s,
-                cx,
-                |v, cx| {
-                    v.settings = None;
-                    cx.notify();
-                },
-                |v, p, cx| v.choose_profile(p, cx),
-                |v, a, cx| v.set_audio(a, cx),
-            ));
+            return base.child(
+                div()
+                    .id("audio-scroll")
+                    .overflow_y_scroll()
+                    .child(settings::view(self, s, cx)),
+            );
         }
         if let Some(p) = &self.prompt {
             let handle = cx.entity();
@@ -954,13 +958,21 @@ impl Render for ServerList {
                 .child(format!("Saved servers ({})", self.names.len())),
         )
         .when(!self.names.is_empty() || !self.status.is_empty(), |view| {
-            view.child(
-                div()
-                    .text_sm()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .child(self.status.clone()),
-            )
+            view.child(div().text_sm().overflow_hidden().whitespace_nowrap().child(
+                if self.voice.audio.activation == invid_core::audio_profile::Activation::Ptt {
+                    format!(
+                        "{} · Push to talk · {}",
+                        self.status,
+                        if self.ptt.status.is_empty() {
+                            "Choose a key in Settings"
+                        } else {
+                            &self.ptt.status
+                        }
+                    )
+                } else {
+                    self.status.clone()
+                },
+            ))
         })
         .when(self.names.is_empty(), |view| {
             view.child(if self.unconfigured {
@@ -1355,7 +1367,21 @@ fn main() -> ExitCode {
                         }
                     })
                     .detach();
+                    cx.observe_window_activation(window, |v: &mut ServerList, w, _| {
+                        if !w.is_window_active() {
+                            v.focus_lost();
+                        }
+                    })
+                    .detach();
+                    let entity = cx.entity();
+                    cx.defer(move |cx| {
+                        entity.update(cx, |v: &mut ServerList, cx| {
+                            v.bind(&v.profile.audio_prefs(), cx)
+                        })
+                    });
                     ServerList {
+                        ptt: Default::default(),
+                        recording: false,
                         _window_state: Some(tracker),
                         prompt: None,
                         account_busy: false,
