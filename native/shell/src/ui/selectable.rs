@@ -196,27 +196,91 @@ pub fn selectable(
     shown: String,
     hidden: Vec<Range<usize>>,
     selection: &Selection,
-) -> impl IntoElement {
+) -> Selectable {
     selection
         .0
         .borrow_mut()
         .texts
         .insert(key, Copyable { shown, hidden });
-    let selection = selection.clone();
-    div()
-        .relative()
-        .cursor(gpui::CursorStyle::IBeam)
-        .child(
-            canvas(
-                |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
-                move |_, hitbox: Hitbox, window, _| {
-                    paint(key, &layout, &hitbox, &selection, window);
-                },
+    Selectable {
+        key,
+        layout,
+        content: content.into_any_element(),
+        selection: selection.clone(),
+        tints: Vec::new(),
+    }
+}
+
+/// A selectable text; see [`selectable`].
+pub struct Selectable {
+    key: u64,
+    layout: TextLayout,
+    content: gpui::AnyElement,
+    selection: Selection,
+    tints: Vec<(Range<usize>, gpui::Hsla)>,
+}
+
+impl Selectable {
+    /// Backgrounds behind byte ranges of the text, drawn like a CSS inline
+    /// element's: the glyphs' height (not the whole line) with 3px rounded
+    /// corners, as 1.0.0's `.mention`. GPUI's highlight background fills the
+    /// line box square, which is taller.
+    pub fn tints(mut self, tints: Vec<(Range<usize>, gpui::Hsla)>) -> Self {
+        self.tints = tints;
+        self
+    }
+}
+
+impl IntoElement for Selectable {
+    type Element = gpui::AnyElement;
+
+    fn into_element(self) -> Self::Element {
+        let Self {
+            key,
+            layout,
+            content,
+            selection,
+            tints,
+        } = self;
+        div()
+            .relative()
+            .cursor(gpui::CursorStyle::IBeam)
+            .child(
+                canvas(
+                    |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                    move |_, hitbox: Hitbox, window, _| {
+                        paint_tints(&layout, &tints, window);
+                        paint(key, &layout, &hitbox, &selection, window);
+                    },
+                )
+                .absolute()
+                .size_full(),
             )
-            .absolute()
-            .size_full(),
-        )
-        .child(content)
+            .child(content)
+            .into_any_element()
+    }
+}
+
+/// The tints, each row its glyph height (1.21em, Inter's ascent plus
+/// descent) centred in the line.
+fn paint_tints(layout: &TextLayout, tints: &[(Range<usize>, gpui::Hsla)], window: &mut Window) {
+    if tints.is_empty() {
+        return;
+    }
+    let line = layout.line_height();
+    let font = window.text_style().font_size.to_pixels(window.rem_size());
+    let height = (font * 1.21).round();
+    let inset = ((line - height) / 2.).round();
+    let radius = theme::scaled(3., window);
+    for (range, colour) in tints {
+        for row in rows(layout, range.clone()) {
+            let bounds = Bounds::new(
+                point(row.origin.x, row.origin.y + inset),
+                size(row.size.width, height),
+            );
+            window.paint_quad(fill(bounds, *colour).corner_radii(radius));
+        }
+    }
 }
 
 fn paint(

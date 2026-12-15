@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare a native UI capture with its 1.0.0 reference.
 
-    check-native-ui.py CAPTURE.png REFERENCE.json [--tolerance PX] [--all]
+    check-native-ui.py CAPTURE.png REFERENCE.json [--tolerance PX] [--margin PX] [--all]
 
 REFERENCE.json lists 1.0.0's elements with their boxes and computed styles;
 REFERENCE.png must sit next to it. For every element that holds text and no
@@ -11,7 +11,8 @@ box's background) in the reference picture and in the capture, then reports:
   colour  the text colour differs (measured on both pictures, and the CSS
           colour from the JSON)
   box     the ink's bounding box moved or changed size by more than the
-          tolerance (default 1px)
+          tolerance (default 1px); widths may also differ by 3%, as GPUI
+          sets text about 2% narrower than Chrome
   missing ink in one picture and not the other
 
 Icons (ligature text) are checked for position only. Exits 1 when anything
@@ -23,7 +24,8 @@ import sys
 
 from PIL import Image
 
-MARGIN = 6  # look this far around the box, so a moved element is still found
+MARGIN = 3  # look this far around the box, so a moved element is still found
+WIDTH = 0.03  # text may be this much narrower or wider
 INK = 48  # a pixel this far from the background counts as ink
 COLOUR = 40  # text colours further apart than this differ
 
@@ -94,6 +96,10 @@ def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     show_all = "--all" in sys.argv
     tolerance = 1.0
+    margin = MARGIN
+    if "--margin" in sys.argv:
+        margin = float(sys.argv[sys.argv.index("--margin") + 1])
+        args.remove(sys.argv[sys.argv.index("--margin") + 1])
     if "--tolerance" in sys.argv:
         tolerance = float(sys.argv[sys.argv.index("--tolerance") + 1])
         args.remove(sys.argv[sys.argv.index("--tolerance") + 1])
@@ -111,7 +117,7 @@ def main():
     for e in leaves(reference["elements"]):
         icon = "icon" in e["class"].split()
         box = (e["x"], e["y"], e["x"] + e["width"], e["y"] + e["height"])
-        wide = (box[0] - MARGIN, box[1] - MARGIN, box[2] + MARGIN, box[3] + MARGIN)
+        wide = (box[0] - margin, box[1] - margin, box[2] + margin, box[3] + margin)
         ref = measure(ref_image, wide)
         got = measure(ours, wide)
         if ref is None or got is None:
@@ -125,7 +131,8 @@ def main():
             rb, gb = ref["bounds"], got["bounds"]
             dx, dy = gb[0] - rb[0], gb[1] - rb[1]
             dw, dh = (gb[2] - gb[0]) - (rb[2] - rb[0]), (gb[3] - gb[1]) - (rb[3] - rb[1])
-            if max(abs(dx), abs(dy), abs(dw), abs(dh)) > tolerance:
+            slack = max(tolerance, WIDTH * (rb[2] - rb[0]))
+            if max(abs(dx), abs(dy), abs(dh)) > tolerance or abs(dw) > slack:
                 notes.append(f"box dx={dx:+} dy={dy:+} dw={dw:+} dh={dh:+}")
             if not icon and distance(ref["text"], got["text"]) > COLOUR:
                 css = parse_rgb(e["color"])
