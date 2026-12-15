@@ -40,7 +40,13 @@ try {
     if ($LASTEXITCODE) { throw 'Cannot seed the DPAPI fixture.' }
     $original = (Get-FileHash (Join-Path $root 'handoff-v1.sealed')).Hash
     foreach ($phase in 'import', 'reopen') {
-        $proc = Start-Process -FilePath $exe -ArgumentList ('"' + $root + '"') -PassThru -NoNewWindow
+        # Keep the original process handle. Windows PowerShell's Start-Process
+        # can return a process whose ExitCode is unavailable after it exits.
+        $start = [System.Diagnostics.ProcessStartInfo]::new()
+        $start.FileName = $exe
+        $start.Arguments = '"' + $root + '"'
+        $start.UseShellExecute = $false
+        $proc = [System.Diagnostics.Process]::Start($start)
         $deadline = [DateTime]::UtcNow.AddSeconds(45)
         do {
             Start-Sleep -Milliseconds 250
@@ -59,9 +65,11 @@ try {
         Invoke-InvidButton $proc.MainWindowHandle 'Account' 'Collapse'
         Invoke-InvidButton $proc.MainWindowHandle 'Account' 'Expand'
         Invoke-InvidButton $proc.MainWindowHandle 'Quit Invid'
-        if (!$proc.WaitForExit(10000) -or $proc.ExitCode -ne 0) {
-            throw "GPUI did not exit cleanly after $phase."
-        }
+        if (!$proc.WaitForExit(10000)) { throw "GPUI still running ten seconds after Quit during $phase." }
+        if ($null -eq $proc.ExitCode) { throw "Missing exit code after $phase." }
+        if ($proc.ExitCode -ne 0) { throw "GPUI exited after $phase with code $($proc.ExitCode)." }
+        $proc.Dispose()
+        $proc = $null
         if ($phase -eq 'import') { Remove-Item -LiteralPath (Join-Path $root 'handoff-v1.sealed') }
         Write-Host "GPUI $phase window and shutdown passed."
     }
