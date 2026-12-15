@@ -1254,17 +1254,7 @@ fn server_title(name: &str, address: &str) -> impl IntoElement {
     server_title_inner(name, address)
 }
 
-/// A 3px top border in a colour of its own, over a card's 1px border.
-fn top_edge(colour: gpui::Rgba) -> impl IntoElement {
-    div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .right_0()
-        .h(theme::sp(3.))
-        .rounded_t(theme::RADIUS_PANEL)
-        .bg(colour)
-}
+use crate::ui::edge::top_edge;
 
 /// `.thread--empty`: the pane centring its content.
 fn empty_pane(state: EmptyState, button: Button) -> AnyElement {

@@ -9,6 +9,7 @@ pub mod chips;
 pub mod confirm;
 pub mod context_menu;
 pub mod dialog;
+pub mod edge;
 pub mod empty;
 pub mod focus;
 pub mod icon;

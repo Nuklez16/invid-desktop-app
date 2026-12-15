@@ -108,6 +108,7 @@ impl Chat {
             TextField::new(cx)
                 .placeholder("Search")
                 .chrome(FieldChrome::Bare)
+                .text_size(theme::sp(13.))
                 .label("Search messages")
         });
         let members_query = cx.new(|cx| {
@@ -847,7 +848,9 @@ impl Chat {
                             .flex()
                             .items_center()
                             .gap(theme::sp(6.))
-                            .text_size(theme::sp(16.))
+                            .h(theme::sp(18.2))
+                            .text_size(theme::sp(14.))
+                            .line_height(theme::sp(18.2))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(Icon::new(if channel.voice { "volume_up" } else { "tag" }).size(theme::sp(18.)).color(theme::TEXT_3))
                             .child(div().truncate().child(channel.name.to_owned())),
@@ -858,6 +861,8 @@ impl Chat {
                             .items_center()
                             .gap(theme::sp(6.))
                             .min_w_0()
+                            .mt(theme::sp(2.))
+                            .h(theme::sp(18.))
                             .text_size(theme::TEXT_META)
                             .text_color(theme::TEXT_3)
                             .child(
@@ -1439,7 +1444,7 @@ impl Chat {
                             div()
                                 .flex_none()
                                 .text_size(theme::sp(11.))
-                                .line_height(theme::sp(14.))
+                                .line_height(theme::sp(21.))
                                 .text_color(theme::TEXT_3)
                                 .child("(edited)"),
                         )
