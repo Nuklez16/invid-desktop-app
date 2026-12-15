@@ -9,6 +9,9 @@ use std::{
     path::Path,
 };
 
+#[cfg(target_os = "linux")]
+mod linux;
+
 const FRESH: &str = "native-first-run-v1.sealed";
 const FRESH_DOMAIN: &[u8] = b"au.invid.desktop:native-first-run:v1";
 const EMPTY: &[u8] = br#"{"schema":1,"state":"unconfigured"}"#;
@@ -110,6 +113,8 @@ impl NativeProfile {
         {
             return Err(ErrorKind::NotFound.into());
         }
+        #[cfg(target_os = "linux")]
+        linux::secure_bridge_directory(&root)?;
         Self::open(&root)
     }
 

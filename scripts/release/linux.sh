@@ -2,8 +2,12 @@
 # Only run on disposable Actions guests. A separate display, bus and keyring
 # belong to the test account. TLS traffic never leaves the guest.
 set -euo pipefail
-[[ $EUID == 0 && ${RUNNER_ENVIRONMENT:-} == github-hosted && ${GITHUB_REF:-} == refs/heads/master &&
+[[ $EUID == 0 && ${RUNNER_ENVIRONMENT:-} == github-hosted &&
    ${GITHUB_REPOSITORY:-} == Nuklez16/invid-desktop-app ]]
+case ${GITHUB_REF:-} in
+    refs/heads/master|refs/heads/develop) ;;
+    *) exit 1 ;;
+esac
 kind=$1
 case "$kind" in
     deb|appimage|rpm) ;;
@@ -72,6 +76,8 @@ runuser -u upgrade -- env HOME=/home/upgrade PATH="$root/bin:$PATH" NO_PROXY=upd
     APPIMAGE_EXTRACT_AND_RUN=1 WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 \
     bash -ec 'mkdir -m700 "$XDG_RUNTIME_DIR"; exec xvfb-run -a dbus-run-session -- bash -euo pipefail -s -- "$@"' bash "$binary" "$root" <<'TEST'
 cd "$HOME"
+# Exercise the group-writable directory produced by the bridge with this umask.
+umask 002
 app=$1
 work=$2
 before=$(sha256sum "$app")
@@ -95,11 +101,14 @@ kill -0 "$old"
 [[ $(sha256sum "$app") == "$before" && ! -e "$profile/handoff-v1.sealed" ]]
 kill -- "-$old"
 wait "$old" || true
+mkdir -p "$profile"
+chmod 775 "$profile"
 touch "$work/markers/retry"
 setsid "$app" &
 wait_marker valid
 wait_marker restarted
 [[ $(sha256sum "$app") != "$before" ]]
+[[ $(stat -c %a "$profile") == 755 ]]
 cmp "$profile/handoff-v1.sealed" "$profile/native-profile-v1.sealed"
 timeout 45 xdotool search --onlyvisible --sync --name '^Invid$'
 kill -0 "$keyring"
