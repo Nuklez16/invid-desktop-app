@@ -23,7 +23,7 @@ use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, Focusable, FontWeight, HighlightStyle,
     InteractiveText, IntoElement, ListAlignment, ListState, MouseButton, Render, RenderImage,
     SharedString, StyledText, Subscription, Task, UnderlineStyle, WeakEntity, Window, div, img,
-    list, prelude::*, px,
+    list, prelude::*,
 };
 use invid_core::{
     session::View,
@@ -95,7 +95,7 @@ impl Chat {
     pub fn new(session: Entity<VoiceSession>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let composer = cx.new(|cx| {
             TextField::new(cx)
-                .multiline(px(200.))
+                .multiline(theme::sp(200.))
                 .chrome(FieldChrome::Bare)
                 .on_key(|key, _, _| {
                     matches!(
@@ -116,7 +116,7 @@ impl Chat {
                 .leading_icon("search")
                 .label("Search members")
         });
-        let list = ListState::new(1, ListAlignment::Top, px(600.));
+        let list = ListState::new(1, ListAlignment::Top, gpui::px(600.));
         list.set_follow_mode(gpui::FollowMode::Tail);
         let weak = cx.entity().downgrade();
         list.set_scroll_handler(move |event, _, cx| {
@@ -739,8 +739,8 @@ impl Chat {
         };
         let menu = self.menu.then(|| {
             popover_surface()
-                .w(px(220.))
-                .p(px(4.))
+                .w(theme::sp(220.))
+                .p(theme::sp(4.))
                 .id("vrole-7-639")
                 .role(gpui::Role::Menu)
                 .aria_label("Channel actions")
@@ -798,8 +798,8 @@ impl Chat {
             b.child(
                 div()
                     .absolute()
-                    .top(px(-6.))
-                    .right(px(-6.))
+                    .top(theme::sp(-6.))
+                    .right(theme::sp(-6.))
                     .child(style::count(new_count.clone(), true)),
             )
         })
@@ -818,7 +818,7 @@ impl Chat {
             .into_dismiss(),
         )
         .placement(Placement::BelowEnd)
-        .gap(px(6.));
+        .gap(theme::sp(6.));
         if let Some(menu) = menu {
             more = more.content(menu);
         }
@@ -830,10 +830,10 @@ impl Chat {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(12.))
+            .gap(theme::sp(12.))
             .h(theme::PANE_HEAD)
-            .pl(px(20.))
-            .pr(px(16.))
+            .pl(theme::sp(20.))
+            .pr(theme::sp(16.))
             .border_b_1()
             .border_color(theme::BORDER)
             .child(
@@ -846,17 +846,17 @@ impl Chat {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.))
-                            .text_size(px(16.))
+                            .gap(theme::sp(6.))
+                            .text_size(theme::sp(16.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(Icon::new(if channel.voice { "volume_up" } else { "tag" }).size(px(18.)).color(theme::TEXT_3))
+                            .child(Icon::new(if channel.voice { "volume_up" } else { "tag" }).size(theme::sp(18.)).color(theme::TEXT_3))
                             .child(div().truncate().child(channel.name.to_owned())),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(theme::sp(6.))
                             .min_w_0()
                             .text_size(theme::TEXT_META)
                             .text_color(theme::TEXT_3)
@@ -866,7 +866,7 @@ impl Chat {
                                     .role(gpui::Role::Image)
                                     .aria_label("End-to-end encrypted")
                                     .tooltip(crate::ui::tooltip("End-to-end encrypted"))
-                                    .child(Icon::new("lock").size(px(13.)).color(theme::TEXT_3)),
+                                    .child(Icon::new("lock").size(theme::sp(13.)).color(theme::TEXT_3)),
                             )
                             .when(history, |d| {
                                 d.child(
@@ -875,7 +875,7 @@ impl Chat {
                                         .role(gpui::Role::Image)
                                         .aria_label("History on this server can be read by its operator")
                                         .tooltip(crate::ui::tooltip("History on this server can be read by its operator. Its operator lets newcomers read text history straight away, so the server holds a key to it."))
-                                        .child(Icon::new("visibility").size(px(13.)).color(theme::WARN)),
+                                        .child(Icon::new("visibility").size(theme::sp(13.)).color(theme::WARN)),
                                 )
                             })
                             .when(slow > 0, |d| {
@@ -884,13 +884,13 @@ impl Chat {
                                         .id("vslowmode")
                                         .flex()
                                         .items_center()
-                                        .gap(px(2.))
+                                        .gap(theme::sp(2.))
                                         .aria_label(SharedString::from(format!("Slow mode: {slow_label}")))
                                         .tooltip(crate::ui::tooltip(format!(
                                             "Slow mode: {slow_label}. Each person can send one message every {slow_label}.{}",
                                             if bypass { " You aren't limited by it." } else { "" }
                                         )))
-                                        .child(Icon::new("timer").size(px(13.)).color(theme::TEXT_3))
+                                        .child(Icon::new("timer").size(theme::sp(13.)).color(theme::TEXT_3))
                                         .child(slow_label.clone()),
                                 )
                             })
@@ -904,21 +904,21 @@ impl Chat {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(px(4.))
+                    .gap(theme::sp(4.))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.))
-                            .w(px(200.))
-                            .h(px(32.))
-                            .px(px(10.))
-                            .mr(px(2.))
+                            .gap(theme::sp(6.))
+                            .w(theme::sp(200.))
+                            .h(theme::sp(32.))
+                            .px(theme::sp(10.))
+                            .mr(theme::sp(2.))
                             .rounded(theme::RADIUS_CONTROL)
                             .border_1()
                             .border_color(theme::CONTROL_BORDER)
                             .bg(theme::SUNKEN)
-                            .child(Icon::new("search").size(px(16.)).color(theme::TEXT_3))
+                            .child(Icon::new("search").size(theme::sp(16.)).color(theme::TEXT_3))
                             .child(div().flex_1().min_w_0().child(self.search.clone())),
                     )
                     .when(members_list, |d| {
@@ -936,12 +936,12 @@ impl Chat {
                     .child(more),
             )
             .when(channel.voice && (mine || !locked), |d| {
-                d.child(div().flex().items_center().pl(px(12.)).border_l_1().border_color(theme::BORDER).child(if mine {
+                d.child(div().flex().items_center().pl(theme::sp(12.)).border_l_1().border_color(theme::BORDER).child(if mine {
                     let securing = !view.voice.secured || view.voice.joining;
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.))
+                        .gap(theme::sp(8.))
                         .when(securing, |d| {
                             d.child(
                                 div()
@@ -955,21 +955,21 @@ impl Chat {
                                 .id("vch-leave-voice")
                                 .flex()
                                 .items_center()
-                                .gap(px(6.))
-                                .h(px(28.))
-                                .px(px(11.))
+                                .gap(theme::sp(6.))
+                                .h(theme::sp(28.))
+                                .px(theme::sp(11.))
                                 .rounded(theme::RADIUS_CONTROL)
                                 .bg(theme::RAISED)
                                 .hover(|s| s.bg(theme::OVERLAY))
                                 .cursor_pointer()
                                 .role(gpui::Role::Button)
                                 .aria_label("Leave voice")
-                                .text_size(px(13.))
+                                .text_size(theme::sp(13.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.session.read(cx).send(Command::Leave)
                                 }))
-                                .child(Icon::new("call_end").size(px(16.)).color(theme::DANGER_TEXT))
+                                .child(Icon::new("call_end").size(theme::sp(16.)).color(theme::DANGER_TEXT))
                                 .child("Leave voice"),
                         )
                         .into_any_element()
@@ -1091,7 +1091,9 @@ impl Chat {
         } else {
             self.avatar(m.author_avatar.as_deref(), cx)
         };
-        let mut avatar = Avatar::new(m.author.clone()).size(px(32.)).round(true);
+        let mut avatar = Avatar::new(m.author.clone())
+            .size(theme::sp(32.))
+            .round(true);
         if let Some(p) = picture {
             avatar = avatar.picture(p);
         }
@@ -1124,9 +1126,9 @@ impl Chat {
                 .id(("vreply", id))
                 .flex()
                 .items_center()
-                .gap(px(6.))
-                .pl(px(18.))
-                .h(px(20.))
+                .gap(theme::sp(6.))
+                .pl(theme::sp(18.))
+                .h(theme::sp(20.))
                 .text_size(theme::TEXT_META)
                 .text_color(theme::TEXT_3)
                 .cursor_pointer()
@@ -1135,7 +1137,7 @@ impl Chat {
                         this.list.scroll_to_reveal_item(i);
                     }
                 }))
-                .child(Icon::new("reply").size(px(14.)).color(theme::TEXT_3))
+                .child(Icon::new("reply").size(theme::sp(14.)).color(theme::TEXT_3))
                 .when_some(who, |d, who| {
                     d.child(
                         div()
@@ -1156,10 +1158,10 @@ impl Chat {
             .relative()
             .flex()
             .flex_col()
-            .pl(px(8.))
-            .pr(px(8.))
-            .pt(px(2.))
-            .pb(px(2.))
+            .pl(theme::sp(8.))
+            .pr(theme::sp(8.))
+            .pt(theme::sp(2.))
+            .pb(theme::sp(2.))
             .rounded(theme::RADIUS_CONTROL)
             .border_l_2()
             .border_color(gpui::transparent_black())
@@ -1188,17 +1190,17 @@ impl Chat {
             .child(
                 div()
                     .flex()
-                    .gap(px(12.))
+                    .gap(theme::sp(12.))
                     .child(
                         div()
                             .flex_none()
-                            .w(px(32.))
+                            .w(theme::sp(32.))
                             .when(!grouped, |d| d.child(avatar))
                             .when(grouped && hovered, |d| {
                                 d.child(
                                     div()
-                                        .pt(px(3.))
-                                        .text_size(px(10.))
+                                        .pt(theme::sp(3.))
+                                        .text_size(theme::sp(10.))
                                         .text_color(theme::TEXT_3)
                                         .child(clock.clone()),
                                 )
@@ -1215,10 +1217,10 @@ impl Chat {
                                     div()
                                         .flex()
                                         .items_baseline()
-                                        .gap(px(8.))
-                                        .h(px(21.))
-                                        .text_size(px(14.))
-                                        .line_height(px(21.))
+                                        .gap(theme::sp(8.))
+                                        .h(theme::sp(21.))
+                                        .text_size(theme::sp(14.))
+                                        .line_height(theme::sp(21.))
                                         .child(
                                             div()
                                                 .font_weight(FontWeight::SEMIBOLD)
@@ -1236,10 +1238,10 @@ impl Chat {
                                                 div()
                                                     .id(("vunverified", id))
                                                     .tooltip(crate::ui::tooltip("The sender's device isn't verified on this computer, so who wrote this can't be confirmed."))
-                                                    .child(Icon::new("gpp_maybe").size(px(14.)).color(theme::WARN)),
+                                                    .child(Icon::new("gpp_maybe").size(theme::sp(14.)).color(theme::WARN)),
                                             )
                                         })
-                                        .when(m.pinned, |d| d.child(Icon::new("push_pin").size(px(14.)).color(theme::TEXT_3))),
+                                        .when(m.pinned, |d| d.child(Icon::new("push_pin").size(theme::sp(14.)).color(theme::TEXT_3))),
                                 )
                             })
                             .child(text)
@@ -1252,17 +1254,20 @@ impl Chat {
             .w_full()
             .flex()
             .flex_col()
-            .px(px(20.))
-            .pt(px(if grouped { 0. } else { 12. }))
+            .px(theme::sp(20.))
+            .pt(theme::sp(if grouped { 0. } else { 12. }))
             .when(new_day, |d| {
                 d.child(
-                    div().flex().w_full().justify_center().pt(px(8.)).child(
-                        div()
-                            .flex_none()
-                            .child(crate::ui::overline(day.to_uppercase()).line_height(px(15.4))),
-                    ),
+                    div()
+                        .flex()
+                        .w_full()
+                        .justify_center()
+                        .pt(theme::sp(8.))
+                        .child(div().flex_none().child(
+                            crate::ui::overline(day.to_uppercase()).line_height(theme::sp(15.4)),
+                        )),
                 )
-                .child(div().h(px(12.)))
+                .child(div().h(theme::sp(12.)))
             })
             .child(line)
             .into_any_element()
@@ -1286,11 +1291,11 @@ impl Chat {
             .w_full()
             .flex()
             .justify_center()
-            .pt(px(20.))
-            .px(px(20.))
-            .min_h(px(38.))
+            .pt(theme::sp(20.))
+            .px(theme::sp(20.))
+            .min_h(theme::sp(38.))
             .text_size(theme::TEXT_META)
-            .line_height(px(18.))
+            .line_height(theme::sp(18.))
             .text_color(theme::TEXT_3);
         if self.messages.is_empty() {
             return div().into_any_element();
@@ -1398,7 +1403,7 @@ impl Chat {
                 HighlightStyle {
                     color: Some(theme::colour(theme::ACCENT_TEXT)),
                     underline: Some(UnderlineStyle {
-                        thickness: px(1.),
+                        thickness: gpui::px(1.),
                         color: Some(theme::colour(theme::ACCENT_TEXT)),
                         wavy: false,
                     }),
@@ -1418,8 +1423,8 @@ impl Chat {
                 .into_any_element()
         };
         div()
-            .text_size(if big { px(44.) } else { px(14.) })
-            .line_height(if big { px(52.) } else { px(21.) })
+            .text_size(if big { theme::sp(44.) } else { theme::sp(14.) })
+            .line_height(if big { theme::sp(52.) } else { theme::sp(21.) })
             .text_color(if sealed { theme::TEXT_3 } else { theme::TEXT_2 })
             .when(sealed, |d| d.italic())
             .whitespace_normal()
@@ -1428,13 +1433,13 @@ impl Chat {
                     d.flex()
                         .flex_wrap()
                         .items_baseline()
-                        .gap(px(4.))
+                        .gap(theme::sp(4.))
                         .child(content)
                         .child(
                             div()
                                 .flex_none()
-                                .text_size(px(11.))
-                                .line_height(px(14.))
+                                .text_size(theme::sp(11.))
+                                .line_height(theme::sp(14.))
                                 .text_color(theme::TEXT_3)
                                 .child("(edited)"),
                         )
@@ -1459,7 +1464,11 @@ impl Chat {
             .filter(|(_, a)| a.kind == MediaKind::Image)
             .map(|(i, _)| (m.id, i))
             .collect();
-        let mut gallery = div().flex().flex_wrap().gap(px(4.)).max_w(px(520.));
+        let mut gallery = div()
+            .flex()
+            .flex_wrap()
+            .gap(theme::sp(4.))
+            .max_w(theme::sp(520.));
         let mut any_image = false;
         for (i, a) in m.attachments.iter().enumerate() {
             let key = (m.id, i);
@@ -1489,8 +1498,8 @@ impl Chat {
                     gallery = gallery.child(
                         div()
                             .id(("vimg", (m.id as usize).wrapping_mul(8) + i))
-                            .w(px(w))
-                            .h(px(h))
+                            .w(theme::sp(w))
+                            .h(theme::sp(h))
                             .rounded(theme::RADIUS_PANEL)
                             .overflow_hidden()
                             .bg(theme::SURFACE)
@@ -1564,9 +1573,9 @@ impl Chat {
         div()
             .flex()
             .flex_col()
-            .w(px(400.))
+            .w(theme::sp(400.))
             .max_w_full()
-            .p(px(8.))
+            .p(theme::sp(8.))
             .border_1()
             .border_color(theme::BORDER)
             .rounded(theme::RADIUS_PANEL)
@@ -1575,10 +1584,10 @@ impl Chat {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(4.))
-                    .h(px(54.))
-                    .px(px(12.))
-                    .rounded(px(27.))
+                    .gap(theme::sp(4.))
+                    .h(theme::sp(54.))
+                    .px(theme::sp(12.))
+                    .rounded(theme::sp(27.))
                     .bg(gpui::rgb(0x2e2e31))
                     .child(
                         IconButton::new(
@@ -1598,7 +1607,7 @@ impl Chat {
                             .child(format!("{} / {}", model::clock(at), model::clock(length))),
                     )
                     .child(
-                        div().flex_1().min_w_0().px(px(8.)).child(
+                        div().flex_1().min_w_0().px(theme::sp(8.)).child(
                             crate::ui::Slider::new(("vaudio-seek", n), fraction, 0., 1.)
                                 .label("Seek")
                                 .disabled(length <= 0.)
@@ -1660,11 +1669,15 @@ impl Chat {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .h(px(30.))
-                    .px(px(10.))
+                    .gap(theme::sp(6.))
+                    .h(theme::sp(30.))
+                    .px(theme::sp(10.))
                     .text_size(theme::TEXT_META)
-                    .child(Icon::new("volume_up").size(px(14.)).color(theme::TEXT_2))
+                    .child(
+                        Icon::new("volume_up")
+                            .size(theme::sp(14.))
+                            .color(theme::TEXT_2),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -1695,15 +1708,15 @@ impl Chat {
         div()
             .flex()
             .items_center()
-            .gap(px(10.))
-            .w(px(400.))
+            .gap(theme::sp(10.))
+            .w(theme::sp(400.))
             .max_w_full()
-            .p(px(10.))
+            .p(theme::sp(10.))
             .border_1()
             .border_color(theme::BORDER)
             .rounded(theme::RADIUS_PANEL)
             .bg(theme::SURFACE)
-            .child(Icon::new("movie").size(px(24.)).color(theme::TEXT_3))
+            .child(Icon::new("movie").size(theme::sp(24.)).color(theme::TEXT_3))
             .child(
                 div()
                     .flex()
@@ -1747,8 +1760,8 @@ impl Chat {
         let mut row = div()
             .flex()
             .flex_wrap()
-            .gap(px(4.))
-            .mt(px(4.))
+            .gap(theme::sp(4.))
+            .mt(theme::sp(4.))
             .id("vrole-6-1380")
             .role(gpui::Role::Group)
             .aria_label("Reactions");
@@ -1781,9 +1794,9 @@ impl Chat {
                     .id(("vreact", (m.id as usize).wrapping_mul(64) + i))
                     .flex()
                     .items_center()
-                    .gap(px(4.))
-                    .h(px(24.))
-                    .px(px(6.))
+                    .gap(theme::sp(4.))
+                    .h(theme::sp(24.))
+                    .px(theme::sp(6.))
                     .rounded(theme::RADIUS_CONTROL)
                     .border_1()
                     .border_color(if *mine {
@@ -1807,7 +1820,7 @@ impl Chat {
                     .when(can, |d| {
                         d.on_click(cx.listener(move |this, _, _, cx| this.react(&message, &e, cx)))
                     })
-                    .child(div().text_size(px(14.)).child(shown))
+                    .child(div().text_size(theme::sp(14.)).child(shown))
                     .child(
                         div()
                             .text_size(theme::TEXT_META)
@@ -1828,12 +1841,12 @@ impl Chat {
     fn tools(&mut self, m: &Message, view: &View, cx: &mut Context<Self>) -> AnyElement {
         let mut bar = div()
             .absolute()
-            .top(px(-14.))
-            .right(px(16.))
+            .top(theme::sp(-14.))
+            .right(theme::sp(16.))
             .flex()
             .items_center()
-            .gap(px(2.))
-            .p(px(2.))
+            .gap(theme::sp(2.))
+            .p(theme::sp(2.))
             .rounded(theme::RADIUS_CONTROL)
             .border_1()
             .border_color(theme::BORDER)
@@ -1852,7 +1865,7 @@ impl Chat {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(28.))
+                        .size(theme::sp(28.))
                         .rounded(theme::RADIUS_CONTROL)
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::OVERLAY))
@@ -1870,21 +1883,21 @@ impl Chat {
         let reply_id = m.id;
         bar = bar.child(
             IconButton::new(("vtool-reply", id), "reply", "Reply")
-                .icon_size(px(18.))
+                .icon_size(theme::sp(18.))
                 .on_click(cx.listener(move |this, _, w, cx| this.reply(reply_id, w, cx))),
         );
         if m.mine && matches!(m.content, Content::Text { verified: true, .. }) {
             let message = m.clone();
             bar = bar.child(
                 IconButton::new(("vtool-edit", id), "edit", "Edit")
-                    .icon_size(px(18.))
+                    .icon_size(theme::sp(18.))
                     .on_click(cx.listener(move |this, _, w, cx| this.edit(&message, w, cx))),
             );
         }
         let message = m.clone();
         bar.child(
             IconButton::new(("vtool-more", id), "more_horiz", "More")
-                .icon_size(px(18.))
+                .icon_size(theme::sp(18.))
                 .on_click(cx.listener(move |this, e: &ClickEvent, w, cx| {
                     this.more_menu(&message, e.position(), w, cx)
                 })),
@@ -1978,10 +1991,10 @@ impl Chat {
         let picker = self.picker.clone().map(|(found, chosen)| {
             let mut list = popover_surface()
                 .absolute()
-                .bottom(px(52.))
-                .left(px(16.))
-                .w(px(280.))
-                .p(px(4.))
+                .bottom(theme::sp(52.))
+                .left(theme::sp(16.))
+                .w(theme::sp(280.))
+                .p(theme::sp(4.))
                 .id("vrole-4-1525")
                 .role(gpui::Role::ListBox);
             for (i, (label, _)) in found.iter().enumerate() {
@@ -1994,7 +2007,12 @@ impl Chat {
             list
         });
         let tray = (!self.files.is_empty()).then(|| {
-            let mut tray = div().flex().flex_wrap().gap(px(6.)).px(px(12.)).pt(px(8.));
+            let mut tray = div()
+                .flex()
+                .flex_wrap()
+                .gap(theme::sp(6.))
+                .px(theme::sp(12.))
+                .pt(theme::sp(8.));
             for (i, path) in self.files.iter().enumerate() {
                 let name = path
                     .file_name()
@@ -2005,17 +2023,21 @@ impl Chat {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.))
-                        .h(px(32.))
-                        .pl(px(8.))
-                        .pr(px(2.))
+                        .gap(theme::sp(6.))
+                        .h(theme::sp(32.))
+                        .pl(theme::sp(8.))
+                        .pr(theme::sp(2.))
                         .rounded(theme::RADIUS_CONTROL)
                         .border_1()
                         .border_color(theme::BORDER)
                         .bg(theme::SURFACE)
                         .text_size(theme::TEXT_META)
-                        .child(Icon::new("attach_file").size(px(14.)).color(theme::TEXT_3))
-                        .child(div().max_w(px(180.)).truncate().child(name.clone()))
+                        .child(
+                            Icon::new("attach_file")
+                                .size(theme::sp(14.))
+                                .color(theme::TEXT_3),
+                        )
+                        .child(div().max_w(theme::sp(180.)).truncate().child(name.clone()))
                         .child(
                             div()
                                 .text_color(theme::TEXT_3)
@@ -2023,7 +2045,7 @@ impl Chat {
                         )
                         .child(
                             IconButton::new(("vtray-remove", i), "close", format!("Remove {name}"))
-                                .icon_size(px(14.))
+                                .icon_size(theme::sp(14.))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if i < this.files.len() {
                                         this.files.remove(i);
@@ -2040,8 +2062,8 @@ impl Chat {
             .flex()
             .flex_col()
             .flex_none()
-            .px(px(16.))
-            .pb(px(16.))
+            .px(theme::sp(16.))
+            .pb(theme::sp(16.))
             .children(picker)
             .when_some(mode, |d, (_, words)| {
                 d.child(
@@ -2049,8 +2071,8 @@ impl Chat {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .h(px(30.))
-                        .px(px(12.))
+                        .h(theme::sp(30.))
+                        .px(theme::sp(12.))
                         .rounded_t(theme::RADIUS_PANEL)
                         .bg(theme::RAISED)
                         .text_size(theme::TEXT_META)
@@ -2058,7 +2080,7 @@ impl Chat {
                         .child(words)
                         .child(
                             IconButton::new("vwrite-cancel", "close", "Cancel")
-                                .icon_size(px(16.))
+                                .icon_size(theme::sp(16.))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if matches!(this.write, Write::Edit(_)) {
                                         this.composer.update(cx, |f, cx| f.clear(cx));
@@ -2071,11 +2093,11 @@ impl Chat {
             })
             .child(
                 div()
-                    .h(px(24.))
+                    .h(theme::sp(24.))
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .px(px(4.))
+                    .gap(theme::sp(6.))
+                    .px(theme::sp(4.))
                     .text_size(theme::TEXT_META)
                     .text_color(theme::TEXT_2)
                     .id("vtyping")
@@ -2102,16 +2124,16 @@ impl Chat {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(4.))
-                            .min_h(px(44.))
-                            .pl(px(12.))
-                            .pr(px(4.))
-                            .py(px(4.))
+                            .gap(theme::sp(4.))
+                            .min_h(theme::sp(44.))
+                            .pl(theme::sp(12.))
+                            .pr(theme::sp(4.))
+                            .py(theme::sp(4.))
                             .when(view.text.can_attach && can_send, |d| {
                                 d.child(
                                     IconButton::new("vattach", "attach_file", "Attach files")
                                         .medium()
-                                        .icon_size(px(20.))
+                                        .icon_size(theme::sp(20.))
                                         .on_click(
                                             cx.listener(|this, _, _, cx| this.choose_files(cx)),
                                         ),
@@ -2121,7 +2143,7 @@ impl Chat {
                             .child(
                                 IconButton::new("vemoji", "mood", "Emoji")
                                     .medium()
-                                    .icon_size(px(20.))
+                                    .icon_size(theme::sp(20.))
                                     .on_click(cx.listener(|this, e: &ClickEvent, window, cx| {
                                         this.emoji_menu(e.position(), window, cx)
                                     })),
@@ -2129,7 +2151,7 @@ impl Chat {
                             .child({
                                 let send = IconButton::new("vsend", "send", "Send")
                                     .medium()
-                                    .icon_size(px(20.))
+                                    .icon_size(theme::sp(20.))
                                     .on_click(cx.listener(|this, _, w, cx| this.send(w, cx)));
                                 // `.chat__box:focus-within .send` is raised.
                                 if focused {
@@ -2209,14 +2231,14 @@ impl Render for Chat {
             div()
                 .id("vjump")
                 .absolute()
-                .bottom(px(8.))
-                .left(px(16.))
-                .right(px(16.))
+                .bottom(theme::sp(8.))
+                .left(theme::sp(16.))
+                .right(theme::sp(16.))
                 .flex()
                 .items_center()
                 .justify_between()
-                .h(px(28.))
-                .px(px(12.))
+                .h(theme::sp(28.))
+                .px(theme::sp(12.))
                 .rounded(theme::RADIUS_PANEL)
                 .bg(if unseen > 0 {
                     theme::ACCENT
@@ -2261,8 +2283,8 @@ impl Render for Chat {
                 Lightbox::new(
                     "vlightbox",
                     img(shown)
-                        .w(px(w))
-                        .h(px(h))
+                        .w(theme::sp(w))
+                        .h(theme::sp(h))
                         .rounded(theme::RADIUS_PANEL)
                         .shadow(theme::shadow_dialog()),
                     cx.listener(|this, _: &(), _, cx| {

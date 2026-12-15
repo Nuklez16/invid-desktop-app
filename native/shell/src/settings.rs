@@ -4,7 +4,7 @@ mod appearance;
 mod details;
 
 use appearance::AppearanceRow;
-pub(super) use appearance::DisplayPreferences;
+pub(super) use appearance::{DisplayPreferences, SCALES};
 
 use super::{ServerList, integration};
 use crate::focus::KeyboardButton as _;

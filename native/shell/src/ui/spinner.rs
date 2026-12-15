@@ -1,10 +1,11 @@
 //! `.spinner` and `Spinner` (`.busy`) from ui.tsx: a 36px ring with an accent
 //! quarter turning every 0.8s (still under reduced motion), over a label.
 use crate::theme;
+use crate::theme::sp;
 use crate::ui::label::overline;
 use gpui::{
-    App, IntoElement, Pixels, RenderOnce, SharedString, TimedTransformation, Transformation,
-    Window, div, prelude::*, px, radians, svg,
+    App, IntoElement, RenderOnce, SharedString, TimedTransformation, Transformation, Window, div,
+    prelude::*, radians, svg,
 };
 use std::time::Duration;
 
@@ -14,15 +15,15 @@ const ARC: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 
 
 #[derive(IntoElement)]
 pub struct Spinner {
-    size: Pixels,
+    size: gpui::Rems,
 }
 
 impl Spinner {
     pub fn new() -> Self {
-        Self { size: px(36.) }
+        Self { size: sp(36.) }
     }
 
-    pub fn size(mut self, size: Pixels) -> Self {
+    pub fn size(mut self, size: gpui::Rems) -> Self {
         self.size = size;
         self
     }
@@ -84,7 +85,7 @@ impl RenderOnce for Busy {
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(14.))
+            .gap(sp(14.))
             .child(Spinner::new())
             .child(overline(self.label).color(theme::TEXT_2))
     }

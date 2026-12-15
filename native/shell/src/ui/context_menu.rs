@@ -4,12 +4,13 @@
 //! Space runs the active item; Escape or Tab closes it; a press outside it
 //! closes it. Focus goes back to what had it. One menu is open at a time,
 //! drawn by the root view above every other layer.
+use crate::theme::sp;
 use crate::theme::{self, Z};
 use crate::ui::icon::Icon;
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, Global,
     IntoElement, KeyDownEvent, MouseDownEvent, Pixels, Point, Render, Rgba, SharedString, Window,
-    WindowId, anchored, deferred, div, prelude::*, px,
+    WindowId, anchored, deferred, div, prelude::*,
 };
 use std::rc::Rc;
 
@@ -62,11 +63,11 @@ impl Item {
             div()
                 .id("context-menu-reactions")
                 .flex()
-                .gap(px(2.))
-                .pt(px(2.))
-                .px(px(2.))
-                .pb(px(4.))
-                .mb(px(2.))
+                .gap(sp(2.))
+                .pt(sp(2.))
+                .px(sp(2.))
+                .pb(sp(4.))
+                .mb(sp(2.))
                 .border_b_1()
                 .border_color(theme::BORDER)
                 .role(gpui::Role::Group)
@@ -82,10 +83,10 @@ impl Item {
                         .flex_1()
                         .items_center()
                         .justify_center()
-                        .h(px(34.))
+                        .h(sp(34.))
                         .rounded(theme::RADIUS_CONTROL)
                         .bg(theme::RAISED)
-                        .text_size(px(18.))
+                        .text_size(sp(18.))
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::OVERLAY))
                         .on_click(move |_, window, cx| {
@@ -231,7 +232,7 @@ pub fn render_host(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
         deferred(
             anchored()
                 .position(position)
-                .snap_to_window_with_margin(px(8.))
+                .snap_to_window_with_margin(theme::scaled(8., window))
                 .child(menu),
         )
         .priority(Z::Menu.priority())
@@ -299,8 +300,8 @@ impl Render for ContextMenu {
             .enumerate()
             .map(|(index, item)| match item {
                 Item::Separator => div()
-                    .h(px(1.))
-                    .my(px(4.))
+                    .h(sp(1.))
+                    .my(sp(4.))
                     .bg(theme::BORDER)
                     .into_any_element(),
                 Item::Custom(build) => {
@@ -335,10 +336,10 @@ impl Render for ContextMenu {
                         .aria_label(action.label.clone())
                         .flex()
                         .items_center()
-                        .gap(px(10.))
+                        .gap(sp(10.))
                         .w_full()
-                        .min_h(theme::CONTROL_SM + px(4.))
-                        .px(px(10.))
+                        .min_h(theme::CONTROL_SM + sp(4.))
+                        .px(sp(10.))
                         .rounded(theme::RADIUS_CONTROL)
                         .text_size(theme::TEXT_CONTROL)
                         .font_weight(FontWeight::MEDIUM)
@@ -360,7 +361,7 @@ impl Render for ContextMenu {
                         .when_some(action.icon.clone(), |d, name| {
                             d.child(
                                 Icon::new(name)
-                                    .size(px(18.))
+                                    .size(sp(18.))
                                     .color(icon)
                                     .when(!action.disabled, |i| i.hover_color("context-row", lit)),
                             )
@@ -395,8 +396,8 @@ impl Render for ContextMenu {
             .occlude()
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down_out(cx.listener(|_, _: &MouseDownEvent, window, cx| close(window, cx)))
-            .min_w(px(208.))
-            .max_w(px(280.))
+            .min_w(sp(208.))
+            .max_w(sp(280.))
             .border_1()
             .border_color(theme::CONTROL_BORDER)
             .rounded(theme::RADIUS_PANEL)
@@ -404,8 +405,8 @@ impl Render for ContextMenu {
             .shadow(theme::shadow_pop())
             .flex()
             .flex_col()
-            .gap(px(2.))
-            .p(px(6.))
+            .gap(sp(2.))
+            .p(sp(6.))
             .font(theme::ui_font(FontWeight::NORMAL))
             .line_height(gpui::relative(theme::LINE_HEIGHT))
             .children(rows)

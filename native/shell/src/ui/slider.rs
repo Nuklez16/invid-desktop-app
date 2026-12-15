@@ -2,11 +2,12 @@
 //! filled in the accent up to the value, and a 14px thumb. Dragging, a click
 //! on the track, and the arrow, Page, Home and End keys change it.
 use crate::theme;
+use crate::theme::sp;
 use crate::ui::focus;
 use gpui::{
     App, Bounds, BoxShadow, DispatchPhase, ElementId, IntoElement, KeyDownEvent, MouseButton,
     MouseMoveEvent, MouseUpEvent, Pixels, RenderOnce, SharedString, Window, canvas, div, point,
-    prelude::*, px, relative,
+    prelude::*, relative,
 };
 use std::rc::Rc;
 
@@ -102,9 +103,9 @@ impl RenderOnce for Slider {
         let thumb_shadow = if ring {
             vec![BoxShadow {
                 color: theme::colour(theme::ACCENT_LINE),
-                offset: point(px(0.), px(0.)),
-                blur_radius: px(0.),
-                spread_radius: px(3.),
+                offset: point(gpui::px(0.), gpui::px(0.)),
+                blur_radius: gpui::px(0.),
+                spread_radius: theme::scaled(3., window),
                 inset: false,
             }]
         } else {
@@ -115,9 +116,9 @@ impl RenderOnce for Slider {
                     b: 0.,
                     a: 0.5,
                 }),
-                offset: point(px(0.), px(1.)),
-                blur_radius: px(1.5),
-                spread_radius: px(0.),
+                offset: point(gpui::px(0.), theme::scaled(1., window)),
+                blur_radius: theme::scaled(1.5, window),
+                spread_radius: gpui::px(0.),
                 inset: false,
             }]
         };
@@ -125,9 +126,9 @@ impl RenderOnce for Slider {
             let change = change.clone();
             move |x: Pixels, track: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
                 if let Some(change) = &change {
-                    let inner = track.size.width - px(14.);
-                    let share = if inner > px(0.) {
-                        (x - track.left() - px(7.)) / inner
+                    let inner = track.size.width - theme::scaled(14., window);
+                    let share = if inner > gpui::px(0.) {
+                        (x - track.left() - theme::scaled(7., window)) / inner
                     } else {
                         0.
                     };
@@ -148,17 +149,17 @@ impl RenderOnce for Slider {
             .aria_max_numeric_value(max as f64)
             .relative()
             .w_full()
-            .h(px(18.))
+            .h(sp(18.))
             .when(self.disabled, |d| d.opacity(0.5))
             .when(!self.disabled, |d| d.cursor_pointer())
             .group("slider")
             .child(
                 div()
                     .absolute()
-                    .top(px(7.))
+                    .top(sp(7.))
                     .left_0()
                     .right_0()
-                    .h(px(4.))
+                    .h(sp(4.))
                     .rounded(theme::RADIUS_PILL)
                     .bg(theme::CONTROL_BORDER)
                     .child(
@@ -170,11 +171,11 @@ impl RenderOnce for Slider {
                     ),
             )
             .child(
-                div().absolute().top(px(2.)).left_0().right(px(14.)).child(
+                div().absolute().top(sp(2.)).left_0().right(sp(14.)).child(
                     div()
                         .absolute()
                         .left(relative(share))
-                        .size(px(14.))
+                        .size(sp(14.))
                         .rounded(theme::RADIUS_PILL)
                         .bg(theme::TEXT)
                         .group_hover("slider", |s| s.bg(theme::WHITE))

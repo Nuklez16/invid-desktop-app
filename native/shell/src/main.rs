@@ -1,11 +1,10 @@
 //! 1.1.0 development shell. Fresh setup must be requested explicitly.
 #![forbid(unsafe_code)]
+mod advanced;
 mod alerts;
 mod away;
 mod channels;
 mod focus;
-mod identity;
-mod inbox;
 mod integration;
 mod members;
 mod prompt_input;
@@ -32,7 +31,6 @@ use prompt::{Prompt, Step};
 use std::{env, io, path::Path, process::ExitCode};
 
 struct ServerList {
-    identity: identity::Identity,
     away: away::Away,
     display: settings::DisplayPreferences,
     spelling: spelling::Spelling,
@@ -41,8 +39,6 @@ struct ServerList {
     recording: bool,
     /// Saves where the window is; dropped with the view.
     prompt: Option<Prompt>,
-    account_busy: bool,
-    remember: bool,
     focus: gpui::FocusHandle,
     focus_page: FocusPage,
     scroll: gpui::UniformListScrollHandle,
@@ -76,8 +72,6 @@ struct ServerList {
     people: members::State,
     /// Screen sharing: the picker and the share shown.
     stage: stage::Stage,
-    /// Direct messages and friends from Invid.au, shown instead of the list.
-    inbox: inbox::State,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -85,11 +79,8 @@ enum FocusPage {
     #[default]
     Servers,
     ServerEditor,
-    Inbox,
-    InboxEditor,
     Settings,
     Prompt(std::mem::Discriminant<Step>, bool),
-    Busy,
 }
 
 enum Line {
@@ -196,7 +187,7 @@ impl ServerList {
     }
 
     fn open_settings(&mut self, cx: &mut Context<Self>) {
-        if self.prompt.is_none() && !self.account_busy {
+        if self.prompt.is_none() {
             self.settings = Some(self.settings_panel(cx));
             cx.notify();
         }
@@ -230,10 +221,7 @@ impl ServerList {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.account_busy {
-            return;
-        }
-        self.identity.input();
+        invid_shell::screens::messages::model::input(cx);
         self.away.input();
         let key = &event.keystroke;
         let composing = self.settings.is_none() && self.editor().is_some_and(Prompt::composing);
@@ -257,13 +245,6 @@ impl ServerList {
                 return;
             }
         }
-        if self.identity.menu {
-            self.identity.menu = false;
-            cx.notify();
-            if event.keystroke.key == "escape" {
-                return;
-            }
-        }
         if self.settings_key(event, cx) {
             return;
         }
@@ -274,7 +255,6 @@ impl ServerList {
             match key.key.as_str() {
                 "escape" => {
                     self.prompt = None;
-                    self.remember = false;
                     self.status = "Cancelled".into();
                 }
                 "enter" if !event.is_held => self.submit(cx),
@@ -285,15 +265,9 @@ impl ServerList {
                         p.edit(None, &value, false, None);
                     }
                 }
-                "r" if key.modifiers.control && matches!(p.step, Step::Password(_)) => {
-                    self.remember = !self.remember
-                }
                 _ => return,
             }
             cx.notify();
-            return;
-        }
-        if self.inbox_key(event, cx) {
             return;
         }
         if self.connected && (self.member_key(event, cx) || self.text_key(event, cx)) {
@@ -320,16 +294,6 @@ impl ServerList {
         }
         if key.modifiers.control && !event.is_held && self.pending.is_none() {
             match key.key.as_str() {
-                "l" => {
-                    self.prompt = Some(Prompt::new(Step::Username));
-                    cx.notify();
-                    return;
-                }
-                "o" => {
-                    self.prompt = Some(Prompt::new(Step::Logout));
-                    cx.notify();
-                    return;
-                }
                 "y" => {
                     self.sync_servers(Some(self.sync != Some(true)), cx);
                     return;
@@ -427,10 +391,6 @@ impl ServerList {
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
-        use invid_core::{
-            account::{Error, Login},
-            discovery::AccountRequest,
-        };
         let Some(p) = self.prompt.take() else { return };
         if p.composing()
             || (p.value.is_empty() && !p.confirms() && !matches!(p.step, Step::Name(_)))
@@ -443,76 +403,26 @@ impl ServerList {
             return;
         }
         let (step, value) = p.into_parts();
-        let request = match step {
-            Step::Username => {
-                self.prompt = Some(Prompt::new(Step::Password(value.to_string())));
-                cx.notify();
-                return;
-            }
+        match step {
             Step::Server(index) => {
                 if self.selected == Some(index) {
                     self.start(Some(value), cx);
                 }
-                return;
             }
             Step::Trust {
                 index, fingerprint, ..
-            } => {
-                self.trust(index, fingerprint, cx);
-                return;
-            }
-            Step::Remove(index) => {
-                self.remove(index, cx);
-                return;
-            }
-            Step::Address | Step::Name(_) => return,
-            Step::Password(name) => AccountRequest::Login(name, value, self.remember),
-            Step::Code(c) => AccountRequest::Verify(c, value, self.remember),
-            Step::Logout => AccountRequest::Logout,
-            Step::Inbox | Step::Message | Step::Ask(_) => return,
-        };
-        self.account_busy = true;
-        let job = self.discovery.account(request);
-        cx.spawn(async move |this, cx| {
-            let result = job.await;
-            let _ = this.update(cx, |view, cx| {
-                view.account_busy = false;
-                view.status = match result {
-                    Ok(Some(Login::TwoFactor(c))) => {
-                        view.prompt = Some(Prompt::new(Step::Code(c)));
-                        "Verification required".into()
-                    }
-                    Ok(Some(Login::SignedIn(u))) => {
-                        let msg = format!("Signed in as {}", u.username);
-                        view.signed_in(u, cx);
-                        msg
-                    }
-                    Ok(None) => {
-                        view.signed_out(cx);
-                        "Signed out".into()
-                    }
-                    Err(Error::AlreadySignedIn) => {
-                        "Already signed in · sign out to switch accounts".into()
-                    }
-                    Err(Error::Refused) => "Sign-in refused".into(),
-                    Err(Error::Storage) => "Cannot access the protected account".into(),
-                    Err(_) => "Account request failed".into(),
-                };
-                if view.prompt.is_none() {
-                    view.remember = false;
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            } => self.trust(index, fingerprint, cx),
+            Step::Remove(index) => self.remove(index, cx),
+            // Signing in and out is the log-in card's and the account menu's.
+            _ => {}
+        }
     }
     /// Bring the saved servers in line with the account's other devices,
     /// first recording a new choice. Skipped while connected or busy: a
     /// session addresses its server by position in the list.
     fn sync_servers(&mut self, choice: Option<bool>, cx: &mut Context<Self>) {
         use invid_core::bookmarks_sync::SyncError;
-        if self.pending.is_some() || self.prompt.is_some() || self.account_busy {
+        if self.pending.is_some() || self.prompt.is_some() {
             return;
         }
         if choice.is_none() && self.sync != Some(true) {
@@ -787,9 +697,7 @@ impl ServerList {
                     let visible = view
                         .text
                         .as_ref()
-                        .filter(|_| {
-                            !view.inbox.open && view.settings.is_none() && view.prompt.is_none()
-                        })
+                        .filter(|_| view.settings.is_none() && view.prompt.is_none())
                         .map(|p| p.channel.as_str());
                     if connected {
                         if !std::sync::Arc::ptr_eq(&text.badges, &view.text_view.badges) {
@@ -886,31 +794,10 @@ impl ServerList {
 
 impl Render for ServerList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.display.apply_scale(window);
-        let unread = self.inbox.unread();
-        tray::set_unread(cx, unread);
-        let title = if unread == 0 {
-            "Invid".to_string()
-        } else {
-            format!("({unread}) Invid")
-        };
-        if window.window_title() != title {
-            window.set_window_title(&title);
-        }
-        self.inbox
-            .reading(self.alerts.focused && self.settings.is_none() && self.prompt.is_none());
-        let page = if self.account_busy {
-            FocusPage::Busy
-        } else if self.settings.is_some() {
+        let page = if self.settings.is_some() {
             FocusPage::Settings
         } else if let Some(prompt) = &self.prompt {
             FocusPage::Prompt(std::mem::discriminant(&prompt.step), prompt.error.is_some())
-        } else if self.inbox.open {
-            if self.inbox.editor().is_some() {
-                FocusPage::InboxEditor
-            } else {
-                FocusPage::Inbox
-            }
         } else if self.editor().is_some() {
             FocusPage::ServerEditor
         } else {
@@ -925,19 +812,15 @@ impl Render for ServerList {
             .role(gpui::Role::Group)
             .track_focus(&self.focus)
             .tab_group()
-            .on_mouse_move(cx.listener(|v, _, _, _| v.identity.input()))
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|v, _, window, cx| {
-                    v.identity.input();
                     v.away.input();
                     window.focus(&v.focus, cx);
                 }),
             )
-            .on_scroll(cx.listener(|v, _, _, _| v.identity.input()))
             .capture_key_down(cx.listener(|v, event, window, cx| {
-                if !v.account_busy && v.ptt_key(event, cx) {
-                    v.identity.input();
+                if v.ptt_key(event, cx) {
                     v.away.input();
                     window.prevent_default();
                     cx.stop_propagation();
@@ -961,32 +844,21 @@ impl Render for ServerList {
                     .flex_wrap()
                     .child(div().text_xl().child("Invid"))
                     .when(
-                        !matches!(
-                            page,
-                            FocusPage::Busy | FocusPage::Prompt(..) | FocusPage::Settings
-                        ),
+                        !matches!(page, FocusPage::Prompt(..) | FocusPage::Settings),
                         |header| {
-                            header
-                                .child(self.inbox_button(cx))
-                                .child(self.alerts_button(cx))
-                                .child(self.account_button(cx))
-                                .child(
-                                    div()
-                                        .id("settings")
-                                        .text_sm()
-                                        .cursor_pointer()
-                                        .keyboard_button()
-                                        .aria_label("Settings")
-                                        .on_click(cx.listener(|v, _, _, cx| v.open_settings(cx)))
-                                        .child("Settings"),
-                                )
+                            header.child(
+                                div()
+                                    .id("settings")
+                                    .text_sm()
+                                    .cursor_pointer()
+                                    .keyboard_button()
+                                    .aria_label("Settings")
+                                    .on_click(cx.listener(|v, _, _, cx| v.open_settings(cx)))
+                                    .child("Settings"),
+                            )
                         },
                     ),
             );
-        let base = base.when(self.identity.menu, |b| b.child(self.account_menu(cx)));
-        if self.account_busy {
-            return base.child("Contacting Invid.au…");
-        }
         if let Some(s) = &mut self.settings {
             s.prepare_row_focus(cx);
         }
@@ -1091,29 +963,6 @@ impl Render for ServerList {
                         ),
                 );
             }
-            if matches!(p.step, Step::Password(_)) {
-                form = form.child(
-                    div()
-                        .id("remember")
-                        .cursor_pointer()
-                        .keyboard_button()
-                        .aria_label("Remember me")
-                        .aria_toggled(if self.remember {
-                            gpui::Toggled::True
-                        } else {
-                            gpui::Toggled::False
-                        })
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.remember = !view.remember;
-                            cx.notify();
-                        }))
-                        .child(if self.remember {
-                            "☑ Remember me · Ctrl+R"
-                        } else {
-                            "☐ Remember me · Ctrl+R"
-                        }),
-                );
-            }
             return form
                 .child(
                     div()
@@ -1150,14 +999,10 @@ impl Render for ServerList {
                         .aria_label("Cancel")
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.prompt = None;
-                            view.remember = false;
                             cx.notify();
                         }))
                         .child("Cancel · Esc"),
                 );
-        }
-        if self.inbox.open {
-            return base.child(self.inbox_panel(cx));
         }
         let text = self.connected.then(|| self.text_panel(cx)).flatten();
         let people = self.connected.then(|| self.member_panel(cx)).flatten();
@@ -1494,9 +1339,6 @@ impl Render for ServerList {
                     .gap_3()
                     .text_sm()
                     .flex_wrap()
-                    .when(!self.identity.menu, |row| {
-                        row.child(self.identity.auth_button(cx))
-                    })
                     .child(
                         div()
                             .id("add-server")
@@ -1633,6 +1475,147 @@ fn main() -> ExitCode {
     }
 }
 
+/// The new messages screen in the window's frame, with the legacy panel as
+/// voice mode until the voice screens exist.
+fn wire_messages(
+    window: &mut Window,
+    state: gpui::Entity<invid_shell::state::AppState>,
+    list: gpui::Entity<ServerList>,
+    tracker: gpui::Entity<invid_shell::window_state::Tracker>,
+    discovery: std::sync::Arc<Discovery>,
+    profile: std::sync::Arc<NativeProfile>,
+    cx: &mut App,
+) -> gpui::Entity<invid_shell::root::Root> {
+    use invid_shell::screens::messages::{model, screen};
+    let account = cx.new(|cx| model::Account::new(discovery.clone(), profile.clone(), cx));
+    // Voice mode is its own screen (`screens::voice`).
+    let voice_screen =
+        invid_shell::screens::voice::start(profile.clone(), discovery.clone(), &state, window, cx);
+    let screen = cx.new(|cx| screen::MessagesScreen::new(account, state.clone(), window, cx));
+    // The voice bar sits above the account row on the messages sidebar too,
+    // and voice mode shows the same account row.
+    let bar = voice_screen.read(cx).bar().clone();
+    let voice_for_bar = voice_screen.downgrade();
+    let bars = cx.observe(&screen, move |screen, cx| {
+        let Some(sidebar) = screen.read(cx).sidebar().cloned() else {
+            return;
+        };
+        if sidebar.read(cx).voice_bar.is_none() {
+            let footer = sidebar.read(cx).account.clone();
+            sidebar.update(cx, |s, cx| {
+                s.voice_bar = Some(bar.clone().into());
+                cx.notify();
+            });
+            if let Some(voice) = voice_for_bar.upgrade() {
+                voice.update(cx, |v, cx| v.set_account(footer.into(), cx));
+            }
+        }
+    });
+    // Settings and the tray share one mute.
+    let voice = list.downgrade();
+    cx.set_global(model::PrefsHook(std::rc::Rc::new(move |prefs, cx| {
+        if let Some(list) = voice.upgrade() {
+            list.update(cx, |v, cx| {
+                if v.alerts.quiet != prefs.muted {
+                    v.set_quiet(prefs.muted, cx);
+                }
+            });
+        }
+    })));
+    if integration::autostart_available() {
+        cx.set_global(screen::Autostart {
+            get: std::rc::Rc::new(integration::autostart_enabled),
+            set: std::rc::Rc::new(integration::set_autostart),
+        });
+    }
+    let quit = cx.subscribe(&screen, |_, event, cx| {
+        if *event == screen::ScreenEvent::Quit {
+            cx.quit();
+        }
+    });
+    // The window title and the taskbar carry the unread count.
+    let handle = window.window_handle();
+    let titles = cx.observe(&state, move |state, cx| {
+        let unread = state.read(cx).messages_unread;
+        tray::set_unread(cx, unread as u64);
+        let title = if unread == 0 {
+            "Invid".to_string()
+        } else {
+            format!("({unread}) Invid")
+        };
+        let _ = handle.update(cx, |_, window, _| {
+            if window.window_title() != title {
+                window.set_window_title(&title);
+            }
+        });
+    });
+    let root = cx.new(|cx| {
+        let mut root =
+            invid_shell::root::Root::new(state, screen.clone().into(), Some(tracker), cx);
+        root.set_voice(voice_screen.into(), cx);
+        let focus = screen.downgrade();
+        root.on_messages_shortcut(move |window, cx| {
+            if let Some(screen) = focus.upgrade() {
+                screen::focus_messages(&screen, window, cx);
+            }
+        });
+        root
+    });
+    cx.set_global(LegacyList(list.downgrade()));
+    advanced::register(list, cx);
+    let titlebar = root.read(cx).titlebar().clone();
+    screen.update(cx, |s, cx| s.attach(titlebar, cx));
+    quit.detach();
+    titles.detach();
+    bars.detach();
+    root
+}
+
+/// The old server list, kept for Settings' Advanced tab and update checks
+/// until those move out of it; voice mode is `screens::voice`.
+struct LegacyList(gpui::WeakEntity<ServerList>);
+
+impl gpui::Global for LegacyList {}
+
+/// The tray's Check for updates: run the check and show its result in
+/// Settings' Advanced tab.
+fn check_updates(handle: gpui::WindowHandle<invid_shell::root::Root>, cx: &mut App) {
+    let _ = handle.update(cx, |root, window, cx| {
+        let _ = root;
+        if let Some(list) = cx.try_global::<LegacyList>().and_then(|l| l.0.upgrade()) {
+            list.update(cx, |v, cx| v.check_updates(cx));
+        }
+        if let Ok(screen) = root
+            .messages()
+            .clone()
+            .downcast::<invid_shell::screens::messages::screen::MessagesScreen>()
+        {
+            screen.update(cx, |s, cx| s.open_settings("advanced", window, cx));
+        }
+    });
+}
+
+/// Mute or unmute every notification from the tray menu.
+fn set_muted(muted: bool, cx: &mut App) {
+    use invid_shell::screens::messages::model::Current;
+    if let Some(messenger) = cx.try_global::<Current>().and_then(|c| c.0.upgrade()) {
+        messenger.update(cx, |m, cx| {
+            let mut prefs = m.prefs;
+            prefs.muted = muted;
+            m.set_prefs(prefs, cx);
+        });
+    } else if let Some(hook) = cx
+        .try_global::<invid_shell::screens::messages::model::PrefsHook>()
+        .map(|h| h.0.clone())
+    {
+        let prefs = invid_core::settings::MessagePrefs {
+            muted,
+            ..Default::default()
+        };
+        hook(prefs, cx);
+    }
+}
+
 fn launch(
     profile: NativeProfile,
     installed: bool,
@@ -1654,8 +1637,10 @@ fn launch(
     let unconfigured = profile.is_unconfigured();
     let display = settings::DisplayPreferences::load(profile.folder());
     cx.set_reduce_motion(display.reduce_motion());
+    display.apply_scale(cx);
     let profile_for_view = profile.clone();
-    let (voice_profile, voice_discovery) = (profile.clone(), worker.clone());
+    let profile_for_messages = profile.clone();
+    let discovery_for_messages = worker.clone();
 
     let root = profile.folder().to_path_buf();
     // Window placement is kept beside the profile.
@@ -1680,7 +1665,11 @@ fn launch(
                 alerts::listen(window, cx);
                 let tracker = invid_shell::window_state::Tracker::new(window, cx, state_dir);
                 let focus = cx.focus_handle();
-                window.focus(&focus, cx);
+                let state = cx.new(|_| invid_shell::state::AppState {
+                    voice: Some(Default::default()),
+                    ..Default::default()
+                });
+                let voice_state = state.clone();
                 let list = cx.new(|cx| {
                     // The choice is read from the protected profile, then
                     // the list is kept in step about once a minute.
@@ -1705,15 +1694,15 @@ fn launch(
                         }
                     })
                     .detach();
-                    cx.on_focus_lost(window, |view: &mut ServerList, window, cx| {
-                        window.focus(&view.focus, cx);
+                    // In voice mode the legacy panel keeps the keyboard.
+                    cx.on_focus_lost(window, move |view: &mut ServerList, window, cx| {
+                        if voice_state.read(cx).mode == invid_shell::state::Mode::Voice {
+                            window.focus(&view.focus, cx);
+                        }
                     })
                     .detach();
                     cx.observe_window_activation(window, |v: &mut ServerList, w, _| {
                         v.alerts.focused = w.is_window_active();
-                        v.inbox.reading(
-                            v.alerts.focused && v.settings.is_none() && v.prompt.is_none(),
-                        );
                         if !w.is_window_active() {
                             v.focus_lost();
                         }
@@ -1724,12 +1713,10 @@ fn launch(
                     let entity = cx.entity();
                     cx.defer(move |cx| {
                         entity.update(cx, |v: &mut ServerList, cx| {
-                            v.restore_identity(cx);
                             v.bind(&v.profile.audio_prefs(), cx)
                         })
                     });
                     ServerList {
-                        identity: Default::default(),
                         display,
                         away: away::Away::new(profile_for_view.away_preferences()),
                         spelling: spelling::Spelling::new(profile_for_view.folder().to_path_buf()),
@@ -1737,8 +1724,6 @@ fn launch(
                         ptt: Default::default(),
                         recording: false,
                         prompt: None,
-                        account_busy: false,
-                        remember: false,
                         focus,
                         focus_page: FocusPage::default(),
                         scroll: gpui::UniformListScrollHandle::new(),
@@ -1766,44 +1751,49 @@ fn launch(
                         text_view: Default::default(),
                         people: Default::default(),
                         stage: Default::default(),
-                        inbox: Default::default(),
                     }
                 });
-                let state = cx.new(|_| invid_shell::state::AppState::default());
-                // Voice mode is its own screen (`screens::voice`).
-                let voice = invid_shell::screens::voice::start(
-                    voice_profile.clone(),
-                    voice_discovery.clone(),
-                    &state,
+                wire_messages(
                     window,
+                    state,
+                    list,
+                    tracker,
+                    discovery_for_messages,
+                    profile_for_messages,
                     cx,
-                );
-                cx.new(|cx| {
-                    let mut root =
-                        invid_shell::root::Root::new(state, list.into(), Some(tracker), cx);
-                    root.set_voice(voice.into(), cx);
-                    root
-                })
+                )
             },
         );
         cx.activate(true);
         window
     };
     let muted = alerts::load_quiet(&root).unwrap_or_else(|| profile.mute_notifications());
-    integration::open_on_launch(cx, root.clone(), hidden, muted, open, move |window, app| {
-        if let Some(handle) = window {
-            let _ = handle.update(app, |root, _, cx| {
-                if let Ok(list) = root.messages().clone().downcast::<ServerList>() {
-                    list.update(cx, |view, cx| view.toggle_alerts(cx));
-                }
-            });
-        } else {
-            let muted = !tray::notifications_muted(app);
-            if alerts::save_quiet(&root, muted).is_ok() {
-                tray::set_notifications_muted(app, muted);
+    let saved = profile.clone();
+    let checks = updates.is_some();
+    integration::open_on_launch(
+        cx,
+        root.clone(),
+        hidden,
+        muted,
+        open,
+        move |window, app| {
+            if let Some(handle) = window {
+                let _ = handle.update(app, |_, _, cx| {
+                    set_muted(!tray::notifications_muted(cx), cx)
+                });
             } else {
-                eprintln!("Could not save the notification preference.");
+                let muted = !tray::notifications_muted(app);
+                let mut prefs = saved.message_prefs();
+                prefs.muted = muted;
+                if saved.save_message_prefs(prefs).is_ok()
+                    && alerts::save_quiet(&root, muted).is_ok()
+                {
+                    tray::set_notifications_muted(app, muted);
+                } else {
+                    eprintln!("Could not save the notification preference.");
+                }
             }
-        }
-    });
+        },
+        checks.then_some(check_updates),
+    );
 }

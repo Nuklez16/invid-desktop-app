@@ -12,7 +12,7 @@ use crate::{
 };
 use gpui::{
     Context, Entity, FontWeight, IntoElement, ObjectFit, Render, RenderImage, SharedString,
-    Subscription, Task, Window, div, img, prelude::*, px,
+    Subscription, Task, Window, div, img, prelude::*,
 };
 #[cfg(windows)]
 use invid_core::share::Area;
@@ -213,15 +213,17 @@ impl Render for Stage {
         };
         // `.stage`: equal columns, at most 55% of the column; a tile's
         // video at most 46% of the window's height.
-        let viewport = f32::from(window.viewport_size().height);
+        // In 100% pixels, as the sizes below are written.
+        let viewport =
+            f32::from(window.viewport_size().height) / theme::scaled(1., window).as_f32();
         let column = (viewport - 64. - 72.).max(120.);
         let cap = (column * 0.55 - 24.).min(viewport * 0.46).max(80.) - 2.;
         let mut row = div()
             .flex()
             .flex_none()
-            .gap(px(8.))
-            .px(px(16.))
-            .py(px(12.))
+            .gap(theme::sp(8.))
+            .px(theme::sp(16.))
+            .py(theme::sp(12.))
             .border_b_1()
             .border_color(theme::BORDER)
             .bg(theme::SUNKEN)
@@ -252,7 +254,7 @@ impl Render for Stage {
                     .flex()
                     .flex_1()
                     .min_w_0()
-                    .h(px(tall))
+                    .h(theme::sp(tall))
                     .rounded(theme::RADIUS_PANEL)
                     .border_1()
                     .border_color(theme::CONTROL_BORDER)
@@ -273,7 +275,7 @@ impl Render for Stage {
                                     .items_center()
                                     .child(img(p).size_full().object_fit(ObjectFit::Contain)),
                                 None => d
-                                    .p(px(12.))
+                                    .p(theme::sp(12.))
                                     .text_size(theme::TEXT_META)
                                     .text_color(theme::TEXT_3)
                                     .child(format!("Waiting for {name}'s screen…")),
@@ -283,19 +285,19 @@ impl Render for Stage {
                     .child(
                         div()
                             .absolute()
-                            .left(px(8.))
-                            .bottom(px(8.))
+                            .left(theme::sp(8.))
+                            .bottom(theme::sp(8.))
                             .flex()
                             .items_center()
-                            .gap(px(6.))
-                            .pl(px(8.))
-                            .pr(px(4.))
-                            .py(px(2.))
+                            .gap(theme::sp(6.))
+                            .pl(theme::sp(8.))
+                            .pr(theme::sp(4.))
+                            .py(theme::sp(2.))
                             .rounded(theme::RADIUS_CONTROL)
                             .bg(caption_bg)
                             .text_size(theme::TEXT_META)
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(Icon::new("cast").size(px(16.)).color(theme::TEXT))
+                            .child(Icon::new("cast").size(theme::sp(16.)).color(theme::TEXT))
                             .child(format!("{name}'s screen"))
                             .child(
                                 IconButton::new(
@@ -353,8 +355,8 @@ impl Render for Stage {
                         d.child(
                             div()
                                 .absolute()
-                                .top(px(8.))
-                                .right(px(8.))
+                                .top(theme::sp(8.))
+                                .right(theme::sp(8.))
                                 .rounded(theme::RADIUS_CONTROL)
                                 .bg(caption_bg)
                                 .child(
@@ -409,7 +411,7 @@ impl Render for Stage {
         if !waiting.is_empty() && full.is_none() {
             let max = invid_core::share::MAX_TILES;
             let room = watched.len() < max;
-            let mut list = div().flex().flex_col().gap(px(6.)).justify_center();
+            let mut list = div().flex().flex_col().gap(theme::sp(6.)).justify_center();
             for (user, name) in waiting {
                 let user = *user;
                 let none_yet = watched.is_empty();

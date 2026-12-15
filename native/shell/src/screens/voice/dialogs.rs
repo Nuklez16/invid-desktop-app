@@ -13,7 +13,6 @@ use crate::{
 };
 use gpui::{
     AnyElement, Context, Focusable, FontWeight, IntoElement, SharedString, Window, div, prelude::*,
-    px,
 };
 use invid_core::{
     community::{KeyTrust, Request},
@@ -29,8 +28,8 @@ fn fact(label: &'static str, value: impl Into<SharedString>) -> impl IntoElement
     div()
         .flex()
         .justify_between()
-        .gap(px(12.))
-        .py(px(4.))
+        .gap(theme::sp(12.))
+        .py(theme::sp(4.))
         .text_size(theme::TEXT_CONTROL)
         .child(div().text_color(theme::TEXT_3).child(label))
         .child(div().text_color(theme::TEXT_2).child(value.into()))
@@ -60,7 +59,7 @@ pub fn render(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(6.))
+                        .gap(theme::sp(6.))
                         .child(super::screen::field_label(t.label.clone()))
                         .child(field),
                 )
@@ -89,7 +88,7 @@ pub fn render(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(6.))
+                        .gap(theme::sp(6.))
                         .child(super::screen::field_label("Name"))
                         .child(field)
                         .when_some(error, |d, e| {
@@ -159,7 +158,7 @@ pub fn render(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(6.))
+                        .gap(theme::sp(6.))
                         .child(super::screen::field_label("Name"))
                         .child(field)
                         .when_some(error, |d, e| {
@@ -172,7 +171,7 @@ pub fn render(
                         }),
                 );
             if is_category {
-                let mut icons = div().flex().flex_wrap().gap(px(4.));
+                let mut icons = div().flex().flex_wrap().gap(theme::sp(4.));
                 for (i, (icon, label)) in invid_core::sidebar::CATEGORY_ICONS.iter().enumerate() {
                     let cat = id.clone();
                     icons = icons.child(
@@ -193,7 +192,7 @@ pub fn render(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(6.))
+                        .gap(theme::sp(6.))
                         .child(overline("Icon"))
                         .child(icons),
                 );
@@ -239,7 +238,7 @@ pub fn render(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(12.))
+                        .gap(theme::sp(12.))
                         .child(
                             div().flex_1().child(
                                 Slider::new("vask-volume-slider", level * 100., 0., 200.)
@@ -260,7 +259,7 @@ pub fn render(
                         )
                         .child(
                             div()
-                                .w(px(48.))
+                                .w(theme::sp(48.))
                                 .text_right()
                                 .child(format!("{}%", (level * 100.).round())),
                         ),
@@ -324,16 +323,16 @@ fn client_info(
     let own_code = view.community.security.own_code.clone();
     let devices = view.community.security.own_devices.clone();
     let quality = view.community.quality.get(&user).copied();
-    let mut body = div().flex().flex_col().gap(px(4.));
+    let mut body = div().flex().flex_col().gap(theme::sp(4.));
     body = body.child(
         div()
             .flex()
             .items_center()
-            .gap(px(12.))
-            .pb(px(8.))
+            .gap(theme::sp(12.))
+            .pb(theme::sp(8.))
             .child(
                 crate::ui::Avatar::new(name.clone())
-                    .size(px(48.))
+                    .size(theme::sp(48.))
                     .round(true),
             )
             .child(
@@ -342,7 +341,7 @@ fn client_info(
                     .flex_col()
                     .child(
                         div()
-                            .text_size(px(18.))
+                            .text_size(theme::sp(18.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(name.clone()),
                     )
@@ -381,7 +380,7 @@ fn client_info(
     if let Some(q) = quality {
         body = body.child(fact("Connection", model::quality_text(&q)));
     }
-    body = body.child(div().pt(px(12.)).child(overline("Security code")));
+    body = body.child(div().pt(theme::sp(12.)).child(overline("Security code")));
     if me {
         body = body
             .child(
@@ -396,7 +395,7 @@ fn client_info(
         if !devices.is_empty() {
             body = body.child(
                 div()
-                    .pt(px(12.))
+                    .pt(theme::sp(12.))
                     .child(overline("Your devices on this server")),
             );
             for (i, d) in devices.iter().enumerate() {
@@ -405,9 +404,9 @@ fn client_info(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.))
-                        .py(px(4.))
-                        .child(Icon::new("devices").size(px(16.)).color(theme::TEXT_3))
+                        .gap(theme::sp(8.))
+                        .py(theme::sp(4.))
+                        .child(Icon::new("devices").size(theme::sp(16.)).color(theme::TEXT_3))
                         .child(div().flex_1().truncate().font(style::mono_font()).text_size(theme::TEXT_META).child(d.device_id.clone()))
                         .child(if d.current {
                             div().text_size(theme::TEXT_META).text_color(theme::ONLINE).child("This device").into_any_element()
@@ -502,7 +501,7 @@ fn bans(
     if list.is_none() {
         session.request(Request::ListBans);
     }
-    let mut body = div().flex().flex_col().gap(px(4.));
+    let mut body = div().flex().flex_col().gap(theme::sp(4.));
     match list {
         None => body = body.child(div().text_color(theme::TEXT_3).child("Loading…")),
         Some(b) if b.is_empty() => {
@@ -517,8 +516,8 @@ fn bans(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.))
-                            .py(px(6.))
+                            .gap(theme::sp(8.))
+                            .py(theme::sp(6.))
                             .child(
                                 div()
                                     .flex()
@@ -596,7 +595,7 @@ fn member_roles(
         })
         .unwrap_or_default();
     let standing = &view.board.standing;
-    let mut body = div().flex().flex_col().gap(px(6.));
+    let mut body = div().flex().flex_col().gap(theme::sp(6.));
     for (i, role) in view.community.roles.iter().rev().enumerate() {
         if role.id == "everyone" {
             continue;
@@ -642,7 +641,7 @@ fn roles(
     let Some(view) = session.connected_view() else {
         return div().into_any_element();
     };
-    let mut body = div().flex().flex_col().gap(px(2.));
+    let mut body = div().flex().flex_col().gap(theme::sp(2.));
     for (i, role) in view.community.roles.iter().rev().enumerate() {
         let colour = role
             .colour
@@ -656,8 +655,8 @@ fn roles(
             div()
                 .flex()
                 .items_center()
-                .gap(px(8.))
-                .h(px(36.))
+                .gap(theme::sp(8.))
+                .h(theme::sp(36.))
                 .child(style::dot(10., colour))
                 .child(
                     div()
@@ -695,7 +694,7 @@ fn roles(
         );
     }
     Dialog::new("vroles", "Roles", dismiss)
-        .width(px(560.))
+        .width(theme::sp(560.))
         .child(body)
         .footer(
             Button::new("vroles-close", "Close")
@@ -727,7 +726,7 @@ fn files(
             },
         );
     }
-    let mut body = div().flex().flex_col().gap(px(4.));
+    let mut body = div().flex().flex_col().gap(theme::sp(4.));
     match files {
         None => body = body.child(div().text_color(theme::TEXT_3).child("Loading…")),
         Some(list) if list.files.is_empty() => {
@@ -744,9 +743,9 @@ fn files(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.))
-                        .py(px(4.))
-                        .child(Icon::new("draft").size(px(18.)).color(theme::TEXT_3))
+                        .gap(theme::sp(8.))
+                        .py(theme::sp(4.))
+                        .child(Icon::new("draft").size(theme::sp(18.)).color(theme::TEXT_3))
                         .child(div().flex_1().truncate().child(f.name.clone()))
                         .child(
                             div()
@@ -784,7 +783,7 @@ fn files(
         }
     }
     Dialog::new("vfiles", format!("Files in #{name}"), dismiss)
-        .width(px(560.))
+        .width(theme::sp(560.))
         .child(body)
         .footer(
             Button::new("vfiles-close", "Close")
@@ -806,7 +805,7 @@ fn permissions(
     let Some(c) = model::find_channel(&view.channels, &channel) else {
         return div().into_any_element();
     };
-    let mut body = div().flex().flex_col().gap(px(12.));
+    let mut body = div().flex().flex_col().gap(theme::sp(12.));
     for role in view.community.roles.iter().rev() {
         let entry = c
             .details
@@ -818,7 +817,7 @@ fn permissions(
                 target: role.id.clone(),
                 ..Default::default()
             });
-        let mut grid = div().flex().flex_col().gap(px(2.));
+        let mut grid = div().flex().flex_col().gap(theme::sp(2.));
         for (key, label, voice_only) in invid_core::sidebar::CHANNEL_PERMISSIONS {
             if voice_only && !c.voice {
                 continue;
@@ -872,13 +871,13 @@ fn permissions(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.))
+                .gap(theme::sp(6.))
                 .child(overline(role.name.clone()))
                 .child(grid),
         );
     }
     Dialog::new("vperms", format!("Permissions for #{}", c.name), dismiss)
-        .width(px(560.))
+        .width(theme::sp(560.))
         .child(body)
         .footer(
             Button::new("vperms-close", "Done")

@@ -10,7 +10,7 @@ use crate::{
 };
 use gpui::{
     App, Context, Entity, FontWeight, IntoElement, Render, RenderImage, SharedString, Subscription,
-    Task, Window, div, img, prelude::*, px,
+    Task, Window, div, img, prelude::*,
 };
 use invid_core::{
     session::View,
@@ -220,9 +220,9 @@ impl Render for SharePanel {
             .flex()
             .items_center()
             .justify_between()
-            .px(px(12.))
-            .pt(px(8.))
-            .pb(px(4.))
+            .px(theme::sp(12.))
+            .pt(theme::sp(8.))
+            .pb(theme::sp(4.))
             .child(
                 div()
                     .text_size(theme::TEXT_BODY)
@@ -231,21 +231,26 @@ impl Render for SharePanel {
             )
             .child(
                 IconButton::new("vshare-close", "close", "Close")
-                    .icon_size(px(18.))
+                    .icon_size(theme::sp(18.))
                     .on_click(cx.listener(|this, _, window, cx| (this.close)(window, cx))),
             );
-        let body = div().flex().flex_col().gap(px(12.)).px(px(12.)).py(px(8.));
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(theme::sp(12.))
+            .px(theme::sp(12.))
+            .py(theme::sp(8.));
         let foot = div()
             .flex()
             .justify_end()
-            .gap(px(8.))
-            .px(px(12.))
-            .pt(px(4.))
-            .pb(px(12.));
+            .gap(theme::sp(8.))
+            .px(theme::sp(12.))
+            .pt(theme::sp(4.))
+            .pb(theme::sp(12.));
         let panel = div()
             .flex()
             .flex_col()
-            .w(px(360.))
+            .w(theme::sp(360.))
             .id("vrole-1-244")
             .role(gpui::Role::Dialog)
             .aria_label(heading)
@@ -262,7 +267,7 @@ impl Render for SharePanel {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(2.))
+                                    .gap(theme::sp(2.))
                                     .child(
                                         div()
                                             .font_weight(FontWeight::SEMIBOLD)
@@ -354,7 +359,7 @@ impl Render for SharePanel {
                                 }),
                         );
                     }
-                    let mut grid = div().flex().flex_wrap().gap(px(8.));
+                    let mut grid = div().flex().flex_wrap().gap(theme::sp(8.));
                     for (i, s) in shown.iter().enumerate() {
                         let picture = list
                             .thumbnails
@@ -367,9 +372,9 @@ impl Render for SharePanel {
                                 .id(("vshare-source", i))
                                 .flex()
                                 .flex_col()
-                                .gap(px(4.))
-                                .w(px(160.))
-                                .p(px(4.))
+                                .gap(theme::sp(4.))
+                                .w(theme::sp(160.))
+                                .p(theme::sp(4.))
                                 .rounded(theme::RADIUS_CONTROL)
                                 .border_1()
                                 .border_color(if on { theme::ACCENT } else { theme::BORDER })
@@ -385,8 +390,8 @@ impl Render for SharePanel {
                                 .child(
                                     div()
                                         .w_full()
-                                        .h(px(84.))
-                                        .rounded(px(3.))
+                                        .h(theme::sp(84.))
+                                        .rounded(theme::sp(3.))
                                         .bg(theme::CANVAS)
                                         .flex()
                                         .items_center()
@@ -402,7 +407,7 @@ impl Render for SharePanel {
                                             } else {
                                                 "tab"
                                             })
-                                            .size(px(24.))
+                                            .size(theme::sp(24.))
                                             .color(theme::TEXT_3)
                                             .into_any_element(),
                                         }),
@@ -440,12 +445,12 @@ impl Render for SharePanel {
         body = body.child(
             div()
                 .flex()
-                .gap(px(16.))
+                .gap(theme::sp(16.))
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(6.))
+                        .gap(theme::sp(6.))
                         .child(overline("Resolution"))
                         .child(
                             Segmented::new(
@@ -464,7 +469,7 @@ impl Render for SharePanel {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(6.))
+                        .gap(theme::sp(6.))
                         .child(overline("Frame rate"))
                         .child(
                             Segmented::new("vshare-fps", RATES.map(|f| f.to_string()), fps_index)
@@ -490,7 +495,7 @@ impl Render for SharePanel {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
+                    .gap(theme::sp(6.))
                     .child(overline("Share sound from"))
                     .child(
                         Select::new("vshare-sound", options, selected)
@@ -575,10 +580,10 @@ fn note(text: impl Into<SharedString>) -> impl IntoElement {
     div()
         .flex()
         .items_center()
-        .gap(px(6.))
+        .gap(theme::sp(6.))
         .text_size(theme::TEXT_CONTROL)
         .text_color(theme::TEXT_3)
-        .child(Icon::new("info").size(px(16.)).color(theme::TEXT_3))
+        .child(Icon::new("info").size(theme::sp(16.)).color(theme::TEXT_3))
         .child(text.into())
 }
 

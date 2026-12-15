@@ -4,7 +4,7 @@ use crate::{theme, ui::Icon};
 use gpui::{
     AnyElement, Bounds, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Hsla,
     IntoElement, LineCap, PathBuilder, PathStyle, Pixels, Rgba, SharedString, StrokeOptions,
-    canvas, div, point, prelude::*, px,
+    canvas, div, point, prelude::*,
 };
 
 /// `--ui-font-mono`: the system's monospace face, as 1.0.0's WebView chose it.
@@ -58,21 +58,21 @@ pub fn tile(
     initials: impl Into<SharedString>,
     side: f32,
     font: f32,
-    radius: Pixels,
+    radius: gpui::Rems,
 ) -> impl IntoElement {
     div()
         .flex()
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(side))
+        .size(theme::sp(side))
         .rounded(radius)
         .bg(theme::MUTED_FILL)
         .child(
             crate::ui::Spaced::new(initials)
                 .font(theme::display_font())
-                .size(px(font))
-                .line_height(px(font))
+                .size(theme::sp(font))
+                .line_height(theme::sp(font))
                 .tracking(0.04),
         )
 }
@@ -85,7 +85,7 @@ pub fn off_icon(
     colour: Hsla,
     surface: Rgba,
 ) -> AnyElement {
-    let side = px(size);
+    let side = theme::sp(size);
     div()
         .relative()
         .flex_none()
@@ -96,17 +96,19 @@ pub fn off_icon(
                 |_, _, _| {},
                 move |bounds: Bounds<Pixels>, _, window, _| {
                     let c = bounds.center();
-                    let half = bounds.size.width.as_f32() * 0.42 / std::f32::consts::SQRT_2;
+                    let k = theme::scaled(1., window).as_f32();
+                    let half =
+                        gpui::px(bounds.size.width.as_f32() * 0.42 / std::f32::consts::SQRT_2);
                     let line = |width: f32, colour: Hsla, window: &mut gpui::Window| {
-                        let mut path = PathBuilder::stroke(px(width)).with_style(
+                        let mut path = PathBuilder::stroke(gpui::px(width * k)).with_style(
                             PathStyle::Stroke(StrokeOptions {
-                                line_width: width,
+                                line_width: width * k,
                                 line_cap: LineCap::Round,
                                 ..Default::default()
                             }),
                         );
-                        path.move_to(point(c.x - px(half), c.y + px(half)));
-                        path.line_to(point(c.x + px(half), c.y - px(half)));
+                        path.move_to(point(c.x - half, c.y + half));
+                        path.line_to(point(c.x + half, c.y - half));
                         if let Ok(path) = path.build() {
                             window.paint_path(path, colour);
                         }
@@ -141,18 +143,22 @@ pub fn signal(level: u8) -> impl IntoElement {
             2 => n <= 2,
             _ => n == 1,
         };
-        div().w(px(3.)).h(px(h)).rounded(px(1.)).bg(if lit {
-            colour
-        } else {
-            with_alpha(theme::TEXT_3, 0.35)
-        })
+        div()
+            .w(theme::sp(3.))
+            .h(theme::sp(h))
+            .rounded(theme::sp(1.))
+            .bg(if lit {
+                colour
+            } else {
+                with_alpha(theme::TEXT_3, 0.35)
+            })
     };
     div()
         .flex()
         .flex_none()
         .items_end()
-        .gap(px(1.))
-        .h(px(12.))
+        .gap(theme::sp(1.))
+        .h(theme::sp(12.))
         .child(bar(1, 5.))
         .child(bar(2, 8.))
         .child(bar(3, 11.))
@@ -165,9 +171,9 @@ pub fn count(text: impl Into<SharedString>, mention: bool) -> impl IntoElement {
         .flex_none()
         .items_center()
         .justify_center()
-        .min_w(px(20.))
-        .h(px(20.))
-        .px(px(6.))
+        .min_w(theme::sp(20.))
+        .h(theme::sp(20.))
+        .px(theme::sp(6.))
         .rounded(if mention {
             theme::RADIUS_PILL
         } else {
@@ -179,15 +185,19 @@ pub fn count(text: impl Into<SharedString>, mention: bool) -> impl IntoElement {
             theme::CONTROL_HOVER
         })
         .text_color(theme::WHITE)
-        .text_size(px(11.))
+        .text_size(theme::sp(11.))
         .font_weight(FontWeight::BOLD)
-        .line_height(px(20.))
+        .line_height(theme::sp(20.))
         .child(text.into())
 }
 
 /// A round dot.
 pub fn dot(size: f32, colour: Rgba) -> gpui::Div {
-    div().flex_none().size(px(size)).rounded_full().bg(colour)
+    div()
+        .flex_none()
+        .size(theme::sp(size))
+        .rounded_full()
+        .bg(colour)
 }
 
 /// The circle round a server's initials (`.vstate__ring`): its track, and
@@ -197,14 +207,18 @@ pub fn ring(side: f32, stroke: f32, fraction: f32, start: f32, tone: Rgba) -> An
         |_, _, _| {},
         move |bounds: Bounds<Pixels>, _, window, _| {
             let c = bounds.center();
-            let r = side / 2. - 4.;
+            let k = theme::scaled(1., window).as_f32();
+            let _ = side;
+            let r = bounds.size.width.as_f32() / 2. - 4. * k;
+            let px = gpui::px;
             let circle = |from: f32, sweep: f32, colour: Hsla, window: &mut gpui::Window| {
-                let mut path =
-                    PathBuilder::stroke(px(stroke)).with_style(PathStyle::Stroke(StrokeOptions {
-                        line_width: stroke,
+                let mut path = PathBuilder::stroke(px(stroke * k)).with_style(PathStyle::Stroke(
+                    StrokeOptions {
+                        line_width: stroke * k,
                         line_cap: LineCap::Round,
                         ..Default::default()
-                    }));
+                    },
+                ));
                 let at = |t: f32| {
                     let a = (t * 360. - 90.).to_radians();
                     point(c.x + px(r * a.cos()), c.y + px(r * a.sin()))
@@ -237,7 +251,7 @@ pub fn ring(side: f32, stroke: f32, fraction: f32, start: f32, tone: Rgba) -> An
     .absolute()
     .top_0()
     .left_0()
-    .size(px(side))
+    .size(theme::sp(side))
     .into_any_element()
 }
 

@@ -1,6 +1,7 @@
 //! The tooltip a control shows on hover, standing in for 1.0.0's `title`.
 use crate::theme;
-use gpui::{AnyView, App, Context, IntoElement, Render, SharedString, Window, div, prelude::*, px};
+use crate::theme::sp;
+use gpui::{AnyView, App, Context, IntoElement, Render, SharedString, Window, div, prelude::*};
 
 pub struct Tooltip {
     text: SharedString,
@@ -9,16 +10,16 @@ pub struct Tooltip {
 impl Render for Tooltip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
-            .mt(px(6.))
-            .px(px(8.))
-            .py(px(4.))
+            .mt(sp(6.))
+            .px(sp(8.))
+            .py(sp(4.))
             .border_1()
             .border_color(theme::CONTROL_BORDER)
             .rounded(theme::RADIUS_CONTROL)
             .bg(theme::RAISED)
             .shadow(theme::shadow_pop())
             .text_size(theme::TEXT_META)
-            .line_height(px(18.))
+            .line_height(sp(18.))
             .text_color(theme::TEXT)
             .font(theme::ui_font(gpui::FontWeight::NORMAL))
             .child(self.text.clone())

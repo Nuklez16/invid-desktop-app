@@ -1,11 +1,12 @@
 //! `Avatar` from ui.tsx: the account's picture (the site's default until it
 //! loads), square in lists and round for message authors and the account,
 //! with an optional presence dot ringed in the surface it sits on.
+use crate::theme::sp;
 use crate::ui::icon::Icon;
 use crate::{assets, theme};
 use gpui::{
-    App, ImageSource, IntoElement, ObjectFit, Pixels, RenderOnce, Rgba, SharedString, Window, div,
-    img, prelude::*, px,
+    AbsoluteLength, App, ImageSource, IntoElement, ObjectFit, RenderOnce, Rgba, SharedString,
+    Window, div, img, prelude::*,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,7 +20,7 @@ pub enum Presence {
 pub struct Avatar {
     name: SharedString,
     picture: Option<ImageSource>,
-    size: Pixels,
+    size: AbsoluteLength,
     round: bool,
     presence: Option<Presence>,
     icon: Option<SharedString>,
@@ -31,7 +32,7 @@ impl Avatar {
         Self {
             name: name.into(),
             picture: None,
-            size: px(36.),
+            size: sp(36.).into(),
             round: false,
             presence: None,
             icon: None,
@@ -45,8 +46,8 @@ impl Avatar {
         self
     }
 
-    pub fn size(mut self, size: Pixels) -> Self {
-        self.size = size;
+    pub fn size(mut self, size: impl Into<AbsoluteLength>) -> Self {
+        self.size = size.into();
         self
     }
 
@@ -74,7 +75,8 @@ impl Avatar {
 }
 
 impl RenderOnce for Avatar {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        let size = self.size.to_pixels(window.rem_size());
         let radius = if self.round {
             theme::RADIUS_PILL
         } else {
@@ -93,7 +95,7 @@ impl RenderOnce for Avatar {
             .map(|face| match self.icon {
                 Some(icon) => face.child(
                     Icon::new(icon)
-                        .size((self.size * 0.6).round())
+                        .size((size * 0.6).round())
                         .color(theme::TEXT_2),
                 ),
                 None => face.child(
@@ -108,11 +110,11 @@ impl RenderOnce for Avatar {
                 ),
             });
         let dot = self.presence.map(|presence| {
-            let side = (self.size * 0.3).clamp(px(8.), px(14.));
+            let side = (size * 0.3).clamp(theme::scaled(8., window), theme::scaled(14., window));
             div()
                 .absolute()
-                .right(px(-4.))
-                .bottom(px(-4.))
+                .right(sp(-4.))
+                .bottom(sp(-4.))
                 .size(side)
                 .rounded(theme::RADIUS_PILL)
                 .bg(match presence {
@@ -122,9 +124,9 @@ impl RenderOnce for Avatar {
                 })
                 .shadow(vec![gpui::BoxShadow {
                     color: theme::colour(self.surface),
-                    offset: gpui::point(px(0.), px(0.)),
-                    blur_radius: px(0.),
-                    spread_radius: px(3.),
+                    offset: gpui::point(gpui::px(0.), gpui::px(0.)),
+                    blur_radius: gpui::px(0.),
+                    spread_radius: theme::scaled(3., window),
                     inset: false,
                 }])
         });
@@ -134,7 +136,7 @@ impl RenderOnce for Avatar {
             .aria_label(self.name)
             .relative()
             .flex_none()
-            .size(self.size)
+            .size(size)
             .child(face)
             .children(dot)
     }

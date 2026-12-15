@@ -10,7 +10,7 @@ use crate::{
 };
 use gpui::{
     AnyElement, App, Context, Entity, FontWeight, IntoElement, KeyDownEvent, Render, SharedString,
-    Subscription, Window, div, prelude::*, px,
+    Subscription, Window, div, prelude::*,
 };
 use invid_core::{
     audio_profile::{Activation, AudioPrefs},
@@ -70,8 +70,15 @@ pub fn group(legend: &'static str, rows: impl IntoIterator<Item = AnyElement>) -
         .flex_col()
         .w_full()
         .min_w_0()
-        .child(div().mb(px(8.)).child(overline(legend)))
-        .child(div().flex().flex_col().w_full().gap(px(12.)).children(rows))
+        .child(div().mb(theme::sp(8.)).child(overline(legend)))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .gap(theme::sp(12.))
+                .children(rows),
+        )
         .into_any_element()
 }
 
@@ -158,7 +165,7 @@ impl VoicePrefs {
         div()
             .flex()
             .flex_col()
-            .gap(px(24.))
+            .gap(theme::sp(24.))
             .child(group(
                 "Devices",
                 [
@@ -217,7 +224,7 @@ impl VoicePrefs {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(8.))
+                            .gap(theme::sp(8.))
                             .child(
                                 Switch::new(
                                     "vs-auto",
@@ -261,7 +268,7 @@ impl VoicePrefs {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(theme::sp(8.))
                             .child(
                                 div()
                                     .text_size(theme::TEXT_CONTROL)
@@ -336,7 +343,7 @@ impl VoicePrefs {
         div()
             .flex()
             .flex_col()
-            .gap(px(24.))
+            .gap(theme::sp(24.))
             .child(group(
                 "Sound pack",
                 [
@@ -409,7 +416,7 @@ impl VoicePrefs {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(theme::sp(8.))
                     .child(
                         div()
                             .flex_1()
@@ -421,10 +428,10 @@ impl VoicePrefs {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(4.))
+                                .gap(theme::sp(4.))
                                 .text_size(theme::TEXT_META)
                                 .text_color(theme::WARN)
-                                .child(Icon::new("warning").size(px(14.)).color(theme::WARN))
+                                .child(Icon::new("warning").size(theme::sp(14.)).color(theme::WARN))
                                 .child("Also used by another action"),
                         )
                     })
@@ -467,7 +474,7 @@ impl VoicePrefs {
         div()
             .flex()
             .flex_col()
-            .gap(px(24.))
+            .gap(theme::sp(24.))
             .child(group(
                 "Hotkeys",
                 [
@@ -552,7 +559,7 @@ impl VoicePrefs {
         div()
             .flex()
             .flex_col()
-            .gap(px(24.))
+            .gap(theme::sp(24.))
             .child(group(
                 "Away",
                 [
@@ -605,7 +612,7 @@ impl VoicePrefs {
         div()
             .flex()
             .flex_col()
-            .gap(px(24.))
+            .gap(theme::sp(24.))
             .child(group(
                 "This server",
                 [
@@ -689,9 +696,13 @@ impl VoicePrefs {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(theme::sp(8.))
                     .text_size(theme::TEXT_META)
-                    .child(Icon::new("devices").size(px(16.)).color(theme::TEXT_3))
+                    .child(
+                        Icon::new("devices")
+                            .size(theme::sp(16.))
+                            .color(theme::TEXT_3),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -753,7 +764,7 @@ impl VoicePrefs {
         div()
             .flex()
             .flex_col()
-            .gap(px(24.))
+            .gap(theme::sp(24.))
             .child(group("Your security code", rows))
             .child(group("Developer", dev))
             .into_any_element()

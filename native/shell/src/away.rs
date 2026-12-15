@@ -71,7 +71,6 @@ impl ServerList {
         };
         self.away.input();
         self.say(Command::Away(next, self.away.prefs.mute), cx);
-        self.identity.menu = false;
         cx.notify();
     }
     pub fn away_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

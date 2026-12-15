@@ -6,9 +6,7 @@ use crate::{
     theme,
     ui::{Avatar, EmptyState, Icon, IconButton, Presence, overline},
 };
-use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, SharedString, Window, div, prelude::*, px,
-};
+use gpui::{AnyElement, Context, FontWeight, IntoElement, SharedString, Window, div, prelude::*};
 use invid_core::{
     moderation::LogKind,
     session::View,
@@ -49,7 +47,7 @@ pub fn render(
         .flex()
         .flex_col()
         .flex_none()
-        .w(px(PANEL_WIDTH))
+        .w(theme::sp(PANEL_WIDTH))
         .h_full()
         .border_l_1()
         .border_color(theme::BORDER)
@@ -62,15 +60,15 @@ pub fn render(
                 .flex_none()
                 .items_center()
                 .justify_between()
-                .gap(px(8.))
-                .h(px(48.))
-                .pl(px(16.))
-                .pr(px(8.))
+                .gap(theme::sp(8.))
+                .h(theme::sp(48.))
+                .pl(theme::sp(16.))
+                .pr(theme::sp(8.))
                 .border_b_1()
                 .border_color(theme::BORDER)
                 .child(
                     div()
-                        .text_size(px(15.))
+                        .text_size(theme::sp(15.))
                         .font_weight(FontWeight::BOLD)
                         .child(title(panel)),
                 )
@@ -114,7 +112,9 @@ pub fn render(
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .when(panel != Panel::Users, |d| d.p(px(12.)).gap(px(8.)))
+                .when(panel != Panel::Users, |d| {
+                    d.p(theme::sp(12.)).gap(theme::sp(8.))
+                })
                 .child(body),
         )
         .into_any_element()
@@ -122,7 +122,7 @@ pub fn render(
 
 fn empty(icon: &'static str, title: &'static str, sub: &'static str) -> AnyElement {
     div()
-        .pt(px(48.))
+        .pt(theme::sp(48.))
         .child(EmptyState::new(icon, title, sub))
         .into_any_element()
 }
@@ -137,16 +137,20 @@ fn card(m: &Message) -> AnyElement {
     div()
         .flex()
         .flex_col()
-        .gap(px(4.))
-        .p(px(10.))
+        .gap(theme::sp(4.))
+        .p(theme::sp(10.))
         .rounded(theme::RADIUS_PANEL)
         .bg(theme::SURFACE)
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(8.))
-                .child(Avatar::new(m.author.clone()).size(px(20.)).round(true))
+                .gap(theme::sp(8.))
+                .child(
+                    Avatar::new(m.author.clone())
+                        .size(theme::sp(20.))
+                        .round(true),
+                )
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
@@ -180,7 +184,7 @@ fn search(view: &View, cx: &mut Context<Chat>) -> AnyElement {
             "Type in the search box above and press Enter.",
         );
     }
-    let mut out = div().flex().flex_col().gap(px(8.));
+    let mut out = div().flex().flex_col().gap(theme::sp(8.));
     let summary = if status.running {
         format!(
             "Searching… {} messages in {} channels",
@@ -253,8 +257,8 @@ fn search(view: &View, cx: &mut Context<Chat>) -> AnyElement {
                 .id(("vhit", i))
                 .flex()
                 .flex_col()
-                .gap(px(4.))
-                .p(px(10.))
+                .gap(theme::sp(4.))
+                .p(theme::sp(10.))
                 .rounded(theme::RADIUS_PANEL)
                 .bg(theme::SURFACE)
                 .cursor_pointer()
@@ -266,7 +270,7 @@ fn search(view: &View, cx: &mut Context<Chat>) -> AnyElement {
                 .child(
                     div()
                         .flex()
-                        .gap(px(8.))
+                        .gap(theme::sp(8.))
                         .text_size(theme::TEXT_META)
                         .text_color(theme::TEXT_3)
                         .child(
@@ -304,7 +308,7 @@ fn pins(view: &View) -> AnyElement {
         Some(p) => div()
             .flex()
             .flex_col()
-            .gap(px(8.))
+            .gap(theme::sp(8.))
             .children(p.iter().map(card))
             .into_any_element(),
     }
@@ -321,23 +325,23 @@ fn threads(view: &View, cx: &mut Context<Chat>) -> AnyElement {
         Some(t) => div()
             .flex()
             .flex_col()
-            .gap(px(4.))
+            .gap(theme::sp(4.))
             .children(t.iter().enumerate().map(|(i, thread)| {
                 let id = thread.id.clone();
                 div()
                     .id(("vthread", i))
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .h(px(40.))
-                    .px(px(10.))
+                    .gap(theme::sp(8.))
+                    .h(theme::sp(40.))
+                    .px(theme::sp(10.))
                     .rounded(theme::RADIUS_CONTROL)
                     .cursor_pointer()
                     .hover(|s| s.bg(theme::RAISED))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.session.read(cx).send(Command::OpenText(id.clone()));
                     }))
-                    .child(Icon::new("forum").size(px(18.)).color(theme::TEXT_3))
+                    .child(Icon::new("forum").size(theme::sp(18.)).color(theme::TEXT_3))
                     .child(
                         div()
                             .flex_1()
@@ -376,7 +380,7 @@ fn log(view: &View) -> AnyElement {
     div()
         .flex()
         .flex_col()
-        .gap(px(2.))
+        .gap(theme::sp(2.))
         .children(entries.iter().rev().map(|e| {
             let icon = match e.kind {
                 LogKind::People => "person",
@@ -386,10 +390,10 @@ fn log(view: &View) -> AnyElement {
             };
             div()
                 .flex()
-                .gap(px(8.))
-                .py(px(4.))
+                .gap(theme::sp(8.))
+                .py(theme::sp(4.))
                 .text_size(theme::TEXT_CONTROL)
-                .child(Icon::new(icon).size(px(16.)).color(theme::TEXT_3))
+                .child(Icon::new(icon).size(theme::sp(16.)).color(theme::TEXT_3))
                 .child(
                     div()
                         .flex_1()
@@ -416,7 +420,12 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
     let sections = model::member_sections(&groups, &view.community.roles, by_role, &query);
     let me = view.board.standing.me;
     let now = super::session::now_ms();
-    let mut list = div().flex().flex_col().px(px(6.)).pt(px(4.)).pb(px(12.));
+    let mut list = div()
+        .flex()
+        .flex_col()
+        .px(theme::sp(6.))
+        .pt(theme::sp(4.))
+        .pb(theme::sp(12.));
     if sections.is_empty() {
         let words = if !query.trim().is_empty() {
             "No members match."
@@ -427,8 +436,8 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
         };
         list = list.child(
             div()
-                .px(px(8.))
-                .py(px(12.))
+                .px(theme::sp(8.))
+                .py(theme::sp(12.))
                 .text_size(theme::TEXT_META)
                 .text_color(theme::TEXT_3)
                 .child(words),
@@ -445,11 +454,11 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.))
-                .px(px(8.))
-                .pt(px(12.))
-                .pb(px(4.))
-                .child(div().size(px(8.)).rounded_full().bg(dot))
+                .gap(theme::sp(6.))
+                .px(theme::sp(8.))
+                .pt(theme::sp(12.))
+                .pb(theme::sp(4.))
+                .child(div().size(theme::sp(8.)).rounded_full().bg(dot))
                 .child(overline(format!(
                     "{} — {}",
                     section.label,
@@ -536,10 +545,10 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
                     .id(("vmrow", id as usize))
                     .flex()
                     .items_center()
-                    .gap(px(10.))
-                    .h(px(44.))
-                    .px(px(8.))
-                    .mb(px(1.))
+                    .gap(theme::sp(10.))
+                    .h(theme::sp(44.))
+                    .px(theme::sp(8.))
+                    .mb(theme::sp(1.))
                     .rounded(theme::RADIUS_CONTROL)
                     .cursor_pointer()
                     .hover(|s| s.bg(theme::RAISED))
@@ -555,7 +564,7 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
                     )
                     .child({
                         let avatar = Avatar::new(e.name.clone())
-                            .size(px(32.))
+                            .size(theme::sp(32.))
                             .round(true)
                             .presence(Some(presence));
                         match picture {
@@ -573,12 +582,12 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(5.))
-                                    .h(px(18.9))
+                                    .gap(theme::sp(5.))
+                                    .h(theme::sp(18.9))
                                     .child(
                                         div()
                                             .truncate()
-                                            .text_size(px(14.))
+                                            .text_size(theme::sp(14.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(colour.unwrap_or(theme::TEXT_2))
                                             .child(format!("{}{you}", e.name)),
@@ -586,7 +595,7 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
                                     .when(e.admin, |d| {
                                         d.child(
                                             Icon::new("shield")
-                                                .size(px(14.))
+                                                .size(theme::sp(14.))
                                                 .color(theme::DANGER_TEXT),
                                         )
                                     }),
@@ -595,12 +604,12 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.))
-                                    .h(px(16.2))
+                                    .gap(theme::sp(4.))
+                                    .h(theme::sp(16.2))
                                     .text_size(theme::TEXT_META)
                                     .text_color(theme::TEXT_3)
                                     .when_some(icon, |d, i| {
-                                        d.child(Icon::new(i).size(px(14.)).color(tone))
+                                        d.child(Icon::new(i).size(theme::sp(14.)).color(tone))
                                     })
                                     .child(div().truncate().child(detail)),
                             ),
@@ -616,32 +625,32 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
                                 .flex()
                                 .flex_none()
                                 .items_center()
-                                .gap(px(4.))
+                                .gap(theme::sp(4.))
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(4.))
-                                        .h(px(20.))
-                                        .pl(px(6.))
-                                        .pr(px(7.))
+                                        .gap(theme::sp(4.))
+                                        .h(theme::sp(20.))
+                                        .pl(theme::sp(6.))
+                                        .pr(theme::sp(7.))
                                         .rounded_full()
                                         .border_1()
                                         .border_color(theme::CONTROL_BORDER)
-                                        .text_size(px(11.))
+                                        .text_size(theme::sp(11.))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .child(div().size(px(6.)).rounded_full().bg(dot))
+                                        .child(div().size(theme::sp(6.)).rounded_full().bg(dot))
                                         .child(role.name.clone()),
                                 )
                                 .when(more > 0, |d| {
                                     d.child(
                                         div()
-                                            .h(px(20.))
-                                            .px(px(6.))
+                                            .h(theme::sp(20.))
+                                            .px(theme::sp(6.))
                                             .rounded_full()
                                             .border_1()
                                             .border_color(theme::CONTROL_BORDER)
-                                            .text_size(px(11.))
+                                            .text_size(theme::sp(11.))
                                             .child(format!("+{more}")),
                                     )
                                 }),
@@ -668,9 +677,9 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(8.))
-                .px(px(12.))
-                .py(px(10.))
+                .gap(theme::sp(8.))
+                .px(theme::sp(12.))
+                .py(theme::sp(10.))
                 .border_b_1()
                 .border_color(theme::BORDER)
                 .child(chat.members_query.clone())
@@ -692,7 +701,7 @@ fn info(chat: &Chat, view: &View) -> AnyElement {
         div()
             .flex()
             .flex_col()
-            .gap(px(2.))
+            .gap(theme::sp(2.))
             .child(overline(label))
             .child(
                 div()
@@ -704,17 +713,17 @@ fn info(chat: &Chat, view: &View) -> AnyElement {
     div()
         .flex()
         .flex_col()
-        .gap(px(16.))
+        .gap(theme::sp(16.))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(8.))
-                .text_size(px(18.))
+                .gap(theme::sp(8.))
+                .text_size(theme::sp(18.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(
                     Icon::new(if c.voice { "volume_up" } else { "tag" })
-                        .size(px(20.))
+                        .size(theme::sp(20.))
                         .color(theme::TEXT_3),
                 )
                 .child(c.name.to_owned()),

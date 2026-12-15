@@ -18,7 +18,7 @@ use crate::{
 };
 use gpui::{
     AnyElement, AnyView, App, Context, Entity, FocusHandle, Focusable, FontWeight, IntoElement,
-    Render, ScrollHandle, SharedString, Subscription, Task, Window, div, prelude::*, px, relative,
+    Render, ScrollHandle, SharedString, Subscription, Task, Window, div, prelude::*, relative,
 };
 use std::{rc::Rc, time::Duration};
 use zeroize::Zeroizing;
@@ -661,13 +661,13 @@ impl VoiceScreen {
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(16.))
-            .w(px(380.))
+            .gap(theme::sp(16.))
+            .w(theme::sp(380.))
             .max_w_full()
-            .px(px(28.))
-            .py(px(32.))
+            .px(theme::sp(28.))
+            .py(theme::sp(32.))
             .border_1()
-            .border_t(px(3.))
+            .border_t(theme::sp(3.))
             .border_color(theme::CONTROL_BORDER)
             .rounded(theme::RADIUS_PANEL)
             .bg(theme::SURFACE)
@@ -751,7 +751,7 @@ impl VoiceScreen {
         let status_line = div()
             .flex()
             .flex_col()
-            .gap(px(4.))
+            .gap(theme::sp(4.))
             .text_size(theme::TEXT_BODY)
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme::TEXT)
@@ -770,8 +770,12 @@ impl VoiceScreen {
             );
         let ticks = text.ticks.map(|attempt| {
             let spent = attempt > model::RETRY_LIMIT;
-            div().flex().gap(px(3.)).mt(px(4.)).w_full().children(
-                model::ticks(attempt).into_iter().map(move |t| {
+            div()
+                .flex()
+                .gap(theme::sp(3.))
+                .mt(theme::sp(4.))
+                .w_full()
+                .children(model::ticks(attempt).into_iter().map(move |t| {
                     let colour = if spent {
                         style::with_alpha(theme::DANGER_TEXT, 0.55)
                     } else {
@@ -781,9 +785,12 @@ impl VoiceScreen {
                             model::Tick::Ahead => theme::BORDER,
                         }
                     };
-                    div().flex_1().h(px(4.)).rounded(px(2.)).bg(colour)
-                }),
-            )
+                    div()
+                        .flex_1()
+                        .h(theme::sp(4.))
+                        .rounded(theme::sp(2.))
+                        .bg(colour)
+                }))
         });
         let fingerprint = match &ended {
             Some(Ended::Certificate(f)) => Some(model::fingerprint(f)),
@@ -810,12 +817,12 @@ impl VoiceScreen {
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(16.))
-            .w(px(380.))
+            .gap(theme::sp(16.))
+            .w(theme::sp(380.))
             .max_w_full()
-            .px(px(28.))
-            .pt(px(32.))
-            .pb(px(32.))
+            .px(theme::sp(28.))
+            .pt(theme::sp(32.))
+            .pb(theme::sp(32.))
             .border_1()
             .border_color(theme::CONTROL_BORDER)
             .rounded(theme::RADIUS_PANEL)
@@ -829,21 +836,21 @@ impl VoiceScreen {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(72.))
+                    .size(theme::sp(72.))
                     .child(style::ring(72., 3., fraction, start, tone))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(52.))
+                            .size(theme::sp(52.))
                             .rounded_full()
                             .bg(theme::MUTED_FILL)
                             .child(
                                 crate::ui::Spaced::new(initials)
                                     .font(theme::display_font())
-                                    .size(px(20.))
-                                    .line_height(px(20.))
+                                    .size(theme::sp(20.))
+                                    .line_height(theme::sp(20.))
                                     .tracking(0.04),
                             ),
                     )
@@ -855,7 +862,7 @@ impl VoiceScreen {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(24.))
+                            .size(theme::sp(24.))
                             .rounded_full()
                             .border_2()
                             .border_color(theme::SURFACE)
@@ -863,7 +870,7 @@ impl VoiceScreen {
                             .child(
                                 Icon::new(view.badge)
                                     .fill(true)
-                                    .size(px(14.))
+                                    .size(theme::sp(14.))
                                     .color(theme::CANVAS),
                             ),
                     ),
@@ -873,20 +880,20 @@ impl VoiceScreen {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(4.))
+                    .gap(theme::sp(4.))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .gap(px(6.))
-                            .child(Icon::new(view.icon).size(px(16.)).color(tone))
+                            .gap(theme::sp(6.))
+                            .child(Icon::new(view.icon).size(theme::sp(16.)).color(tone))
                             .child(
                                 crate::ui::Spaced::new(view.title)
                                     .uppercase()
                                     .weight(FontWeight::BOLD)
-                                    .size(px(11.))
-                                    .line_height(px(16.5))
+                                    .size(theme::sp(11.))
+                                    .line_height(theme::sp(16.5))
                                     .tracking(0.1)
                                     .color(tone),
                             ),
@@ -897,7 +904,7 @@ impl VoiceScreen {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
+                    .gap(theme::sp(8.))
                     .w_full()
                     .child(status_line)
                     .when_some(counting, |d, r| {
@@ -914,8 +921,8 @@ impl VoiceScreen {
                 d.child(
                     div()
                         .w_full()
-                        .px(px(12.))
-                        .py(px(8.))
+                        .px(theme::sp(12.))
+                        .py(theme::sp(8.))
                         .border_l_2()
                         .border_color(tone)
                         .rounded_r(theme::RADIUS_CONTROL)
@@ -924,11 +931,11 @@ impl VoiceScreen {
                         .text_color(theme::TEXT_2)
                         .text_left()
                         .child(
-                            div().mb(px(2.)).child(
+                            div().mb(theme::sp(2.)).child(
                                 crate::ui::Spaced::new(label)
                                     .uppercase()
                                     .weight(FontWeight::SEMIBOLD)
-                                    .size(px(11.))
+                                    .size(theme::sp(11.))
                                     .tracking(0.06)
                                     .color(theme::TEXT_3),
                             ),
@@ -943,7 +950,7 @@ impl VoiceScreen {
                         .w_full()
                         .flex()
                         .flex_col()
-                        .gap(px(6.))
+                        .gap(theme::sp(6.))
                         .text_left()
                         .child(field_label("Server password"))
                         .child(self.fields.pane_password.clone()),
@@ -959,7 +966,7 @@ impl VoiceScreen {
                 div()
                     .flex()
                     .flex_wrap()
-                    .gap(px(8.))
+                    .gap(theme::sp(8.))
                     .w_full()
                     .when_some(text.secondary, |d, a| d.child(action(a, false, false, cx)))
                     .when_some(text.primary, |d, a| {
@@ -1088,7 +1095,7 @@ impl VoiceScreen {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(16.))
+                        .gap(theme::sp(16.))
                         .child(
                             dialog_text("").child(
                                 div()
@@ -1115,12 +1122,12 @@ impl VoiceScreen {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(16.))
+                    .gap(theme::sp(16.))
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(6.))
+                            .gap(theme::sp(6.))
                             .child(field_label("Server address"))
                             .child(self.fields.address.clone()),
                     )
@@ -1129,7 +1136,7 @@ impl VoiceScreen {
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(6.))
+                                .gap(theme::sp(6.))
                                 .child(field_label("Server password"))
                                 .child(self.fields.password.clone()),
                         )
@@ -1194,8 +1201,8 @@ pub fn field_label(text: impl Into<SharedString>) -> impl IntoElement {
 pub fn fingerprint_box(text: String) -> impl IntoElement {
     div()
         .w_full()
-        .px(px(12.))
-        .py(px(8.))
+        .px(theme::sp(12.))
+        .py(theme::sp(8.))
         .border_1()
         .border_color(theme::BORDER)
         .rounded(theme::RADIUS_CONTROL)
@@ -1225,13 +1232,13 @@ fn server_title_inner(name: &str, address: &str) -> impl IntoElement {
         .flex()
         .flex_col()
         .items_center()
-        .gap(px(2.))
+        .gap(theme::sp(2.))
         .child(
             crate::ui::Spaced::new(name.to_owned())
                 .uppercase()
                 .font(theme::display_font())
-                .size(px(24.))
-                .line_height(px(26.4))
+                .size(theme::sp(24.))
+                .line_height(theme::sp(26.4))
                 .tracking(0.02),
         )
         .child(
@@ -1254,7 +1261,7 @@ fn top_edge(colour: gpui::Rgba) -> impl IntoElement {
         .top_0()
         .left_0()
         .right_0()
-        .h(px(3.))
+        .h(theme::sp(3.))
         .rounded_t(theme::RADIUS_PANEL)
         .bg(colour)
 }
@@ -1267,7 +1274,7 @@ fn empty_pane(state: EmptyState, button: Button) -> AnyElement {
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(16.))
+        .gap(theme::sp(16.))
         .bg(theme::CANVAS)
         .child(state)
         .child(button)
@@ -1281,7 +1288,7 @@ fn empty_pane_card(card: AnyElement, label: impl Into<SharedString>) -> AnyEleme
         .flex_1()
         .items_center()
         .justify_center()
-        .p(px(24.))
+        .p(theme::sp(24.))
         .bg(theme::CANVAS)
         .role(gpui::Role::Region)
         .aria_label(label.into())

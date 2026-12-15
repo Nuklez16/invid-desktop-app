@@ -105,6 +105,18 @@ impl Buffer {
         }
     }
 
+    /// Show or hide a secret (Show password). Hiding it again forgets any
+    /// history kept while it showed, so no copy of it outlives the field.
+    pub fn set_secret(&mut self, secret: bool) {
+        if secret {
+            self.undo.clear();
+            self.redo.clear();
+            self.last_edit = None;
+        }
+        self.rules.secret = secret;
+        self.revision = Rc::new(());
+    }
+
     /// Typed text that is no secret, shown and given to the compositor as is.
     pub fn plain(&self) -> bool {
         !self.rules.secret

@@ -1,9 +1,11 @@
 //! An import error never selects a replacement profile.
 use super::{Discovery, NativeProfile, integration, update};
-use crate::focus::KeyboardButton as _;
 use gpui::{
-    AnyWindowHandle, App, Context, FocusHandle, IntoElement, Render, Window, WindowOptions, div,
-    prelude::*, rgb,
+    AnyWindowHandle, App, Context, FocusHandle, IntoElement, Render, Window, div, prelude::*,
+};
+use invid_shell::{
+    screens::boot::{self, Indicator},
+    ui::Button,
 };
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
@@ -20,36 +22,32 @@ struct Startup {
 }
 
 pub fn show(worker: Worker, fresh: bool, updates: update::Gate, cx: &mut App) {
-    let window = cx.open_window(
-        WindowOptions {
-            app_id: Some(integration::APP_ID.into()),
-            ..Default::default()
-        },
-        move |win, cx| {
-            win.set_window_title(if fresh {
-                "Set up Invid"
-            } else {
-                "Reopen Invid"
-            });
-            let focus = cx.focus_handle();
-            win.focus(&focus, cx);
-            cx.new(|cx| {
-                cx.on_focus_lost(win, |view: &mut Startup, window, cx| {
-                    window.focus(&view.focus, cx);
-                })
-                .detach();
-                Startup {
-                    window: win.window_handle(),
-                    focus,
-                    worker,
-                    updates,
-                    fresh,
-                    busy: false,
-                    failed: false,
-                }
+    let window = cx.open_window(update::card_window_options(cx), move |win, cx| {
+        win.set_window_title(if fresh {
+            "Set up Invid"
+        } else {
+            "Reopen Invid"
+        });
+        let focus = cx.focus_handle();
+        win.focus(&focus, cx);
+        let view = cx.new(|cx| {
+            cx.on_focus_lost(win, |view: &mut Startup, window, cx| {
+                window.focus(&view.focus, cx);
             })
-        },
-    );
+            .detach();
+            Startup {
+                window: win.window_handle(),
+                focus,
+                worker,
+                updates,
+                fresh,
+                busy: false,
+                failed: false,
+            }
+        });
+        let state = cx.new(|_| invid_shell::state::AppState::default());
+        cx.new(|cx| invid_shell::root::Root::new(state, view.into(), None, cx))
+    });
     cx.spawn(async move |cx| {
         if window.await.is_err() {
             cx.update(|app| app.quit());
@@ -111,29 +109,47 @@ impl Render for Startup {
             (
                 "Welcome to Invid",
                 "Create a protected profile on this computer. If you already use Invid, open version 1.0.0 under your original account to transfer your data first.",
-                "Create profile · Ctrl+Enter",
+                "Create profile",
             )
         } else {
             (
                 "Reopen your profile",
                 "Unlock the original keyring and check that the transfer from Invid 1.0.0 finished. Keep the original data in place. You can retry after restoring access.",
-                "Retry · Enter",
+                "Try again",
             )
+        };
+        let (sub, indicator) = if self.busy {
+            ("Opening protected profile…", Indicator::Spinner)
+        } else if self.failed {
+            (
+                "Invid could not open the profile. Check access and try again.",
+                Indicator::Failed("error"),
+            )
+        } else {
+            (detail, Indicator::None)
+        };
+        let actions = if self.busy {
+            Vec::new()
+        } else {
+            vec![
+                Button::new("proceed", action)
+                    .primary()
+                    .block()
+                    .on_click(cx.listener(|v, _, _, cx| v.proceed(cx)))
+                    .into_any_element(),
+                Button::new("quit", "Quit")
+                    .block()
+                    .on_click(cx.listener(|_, _, _, cx| cx.quit()))
+                    .into_any_element(),
+            ]
         };
         div()
             .id("startup-panel")
-            .role(gpui::Role::Group)
-            .aria_label(title)
             .track_focus(&self.focus)
             .tab_group()
-            .size_full()
             .flex()
-            .flex_col()
-            .justify_center()
-            .gap_4()
-            .p_6()
-            .bg(rgb(0x0b0b0c))
-            .text_color(rgb(0xf4f4f5))
+            .flex_1()
+            .size_full()
             .on_key_down(cx.listener(|v, e: &gpui::KeyDownEvent, window, cx| {
                 if v.busy || e.is_held {
                     return;
@@ -162,49 +178,6 @@ impl Render for Startup {
                     _ => {}
                 }
             }))
-            .child(div().text_xl().child(title))
-            .child(div().text_color(rgb(0xc3c3cb)).child(detail))
-            .when(self.failed, |d| {
-                d.child(
-                    div()
-                        .text_color(rgb(0xffaaaa))
-                        .child("Invid could not open the profile. Check access and try again."),
-                )
-            })
-            .when(self.busy, |d| d.child("Opening protected profile…"))
-            .when(!self.busy, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .gap_3()
-                        .child(
-                            div()
-                                .id("proceed")
-                                .rounded_md()
-                                .bg(rgb(0x334d82))
-                                .p_2()
-                                .cursor_pointer()
-                                .child(action)
-                                .keyboard_button()
-                                .aria_label(if self.fresh {
-                                    "Create profile"
-                                } else {
-                                    "Retry"
-                                })
-                                .on_click(cx.listener(|v, _, _, cx| v.proceed(cx))),
-                        )
-                        .child(
-                            div()
-                                .id("quit")
-                                .rounded_md()
-                                .p_2()
-                                .cursor_pointer()
-                                .child("Quit · Esc")
-                                .keyboard_button()
-                                .aria_label("Quit")
-                                .on_click(cx.listener(|_, _, _, cx| cx.quit())),
-                        ),
-                )
-            })
+            .child(boot::card(title, sub, indicator, actions))
     }
 }

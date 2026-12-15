@@ -1,10 +1,7 @@
 //! Only local counts cross into the window. System alerts contain no
 //! account, server, sender, conversation or message text.
 use super::ServerList;
-use crate::focus::KeyboardButton as _;
-use gpui::{
-    AnyWindowHandle, App, Context, IntoElement, SystemNotification, Window, div, prelude::*,
-};
+use gpui::{AnyWindowHandle, App, Context, SystemNotification, Window};
 use invid_core::{migration::NativeProfile, text::TextView};
 use std::{
     collections::HashMap,
@@ -12,7 +9,7 @@ use std::{
 };
 
 const CHANNEL: &str = "invid-channel";
-const INBOX: &str = "invid-inbox";
+use invid_shell::screens::messages::model::INBOX_TAG as INBOX;
 
 pub(super) struct Alerts {
     pub sounds: crate::sounds::Sounds,
@@ -20,11 +17,9 @@ pub(super) struct Alerts {
     pub focused: bool,
     pub quiet: bool,
     desktop: bool,
-    sound: bool,
     flash: bool,
     played: Option<Instant>,
     sent: HashMap<String, u64>,
-    inbox: Option<HashMap<String, u64>>,
 }
 
 const PREF: &str = "native-mute-notifications-v1";
@@ -70,17 +65,10 @@ impl Alerts {
             focused: window.is_window_active(),
             quiet: load_quiet(profile.folder()).unwrap_or_else(|| profile.mute_notifications()),
             desktop: profile.desktop_notifications(),
-            sound: profile.message_sound(),
             flash: profile.flash_on_message(),
             played: None,
             sent: HashMap::new(),
-            inbox: None,
         }
-    }
-    pub fn clear_inbox(&mut self, cx: &mut App) {
-        crate::tray::set_unread(cx, 0);
-        self.inbox = None;
-        cx.dismiss_system_notification(INBOX).detach();
     }
     pub fn reset(&mut self, cx: &mut App) {
         self.sent.clear();
@@ -105,21 +93,12 @@ impl Alerts {
             return;
         }
         self.played = Some(Instant::now());
-        let (window, flash, sound) = (
-            self.window,
-            self.flash && !self.focused,
-            tag == INBOX && self.sound && !self.focused,
-        );
-        cx.defer(move |cx| {
-            let _ = window.update(cx, |_, w, _| {
-                if flash {
-                    w.request_attention();
-                }
-                if sound {
-                    w.play_system_bell();
-                }
+        let (window, flash) = (self.window, self.flash && !self.focused);
+        if flash {
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, w, _| w.request_attention());
             });
-        });
+        }
     }
     pub fn channels(
         &mut self,
@@ -157,37 +136,6 @@ impl Alerts {
 }
 
 impl ServerList {
-    pub(super) fn check_inbox_alerts(&mut self, cx: &mut Context<Self>) {
-        let current: HashMap<String, u64> = self
-            .inbox
-            .rows
-            .iter()
-            .filter_map(|r| Some((r.id.clone(), r.last_message_id?)))
-            .collect();
-        if self.inbox.unread() == 0 {
-            cx.dismiss_system_notification(INBOX).detach();
-        }
-        if self.alerts.inbox.as_ref() == Some(&current) {
-            return;
-        }
-        let Some(previous) = self.alerts.inbox.replace(current) else {
-            return;
-        };
-        let newest = previous.values().max().copied().unwrap_or_default();
-        if self.inbox.rows.iter().any(|r| {
-            !r.muted
-                && !r.archived
-                && !r.last_system
-                && r.unread > 0
-                && r.last_message_id
-                    .is_some_and(|id| id > previous.get(&r.id).copied().unwrap_or(newest))
-                && !(self.alerts.focused
-                    && self.inbox.open
-                    && self.inbox.thread.as_ref().is_some_and(|t| t.id == r.id))
-        }) {
-            self.alerts.announce(INBOX, "New inbox message.", cx);
-        }
-    }
     pub(super) fn badge_label(&self, id: &str, label: &str) -> String {
         let Some(b) = self.text_view.badges.get(id) else {
             return label.into();
@@ -198,46 +146,39 @@ impl ServerList {
             format!("{label} · {} unread", b.unread)
         }
     }
-    pub(super) fn alerts_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let label = if self.alerts.quiet {
-            "Unmute alerts"
-        } else {
-            "Mute alerts"
-        };
-        div()
-            .id("quiet-alerts")
-            .cursor_pointer()
-            .text_sm()
-            .child(label)
-            .keyboard_button()
-            .aria_label(label)
-            .on_click(cx.listener(|v, _, _, cx| v.toggle_alerts(cx)))
-    }
-    pub(super) fn toggle_alerts(&mut self, cx: &mut Context<Self>) {
-        self.alerts.quiet = !self.alerts.quiet;
-        crate::tray::set_notifications_muted(cx, self.alerts.quiet);
-        if self.alerts.quiet {
+    /// Mute or unmute every notification (Settings and the tray menu).
+    pub(super) fn set_quiet(&mut self, quiet: bool, cx: &mut Context<Self>) {
+        self.alerts.quiet = quiet;
+        crate::tray::set_notifications_muted(cx, quiet);
+        if quiet {
             for tag in [INBOX, CHANNEL] {
                 cx.dismiss_system_notification(tag).detach();
             }
         }
-        if save_quiet(self.profile.folder(), self.alerts.quiet).is_err() {
+        if save_quiet(self.profile.folder(), quiet).is_err() {
             self.status = "Could not save the notification preference.".into();
         }
         cx.notify();
     }
 }
 
+/// A chosen desktop notification brings the window forward; a message one
+/// also opens its conversation, as `notify.ts` did.
 pub fn listen(window: &Window, cx: &mut App) {
     let handle = window.window_handle();
-    cx.on_system_notification_response(move |reply, cx| {
-        if !matches!(reply.tag.as_ref(), CHANNEL | INBOX) {
-            return;
+    cx.on_system_notification_response(move |reply, cx| match reply.tag.as_ref() {
+        INBOX => {
+            let _ = handle.update(cx, |_, w, cx| {
+                invid_shell::screens::messages::model::notification_chosen(w, cx)
+            });
         }
-        let _ = handle.update(cx, |_, w, cx| {
-            w.activate_window();
-            cx.dismiss_system_notification(&reply.tag).detach();
-        });
+        CHANNEL => {
+            let _ = handle.update(cx, |_, w, cx| {
+                w.activate_window();
+                cx.dismiss_system_notification(&reply.tag).detach();
+            });
+        }
+        _ => {}
     });
 }
 

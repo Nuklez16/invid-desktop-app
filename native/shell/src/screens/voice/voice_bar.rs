@@ -15,7 +15,7 @@ use crate::{
 };
 use gpui::{
     App, Context, Entity, FontWeight, IntoElement, Render, SharedString, Subscription, Window, div,
-    prelude::*, px,
+    prelude::*,
 };
 use invid_core::{community::Service, share::Local, voice::Command};
 
@@ -173,10 +173,10 @@ impl VoiceBar {
             .flex()
             .flex_1()
             .items_center()
-            .gap(px(8.))
+            .gap(theme::sp(8.))
             .min_w_0()
-            .h(px(40.))
-            .px(px(6.))
+            .h(theme::sp(40.))
+            .px(theme::sp(6.))
             .rounded(theme::RADIUS_CONTROL)
             .cursor_pointer()
             .hover(|s| s.bg(theme::RAISED))
@@ -194,7 +194,11 @@ impl VoiceBar {
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .child(Icon::new("graphic_eq").size(px(20.)).color(icon_colour)),
+                    .child(
+                        Icon::new("graphic_eq")
+                            .size(theme::sp(20.))
+                            .color(icon_colour),
+                    ),
             )
             .child(
                 div()
@@ -211,11 +215,11 @@ impl VoiceBar {
                     div()
                         .id("voicebar-live")
                         .flex_none()
-                        .px(px(6.))
-                        .rounded(px(3.))
+                        .px(theme::sp(6.))
+                        .rounded(theme::sp(3.))
                         .bg(theme::ACCENT)
-                        .text_size(px(10.))
-                        .line_height(px(16.))
+                        .text_size(theme::sp(10.))
+                        .line_height(theme::sp(16.))
                         .font_weight(FontWeight::BOLD)
                         .text_color(gpui::white())
                         .tooltip(crate::ui::tooltip("You're sharing your screen"))
@@ -224,7 +228,7 @@ impl VoiceBar {
             });
         let mic = IconButton::new("voicebar-mic", "mic", mic_label)
             .medium()
-            .icon_size(px(20.))
+            .icon_size(theme::sp(20.))
             .active(muted || server_muted)
             .when(muted || server_muted, |b| {
                 b.child(style::off_icon(
@@ -256,7 +260,7 @@ impl VoiceBar {
             },
         )
         .medium()
-        .icon_size(px(20.))
+        .icon_size(theme::sp(20.))
         .active(deafened)
         .when(deafened, |b| {
             b.child(style::off_icon(
@@ -281,7 +285,7 @@ impl VoiceBar {
         let open = self.menu;
         let more = IconButton::new("voicebar-more", "more_horiz", "More voice options")
             .medium()
-            .icon_size(px(20.))
+            .icon_size(theme::sp(20.))
             .active(open)
             .expanded(open)
             .on_click(cx.listener(|this, _, _, cx| {
@@ -291,8 +295,8 @@ impl VoiceBar {
             }));
         let menu = open.then(|| {
             popover_surface()
-                .w(px(220.))
-                .p(px(4.))
+                .w(theme::sp(220.))
+                .p(theme::sp(4.))
                 .id("vrole-3-284")
                 .role(gpui::Role::Menu)
                 .aria_label("Voice options")
@@ -345,7 +349,7 @@ impl VoiceBar {
             .into_dismiss(),
         )
         .placement(Placement::AboveEnd)
-        .gap(px(6.));
+        .gap(theme::sp(6.));
         if let Some(menu) = menu {
             more = more.content(menu);
         }
@@ -362,7 +366,7 @@ impl VoiceBar {
                 .into_dismiss(),
             )
             .placement(Placement::AboveEnd)
-            .gap(px(6.))
+            .gap(theme::sp(6.))
             .content(panel)
             .into_any_element(),
             None => more.into_any_element(),
@@ -373,9 +377,9 @@ impl VoiceBar {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(2.))
-            .h(px(52.))
-            .px(px(6.))
+            .gap(theme::sp(2.))
+            .h(theme::sp(52.))
+            .px(theme::sp(6.))
             .border_t_1()
             .border_color(theme::BORDER)
             .bg(theme::SUNKEN)

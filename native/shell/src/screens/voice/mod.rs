@@ -67,6 +67,10 @@ pub fn start(
         s.voice = Some(crate::state::VoiceSignal::Idle);
         cx.notify();
     });
+    // The tabs voice owns in the shared Settings dialog.
+    for tab in settings::tabs(session.clone(), cx) {
+        crate::screens::settings::register(tab.id, tab.panel, cx);
+    }
     session.update(cx, |s, cx| s.connect_on_startup(cx));
     screen
 }

@@ -1,7 +1,7 @@
 //! Local appearance preferences for the main GPUI window.
 use super::{ServerList, Settings, details, on_off};
 use crate::focus::KeyboardButton as _;
-use gpui::{Context, Div, Window, div, prelude::*, px, rgb};
+use gpui::{Context, Div, div, prelude::*, rgb};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
@@ -12,8 +12,7 @@ use std::{
 const FILE: &str = "native-display-v1.json";
 const MAX_FILE_BYTES: u64 = 1024;
 const DEFAULT_SCALE: u16 = 100;
-const SCALES: [u16; 6] = [80, 90, DEFAULT_SCALE, 110, 125, 150];
-const DEFAULT_REM: f32 = 16.0;
+pub(crate) const SCALES: [u16; 6] = [80, 90, DEFAULT_SCALE, 110, 125, 150];
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
@@ -52,7 +51,7 @@ impl DisplayPreferences {
         display
     }
 
-    fn save(self, folder: &Path) -> io::Result<()> {
+    pub(crate) fn save(self, folder: &Path) -> io::Result<()> {
         let mut temporary = tempfile::NamedTempFile::new_in(folder)?;
         serde_json::to_writer(temporary.as_file_mut(), &self)?;
         temporary.as_file().sync_all()?;
@@ -60,8 +59,25 @@ impl DisplayPreferences {
         Ok(())
     }
 
-    pub(crate) fn apply_scale(self, window: &mut Window) {
-        window.set_rem_size(px(DEFAULT_REM * f32::from(self.scale) / 100.0));
+    /// Makes every window follow this scale (see `state::UiScale`).
+    pub(crate) fn apply_scale(self, cx: &mut gpui::App) {
+        invid_shell::state::UiScale::set(f32::from(self.scale) / 100.0, cx);
+    }
+
+    pub(crate) fn scale(self) -> u16 {
+        self.scale
+    }
+
+    pub(crate) fn with_scale(mut self, scale: u16) -> Self {
+        if SCALES.contains(&scale) {
+            self.scale = scale;
+        }
+        self
+    }
+
+    pub(crate) fn with_reduce_motion(mut self, on: bool) -> Self {
+        self.reduce_motion = on;
+        self
     }
 
     pub(crate) fn reduce_motion(self) -> bool {
@@ -254,6 +270,7 @@ impl ServerList {
             if !settings.display_error {
                 self.display = next;
                 cx.set_reduce_motion(next.reduce_motion());
+                next.apply_scale(cx);
             }
         }
         cx.notify();

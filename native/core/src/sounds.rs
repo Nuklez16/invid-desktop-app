@@ -244,6 +244,8 @@ impl NativeProfile {
 
 struct Request {
     event: &'static Event,
+    /// Bundled audio to play instead of the event's clip (the message sound).
+    clip: Option<&'static [u8]>,
     pack: String,
     volume: f32,
     output: String,
@@ -261,7 +263,9 @@ impl Player {
                     let Some(profile) = profile.upgrade() else {
                         break;
                     };
-                    let samples = if r.pack == "spoken" {
+                    let samples = if let Some(clip) = r.clip {
+                        decode::decode(clip.to_vec())
+                    } else if r.pack == "spoken" {
                         speak(r.event.phrase)
                     } else if let Some(key) = r.pack.strip_prefix("local:") {
                         cache.clip(profile.folder(), key, r.event.id)
@@ -292,8 +296,28 @@ impl Player {
         {
             let _ = tx.try_send(Request {
                 event,
+                clip: None,
                 pack: p.sound_pack.clone(),
                 volume,
+                output: output.into(),
+            });
+        }
+    }
+}
+
+impl Player {
+    /// Play bundled audio (an MP3, WAV or Ogg file's bytes) on an output at
+    /// a volume from 0 to 1, as 1.0.0 played its message sound. The message
+    /// event's tones stand in if it cannot be decoded.
+    pub fn play_clip(&self, clip: &'static [u8], volume: f32, output: &str) {
+        if volume > 0.
+            && let (Some(tx), Some(event)) = (&self.0, EVENTS.iter().find(|e| e.id == "message"))
+        {
+            let _ = tx.try_send(Request {
+                event,
+                clip: Some(clip),
+                pack: String::new(),
+                volume: volume.min(1.),
                 output: output.into(),
             });
         }

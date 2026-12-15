@@ -2,7 +2,8 @@
 //! under an element id, and the `:focus-visible` outline (2px accent, 2px
 //! out from the element) that base.css draws around a control.
 use crate::theme;
-use gpui::{App, Div, ElementId, FocusHandle, Pixels, Window, div, prelude::*, px};
+use crate::theme::sp;
+use gpui::{App, Div, ElementId, FocusHandle, Rems, Window, div, prelude::*};
 
 /// A tab stop that lives as long as the element with `id` keeps rendering.
 pub fn handle(id: impl Into<ElementId>, window: &mut Window, cx: &mut App) -> FocusHandle {
@@ -18,13 +19,13 @@ pub fn visible(handle: &FocusHandle, window: &Window) -> bool {
 }
 
 /// The outline, laid over a relatively positioned control of `radius`.
-pub fn ring(radius: Pixels) -> Div {
-    outline(radius, px(2.))
+pub fn ring(radius: Rems) -> Div {
+    outline(radius, sp(2.))
 }
 
 /// An outline `offset` outside the control (negative to draw inside it).
-pub fn outline(radius: Pixels, offset: Pixels) -> Div {
-    let inset = -(offset + px(2.));
+pub fn outline(radius: Rems, offset: Rems) -> Div {
+    let inset = sp(-(theme::design(offset) + 2.));
     div()
         .absolute()
         .top(inset)
@@ -33,5 +34,5 @@ pub fn outline(radius: Pixels, offset: Pixels) -> Div {
         .bottom(inset)
         .border_2()
         .border_color(theme::ACCENT)
-        .rounded(radius + offset + px(2.))
+        .rounded(sp(theme::design(radius) + theme::design(offset) + 2.))
 }

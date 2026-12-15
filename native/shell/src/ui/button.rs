@@ -1,10 +1,11 @@
 //! `.button` from base.css: secondary by default, `--primary`, `--ghost`,
 //! `--sm`, `--lg`, `--block`, `--square` and `.is-danger`.
 use crate::theme;
+use crate::theme::sp;
 use crate::ui::{focus, icon::Icon, tooltip::tooltip};
 use gpui::{
     AnyElement, App, ClickEvent, CursorStyle, ElementId, FocusHandle, FontWeight, IntoElement,
-    Pixels, RenderOnce, Rgba, SharedString, Window, div, prelude::*, px, relative,
+    Rems, RenderOnce, Rgba, SharedString, Window, div, prelude::*, relative,
 };
 use std::rc::Rc;
 
@@ -251,10 +252,10 @@ impl RenderOnce for Button {
             .unwrap_or_else(|| focus::handle(self.id.clone(), window, cx));
         let ring = focus::visible(&handle, window);
         let (normal, hover) = self.looks();
-        let (height, padding, text_size): (Pixels, Pixels, Pixels) = match self.size {
-            ButtonSize::Small => (theme::CONTROL_SM, px(10.), theme::TEXT_CONTROL),
-            ButtonSize::Medium => (theme::CONTROL, px(16.), theme::TEXT_BODY),
-            ButtonSize::Large => (theme::CONTROL_LG, px(20.), theme::TEXT_BODY),
+        let (height, padding, text_size): (Rems, Rems, Rems) = match self.size {
+            ButtonSize::Small => (theme::CONTROL_SM, sp(10.), theme::TEXT_CONTROL),
+            ButtonSize::Medium => (theme::CONTROL, sp(16.), theme::TEXT_BODY),
+            ButtonSize::Large => (theme::CONTROL_LG, sp(20.), theme::TEXT_BODY),
         };
         let group = SharedString::from(format!("button-{:?}", self.id));
         let disabled = self.disabled;
@@ -273,7 +274,7 @@ impl RenderOnce for Button {
             .flex_none()
             .items_center()
             .when(!self.justify_start, |d| d.justify_center())
-            .gap(px(6.))
+            .gap(sp(6.))
             .min_h(height)
             .when(self.square, |d| d.w(theme::CONTROL))
             .when(!self.square, |d| d.px(padding))

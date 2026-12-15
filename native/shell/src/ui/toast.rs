@@ -1,11 +1,12 @@
 //! Toasts from toast.tsx: one at a time under the title bar's right end, for
 //! five seconds (eight when it has a button). The region stays in the
 //! accessibility tree so each new toast is announced.
+use crate::theme::sp;
 use crate::theme::{self, Z};
 use crate::ui::icon::Icon;
 use gpui::{
     AnyElement, App, FontWeight, Global, IntoElement, SharedString, Task, Window, anchored,
-    deferred, div, point, prelude::*, px, relative,
+    deferred, div, point, prelude::*, relative,
 };
 use std::{rc::Rc, time::Duration};
 
@@ -136,10 +137,10 @@ pub fn render_host(window: &mut Window, cx: &mut App) -> AnyElement {
                     div()
                         .flex()
                         .items_start()
-                        .gap(px(12.))
-                        .max_w(px(380.))
-                        .py(px(14.))
-                        .px(px(16.))
+                        .gap(sp(12.))
+                        .max_w(sp(380.))
+                        .py(sp(14.))
+                        .px(sp(16.))
                         .border_1()
                         .border_color(theme::CONTROL_BORDER)
                         .rounded(theme::RADIUS_PANEL)
@@ -150,7 +151,7 @@ pub fn render_host(window: &mut Window, cx: &mut App) -> AnyElement {
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(2.))
+                                .gap(sp(2.))
                                 .min_w_0()
                                 .text_size(theme::TEXT_CONTROL)
                                 .text_color(theme::TEXT_2)
@@ -170,10 +171,10 @@ pub fn render_host(window: &mut Window, cx: &mut App) -> AnyElement {
                                             .id("toast-action")
                                             .role(gpui::Role::Button)
                                             .tab_index(0)
-                                            .mt(px(6.))
+                                            .mt(sp(6.))
                                             .self_start()
-                                            .px(px(10.))
-                                            .py(px(4.))
+                                            .px(sp(10.))
+                                            .py(sp(4.))
                                             .border_1()
                                             .border_color(theme::CONTROL_BORDER)
                                             .rounded(theme::RADIUS_CONTROL)
@@ -195,7 +196,10 @@ pub fn render_host(window: &mut Window, cx: &mut App) -> AnyElement {
             });
     deferred(
         anchored()
-            .position(point(width - px(16.), theme::NAV_HEIGHT + px(12.)))
+            .position(point(
+                width - theme::scaled(16., window),
+                theme::scaled(theme::design(theme::NAV_HEIGHT) + 12., window),
+            ))
             .anchor(gpui::Anchor::TopRight)
             .child(region.line_height(relative(theme::LINE_HEIGHT))),
     )

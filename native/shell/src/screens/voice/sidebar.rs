@@ -18,7 +18,7 @@ use crate::{
 };
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Render, SharedString, Styled, Window, div, prelude::*, px,
+    MouseButton, ParentElement, Render, SharedString, Styled, Window, div, prelude::*,
 };
 use invid_core::{
     session::{Member, View},
@@ -73,10 +73,10 @@ impl Render for Held {
         div()
             .flex()
             .items_center()
-            .gap(px(6.))
-            .pl(px(4.))
-            .pr(px(10.))
-            .py(px(4.))
+            .gap(theme::sp(6.))
+            .pl(theme::sp(4.))
+            .pr(theme::sp(10.))
+            .py(theme::sp(4.))
             .border_1()
             .border_color(theme::ACCENT_LINE)
             .rounded(theme::RADIUS_PILL)
@@ -84,7 +84,11 @@ impl Render for Held {
             .shadow(theme::shadow_pop())
             .text_size(theme::TEXT_CONTROL)
             .font_weight(FontWeight::SEMIBOLD)
-            .child(Avatar::new(self.name.clone()).size(px(20.)).round(true))
+            .child(
+                Avatar::new(self.name.clone())
+                    .size(theme::sp(20.))
+                    .round(true),
+            )
             .child(self.name.clone())
     }
 }
@@ -158,10 +162,10 @@ impl VoiceScreen {
             .flex()
             .flex_1()
             .items_center()
-            .gap(px(12.))
+            .gap(theme::sp(12.))
             .min_w_0()
-            .h(px(52.))
-            .px(px(6.))
+            .h(theme::sp(52.))
+            .px(theme::sp(6.))
             .rounded(theme::RADIUS_CONTROL)
             .cursor_pointer()
             .role(gpui::Role::Button)
@@ -184,17 +188,17 @@ impl VoiceScreen {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(theme::sp(6.))
                             .min_w_0()
-                            .h(px(22.))
+                            .h(theme::sp(22.))
                             .when_some(dot, |d, c| d.child(style::dot(8., c)))
                             .child(
                                 div().min_w_0().overflow_hidden().child(
                                     crate::ui::Spaced::new(name.clone())
                                         .uppercase()
                                         .font(theme::display_font())
-                                        .size(px(20.))
-                                        .line_height(px(22.))
+                                        .size(theme::sp(20.))
+                                        .line_height(theme::sp(22.))
                                         .tracking(0.02),
                                 ),
                             ),
@@ -202,7 +206,7 @@ impl VoiceScreen {
                     .child(
                         div()
                             .text_size(theme::TEXT_META)
-                            .line_height(px(18.))
+                            .line_height(theme::sp(18.))
                             .text_color(if sub_danger {
                                 theme::DANGER_TEXT
                             } else {
@@ -212,7 +216,11 @@ impl VoiceScreen {
                             .child(sub),
                     ),
             )
-            .child(Icon::new("unfold_more").size(px(20.)).color(theme::TEXT_3));
+            .child(
+                Icon::new("unfold_more")
+                    .size(theme::sp(20.))
+                    .color(theme::TEXT_3),
+            );
         let menu = open.then(|| self.switcher_menu(cx));
         let mut popover = Popover::new(
             "vswitcher",
@@ -226,8 +234,8 @@ impl VoiceScreen {
         )
         .block()
         .placement(Placement::BelowStart)
-        .gap(px(3.5))
-        .shift(px(2.));
+        .gap(theme::sp(3.5))
+        .shift(theme::sp(2.));
         if let Some(menu) = menu {
             popover = popover.content(menu);
         }
@@ -235,10 +243,10 @@ impl VoiceScreen {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(12.))
+            .gap(theme::sp(12.))
             .h(theme::PANE_HEAD)
-            .pl(px(10.))
-            .pr(px(12.))
+            .pl(theme::sp(10.))
+            .pr(theme::sp(12.))
             .border_b_1()
             .border_color(theme::BORDER)
             .child(div().flex_1().min_w_0().child(popover))
@@ -271,13 +279,13 @@ impl VoiceScreen {
             None => Vec::new(),
         };
         let many = saved.len() > 1;
-        let mut list = div().flex().flex_col().w(px(283.)).p(px(4.));
+        let mut list = div().flex().flex_col().w(theme::sp(283.)).p(theme::sp(4.));
         if !saved.is_empty() {
             list = list.child(
                 div()
-                    .px(px(8.))
-                    .pt(px(6.))
-                    .pb(px(4.))
+                    .px(theme::sp(8.))
+                    .pt(theme::sp(6.))
+                    .pb(theme::sp(4.))
                     .child(overline("Saved servers")),
             );
         }
@@ -297,7 +305,7 @@ impl VoiceScreen {
                 .group("vswitcher-row")
                 .flex()
                 .items_center()
-                .gap(px(2.))
+                .gap(theme::sp(2.))
                 .rounded(theme::RADIUS_CONTROL)
                 .hover(|s| s.bg(theme::RAISED))
                 .child(
@@ -306,10 +314,10 @@ impl VoiceScreen {
                         .flex()
                         .flex_1()
                         .items_center()
-                        .gap(px(10.))
+                        .gap(theme::sp(10.))
                         .min_w_0()
-                        .min_h(px(44.))
-                        .px(px(8.))
+                        .min_h(theme::sp(44.))
+                        .px(theme::sp(8.))
                         .cursor_pointer()
                         .role(gpui::Role::MenuItem)
                         .aria_label(SharedString::from(label.clone()))
@@ -347,14 +355,14 @@ impl VoiceScreen {
                             d.child(
                                 div()
                                     .flex_none()
-                                    .text_size(px(11.))
+                                    .text_size(theme::sp(11.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(colour)
                                     .child(word),
                             )
                         })
                         .when(viewed == Some(i), |d| {
-                            d.child(Icon::new("check").size(px(16.)).color(theme::ACCENT))
+                            d.child(Icon::new("check").size(theme::sp(16.)).color(theme::ACCENT))
                         }),
                 )
                 .when(many, |d| {
@@ -365,8 +373,8 @@ impl VoiceScreen {
                             .flex_none()
                             .items_center()
                             .justify_center()
-                            .size(px(28.))
-                            .mr(px(6.))
+                            .size(theme::sp(28.))
+                            .mr(theme::sp(6.))
                             .rounded(theme::RADIUS_CONTROL)
                             .cursor_pointer()
                             .group("vremove")
@@ -380,7 +388,7 @@ impl VoiceScreen {
                             }))
                             .child(
                                 Icon::new("bookmark_remove")
-                                    .size(px(18.))
+                                    .size(theme::sp(18.))
                                     .color(theme::TEXT_3)
                                     .hover_color("vremove", theme::DANGER_TEXT),
                             ),
@@ -423,9 +431,9 @@ impl VoiceScreen {
         if !manage.is_empty() {
             list = list.child(menu_rule()).child(
                 div()
-                    .px(px(8.))
-                    .pt(px(6.))
-                    .pb(px(4.))
+                    .px(theme::sp(8.))
+                    .pt(theme::sp(6.))
+                    .pb(theme::sp(4.))
                     .child(overline("Manage this server")),
             );
             for (icon, label, which) in manage {
@@ -496,9 +504,9 @@ impl VoiceScreen {
                 .flex()
                 .flex_col()
                 .flex_1()
-                .gap(px(6.))
-                .px(px(20.))
-                .py(px(24.))
+                .gap(theme::sp(6.))
+                .px(theme::sp(20.))
+                .py(theme::sp(24.))
                 .text_size(theme::TEXT_CONTROL)
                 .text_color(theme::TEXT_3)
                 .child(overline(label).color(colour))
@@ -521,10 +529,10 @@ impl VoiceScreen {
             .id("vchannels")
             .flex()
             .flex_col()
-            .gap(px(4.))
+            .gap(theme::sp(4.))
             .size_full()
-            .px(px(8.))
-            .py(px(12.))
+            .px(theme::sp(8.))
+            .py(theme::sp(12.))
             .overflow_y_scroll()
             .track_scroll(&self.channels_scroll)
             .role(gpui::Role::Navigation)
@@ -574,13 +582,13 @@ impl VoiceScreen {
             let mut block = div()
                 .flex()
                 .flex_col()
-                .gap(px(4.))
+                .gap(theme::sp(4.))
                 .child(self.category_head(cat, open, manage, &view, cx));
             if open && empty {
                 block = block.child(
                     div()
-                        .px(px(10.))
-                        .pt(px(4.))
+                        .px(theme::sp(10.))
+                        .pt(theme::sp(4.))
                         .text_size(theme::TEXT_META)
                         .text_color(theme::TEXT_3)
                         .child("No channels yet. Use + to add one."),
@@ -603,10 +611,10 @@ impl VoiceScreen {
             let mut ul = div()
                 .flex()
                 .flex_col()
-                .gap(px(4.))
-                .mt(px(4.))
-                .mb(px(6.))
-                .pl(px(22.));
+                .gap(theme::sp(4.))
+                .mt(theme::sp(4.))
+                .mb(theme::sp(6.))
+                .pl(theme::sp(22.));
             for m in members {
                 ul = ul.child(this.member_row(m, false, &ctx, cx));
             }
@@ -616,9 +624,9 @@ impl VoiceScreen {
                     .flex_col()
                     .child(
                         div()
-                            .mt(px(12.))
-                            .mb(px(4.))
-                            .px(px(10.))
+                            .mt(theme::sp(12.))
+                            .mb(theme::sp(4.))
+                            .px(theme::sp(10.))
                             .child(overline(label).color(colour.unwrap_or(theme::TEXT_3))),
                     )
                     .child(ul),
@@ -675,16 +683,16 @@ impl VoiceScreen {
             .flex()
             .items_center()
             .justify_between()
-            .min_h(px(24.))
-            .pl(px(10.))
-            .pr(px(2.))
-            .pb(px(4.))
-            .when(next, |d| d.mt(px(12.)))
+            .min_h(theme::sp(24.))
+            .pl(theme::sp(10.))
+            .pr(theme::sp(2.))
+            .pb(theme::sp(4.))
+            .when(next, |d| d.mt(theme::sp(12.)))
             .child(overline(label))
             .when_some(create, |d, (kind, category, words)| {
                 d.child(
                     IconButton::new(SharedString::from(format!("vcreate-{label}")), "add", words)
-                        .icon_size(px(18.))
+                        .icon_size(theme::sp(18.))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_ask(Ask::NewChannel(kind, category.clone()), window, cx)
                         })),
@@ -720,11 +728,11 @@ impl VoiceScreen {
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(2.))
-            .mt(px(12.))
-            .pl(px(4.))
-            .pr(px(2.))
-            .pb(px(4.))
+            .gap(theme::sp(2.))
+            .mt(theme::sp(12.))
+            .pl(theme::sp(4.))
+            .pr(theme::sp(2.))
+            .pb(theme::sp(4.))
             .child(
                 div()
                     .id(SharedString::from(format!("vcategory-{id}")))
@@ -732,10 +740,10 @@ impl VoiceScreen {
                     .flex()
                     .flex_1()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(theme::sp(6.))
                     .min_w_0()
-                    .h(px(28.))
-                    .px(px(6.))
+                    .h(theme::sp(28.))
+                    .px(theme::sp(6.))
                     .rounded(theme::RADIUS_CONTROL)
                     .cursor_pointer()
                     .role(gpui::Role::Button)
@@ -760,12 +768,12 @@ impl VoiceScreen {
                     })
                     .child(match image {
                         Some(img) => gpui::img(img)
-                            .size(px(16.))
-                            .rounded(px(2.))
+                            .size(theme::sp(16.))
+                            .rounded(theme::sp(2.))
                             .flex_none()
                             .into_any_element(),
                         None => Icon::new(icon)
-                            .size(px(16.))
+                            .size(theme::sp(16.))
                             .color(theme::TEXT_3)
                             .hover_color("vcategory", theme::TEXT)
                             .into_any_element(),
@@ -775,15 +783,15 @@ impl VoiceScreen {
                             crate::ui::Spaced::new(name.clone())
                                 .uppercase()
                                 .weight(FontWeight::SEMIBOLD)
-                                .size(px(11.))
-                                .line_height(px(16.5))
+                                .size(theme::sp(11.))
+                                .line_height(theme::sp(16.5))
                                 .tracking(0.1)
                                 .color(theme::TEXT_3),
                         ),
                     )
                     .child(
                         Icon::new(if open { "expand_more" } else { "chevron_right" })
-                            .size(px(16.))
+                            .size(theme::sp(16.))
                             .color(theme::TEXT_3)
                             .hover_color("vcategory", theme::TEXT),
                     ),
@@ -796,7 +804,7 @@ impl VoiceScreen {
                         "add",
                         format!("Create channel in {name}"),
                     )
-                    .icon_size(px(18.))
+                    .icon_size(theme::sp(18.))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_ask(
                             Ask::NewChannel(NewKind::Text, Some(category.clone())),
@@ -920,10 +928,10 @@ impl VoiceScreen {
             .id(SharedString::from(format!("vchannel-{id}")))
             .flex()
             .items_center()
-            .gap(px(8.))
+            .gap(theme::sp(8.))
             .w_full()
-            .min_h(px(36.))
-            .px(px(10.))
+            .min_h(theme::sp(36.))
+            .px(theme::sp(10.))
             .rounded(theme::RADIUS_CONTROL)
             .relative()
             .cursor_pointer()
@@ -972,30 +980,34 @@ impl VoiceScreen {
                 d.child(
                     div()
                         .absolute()
-                        .left(px(-8.))
-                        .top(px(14.))
-                        .w(px(4.))
-                        .h(px(8.))
-                        .rounded_r(px(4.))
+                        .left(theme::sp(-8.))
+                        .top(theme::sp(14.))
+                        .w(theme::sp(4.))
+                        .h(theme::sp(8.))
+                        .rounded_r(theme::sp(4.))
                         .bg(theme::TEXT),
                 )
             })
             .child(
                 Icon::new(if c.voice { "volume_up" } else { "tag" })
-                    .size(px(18.))
+                    .size(theme::sp(18.))
                     .color(icon_colour),
             )
             .child(div().flex_1().min_w_0().truncate().child(c.name.to_owned()))
             .when(locked, |d| {
-                d.child(Icon::new("lock").size(px(14.)).color(theme::TEXT_3))
+                d.child(Icon::new("lock").size(theme::sp(14.)).color(theme::TEXT_3))
             })
             .when(c.details.is_default && c.voice, |d| {
-                d.child(Icon::new("star").size(px(14.)).color(theme::DISABLED))
+                d.child(
+                    Icon::new("star")
+                        .size(theme::sp(14.))
+                        .color(theme::DISABLED),
+                )
             })
             .when(muted, |d| {
                 d.child(
                     Icon::new("notifications_off")
-                        .size(px(14.))
+                        .size(theme::sp(14.))
                         .color(theme::TEXT_3),
                 )
             })
@@ -1036,12 +1048,14 @@ impl VoiceScreen {
         let group_id = id.clone();
         let rows = model::group_of(&view.channels, c.id);
         block = block.on_drag_move::<ChannelDrag>(cx.listener(
-            move |this, e: &gpui::DragMoveEvent<ChannelDrag>, _, cx| {
+            move |this, e: &gpui::DragMoveEvent<ChannelDrag>, window, cx| {
                 let moving = e.drag(cx).0.clone();
                 if !rows.contains(&moving) {
                     return;
                 }
-                let top = e.bounds.origin.y.as_f32();
+                // In 100% pixels, as DROP_REACH and the row's 36 are.
+                let k = theme::scaled(1., window).as_f32();
+                let top = e.bounds.origin.y.as_f32() / k;
                 this.drag.channel = Some(moving.clone());
                 this.drag.rows.insert(
                     group_id.clone(),
@@ -1049,7 +1063,7 @@ impl VoiceScreen {
                         id: group_id.clone(),
                         top,
                         middle: top + 18.,
-                        bottom: top + e.bounds.size.height.as_f32(),
+                        bottom: top + e.bounds.size.height.as_f32() / k,
                     },
                 );
                 let mut ordered: Vec<DropRow> = rows
@@ -1057,7 +1071,7 @@ impl VoiceScreen {
                     .filter_map(|r| this.drag.rows.get(r).cloned())
                     .collect();
                 ordered.sort_by(|a, b| a.top.total_cmp(&b.top));
-                let slot = model::drop_slot(&ordered, e.event.position.y.as_f32());
+                let slot = model::drop_slot(&ordered, e.event.position.y.as_f32() / k);
                 if slot != this.drag.slot {
                     this.drag.slot = slot;
                     cx.notify();
@@ -1107,10 +1121,10 @@ impl VoiceScreen {
             let mut ul = div()
                 .flex()
                 .flex_col()
-                .gap(px(4.))
-                .mt(px(4.))
-                .mb(px(6.))
-                .pl(px(22.));
+                .gap(theme::sp(4.))
+                .mt(theme::sp(4.))
+                .mb(theme::sp(6.))
+                .pl(theme::sp(22.));
             for m in inside {
                 ul = ul.child(self.member_row(m, mine, ctx, cx));
             }
@@ -1122,11 +1136,11 @@ impl VoiceScreen {
                     .absolute()
                     .left_0()
                     .right_0()
-                    .h(px(2.))
-                    .rounded(px(1.))
+                    .h(theme::sp(2.))
+                    .rounded(theme::sp(1.))
                     .bg(theme::ACCENT)
-                    .when(edge == Edge::Before, |d| d.top(px(-3.)))
-                    .when(edge == Edge::After, |d| d.bottom(px(-3.))),
+                    .when(edge == Edge::Before, |d| d.top(theme::sp(-3.)))
+                    .when(edge == Edge::After, |d| d.bottom(theme::sp(-3.))),
             );
         }
         block.into_any_element()
@@ -1189,7 +1203,7 @@ impl VoiceScreen {
             None
         };
         let surface = theme::SUNKEN;
-        let mut avatar = Avatar::new(name.clone()).size(px(24.)).round(true);
+        let mut avatar = Avatar::new(name.clone()).size(theme::sp(24.)).round(true);
         if let Some(p) = picture {
             avatar = avatar.picture(p);
         }
@@ -1205,10 +1219,10 @@ impl VoiceScreen {
             .group("vmember")
             .flex()
             .items_center()
-            .gap(px(8.))
+            .gap(theme::sp(8.))
             .w_full()
-            .min_h(px(32.))
-            .px(px(8.))
+            .min_h(theme::sp(32.))
+            .px(theme::sp(8.))
             .rounded(theme::RADIUS_CONTROL)
             .cursor_pointer()
             .text_size(theme::TEXT_CONTROL)
@@ -1237,16 +1251,16 @@ impl VoiceScreen {
                 div()
                     .relative()
                     .flex_none()
-                    .size(px(24.))
+                    .size(theme::sp(24.))
                     .opacity(dim)
                     .child(avatar)
                     .when(speaking, |d| {
                         d.child(
                             div()
                                 .absolute()
-                                .top(px(-4.))
-                                .left(px(-4.))
-                                .size(px(32.))
+                                .top(theme::sp(-4.))
+                                .left(theme::sp(-4.))
+                                .size(theme::sp(32.))
                                 .rounded_full()
                                 .border_2()
                                 .border_color(theme::ONLINE),
@@ -1273,28 +1287,40 @@ impl VoiceScreen {
                         .flex()
                         .flex_none()
                         .items_center()
-                        .gap(px(3.))
-                        .pl(px(4.))
-                        .pr(px(6.))
-                        .py(px(1.))
+                        .gap(theme::sp(3.))
+                        .pl(theme::sp(4.))
+                        .pr(theme::sp(6.))
+                        .py(theme::sp(1.))
                         .border_1()
                         .border_color(theme::BORDER)
                         .rounded(theme::RADIUS_PILL)
-                        .text_size(px(11.))
-                        .line_height(px(16.))
+                        .text_size(theme::sp(11.))
+                        .line_height(theme::sp(16.))
                         .text_color(theme::TEXT_3)
-                        .child(Icon::new("devices").size(px(14.)).color(theme::TEXT_3))
+                        .child(
+                            Icon::new("devices")
+                                .size(theme::sp(14.))
+                                .color(theme::TEXT_3),
+                        )
                         .child("Other device"),
                 )
             })
             .when(timed_out, |d| {
-                d.child(Icon::new("timer").size(px(14.)).color(theme::WARN))
+                d.child(Icon::new("timer").size(theme::sp(14.)).color(theme::WARN))
             })
             .when(m.away, |d| {
-                d.child(Icon::new("schedule").size(px(14.)).color(theme::TEXT_3))
+                d.child(
+                    Icon::new("schedule")
+                        .size(theme::sp(14.))
+                        .color(theme::TEXT_3),
+                )
             })
             .when(m.admin, |d| {
-                d.child(Icon::new("shield").size(px(14.)).color(theme::ACCENT_TEXT))
+                d.child(
+                    Icon::new("shield")
+                        .size(theme::sp(14.))
+                        .color(theme::ACCENT_TEXT),
+                )
             })
             .when(m.server_muted, |d| {
                 d.child(style::off_icon(
@@ -1313,10 +1339,18 @@ impl VoiceScreen {
                 ))
             })
             .when(m.deafened, |d| {
-                d.child(Icon::new("volume_off").size(px(14.)).color(theme::TEXT_3))
+                d.child(
+                    Icon::new("volume_off")
+                        .size(theme::sp(14.))
+                        .color(theme::TEXT_3),
+                )
             })
             .when(keys, |d| {
-                d.child(Icon::new("warning").size(px(14.)).color(theme::TEXT_3))
+                d.child(
+                    Icon::new("warning")
+                        .size(theme::sp(14.))
+                        .color(theme::TEXT_3),
+                )
             })
             .when_some(
                 quality.and_then(|q| model::signal_level(Some(&q))),

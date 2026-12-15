@@ -1,7 +1,7 @@
 //! Voice mode's states from fixture data (`screens::voice::fixtures`), with
 //! the account row 1.0.0 drew under the voice bar.
 use gpui::{
-    AnyView, App, AppContext, Context, FontWeight, IntoElement, Render, Window, div, prelude::*, px,
+    AnyView, App, AppContext, Context, FontWeight, IntoElement, Render, Window, div, prelude::*,
 };
 use invid_shell::{
     screens::voice::{VoiceScreen, fixtures},
@@ -18,15 +18,15 @@ impl Render for Account {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(10.))
-            .h(px(56.))
-            .px(px(14.))
+            .gap(theme::sp(10.))
+            .h(theme::sp(56.))
+            .px(theme::sp(14.))
             .border_t_1()
             .border_color(theme::BORDER)
             .bg(theme::CANVAS)
             .child(
                 Avatar::new("ben")
-                    .size(px(32.))
+                    .size(theme::sp(32.))
                     .round(true)
                     .presence(Some(Presence::Online)),
             )
@@ -37,18 +37,22 @@ impl Render for Account {
                     .flex_1()
                     .child(
                         div()
-                            .text_size(px(14.))
+                            .text_size(theme::sp(14.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("ben"),
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(theme::sp(12.))
                             .text_color(theme::TEXT_3)
                             .child("Online"),
                     ),
             )
-            .child(Icon::new("expand_less").size(px(18.)).color(theme::TEXT_3))
+            .child(
+                Icon::new("expand_less")
+                    .size(theme::sp(18.))
+                    .color(theme::TEXT_3),
+            )
     }
 }
 

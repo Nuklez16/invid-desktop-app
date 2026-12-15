@@ -207,6 +207,21 @@ fn diagnostics(owner: &ServerList, settings: &Settings, cx: &mut Context<ServerL
 }
 
 impl ServerList {
+    /// The diagnostics snapshot as text, for Settings' Advanced tab.
+    pub(crate) fn diagnostics(&self) -> String {
+        let devices = self.voice.devices.clone().unwrap_or_default();
+        let snapshot = Settings::new(
+            self.profile.voice_profile(),
+            self.profile.audio_prefs(),
+            devices,
+        );
+        let mut text = String::from("Invid desktop diagnostics\n");
+        for (label, value) in report(self.connected, &self.voice, &snapshot) {
+            text.push_str(&format!("{label}: {value}\n"));
+        }
+        text
+    }
+
     pub(super) fn copy_diagnostics(&mut self, cx: &mut Context<Self>) {
         let Some(settings) = &mut self.settings else {
             return;

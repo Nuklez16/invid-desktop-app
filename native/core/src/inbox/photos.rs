@@ -94,6 +94,14 @@ impl Photo {
         Some(Self { kind, data })
     }
 
+    /// A pasted or dropped picture's bytes, within the upload limit.
+    pub fn from_bytes(data: Vec<u8>) -> Result<Self, Error> {
+        if data.len() > UPLOAD_BYTES {
+            return Err(Error::Rejected);
+        }
+        Self::parse(data.into()).ok_or(Error::Rejected)
+    }
+
     /// Read a user-selected regular file, bounded even if it grows during the read.
     pub fn read(path: &Path) -> Result<Self, Error> {
         if !path.is_file() {
