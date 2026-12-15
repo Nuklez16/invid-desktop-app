@@ -111,6 +111,12 @@ pub enum Command {
         user: Option<u64>,
         area: Option<Area>,
     },
+    /// Show one more person's share at once in its own area (Some), move
+    /// it, or stop showing it (None). Up to `share::MAX_TILES`.
+    Tile {
+        user: u64,
+        area: Option<Area>,
+    },
     /// Roles, members, bans, keys, leaving, typing, away message, developer
     /// figures: see `community::Request`. Answers arrive in `View::community`.
     Community(crate::community::Request),
@@ -236,6 +242,8 @@ struct Session<'a> {
     grant: Option<bool>,
     /// Where shares are shown, as the window last said.
     area: Option<Area>,
+    /// Where each further share is shown (`Command::Tile`).
+    tiles: std::collections::HashMap<u64, Area>,
     community: crate::community::Tracker,
     /// The last media counters from the engine, for `stats.report`.
     counters: Option<(std::time::Instant, Value)>,
@@ -384,7 +392,10 @@ impl Session<'_> {
     fn surface(&self, user: u64, shown: bool) -> Result<(), Error> {
         #[cfg(any(windows, target_os = "linux"))]
         {
-            let area = self.area.unwrap_or(Area {
+            let tile = (self.view.voice.share.watching != Some(user))
+                .then(|| self.tiles.get(&user).copied())
+                .flatten();
+            let area = tile.or(self.area).unwrap_or(Area {
                 width: 1280,
                 height: 720,
                 ..Default::default()
@@ -417,14 +428,20 @@ impl Session<'_> {
 
     /// Shows the share being watched, once the codec is ready.
     fn show(&mut self) -> Result<(), Error> {
-        let Some(user) = self.view.voice.share.watching else {
-            return Ok(());
-        };
-        if self.view.voice.channel.is_none() {
+        let share = &self.view.voice.share;
+        let shown: Vec<u64> = share
+            .watching
+            .into_iter()
+            .chain(share.tiles.iter().copied())
+            .collect();
+        if shown.is_empty() || self.view.voice.channel.is_none() {
             return Ok(());
         }
         if self.sharing.codec() {
-            self.surface(user, true)
+            for user in shown {
+                self.surface(user, true)?;
+            }
+            Ok(())
         } else {
             self.view.voice.share.notice = Some("Getting the video codec…".into());
             Ok(())
@@ -845,10 +862,36 @@ impl Session<'_> {
                 if area.is_some() {
                     self.area = area;
                 }
-                if let Some(old) = previous {
+                if let Some(old) = previous.filter(|old| !share.tiles.contains(old)) {
                     self.surface(old, false)?;
                 }
                 self.show()?;
+            }
+            Command::Tile { user, area } => {
+                let share = &mut self.view.voice.share;
+                match area {
+                    Some(area) => {
+                        if !share.tiles.contains(&user) {
+                            if share.tiles.len() >= crate::share::MAX_TILES {
+                                share.notice = Some(format!(
+                                    "Up to {} screen shares can be shown at once.",
+                                    crate::share::MAX_TILES
+                                ));
+                                return self.publish();
+                            }
+                            share.tiles.push(user);
+                        }
+                        self.tiles.insert(user, area);
+                        self.show()?;
+                    }
+                    None => {
+                        share.tiles.retain(|id| *id != user);
+                        self.tiles.remove(&user);
+                        if share.watching != Some(user) {
+                            self.surface(user, false)?;
+                        }
+                    }
+                }
             }
             Command::Audio(audio) => {
                 let audio = audio.sanitised();
@@ -1467,7 +1510,7 @@ impl Session<'_> {
                     share.sharers.push(user);
                     // The engine opens a viewer only when asked, and a new
                     // group starts without one.
-                    if share.watching == Some(user) {
+                    if share.watching == Some(user) || share.tiles.contains(&user) {
                         self.show()?;
                     }
                 }
@@ -1622,6 +1665,7 @@ impl Connected {
             generation: None,
             grant: None,
             area: None,
+            tiles: Default::default(),
             community: Default::default(),
             counters: None,
         };

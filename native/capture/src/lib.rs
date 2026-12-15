@@ -117,7 +117,14 @@ pub struct Sources {
     pub audio: bool,
     /// The desktop's own picker asks what to share (Linux).
     pub portal: bool,
+    /// A small JPEG picture of each screen or window that could be taken,
+    /// by source id (Windows, about 320 pixels wide). None on Linux, where
+    /// the desktop's picker shows its own, as in 1.0.0.
+    pub thumbnails: std::collections::BTreeMap<String, std::sync::Arc<[u8]>>,
 }
+
+/// The largest thumbnail kept.
+const THUMBNAIL_MAX: usize = 1024 * 1024;
 
 /// A source only test builds offer: a flat picture of a known colour,
 /// through the same encoder, encryption and relay as a real screen.
@@ -140,8 +147,19 @@ pub fn list() -> Result<Sources, String> {
 
 #[cfg(windows)]
 fn list_platform() -> Result<Sources, String> {
+    use base64::Engine as _;
     let found = sources::list();
+    let thumbnails = (found.sources.iter())
+        .filter_map(|source| {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(source.thumbnail.as_deref()?)
+                .ok()
+                .filter(|bytes| bytes.len() <= THUMBNAIL_MAX)?;
+            Some((source.id.clone(), std::sync::Arc::from(bytes)))
+        })
+        .collect();
     Ok(Sources {
+        thumbnails,
         screens: (found.sources.into_iter())
             .map(|source| Source {
                 kind: match source.kind {
@@ -175,6 +193,7 @@ fn list_platform() -> Result<Sources, String> {
             .collect(),
         audio: true,
         portal: true,
+        thumbnails: Default::default(),
     })
 }
 
