@@ -77,6 +77,7 @@ Var Restart
   Pop $1
   ${If} $0 != "0"
     MessageBox MB_OK|MB_ICONSTOP "Setup could not check whether Invid is running." /SD IDOK
+    SetErrorLevel 16
     Abort
   ${EndIf}
   StrCpy $1 $1 23
@@ -88,6 +89,7 @@ Var Restart
       Goto running_poll
     ${EndIf}
     MessageBox MB_OK|MB_ICONSTOP "Quit Invid from the notification area and run setup again." /SD IDOK
+    SetErrorLevel 17
     Abort
   ${EndIf}
 !macroend
@@ -246,15 +248,19 @@ fresh_confirmed:
 
 incompatible:
   MessageBox MB_OK|MB_ICONSTOP "This setup requires a compatible 64-bit version of Windows and a native Invid package." /SD IDOK
+  SetErrorLevel 10
   Abort
 downgrade:
   MessageBox MB_OK|MB_ICONSTOP "A newer native version of Invid is already installed." /SD IDOK
+  SetErrorLevel 11
   Abort
 bridge_required:
   MessageBox MB_OK|MB_ICONSTOP "Open Invid 1.0.0 in the original Windows profile and prepare its upgrade before running this installer." /SD IDOK
+  SetErrorLevel 12
   Abort
 ambiguous:
   MessageBox MB_OK|MB_ICONSTOP "Setup could not verify the existing Invid installation or profile. Keep those files and reopen Invid 1.0.0 before trying again." /SD IDOK
+  SetErrorLevel 13
   Abort
 FunctionEnd
 
@@ -383,12 +389,15 @@ rollback:
     RMDir "$INSTDIR"
   ${EndIf}
   MessageBox MB_OK|MB_ICONSTOP "$Failure" /SD IDOK
+  SetErrorLevel 14
   Abort
 recovery:
   MessageBox MB_OK|MB_ICONSTOP "$Failure Recovery files were retained in $StageDir." /SD IDOK
+  SetErrorLevel 15
   Abort
 occupied:
   MessageBox MB_OK|MB_ICONSTOP "Setup could not reserve the install directory. Retain any files in $StageDir before retrying." /SD IDOK
+  SetErrorLevel 18
   Abort
 done:
 SectionEnd

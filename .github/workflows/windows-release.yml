@@ -84,6 +84,12 @@ jobs:
       - run: cargo build --locked -p invid-core --example seed_profile
       - run: ../scripts/test-gpui-windows.ps1
         shell: powershell
+      - name: Test the NSIS upgrade with the native debug build
+        working-directory: .
+        shell: pwsh
+        run: |
+          ./native/packaging/windows/build-release.ps1 -Binary native/target/debug/invid-shell.exe
+          ./native/packaging/windows/test-installed.ps1 -Binary native/target/debug/invid-shell.exe -Seed native/target/debug/examples/seed_profile.exe
 
   windows-x64:
     if: >-
