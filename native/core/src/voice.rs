@@ -765,6 +765,12 @@ impl Session<'_> {
                 return Ok(());
             }
             Command::Moderate { user, action } => return self.moderate(user, action),
+            Command::Community(crate::community::Request::SecurityCode(user)) => {
+                self.security(Some(user));
+            }
+            Command::Community(crate::community::Request::ConfirmCode(user, code)) => {
+                self.confirm_code(user, &code)?;
+            }
             Command::Community(request) => {
                 let developer = matches!(request, crate::community::Request::DeveloperStats(_));
                 let away = matches!(request, crate::community::Request::AwayMessage(_));
@@ -929,6 +935,56 @@ impl Session<'_> {
         self.moderation.poked(&mut self.view, event, open);
     }
 
+    /// Own code and devices, and `user`'s code and trust when asked.
+    fn security(&mut self, user: Option<u64>) {
+        let Some(pins) = self.pins.as_deref() else {
+            return;
+        };
+        let security = &mut self.view.community.security;
+        security.own_code = pins.code(self.me);
+        security.own_devices = pins.own_devices();
+        if let Some(user) = user.or(security.code.as_ref().map(|c| c.0)) {
+            security.code = Some((user, pins.code(user), pins.standing(user)));
+        }
+    }
+
+    fn confirm_code(&mut self, user: u64, code: &str) -> Result<(), Error> {
+        use crate::community::Kind;
+        let Some(pins) = self.pins.as_deref_mut() else {
+            return Ok(());
+        };
+        let stale = "The devices changed. Compare the new security code.";
+        let change = match pins.confirm(user, code) {
+            Ok(change) => change,
+            Err(_) => {
+                self.community
+                    .local(&mut self.view.community, Kind::ConfirmCode, false, stale);
+                self.security(Some(user));
+                return self.publish();
+            }
+        };
+        let trust = pins.trust();
+        if let Some(profile) = self.profile
+            && profile.save_pins(change.writes).is_err()
+        {
+            // Not saved: the confirmation would be lost on restart.
+            return Err(Error::Credential);
+        }
+        if let Some(text) = self.text.as_mut() {
+            text.trust(trust);
+        }
+        self.view.community.keys_changed.retain(|id| *id != user);
+        self.community.local(
+            &mut self.view.community,
+            Kind::ConfirmCode,
+            true,
+            "Security code confirmed.",
+        );
+        self.security(Some(user));
+        self.publish()?;
+        self.approve()
+    }
+
     /// After `member.leave`: delete this computer's device and text keys
     /// for the account on this server, as 1.0.0's `forgetAccount` did.
     fn forget_account(&mut self) {
@@ -1085,6 +1141,7 @@ impl Session<'_> {
         };
         let change = pins.set(list)?;
         let trust = pins.trust();
+        self.security(None);
         if let Some(profile) = self.profile {
             // An unsaved pin would be trusted again as new after a restart.
             profile

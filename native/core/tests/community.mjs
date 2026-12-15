@@ -66,6 +66,7 @@ try {
     ["Roles", "A role was made, given, recoloured and deleted; the member saw each change and could not delete it"],
     ["Typing", "Typing reached the other member"],
     ["Away", "An away message reached the other member"],
+    ["Security", "Security codes matched across clients, a stale code was refused and a confirmed one verified the member"],
     ["Banned", "A ban ended the session with its reason, was listed, removed the member from the list, and was lifted; the banned device was removed"],
     ["Left", "A member left the server: its session ended without reconnecting and the others forgot it"],
   ]) {

@@ -423,6 +423,46 @@ impl NativeProfile {
         write_sealed(&self.root, EPOCHS, &sealed)
     }
 
+    /// "Reset keys for this server", as 1.0.0 did it: forget this
+    /// computer's device and text keys for an account on a saved server
+    /// (see `forget_account`), so the next connection registers a new
+    /// device. Returns the old device's id when it could be read, to remove
+    /// with `community::Request::RemoveDevice` once connected again.
+    /// Disconnect from the server first. Fails, changing nothing, while the
+    /// sealed files cannot be opened.
+    pub fn reset_keys(&self, index: usize, user: u64) -> io::Result<Option<String>> {
+        let servers = self.servers();
+        let bookmark = servers
+            .bookmarks()
+            .get(index)
+            .ok_or(ErrorKind::InvalidInput)?;
+        let address = format!("{}:{}", bookmark.host.to_ascii_lowercase(), bookmark.port);
+        let slot = format!("{address}\0{user}");
+        let id_of = |value: &serde_json::Value| {
+            (value["bundle"]["userId"].as_u64() == Some(user))
+                .then(|| value["bundle"]["deviceId"].as_str().map(str::to_owned))
+                .flatten()
+        };
+        let made = self.device_file()?;
+        let old = match made.get(&slot) {
+            Some(value) => id_of(value),
+            None if self.forgotten(&slot)? => None,
+            None => self
+                .imported
+                .iter()
+                .flat_map(|p| &p.records)
+                .filter(|r| {
+                    r.store == handoff::Store::Devices && (r.slot == slot || r.slot == address)
+                })
+                .find_map(|r| {
+                    let data = r.decode().ok()?;
+                    id_of(&serde_json::from_slice(&data).ok()?)
+                }),
+        };
+        self.forget_account(&address, user)?;
+        Ok(old)
+    }
+
     /// Whether an imported slot was forgotten here (see `forget_account`).
     /// Markers match whole `\0`-separated components, so forgetting user 7
     /// never touches user 70. A file that cannot be read is an error: a
@@ -872,6 +912,16 @@ mod tests {
         let new = fresh.device(0, 7).unwrap();
         assert_ne!(new.bundle.device_id, first.bundle.device_id);
         assert!(fresh.forgotten("home:9987\x007\x00text\x00").unwrap());
+        // Resetting gives back the device to remove and makes a new one next.
+        assert_eq!(
+            fresh.reset_keys(0, 7).unwrap(),
+            Some(new.bundle.device_id.clone())
+        );
+        assert_ne!(
+            fresh.device(0, 7).unwrap().bundle.device_id,
+            new.bundle.device_id
+        );
+        assert!(fresh.reset_keys(9, 7).is_err());
         assert!(!fresh.forgotten("work:9000\x007\x00text\x00").unwrap());
 
         // Connect on startup: one server at most, and the place the app

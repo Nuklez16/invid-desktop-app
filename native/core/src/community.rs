@@ -177,6 +177,39 @@ pub struct Quality {
     pub loss: Option<f32>,
 }
 
+/// How far this computer trusts someone's devices.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeyTrust {
+    /// Their security code was compared and still matches.
+    Verified,
+    /// Their devices changed since they were pinned or confirmed; their
+    /// devices are not trusted until the new code is compared.
+    Changed,
+    #[default]
+    Unverified,
+}
+
+/// One of this person's own devices on the server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnDevice {
+    pub device_id: String,
+    /// When it was made, in ms since the epoch.
+    pub created_at: u64,
+    /// The device of this computer.
+    pub current: bool,
+}
+
+/// Security details for the open server (`Request::SecurityCode`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Security {
+    /// This person's own code, over all their devices.
+    pub own_code: Option<String>,
+    pub own_devices: Vec<OwnDevice>,
+    /// The last code asked for: whose, the code (None when they have no
+    /// listed devices), and how far they are trusted.
+    pub code: Option<(u64, Option<String>, KeyTrust)>,
+}
+
 /// A server's own emoji, typed as `:name:`; its picture is `/api/emojis/{id}`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Emoji {
@@ -362,6 +395,12 @@ pub enum Request {
     AwayMessage(String),
     /// Show the engine's developer figures in `developer`.
     DeveloperStats(bool),
+    /// Someone's security code and trust, into `security.code`; also
+    /// refreshes this person's own code and devices.
+    SecurityCode(u64),
+    /// This person compared someone's code and it matched: trust their
+    /// devices as they are now. Refused if they changed meanwhile.
+    ConfirmCode(u64, String),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -400,6 +439,7 @@ pub enum Kind {
     Leave,
     RemoveDevice,
     Info,
+    ConfirmCode,
 }
 
 /// The answer to one request, in words for the person.
@@ -432,6 +472,8 @@ pub struct Community {
     /// People whose devices changed since their code was last confirmed.
     pub keys_changed: Vec<u64>,
     pub emojis: Vec<Emoji>,
+    /// Own code and devices, and the last code asked for.
+    pub security: Security,
     /// Categories with a picture of their own: category id to its
     /// `/api/category-icons/...` path (fetch with `voice::Command::picture`).
     pub category_images: HashMap<String, String>,
@@ -569,6 +611,7 @@ fn done(kind: Kind) -> &'static str {
         Kind::RedeemKey => "Key redeemed: you are an Admin.",
         Kind::Leave => "You left the server.",
         Kind::RemoveDevice => "Device removed.",
+        Kind::ConfirmCode => "Security code confirmed.",
     }
 }
 
@@ -609,6 +652,11 @@ fn keys(list: &[String]) -> Result<Vec<String>, &'static str> {
 }
 
 impl Tracker {
+    /// The outcome of a request answered here, not by the server.
+    pub(crate) fn local(&mut self, view: &mut Community, kind: Kind, ok: bool, message: &str) {
+        self.finish(view, kind, ok, message.into(), None);
+    }
+
     fn finish(
         &mut self,
         view: &mut Community,
@@ -729,6 +777,8 @@ impl Tracker {
                 }
                 return None;
             }
+            // Answered by the session from its pins.
+            Request::SecurityCode(_) | Request::ConfirmCode(..) => return None,
         };
         match built {
             Ok(done) => Some(done),
