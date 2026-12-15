@@ -658,10 +658,10 @@ pub fn group_of(rows: &[Row], id: &str) -> Vec<String> {
     };
     // A category that is gone leaves its channels loose, as the list does.
     let home = |c: &Channel| -> Option<String> {
-        c.details
-            .category
-            .clone()
-            .filter(|cat| rows.iter().any(|r| matches!(r, Row::Category { id, .. } if id == cat)))
+        c.details.category.clone().filter(|cat| {
+            rows.iter()
+                .any(|r| matches!(r, Row::Category { id, .. } if id == cat))
+        })
     };
     rows.iter()
         .filter_map(channel)

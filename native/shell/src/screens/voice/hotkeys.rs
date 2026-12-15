@@ -101,7 +101,18 @@ impl Hotkeys {
         if bound == self.bound && settings.global_hotkeys == self.global {
             return;
         }
-        self.release(cx);
+        let released = self.release();
+        if !released.is_empty() {
+            // Let go of what was held under the old bindings.
+            let session = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                let _ = session.update(cx, |s, cx| {
+                    for action in released {
+                        s.hotkey(action, false, cx);
+                    }
+                });
+            });
+        }
         self.bound = bound;
         self.global = settings.global_hotkeys;
         self.grab = None;
@@ -159,13 +170,18 @@ impl Hotkeys {
         self.status = "System-wide".into();
     }
 
-    /// Lets go of held keys (focus lost, disconnected).
-    pub fn release(&mut self, cx: &mut Context<VoiceSession>) {
-        for action in std::mem::take(&mut self.down) {
-            if action.held() {
-                let _ = cx;
-            }
-        }
+    /// The held keys let go of (bindings changed, focus lost): the caller
+    /// runs each one's release.
+    pub fn release(&mut self) -> Vec<HotkeyAction> {
+        std::mem::take(&mut self.down)
+            .into_iter()
+            .filter(|a| a.held())
+            .collect()
+    }
+
+    /// Whether keys are grabbed system-wide, so focus does not matter.
+    pub fn system_wide(&self) -> bool {
+        self.grab.is_some()
     }
 
     /// A key pressed in the window: the action it is bound to, when the
@@ -319,6 +335,17 @@ impl VoiceSession {
         let mut hotkeys = std::mem::take(&mut self.hotkeys);
         hotkeys.apply(&settings, &ptt, activation, cx);
         self.hotkeys = hotkeys;
+    }
+
+    /// The window lost the focus: keys held in it are let go of, so push to
+    /// talk never stays on (system-wide keys still see their release).
+    pub fn window_blurred(&mut self, cx: &mut Context<Self>) {
+        if self.hotkeys.system_wide() {
+            return;
+        }
+        for action in self.hotkeys.release() {
+            self.hotkey(action, false, cx);
+        }
     }
 }
 

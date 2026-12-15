@@ -183,7 +183,12 @@ impl VoiceScreen {
         ));
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             let active = window.is_window_active();
-            this.session.update(cx, |s, _| s.focused = active);
+            this.session.update(cx, |s, cx| {
+                s.focused = active;
+                if !active {
+                    s.window_blurred(cx);
+                }
+            });
         }));
         let mut this = Self {
             session,
