@@ -148,7 +148,7 @@ impl VoiceScreen {
             ),
             password: field(cx, "", "Server password", true),
             pane_password: field(cx, "", "Server password", true),
-            ask: cx.new(|cx| TextField::new(cx)),
+            ask: cx.new(TextField::new),
         };
         let bar = cx.new(|cx| VoiceBar::new(session.clone(), cx));
         let chat = cx.new(|cx| Chat::new(session.clone(), window, cx));
@@ -402,7 +402,7 @@ impl VoiceScreen {
                                 .await;
                             let gone = session.update(cx, |s, _| s.live.is_none());
                             if gone {
-                                let _ = session.update(cx, |s, cx| s.remove(index, cx));
+                                session.update(cx, |s, cx| s.remove(index, cx));
                                 break;
                             }
                         }

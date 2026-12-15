@@ -364,7 +364,7 @@ fn client_info(
             .child(fact("Idle for", model::duration(i.idle_ms)))
             .when_some(i.ping, |d, p| d.child(fact("Ping", format!("{p} ms"))))
             .when_some(i.devices, |d, n| d.child(fact("Devices", n.to_string())))
-            .when_some(i.stats.clone(), |d, s| {
+            .when_some(i.stats, |d, s| {
                 d.child(fact("Sent", model::format_bytes(s.bytes_sent)))
                     .child(fact("Received", model::format_bytes(s.bytes_received)))
                     .child(fact("Loss sent", model::percent(s.loss_sent)))
@@ -766,7 +766,7 @@ fn files(
                                     let Ok(Ok(Some(path))) = dialog.await else {
                                         return;
                                     };
-                                    let _ = session.update(cx, |s, _| {
+                                    session.update(cx, |s, _| {
                                         let (command, _reply) = Command::transfer_file(
                                             invid_core::sidebar::FileTransfer::Download {
                                                 file,

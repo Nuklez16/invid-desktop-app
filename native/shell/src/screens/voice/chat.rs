@@ -184,10 +184,11 @@ impl Chat {
         let text = &view.text;
         let open = text.channel.clone();
         // Opening the channel on screen, once.
-        if shown.is_some() && open != shown {
-            if let Some(id) = shown.clone() {
-                session.send(Command::OpenText(id));
-            }
+        if shown.is_some()
+            && open != shown
+            && let Some(id) = shown.clone()
+        {
+            session.send(Command::OpenText(id));
         }
         let messages = if open == shown {
             text.messages.clone()
@@ -565,9 +566,7 @@ impl Chat {
             Some(_) => return None,
             None => {}
         }
-        let Some(channel) = self.shown.clone() else {
-            return None;
-        };
+        let channel = self.shown.clone()?;
         let (command, reply) = Command::media(channel, key.0, key.1);
         self.session.read(cx).send(command);
         let still = cx.reduce_motion();
@@ -613,7 +612,7 @@ impl Chat {
             let Ok(Ok(Some(path))) = dialog.await else {
                 return;
             };
-            let _ = session.update(cx, |s, _| {
+            session.update(cx, |s, _| {
                 s.send(Command::SaveAttachment(channel, key.0, key.1, path))
             });
         })
@@ -1776,11 +1775,7 @@ impl Chat {
             let title = format!("{} reacted with {label}", lines::reactor_names(&who));
             let message = m.clone();
             let e = emoji.clone();
-            let shown = if emoji.starts_with(':') {
-                emoji.clone()
-            } else {
-                emoji.clone()
-            };
+            let shown = emoji.clone();
             row = row.child(
                 div()
                     .id(("vreact", (m.id as usize).wrapping_mul(64) + i))
@@ -1923,14 +1918,12 @@ impl Chat {
             .collect();
         for chunk in glyphs.chunks(8) {
             let this = this.clone();
-            let insert = insert.clone();
             items.push(Item::reactions(chunk.to_vec(), move |g, _, cx| {
                 insert(g.to_string(), &this, cx)
             }));
         }
         for name in custom {
             let this = this.clone();
-            let insert = insert.clone();
             let text = format!(":{name}: ");
             items.push(Item::action(format!(":{name}:"), move |_, cx| {
                 insert(text.clone(), &this, cx)

@@ -796,7 +796,7 @@ pub fn people<'a>(members: &'a [Member], rows: &[Row], community: &'a Community)
             },
         }
     }
-    out.hoisted.sort_by(|a, b| b.0.position.cmp(&a.0.position));
+    out.hoisted.sort_by_key(|h| std::cmp::Reverse(h.0.position));
     out
 }
 

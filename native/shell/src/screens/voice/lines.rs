@@ -359,10 +359,7 @@ pub fn reactor_names(names: &[String]) -> String {
 }
 
 /// The emoji matching a `:shortcut` being typed: custom first, then standard.
-pub fn emoji_matches<'a>(
-    prefix: &str,
-    custom: &'a [String],
-) -> Vec<(String, Option<&'static str>)> {
+pub fn emoji_matches(prefix: &str, custom: &[String]) -> Vec<(String, Option<&'static str>)> {
     let prefix = prefix.to_lowercase();
     let mut out: Vec<(String, Option<&'static str>)> = custom
         .iter()

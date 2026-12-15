@@ -671,7 +671,7 @@ impl VoicePrefs {
         let security = view.community.security.clone();
         let developer = view.community.developer.clone();
         let on = view.community.developer_on;
-        let stats = view.community.stats.clone();
+        let stats = view.community.stats;
         let mut rows = vec![
             hint(
                 "Others compare your security code with what their app shows for you. If they match, nobody is in between.",

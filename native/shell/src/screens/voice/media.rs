@@ -40,7 +40,7 @@ fn bgra(mut image: RgbaImage, side: u32) -> RgbaImage {
         image =
             image::imageops::resize(&image, width, height, image::imageops::FilterType::Triangle);
     }
-    for pixel in image.as_mut().chunks_exact_mut(4) {
+    for pixel in image.as_mut().as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     image

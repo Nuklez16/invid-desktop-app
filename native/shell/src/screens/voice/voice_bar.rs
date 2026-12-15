@@ -38,7 +38,7 @@ impl VoiceBar {
         let observe = cx.observe(&session, |this: &mut Self, session, cx| {
             // Leaving the channel or disconnecting closes the menu and popover.
             let s = session.read(cx);
-            let can = s.connected_view().is_some_and(|v| share::can_share(v));
+            let can = s.connected_view().is_some_and(share::can_share);
             if !can {
                 this.share = None;
             }

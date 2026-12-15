@@ -63,6 +63,11 @@ enum Pane {
     Live,
 }
 
+/// A source's picture: its JPEG, and once decoded the image shown.
+type Thumbnail = (Arc<[u8]>, Option<Arc<RenderImage>>);
+/// Closes the popover the panel is in.
+type Close = Box<dyn Fn(&mut Window, &mut App)>;
+
 pub struct SharePanel {
     session: Entity<VoiceSession>,
     pane: Pane,
@@ -73,8 +78,8 @@ pub struct SharePanel {
     picked: Option<String>,
     sound_from: Option<String>,
     busy: bool,
-    thumbnails: HashMap<String, (Arc<[u8]>, Option<Arc<RenderImage>>)>,
-    close: Box<dyn Fn(&mut Window, &mut App)>,
+    thumbnails: HashMap<String, Thumbnail>,
+    close: Close,
     _refresh: Task<()>,
     _observe: Subscription,
 }
@@ -105,7 +110,7 @@ impl SharePanel {
                     let picking = this.update(cx, |p, _| p.pane == Pane::Pick);
                     match picking {
                         Ok(true) => {
-                            let _ = session.update(cx, |s, _| s.send(Command::ShareSources));
+                            session.update(cx, |s, _| s.send(Command::ShareSources));
                         }
                         Ok(false) => {}
                         Err(_) => break,
