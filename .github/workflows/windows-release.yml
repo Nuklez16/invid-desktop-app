@@ -7,10 +7,15 @@ on:
         description: Test the signed 1.0.0 bridge and unsigned native development build on disposable guests
         type: boolean
         default: false
-      publish_update:
-        description: Publish this master build to the Windows update feed
+      signed_candidate:
+        description: Sign the tested master candidate after production-signing approval
         type: boolean
         default: false
+  workflow_call:
+    inputs:
+      signed_candidate:
+        required: true
+        type: boolean
 
 permissions:
   contents: read
@@ -81,204 +86,81 @@ jobs:
         shell: powershell
 
   windows-x64:
-    # Only a manual dispatch by the repository owner can sign a reviewed bridge.
     if: >-
       inputs.test_installed_bridge != true && github.event_name == 'workflow_dispatch' &&
       github.actor == github.repository_owner && github.triggering_actor == github.repository_owner &&
-      (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/develop')
-    environment: production-signing
+      ((github.ref == 'refs/heads/develop' && !inputs.signed_candidate) ||
+      (github.ref == 'refs/heads/master' && inputs.signed_candidate))
     runs-on: windows-2025
-    # The Rust tests add a debug build of the app crate before the release build.
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
-          node-version-file: .nvmrc
-          cache: npm
-      - name: Install Rust target
-        run: |
-          rustup update stable --no-self-update
-          rustup override set stable
-          rustup target add x86_64-pc-windows-msvc
-      # Reuses compiled dependencies between runs; only the app crate and the
-      # final link are rebuilt when Cargo.lock is unchanged.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          workspaces: |
-            src-tauri
-            setup/src-tauri
-          key: x86_64-pc-windows-msvc
-      - name: Install dependencies
-        run: npm ci
-      # The commit that is signed and published passes the tests first. The
-      # browser suite runs on every pull request (ci.yml), not here.
-      - name: Run the unit tests
-        run: npm run test:unit
-      # cargo test compiles the app, which embeds the built frontend.
-      - name: Build the frontend for the Rust tests
-        run: npm run build
-      - name: Test the app crate
-        working-directory: src-tauri
-        run: cargo test --locked --target x86_64-pc-windows-msvc
-      - name: Build NSIS installer
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-        run: npm run tauri build -- --ci --target x86_64-pc-windows-msvc --bundles nsis -- --locked
-      - name: Verify build architecture and record checksum
+          workspaces: native
+          key: release-x86_64-pc-windows-msvc
+      - name: Check the native runtime dependency graph
+        shell: bash
+        run: scripts/check-native-runtime.sh
+      - name: Test the native workspace
+        working-directory: native
+        run: cargo test --locked --workspace --target x86_64-pc-windows-msvc
+      - name: Build the GPUI release and the protected-profile fixture
+        working-directory: native
+        run: |
+          cargo build --locked --release --target x86_64-pc-windows-msvc -p invid-shell --bin invid-shell
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --target x86_64-pc-windows-msvc -p invid-core --example seed_profile
+      - name: Build the NSIS installer and ZIP
         shell: pwsh
-        run: |
-          $releaseDir = 'src-tauri/target/x86_64-pc-windows-msvc/release'
-          $binary = [IO.File]::ReadAllBytes((Resolve-Path "$releaseDir/invid-desktop-app.exe").Path)
-          $header = [BitConverter]::ToInt32($binary, 0x3c)
-          if ([BitConverter]::ToUInt32($binary, $header) -ne 0x00004550 -or
-              [BitConverter]::ToUInt16($binary, $header + 4) -ne 0x8664) {
-            throw 'The app executable is not Windows x64.'
-          }
-
-          $installers = @(Get-ChildItem "$releaseDir/bundle/nsis" -File -Filter '*_x64-setup.exe')
-          if ($installers.Count -ne 1 -or $installers[0].Length -eq 0) {
-            throw 'Expected one Windows x64 NSIS installer.'
-          }
-          $installer = $installers[0]
-          if (!(Test-Path -LiteralPath "$($installer.FullName).sig" -PathType Leaf)) {
-            throw 'Expected a Tauri update signature for the installer.'
-          }
-          $digest = (Get-FileHash $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-          Set-Content -LiteralPath "$($installer.FullName).sha256" -Value "$digest  $($installer.Name)" -Encoding ascii
-      - name: Verify the signed installer and prepare the x64 ZIP
+        run: ./native/packaging/windows/build-release.ps1 -Binary native/target/x86_64-pc-windows-msvc/release/invid-shell.exe
+      - name: Install over 1.0.0 and run the installed desktop
         shell: pwsh
-        run: |
-          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          $release = Resolve-Path 'src-tauri/target/x86_64-pc-windows-msvc/release'
-          $installer = Get-Item "$release/bundle/nsis/*_x64-setup.exe"
-          Push-Location native
-          cargo run --locked --release -p invid-update -- windows $version $installer.FullName
-          if ($LASTEXITCODE -ne 0) { throw "Installer signature verification failed" }
-          Pop-Location
-          New-Item -ItemType Directory -Force zip-artifact | Out-Null
-          $name = "Invid.Desktop_${version}_x64.zip"
-          Compress-Archive -LiteralPath "$release/invid-desktop-app.exe" -DestinationPath "zip-artifact/$name"
-          $digest = (Get-FileHash "zip-artifact/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
-          Set-Content -LiteralPath "zip-artifact/$name.sha256" -Value "$digest  $name" -Encoding ascii
-          Expand-Archive -LiteralPath "zip-artifact/$name" -DestinationPath "$env:RUNNER_TEMP/InvidZip"
-          if ((Get-FileHash "$env:RUNNER_TEMP/InvidZip/invid-desktop-app.exe").Hash -ne (Get-FileHash "$release/invid-desktop-app.exe").Hash) {
-            throw "ZIP round trip failed"
-          }
-      # Installs the NSIS installer silently on the runner the way Invid.au Setup
-      # runs it, checks what the template leaves behind, and measures the
-      # installed size that setup shows and uses for its progress bar.
-      - name: Check a silent install and measure its size
-        shell: pwsh
-        run: |
-          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          $product = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).productName
-          $installer = Get-Item "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*_x64-setup.exe"
-          # A folder with a space: `/D=` must stay unquoted and last.
-          $dir = Join-Path $env:RUNNER_TEMP "$product Check"
-          $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$product"
-
-          if ($version -eq '1.0.0') {
-            $old = Join-Path $env:RUNNER_TEMP 'legacy.exe'
-            Invoke-WebRequest 'https://github.com/Nuklez16/invid-desktop-app/releases/download/v0.7.0/Invid.Desktop_0.7.0_x64-setup.exe' -OutFile $old
-            if ((Get-FileHash $old).Hash -ne '4fc2933bda2b7f0b3960f54299beb2aa96aa104ef96973fa93d628b3c9b678c1') { throw 'Unexpected 0.7.0 installer' }
-            $legacy = Start-Process -FilePath $old -ArgumentList "/S /D=$dir" -Wait -PassThru
-            if ($legacy.ExitCode -ne 0 -or (Get-ItemProperty $uninstallKey).DisplayVersion -ne '0.7.0') { throw 'Legacy installation failed' }
-          }
-          $run = Start-Process -FilePath $installer.FullName -ArgumentList "/S /D=$dir" -Wait -PassThru
-          if ($run.ExitCode -ne 0) { throw "Silent install exited with $($run.ExitCode)." }
-          $entry = Get-ItemProperty -LiteralPath $uninstallKey
-          $exe = Join-Path $dir $entry.MainBinaryName
-          if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Silent install did not create $exe." }
-          if ($entry.DisplayVersion -ne $version) { throw "Registered version $($entry.DisplayVersion), expected $version." }
-          if ($entry.InstallLocation -ne "`"$dir`"") { throw "Registered location $($entry.InstallLocation), expected `"$dir`"." }
-          $desktopLink = Join-Path ([Environment]::GetFolderPath('Desktop')) "$product.lnk"
-          $startLink = Join-Path ([Environment]::GetFolderPath('Programs')) "$product.lnk"
-          if (!(Test-Path -LiteralPath $desktopLink)) { throw "Silent install did not create the desktop shortcut." }
-          "Start menu shortcut $startLink present: $(Test-Path -LiteralPath $startLink)"
-
-          $files = @(Get-ChildItem -LiteralPath $dir -Recurse -File)
-          $bytes = ($files | Measure-Object -Property Length -Sum).Sum
-          $files | ForEach-Object { "{0,12}  {1}" -f $_.Length, $_.FullName.Substring($dir.Length + 1) }
-          "Installed $bytes bytes; uninstall key: MainBinaryName=$($entry.MainBinaryName) InstallLocation=$($entry.InstallLocation)"
-
-          # Running it again over the same version is how setup reinstalls.
-          $again = Start-Process -FilePath $installer.FullName -ArgumentList "/S /D=$dir" -Wait -PassThru
-          if ($again.ExitCode -ne 0) { throw "Silent reinstall exited with $($again.ExitCode)." }
-
-          $removal = Start-Process -FilePath (Join-Path $dir 'uninstall.exe') -ArgumentList "/S _?=$dir" -Wait -PassThru
-          if ($removal.ExitCode -ne 0 -or (Test-Path -LiteralPath $exe) -or (Test-Path -LiteralPath $uninstallKey)) {
-            throw "Silent uninstall did not remove the app (exit $($removal.ExitCode))."
-          }
-
-          "INVID_SETUP_PAYLOAD=$($installer.FullName)" >> $env:GITHUB_ENV
-          "INVID_SETUP_INSTALLED_BYTES=$bytes" >> $env:GITHUB_ENV
-      - name: Build Invid.au Setup
-        run: |
-          npm run build:setup
-          cargo build --manifest-path setup/src-tauri/Cargo.toml --release --locked --target x86_64-pc-windows-msvc --features tauri/custom-protocol
-      - name: Verify Invid.au Setup and record checksum
-        shell: pwsh
-        run: |
-          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          $built = 'setup/src-tauri/target/x86_64-pc-windows-msvc/release/invid-setup.exe'
-          $binary = [IO.File]::ReadAllBytes((Resolve-Path $built).Path)
-          $header = [BitConverter]::ToInt32($binary, 0x3c)
-          if ([BitConverter]::ToUInt32($binary, $header) -ne 0x00004550 -or
-              [BitConverter]::ToUInt16($binary, $header + 4) -ne 0x8664) {
-            throw 'Invid.au Setup is not Windows x64.'
-          }
-          New-Item -ItemType Directory -Force setup-artifact | Out-Null
-          $name = "Invid.au-Setup-$version.exe"
-          Copy-Item $built "setup-artifact/$name"
-          $digest = (Get-FileHash "setup-artifact/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
-          Set-Content -LiteralPath "setup-artifact/$name.sha256" -Value "$digest  $name" -Encoding ascii
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        run: >-
+          ./native/packaging/windows/test-installed.ps1
+          -Binary native/target/x86_64-pc-windows-msvc/release/invid-shell.exe
+          -Seed native/target/x86_64-pc-windows-msvc/debug/examples/seed_profile.exe
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: invid-desktop-windows-x64
-          path: |
-            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*_x64-setup.exe
-            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*_x64-setup.exe.sha256
-            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*_x64-setup.exe.sig
+          name: ${{ inputs.signed_candidate && 'invid-desktop-windows-x64-unsigned' || 'invid-desktop-windows-x64' }}
+          path: windows-artifact/
           if-no-files-found: error
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: invid-desktop-windows-x64-zip
           path: zip-artifact/
           if-no-files-found: error
-      # First installs only. The update feed keeps serving the NSIS installer above.
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: invid-desktop-windows-x64-setup
-          path: |
-            setup-artifact/Invid.au-Setup-*.exe
-            setup-artifact/Invid.au-Setup-*.exe.sha256
-          if-no-files-found: error
 
-  publish:
-    environment: production-publishing
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.publish_update
+  sign:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.signed_candidate &&
+      github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
     needs: windows-x64
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    concurrency:
-      group: invid-desktop-windows-update-feed
-      cancel-in-progress: false
+    environment: production-signing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
         with:
           node-version-file: .nvmrc
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: cargo build --locked --release -p invid-update
+        working-directory: native
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: invid-desktop-windows-x64-unsigned
+          path: windows-artifact
+      - name: Sign and verify the tested installer
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: native/packaging/sign-release.sh windows windows-artifact
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: invid-desktop-windows-x64
-          path: update-artifact
-      - name: Publish signed installer and update feed
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.UPDATE_R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.UPDATE_R2_SECRET_ACCESS_KEY }}
-          R2_ACCOUNT_ID: ${{ vars.UPDATE_R2_ACCOUNT_ID || secrets.UPDATE_R2_ACCOUNT_ID }}
-          AWS_DEFAULT_REGION: auto
-          AWS_REQUEST_CHECKSUM_CALCULATION: WHEN_REQUIRED
-          AWS_RESPONSE_CHECKSUM_VALIDATION: WHEN_REQUIRED
-        run: bash scripts/publish-windows-update.sh update-artifact
+          path: windows-artifact/
+          if-no-files-found: error

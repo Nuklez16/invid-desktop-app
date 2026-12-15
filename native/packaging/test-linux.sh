@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Inspect local packages without installing them or writing a system RPM database.
+# Inspect packages without installing them or writing a system RPM database.
 set -euo pipefail
 if [[ $# != 2 ]]; then
     echo "Usage: $0 PATH_TO_INVID_SHELL PACKAGE_DIRECTORY" >&2
@@ -11,6 +11,8 @@ scratch=$(mktemp -d)
 trap 'find "$scratch" -depth -delete' EXIT
 cd "$scratch"
 dpkg-deb -R "$out"/*_amd64.deb deb
+version=$(dpkg-deb -f "$out"/*_amd64.deb Version)
+[[ $(rpm -qp --qf '%{VERSION}' "$out"/*.x86_64.rpm) == "$version" ]]
 (cd deb && md5sum -c DEBIAN/md5sums)
 mkdir rpm app
 rpm2cpio "$out"/*.x86_64.rpm | (cd rpm && cpio --quiet -id)
@@ -43,14 +45,14 @@ reject() {
 }
 deb/DEBIAN/preinst install
 sh pre 1
-for version in 1.0.0 '1.1.0~dev1'; do
-    deb/DEBIAN/preinst upgrade "$version"
-    PREVIOUS="0:$version-1" sh pre 2
+for previous in 1.0.0 "$version"; do
+    deb/DEBIAN/preinst upgrade "$previous"
+    PREVIOUS="0:$previous-1" sh pre 2
 done
-for version in 0.9.9 '1.0.0~rc1' 1.1.0 2.0.0 ''; do
-    reject deb/DEBIAN/preinst upgrade "$version"
-    reject env PREVIOUS="$version" sh pre 2
+for previous in 0.9.9 '1.0.0~rc1' 999.0.0 ''; do
+    reject deb/DEBIAN/preinst upgrade "$previous"
+    reject env PREVIOUS="$previous" sh pre 2
 done
 reject deb/DEBIAN/prerm upgrade 1.0.0
-reject deb/DEBIAN/prerm failed-upgrade 2.0.0
+reject deb/DEBIAN/prerm failed-upgrade 999.0.0
 echo 'All three installed payloads match. Package upgrade guard fixtures passed.'

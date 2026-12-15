@@ -16,8 +16,7 @@ if grep -Ei 'NEEDED.*(webkit|javascriptcore|libnode|libgtk)' <<<"$headers"; then
   echo 'Refusing a browser-based shell' >&2
   exit 1
 fi
-# Use the existing, checksum-pinned Tauri bundling tool and only the runtime
-# prefix of the bridge. No executable from an unverified image is invoked.
+# Use the checksum-pinned packaging tool and only the runtime prefix of the bridge.
 bundle="$root/src-tauri/target/release/bundle/appimage"
 tool=${INVID_APPIMAGE_PLUGIN:-"$bundle/tools/linuxdeploy-plugin-appimage.AppImage"}
 bridge=${INVID_BRIDGE_IMAGE:-"$bundle/Invid Desktop_1.0.0_amd64.AppImage"}
@@ -26,21 +25,25 @@ trap 'rm -rf -- "$scratch"' EXIT
 cp -- "$tool" "$scratch/plugin"
 head -c 944632 "$bridge" >"$scratch/runtime"
 cd "$scratch"
-echo '31e9f25d8f6169cd27cf443facf36232f95a47dd890b007adcda375cacc1b098  plugin
-d1179ff9a9402d2e95bab93768391b6d4382516e7dff2d2b2aae441e05a895b4  runtime' | sha256sum --check
+echo '31e9f25d8f6169cd27cf443facf36232f95a47dd890b007adcda375cacc1b098  plugin' | sha256sum --check
+case $(sha256sum runtime | cut -d ' ' -f1) in
+  f8e7556ae955800bf4b105b2ccc936ff9738e91db39ce94629e025373f66218e) ;; # Published bridge
+  d1179ff9a9402d2e95bab93768391b6d4382516e7dff2d2b2aae441e05a895b4) ;; # Local bridge build
+  *) echo 'Unrecognised AppImage runtime' >&2; exit 1 ;;
+esac
 chmod 700 plugin
 ./plugin --appimage-extract >/dev/null
 id=au.invid.desktop
-install -Dm755 "$shell" AppDir/usr/bin/invid-shell
+install -Dm755 "$shell" AppDir/usr/bin/invid-desktop-app
 install -Dm644 "$root/src-tauri/icons/128x128@2x.png" "AppDir/usr/share/icons/hicolor/256x256/apps/$id.png"
-ln -s usr/bin/invid-shell AppDir/AppRun
+ln -s usr/bin/invid-desktop-app AppDir/AppRun
 ln -s "usr/share/icons/hicolor/256x256/apps/$id.png" "AppDir/$id.png"
 mkdir -p AppDir/usr/share/applications
 cat >"AppDir/usr/share/applications/$id.desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application
 Name=Invid Desktop
-Exec=invid-shell
+Exec=invid-desktop-app
 Icon=$id
 StartupWMClass=$id
 Terminal=false

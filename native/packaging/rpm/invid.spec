@@ -3,9 +3,9 @@
 # Preserve the exact input executable for signature and extraction checks.
 %global __os_install_post %{nil}
 Name: invid-desktop
-Version: 1.1.0~dev1
+Version: %{invid_version}
 Release: 1
-Summary: Native Invid Desktop development build
+Summary: Native desktop client for Invid.au
 License: LicenseRef-Proprietary
 URL: https://invid.au
 ExclusiveArch: x86_64
@@ -16,7 +16,7 @@ Requires: fontconfig, vulkan-loader, libwayland-client, libX11
 Requires(pre): rpm
 
 %description
-Unsigned development build for local packaging and upgrade tests.
+Native desktop client for Invid.au.
 
 %install
 install -Dm755 "%{SOURCE0}" "%{buildroot}/usr/bin/invid-desktop-app"

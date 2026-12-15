@@ -1,16 +1,20 @@
 #!/usr/bin/env bash
-# Build an unsigned development .deb from an existing native Linux binary.
+# Build a .deb from an existing native Linux binary.
 # Run on a Debian-family build host matching the binary's target userspace.
 set -euo pipefail
 export LC_ALL=C
 
-if [[ $# != 2 ]]; then
-    echo "Usage: $0 PATH_TO_INVID_SHELL OUTPUT_DIRECTORY" >&2
+if [[ $# != 2 && $# != 3 ]]; then
+    echo "Usage: $0 PATH_TO_INVID_SHELL OUTPUT_DIRECTORY [VERSION]" >&2
     exit 2
 fi
 
 package=invid-desktop
-version=1.1.0~dev1
+version=${3:-1.1.0~dev1}
+if ! [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(~dev[0-9]+)?$ ]]; then
+    echo "Invalid Invid package version: $version" >&2
+    exit 2
+fi
 packaging=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 repository=$(cd -- "$packaging/../../.." && pwd)
 binary=$1
@@ -79,8 +83,7 @@ Installed-Size: $installed_size
 Depends: $depends, libfontconfig1, libvulkan1, libwayland-client0, libx11-6
 Recommends: gnome-keyring | kwalletmanager | keepassxc, xdg-desktop-portal, pipewire, mesa-vulkan-drivers | vulkan-icd, fonts-dejavu-core
 Homepage: https://invid.au
-Description: Native desktop client for Invid.au (development build)
- Unsigned native build for local packaging and upgrade tests.
+Description: Native desktop client for Invid.au
 CONTROL
 for hook in preinst prerm; do
     sed "s/@VERSION@/$version/g" "$packaging/$hook" > "$stage/DEBIAN/$hook"

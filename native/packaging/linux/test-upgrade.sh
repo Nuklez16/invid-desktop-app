@@ -2,17 +2,18 @@
 # Exercise dpkg's actual maintainer hooks and unpack rollback in a disposable root.
 set -euo pipefail
 export LC_ALL=C
-if [[ $# != 2 || $EUID != 0 ]]; then
-    echo "Usage (root for chroot): $0 BRIDGE_1.0.0.deb NATIVE_DEVELOPMENT.deb" >&2
+if [[ ( $# != 2 && $# != 3 ) || $EUID != 0 ]]; then
+    echo "Usage (root for chroot): $0 BRIDGE_1.0.0.deb NATIVE.deb [VERSION]" >&2
     exit 2
 fi
 bridge=$(realpath -e "$1")
 native=$(realpath -e "$2")
+version=${3:-1.1.0~dev1}
 for file in "$bridge" "$native"; do
     [[ $(dpkg-deb -f "$file" Package) == invid-desktop ]]
 done
 [[ $(dpkg-deb -f "$bridge" Version) == 1.0.0 ]]
-[[ $(dpkg-deb -f "$native" Version) == '1.1.0~dev1' ]]
+[[ $(dpkg-deb -f "$native" Version) == "$version" ]]
 scratch=$(mktemp -d)
 trap 'find "$scratch" -depth -delete' EXIT
 root=$scratch/root
@@ -49,9 +50,9 @@ cmp "$app" "$scratch/bridge"
 [[ $(status) == '1.0.0 installed' ]]
 cmp "$scratch/before" "$root/home/test/handoff-v1.sealed"
 package --unpack "$native"
-[[ $(status) == '1.1.0~dev1 unpacked' ]]
+[[ $(status) == "$version unpacked" ]]
 package --configure -a
-[[ $(status) == '1.1.0~dev1 installed' ]]
+[[ $(status) == "$version installed" ]]
 sha256sum "$app" >"$scratch/native.sha"
 package --install "$native"
 if package --install "$bridge" >"$scratch/downgrade" 2>&1; then
