@@ -47,11 +47,12 @@ const store = new Store(join(dataDir, "voice.db"));
 const serverId: string = store.serverId;
 const lobby: string = store.channels()[0].id;
 // INVID_VOICE_NATIVE names an invid-control binary: the Rust control plane
-// then serves the same database in place of the Node server. It covers
-// sign-in, registration and voice; not text, keys or moderation yet.
+// then serves the same database in place of the Node server.
 const native = process.env.INVID_VOICE_NATIVE;
 let clientPort: number, cert: string, initialKey = "", stop: () => Promise<void>;
 if (native) {
+  // As the server does on its first start; this staged mode skips that step.
+  initialKey = store.secret("initialPrivilegeKey", () => store.createPrivilegeKey("First start").key);
   store.close();
   const { makeSelfSigned } = await load("src/tls.ts");
   const pair = await makeSelfSigned(["127.0.0.1"]);

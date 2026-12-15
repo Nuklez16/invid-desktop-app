@@ -9,7 +9,7 @@
 //! (`npm ci && npm run build:relay` there). Skips, passing, without them.
 //! Run: cargo test --features testing --test e2e_server
 //! With INVID_VOICE_NATIVE=<invid-control binary> the Rust control plane
-//! serves instead, and the cases it does not cover yet are skipped.
+//! serves instead; every case runs against it.
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use ed25519_dalek::{Signer, SigningKey};
 use invid_engine::{
@@ -52,8 +52,6 @@ struct Server {
     cert: CertificateDer<'static>,
     initial_key: String,
     lobby: String,
-    /// The Rust control plane is serving (INVID_VOICE_NATIVE): voice only.
-    native: bool,
 }
 
 impl Server {
@@ -87,16 +85,7 @@ impl Server {
                 .into_owned(),
             initial_key: ready["initialKey"].as_str().unwrap().into(),
             lobby: ready["lobby"].as_str().unwrap().into(),
-            native: ready["native"] == true,
         })
-    }
-
-    /// Whether to skip a test of something the Rust control plane lacks.
-    fn lacks(&self, what: &str) -> bool {
-        if self.native {
-            eprintln!("skipped on the native control plane: {what}");
-        }
-        self.native
     }
 
     fn ask(&self, mut command: Value) -> Value {
@@ -422,9 +411,6 @@ async fn two_engines_secure_voice_and_hear_each_other() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_text_round_trips_through_the_mls_group_and_is_authenticated() {
     let Some(server) = Server::start() else { return };
-    if server.lacks("live text") {
-        return;
-    }
     let (mut ana, lobby) = connected(&server, 1, "ana", Voice::Honest).await;
     let (mut ben, _) = connected(&server, 2, "ben", Voice::Honest).await;
 
@@ -517,9 +503,6 @@ async fn a_corrupt_key_package_releases_only_its_sender_and_the_rest_still_talk(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_kicked_member_gets_the_reason_before_the_connection_ends() {
     let Some(server) = Server::start() else { return };
-    if server.lacks("moderation") {
-        return;
-    }
     let (mut ana, lobby) = connected(&server, 1, "ana", Voice::Honest).await;
     let (mut ben, _) = connected(&server, 2, "ben", Voice::Honest).await;
     ana.join(&lobby).await;
@@ -541,9 +524,6 @@ async fn a_kicked_member_gets_the_reason_before_the_connection_ends() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn leaving_the_server_drops_roles_and_the_list_entry_then_ends_the_connection() {
     let Some(server) = Server::start() else { return };
-    if server.lacks("leaving a server") {
-        return;
-    }
     let (mut ana, lobby) = connected(&server, 1, "ana", Voice::Honest).await;
     let (mut ben, _) = connected(&server, 2, "ben", Voice::Honest).await;
     ana.join(&lobby).await;
