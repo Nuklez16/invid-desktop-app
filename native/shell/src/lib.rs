@@ -1,5 +1,7 @@
 //! CPU compatibility path for the GPUI video surface experiment.
 #![forbid(unsafe_code)]
+pub mod window_state;
+
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use std::sync::Arc;

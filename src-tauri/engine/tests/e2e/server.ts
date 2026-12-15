@@ -5,13 +5,17 @@
 // as the server never opens them). MLS, QUIC and media are the engine's own.
 //
 // Lines in on stdin, lines out on stdout, as JSON:
-//   out {"ready":true,"serverId","port","cert","initialKey"}
+//   out {"ready":true,"serverId","port","cert","initialKey","lobby","native"}
 //   in  {"id","op":"session","user":{"id","name"}}
 //   out {"re","ticket","port","token","deviceId","bundle","seed"}
 //   in  {"id","op":"commit","device","channelId","epoch","recipients"}
 //   in  {"id","op":"sealed","device","epoch"}
+//   in  {"op":"stop"}
 // Closing stdin stops the server.
 
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { writeFileSync } from "node:fs";
 import { request } from "node:https";
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
@@ -39,16 +43,40 @@ async function freePorts(count: number): Promise<number[]> {
 
 const issuer = makeIssuer();
 const dataDir = tempDir("engine-e2e");
-const [clientPort, panelPort] = await freePorts(2);
 const store = new Store(join(dataDir, "voice.db"));
-store.setSetting("clientPort", String(clientPort));
-store.setSetting("panelPort", String(panelPort));
-store.setSetting("publicIp", "127.0.0.1");
 const serverId: string = store.serverId;
-store.close();
-const app = new App({ dataDir, keysSource: issuer.keysFile });
-await app.start();
-const cert: string = app.certificate.cert;
+const lobby: string = store.channels()[0].id;
+// INVID_VOICE_NATIVE names an invid-control binary: the Rust control plane
+// then serves the same database in place of the Node server.
+const native = process.env.INVID_VOICE_NATIVE;
+let clientPort: number, cert: string, initialKey = "", stop: () => Promise<void>;
+if (native) {
+  // As the server does on its first start; this staged mode skips that step.
+  initialKey = store.secret("initialPrivilegeKey", () => store.createPrivilegeKey("First start").key);
+  store.close();
+  const { makeSelfSigned } = await load("src/tls.ts");
+  const pair = await makeSelfSigned(["127.0.0.1"]);
+  cert = pair.cert;
+  writeFileSync(join(dataDir, "cert.pem"), pair.cert);
+  writeFileSync(join(dataDir, "key.pem"), pair.key, { mode: 0o600 });
+  const child = spawn(resolve(native), ["serve-staged-admission", join(dataDir, "voice.db"),
+    join(dataDir, "cert.pem"), join(dataDir, "key.pem"), issuer.keysFile], { stdio: ["ignore", "pipe", "inherit"] });
+  const [line] = await once(child.stdout, "data");
+  clientPort = Number(String(line).trim().split(":")[1]);
+  stop = async () => { child.kill(); await once(child, "exit"); };
+} else {
+  const [client, panelPort] = await freePorts(2);
+  clientPort = client;
+  store.setSetting("clientPort", String(clientPort));
+  store.setSetting("panelPort", String(panelPort));
+  store.setSetting("publicIp", "127.0.0.1");
+  store.close();
+  const app = new App({ dataDir, keysSource: issuer.keysFile });
+  await app.start();
+  cert = app.certificate.cert;
+  initialKey = app.store.peekSecret("initialPrivilegeKey") ?? "";
+  stop = () => app.stop();
+}
 
 /** POST over HTTPS, trusting only this server's certificate, as the app pins it. */
 function post(path: string, body: object): Promise<{ status: number; body: any }> {
@@ -89,16 +117,17 @@ async function handle(command: any): Promise<object> {
   throw new Error("unknown op");
 }
 
-out({ ready: true, serverId, port: clientPort, cert, initialKey: app.store.peekSecret("initialPrivilegeKey") ?? "" });
+out({ ready: true, serverId, port: clientPort, cert, initialKey, lobby, native: Boolean(native) });
 const lines = createInterface({ input: process.stdin });
 lines.on("line", (line) => {
   const command = JSON.parse(line);
+  if (command.op === "stop") return void stop().finally(() => process.exit(0));
   handle(command).then(
     (result) => out({ re: command.id, ...result }),
     (error) => out({ re: command.id, error: String(error?.message ?? error) }),
   );
 });
 lines.on("close", async () => {
-  await app.stop();
+  await stop();
   process.exit(0);
 });

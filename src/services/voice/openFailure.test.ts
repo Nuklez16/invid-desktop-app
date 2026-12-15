@@ -23,3 +23,15 @@ test('no reason, or one this version does not know, keeps the old words', () => 
     assert.equal(error.message, 'The server closed the connection.');
   }
 });
+
+test('a saved server keeps its id unless its changed certificate was just trusted', async () => {
+  const { identityChange } = await import('./openFailure.ts');
+  const saved = { pin: 'AA', serverId: 'one' };
+  assert.equal(identityChange(saved, saved, 'one'), 'same');
+  assert.equal(identityChange(undefined, {}, 'new'), 'same');
+  // The same certificate with another id is a server pretending, or a mistake: refused.
+  assert.equal(identityChange(saved, saved, 'two'), 'refused');
+  assert.equal(identityChange({ serverId: 'one' }, { pin: 'BB', serverId: 'one' }, 'two'), 'refused');
+  // Trusted again with its new certificate: a rebuilt server.
+  assert.equal(identityChange(saved, { pin: 'BB', serverId: 'one' }, 'two'), 'rebuilt');
+});

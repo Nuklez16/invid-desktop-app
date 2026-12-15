@@ -51,3 +51,16 @@ Same development host and offline procedure as above, using the extracted 1.0.0 
 | 1.0.0 | 2128.37 | 641.11 | 350160 | 815660 | 2.885 |
 
 The bridge still runs WebKit. Warm private memory rose 2.9%, prompt time rose 0.9% and idle CPU rose 0.100 percentage points in these runs. Only three warm samples were collected. Repeat under controlled load before attributing differences to the bridge. This does not measure a signed update download, connected voice or the future native application.
+
+## Relay extraction regression check
+
+15 December 2026 AEDT, same Debian host and pinned toolchain as above, Node 24.22.1. Run the existing engine command above from `src-tauri/engine` at desktop 99eac76 in a private network namespace with loopback enabled. Set INVID_VOICE_SERVER_DIR to the server checkout with the matching bin/invid-relay. Compare the released Linux v1.0.0 relay (a16ae0e) against the build from `npm run build:relay` at 6c58a49. The TypeScript control sources were unchanged. The engine used the test profile and synthetic capture. Each cell gives median / p95 milliseconds for 20 synthetic tone bursts. Run order was published, rebuilt, rebuilt, published.
+
+| Relay | Simulated 15.625 ms one block | Simulated 15.625 ms catch-up | 5 ms tick |
+|---|---|---|---|
+| Published A | 332.1 / 332.8 | 37.9 / 38.4 | 45.3 / 46.3 |
+| Rebuilt A | 330.2 / 330.8 | 57.1 / 57.6 | 46.8 / 47.4 |
+| Rebuilt B | 321.3 / 322.2 | 36.2 / 36.9 | 46.1 / 46.6 |
+| Published B | 331.1 / 331.9 | 58.5 / 58.9 | 36.0 / 37.1 |
+
+All twelve cases detected 20 of 20 bursts. The initial 19.2 ms catch-up median increase reversed on repetition. The 5 ms result also varied between runs. The one-block control deliberately drains audio slower than capture. These small samples cannot establish a performance benefit or rule out regression. Repeat with more independent runs, scheduling traces and physical devices on the intended reference hardware. This measures synthetic capture to software playout through the compatibility adapter. It does not measure the new in-process service, Windows scheduling, the GPUI client or acoustic mouth-to-ear latency.

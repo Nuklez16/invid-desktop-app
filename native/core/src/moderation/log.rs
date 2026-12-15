@@ -1,0 +1,422 @@
+//! A local history of events already delivered to this connection. Server
+//! log entries stay in memory and are never requested as a separate feed.
+use super::Moderation;
+use crate::{
+    migration::NativeProfile,
+    session::{Member, View},
+    sidebar::Row,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fs::File,
+    io::{self, ErrorKind, Read, Write},
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const MAX_ENTRIES: usize = 200;
+const LOG_PREFS: &str = "native-server-log-v1.json";
+const MAX_PREFS_BYTES: u64 = 4096;
+static NEXT_SOURCE: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogKind {
+    People,
+    Moves,
+    Status,
+    Files,
+}
+
+impl LogKind {
+    pub const ALL: [Self; 4] = [Self::People, Self::Moves, Self::Status, Self::Files];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::People => "People",
+            Self::Moves => "Moves",
+            Self::Status => "Status",
+            Self::Files => "Files",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LogEntry {
+    pub seq: u64,
+    /// Time this client received the event, in milliseconds since the epoch.
+    pub at: u64,
+    pub kind: LogKind,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ServerLog {
+    /// Changes with each core connection, including automatic reconnects.
+    pub source: u64,
+    pub entries: Arc<VecDeque<LogEntry>>,
+}
+
+impl ServerLog {
+    fn push(&mut self, kind: LogKind, text: String) {
+        let at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |now| now.as_millis() as u64);
+        let entries = Arc::make_mut(&mut self.entries);
+        let seq = entries.back().map_or(1, |entry| entry.seq + 1);
+        if entries.len() == MAX_ENTRIES {
+            entries.pop_front();
+        }
+        entries.push_back(LogEntry {
+            seq,
+            at,
+            kind,
+            text,
+        });
+    }
+}
+
+fn clean(text: &str) -> String {
+    text.chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(200)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn detail(value: &Value) -> String {
+    let text = value.as_str().map(clean).unwrap_or_default();
+    if text.is_empty() {
+        text
+    } else {
+        format!(": {text}")
+    }
+}
+
+fn channel_name<'a>(rows: &'a [Row], channel: &str) -> Option<&'a str> {
+    rows.iter().find_map(|row| match row {
+        Row::Voice { id, name, .. } | Row::Text { id, name, .. } if id == channel => {
+            Some(name.as_str())
+        }
+        _ => None,
+    })
+}
+
+impl Moderation {
+    pub(crate) fn log_start(&mut self, view: &mut View, hello: &Value) {
+        view.board.log.source = NEXT_SOURCE.fetch_add(1, Ordering::Relaxed);
+        let name = hello["server"]["name"]
+            .as_str()
+            .map(clean)
+            .unwrap_or_default();
+        let name = if name.is_empty() { "the server" } else { &name };
+        view.board
+            .log
+            .push(LogKind::People, format!("Connected to {name}"));
+    }
+
+    pub(crate) fn log_presence(&mut self, view: &mut View, next: Arc<Vec<Member>>, event: &Value) {
+        let before: HashMap<_, _> = view
+            .members
+            .iter()
+            .map(|member| (member.id, member))
+            .collect();
+        let after: HashSet<_> = next.iter().map(|member| member.id).collect();
+        let name =
+            |channel: &str| clean(channel_name(&view.channels, channel).unwrap_or("a channel"));
+        // The raw elements are in the same order as the validated members.
+        for (member, raw) in next
+            .iter()
+            .zip(event["members"].as_array().into_iter().flatten())
+        {
+            let new = clean(&member.username);
+            let (kind, change) = match before.get(&member.id) {
+                None => (LogKind::People, "connected".into()),
+                Some(old) if old.channel_id != member.channel_id => {
+                    let movement = match (&member.channel_id, &old.channel_id) {
+                        (Some(channel), _) => format!("joined {}", name(channel)),
+                        (None, Some(channel)) => format!("left {}", name(channel)),
+                        (None, None) => continue,
+                    };
+                    (LogKind::Moves, movement)
+                }
+                Some(old) if old.away != member.away => (
+                    LogKind::Status,
+                    if member.away {
+                        format!("is away{}", detail(&raw["awayMessage"]))
+                    } else {
+                        "is back".into()
+                    },
+                ),
+                Some(old) if old.server_muted != member.server_muted => (
+                    LogKind::Status,
+                    if member.server_muted {
+                        "was muted by an admin"
+                    } else {
+                        "was unmuted by an admin"
+                    }
+                    .into(),
+                ),
+                _ => continue,
+            };
+            view.board.log.push(kind, format!("{new} {change}"));
+        }
+        for member in view
+            .members
+            .iter()
+            .filter(|member| !after.contains(&member.id))
+        {
+            view.board.log.push(
+                LogKind::People,
+                format!("{} disconnected", clean(&member.username)),
+            );
+        }
+        view.members = next;
+    }
+
+    /// Returns true when the files event was visible and should be published.
+    pub(crate) fn log_event(
+        &mut self,
+        view: &mut View,
+        event: &Value,
+        visible_channels: bool,
+    ) -> bool {
+        let (kind, change) = match event["event"].as_str() {
+            Some("files") if visible_channels => {
+                let Some(name) = event["channelId"]
+                    .as_str()
+                    .and_then(|channel| channel_name(&view.channels, channel))
+                else {
+                    return false;
+                };
+                (LogKind::Files, format!("Files changed in {}", clean(name)))
+            }
+            Some("moved") => {
+                let change = if let Some(channel) = event["channelId"].as_str() {
+                    let name = if visible_channels {
+                        channel_name(&view.channels, channel)
+                    } else {
+                        None
+                    };
+                    format!("You were moved to {}", clean(name.unwrap_or("a channel")))
+                } else {
+                    "You were removed from the channel".into()
+                };
+                (
+                    LogKind::Moves,
+                    format!("{change}{}", detail(&event["reason"])),
+                )
+            }
+            Some("voice.elsewhere") => (LogKind::Moves, "Voice moved to your other device".into()),
+            Some("closing") => (
+                LogKind::People,
+                format!("The server is closing{}", detail(&event["reason"])),
+            ),
+            // Service changes are sent by older Protocol 2 servers.
+            Some("voice") if event["voice"] == "stopped" => {
+                (LogKind::Status, "The server's voice service stopped".into())
+            }
+            _ => return false,
+        };
+        view.board.log.push(kind, change);
+        true
+    }
+
+    pub(crate) fn log_security(&mut self, view: &mut View, users: &[u64]) {
+        for id in users {
+            let name = view
+                .members
+                .iter()
+                .find(|member| member.id == *id)
+                .map_or_else(|| "Someone".into(), |member| clean(&member.username));
+            view.board.log.push(
+                LogKind::People,
+                format!("{name}'s devices changed. Check their security code."),
+            );
+        }
+    }
+
+    pub(super) fn log_poke(&mut self, view: &mut View) {
+        if let Some(poke) = view.board.pokes.last() {
+            view.board.log.push(LogKind::People, clean(&poke.text()));
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LogPreferences {
+    pub hidden: Vec<LogKind>,
+    pub muted: bool,
+}
+
+impl LogPreferences {
+    fn read(value: &Value) -> Self {
+        let hidden = LogKind::ALL
+            .into_iter()
+            .filter(|kind| {
+                value["logHidden"].as_array().is_some_and(|entries| {
+                    entries.iter().any(|entry| {
+                        entry
+                            .as_str()
+                            .is_some_and(|name| name.eq_ignore_ascii_case(kind.label()))
+                    })
+                })
+            })
+            .collect();
+        Self {
+            hidden,
+            muted: value["logMuted"] == true,
+        }
+    }
+
+    pub fn shows(&self, kind: LogKind) -> bool {
+        !self.hidden.contains(&kind)
+    }
+}
+
+fn read_preferences(path: &Path) -> io::Result<Value> {
+    let meta = path.symlink_metadata()?;
+    if !meta.is_file() || meta.len() > MAX_PREFS_BYTES {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_PREFS_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PREFS_BYTES {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| ErrorKind::InvalidData.into())
+}
+
+fn write_preferences(root: &Path, prefs: &LogPreferences) -> io::Result<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(root)?;
+    serde_json::to_writer(
+        &mut temp,
+        &serde_json::json!({
+            "logHidden": prefs.hidden, "logMuted": prefs.muted
+        }),
+    )?;
+    temp.flush()?;
+    temp.as_file().sync_all()?;
+    temp.persist(root.join(LOG_PREFS)).map_err(|e| e.error)?;
+    #[cfg(unix)]
+    File::open(root)?.sync_all()?;
+    Ok(())
+}
+
+impl NativeProfile {
+    pub fn log_preferences(&self) -> LogPreferences {
+        match read_preferences(&self.root.join(LOG_PREFS)) {
+            Ok(value) => LogPreferences::read(&value),
+            Err(e) if e.kind() == ErrorKind::NotFound => self
+                .imported
+                .as_ref()
+                .and_then(|profile| profile.preferences.get("invid.voice.prefs"))
+                .and_then(|text| serde_json::from_str(text).ok())
+                .map_or_default(|value| LogPreferences::read(&value)),
+            Err(_) => LogPreferences::default(),
+        }
+    }
+
+    pub fn save_log_preferences(&self, prefs: &LogPreferences) -> io::Result<()> {
+        write_preferences(&self.root, prefs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn log_tracks_visible_changes_and_keeps_the_latest_two_hundred() {
+        let mut view = View {
+            channels: vec![Row::Voice {
+                id: "lobby".into(),
+                name: "Lobby".into(),
+                details: Default::default(),
+                can_connect: true,
+                can_speak: true,
+            }]
+            .into(),
+            members: Default::default(),
+            board: Default::default(),
+            text: Default::default(),
+            voice: Default::default(),
+        };
+        let mut mod_actions = Moderation::default();
+        mod_actions.log_start(&mut view, &json!({"server":{"name":"Test"}}));
+        let mut member = json!({"id":3, "username":"Sam", "devices":1, "muted":false,
+            "deafened":false, "serverMuted":false, "away":false, "admin":false});
+        for (key, value) in [
+            ("devices", json!(1)),
+            ("channelId", json!("private-123")),
+            ("away", json!(true)),
+            ("devices", json!(2)),
+            ("serverMuted", json!(true)),
+        ] {
+            member[key] = value;
+            let event = json!({"event":"presence","members":[member]});
+            let next = crate::session::members(&event["members"]).unwrap();
+            mod_actions.log_presence(&mut view, next, &event);
+        }
+        let event = json!({"event":"presence","members":[]});
+        mod_actions.log_presence(&mut view, Arc::default(), &event);
+        let file_changed = |id| json!({"event":"files","channelId":id});
+        assert!(!mod_actions.log_event(&mut view, &file_changed("private-123"), true));
+        assert!(!mod_actions.log_event(&mut view, &file_changed("lobby"), false));
+        assert!(mod_actions.log_event(&mut view, &file_changed("lobby"), true));
+        let items = view
+            .board
+            .log
+            .entries
+            .iter()
+            .map(|entry| (entry.kind, entry.text.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            items,
+            [
+                (LogKind::People, "Connected to Test"),
+                (LogKind::People, "Sam connected"),
+                (LogKind::Moves, "Sam joined a channel"),
+                (LogKind::Status, "Sam is away"),
+                (LogKind::Status, "Sam was muted by an admin"),
+                (LogKind::People, "Sam disconnected"),
+                (LogKind::Files, "Files changed in Lobby"),
+            ]
+        );
+        for _ in 0..205 {
+            mod_actions.log_event(&mut view, &file_changed("lobby"), true);
+        }
+        assert_eq!(view.board.log.entries.len(), 200);
+        assert_eq!(view.board.log.entries.front().unwrap().seq, 13);
+        assert_eq!(view.board.log.entries.back().unwrap().seq, 212);
+    }
+
+    #[test]
+    fn preferences_round_trip_and_ignore_unknown_filters() {
+        let prefs =
+            LogPreferences::read(&json!({"logMuted":true,"logHidden":["moves","other","moves"]}));
+        assert_eq!(
+            prefs,
+            LogPreferences {
+                hidden: vec![LogKind::Moves],
+                muted: true
+            }
+        );
+        let dir = tempfile::tempdir().unwrap();
+        write_preferences(dir.path(), &prefs).unwrap();
+        let stored = read_preferences(&dir.path().join(LOG_PREFS)).unwrap();
+        assert_eq!(LogPreferences::read(&stored), prefs);
+    }
+}

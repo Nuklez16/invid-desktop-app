@@ -1,0 +1,636 @@
+//! Direct Protocol 2 session establishment. No proxy, webview or local listener.
+use crate::{
+    discovery::{Failure, Verified, exchange},
+    voice_tls::Target,
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use hyper::{StatusCode, body::Bytes};
+use invid_engine::transport::Transport;
+use serde::{Deserialize, Serialize};
+use std::{net::SocketAddr, time::Duration};
+use tokio::time::timeout;
+use zeroize::Zeroizing;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    Account(crate::account::Error),
+    Discovery(Failure),
+    Invalid,
+    Timeout,
+    PasswordRequired,
+    WrongPassword,
+    BadPass,
+    Banned,
+    Full,
+    SlowDown,
+    Unavailable,
+    Identity,
+    Credential,
+    Registration,
+    Transport,
+    /// Removed by a moderator, with the reason given.
+    Kicked(String),
+    /// The same device connected again elsewhere.
+    Replaced,
+    /// The server is shutting down or restarting.
+    Closing,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Login<'a> {
+    protocol: u8,
+    pass: &'a str,
+    password: Option<&'a str>,
+    device_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Grant {
+    ok: bool,
+    protocol: u8,
+    token: String,
+    ticket: String,
+    port: u16,
+    sender: u64,
+    expires_at: u64,
+}
+
+#[derive(Deserialize)]
+struct Refusal {
+    error: String,
+}
+
+/// A single-use grant. Dropping this before open discards the ticket.
+pub struct Pending {
+    host: String,
+    address: SocketAddr,
+    fingerprint: [u8; 32],
+    ticket: Zeroizing<String>,
+    token: Zeroizing<String>,
+    id: String,
+    account: u64,
+}
+
+/// Both streams are open. Device proof is still required before joining a channel.
+pub struct Connected {
+    pub transport: Transport,
+    pub hello: serde_json::Value,
+    pub initial_events: Vec<serde_json::Value>,
+    pub token: Zeroizing<String>,
+    pub(crate) media: crate::text::files::Endpoint,
+    /// This computer's registered identity. Voice needs it to join a group.
+    pub(crate) device: Option<crate::device::Device>,
+    pub(crate) pins: Option<crate::pins::Pins>,
+    /// Where newly pinned devices and voice preferences are kept.
+    pub(crate) profile: Option<std::sync::Arc<crate::migration::NativeProfile>>,
+    /// In: the voice channel to return to. Out: the one this session was in
+    /// when it ended.
+    pub(crate) rejoin: Option<String>,
+    /// Text epoch secrets this computer holds for the account.
+    pub(crate) epochs: std::collections::HashMap<(String, u64), crate::e2ee::Secret>,
+}
+
+impl Verified<'_> {
+    /// Request a website pass for server_id() only after discovery. Consume this
+    /// destination once and pin both subsequent handshakes to the same leaf.
+    pub async fn login(
+        self,
+        account: u64,
+        device: [u8; 16],
+        pass: &str,
+        password: Option<&str>,
+    ) -> Result<Pending, Error> {
+        if !(1..=9_007_199_254_740_991).contains(&account)
+            || pass.is_empty()
+            || pass.len() > 4096
+            || password.is_some_and(|s| s.len() > 65536)
+        {
+            return Err(Error::Invalid);
+        }
+        let body = Zeroizing::new(
+            serde_json::to_vec(&Login {
+                protocol: 2,
+                pass,
+                password,
+                device_id: B64.encode(device),
+            })
+            .map_err(|_| Error::Invalid)?,
+        );
+        if body.len() > 65536 {
+            return Err(Error::Invalid);
+        }
+        let (status, body, _, address) = timeout(
+            Duration::from_secs(10),
+            exchange(
+                self.bookmark,
+                Some(self.fingerprint),
+                Some(Bytes::from_owner(body)),
+            ),
+        )
+        .await
+        .map_err(|_| Error::Timeout)?
+        .map_err(Error::Discovery)?;
+        if status != StatusCode::OK {
+            let refusal: Refusal = serde_json::from_slice(&body).map_err(|_| Error::Invalid)?;
+            return Err(match refusal.error.as_str() {
+                "password_required" => Error::PasswordRequired,
+                "wrong_password" => Error::WrongPassword,
+                "bad_pass" => Error::BadPass,
+                "banned" => Error::Banned,
+                "full" => Error::Full,
+                "slow_down" => Error::SlowDown,
+                "unavailable" => Error::Unavailable,
+                _ => Error::Invalid,
+            });
+        }
+        let grant: Grant = serde_json::from_slice(&body).map_err(|_| Error::Invalid)?;
+        let ticket = Zeroizing::new(grant.ticket);
+        let token = Zeroizing::new(grant.token);
+        if !grant.ok
+            || grant.protocol != 2
+            || grant.port != self.bookmark.port.get()
+            || !(1..(1 << 48)).contains(&grant.sender)
+            || grant.expires_at == 0
+            || ticket.len() != 64
+            || !ticket.bytes().all(|c| c.is_ascii_hexdigit())
+            || !B64.decode(token.as_bytes()).is_ok_and(|v| v.len() == 32)
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(Pending {
+            host: self.bookmark.host.clone(),
+            address,
+            fingerprint: self.fingerprint,
+            ticket,
+            token,
+            id: self.id,
+            account,
+        })
+    }
+}
+
+impl Pending {
+    pub async fn open(self) -> Result<Connected, Error> {
+        timeout(Duration::from_secs(12), async move {
+            let target = Target::new(&self.host, self.address.port(), Some(self.fingerprint))
+                .map_err(|_| Error::Invalid)?;
+            let mut transport =
+                Transport::open(self.address, &self.host, target.checker, self.ticket)
+                    .await
+                    .map_err(|_| Error::Transport)?;
+            let bytes = Transport::read(&mut transport.recv)
+                .await
+                .map_err(|_| Error::Transport)?;
+            let hello: serde_json::Value =
+                serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+            if hello["event"] != "hello"
+                || hello["protocol"] != 2
+                || hello["server"]["id"] != self.id
+                || hello["me"]["id"] != self.account
+                || !hello["challenge"]
+                    .as_str()
+                    .is_some_and(|s| B64.decode(s).is_ok_and(|v| v.len() == 32))
+            {
+                transport.shutdown().await;
+                return Err(Error::Identity);
+            }
+            Ok(Connected {
+                transport,
+                hello,
+                initial_events: Vec::new(),
+                media: crate::text::files::Endpoint::new(
+                    self.host,
+                    self.address.port(),
+                    self.fingerprint,
+                    self.token.clone(),
+                ),
+                token: self.token,
+                device: None,
+                pins: None,
+                profile: None,
+                rejoin: None,
+                epochs: Default::default(),
+            })
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Member {
+    pub id: u64,
+    pub username: String,
+    pub devices: u32,
+    pub muted: bool,
+    pub deafened: bool,
+    pub server_muted: bool,
+    pub away: bool,
+    pub admin: bool,
+    /// The voice channel this person is in, if any.
+    #[serde(default)]
+    pub channel_id: Option<String>,
+    /// Role ids, not counting everyone.
+    #[serde(default)]
+    pub roles: Vec<String>,
+}
+
+#[derive(Clone)]
+pub struct View {
+    pub channels: std::sync::Arc<Vec<crate::sidebar::Row>>,
+    pub members: std::sync::Arc<Vec<Member>>,
+    pub voice: crate::voice::Voice,
+    /// The text channel open on this device.
+    pub text: Box<crate::text::TextView>,
+    /// Moderation: what this member may do to others, results and pokes.
+    pub board: Box<crate::moderation::Board>,
+}
+
+pub(crate) fn members(value: &serde_json::Value) -> Result<std::sync::Arc<Vec<Member>>, Error> {
+    let list = Vec::<Member>::deserialize(value).map_err(|_| Error::Invalid)?;
+    let mut ids = std::collections::HashSet::new();
+    for member in &list {
+        if !(1..=9_007_199_254_740_991).contains(&member.id)
+            || !ids.insert(member.id)
+            || member.devices == 0
+            || member.username.trim().is_empty()
+            || member.username.chars().any(char::is_control)
+        {
+            return Err(Error::Invalid);
+        }
+    }
+    Ok(list.into())
+}
+
+/// One latest view per connection. A slow window never holds the network
+/// reader up or builds a queue of obsolete permission snapshots.
+#[derive(Clone)]
+pub enum Update {
+    Ready(View),
+    Synchronising,
+    /// The session was lost and attempt `n` of 15 to reopen it is due.
+    Reconnecting(u8),
+    Ended(Error),
+}
+
+#[derive(Clone)]
+pub struct Remote(
+    tokio::sync::mpsc::Sender<crate::voice::Command>,
+    tokio::sync::watch::Sender<Option<bool>>,
+);
+impl Remote {
+    /// None revokes the shortcut immediately, bypassing the release tail.
+    pub fn push_to_talk(&self, held: Option<bool>) {
+        self.1.send_replace(held);
+    }
+
+    pub fn voice(&self, command: crate::voice::Command) {
+        let _ = self.try_voice(command);
+    }
+    pub fn try_voice(&self, command: crate::voice::Command) -> bool {
+        self.0.try_send(command).is_ok()
+    }
+}
+
+pub struct Feed(
+    tokio::sync::watch::Receiver<Option<Update>>,
+    tokio::task::JoinHandle<()>,
+    tokio::sync::mpsc::Sender<crate::voice::Command>,
+    tokio::sync::watch::Sender<Option<bool>>,
+);
+impl Feed {
+    /// Dropping the feed cancels login or closes the existing connection.
+    pub async fn next(&mut self) -> Option<Update> {
+        self.0.changed().await.ok()?;
+        self.0.borrow_and_update().clone()
+    }
+
+    /// Ask the session to join or leave voice, or change mute and deafen.
+    /// A request made while the queue is full is dropped; the view shows
+    /// what took effect.
+    pub fn voice(&self, command: crate::voice::Command) {
+        let _ = self.2.try_send(command);
+    }
+
+    /// A handle for the same requests, for a window that gave the feed to
+    /// its reader. It does nothing once the session has ended.
+    pub fn remote(&self) -> Remote {
+        Remote(self.2.clone(), self.3.clone())
+    }
+
+    /// Wait for the endpoint to drain before shutting the runtime down.
+    pub async fn disconnect(self) -> Result<(), Error> {
+        drop(self.0);
+        self.1.await.map_err(|_| Error::Transport)
+    }
+
+    /// Run a session on the current runtime as the application does, with
+    /// reconnection, signing in through `login` each time.
+    pub fn open<L, F>(login: L) -> Self
+    where
+        L: FnMut() -> F + Send + 'static,
+        F: Future<Output = Result<Connected, Error>> + Send + 'static,
+    {
+        Self::start(
+            &tokio::runtime::Handle::current(),
+            Default::default(),
+            None,
+            true,
+            login,
+        )
+    }
+
+    /// `login` is called for the first connection and again for each
+    /// reconnection, so every attempt signs in afresh with a new pass.
+    /// With `retry`, a session that was open and is then lost is reopened
+    /// on the retry schedule; a failure before the first session, and any
+    /// refusal, ends the feed.
+    pub(crate) fn start<L, F>(
+        runtime: &tokio::runtime::Handle,
+        slot: std::sync::Arc<tokio::sync::Mutex<()>>,
+        stopping: Option<tokio::sync::watch::Receiver<bool>>,
+        retry: bool,
+        mut login: L,
+    ) -> Self
+    where
+        L: FnMut() -> F + Send + 'static,
+        F: Future<Output = Result<Connected, Error>> + Send + 'static,
+    {
+        use crate::reconnect::{Outcome, Retries};
+        use std::time::Instant;
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let (hold, mut held) = tokio::sync::watch::channel(None);
+        let (commands, mut requests) = tokio::sync::mpsc::channel(16);
+        let job = runtime.spawn(async move {
+            let stop = async move {
+                let Some(mut stopping) = stopping else {
+                    return std::future::pending::<()>().await;
+                };
+                if !*stopping.borrow_and_update() {
+                    let _ = stopping.changed().await;
+                }
+            };
+            tokio::pin!(stop);
+            // Never overlap two live sessions during a rapid server switch.
+            let _guard = tokio::select! {
+                biased;
+                _ = &mut stop=>return,
+                _ = tx.closed()=>return,
+                guard=slot.lock_owned()=>guard,
+            };
+            let mut opened = false;
+            let mut cycle: Option<Retries> = None;
+            let mut attempt = None;
+            // The voice channel to return to after a reconnection.
+            let mut rejoin = None;
+            let mut away = crate::away::Away::default();
+            let error = loop {
+                let result = tokio::select! {
+                    biased;
+                    _ = &mut stop=>return,
+                    _ = tx.closed()=>return,
+                    result = login()=>result,
+                };
+                let error = match result {
+                    Err(error) => error,
+                    Ok(mut peer) => {
+                        if let Some(token) = attempt.take() {
+                            Retries::finish(&mut cycle, &token, Instant::now(), Outcome::Connected);
+                        }
+                        opened = true;
+                        peer.rejoin = rejoin.take();
+                        let result = tokio::select! {
+                            biased;
+                            _ = &mut stop=>Ok(()),
+                            _ = tx.closed()=>Ok(()),
+                            result = peer.follow(&tx, &mut requests, &mut held, &mut away)=>result,
+                        };
+                        peer.transport.shutdown().await;
+                        rejoin = peer.rejoin.take();
+                        match result {
+                            Ok(()) => return,
+                            Err(error) => error,
+                        }
+                    }
+                };
+                let again = retry && opened && error.retryable();
+                match attempt.take() {
+                    Some(token) => {
+                        let outcome = if again {
+                            Outcome::Retryable
+                        } else {
+                            Outcome::Terminal
+                        };
+                        Retries::finish(&mut cycle, &token, Instant::now(), outcome);
+                    }
+                    None if again => cycle = Some(Retries::new(Instant::now(), false)),
+                    None => {}
+                }
+                // None once refused, or after the last allowed attempt.
+                let Some(waiting) = cycle.as_mut() else {
+                    break error;
+                };
+                if tx
+                    .send(Some(Update::Reconnecting(waiting.number())))
+                    .is_err()
+                {
+                    return;
+                }
+                let due = waiting.deadline().unwrap_or_else(Instant::now);
+                tokio::select! {
+                    biased;
+                    _ = &mut stop=>return,
+                    _ = tx.closed()=>return,
+                    _ = tokio::time::sleep_until(due.into())=>{}
+                }
+                attempt = waiting.begin(Instant::now(), true);
+            };
+            let _ = tx.send(Some(Update::Ended(error)));
+        });
+        Self(rx, job, commands, hold)
+    }
+}
+
+impl Error {
+    /// Whether a lost session may be reopened without asking the person:
+    /// the network or the server went away. A refusal, a changed identity
+    /// or removal by a moderator never is.
+    fn retryable(&self) -> bool {
+        use crate::account::Error as Account;
+        matches!(
+            self,
+            Self::Transport
+                | Self::Timeout
+                | Self::Closing
+                | Self::Unavailable
+                | Self::SlowDown
+                | Self::Full
+                | Self::Account(Account::Network)
+                | Self::Discovery(Failure::Transport | Failure::Timeout)
+        )
+    }
+}
+
+impl Connected {
+    /// Transfer a registered connection to the read-only control loop.
+    pub fn follow_channels(self) -> Feed {
+        Feed::start(
+            &tokio::runtime::Handle::current(),
+            Default::default(),
+            None,
+            false,
+            {
+                let mut peer = Some(self);
+                move || std::future::ready(peer.take().ok_or(Error::Transport))
+            },
+        )
+    }
+}
+
+pub(crate) fn apply_event(
+    hello: &mut serde_json::Value,
+    mut event: serde_json::Value,
+) -> Result<bool, Error> {
+    let (src, dst) = match event["event"].as_str() {
+        Some("presence") => ("members", "members"),
+        Some("channels") => ("channels", "channels"),
+        Some("categories") => ("categories", "categories"),
+        Some("permissions") => ("permissions", "channelPermissions"),
+        Some("overrides") => {
+            let id = event["channelId"].as_str().ok_or(Error::Invalid)?;
+            let entries = event["overrides"].as_array().ok_or(Error::Invalid)?;
+            let mut merged = hello["overrides"]
+                .as_array_mut()
+                .map(std::mem::take)
+                .unwrap_or_default();
+            merged.retain(|item| item["channelId"] != id);
+            merged.extend(entries.iter().cloned().map(|mut item| {
+                if item.is_object() {
+                    item["channelId"] = id.into();
+                }
+                item
+            }));
+            hello["overrides"] = merged.into();
+            return Ok(true);
+        }
+        Some("hello" | "kick" | "disconnect") => return Err(Error::Identity),
+        Some(name) if !name.is_empty() && !name.starts_with("native.") => return Ok(false),
+        _ => return Err(Error::Invalid),
+    };
+    hello[dst] = event.get_mut(src).ok_or(Error::Invalid)?.take();
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn cancelling_a_waiting_connection_never_starts_login() {
+        let slot = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let guard = slot.lock().await;
+        let feed = Feed::start(
+            &tokio::runtime::Handle::current(),
+            slot.clone(),
+            None,
+            true,
+            || async { panic!("cancelled login ran") },
+        );
+        tokio::task::yield_now().await;
+        timeout(Duration::from_secs(1), feed.disconnect())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn application_shutdown_releases_the_active_slot() {
+        let (stop, rx) = tokio::sync::watch::channel(false);
+        let slot = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let mut feed = Feed::start(
+            &tokio::runtime::Handle::current(),
+            slot.clone(),
+            Some(rx),
+            true,
+            std::future::pending,
+        );
+        tokio::task::yield_now().await;
+        assert!(slot.try_lock().is_err());
+        stop.send(true).unwrap();
+        assert!(
+            timeout(Duration::from_secs(1), feed.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(slot.try_lock().is_ok());
+    }
+
+    #[test]
+    fn invalid_presence_and_repeated_hello_are_rejected() {
+        let member = json!({"id":5,"username":"Sam","devices":1,"muted":false,"deafened":false,"serverMuted":false,"away":false,"admin":false});
+        assert!(members(&json!([member, member])).is_err());
+        assert!(members(&json!([{"username":"Sam"}])).is_err());
+        let mut hello = json!({});
+        assert!(apply_event(&mut hello, json!({"event":"hello"})).is_err());
+        assert!(apply_event(&mut hello, json!({"event":"native.fake"})).is_err());
+        assert!(apply_event(&mut hello, json!({"event":"presence","members":[member]})).unwrap());
+        assert_eq!(members(&hello["members"]).unwrap()[0].id, 5);
+    }
+
+    #[tokio::test]
+    async fn only_a_lost_session_is_reopened() {
+        for (error, again) in [
+            (Error::Transport, true),
+            (Error::Closing, true),
+            (Error::Timeout, true),
+            (Error::Kicked("spam".into()), false),
+            (Error::Banned, false),
+            (Error::Replaced, false),
+            (Error::Identity, false),
+            (Error::WrongPassword, false),
+            (Error::Discovery(Failure::Changed([0; 32])), false),
+        ] {
+            assert_eq!(error.retryable(), again, "{error:?}");
+        }
+        // A first connection that fails is reported at once, never retried.
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let seen = calls.clone();
+        let mut feed = Feed::start(
+            &tokio::runtime::Handle::current(),
+            Default::default(),
+            None,
+            true,
+            move || {
+                seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                std::future::ready(Err(Error::Transport))
+            },
+        );
+        assert!(matches!(
+            feed.next().await,
+            Some(Update::Ended(Error::Transport))
+        ));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+fn release_survives_a_full_command_queue() {
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    let (hold, mut state) = tokio::sync::watch::channel(None);
+    let remote = Remote(tx, hold);
+    remote.voice(crate::voice::Command::Leave);
+    assert_eq!(remote.0.capacity(), 0);
+    remote.push_to_talk(Some(true));
+    assert_eq!(*state.borrow_and_update(), Some(true));
+    remote.push_to_talk(Some(false));
+    assert_eq!(*state.borrow_and_update(), Some(false));
+    remote.push_to_talk(Some(true));
+    remote.push_to_talk(None);
+    assert_eq!(*state.borrow_and_update(), None);
+}

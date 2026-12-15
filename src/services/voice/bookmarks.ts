@@ -24,7 +24,47 @@ export interface Bookmark {
   startup?: true;
 }
 
-const KEY = "invid.voice.servers";
+const legacy = "invid.voice.servers";
+let KEY = legacy;
+let account = 0;
+
+/**
+ * Saved servers are kept per account from here on. The first account to sign
+ * in on this computer takes the list saved before that; nothing is uploaded
+ * by this (see bookmarkSync).
+ */
+export function bookmarkAccount(id: number): void {
+  account = id;
+  KEY = `${legacy}.${id}`;
+  const old = localStorage.getItem(legacy);
+  if (old && !localStorage.getItem(KEY)) {
+    localStorage.setItem(KEY, old);
+    localStorage.removeItem(legacy);
+  }
+}
+
+/** Replaces the list with a synced one, unless another account has signed in since. */
+export function replaceBookmarks(id: number, items: Bookmark[]): void {
+  if (id !== account) return;
+  localStorage.setItem(KEY, JSON.stringify(items.slice(0, MAX)));
+  window.dispatchEvent(new Event("invid-bookmarks"));
+}
+
+const syncKey = () => `invid.voice.sync.${account}`;
+
+/**
+ * Whether this account's saved servers (name and address only) are synced
+ * with Invid.au: the person's choice, or null before they have been asked.
+ */
+export function bookmarkSync(): boolean | null {
+  const choice = localStorage.getItem(syncKey());
+  return choice === null ? null : choice === "on";
+}
+
+export function setBookmarkSync(on: boolean): void {
+  localStorage.setItem(syncKey(), on ? "on" : "off");
+  window.dispatchEvent(new Event("invid-bookmark-sync"));
+}
 const MAX = 20;
 
 export const addressOf = ({ host, port }: { host: string; port: number }) => {
@@ -75,6 +115,8 @@ export function setStartupServer(server: { host: string; port: number }, on: boo
 
 export function removeBookmark(bookmark: { host: string; port: number }): void {
   localStorage.setItem(KEY, JSON.stringify(loadBookmarks().filter((item) => !same(item, bookmark))));
+  // A removal reaches the account's other devices at once when sync is on.
+  window.dispatchEvent(new Event("invid-bookmark-sync"));
 }
 
 // Voice settings used to live here; screens still import them from this file.

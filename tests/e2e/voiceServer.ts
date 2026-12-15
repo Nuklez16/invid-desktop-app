@@ -19,7 +19,7 @@ import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { expect, test, type Browser, type BrowserContext, type Page, type Route } from "@playwright/test";
 
 export const serverDir = resolve(process.env.INVID_VOICE_SERVER_DIR ?? join(import.meta.dirname, "..", "..", "..", "invid-voice-server"));
@@ -97,9 +97,12 @@ export interface VoiceServer {
 }
 
 /** Starts a voice server for the spec that calls it (in beforeAll) and stops it after. */
-export function voiceServer(settings: { name?: string; legacyPackage?: string; independentPages?: boolean } = {}): VoiceServer {
+export function voiceServer(settings: { name?: string; legacyPackage?: string; nativeCandidate?: string; independentPages?: boolean } = {}): VoiceServer {
+  if (settings.legacyPackage && settings.nativeCandidate) throw Error("Use the 1.0.0 bridge before the native server");
+  let native: string | undefined;
   let directory = settings.legacyPackage ? join(settings.legacyPackage, "app") : serverDir;
-  const runtime = () => settings.legacyPackage ? resolve(directory, "../node/bin/node") : process.execPath;
+  const runtime = () => native ?? (settings.legacyPackage ? resolve(directory, "../node/bin/node") : process.execPath);
+  const argumentsFor = (...args: string[]) => [...(native ? [] : ["src/main.ts"]), "--data", dataDir, ...args];
   let daemon: ChildProcess | undefined;
   let dataDir = "";
   let address = "";
@@ -111,7 +114,7 @@ export function voiceServer(settings: { name?: string; legacyPackage?: string; i
   const profiles = new Map<string, BrowserContext>();
 
   const cli = (...args: string[]) => {
-    const run = spawnSync(runtime(), ["src/main.ts", "--data", dataDir, ...args], { cwd: directory, encoding: "utf8" });
+    const run = spawnSync(runtime(), argumentsFor(...args), { cwd: directory, encoding: "utf8" });
     if (run.status !== 0) throw new Error(`voice server ${args.join(" ")}: ${run.stderr || run.stdout}`);
     return run.stdout.trim();
   };
@@ -135,7 +138,7 @@ export function voiceServer(settings: { name?: string; legacyPackage?: string; i
   });
 
   async function start() {
-    daemon = spawn(runtime(), ["src/main.ts", "--data", dataDir, "--keys", join(dataDir, "keys.json")], { cwd: directory });
+    daemon = spawn(runtime(), argumentsFor("--keys", join(dataDir, "keys.json")), { cwd: directory });
     let output = "";
     await new Promise<void>((done, fail) => {
       const timer = setTimeout(() => fail(new Error("The voice server did not start")), 30_000);
@@ -242,9 +245,12 @@ export function voiceServer(settings: { name?: string; legacyPackage?: string; i
     get passesIssued() { return passesIssued; },
     get unreadSummaryCalls() { return unreadSummaryCalls; },
     async restartOnCandidate() {
-      if (!settings.legacyPackage || directory === serverDir) throw Error("Expected a legacy server");
+      if (native || (!settings.nativeCandidate && (!settings.legacyPackage || directory === serverDir))) {
+        throw Error("Expected a pre-upgrade server");
+      }
       await stop();
-      directory = serverDir;
+      native = settings.nativeCandidate && resolve(settings.nativeCandidate);
+      directory = native ? dirname(native) : serverDir;
       await start();
     },
     cli,

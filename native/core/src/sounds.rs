@@ -1,0 +1,360 @@
+//! Local voice feedback. Event identifiers are shared with the 1.0.0 bridge.
+mod decode;
+mod import;
+#[cfg(target_os = "windows")]
+mod speech;
+use crate::migration::NativeProfile;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeSet,
+    io::{self, Read, Write},
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
+};
+
+const PREF: &str = "native-sounds-v1.json";
+const MAX: usize = 20 * 1024 * 1024;
+pub struct Event {
+    pub id: &'static str,
+    pub label: &'static str,
+    phrase: &'static str,
+    hz: &'static [u16],
+}
+pub const EVENTS: &[Event] = &[
+    Event {
+        id: "connected",
+        label: "Connected to a server",
+        phrase: "Connected",
+        hz: &[523, 659, 784],
+    },
+    Event {
+        id: "disconnected",
+        label: "Disconnected",
+        phrase: "Disconnected",
+        hz: &[784, 659, 523],
+    },
+    Event {
+        id: "connection_lost",
+        label: "Connection lost",
+        phrase: "Connection lost",
+        hz: &[440, 330, 220],
+    },
+    Event {
+        id: "mic_muted",
+        label: "Microphone muted",
+        phrase: "Microphone muted",
+        hz: &[520, 390],
+    },
+    Event {
+        id: "mic_unmuted",
+        label: "Microphone unmuted",
+        phrase: "Microphone activated",
+        hz: &[390, 520],
+    },
+    Event {
+        id: "sound_muted",
+        label: "Deafened",
+        phrase: "Sound muted",
+        hz: &[440, 294],
+    },
+    Event {
+        id: "sound_unmuted",
+        label: "Undeafened",
+        phrase: "Sound resumed",
+        hz: &[294, 440],
+    },
+    Event {
+        id: "user_joined",
+        label: "Someone joined your channel",
+        phrase: "User joined your channel",
+        hz: &[660, 880],
+    },
+    Event {
+        id: "user_left",
+        label: "Someone left your channel",
+        phrase: "User left your channel",
+        hz: &[880, 660],
+    },
+    Event {
+        id: "channel_switched",
+        label: "You changed channel",
+        phrase: "Channel switched",
+        hz: &[587, 740],
+    },
+    Event {
+        id: "moved",
+        label: "You were moved",
+        phrase: "You were moved",
+        hz: &[587, 494, 587],
+    },
+    Event {
+        id: "kicked",
+        label: "You were kicked",
+        phrase: "You were kicked from the server",
+        hz: &[392, 311, 233],
+    },
+    Event {
+        id: "server_muted",
+        label: "Muted by an admin",
+        phrase: "You were muted",
+        hz: &[349, 262],
+    },
+    Event {
+        id: "poke",
+        label: "You were poked",
+        phrase: "You were poked",
+        hz: &[988, 1319, 988, 1319],
+    },
+    Event {
+        id: "message",
+        label: "New text message",
+        phrase: "Message received",
+        hz: &[988],
+    },
+    Event {
+        id: "share_started",
+        label: "A screen share started",
+        phrase: "Screen share started",
+        hz: &[698, 880, 1047],
+    },
+    Event {
+        id: "ptt_on",
+        label: "Push-to-talk pressed",
+        phrase: "",
+        hz: &[1175],
+    },
+    Event {
+        id: "ptt_off",
+        label: "Push-to-talk released",
+        phrase: "",
+        hz: &[880],
+    },
+    Event {
+        id: "mention",
+        label: "You were mentioned",
+        phrase: "You were mentioned",
+        hz: &[784, 1175, 1568],
+    },
+];
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Preferences {
+    pub sound_pack: String,
+    pub sound_volume: f32,
+    pub mention_volume: f32,
+    pub mention_sound: bool,
+    pub sounds_off: BTreeSet<String>,
+}
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            sound_pack: "tones".into(),
+            sound_volume: 0.6,
+            mention_volume: 0.8,
+            mention_sound: true,
+            sounds_off: Default::default(),
+        }
+    }
+}
+impl Preferences {
+    pub fn enabled(&self, id: &str) -> bool {
+        if id == "mention" {
+            return self.mention_sound;
+        }
+        matches!(id, "message" | "ptt_on" | "ptt_off") == self.sounds_off.contains(id)
+    }
+    pub fn toggle(&mut self, id: &str) {
+        if id == "mention" {
+            self.mention_sound = !self.mention_sound;
+        } else if !self.sounds_off.remove(id) {
+            self.sounds_off.insert(id.into());
+        }
+    }
+    pub fn save(&self, profile: &NativeProfile) -> io::Result<()> {
+        let mut f = tempfile::NamedTempFile::new_in(profile.folder())?;
+        serde_json::to_writer(&mut f, self)?;
+        f.flush()?;
+        f.as_file().sync_all()?;
+        f.persist(profile.folder().join(PREF))?;
+        Ok(())
+    }
+}
+impl NativeProfile {
+    pub fn sounds(&self) -> Preferences {
+        let saved = std::fs::File::open(self.folder().join(PREF))
+            .ok()
+            .and_then(|f| serde_json::from_reader(f.take(65536)).ok());
+        let value: serde_json::Value = saved
+            .or_else(|| {
+                self.imported
+                    .as_ref()?
+                    .preferences
+                    .get("invid.voice.prefs")
+                    .and_then(|s| serde_json::from_str(s).ok())
+            })
+            .unwrap_or_default();
+        let off = value["soundsEnabled"] == false;
+        let mut prefs: Preferences = serde_json::from_value(value).unwrap_or_default();
+        if off {
+            prefs.sound_pack = "off".into();
+        }
+        prefs.sound_volume = prefs.sound_volume.clamp(0., 1.);
+        prefs.mention_volume = prefs.mention_volume.clamp(0., 1.);
+        prefs
+    }
+    pub fn sound_packs(&self) -> Vec<(String, String)> {
+        let mut list = vec![
+            ("tones".into(), "Tones".into()),
+            ("spoken".into(), "Spoken (tones if unavailable)".into()),
+            ("off".into(), "Off".into()),
+        ];
+        if let Some(profile) = &self.imported {
+            list.extend(profile.packs.iter().map(|p| {
+                (
+                    format!("custom:{}", p.id),
+                    p.name
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(40)
+                        .collect(),
+                )
+            }));
+        }
+        list.extend(import::local(self.folder()));
+        list
+    }
+    fn clip(&self, pack: &str, event: &str) -> Option<Vec<f32>> {
+        let id = pack.strip_prefix("custom:")?;
+        let file = self
+            .imported
+            .as_ref()?
+            .packs
+            .iter()
+            .find(|p| p.id == id)?
+            .files
+            .iter()
+            .find(|f| f.event == event)?;
+        if file.data.len() > MAX * 4 / 3 + 4 {
+            return None;
+        }
+        decode::decode(B64.decode(&file.data).ok()?)
+    }
+}
+
+struct Request {
+    event: &'static Event,
+    pack: String,
+    volume: f32,
+    output: String,
+}
+pub struct Player(Option<mpsc::SyncSender<Request>>);
+impl Player {
+    pub fn start(profile: &Arc<NativeProfile>) -> Self {
+        let profile = Arc::downgrade(profile);
+        let (tx, rx) = mpsc::sync_channel::<Request>(2);
+        let worker = std::thread::Builder::new()
+            .name("invid-sounds".into())
+            .spawn(move || {
+                let mut cache = import::Cache::default();
+                while let Ok(r) = rx.recv() {
+                    let Some(profile) = profile.upgrade() else {
+                        break;
+                    };
+                    let samples = if r.pack == "spoken" {
+                        speak(r.event.phrase)
+                    } else if let Some(key) = r.pack.strip_prefix("local:") {
+                        cache.clip(profile.folder(), key, r.event.id)
+                    } else {
+                        profile.clip(&r.pack, r.event.id)
+                    }
+                    .unwrap_or_else(|| decode::tones(r.event.hz));
+                    drop(profile);
+                    play(&r.output, &samples, r.volume);
+                }
+            });
+        Self(worker.ok().map(|_| tx))
+    }
+    pub fn play(&self, p: &Preferences, id: &str, preview: bool, output: &str) {
+        let Some(event) = EVENTS.iter().find(|e| e.id == id) else {
+            return;
+        };
+        if !preview && !p.enabled(id) || id != "mention" && p.sound_pack == "off" {
+            return;
+        }
+        let volume = if id == "mention" {
+            p.mention_volume
+        } else {
+            p.sound_volume
+        };
+        if volume > 0.
+            && let Some(tx) = &self.0
+        {
+            let _ = tx.try_send(Request {
+                event,
+                pack: p.sound_pack.clone(),
+                volume,
+                output: output.into(),
+            });
+        }
+    }
+}
+
+fn speak(phrase: &str) -> Option<Vec<f32>> {
+    if phrase.is_empty() {
+        return None;
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(wav) = speech::wav(phrase) {
+        return decode::decode(wav);
+    }
+    #[cfg(target_os = "linux")]
+    for program in ["/usr/bin/espeak-ng", "/usr/bin/espeak"] {
+        if let Ok(result) = std::process::Command::new(program)
+            .args(["--stdout", phrase])
+            .output()
+            && result.status.success()
+        {
+            return decode::decode(result.stdout);
+        }
+    }
+    None
+}
+
+fn play(id: &str, samples: &[f32], level: f32) {
+    let Ok(stream) = invid_devices::Stream::start(id.into(), false, |_| {}) else {
+        return;
+    };
+    stream.authorise(true);
+    let mut due = Instant::now();
+    for chunk in samples.chunks(480) {
+        if !stream.current(1) {
+            return;
+        }
+        let mut frame = [0.; 480];
+        for (v, s) in frame.iter_mut().zip(chunk) {
+            *v = s.clamp(-1., 1.) * level;
+        }
+        stream.write(frame);
+        due += Duration::from_millis(5);
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+    }
+    std::thread::sleep(Duration::from_millis(60));
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn legacy_switches_and_levels() {
+        let mut p: Preferences =
+            serde_json::from_str(r#"{"soundsOff":["ptt_on","connected"],"soundVolume":0.3}"#)
+                .unwrap();
+        assert!(p.enabled("ptt_on"));
+        assert!(!p.enabled("connected"));
+        assert!(!p.enabled("message"));
+        p.toggle("message");
+        assert!(p.enabled("message"));
+        assert_eq!(p.sound_volume, 0.3);
+        assert_eq!(EVENTS.len(), 19);
+    }
+}

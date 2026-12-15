@@ -8,6 +8,8 @@
 //! ../invid-voice-server beside this repo) with bin/invid-relay built
 //! (`npm ci && npm run build:relay` there). Skips, passing, without them.
 //! Run: cargo test --features testing --test e2e_server
+//! With INVID_VOICE_NATIVE=<invid-control binary> the Rust control plane
+//! serves instead; every case runs against it.
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use ed25519_dalek::{Signer, SigningKey};
 use invid_engine::{
@@ -49,13 +51,15 @@ struct Server {
     id: String,
     cert: CertificateDer<'static>,
     initial_key: String,
+    lobby: String,
 }
 
 impl Server {
     /// None, with a note, when the server checkout or relay is missing.
     fn start() -> Option<Self> {
         let dir = server_dir();
-        if !dir.join("src/app.ts").exists() || !dir.join("bin/invid-relay").exists() {
+        let native = std::env::var_os("INVID_VOICE_NATIVE").is_some();
+        if !dir.join("src/app.ts").exists() || !(native || dir.join("bin/invid-relay").exists()) {
             eprintln!("skipped: no voice server with bin/invid-relay at {}", dir.display());
             return None;
         }
@@ -80,6 +84,7 @@ impl Server {
                 .unwrap()
                 .into_owned(),
             initial_key: ready["initialKey"].as_str().unwrap().into(),
+            lobby: ready["lobby"].as_str().unwrap().into(),
         })
     }
 
@@ -102,8 +107,18 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        // Closing stdin stops the server and its relay.
-        drop(self.io.lock().map(|mut io| io.0.flush()));
+        // Ask the fixture to stop the server it started, so none is left
+        // running; end it by force only if it does not go.
+        if let Ok(mut io) = self.io.lock() {
+            let _ = writeln!(io.0, "{}", json!({"id":0,"op":"stop"}));
+            let _ = io.0.flush();
+        }
+        for _ in 0..100 {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -212,7 +227,8 @@ impl Client {
         };
         // Device proof, as the app sends on every connect.
         let hello = client.next(|f| f["event"] == "hello").await;
-        client.lobby = hello["channels"][0]["id"].as_str().expect("a channel").to_owned();
+        // The Rust control plane sends channels after registration instead.
+        client.lobby = hello["channels"][0]["id"].as_str().unwrap_or(&server.lobby).to_owned();
         let key = SigningKey::from_bytes(&B64.decode(&client.seed).unwrap().try_into().unwrap());
         let signed = format!(
             "invid-device-proof-v2\n{}",

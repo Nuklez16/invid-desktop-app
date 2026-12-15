@@ -1,7 +1,7 @@
 //! PulseAudio endpoints, which PipeWire also serves through pipewire-pulse
 //! (Fedora, Ubuntu 22.10 and later, Debian 12 and later). Each stream is a
 //! blocking simple-API connection on its own thread: a read returns 5 ms of
-//! mono capture, a write takes 5 ms of stereo playback. A stream on the
+//! capture, a write takes 5 ms of stereo playback. A stream on the
 //! default device (an empty id) follows the system's default as it changes.
 use crate::{Audio, Endpoint, Result};
 use libpulse_binding::{
@@ -138,7 +138,8 @@ pub fn endpoints() -> Result<Vec<Endpoint>> {
                         });
                     }
                 }
-                ListResult::End | ListResult::Error => done.set(done.get() + 1),
+                ListResult::End => done.set(done.get() + 1),
+                ListResult::Error => done.set(3),
             });
         }
         {
@@ -153,7 +154,8 @@ pub fn endpoints() -> Result<Vec<Endpoint>> {
                         });
                     }
                 }
-                ListResult::End | ListResult::Error => done.set(done.get() + 1),
+                ListResult::End => done.set(done.get() + 1),
+                ListResult::Error => done.set(3),
             });
         }
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -166,52 +168,80 @@ pub fn endpoints() -> Result<Vec<Endpoint>> {
             }
             std::thread::sleep(Duration::from_millis(2));
         }
+        if done.get() != 2 {
+            return Err("the sound server returned an incomplete device list".into());
+        }
         let mut items = items.take();
         items.append(&mut outputs.take());
         Ok(items)
     })
 }
 
-pub(crate) fn run(id: &str, capture: bool, audio: &Audio) -> Result<()> {
+pub(crate) fn run(id: &str, capture: bool, stereo: bool, audio: &Audio) -> Result<()> {
     let _priority = AudioPriority::new(true);
-    let spec = Spec {
-        format: Format::F32le,
-        rate: 48000,
-        channels: if capture { 1 } else { 2 },
-    };
     // u32::MAX leaves a value to the server. Capture asks for one block at a
     // time; playback keeps four blocks queued and wants one block of room.
-    let attr = if capture {
-        BufferAttr { maxlength: u32::MAX, tlength: u32::MAX, prebuf: u32::MAX, minreq: u32::MAX, fragsize: (FRAMES * 4) as u32 }
-    } else {
-        BufferAttr {
-            maxlength: u32::MAX,
-            tlength: PLAYBACK_BUFFER,
-            prebuf: u32::MAX,
-            minreq: (FRAMES * 8) as u32,
-            fragsize: u32::MAX,
-        }
+    let open = |channels| {
+        let spec = Spec {
+            format: Format::F32le,
+            rate: 48000,
+            channels,
+        };
+        let attr = if capture {
+            BufferAttr {
+                maxlength: u32::MAX,
+                tlength: u32::MAX,
+                prebuf: u32::MAX,
+                minreq: u32::MAX,
+                fragsize: (FRAMES * 4 * usize::from(channels)) as u32,
+            }
+        } else {
+            BufferAttr {
+                maxlength: u32::MAX,
+                tlength: PLAYBACK_BUFFER,
+                prebuf: u32::MAX,
+                minreq: (FRAMES * 8) as u32,
+                fragsize: u32::MAX,
+            }
+        };
+        Simple::new(
+            None,
+            APP,
+            if capture {
+                Direction::Record
+            } else {
+                Direction::Playback
+            },
+            (!id.is_empty()).then_some(id),
+            if capture { "Voice input" } else { "Voice" },
+            &spec,
+            None,
+            Some(&attr),
+        )
     };
-    let stream = Simple::new(
-        None,
-        APP,
-        if capture { Direction::Record } else { Direction::Playback },
-        (!id.is_empty()).then_some(id),
-        if capture { "Voice input" } else { "Voice" },
-        &spec,
-        None,
-        Some(&attr),
-    )
-    .map_err(|error| format!("could not open the audio device: {error}"))?;
-    if capture { record(&stream, audio) } else { play(&stream, audio) }
+    let mut channels = if !capture || stereo { 2 } else { 1 };
+    let mut stream = open(channels);
+    if stream.is_err() && capture && channels == 2 {
+        channels = 1;
+        stream = open(channels);
+    }
+    let stream = stream.map_err(|error| format!("could not open the audio device: {error}"))?;
+    if capture {
+        record(&stream, audio, usize::from(channels))
+    } else {
+        play(&stream, audio)
+    }
 }
 
-fn record(stream: &Simple, audio: &Audio) -> Result<()> {
-    let mut bytes = [0u8; FRAMES * 4];
+fn record(stream: &Simple, audio: &Audio, channels: usize) -> Result<()> {
+    let mut bytes = [0u8; FRAMES * 8];
+    let bytes = &mut bytes[..FRAMES * 4 * channels];
     let mut block = [0.; 480];
     let mut era = 0;
     while !audio.stop.load(Ordering::Acquire) {
-        stream.read(&mut bytes).map_err(|error| format!("the microphone stopped: {error}"))?;
+        stream
+            .read(bytes)
+            .map_err(|error| format!("the microphone stopped: {error}"))?;
         let now = audio.era.load(Ordering::Acquire);
         if era != now {
             era = now;
@@ -221,8 +251,16 @@ fn record(stream: &Simple, audio: &Audio) -> Result<()> {
         if era & 1 == 0 {
             continue;
         }
-        for (sample, chunk) in block.iter_mut().zip(bytes.chunks_exact(4)) {
-            *sample = f32::from_le_bytes(chunk.try_into()?);
+        for (frame, chunk) in block
+            .chunks_exact_mut(2)
+            .zip(bytes.chunks_exact(4 * channels))
+        {
+            frame[0] = f32::from_le_bytes(chunk[..4].try_into()?);
+            frame[1] = if channels == 2 {
+                f32::from_le_bytes(chunk[4..].try_into()?)
+            } else {
+                frame[0]
+            };
         }
         audio.enqueue(era, block);
     }

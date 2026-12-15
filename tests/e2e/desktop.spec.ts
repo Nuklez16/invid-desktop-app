@@ -1096,12 +1096,17 @@ test("a saved server can be chosen to connect to on startup, one at a time", asy
   await mockApi(page);
   await logIn(page);
   await page.getByRole("navigation", { name: "Main" }).getByRole("button", { name: "Voice" }).click();
+  // Keep the startup choice local. The sync consent dialog covers the switcher.
+  await page.getByRole("dialog", { name: "Sync your saved servers?" })
+    .getByRole("button", { name: "Cancel" }).click();
   await page.getByRole("button", { name: /Switch server|Home/ }).first().click();
   const startup = page.getByRole("menuitemcheckbox", { name: "Connect to Home on startup" });
   await expect(startup).toHaveAttribute("aria-checked", "false");
   await shot(page, "voice-startup-server");
   await startup.click();
-  const saved = await page.evaluate(() => JSON.parse(localStorage.getItem("invid.voice.servers") || "[]") as { name: string; startup?: true }[]);
+  // Signing in migrates the legacy bookmarks to this account's storage.
+  expect(await page.evaluate(() => localStorage.getItem("invid.voice.servers"))).toBeNull();
+  const saved = await page.evaluate(id => JSON.parse(localStorage.getItem(`invid.voice.servers.${id}`) || "[]") as { name: string; startup?: true }[], me.id);
   expect(saved.map((server) => [server.name, Boolean(server.startup)])).toEqual([["Home", true], ["Work", false]]);
   await page.getByRole("button", { name: /Home/ }).first().click();
   await expect(page.getByRole("menuitemcheckbox", { name: "Connect to Home on startup" })).toHaveAttribute("aria-checked", "true");

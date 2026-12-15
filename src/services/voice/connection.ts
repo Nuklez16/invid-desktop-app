@@ -8,7 +8,7 @@
 // so a slow attempt that finishes afterwards closes what it opened and stops,
 // rather than bringing back a connection nobody wants or tearing down a newer one.
 
-import { openFailure } from "./openFailure";
+import { identityChange, openFailure } from "./openFailure";
 import { NativeConnection } from "./nativeConnection";
 import type { Session } from "../api/auth";
 import { ApiError } from "../api/client";
@@ -152,9 +152,11 @@ export class ServerConnection {
       // of another saved server, or changing its own, could be trying to get a
       // pass it can replay there, so it gets none. The saved id is looked up
       // here, whatever the screen that asked to connect passed.
-      const expected = findBookmark(bookmark)?.serverId ?? bookmark.serverId;
-      if (expected && expected !== info.serverId) {
-        throw new VoiceError("identity", "This server's identity changed since you last connected. Remove it and add it again only if its owner says they rebuilt it.");
+      // The one exception is a server the person has just trusted again after
+      // its certificate changed: rebuilt, it has a new id as well. An id that
+      // another saved server holds is still refused below.
+      if (identityChange(findBookmark(bookmark), bookmark, info.serverId) === "refused") {
+        throw new VoiceError("identity", "This server's identity changed since you last connected. Remove it from your saved servers and add it again only if its owner says they rebuilt it.");
       }
       const claimed = loadBookmarks().find((other) => other.serverId === info.serverId && !sameAddress(other, bookmark));
       if (claimed) {

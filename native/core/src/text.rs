@@ -1,0 +1,2123 @@
+//! Encrypted text channels: the durable archive (text epochs wrapped for
+//! each device, docs/e2ee.md) and the live MLS reader group the server asks
+//! for on every new message (docs/native-communications.md). The engine
+//! holds the MLS groups; this module holds epoch secrets, decides whom to
+//! trust, and opens and seals messages. Nothing is ever sent in plain text.
+mod activity;
+mod channel_files;
+pub(crate) mod files;
+use crate::{
+    device::Bundle,
+    e2ee::{self, Commit, Protected, Sealed, Secret},
+    migration::NativeProfile,
+    pins::{Trust, Verdict},
+};
+pub use activity::Badge;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    task::JoinSet,
+};
+use zeroize::Zeroizing;
+
+/// Request IDs from here up are text's; lower ones are the session's.
+pub(crate) const IDS: u64 = 1 << 40;
+/// A text epoch older than this is replaced by the next person to send.
+const ROTATE_MS: u64 = 24 * 60 * 60 * 1000;
+/// How long a sender waits for someone to share the newest key.
+const SHARE_WAIT: Duration = Duration::from_secs(5);
+/// How often a channel's keys are asked for again while a message waits.
+const REFETCH: Duration = Duration::from_secs(10);
+/// A key asked for this long was never shared with this device.
+const UNSHARED: Duration = Duration::from_secs(120);
+/// How long a roster may wait for the device list that names its members.
+const PINS: Duration = Duration::from_secs(5);
+const REPLY: Duration = Duration::from_secs(20);
+/// The longest message, in characters of plain text, the server takes.
+pub const MAX_BODY: usize = 4000;
+
+/// What the selected text channel shows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextView {
+    pub badges: Arc<HashMap<String, Badge>>,
+    pub channel: Option<String>,
+    /// Oldest first.
+    pub messages: Arc<Vec<Message>>,
+    /// History is being fetched.
+    pub loading: bool,
+    pub has_before: bool,
+    pub pins: Option<Arc<Vec<Message>>>,
+    pub parent: Option<String>,
+    pub thread: Option<Thread>,
+    pub started_thread: bool,
+    pub threads: Option<Arc<Vec<Thread>>>,
+    pub archived: bool,
+    pub can_create: bool,
+    pub can_attach: bool,
+    pub saving: bool,
+    pub last_read: u64,
+    /// A message is on its way.
+    pub sending: bool,
+    pub completed: u64,
+    /// Success of the last completed write, independent of unrelated notices.
+    pub write_ok: bool,
+    pub can_manage: bool,
+    pub can_react: bool,
+    /// The last thing that went wrong, in words for the person.
+    pub notice: Option<String>,
+    /// The server keeps a history device: its operator can read text history.
+    pub operator_reads: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Message {
+    pub id: u64,
+    pub author: String,
+    pub author_id: u64,
+    /// When the server took it, in ms since the epoch.
+    pub created_at: u64,
+    pub edited: bool,
+    pub mine: bool,
+    pub reply_to: Option<u64>,
+    pub quote: Option<String>,
+    pub filenames: Vec<String>,
+    pub pinned: bool,
+    pub reactions: Vec<(String, usize, bool)>,
+    pub content: Content,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Content {
+    /// Decrypted. `verified` is false when the sending device's key is not
+    /// pinned here, so the author cannot be confirmed.
+    Text {
+        body: String,
+        verified: bool,
+        attachments: usize,
+    },
+    /// Sealed with a key not shared with this device yet.
+    Waiting,
+    /// Forged, damaged, replayed, or its key was never shared here.
+    Unreadable,
+    /// From before encryption; labelled as such.
+    Unencrypted(String),
+    Deleted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Write {
+    New,
+    Reply(u64),
+    Edit(u64),
+}
+
+#[derive(Clone, Debug)]
+pub enum Action {
+    Delete,
+    Pin(bool),
+    Reaction { emoji: String, add: bool },
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Thread {
+    pub id: String,
+    pub name: String,
+    pub parent_id: String,
+    pub origin_id: Option<u64>,
+    pub creator_id: Option<u64>,
+    pub count: u64,
+    pub locked: bool,
+    pub archived: bool,
+    kind: String,
+}
+impl Thread {
+    fn valid(&self, parent: &str, archived: bool) -> bool {
+        self.kind == "thread"
+            && self.parent_id == parent
+            && self.id != parent
+            && !self.id.is_empty()
+            && self.id.len() <= 128
+            && !self.id.chars().any(char::is_control)
+            && self.archived == archived
+            && !self.name.trim().is_empty()
+            && self.name.chars().count() <= 100
+            && !self.name.chars().any(char::is_control)
+    }
+}
+#[derive(Debug, Clone)]
+pub enum Threads {
+    List(bool),
+    Create(String, Option<u64>),
+    Archive(bool),
+    Lock(bool),
+    Hide,
+}
+
+pub enum Request {
+    Save(String, u64, usize, PathBuf),
+    Threads(String, Threads),
+    Pins(String, bool),
+    Act(String, u64, Action),
+    Open(String, Option<String>),
+    Older(String),
+    Mark(String, u64),
+    Send {
+        channel: String,
+        body: String,
+        mode: Write,
+        paths: Vec<PathBuf>,
+    },
+}
+
+#[derive(Debug)]
+struct Fail(String);
+impl From<e2ee::Invalid> for Fail {
+    fn from(_: e2ee::Invalid) -> Self {
+        Fail("The message could not be encrypted.".into())
+    }
+}
+type Result<T> = std::result::Result<T, Fail>;
+fn fail<T>(text: &str) -> Result<T> {
+    Err(Fail(text.into()))
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Who may view a channel, as far as this computer can tell: the roles,
+/// overrides and online members' roles the server sends.
+#[derive(Default)]
+struct Access {
+    parents: HashMap<String, String>,
+    roles: HashMap<String, Vec<String>>,
+    overrides: HashMap<String, Vec<Override>>,
+    members: HashMap<u64, Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct Role {
+    id: String,
+    permissions: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Override {
+    channel_id: String,
+    target: String,
+    allow: Vec<String>,
+    deny: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Online {
+    id: u64,
+    #[serde(default)]
+    roles: Vec<String>,
+}
+
+impl Access {
+    fn roles(&mut self, list: &Value) {
+        if let Ok(roles) = Vec::<Role>::deserialize(list) {
+            self.roles = roles.into_iter().map(|r| (r.id, r.permissions)).collect();
+        }
+    }
+    fn members(&mut self, list: &Value) {
+        if let Ok(online) = Vec::<Online>::deserialize(list) {
+            self.members = online.into_iter().map(|m| (m.id, m.roles)).collect();
+        }
+    }
+    fn overrides(&mut self, list: &Value, channel: Option<&str>) {
+        let Ok(list) = Vec::<Override>::deserialize(list) else {
+            return;
+        };
+        match channel {
+            Some(channel) => {
+                self.overrides.insert(channel.to_owned(), list);
+            }
+            None => {
+                self.overrides.clear();
+                for o in list {
+                    self.overrides
+                        .entry(o.channel_id.clone())
+                        .or_default()
+                        .push(o);
+                }
+            }
+        }
+    }
+
+    /// The protocol's rule: server permissions, then the everyone override,
+    /// then every held role's overrides together. `strict` refuses a guess
+    /// for someone offline, whose roles are not known here.
+    fn may_read(&self, channel: &str, user: u64, strict: bool) -> bool {
+        let channel = self.parents.get(channel).map_or(channel, String::as_str);
+        if self.roles.is_empty() {
+            return !strict;
+        }
+        let held: &[String] = match self.members.get(&user) {
+            Some(roles) => roles,
+            None if strict => return false,
+            None => &[],
+        };
+        let mut granted: HashSet<&str> = HashSet::new();
+        for role in std::iter::once("everyone").chain(held.iter().map(String::as_str)) {
+            granted.extend(
+                self.roles
+                    .get(role)
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str),
+            );
+        }
+        if granted.contains("*") {
+            return true;
+        }
+        let overrides = self.overrides.get(channel).map_or(&[][..], Vec::as_slice);
+        for o in overrides.iter().filter(|o| o.target == "everyone") {
+            o.deny.iter().for_each(|k| {
+                granted.remove(k.as_str());
+            });
+            granted.extend(o.allow.iter().map(String::as_str));
+        }
+        let mine: Vec<&Override> = (overrides.iter())
+            .filter(|o| held.contains(&o.target))
+            .collect();
+        for o in &mine {
+            o.deny.iter().for_each(|k| {
+                granted.remove(k.as_str());
+            });
+        }
+        for o in &mine {
+            granted.extend(o.allow.iter().map(String::as_str));
+        }
+        granted.contains("channel.view")
+    }
+}
+
+/// The open channel's messages as the server sent them, re-read whenever a
+/// key arrives.
+struct Open {
+    saving: bool,
+    thread: Option<Thread>,
+    parent: Option<String>,
+    threads: Option<Arc<Vec<Thread>>>,
+    archived: bool,
+    listing: Option<Arc<()>>,
+    pins: Option<Vec<Value>>,
+    pin_request: Option<Arc<()>>,
+    owner: Arc<()>,
+    before: Option<u64>,
+    channel: String,
+    raw: BTreeMap<u64, Value>,
+    /// SHA-384 of each live record's authenticated MLS plaintext.
+    live: HashMap<u64, [u8; 48]>,
+    notice: Option<String>,
+    loading: bool,
+    sending: bool,
+    completed: u64,
+    write_ok: bool,
+}
+
+#[derive(Default)]
+struct State {
+    activity: activity::Activity,
+    reads: HashMap<String, u64>,
+    trust: Arc<Trust>,
+    history: Option<Bundle>,
+    access: Access,
+    secrets: HashMap<(String, u64), Secret>,
+    born: HashMap<(String, u64), u64>,
+    latest: HashMap<String, u64>,
+    synced: HashSet<String>,
+    fetched: HashMap<String, Instant>,
+    wanted: HashMap<(String, u64), Instant>,
+    creating: HashSet<String>,
+    /// Live groups: the generation offered for each channel, the roster it
+    /// was approved with, and whether it is confirmed.
+    generations: HashMap<String, String>,
+    rosters: HashMap<String, Value>,
+    ready: HashMap<String, String>,
+    failed: HashSet<(String, String)>,
+    /// Own live records, which MLS does not decrypt for their sender.
+    sent: HashMap<String, (String, String, u64, [u8; 48])>,
+    uids: HashMap<String, u64>,
+    open: Option<Open>,
+}
+
+impl State {
+    fn markers(&mut self, list: &Value) {
+        for entry in list.as_array().into_iter().flatten() {
+            if let (Some(id), Some(last)) =
+                (entry["channelId"].as_str(), entry["lastReadId"].as_u64())
+            {
+                let marker = self.reads.entry(id.to_owned()).or_default();
+                if last >= *marker {
+                    *marker = last;
+                    self.activity
+                        .read(id, last, entry["mentions"].as_u64().unwrap_or(0) as usize);
+                }
+            }
+        }
+    }
+
+    /// A device a commit may be signed by: a listed one, or the history device.
+    fn signer(&self, device: &str) -> Option<Bundle> {
+        match &self.history {
+            Some(history) if history.device_id == device => Some(history.clone()),
+            _ => self.trust.devices.get(device).cloned(),
+        }
+    }
+
+    fn note(&mut self, channel: &str, epoch: u64, created_at: Option<u64>) {
+        let latest = self.latest.entry(channel.to_owned()).or_default();
+        *latest = (*latest).max(epoch);
+        if let Some(at) = created_at {
+            let born = self.born.entry((channel.to_owned(), epoch)).or_insert(at);
+            *born = (*born).min(at);
+        }
+    }
+
+    fn held(&self, channel: &str, epoch: u64) -> bool {
+        self.secrets.contains_key(&(channel.to_owned(), epoch))
+    }
+}
+
+struct Shared {
+    policy: activity::Policy,
+    media: files::Endpoint,
+    publishing: Mutex<()>,
+    keys: Arc<Protected>,
+    me: u64,
+    server: String,
+    /// `host:port\0user`, which 1.0.0 kept this account's keys under.
+    slot: String,
+    profile: Option<Arc<NativeProfile>>,
+    control: mpsc::Sender<String>,
+    text: mpsc::Sender<String>,
+    next: AtomicU64,
+    replies: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
+    state: Mutex<State>,
+    groups: Arc<Mutex<invid_engine::text::Groups>>,
+    /// Bumped on every change a waiting task may be waiting for.
+    revision: watch::Sender<u64>,
+    view: watch::Sender<TextView>,
+}
+
+/// Encrypted text for one connection. Dropping it stops every task.
+pub(crate) struct Text {
+    shared: Arc<Shared>,
+    tasks: JoinSet<()>,
+    queue: mpsc::UnboundedSender<Value>,
+}
+
+pub(crate) struct Setup {
+    pub(crate) media: files::Endpoint,
+    pub(crate) device: String,
+    pub(crate) credential: Zeroizing<String>,
+    pub(crate) me: u64,
+    pub(crate) server: String,
+    pub(crate) address: String,
+    pub(crate) profile: Option<Arc<NativeProfile>>,
+    pub(crate) trust: Trust,
+    pub(crate) secrets: HashMap<(String, u64), Secret>,
+    pub(crate) control: mpsc::Sender<String>,
+    pub(crate) text: mpsc::Sender<String>,
+}
+
+/// Every epoch secret this computer holds for an account, read once per
+/// connection before any key can be used.
+pub(crate) fn load(
+    profile: &NativeProfile,
+    address: &str,
+    me: u64,
+) -> std::io::Result<HashMap<(String, u64), Secret>> {
+    let prefix = format!("{address}\0{me}\0text\0");
+    let mut out = HashMap::new();
+    for (slot, secret) in profile.epoch_slots(&prefix)? {
+        let Some((channel, epoch)) = slot[prefix.len()..].rsplit_once('\0') else {
+            continue;
+        };
+        let (Ok(epoch), Ok(bytes)) = (epoch.parse::<u64>(), e2ee::unb64(&secret, Some(32))) else {
+            continue;
+        };
+        let bytes = Zeroizing::new(bytes);
+        out.insert(
+            (channel.to_owned(), epoch),
+            Zeroizing::new(bytes[..].try_into().expect("32 bytes")),
+        );
+    }
+    Ok(out)
+}
+
+impl Text {
+    pub(crate) fn start(setup: Setup) -> (Self, watch::Receiver<TextView>) {
+        let (view, view_rx) = watch::channel(TextView::default());
+        let shared = Arc::new(Shared {
+            policy: activity::Policy::for_server(setup.profile.as_deref(), &setup.server),
+            media: setup.media,
+            publishing: Mutex::new(()),
+            keys: Arc::new(Protected {
+                device: setup.device,
+                credential: setup.credential,
+            }),
+            me: setup.me,
+            server: setup.server,
+            slot: format!("{}\0{}", setup.address, setup.me),
+            profile: setup.profile,
+            control: setup.control,
+            text: setup.text,
+            next: AtomicU64::new(IDS),
+            replies: Default::default(),
+            state: Mutex::new(State {
+                trust: Arc::new(setup.trust),
+                secrets: setup.secrets,
+                ..Default::default()
+            }),
+            groups: Default::default(),
+            revision: watch::channel(0).0,
+            view,
+        });
+        let (queue, mut events) = mpsc::unbounded_channel::<Value>();
+        let mut tasks = JoinSet::new();
+        let ordered = shared.clone();
+        // Group negotiation and live messages stay in the order they came.
+        tasks.spawn(async move {
+            while let Some(event) = events.recv().await {
+                ordered.ordered(event).await;
+            }
+        });
+        (
+            Self {
+                shared,
+                tasks,
+                queue,
+            },
+            view_rx,
+        )
+    }
+
+    fn spawn(&mut self, job: impl Future<Output = ()> + Send + 'static) {
+        while self.tasks.try_join_next().is_some() {}
+        self.tasks.spawn(job);
+    }
+
+    /// The server's hello: roles, overrides, who is online, the history device.
+    pub(crate) fn hello(&mut self, hello: &Value) {
+        let mut state = self.shared.lock();
+        state.markers(&hello["reads"]);
+        state.access.roles(&hello["roles"]);
+        state.access.overrides(&hello["overrides"], None);
+        state.access.members(&hello["members"]);
+        drop(state);
+        self.history(&hello["history"]);
+    }
+
+    /// Whether a record is a reply to one of text's requests; if so it is taken.
+    pub(crate) fn reply(&mut self, record: &Value) -> bool {
+        let Some(id) = record["re"].as_u64().filter(|id| *id >= IDS) else {
+            return false;
+        };
+        let waiting = (self.shared.replies.lock())
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&id);
+        if let Some(waiting) = waiting {
+            let _ = waiting.send(record.clone());
+        }
+        true
+    }
+
+    pub(crate) fn trust(&mut self, trust: Trust) {
+        self.shared.lock().trust = Arc::new(trust);
+        self.shared.changed();
+    }
+
+    fn history(&mut self, bundle: &Value) {
+        let history = Bundle::deserialize(bundle)
+            .ok()
+            .filter(|b| b.valid() && b.user_id == 0);
+        self.shared.lock().history = history;
+        self.shared.changed();
+        self.shared.publish();
+    }
+
+    pub(crate) fn event(&mut self, event: Value) {
+        let shared = self.shared.clone();
+        match event["event"].as_str().unwrap_or("") {
+            "message" | "message.updated" | "text.roster" | "text.packages" | "text.welcome"
+            | "text.ready" | "text.failed" | "text.expired" => {
+                let _ = self.queue.send(event);
+            }
+            "e2ee.commit" => self.spawn(async move {
+                let _ = shared.accept(event["commit"].clone()).await;
+            }),
+            "e2ee.need" => self.spawn(async move { shared.need(&event).await }),
+            "e2ee.rekey" => self.spawn(async move { shared.rekey(&event).await }),
+            "reads" => shared.lock().markers(&event["reads"]),
+            "read" => {
+                if let (Some(id), Some(last)) =
+                    (event["channelId"].as_str(), event["lastReadId"].as_u64())
+                {
+                    let mut state = shared.lock();
+                    let value = state.reads.entry(id.to_owned()).or_default();
+                    if last >= *value {
+                        *value = last;
+                        state.activity.read(
+                            id,
+                            last,
+                            event["mentions"].as_u64().unwrap_or(0) as usize,
+                        );
+                        drop(state);
+                        shared.publish();
+                    }
+                }
+            }
+            "thread" | "thread.deleted" => {
+                let parent = event["thread"]["parentId"]
+                    .as_str()
+                    .or_else(|| event["parentId"].as_str());
+                let Some(parent) = parent else {
+                    return;
+                };
+                let mut state = shared.lock();
+                let Some(o) = state.open.as_mut() else {
+                    return;
+                };
+                if o.channel == parent && o.threads.is_some() && o.listing.is_none() {
+                    let archived = o.archived;
+                    drop(state);
+                    self.request(Request::Threads(parent.into(), Threads::List(archived)));
+                } else if o.parent.as_deref() == Some(parent)
+                    && event["event"] == "thread"
+                    && let Ok(thread) = Thread::deserialize(&event["thread"])
+                    && thread.id == o.channel
+                    && thread.valid(parent, thread.archived)
+                {
+                    o.thread = Some(thread);
+                    drop(state);
+                    shared.publish();
+                } else if o.parent.as_deref() == Some(parent)
+                    && event["threadId"] == o.channel
+                    && event["event"] == "thread.deleted"
+                {
+                    state.open = None;
+                    drop(state);
+                    shared.publish();
+                }
+            }
+            "pins" => {
+                if let Some(channel) = event["channelId"].as_str()
+                    && shared.lock().open.as_ref().is_some_and(|o| {
+                        o.channel == channel && (o.pins.is_some() || o.pin_request.is_some())
+                    })
+                {
+                    self.request(Request::Pins(channel.into(), true));
+                }
+            }
+            "history" => self.history(&event["history"]),
+            "roles" => self.shared.lock().access.roles(&event["roles"]),
+            "presence" => self.shared.lock().access.members(&event["members"]),
+            "overrides" => {
+                let channel = event["channelId"].as_str();
+                (self.shared.lock().access).overrides(&event["overrides"], channel);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn request(&mut self, request: Request) {
+        let shared = self.shared.clone();
+        match request {
+            Request::Threads(channel, action @ (Threads::Lock(_) | Threads::Archive(_))) => {
+                let owner = {
+                    let state = shared.lock();
+                    let Some(open) = state
+                        .open
+                        .as_ref()
+                        .filter(|o| o.channel == channel && o.thread.is_some())
+                    else {
+                        return;
+                    };
+                    open.owner.clone()
+                };
+                let mut request = json!({"op":"thread.update","threadId":channel});
+                match action {
+                    Threads::Lock(value) => request["locked"] = json!(value),
+                    Threads::Archive(value) => request["archived"] = json!(value),
+                    _ => unreachable!(),
+                }
+                self.spawn(async move {
+                    let success = shared
+                        .ask(request)
+                        .await
+                        .is_ok_and(|reply| reply["ok"] == true);
+                    if let Some(open) = shared
+                        .lock()
+                        .open
+                        .as_mut()
+                        .filter(|o| Arc::ptr_eq(&o.owner, &owner))
+                    {
+                        open.notice = (!success).then(|| "Could not change this thread.".into());
+                    }
+                    shared.publish();
+                });
+            }
+            Request::Threads(channel, action) => {
+                let token = Arc::new(());
+                let archived = matches!(action, Threads::List(true));
+                {
+                    let mut state = shared.lock();
+                    let Some(open) = state
+                        .open
+                        .as_mut()
+                        .filter(|o| o.channel == channel && o.parent.is_none())
+                    else {
+                        return;
+                    };
+                    if matches!(action, Threads::Hide) {
+                        open.listing = None;
+                        open.threads = None;
+                        drop(state);
+                        shared.publish();
+                        return;
+                    }
+                    open.listing = Some(token.clone());
+                }
+                self.spawn(async move {
+                    let result = shared.threads(&channel, action, archived).await;
+                    let mut state = shared.lock();
+                    let Some(open) = state
+                        .open
+                        .as_mut()
+                        .filter(|o| o.listing.as_ref().is_some_and(|t| Arc::ptr_eq(t, &token)))
+                    else {
+                        return;
+                    };
+                    open.listing = None;
+                    match result {
+                        Ok(list) => {
+                            open.threads = Some(Arc::new(list));
+                            open.archived = archived;
+                            open.notice = None;
+                        }
+                        Err(Fail(e)) => open.notice = Some(e),
+                    }
+                    drop(state);
+                    shared.publish();
+                });
+            }
+            Request::Pins(channel, show) => {
+                let token = Arc::new(());
+                {
+                    let mut state = shared.lock();
+                    let Some(o) = state.open.as_mut().filter(|o| o.channel == channel) else {
+                        return;
+                    };
+                    o.pin_request = show.then(|| token.clone());
+                    if !show {
+                        o.pins = None;
+                    }
+                }
+                if !show {
+                    shared.publish();
+                    return;
+                }
+                self.spawn(async move {
+                    let response = shared
+                        .ask(json!({"op":"pins.list","channelId":channel}))
+                        .await;
+                    let mut state = shared.lock();
+                    let Some(o) = state.open.as_mut().filter(|o| {
+                        o.pin_request
+                            .as_ref()
+                            .is_some_and(|pending| Arc::ptr_eq(pending, &token))
+                    }) else {
+                        return;
+                    };
+                    o.pin_request = None;
+                    o.pins = response
+                        .ok()
+                        .filter(|r| r["ok"] == true)
+                        .and_then(|mut r| r["messages"].take().as_array().cloned())
+                        .filter(|rows| {
+                            rows.len() <= 50
+                                && rows.iter().all(|m| {
+                                    m["channelId"] == channel
+                                        && m["id"].as_u64().is_some()
+                                        && !m["pinnedAt"].is_null()
+                                })
+                        });
+                    if o.pins.is_none() {
+                        o.notice = Some("Could not load pins.".into());
+                    }
+                    drop(state);
+                    shared.publish();
+                });
+            }
+            Request::Older(channel) => {
+                let (before, owner) = {
+                    let mut state = shared.lock();
+                    let Some(open) = state
+                        .open
+                        .as_mut()
+                        .filter(|o| o.channel == channel && !o.loading)
+                    else {
+                        return;
+                    };
+                    let Some(before) = open.before else { return };
+                    open.loading = true;
+                    open.notice = None;
+                    (before, open.owner.clone())
+                };
+                shared.publish();
+                self.spawn(async move { shared.load_history(channel, Some(before), owner).await });
+            }
+            Request::Mark(channel, id) => {
+                let state = shared.lock();
+                if !state
+                    .open
+                    .as_ref()
+                    .is_some_and(|o| o.channel == channel && o.raw.contains_key(&id))
+                {
+                    return;
+                }
+                drop(state);
+                self.spawn(async move {
+                    let result = shared
+                        .ask(json!({"op":"read.mark","channelId":channel,"messageId":id}))
+                        .await;
+                    if !result.is_ok_and(|reply| reply["ok"] == true) {
+                        if let Some(open) =
+                            shared.lock().open.as_mut().filter(|o| o.channel == channel)
+                        {
+                            open.notice = Some("Could not mark this channel as read.".into());
+                        }
+                        shared.publish();
+                    }
+                });
+            }
+            Request::Open(channel, parent) => {
+                let owner = Arc::new(());
+                {
+                    let mut state = shared.lock();
+                    if state.open.as_ref().is_some_and(|o| o.channel == channel) {
+                        return;
+                    }
+                    let thread = if let Some(id) = &parent {
+                        let Some(thread) = state
+                            .open
+                            .as_ref()
+                            .filter(|o| o.channel == *id)
+                            .and_then(|o| o.threads.as_ref())
+                            .and_then(|list| list.iter().find(|t| t.id == channel))
+                        else {
+                            return;
+                        };
+                        Some(thread.clone())
+                    } else {
+                        None
+                    };
+                    // Keep this binding for in-flight writes even after navigation.
+                    if let Some(id) = &parent {
+                        let bound = state
+                            .access
+                            .parents
+                            .entry(channel.clone())
+                            .or_insert_with(|| id.clone());
+                        if bound != id {
+                            return;
+                        }
+                    }
+                    state.open = Some(Open {
+                        saving: false,
+                        thread,
+                        parent,
+                        threads: None,
+                        archived: false,
+                        listing: None,
+                        pins: None,
+                        pin_request: None,
+                        owner: owner.clone(),
+                        before: None,
+                        channel: channel.clone(),
+                        raw: BTreeMap::new(),
+                        live: HashMap::new(),
+                        notice: None,
+                        loading: true,
+                        sending: false,
+                        completed: 0,
+                        write_ok: false,
+                    });
+                }
+                shared.publish();
+                self.spawn(async move { shared.load_history(channel, None, owner).await });
+            }
+            Request::Act(channel, id, action) => {
+                let record = {
+                    let state = shared.lock();
+                    let Some(m) = state
+                        .open
+                        .as_ref()
+                        .filter(|o| o.channel == channel)
+                        .and_then(|o| o.raw.get(&id))
+                        .filter(|m| m["deleted"] != true)
+                    else {
+                        return;
+                    };
+                    match action {
+                        Action::Delete if m["author"]["id"] == shared.me => {
+                            json!({"op":"text.delete","messageId":id})
+                        }
+                        Action::Delete => return,
+                        Action::Pin(on) => {
+                            json!({"op":if on{"message.pin"}else{"message.unpin"},"messageId":id})
+                        }
+                        Action::Reaction { emoji, add } => {
+                            json!({"op":if add{"reaction.add"}else{"reaction.remove"},"messageId":id,"emoji":emoji})
+                        }
+                    }
+                };
+                self.spawn(async move {
+                    let error = match shared.ask(record).await {
+                        Ok(r) if r["ok"] == true => None,
+                        Ok(r) => Some(
+                            r["message"]
+                                .as_str()
+                                .unwrap_or("Message action refused.")
+                                .to_owned(),
+                        ),
+                        Err(Fail(text)) => Some(text),
+                    };
+                    if let Some(open) = shared.lock().open.as_mut().filter(|o| o.channel == channel)
+                    {
+                        open.notice = error;
+                    }
+                    shared.publish();
+                });
+            }
+            Request::Save(channel, id, index, path) => {
+                let owner = {
+                    let mut state = shared.lock();
+                    let Some(open) = state
+                        .open
+                        .as_mut()
+                        .filter(|o| o.channel == channel && !o.saving)
+                    else {
+                        return;
+                    };
+                    open.saving = true;
+                    open.owner.clone()
+                };
+                shared.publish();
+                self.spawn(async move {
+                    let result = match shared.attachment(&channel, id, index) {
+                        Ok(file) => shared.media.download(file, path).await,
+                        Err(e) => Err(e),
+                    };
+                    if let Some(open) = shared
+                        .lock()
+                        .open
+                        .as_mut()
+                        .filter(|o| Arc::ptr_eq(&o.owner, &owner))
+                    {
+                        open.saving = false;
+                        open.notice = Some(match result {
+                            Ok(()) => "Attachment saved.".into(),
+                            Err(Fail(e)) => e,
+                        });
+                    }
+                    shared.publish();
+                });
+            }
+            Request::Send {
+                channel,
+                body,
+                mode,
+                paths,
+            } => {
+                let body = body.trim().to_owned();
+                if body.is_empty() && paths.is_empty() {
+                    return;
+                }
+                let owner = {
+                    let mut state = shared.lock();
+                    let Some(open) = state.open.as_mut().filter(|o| o.channel == channel) else {
+                        return;
+                    };
+                    if open.sending {
+                        return;
+                    }
+                    open.sending = true;
+                    open.notice = None;
+                    open.owner.clone()
+                };
+                shared.publish();
+                self.spawn(async move {
+                    let result = if body.chars().count() > MAX_BODY {
+                        fail("The message is too long.")
+                    } else {
+                        shared.send(&channel, &body, mode, paths).await
+                    };
+                    let mut state = shared.lock();
+                    if let Some(open) = state
+                        .open
+                        .as_mut()
+                        .filter(|o| Arc::ptr_eq(&o.owner, &owner))
+                    {
+                        open.write_ok = result.is_ok();
+                        open.sending = false;
+                        open.completed = open.completed.wrapping_add(1);
+                        open.notice = result.err().map(|Fail(text)| text);
+                    }
+                    drop(state);
+                    shared.publish();
+                });
+            }
+        }
+    }
+}
+
+impl Shared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn changed(&self) {
+        self.revision.send_modify(|n| *n += 1);
+    }
+
+    /// Send a request on its stream and wait for the answer.
+    async fn ask(&self, mut record: Value) -> Result<Value> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        record["id"] = json!(id);
+        let text = record["op"]
+            .as_str()
+            .is_some_and(|op| op.starts_with("text."));
+        let (tx, rx) = oneshot::channel();
+        (self.replies.lock().unwrap_or_else(|p| p.into_inner())).insert(id, tx);
+        let stream = if text { &self.text } else { &self.control };
+        let lost = || Fail("The connection was lost.".into());
+        if stream.try_send(record.to_string()).is_err() {
+            (self.replies.lock().unwrap_or_else(|p| p.into_inner())).remove(&id);
+            return Err(lost());
+        }
+        let reply = tokio::time::timeout(REPLY, rx).await;
+        (self.replies.lock().unwrap_or_else(|p| p.into_inner())).remove(&id);
+        reply.map_err(|_| lost())?.map_err(|_| lost())
+    }
+
+    /// A group step, whose reply nobody waits for: a refusal means the
+    /// generation is over and the server sends another roster.
+    fn tell(&self, mut record: Value) {
+        record["id"] = json!(self.next.fetch_add(1, Ordering::Relaxed));
+        let _ = self.text.try_send(record.to_string());
+    }
+
+    /// Wait until `ready` holds, a change at a time, for at most `limit`.
+    async fn until(&self, limit: Duration, ready: impl Fn(&State) -> bool) -> bool {
+        let mut revision = self.revision.subscribe();
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            revision.borrow_and_update();
+            if ready(&self.lock()) {
+                return true;
+            }
+            match tokio::time::timeout_at(deadline, revision.changed()).await {
+                Ok(Ok(())) => {}
+                _ => return ready(&self.lock()),
+            }
+        }
+    }
+
+    async fn threads(&self, channel: &str, action: Threads, archived: bool) -> Result<Vec<Thread>> {
+        if let Threads::Create(name, origin) = action {
+            if name.trim().is_empty()
+                || name.chars().count() > 100
+                || name.chars().any(char::is_control)
+            {
+                return fail("Choose a thread name of 1 to 100 characters.");
+            }
+            let response=self.ask(json!({"op":"thread.create","channelId":channel,"name":name,"messageId":origin})).await?;
+            if response["ok"] != true {
+                return fail("Could not create the thread.");
+            }
+        }
+        let response = self
+            .ask(json!({"op":"threads.list","channelId":channel,"archived":archived}))
+            .await?;
+        if response["ok"] == true
+            && let Ok(list) = Vec::<Thread>::deserialize(&response["threads"])
+            && list.iter().all(|t| t.valid(channel, archived))
+        {
+            return Ok(list);
+        }
+        fail("Could not load threads.")
+    }
+
+    fn publish(self: &Arc<Self>) {
+        // Do not let a slow history render replace a newer live snapshot.
+        let _publishing = self.publishing.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.lock();
+        let Some(open) = &state.open else {
+            let badges = state.activity.badges.clone();
+            drop(state);
+            self.view.send_replace(TextView {
+                badges,
+                ..Default::default()
+            });
+            return;
+        };
+        let channel = open.channel.clone();
+        let raw = open.raw.clone();
+        let pins = open.pins.clone();
+        let owner = open.owner.clone();
+        drop(state);
+        let mut refetch = false;
+        let mut messages = Vec::with_capacity(raw.len());
+        for message in raw.values() {
+            let (mut line, waiting) = self.render(&channel, message, false);
+            if let Some(id) = line.reply_to.filter(|_| message["deleted"] != true) {
+                let original = raw.get(&id).unwrap_or(&message["replyTo"]);
+                let (quoted, waiting) = self.render(&channel, original, true);
+                refetch |= waiting;
+                line.quote = Some(match quoted.content {
+                    Content::Text {
+                        body,
+                        verified: true,
+                        ..
+                    } => format!(
+                        "{} · {}",
+                        quoted.author,
+                        body.chars()
+                            .take(44)
+                            .collect::<String>()
+                            .replace(['\n', '\r'], " ")
+                    ),
+                    Content::Deleted => "Deleted message".into(),
+                    _ => "Original unavailable".into(),
+                });
+            }
+            refetch |= waiting;
+            messages.push(line);
+        }
+        let pins = pins.map(|items| {
+            Arc::new(
+                items
+                    .iter()
+                    .map(|m| {
+                        let (line, waiting) = self.render(&channel, m, false);
+                        refetch |= waiting;
+                        line
+                    })
+                    .collect(),
+            )
+        });
+        let mut state = self.lock();
+        let Some(open) = state
+            .open
+            .as_ref()
+            .filter(|o| Arc::ptr_eq(&o.owner, &owner))
+        else {
+            return;
+        };
+        let view = TextView {
+            badges: state.activity.badges.clone(),
+            channel: Some(channel.clone()),
+            messages: Arc::new(messages),
+            pins,
+            parent: open.parent.clone(),
+            thread: open.thread.clone(),
+            started_thread: open
+                .thread
+                .as_ref()
+                .is_some_and(|t| t.creator_id == Some(self.me)),
+            threads: open.threads.clone(),
+            archived: open.archived,
+            can_create: false,
+            can_attach: false,
+            saving: open.saving,
+            loading: open.loading,
+            has_before: open.before.is_some(),
+            last_read: state.reads.get(&channel).copied().unwrap_or_default(),
+            sending: open.sending,
+            completed: open.completed,
+            write_ok: open.write_ok,
+            can_manage: false,
+            can_react: false,
+            notice: open.notice.clone(),
+            operator_reads: state.history.is_some(),
+        };
+        let due = refetch && (state.fetched.get(&channel)).is_none_or(|at| at.elapsed() >= REFETCH);
+        if due {
+            state.fetched.insert(channel.clone(), Instant::now());
+        }
+        drop(state);
+        self.view.send_replace(view);
+        if due {
+            // Someone online may share the key: ask the server to ask them.
+            let shared = self.clone();
+            tokio::spawn(async move {
+                let _ = shared.sync(&channel, true).await;
+            });
+        }
+    }
+
+    /// One message as the person sees it, and whether its key is missing.
+    fn render(&self, channel: &str, message: &Value, quote: bool) -> (Message, bool) {
+        let id = message["id"].as_u64().unwrap_or(0);
+        let author_id = message["author"]["id"].as_u64().unwrap_or(0);
+        let mut line = Message {
+            id,
+            author: message["author"]["username"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned(),
+            author_id,
+            created_at: message["createdAt"].as_u64().unwrap_or(0),
+            edited: !message["editedAt"].is_null(),
+            mine: author_id == self.me,
+            reply_to: message["replyTo"]["id"].as_u64(),
+            quote: None,
+            filenames: Vec::new(),
+            pinned: !message["pinnedAt"].is_null(),
+            reactions: message["reactions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| {
+                    let ids = r["userIds"].as_array()?;
+                    Some((
+                        r["emoji"].as_str()?.to_owned(),
+                        ids.len(),
+                        ids.iter().any(|id| *id == self.me),
+                    ))
+                })
+                .collect(),
+            content: Content::Unreadable,
+        };
+        if message["deleted"] == true {
+            line.content = Content::Deleted;
+            return (line, false);
+        }
+        if message["sealed"].is_null() {
+            line.content = Content::Unencrypted(message["body"].as_str().unwrap_or("").to_owned());
+            return (line, false);
+        }
+        let Ok(sealed) = Sealed::deserialize(&message["sealed"]) else {
+            return (line, false);
+        };
+        let mut state = self.lock();
+        let slot = (channel.to_owned(), sealed.epoch);
+        let Some(secret) = state.secrets.get(&slot) else {
+            let since = *state.wanted.entry(slot).or_insert_with(Instant::now);
+            if since.elapsed() < UNSHARED {
+                line.content = Content::Waiting;
+            }
+            return (line, true);
+        };
+        let key = e2ee::derive_key(secret, "text", channel, sealed.epoch);
+        let live = (state.open.as_ref()).and_then(|o| o.live.get(&id).copied());
+        let sender = (state.trust.pinned.get(&sealed.device)).filter(|b| b.user_id == author_id);
+        let current = (state.trust.devices.get(&sealed.device))
+            .is_some_and(|b| sender.is_some_and(|s| s.ed25519 == b.ed25519));
+        let Ok(opened) = e2ee::open(&key, channel, author_id, &sealed, sender) else {
+            return (line, false);
+        };
+        // A live record must match the archive, from a device trusted now.
+        if live.is_some_and(|digest| digest != opened.digest)
+            || (live.is_some() && !current)
+            || (!opened.signed && (live.is_some() || sender.is_some()))
+        {
+            return (line, false);
+        }
+        if !quote
+            && (opened
+                .mentions
+                .as_ref()
+                .is_some_and(|m| !m.agrees(&message["mentions"]))
+                || (opened.mentions.is_none() && !message["mentions"].is_null()))
+        {
+            return (line, false);
+        }
+        // The same text shown again under another message is a replay.
+        let first = if quote {
+            state.uids.get(&opened.uid).copied().unwrap_or(id)
+        } else {
+            *state.uids.entry(opened.uid.clone()).or_insert(id)
+        };
+        if first != id {
+            return (line, false);
+        }
+        if opened.signed
+            && opened.attachments > 0
+            && !quote
+            && let Ok(files) = files::verified(&opened, message)
+        {
+            line.filenames = files.iter().map(files::suggestion).collect();
+        }
+        line.content = Content::Text {
+            body: opened.body,
+            verified: opened.signed,
+            attachments: opened.attachments,
+        };
+        (line, false)
+    }
+}
+
+/// Run a device-key operation off the async workers: the protected key
+/// may wait on the OS credential store.
+async fn blocking<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(job)
+        .await
+        .map_err(|_| Fail("The device key is unavailable.".into()))
+}
+
+impl Shared {
+    async fn load_history(self: &Arc<Self>, channel: String, before: Option<u64>, owner: Arc<()>) {
+        let mut query = json!({"op":"text.history","channelId":channel,"limit":50});
+        if let Some(cursor) = before {
+            query["before"] = json!(cursor);
+        } else {
+            let _ = self.sync(&channel, false).await;
+        }
+        let reply = self.ask(query).await;
+        {
+            let mut state = self.lock();
+            let Some(open) = state
+                .open
+                .as_mut()
+                .filter(|o| Arc::ptr_eq(&owner, &o.owner))
+            else {
+                return;
+            };
+            open.loading = false;
+            match reply {
+                Ok(reply) if reply["ok"] == true => match page(&reply, &channel, before) {
+                    Ok((messages, cursor)) => {
+                        open.before = cursor;
+                        for (id, m) in messages {
+                            open.raw.entry(id).or_insert_with(|| m.clone());
+                        }
+                    }
+                    Err(Fail(text)) => open.notice = Some(text),
+                },
+                Ok(reply) => {
+                    open.notice = Some(
+                        reply["message"]
+                            .as_str()
+                            .unwrap_or("The channel's history could not be loaded.")
+                            .to_owned(),
+                    )
+                }
+                Err(Fail(text)) => open.notice = Some(text),
+            }
+        }
+        self.publish();
+    }
+
+    /// Ask the server for the channel's text epochs this device holds a
+    /// wrap for. The server asks others to share the ones it lacks.
+    async fn sync(self: &Arc<Self>, channel: &str, force: bool) -> Result<()> {
+        {
+            let mut state = self.lock();
+            if !state.synced.insert(channel.to_owned()) && !force {
+                return Ok(());
+            }
+            state.fetched.insert(channel.to_owned(), Instant::now());
+        }
+        let reply = self
+            .ask(json!({"op":"e2ee.keys","channelId":channel}))
+            .await;
+        let reply = match reply {
+            Ok(reply) if reply["ok"] == true => reply,
+            _ => {
+                self.lock().synced.remove(channel);
+                return fail("The channel's keys could not be fetched.");
+            }
+        };
+        self.lock()
+            .note(channel, reply["latest"].as_u64().unwrap_or(0), None);
+        for commit in reply["epochs"].as_array().into_iter().flatten() {
+            let _ = self.accept(commit.clone()).await;
+        }
+        Ok(())
+    }
+
+    /// A text commit or share for this device: checked against the pinned
+    /// sender (or the history device), opened and kept.
+    async fn accept(self: &Arc<Self>, commit: Value) -> Result<()> {
+        let commit = Commit::deserialize(&commit).map_err(|_| Fail("invalid commit".into()))?;
+        let signer = self.lock().signer(&commit.sender);
+        if !signer.is_some_and(|s| commit.verify(&s)) {
+            return fail("A key from an unknown device was ignored.");
+        }
+        let channel = commit.channel_id.clone();
+        {
+            let mut state = self.lock();
+            state.note(&channel, commit.epoch, Some(commit.created_at));
+            if state.held(&channel, commit.epoch) {
+                return Ok(());
+            }
+        }
+        let keys = self.keys.clone();
+        let epoch = commit.epoch;
+        let secret = blocking(move || commit.open(&*keys)).await??;
+        self.hold(&channel, epoch, secret).await;
+        Ok(())
+    }
+
+    /// Keep a secret: in memory, then in the protected profile.
+    async fn hold(self: &Arc<Self>, channel: &str, epoch: u64, secret: Secret) {
+        let saved = Zeroizing::new(B64.encode(*secret));
+        {
+            let mut state = self.lock();
+            state.secrets.insert((channel.to_owned(), epoch), secret);
+            state.note(channel, epoch, None);
+            state.wanted.remove(&(channel.to_owned(), epoch));
+            self.retry_incoming(&mut state, channel, epoch);
+        }
+        self.changed();
+        self.publish();
+        if let Some(profile) = self.profile.clone() {
+            let slot = format!("{}\0text\0{channel}\0{epoch:012}", self.slot);
+            let _ = blocking(move || profile.save_epochs(vec![(slot, saved)])).await;
+        }
+    }
+
+    /// Everyone's devices who may read the channel, and the history device.
+    fn recipients(&self, channel: &str, strict: bool) -> Vec<Bundle> {
+        let state = self.lock();
+        let mut list: Vec<Bundle> = (state.trust.devices.values())
+            .filter(|b| b.user_id == self.me || state.access.may_read(channel, b.user_id, strict))
+            .cloned()
+            .collect();
+        list.extend(state.history.clone());
+        list
+    }
+
+    /// Start epoch `epoch` for `recipients`. If another device made it
+    /// first, its commit is waited for instead.
+    async fn new_epoch(
+        self: &Arc<Self>,
+        channel: &str,
+        epoch: u64,
+        recipients: Vec<Bundle>,
+        fallback: bool,
+    ) -> Result<()> {
+        if !self.lock().creating.insert(channel.to_owned()) {
+            self.until(REPLY, |s| !s.creating.contains(channel)).await;
+            return Ok(());
+        }
+        let result = self.create(channel, epoch, recipients, fallback).await;
+        self.lock().creating.remove(channel);
+        self.changed();
+        result
+    }
+
+    async fn create(
+        self: &Arc<Self>,
+        channel: &str,
+        epoch: u64,
+        mut recipients: Vec<Bundle>,
+        fallback: bool,
+    ) -> Result<()> {
+        let secret: Secret = Zeroizing::new(e2ee::random::<32>()?);
+        let mut strict = !fallback;
+        let reply = loop {
+            let (keys, owned, at) = (self.keys.clone(), channel.to_owned(), now_ms());
+            let copy = secret.clone();
+            let commit = blocking(move || {
+                let refs: Vec<&Bundle> = recipients.iter().collect();
+                Commit::create(&*keys, &owned, epoch, &copy, &refs, at)
+            })
+            .await??;
+            let reply = self
+                .ask(json!({"op":"e2ee.commit","commit":commit}))
+                .await?;
+            // A guess about who may read was wrong: only those known.
+            if reply["error"] == "invalid" && !strict {
+                strict = true;
+                recipients = self.recipients(channel, true);
+                continue;
+            }
+            break (reply, at);
+        };
+        let (reply, at) = reply;
+        if reply["ok"] != true {
+            if reply["error"] == "stale" {
+                return self.sync(channel, true).await;
+            }
+            return fail("The channel's new key was refused.");
+        }
+        if reply["created"] == true {
+            self.lock().note(channel, epoch, Some(at));
+            self.hold(channel, epoch, secret).await;
+        } else {
+            self.lock().note(channel, epoch, None);
+            if !self
+                .until(Duration::from_secs(3), |s| s.held(channel, epoch))
+                .await
+            {
+                self.sync(channel, true).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The text epoch to seal with now, making the first or a newer one when needed.
+    async fn sending_epoch(self: &Arc<Self>, channel: &str) -> Result<u64> {
+        let _ = self.sync(channel, false).await;
+        for attempt in 0..3 {
+            let (latest, held, born) = {
+                let state = self.lock();
+                let latest = state.latest.get(channel).copied().unwrap_or(0);
+                let born = state.born.get(&(channel.to_owned(), latest)).copied();
+                (latest, state.held(channel, latest), born)
+            };
+            if latest == 0 {
+                let recipients = self.recipients(channel, false);
+                self.new_epoch(channel, 1, recipients, true).await?;
+                continue;
+            }
+            if held {
+                if born.is_some_and(|at| now_ms().saturating_sub(at) > ROTATE_MS) && attempt == 0 {
+                    // A day-old epoch: the sender starts the next one.
+                    let recipients = self.recipients(channel, false);
+                    let _ = self.new_epoch(channel, latest + 1, recipients, true).await;
+                    if self.lock().held(channel, latest + 1) {
+                        return Ok(latest + 1);
+                    }
+                }
+                return Ok(latest);
+            }
+            // Someone online may share the newest key; if nobody does, start one.
+            let _ = self.sync(channel, true).await;
+            if self.until(SHARE_WAIT, |s| s.held(channel, latest)).await {
+                return Ok(latest);
+            }
+            let recipients = self.recipients(channel, false);
+            self.new_epoch(channel, latest + 1, recipients, true)
+                .await?;
+        }
+        fail("This channel's keys haven't reached you yet. Try again in a moment.")
+    }
+
+    /// `e2ee.need`: share the epochs held here with a device that lacks them.
+    async fn need(self: &Arc<Self>, event: &Value) {
+        let (Some(channel), Some(device)) = (event["channelId"].as_str(), event["device"].as_str())
+        else {
+            return;
+        };
+        let Some(recipient) = self.lock().signer(device) else {
+            return;
+        };
+        for epoch in event["epochs"].as_array().into_iter().flatten() {
+            let Some(epoch) = epoch.as_u64() else {
+                continue;
+            };
+            let Some(secret) = self
+                .lock()
+                .secrets
+                .get(&(channel.to_owned(), epoch))
+                .cloned()
+            else {
+                continue;
+            };
+            let (keys, owned, bundle) = (self.keys.clone(), channel.to_owned(), recipient.clone());
+            let Ok(Ok(commit)) = blocking(move || {
+                Commit::create(&*keys, &owned, epoch, &secret, &[&bundle], now_ms())
+            })
+            .await
+            else {
+                continue;
+            };
+            let mut commit = json!(commit);
+            commit["share"] = json!(true);
+            let _ = self.ask(json!({"op":"e2ee.commit","commit":commit})).await;
+        }
+    }
+
+    /// `e2ee.rekey`: the server asks this device to start a text epoch.
+    async fn rekey(self: &Arc<Self>, event: &Value) {
+        let (Some(channel), Some(epoch)) = (event["channelId"].as_str(), event["epoch"].as_u64())
+        else {
+            return;
+        };
+        if event["scope"] != "text" {
+            return;
+        }
+        let recipients: Vec<Bundle> = {
+            let state = self.lock();
+            (event["devices"].as_array().into_iter().flatten())
+                .filter_map(|d| state.signer(d.as_str()?))
+                .collect()
+        };
+        if !recipients.is_empty() {
+            let _ = self.new_epoch(channel, epoch, recipients, false).await;
+        }
+    }
+
+    /// The channel's confirmed live group, asking the server for it.
+    async fn live_group(self: &Arc<Self>, channel: &str) -> Result<String> {
+        let reply = self
+            .ask(json!({"op":"text.prepare","channelId":channel}))
+            .await?;
+        let Some(generation) = reply["generation"].as_str().filter(|_| reply["ok"] == true) else {
+            return fail(
+                reply["message"]
+                    .as_str()
+                    .unwrap_or("Encrypted text is unavailable in this channel."),
+            );
+        };
+        let wanted = (channel.to_owned(), generation.to_owned());
+        let settled = self
+            .until(Duration::from_secs(55), |s| {
+                s.ready.get(channel) == Some(&wanted.1) || s.failed.contains(&wanted)
+            })
+            .await;
+        let state = self.lock();
+        if state.failed.contains(&wanted) {
+            return fail(
+                "Encryption could not be confirmed. Check device security codes and retry.",
+            );
+        }
+        if !settled || state.ready.get(channel) != Some(&wanted.1) {
+            return fail("The channel's devices haven't confirmed encryption yet.");
+        }
+        let roster = state.rosters.get(channel).cloned().unwrap_or_default();
+        if state.trust.approves(&roster) != Verdict::Approved {
+            return fail("Verify the changed device keys before sending.");
+        }
+        Ok(wanted.1)
+    }
+
+    fn attachment(&self, channel: &str, id: u64, index: usize) -> Result<files::File> {
+        let state = self.lock();
+        let m = state
+            .open
+            .as_ref()
+            .filter(|o| o.channel == channel)
+            .and_then(|o| o.raw.get(&id))
+            .ok_or_else(|| Fail("The message is unavailable.".into()))?;
+        let opened = Self::verified(&state, channel, id, m)?;
+        files::verified(&opened, m)?
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Fail("Attachment unavailable.".into()))
+    }
+
+    fn original(&self, channel: &str, mode: Write) -> Result<Option<e2ee::Opened>> {
+        let id = match mode {
+            Write::New => return Ok(None),
+            Write::Reply(id) | Write::Edit(id) => id,
+        };
+        let state = self.lock();
+        let m = state
+            .open
+            .as_ref()
+            .filter(|o| o.channel == channel)
+            .and_then(|o| o.raw.get(&id))
+            .filter(|m| m["deleted"] != true)
+            .ok_or_else(|| Fail("The original message is unavailable.".into()))?;
+        if matches!(mode, Write::Reply(_)) {
+            return Ok(None);
+        }
+        if m["author"]["id"] != self.me {
+            return fail("You can only edit your own messages.");
+        }
+        Self::verified(&state, channel, id, m).map(Some)
+    }
+
+    fn verified(state: &State, channel: &str, id: u64, m: &Value) -> Result<e2ee::Opened> {
+        let author = m["author"]["id"]
+            .as_u64()
+            .filter(|_| m["deleted"] != true)
+            .ok_or_else(|| Fail("Cannot verify this message.".into()))?;
+        let sealed = Sealed::deserialize(&m["sealed"])
+            .map_err(|_| Fail("Cannot verify this message.".into()))?;
+        let secret = state
+            .secrets
+            .get(&(channel.to_owned(), sealed.epoch))
+            .ok_or_else(|| Fail("Missing the original encryption key.".into()))?;
+        let key = e2ee::derive_key(secret, "text", channel, sealed.epoch);
+        let original = e2ee::open(
+            &key,
+            channel,
+            author,
+            &sealed,
+            state
+                .trust
+                .pinned
+                .get(&sealed.device)
+                .filter(|b| b.user_id == author),
+        )?;
+        if !original.signed
+            || state.uids.get(&original.uid) != Some(&id)
+            || state
+                .open
+                .as_ref()
+                .and_then(|o| o.live.get(&id))
+                .is_some_and(|d| *d != original.digest)
+        {
+            return fail("Cannot verify this message.");
+        }
+        Ok(original)
+    }
+
+    async fn send(
+        self: &Arc<Self>,
+        channel: &str,
+        body: &str,
+        mode: Write,
+        paths: Vec<PathBuf>,
+    ) -> Result<()> {
+        let original = self.original(channel, mode)?;
+        if original.is_some() && !paths.is_empty() {
+            return fail("Cannot add attachments to an edit.");
+        }
+        let files = self.media.upload(channel, paths).await?;
+        let ids: Vec<_> = files.iter().map(|f| f.id.clone()).collect();
+        let descriptors = Zeroizing::new(
+            serde_json::to_string(&files).map_err(|_| Fail("Invalid attachments.".into()))?,
+        );
+        let epoch = self.sending_epoch(channel).await?;
+        let generation = self.live_group(channel).await?;
+        let key = {
+            let state = self.lock();
+            let secret = (state.secrets.get(&(channel.to_owned(), epoch)))
+                .ok_or_else(|| Fail("The channel is missing its encryption keys.".into()))?;
+            e2ee::derive_key(secret, "text", channel, epoch)
+        };
+        let (keys, owned, text, me) = (
+            self.keys.clone(),
+            channel.to_owned(),
+            body.to_owned(),
+            self.me,
+        );
+        let draft = blocking(move || match original {
+            Some(old) => e2ee::write_draft(
+                &*keys,
+                &owned,
+                epoch,
+                me,
+                &text,
+                now_ms(),
+                e2ee::Source::Edit(&old),
+            ),
+            None if !files.is_empty() => e2ee::write_draft(
+                &*keys,
+                &owned,
+                epoch,
+                me,
+                &text,
+                now_ms(),
+                e2ee::Source::Fresh(&descriptors),
+            ),
+            None => e2ee::draft(&*keys, &owned, epoch, me, &text, now_ms()),
+        })
+        .await??;
+        let digest = e2ee::sha384(&draft.plaintext);
+        let payload = Zeroizing::new(B64.encode(&*draft.plaintext));
+        let sealed = (self.groups.lock().unwrap_or_else(|p| p.into_inner())).handle(json!({
+            "op":"seal","channelId":channel,"generation":generation,"epoch":epoch,"body":*payload}));
+        let Some(mls) = sealed
+            .ok()
+            .and_then(|v| v["mls"].as_str().map(String::from))
+        else {
+            return fail("The channel's encryption changed. Send again.");
+        };
+        {
+            let mut state = self.lock();
+            if state.ready.get(channel) != Some(&generation) {
+                return fail("The channel's encryption changed. Send again.");
+            }
+            if state.sent.len() >= 64 {
+                let oldest = state.sent.keys().next().cloned();
+                oldest.map(|k| state.sent.remove(&k));
+            }
+            state.sent.insert(
+                mls.clone(),
+                (channel.to_owned(), generation.clone(), epoch, digest),
+            );
+        }
+        let sealed = e2ee::seal(
+            &key,
+            channel,
+            epoch,
+            self.me,
+            &self.keys.device,
+            Some((generation, mls)),
+            &draft.plaintext,
+        )?;
+        let mut request = json!({"op":"text.send","channelId":channel,"sealed":sealed});
+        match mode {
+            Write::New => {}
+            Write::Reply(id) => request["replyTo"] = json!(id),
+            Write::Edit(id) => {
+                request["op"] = json!("text.edit");
+                request["messageId"] = json!(id);
+                request.as_object_mut().unwrap().remove("channelId");
+            }
+        }
+        if !ids.is_empty() {
+            request["attachmentIds"] = json!(ids);
+        }
+        if let Some(tags) = draft.mentions {
+            request["mentions"] = json!(tags);
+        }
+        let reply = self.ask(request).await?;
+        if reply["ok"] != true {
+            return fail(
+                reply["message"]
+                    .as_str()
+                    .unwrap_or("The message was refused."),
+            );
+        }
+        Ok(())
+    }
+
+    /// Group negotiation and live messages, one at a time in arrival order.
+    async fn ordered(self: &Arc<Self>, event: Value) {
+        let name = event["event"].as_str().unwrap_or("");
+        if matches!(name, "message" | "message.updated") {
+            self.live(&event).await;
+            return;
+        }
+        let (Some(channel), Some(generation)) =
+            (event["channelId"].as_str(), event["generation"].as_str())
+        else {
+            return;
+        };
+        let context = json!({"channelId":channel,"generation":generation});
+        let current =
+            || self.lock().generations.get(channel).map(String::as_str) == Some(generation);
+        match name {
+            "text.roster" => {
+                {
+                    let mut state = self.lock();
+                    state.ready.remove(channel);
+                    state.rosters.remove(channel);
+                    state
+                        .generations
+                        .insert(channel.to_owned(), generation.to_owned());
+                }
+                // A roster can overtake the device list: wait for missing pins,
+                // never accept a changed key. Unanswered, the server retries.
+                let roster = event["roster"].clone();
+                let approved = self
+                    .until(PINS, |s| s.trust.approves(&roster) != Verdict::Waiting)
+                    .await
+                    && self.lock().trust.approves(&roster) == Verdict::Approved;
+                if !approved || !current() {
+                    return;
+                }
+                self.lock()
+                    .rosters
+                    .insert(channel.to_owned(), roster.clone());
+                let command = json!({"op":"roster","channelId":channel,"generation":generation,
+                    "server":self.server,"roster":roster,"device":self.keys.device,
+                    "credential":*self.keys.credential});
+                let groups = self.groups.clone();
+                let Ok(Ok(reply)) = blocking(move || {
+                    (groups.lock().unwrap_or_else(|p| p.into_inner()))
+                        .handle(command)
+                        .map_err(|_| ())
+                })
+                .await
+                else {
+                    return;
+                };
+                let mut package = json!({"op":"text.package","package":reply["package"]});
+                merge(&mut package, &context);
+                self.tell(package);
+                if !reply["confirmation"].is_null() {
+                    let mut confirm =
+                        json!({"op":"text.confirm","confirmation":reply["confirmation"]});
+                    merge(&mut confirm, &context);
+                    self.tell(confirm);
+                }
+            }
+            "text.packages" | "text.welcome" => {
+                if !current() {
+                    return;
+                }
+                let mut command = json!({"op":&name[5..],"packages":event["packages"],
+                    "welcome":event["welcome"]});
+                merge(&mut command, &context);
+                let groups = self.groups.clone();
+                let Ok(Ok(reply)) = blocking(move || {
+                    (groups.lock().unwrap_or_else(|p| p.into_inner()))
+                        .handle(command)
+                        .map_err(|_| ())
+                })
+                .await
+                else {
+                    return;
+                };
+                // As leader, a reader's key package failed: name that device.
+                if let Some(device) = reply["rejected"].as_str() {
+                    let mut reject = json!({"op":"text.reject","device":device});
+                    merge(&mut reject, &context);
+                    self.tell(reject);
+                    return;
+                }
+                if !reply["welcome"].is_null() {
+                    let mut welcome = json!({"op":"text.welcome","welcome":reply["welcome"]});
+                    merge(&mut welcome, &context);
+                    self.tell(welcome);
+                }
+                let mut confirm = json!({"op":"text.confirm","confirmation":reply["confirmation"]});
+                merge(&mut confirm, &context);
+                self.tell(confirm);
+            }
+            "text.ready" => {
+                let mut state = self.lock();
+                let trusted = (state.rosters.get(channel))
+                    .is_some_and(|r| state.trust.approves(r) == Verdict::Approved);
+                if state.generations.get(channel).map(String::as_str) == Some(generation) && trusted
+                {
+                    state
+                        .ready
+                        .insert(channel.to_owned(), generation.to_owned());
+                }
+                drop(state);
+                self.changed();
+            }
+            "text.failed" | "text.expired" => {
+                if !current() {
+                    return;
+                }
+                {
+                    let mut state = self.lock();
+                    state.sent.retain(|_, sent| sent.0 != channel);
+                    state.ready.remove(channel);
+                    state.generations.remove(channel);
+                    state.rosters.remove(channel);
+                    if name == "text.failed" {
+                        state
+                            .failed
+                            .insert((channel.to_owned(), generation.to_owned()));
+                    }
+                }
+                let mut expire = json!({"op":"expire"});
+                merge(&mut expire, &context);
+                let _ = (self.groups.lock().unwrap_or_else(|p| p.into_inner())).handle(expire);
+                self.changed();
+            }
+            _ => {}
+        }
+    }
+
+    /// A new or changed message. Its live record is opened in the group
+    /// and must match the archive it carries; anything else is unreadable.
+    async fn live(self: &Arc<Self>, event: &Value) {
+        let message = &event["message"];
+        let (Some(channel), Some(id)) = (message["channelId"].as_str(), message["id"].as_u64())
+        else {
+            return;
+        };
+        let fresh = event["event"] == "message" || event["edited"] == true;
+        let mut digest = None;
+        let mut forged = false;
+        if fresh
+            && message["deleted"] != true
+            && let Ok(sealed) = Sealed::deserialize(&message["sealed"])
+            && let (Some(generation), Some(mls)) = (&sealed.generation, &sealed.mls)
+        {
+            let mut state = self.lock();
+            if sealed.device == self.keys.device {
+                match state.sent.remove(mls) {
+                    Some((c, g, e, d)) if c == channel && &g == generation && e == sealed.epoch => {
+                        digest = Some(d)
+                    }
+                    _ => forged = true,
+                }
+            } else if state.ready.get(channel) == Some(generation) {
+                drop(state);
+                let opened =
+                    (self.groups.lock().unwrap_or_else(|p| p.into_inner())).handle(json!({
+                    "op":"open","channelId":channel,"generation":generation,
+                    "device":sealed.device,"epoch":sealed.epoch,"mls":mls}));
+                match opened
+                    .ok()
+                    .and_then(|v| e2ee::unb64(v["body"].as_str()?, None).ok())
+                {
+                    Some(plain) => digest = Some(e2ee::sha384(&Zeroizing::new(plain))),
+                    None => forged = true,
+                }
+            }
+            // Not in this generation's group (it formed before this device
+            // joined it): the archive alone authenticates the message.
+        }
+        let mut record = message.clone();
+        if forged {
+            // Keep it shown, as unreadable: never as its archive's text.
+            record["sealed"] = json!({"forged":true});
+        }
+        {
+            let mut state = self.lock();
+            if record["deleted"] == true {
+                state.activity.deleted(channel, id);
+            } else if !forged && event["event"] == "message" {
+                self.incoming(&mut state, channel, &record, digest);
+            }
+            let Some(open) = state.open.as_mut().filter(|o| o.channel == channel) else {
+                drop(state);
+                let _publishing = self.publishing.lock().unwrap_or_else(|e| e.into_inner());
+                let badges = self.lock().activity.badges.clone();
+                self.view.send_if_modified(|v| {
+                    if v.badges == badges {
+                        return false;
+                    }
+                    v.badges = badges;
+                    true
+                });
+                return;
+            };
+            match digest {
+                Some(d) => {
+                    open.live.insert(id, d);
+                }
+                None if fresh => {
+                    open.live.remove(&id);
+                }
+                None => {}
+            }
+            if let Some(pins) = &mut open.pins
+                && let Some(pin) = pins.iter_mut().find(|p| p["id"] == id)
+            {
+                *pin = record.clone();
+                pins.retain(|m| m["deleted"] != true && !m["pinnedAt"].is_null());
+            }
+            open.raw.insert(id, record);
+        }
+        self.publish();
+    }
+}
+
+/// Only a validated history page advances the cursor. An update for an
+/// older, unloaded message must not skip the intervening history.
+type Page<'a> = (Vec<(u64, &'a Value)>, Option<u64>);
+fn page<'a>(reply: &'a Value, channel: &str, before: Option<u64>) -> Result<Page<'a>> {
+    let invalid = || Fail("The server returned an invalid history page.".into());
+    let messages = reply["messages"]
+        .as_array()
+        .filter(|a| a.len() <= 50)
+        .ok_or_else(invalid)?;
+    let mut last = 0;
+    let mut items = Vec::new();
+    for message in messages {
+        let id = message["id"].as_u64().ok_or_else(invalid)?;
+        if id <= last || before.is_some_and(|n| id >= n) || message["channelId"] != channel {
+            return Err(invalid());
+        }
+        items.push((id, message));
+        last = id;
+    }
+    let cursor = if reply["hasBefore"] == true {
+        Some(items.first().ok_or_else(invalid)?.0)
+    } else {
+        None
+    };
+    Ok((items, cursor))
+}
+
+fn merge(into: &mut Value, from: &Value) {
+    if let (Some(into), Some(from)) = (into.as_object_mut(), from.as_object()) {
+        for (k, v) in from {
+            into.insert(k.clone(), v.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_checks_order_scope_and_cursor() {
+        let mut response = json!({"hasBefore":true,"messages":[{"id":8,"channelId":"x"},{"id":12,"channelId":"x"}]});
+        assert_eq!(page(&response, "x", Some(13)).unwrap().1, Some(8));
+        assert!(page(&response, "x", Some(12)).is_err());
+        assert!(page(&response, "y", None).is_err());
+        response["messages"][1]["id"] = json!(8);
+        assert!(page(&response, "x", None).is_err());
+    }
+
+    #[test]
+    fn who_may_read_follows_roles_and_overrides() {
+        let mut access = Access::default();
+        // Nothing known yet: a guess includes everyone, certainty nobody.
+        assert!(access.may_read("ch", 5, false) && !access.may_read("ch", 5, true));
+        access.roles(&json!([
+            {"id":"everyone","permissions":["channel.view","text.send"]},
+            {"id":"staff","permissions":[]},
+            {"id":"admin","permissions":["*"]}]));
+        access.members(
+            &json!([{"id":1,"roles":["staff"]},{"id":2,"roles":[]},{"id":3,"roles":["admin"]}]),
+        );
+        access.overrides(
+            &json!([
+                {"channelId":"staff","target":"everyone","allow":[],"deny":["channel.view"]},
+                {"channelId":"staff","target":"staff","allow":["channel.view"],"deny":[]}]),
+            None,
+        );
+        assert!(access.may_read("open", 2, true));
+        assert!(access.may_read("staff", 1, true));
+        assert!(!access.may_read("staff", 2, true));
+        access.parents.insert("child".into(), "staff".into());
+        assert!(!access.may_read("child", 2, true));
+        assert!(access.may_read("child", 3, true));
+        assert!(access.may_read("staff", 3, true));
+        // Someone offline: their roles are unknown.
+        assert!(!access.may_read("staff", 9, false) && !access.may_read("open", 9, true));
+        assert!(access.may_read("open", 9, false));
+        access.overrides(&json!([]), Some("staff"));
+        assert!(access.may_read("staff", 2, true));
+    }
+
+    #[test]
+    #[ignore = "requires disposable OS keyring"]
+    fn epoch_secrets_are_kept_protected_beside_the_imported_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let imported = B64.encode([3u8; 32]);
+        let slot = "127.0.0.1:9\u{0}5\u{0}text\u{0}ch_a\u{0}000000000001";
+        let mut source = serde_json::to_vec(&json!({"schema":1,"source":"1.0.0","preferences":{},
+            "records":[{"store":"epochs","slot":slot,"data":B64.encode(json!(imported).to_string())},
+                {"store":"epochs","slot":"127.0.0.1:9\u{0}6\u{0}text\u{0}ch_a\u{0}000000000001",
+                 "data":B64.encode(json!(B64.encode([4u8; 32])).to_string())}],"packs":[]}))
+        .unwrap();
+        let sealed = invid_engine::handoff::seal(&mut source).unwrap();
+        std::fs::write(dir.path().join(invid_engine::handoff::FILE), &*sealed).unwrap();
+        let profile = NativeProfile::open(dir.path()).unwrap();
+        let fresh = B64.encode([7u8; 32]);
+        let saved = "127.0.0.1:9\u{0}5\u{0}text\u{0}ch\u{0}b\u{0}000000000012";
+        profile
+            .save_epochs(vec![(saved.into(), Zeroizing::new(fresh.clone()))])
+            .unwrap();
+        let file = std::fs::read(dir.path().join("native-epochs-v1.sealed")).unwrap();
+        assert!(!file.windows(fresh.len()).any(|w| w == fresh.as_bytes()));
+        drop(profile);
+        let profile = NativeProfile::open(dir.path()).unwrap();
+        let held = load(&profile, "127.0.0.1:9", 5).unwrap();
+        assert_eq!(held.len(), 2);
+        assert_eq!(*held[&("ch_a".to_owned(), 1)], [3; 32]);
+        // A channel ID is everything before the last separator.
+        assert_eq!(*held[&("ch\0b".to_owned(), 12)], [7; 32]);
+    }
+}

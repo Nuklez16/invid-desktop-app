@@ -10,7 +10,7 @@ import { onLinux } from "../../app/platform";
 import type { Confirm } from "../../components/confirm";
 import { toast, toastError } from "../../components/toast";
 import { Icon, IconButton, Range, Switch } from "../../components/ui";
-import { loadVoicePrefs, saveVoicePrefs, type Hotkey, type TransmitMode, type VoicePrefs } from "../../services/voice/bookmarks";
+import { bookmarkSync, loadVoicePrefs, saveVoicePrefs, setBookmarkSync, type Hotkey, type TransmitMode, type VoicePrefs } from "../../services/voice/bookmarks";
 import { serverLabel, type VoiceClient, type VoiceState } from "../../services/voice/client";
 import { resetConfirmText } from "../../services/voice/deviceReset";
 import { Hotkeys as TestKeys, HOTKEY_ACTIONS, isBareKey, keysLabel, keysOf } from "../../services/voice/hotkeys";
@@ -488,10 +488,24 @@ export function Hotkeys({
 
 const AWAY_AFTER = [0, 5, 10, 15, 30, 60];
 
+/** Whether this account's saved servers are kept on Invid.au for its other devices. */
+function SyncServers() {
+  const [on, setOn] = useState(() => bookmarkSync() === true);
+  return (
+    <Switch
+      checked={on}
+      label="Sync saved servers with my Invid account"
+      hint="Stores their names and addresses on Invid.au so your other devices show them. Passwords and trusted certificates stay on this computer."
+      onChange={(next) => { setBookmarkSync(next); setOn(next); }}
+    />
+  );
+}
+
 export function Away({ prefs, change }: VoicePrefsProps) {
   return (
     <fieldset class="vsettings__group">
       <legend>Away</legend>
+      <SyncServers />
       <Switch
         checked={prefs.rememberMute}
         label="Remember mute and deafen"

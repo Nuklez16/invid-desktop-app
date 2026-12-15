@@ -17,7 +17,8 @@ import { NativeText } from "./nativeText";
 import { showWindow } from "../../app/native";
 import type { Session } from "../api/auth";
 import { Away, Typing } from "./away";
-import { findBookmark, loadBookmarks, saveBookmark, type Bookmark } from "./bookmarks";
+import { reconcile, type PublicBookmark } from "./sync";
+import { bookmarkAccount, bookmarkSync, findBookmark, loadBookmarks, replaceBookmarks, saveBookmark, type Bookmark } from "./bookmarks";
 import { loadResume, saveResume, startupTarget } from "./resume";
 import { resetDeviceKeys } from "./deviceReset";
 import { recordDiagnostic } from "../diagnostics";
@@ -161,7 +162,52 @@ export class VoiceClient {
   /** Called with a short notice the shell shows as a toast. */
   onNotice: (title: string, message: string) => void = () => undefined;
 
+  private bookmarkTimer?: number;
+  private syncing = false;
+  /** The conflict last told to the person, so each is said once. */
+  private syncNotice = "";
+  private readonly syncChanged = () => void this.syncSaved();
+
+  /**
+   * Brings this account's saved servers in line with its other devices, once
+   * the person has turned that on. Only names and addresses are sent: trust,
+   * passwords and "connect on startup" stay here. A server changed on two
+   * devices is left alone and said, never overwritten.
+   */
+  private async syncSaved(): Promise<void> {
+    if (this.syncing || !navigator.onLine || bookmarkSync() !== true) return;
+    this.syncing = true;
+    try {
+      const id = this.session.user.id;
+      const key = `invid.voice.synced.${id}`;
+      const before = loadBookmarks();
+      const identified = before.filter((bookmark): bookmark is Bookmark & PublicBookmark => !!bookmark.serverId);
+      const synced = await reconcile(identified, JSON.parse(localStorage.getItem(key) || "[]") as PublicBookmark[],
+        (path, body, method) => this.session.request(path, { body, method }));
+      // Disposed, or the list changed while the site was asked: the next round settles it.
+      if (this.bookmarkTimer === undefined || JSON.stringify(before) !== JSON.stringify(loadBookmarks())) return;
+      // A server from another device arrives without trust: its certificate is asked about on the first connect.
+      const next = [...synced.map(({ revision: _, ...bookmark }) => bookmark), ...before.filter((bookmark) => !bookmark.serverId)];
+      if (JSON.stringify(before) !== JSON.stringify(next)) replaceBookmarks(id, next);
+      localStorage.setItem(key, JSON.stringify(synced.map(({ serverId, name, host, port, revision }) => ({ serverId, name, host, port, revision }))));
+      this.syncNotice = "";
+    } catch (failure) {
+      // Older sites and dropped connections keep the local list; a conflict is the person's to settle.
+      const message = failure instanceof Error ? failure.message : "";
+      if (message.startsWith("Bookmark conflict") && message !== this.syncNotice) {
+        this.syncNotice = message;
+        this.onNotice("Saved servers not synced", "A saved server was changed on this computer and on another device. Remove it on one of them, then add it again.");
+      }
+    } finally {
+      this.syncing = false;
+    }
+  }
+
   constructor(private readonly session: Session) {
+    bookmarkAccount(session.user.id);
+    this.bookmarkTimer = window.setInterval(this.syncChanged, 60000);
+    window.addEventListener("invid-bookmark-sync", this.syncChanged);
+    void this.syncSaved();
     const store = this.store;
     const request = <T extends Frame = Frame>(op: string, data: Frame = {}) => this.connection.request<T>(op, data);
     this.connection = new ServerConnection({
@@ -617,6 +663,9 @@ export class VoiceClient {
 
   /** Lets go of everything this client holds, for when the session it belongs to ends. */
   dispose(): Promise<void> {
+    clearInterval(this.bookmarkTimer);
+    this.bookmarkTimer = undefined;
+    window.removeEventListener("invid-bookmark-sync", this.syncChanged);
     window.removeEventListener("offline", this.wentOffline);
     window.removeEventListener("online", this.cameOnline);
     return this.suspend();

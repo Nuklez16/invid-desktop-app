@@ -1,6 +1,6 @@
 //! Audio endpoints: WASAPI on Windows (wasapi.rs), PulseAudio on Linux
 //! (pulse.rs), which PipeWire also serves. Each stream runs on its own thread.
-//! Queues carry 5 ms of mono capture or interleaved stereo PCM at a time with the current authorisation era.
+//! Queues carry 5 ms of interleaved stereo PCM with the current authorisation era.
 use crossbeam_queue::ArrayQueue;
 use std::{
     sync::{
@@ -76,6 +76,15 @@ impl Stream {
         capture: bool,
         failed: impl FnOnce(String) + Send + 'static,
     ) -> std::io::Result<Self> {
+        Self::start_with_stereo(id, capture, false, failed)
+    }
+    /// Prefer two capture channels. Mono endpoints provide the same signal on both channels.
+    pub fn start_with_stereo(
+        id: String,
+        capture: bool,
+        stereo: bool,
+        failed: impl FnOnce(String) + Send + 'static,
+    ) -> std::io::Result<Self> {
         let audio = Arc::new(Audio::default());
         let worker = audio.clone();
         let handle = thread::Builder::new()
@@ -88,7 +97,7 @@ impl Stream {
                 .into(),
             )
             .spawn(move || {
-                if let Err(error) = run(&id, capture, &worker) {
+                if let Err(error) = run(&id, capture, stereo, &worker) {
                     worker.stop.store(true, Ordering::Release);
                     worker.era.fetch_and(!1, Ordering::AcqRel);
                     failed(error.to_string());
@@ -111,10 +120,16 @@ impl Stream {
             });
     }
     pub fn read(&self) -> Option<(u64, Block)> {
+        self.read_stereo().map(|(era, pcm)| {
+            (
+                era,
+                std::array::from_fn(|i| (pcm[2 * i] + pcm[2 * i + 1]) * 0.5),
+            )
+        })
+    }
+    pub fn read_stereo(&self) -> Option<(u64, [f32; 480])> {
         if self.capture {
-            self.audio
-                .take()
-                .map(|(era, pcm)| (era, pcm[..240].try_into().unwrap()))
+            self.audio.take()
         } else {
             None
         }

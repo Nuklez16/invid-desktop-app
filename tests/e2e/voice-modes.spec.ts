@@ -61,8 +61,11 @@ async function makeCategory(name: string, icon = "folder"): Promise<string> {
 }
 
 /** Voice mode, then this server by address from the switcher (which works with or without saved servers). */
-async function connectTo(page: Page) {
+async function connectTo(page: Page, { declineBookmarkSync = false } = {}) {
   await page.getByRole("button", { name: "Voice", exact: true }).click();
+  if (declineBookmarkSync) {
+    await page.getByRole("dialog", { name: "Sync your saved servers?" }).getByRole("button", { name: "Cancel" }).click({ timeout: 10_000 });
+  }
   await page.getByTitle("Switch server").click();
   await page.getByRole("menuitem", { name: "Connect to a server…" }).click();
   const dialog = page.getByRole("dialog", { name: "Connect to a voice server" });
@@ -199,7 +202,8 @@ test("categories: create with an icon, add channels, move in and out, and fold (
   await shot(anaPage, "92-voice-category-folded");
   await anaPage.reload();
   await anaPage.getByRole("button", { name: "Voice", exact: true }).click();
-  await anaPage.getByRole("region", { name: SERVER }).getByRole("button", { name: "Connect", exact: true }).click();
+  await anaPage.getByRole("dialog", { name: "Sync your saved servers?" }).getByRole("button", { name: "Cancel" }).click({ timeout: 10_000 });
+  await anaPage.getByRole("region", { name: SERVER }).getByRole("button", { name: "Connect", exact: true }).click({ timeout: 10_000 });
   // A saved server's Connect dialog connects straight away.
   await expect(channels(anaPage)).toBeVisible({ timeout: 20_000 });
   await expect(categoryToggle(anaPage, "Raids")).toHaveAttribute("aria-expanded", "false");
@@ -662,7 +666,7 @@ test("saved servers: removal from the switcher, confirmed, and removing the conn
       if (!saved.some((item) => item.port === 9)) localStorage.setItem(key, JSON.stringify([...saved, { host: "127.0.0.1", port: 9, name: "Old Haunt" }]));
     },
   });
-  await connectTo(page);
+  await connectTo(page, { declineBookmarkSync: true });
   await voiceUp(page);
   await expect(page.getByTitle("Switch server")).toContainText("online");
 
@@ -692,11 +696,15 @@ test("saved servers: removal from the switcher, confirmed, and removing the conn
   await expect(voiceBar(page)).toHaveCount(0);
   await expect(channels(page)).toHaveCount(0);
 
-  // One left: listed, without a remove button.
+  // The last saved server can also be removed.
   await page.getByTitle("Switch server").click();
   await expect(switcher).toContainText("Old Haunt");
   await expect(switcher).not.toContainText(SERVER);
-  await expect(switcher.getByRole("menuitem", { name: /^Remove / })).toHaveCount(0);
+  await switcher.getByRole("menuitem", { name: "Remove Old Haunt from saved servers" }).click();
+  await confirm.getByRole("button", { name: "Remove", exact: true }).click();
+  await expect(confirm).toHaveCount(0);
+  await expect.poll(() => page.evaluate(id =>
+    JSON.parse(localStorage.getItem(`invid.voice.servers.${id}`) ?? "[]"), cara.id)).toEqual([]);
 });
 
 test("voice bar: the options menu, sharing through the system picker, and Disconnect", async ({ browser }) => {

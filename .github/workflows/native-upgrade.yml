@@ -1,0 +1,73 @@
+name: Signed desktop upgrade
+on:
+  workflow_dispatch:
+    inputs:
+      windows_run:
+        required: true
+        type: string
+      linux_run:
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+jobs:
+  provenance:
+    if: >-
+      github.ref == 'refs/heads/master' && github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require successful builds of this exact master revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WINDOWS: ${{ inputs.windows_run }}
+          LINUX: ${{ inputs.linux_run }}
+        run: |
+          set -euo pipefail
+          for target in windows linux; do
+            var=${target^^}
+            id=${!var}
+            [[ $id =~ ^[0-9]+$ ]]
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id" | jq -e \
+              --arg path ".github/workflows/$target-release.yml" --arg sha "$GITHUB_SHA" \
+              '.path==$path and .head_sha==$sha and .head_branch=="master" and
+               .event=="workflow_dispatch" and .conclusion=="success"'
+          done
+  installed:
+    name: installed (${{ matrix.os }}, ${{ matrix.kind }})
+    needs: provenance
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2025, kind: windows }
+          - { os: windows-2022, kind: windows }
+          - { os: ubuntu-24.04, kind: appimage }
+          - { os: ubuntu-24.04, kind: deb }
+          - { os: ubuntu-24.04, kind: rpm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ${{ matrix.kind == 'windows' && 'invid-desktop-windows-x64' || 'invid-desktop-linux-x64' }}
+          run-id: ${{ matrix.kind == 'windows' && inputs.windows_run || inputs.linux_run }}
+          github-token: ${{ github.token }}
+          path: candidate
+      - if: runner.os == 'Windows'
+        run: ./scripts/release/windows.ps1
+      - if: matrix.kind == 'deb' || matrix.kind == 'appimage'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gnome-keyring xvfb xauth xdotool dbus-x11 libpulse0 libpipewire-0.3-0 libxkbcommon-x11-0 mesa-vulkan-drivers libayatana-appindicator3-1 libwebkit2gtk-4.1-0
+          sudo --preserve-env=RUNNER_ENVIRONMENT,GITHUB_REF,GITHUB_REPOSITORY bash scripts/release/linux.sh ${{ matrix.kind }}
+      - if: matrix.kind == 'rpm'
+        run: |
+          docker run --rm -v "$PWD:/work:ro" -w /work -e RUNNER_ENVIRONMENT -e GITHUB_REF -e GITHUB_REPOSITORY \
+            registry.fedoraproject.org/fedora@sha256:540a478fc25d266a6c63f13050b6dfd6232e9937c8af9025e7eb3c4e6e7d8a51 \
+            bash -ec 'dnf install -y python3 sudo openssl shadow-utils xorg-x11-server-Xvfb xorg-x11-xauth xdotool gnome-keyring dbus-daemon mesa-vulkan-drivers libxkbcommon-x11; bash scripts/release/linux.sh rpm'

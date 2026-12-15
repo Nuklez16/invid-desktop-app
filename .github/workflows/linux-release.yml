@@ -1,251 +1,213 @@
 name: Linux x64 packages
 
-# Builds the AppImage, the .deb (Debian, Ubuntu) and the .rpm (Fedora) from
-# master, then installs each package on its own distribution to prove every
-# library the app links to is there, and starts it there:
-# - scripts/smoke-linux.sh: it draws text and emoji, with Google's COLRv1 Noto
-#   Color Emoji installed, on which the 0.6.5 AppImage stopped at the first
-#   emoji (src-tauri/src/fonts.rs);
-# - scripts/smoke-linux-voice.sh: voice works, with PipeWire and a keyring
-#   (audio devices, the voice key, the microphone test);
-# - scripts/smoke-linux-share.sh: sharing through a Wayland desktop's
-#   ScreenCast portal (sway), with another app's sound
-# - scripts/smoke-linux-video.sh: screen share tiles (Cisco's codec downloads
-#   and checks out; a tile shows over the page, and clicks pass through).
-# The packages go on the GitHub release; scripts/publish-local.sh puts this
-# run's signed packages on the Linux update feed.
-
 on:
   workflow_dispatch:
-
-concurrency:
-  group: linux-release-${{ github.ref }}
-  cancel-in-progress: true
+    inputs:
+      signed_candidate:
+        description: Sign the tested master candidate after production-signing approval
+        type: boolean
+        default: false
+      smoke_run:
+        description: Reuse an unsigned develop build with the same package sources for install checks
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
+concurrency:
+  group: linux-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   linux-x64:
-    # Only a manual dispatch by the repository owner can sign a reviewed bridge.
     if: >-
-      github.event_name == 'workflow_dispatch' &&
       github.actor == github.repository_owner && github.triggering_actor == github.repository_owner &&
-      (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/develop')
-    environment: production-signing
-    # The oldest supported Ubuntu runner: a binary linked against its glibc
-    # runs on every newer distribution, current Fedora included.
+      ((github.ref == 'refs/heads/develop' && !inputs.signed_candidate) ||
+      (github.ref == 'refs/heads/master' && inputs.signed_candidate && inputs.smoke_run == ''))
+    permissions:
+      actions: read
+      contents: read
+    # Build with the oldest supported Ubuntu runner's glibc.
     runs-on: ubuntu-22.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Reuse an earlier unsigned develop build for install checks
+        if: inputs.smoke_run != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SMOKE_RUN: ${{ inputs.smoke_run }}
+        run: |
+          [[ $SMOKE_RUN =~ ^[1-9][0-9]*$ ]]
+          source=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SMOKE_RUN" --jq '
+            select(.head_branch == "develop" and .event == "workflow_dispatch" and .status == "completed" and
+              .path == ".github/workflows/linux-release.yml" and .actor.login == .repository.owner.login and
+              .triggering_actor.login == .repository.owner.login) | .head_sha')
+          [[ $source =~ ^[0-9a-f]{40}$ ]]
+          test "$(gh run view "$SMOKE_RUN" --repo "$GITHUB_REPOSITORY" --json jobs \
+            --jq '.jobs[] | select(.name == "linux-x64") | .conclusion')" = success
+          git fetch --no-tags --depth=1 origin "$source"
+          if ! git diff --quiet "$source" HEAD -- . ':(exclude).github/workflows/linux-release.yml' ':(exclude)native/packaging/linux/test-installed.sh'; then
+            echo 'The source tree changed outside the Linux install tests. Build a new candidate.' >&2
+            exit 1
+          fi
+          gh run download "$SMOKE_RUN" --repo "$GITHUB_REPOSITORY" --name invid-desktop-linux-x64 --dir linux-artifact
+          gh run download "$SMOKE_RUN" --repo "$GITHUB_REPOSITORY" --name invid-desktop-linux-x64-profile-fixture \
+            --dir native/target/x86_64-unknown-linux-gnu/debug/examples
+          shopt -s nullglob
+          signatures=(linux-artifact/*.sig)
+          [[ ${#signatures[@]} == 0 ]]
+          (cd linux-artifact && sha256sum --strict --check ./*.sha256)
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        if: inputs.smoke_run == ''
         with:
           node-version-file: .nvmrc
-          cache: npm
-      - name: Install the system libraries Tauri builds against
+      - name: Install the native build and packaging dependencies
+        if: inputs.smoke_run == ''
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev libpulse-dev libdbus-1-dev libpipewire-0.3-dev libclang-dev patchelf file rpm
-      - name: Install Rust
-        run: |
-          rustup update stable --no-self-update
-          rustup override set stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+          sudo apt-get install -y libpulse-dev libopus-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libfontconfig1-dev libfreetype-dev libpipewire-0.3-dev libclang-dev rpm dpkg-dev cpio
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: inputs.smoke_run == ''
         with:
-          workspaces: src-tauri
-          key: x86_64-unknown-linux-gnu
-      - name: Install dependencies
-        run: npm ci
-      - name: Run the unit tests
-        run: npm run test:unit
-      - name: Build the frontend for the Rust tests
-        run: npm run build
-      - name: Test the app crate
-        working-directory: src-tauri
-        run: cargo test --locked
-      # The signing key signs each package for the in-app updater (.sig).
-      - name: Build the AppImage, .deb and .rpm
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-        run: npm run tauri build -- --ci --bundles appimage,deb,rpm -- --locked
-      # The bundler names files after the product, with a space; the release
-      # uses dots, as GitHub would rename them to anyway.
-      - name: Collect the packages and record checksums
+          workspaces: native
+          key: release-x86_64-unknown-linux-gnu
+      - name: Check the native runtime dependency graph
+        if: inputs.smoke_run == ''
+        run: scripts/check-native-runtime.sh
+      - name: Test the native workspace
+        if: inputs.smoke_run == ''
+        working-directory: native
+        run: cargo test --locked --workspace --target x86_64-unknown-linux-gnu
+      - name: Build the GPUI release and the protected-profile fixture
+        if: inputs.smoke_run == ''
+        working-directory: native
         run: |
-          set -euo pipefail
-          version=$(node -p "require('./package.json').version")
-          bundle=src-tauri/target/release/bundle
-          mkdir -p linux-artifact
-          one() { local found=("$@"); [ "${#found[@]}" -eq 1 ] && [ -s "${found[0]}" ] || { echo "Expected one file, found: ${found[*]}"; exit 1; }; echo "${found[0]}"; }
-          take() {
-            local package; package=$(one "$@")
-            cp "$package" "linux-artifact/$target"
-            cp "$(one "$package.sig")" "linux-artifact/$target.sig"
-          }
-          target="Invid.Desktop_${version}_amd64.AppImage" take "$bundle"/appimage/*.AppImage
-          target="Invid.Desktop_${version}_amd64.deb" take "$bundle"/deb/*.deb
-          target="Invid.Desktop-${version}-1.x86_64.rpm" take "$bundle"/rpm/*.rpm
-          file linux-artifact/*.AppImage | grep -q 'ELF 64-bit.*x86-64' || { echo 'The AppImage is not Linux x64.'; exit 1; }
-          (cd native && cargo build --release --locked -p invid-update)
-          for kind in deb rpm AppImage; do
-            native/target/release/invid-update "${kind,,}" "$version" linux-artifact/*."$kind"
-          done
-          cd linux-artifact
-          for package in *.AppImage *.deb *.rpm; do sha256sum "$package" > "$package.sha256"; done
-          cat ./*.sha256
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+          cargo build --locked --release --target x86_64-unknown-linux-gnu -p invid-shell --bin invid-shell
+          cargo build --locked --target x86_64-unknown-linux-gnu -p invid-core --example seed_profile
+      - name: Package the DEB, RPM and AppImage
+        if: inputs.smoke_run == ''
+        run: native/packaging/linux/build-release.sh native/target/x86_64-unknown-linux-gnu/release/invid-shell linux-artifact
+      - name: Check the extracted native payloads and upgrade guards
+        if: inputs.smoke_run == ''
+        run: native/packaging/test-linux.sh native/target/x86_64-unknown-linux-gnu/release/invid-shell linux-artifact
+      - name: Exercise dpkg's 1.0.0 upgrade, rollback, reinstall and removal
+        if: inputs.smoke_run == ''
+        run: |
+          bridge="$RUNNER_TEMP/Invid.Desktop_1.0.0_amd64.deb"
+          curl --fail --silent --show-error --location --retry 3 --max-time 120 \
+            https://github.com/Nuklez16/invid-desktop-app/releases/download/v1.0.0/Invid.Desktop_1.0.0_amd64.deb --output "$bridge"
+          printf '69b38983dc243b7938805ffb9ff3f2ffdebbfaa3bf26537ee78b070a53b3d0c6  %s\n' "$bridge" | sha256sum --strict --check
+          sudo native/packaging/linux/test-upgrade.sh "$bridge" linux-artifact/*.deb "$(node -p "require('./package.json').version")"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: invid-desktop-linux-x64
+          name: ${{ inputs.signed_candidate && 'invid-desktop-linux-x64-unsigned' || 'invid-desktop-linux-x64' }}
           path: linux-artifact/
           if-no-files-found: error
-
-  # Installs the .rpm with dnf, which must pull in every library it needs,
-  # then checks that the app's binary finds all of them.
-  fedora:
-    needs: linux-x64
-    runs-on: ubuntu-latest
-    container: fedora:latest
-    timeout-minutes: 20
-    env:
-      # The container runs as root, without the user namespaces WebKit's
-      # sandbox needs. Only here, for the smoke test.
-      WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS: "1"
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          sparse-checkout: scripts
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: invid-desktop-linux-x64
-          path: linux-artifact
-      - name: Install the .rpm and check its libraries
-        run: |
-          set -euo pipefail
-          cat /etc/fedora-release
-          cd linux-artifact && sha256sum -c ./*.rpm.sha256 && cd ..
-          name=$(rpm -qp --qf '%{NAME}' ./linux-artifact/*.rpm)
-          dnf install -y ./linux-artifact/*.rpm
-          binary=$(rpm -ql "$name" | grep '^/usr/bin/' | head -n1)
-          test -x "$binary"
-          if ldd "$binary" | grep 'not found'; then echo "Missing libraries on Fedora"; exit 1; fi
-          rpm -ql "$name" | grep -q '\.desktop$'
-          rpm -q libappindicator-gtk3
-          echo "Installed $(rpm -q "$name") at $binary"
-          echo "binary=$binary" >> "$GITHUB_ENV"
-          echo "package=$name" >> "$GITHUB_ENV"
-      - name: Install Xvfb and a COLRv1 emoji font
-        run: |
-          set -euo pipefail
-          dnf install -y xorg-x11-server-Xvfb xorg-x11-xauth dbus-daemon dbus-tools mesa-dri-drivers fontconfig curl
-          scripts/install-colrv1-emoji.sh
-      - name: Start the installed app and draw emoji
-        run: scripts/smoke-linux.sh "$binary"
-      # The AppImage carries its own WebKitGTK (Ubuntu 22.04's), the one that crashed.
-      - name: Start the AppImage and draw emoji
-        run: scripts/smoke-linux.sh linux-artifact/*.AppImage
-      # Not a pass or fail: whether the AppImage's WebKitGTK still crashes
-      # without the app's guard, which shows the test above can catch it.
-      - name: Without the colour font guard (for information)
-        run: |
-          if INVID_SYSTEM_COLOUR_FONTS=1 scripts/smoke-linux.sh linux-artifact/*.AppImage; then
-            echo "::notice::Without the guard the AppImage drew COLRv1 emoji: its WebKitGTK no longer crashes on them."
-          else
-            echo "::notice::Without the guard the AppImage fails on COLRv1 emoji, as 0.6.5 did. The guard is still needed."
-          fi
-      - name: Install PipeWire, a keyring and a Wayland desktop for the voice checks
-        run: |
-          dnf install -y pipewire pipewire-pulseaudio wireplumber pulseaudio-utils gnome-keyring fuse3 xdotool ImageMagick \
-            sway xdg-desktop-portal xdg-desktop-portal-wlr python3 util-linux
-          # The voice checks run as a person would, not as root: the keyring
-          # daemon aborts when root in a container can't drop capabilities.
-          useradd --create-home smoke
-          chmod -R a+rX scripts linux-artifact
-          chmod a+x linux-artifact/*.AppImage
-      # Devices from the sound server, a voice key in the keyring, the
-      # microphone test: Linux voice from inside the app (smoke.rs).
-      - name: Voice in the installed app
-        run: runuser -u smoke -- scripts/smoke-linux-voice.sh "$binary"
-      - name: Voice in the AppImage
-        run: runuser -u smoke -- scripts/smoke-linux-voice.sh linux-artifact/*.AppImage
-      # Cisco's codec downloads and checks out, and a share tile drawn over
-      # the page shows while clicks still reach the page.
-      - name: Screen share tiles in the installed app
-        run: runuser -u smoke -- scripts/smoke-linux-video.sh "$binary"
-      - name: Screen share tiles in the AppImage
-        run: runuser -u smoke -- scripts/smoke-linux-video.sh linux-artifact/*.AppImage
-      # Sharing on a Wayland desktop: its ScreenCast portal picks the screen,
-      # the frames come through PipeWire and are encoded, and another app's
-      # sound is recorded.
-      # sway needs a GPU render node, which a container may not have (77).
-      - name: Screen sharing in the installed app
-        run: |
-          status=0; runuser -u smoke -- scripts/smoke-linux-share.sh "$binary" || status=$?
-          if [ "$status" = 77 ]; then
-            echo "::warning::sway can't start here (no usable GPU render node), so screen sharing wasn't checked on this runner. Run scripts/smoke-linux-share.sh where there is one."
-          elif [ "$status" != 0 ]; then exit "$status"; fi
-      - name: Screen sharing in the AppImage
-        run: |
-          status=0; runuser -u smoke -- scripts/smoke-linux-share.sh linux-artifact/*.AppImage || status=$?
-          if [ "$status" = 77 ]; then
-            echo "::warning::sway can't start here (no usable GPU render node), so screen sharing wasn't checked on this runner. Run scripts/smoke-linux-share.sh where there is one."
-          elif [ "$status" != 0 ]; then exit "$status"; fi
-      - name: Remove the .rpm
-        run: dnf remove -y "$package"
+          name: invid-desktop-linux-x64-profile-fixture
+          path: native/target/x86_64-unknown-linux-gnu/debug/examples/seed_profile
+          if-no-files-found: error
 
-  # The same for the .deb, with apt on the newest Ubuntu runner.
   ubuntu:
     needs: linux-x64
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
-          sparse-checkout: scripts
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ${{ inputs.signed_candidate && 'invid-desktop-linux-x64-unsigned' || 'invid-desktop-linux-x64' }}
+          path: linux-artifact
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: invid-desktop-linux-x64-profile-fixture
+          path: profile-fixture
+      - name: Install the DEB over 1.0.0 and launch it and the AppImage
+        run: |
+          (cd linux-artifact && sha256sum --strict --check ./*.deb.sha256 ./*.AppImage.sha256)
+          bridge="$RUNNER_TEMP/Invid.Desktop_1.0.0_amd64.deb"
+          curl --fail --silent --show-error --location --retry 3 --max-time 120 \
+            https://github.com/Nuklez16/invid-desktop-app/releases/download/v1.0.0/Invid.Desktop_1.0.0_amd64.deb --output "$bridge"
+          printf '69b38983dc243b7938805ffb9ff3f2ffdebbfaa3bf26537ee78b070a53b3d0c6  %s\n' "$bridge" | sha256sum --strict --check
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth xdotool imagemagick dbus-x11 libglib2.0-bin gnome-keyring mesa-vulkan-drivers "$bridge"
+          test "$(dpkg-query -W -f='${Version}' invid-desktop)" = 1.0.0
+          sudo apt-get install -y ./linux-artifact/*.deb
+          test "$(dpkg-query -W -f='${Version}' invid-desktop)" = "$(dpkg-deb -f linux-artifact/*.deb Version)"
+          chmod +x profile-fixture/seed_profile linux-artifact/*.AppImage
+          native/packaging/linux/test-installed.sh /usr/bin/invid-desktop-app profile-fixture/seed_profile
+          native/packaging/linux/test-installed.sh linux-artifact/*.AppImage profile-fixture/seed_profile
+          sudo apt-get remove -y invid-desktop
+
+  fedora:
+    needs: linux-x64
+    runs-on: ubuntu-24.04
+    container: registry.fedoraproject.org/fedora@sha256:540a478fc25d266a6c63f13050b6dfd6232e9937c8af9025e7eb3c4e6e7d8a51
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ${{ inputs.signed_candidate && 'invid-desktop-linux-x64-unsigned' || 'invid-desktop-linux-x64' }}
+          path: linux-artifact
+      - name: Install the Fedora package over 1.0.0
+        shell: bash
+        run: |
+          dnf install -y /usr/bin/curl
+          cd linux-artifact
+          sha256sum --strict --check ./*.rpm.sha256
+          candidate=$(realpath ./*.rpm)
+          version=$(rpm -qp --qf '%{VERSION}' "$candidate")
+          bridge=./Invid.Desktop-1.0.0-1.x86_64.rpm
+          curl --fail --silent --show-error --location --retry 3 --max-time 120 \
+            "https://github.com/Nuklez16/invid-desktop-app/releases/download/v1.0.0/${bridge##*/}" --output "$bridge"
+          printf '96ba9acbc2556b3db27495428561d235189e4b876fc6033c586dee88a3436003  %s\n' "$bridge" | sha256sum --strict --check
+          dnf install -y "$bridge"
+          test "$(rpm -q --qf '%{VERSION}' invid-desktop)" = 1.0.0
+          dnf install -y "$candidate"
+          test "$(rpm -q --qf '%{VERSION}' invid-desktop)" = "$version"
+          rpm -V invid-desktop
+          libraries=$(ldd /usr/bin/invid-desktop-app)
+          if grep -F 'not found' <<<"$libraries"; then exit 1; fi
+          rpm -U --replacepkgs "$candidate"
+          dnf remove -y invid-desktop
+          test ! -e /usr/bin/invid-desktop-app
+
+  sign:
+    if: >-
+      github.ref == 'refs/heads/master' && inputs.signed_candidate && inputs.smoke_run == '' &&
+      github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    needs: [linux-x64, ubuntu, fedora]
+    environment: production-signing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version-file: .nvmrc
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: cargo build --locked --release -p invid-update
+        working-directory: native
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: invid-desktop-linux-x64-unsigned
+          path: linux-artifact
+      - name: Sign and verify the tested packages
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: native/packaging/sign-release.sh linux linux-artifact
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: invid-desktop-linux-x64
-          path: linux-artifact
-      - name: Install the .deb and check its libraries
-        run: |
-          set -euo pipefail
-          cd linux-artifact && sha256sum -c ./*.deb.sha256 && cd ..
-          # Only Ubuntu's own archive: the runner image adds others (such as
-          # packages.microsoft.com) whose outages would fail this test.
-          sudo find /etc/apt/sources.list.d -type f ! -name 'ubuntu.sources' -delete
-          sudo apt-get update
-          name=$(dpkg-deb -f ./linux-artifact/*.deb Package)
-          sudo apt-get install -y ./linux-artifact/*.deb
-          binary=$(dpkg -L "$name" | grep '^/usr/bin/' | head -n1)
-          test -x "$binary"
-          if ldd "$binary" | grep 'not found'; then echo "Missing libraries on Ubuntu"; exit 1; fi
-          echo "Installed $(dpkg-query -W "$name") at $binary"
-          echo "binary=$binary" >> "$GITHUB_ENV"
-          echo "package=$name" >> "$GITHUB_ENV"
-      - name: Install Xvfb and a COLRv1 emoji font
-        run: |
-          sudo apt-get install -y xvfb xauth dbus
-          sudo scripts/install-colrv1-emoji.sh
-      - name: Start the installed app and draw emoji
-        run: scripts/smoke-linux.sh "$binary"
-      - name: Install PipeWire, a keyring and a Wayland desktop for the voice checks
-        run: |
-          sudo apt-get install -y pipewire pipewire-pulse wireplumber pulseaudio-utils gnome-keyring xdotool imagemagick \
-            sway xdg-desktop-portal xdg-desktop-portal-wlr libgl1-mesa-dri
-          # sway draws with the GPU's render node; the runner has no GPU, and
-          # the virtual GEM driver gives Mesa's software rendering one.
-          sudo modprobe vgem || sudo apt-get install -y "linux-modules-extra-$(uname -r)" && sudo modprobe vgem || true
-          sudo chmod a+rw /dev/dri/renderD* 2>/dev/null || true
-          ls -l /dev/dri || true
-      - name: Voice in the installed app
-        run: scripts/smoke-linux-voice.sh "$binary"
-      - name: Screen share tiles in the installed app
-        run: scripts/smoke-linux-video.sh "$binary"
-      - name: Screen sharing in the installed app
-        run: |
-          status=0; scripts/smoke-linux-share.sh "$binary" || status=$?
-          if [ "$status" = 77 ]; then
-            echo "::warning::sway can't start here (no usable GPU render node), so screen sharing wasn't checked on this runner. Run scripts/smoke-linux-share.sh where there is one."
-          elif [ "$status" != 0 ]; then exit "$status"; fi
-      - name: Remove the .deb
-        run: sudo apt-get remove -y "$package"
+          path: linux-artifact/
+          if-no-files-found: error

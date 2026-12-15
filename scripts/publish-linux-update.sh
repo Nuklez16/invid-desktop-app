@@ -89,6 +89,8 @@ for kind in appimage deb rpm; do
     --content-type application/octet-stream --cache-control 'public,max-age=31536000,immutable' --only-show-errors
   r2 s3 cp "s3://$bucket/${keys[$kind]}" "$scratch/remote" --only-show-errors
   printf '%s  %s\n' "${shas[$kind]}" "$scratch/remote" | sha256sum --check --quiet
+  curl --proto '=https' -fsS --max-time 180 --max-filesize 536870912 --retry 3 "$origin/${keys[$kind]}" -o "$scratch/public.bin"
+  cmp "$scratch/remote" "$scratch/public.bin"
   rm -f "$scratch/remote"
   printf 'Uploaded %s\n' "${files[$kind]}"
 done

@@ -1,8 +1,9 @@
 //! Single owner of a connection's voice state. Never forward local commands
 //! (including device credentials) to the server.
 use crate::{
-    audio::{FrameSize, Mode, Settings},
+    audio::{FrameSize, Mode, Playout, Settings},
     groups::Result,
+    profile::Profile,
     room::Room,
     voice::{Microphone, Mixer, Permission},
 };
@@ -16,8 +17,13 @@ use std::{
 use tokio::sync::mpsc;
 
 pub enum Input {
+    /// A local RMS sample slot, owned by the open settings panel.
+    Meter(std::sync::Weak<std::sync::atomic::AtomicU32>),
     #[cfg(devices)]
     Surface(u64, Option<invid_devices::video::Surface>),
+    /// An endpoint appeared or disappeared. Permit another open if the
+    /// previous default had exhausted the retry budget.
+    DevicesChanged,
     Local(String),
     Server(Value),
     Failed(bool, u64),
@@ -54,6 +60,23 @@ struct Config {
     /// Developer statistics: timing figures in native.stats in release builds too.
     #[serde(default)]
     debug: bool,
+    /// The voice profile. Absent (the WebView app), voice sends at the
+    /// channel's grant and plays from the default delay, as before profiles.
+    #[serde(default)]
+    profile: Option<Profile>,
+}
+impl Config {
+    /// The bitrate to send at under a grant: the profile's, capped by it.
+    fn bitrate(&self, granted: u32) -> u32 {
+        self.profile.map_or(granted, |p| p.bitrate(granted))
+    }
+    /// The delay voice playout starts from.
+    fn jitter_target(&self) -> Duration {
+        self.profile.map_or(Playout::BASE, Profile::jitter_target)
+    }
+    fn stereo(&self) -> bool {
+        self.profile.is_some_and(Profile::stereo)
+    }
 }
 struct Audio {
     shares: crate::share::Shares,
@@ -86,13 +109,14 @@ const GRACE: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 struct State {
+    meter: std::sync::Weak<std::sync::atomic::AtomicU32>,
     generation: String,
     channel: String,
     room: Option<Room>,
     audio: Option<Audio>,
     previous: Option<Previous>,
     config: Option<Config>,
-    serial: u64,
+    serial: [u64; 2],
     retries: [u8; 2],
     retry_at: [Option<Instant>; 2],
     processing_us: u128,
@@ -143,7 +167,7 @@ impl State {
         self.generation.clear();
         self.retries = [0; 2];
         self.retry_at = [None; 2];
-        self.serial = self.serial.wrapping_add(1);
+        self.serial = self.serial.map(|serial| serial.wrapping_add(1));
     }
     /// Drops this generation's group and media after a group-stage error.
     /// The generation is kept, so its later records are ignored, and the
@@ -154,7 +178,7 @@ impl State {
         self.previous = None;
         self.retries = [0; 2];
         self.retry_at = [None; 2];
-        self.serial = self.serial.wrapping_add(1);
+        self.serial = self.serial.map(|serial| serial.wrapping_add(1));
     }
     /// Applies a record. Errors are never fatal to the connection: a voice
     /// group error abandons this generation's group and reports it, and any
@@ -208,12 +232,22 @@ impl State {
                     if old.input_id != config.input_id || old.output_id != config.output_id {
                         self.retries = [0; 2];
                         self.retry_at = [None; 2];
-                        self.serial = self.serial.wrapping_add(1);
+                        self.serial = self.serial.map(|serial| serial.wrapping_add(1));
                         #[cfg(devices)]
                         if let Some((audio, _)) = self.sending() {
                             audio.mic.authorise(Permission::default())?;
                             audio.input = None;
                             audio.output = None;
+                        }
+                    } else if old.stereo() != config.stereo() {
+                        // Close the old input and discard its queued samples.
+                        self.retries[1] = 0;
+                        self.retry_at[1] = None;
+                        self.serial[1] = self.serial[1].wrapping_add(1);
+                        #[cfg(devices)]
+                        if let Some((audio, _)) = self.sending() {
+                            audio.mic.authorise(Permission::default())?;
+                            audio.input = None;
                         }
                     }
                 }
@@ -332,6 +366,11 @@ impl State {
                         Some(10) => FrameSize::Ten,
                         _ => return Err("unsupported Opus duration".into()),
                     };
+                    // The channel's frame binds every member: a profile's
+                    // preferred frame never overrides it (see Profile::frame).
+                    let size = (self.config.as_ref().and_then(|c| c.profile))
+                        .unwrap_or_default()
+                        .frame(size);
                     #[allow(unused_mut)]
                     let mut audio = Audio {
                         shares: crate::share::Shares::new(group, device, local, &members)?,
@@ -377,6 +416,7 @@ impl State {
             && let (Some(previous), Some(config)) = (&mut self.previous, &self.config)
         {
             volumes(&mut previous.audio.mixer, &previous.room, config);
+            previous.audio.mixer.jitter_target(config.jitter_target());
         }
         let config = self.config.as_ref();
         let (audio, room) = match (&mut self.audio, &self.room, &mut self.previous) {
@@ -414,14 +454,16 @@ impl State {
             config.noise_suppression,
             config.echo_cancellation,
             config.auto_gain_control,
-            audio.bitrate,
+            config.bitrate(audio.bitrate),
+            config.stereo(),
         )?;
         volumes(&mut audio.mixer, room, config);
+        audio.mixer.jitter_target(config.jitter_target());
         let _capture = match audio.mic.authorise(permission) {
             Ok(capture) => capture,
             Err(_) => {
                 audio.mic.authorise(Permission::default())?;
-                queue.try_send(Input::Failed(true, self.serial))?;
+                queue.try_send(Input::Failed(true, self.serial[1]))?;
                 false
             }
         };
@@ -430,7 +472,6 @@ impl State {
         // virtual devices, say).
         #[cfg(devices)]
         if !cfg!(feature = "testing") || std::env::var_os("INVID_TEST_DEVICES").is_some() {
-            let serial = self.serial;
             for (input, slot, id, enable) in [
                 (true, &mut audio.input, &config.input_id, _capture),
                 (
@@ -448,9 +489,15 @@ impl State {
                 {
                     self.retry_at[index] = None;
                     let notify = queue.clone();
-                    match invid_devices::Stream::start(id.clone(), input, move |_| {
-                        let _ = notify.try_send(Input::Failed(input, serial));
-                    }) {
+                    let serial = self.serial[index];
+                    match invid_devices::Stream::start_with_stereo(
+                        id.clone(),
+                        input,
+                        input && config.stereo(),
+                        move |_| {
+                            let _ = notify.try_send(Input::Failed(input, serial));
+                        },
+                    ) {
                         Ok(stream) => *slot = Some(stream),
                         Err(_) => queue.try_send(Input::Failed(input, serial))?,
                     }
@@ -498,12 +545,12 @@ impl State {
         #[cfg(devices)]
         if let Some(input) = &audio.input {
             for _ in 0..8 {
-                let Some((era, block)) = input.read() else {
+                let Some((era, block)) = input.read_stereo() else {
                     break;
                 };
                 if audio
                     .mic
-                    .capture(block, connection, || input.current(era))
+                    .capture_stereo(block, connection, || input.current(era))
                     .is_err()
                 {
                     input.authorise(false);
@@ -521,6 +568,9 @@ impl State {
             event["channelId"] = json!(self.channel);
             emit(event)
         });
+        if let Some(slot) = self.meter.upgrade() {
+            slot.store(audio.mic.input_level().to_bits(), std::sync::atomic::Ordering::Relaxed);
+        }
         let speaking = audio.mic.activity().speaking;
         if audio.local != speaking {
             audio.local = speaking;
@@ -549,13 +599,7 @@ impl State {
             }
             self.test_loud = loud;
         }
-        if audio
-            .mic
-            .render(std::array::from_fn(|i| {
-                (_pcm[2 * i] + _pcm[2 * i + 1]) * 0.5
-            }))
-            .is_err()
-        {
+        if audio.mic.render_stereo(_pcm).is_err() {
             #[cfg(devices)]
             if let Some(input) = &audio.input {
                 input.authorise(false);
@@ -604,6 +648,58 @@ fn smoothed_loss(previous: f64, measured: f64) -> f64 {
         measured
     } else {
         previous * 0.8 + measured * 0.2
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    fn record(profile: Option<&str>) -> Value {
+        let mut value = json!({"channelId":"c","muted":false,"deafened":false,"mayTalk":true,
+            "held":false,"pushMuted":false,"transmit":"voice","sensitivity":-45,
+            "voiceReleaseMs":500,"pttReleaseMs":200,"noiseSuppression":true,
+            "echoCancellation":true,"autoGainControl":true,"outputVolume":1.0,
+            "userVolume":{},"mutedUsers":[],"quietShares":[],"quietAll":false,
+            "inputId":"","outputId":""});
+        if let Some(profile) = profile {
+            value["profile"] = json!(profile);
+        }
+        value
+    }
+    fn config(profile: Option<&str>) -> Config {
+        serde_json::from_value(record(profile)).unwrap()
+    }
+
+    #[test]
+    fn without_a_profile_voice_sends_at_the_grant_as_before() {
+        let legacy = config(None);
+        assert_eq!(legacy.profile, None);
+        assert_eq!(legacy.bitrate(96_000), 96_000);
+        assert_eq!(legacy.jitter_target(), Playout::BASE);
+        assert!(!legacy.stereo());
+    }
+
+    #[test]
+    fn a_profile_caps_the_bitrate_at_the_grant_and_sets_the_jitter_target() {
+        let balanced = config(Some("balanced"));
+        assert_eq!(balanced.bitrate(96_000), 48_000);
+        assert_eq!(balanced.bitrate(32_000), 32_000);
+        assert_eq!(balanced.jitter_target(), Duration::from_millis(35));
+        assert!(!balanced.stereo());
+        let studio = config(Some("studio"));
+        assert!(studio.stereo());
+        assert_eq!(studio.bitrate(64_000), 64_000);
+        assert_eq!(studio.bitrate(128_000), 128_000);
+        assert_eq!(config(Some("competitive")).jitter_target(), Duration::from_millis(20));
+        assert_eq!(config(Some("unstable")).bitrate(64_000), 24_000);
+        assert_eq!(config(Some("unstable")).jitter_target(), Duration::from_millis(60));
+    }
+
+    #[test]
+    fn an_unknown_profile_is_refused() {
+        assert!(serde_json::from_value::<Config>(record(Some("loud"))).is_err());
+        assert!(serde_json::from_value::<Config>(record(Some("studio"))).is_ok());
     }
 }
 
@@ -812,6 +908,14 @@ impl State {
                 }
                 return Ok(());
             }
+            Input::DevicesChanged => {
+                self.retries = [0; 2];
+                self.retry_at = [None; 2];
+            }
+            Input::Meter(slot) => {
+                self.meter = slot;
+                return Ok(());
+            }
             Input::Local(record) => match serde_json::from_str(&record) {
                 Ok(frame) => self.apply(frame, true, control, emit),
                 Err(_) => return Ok(()),
@@ -826,7 +930,7 @@ impl State {
             #[cfg(feature = "testing")]
             Input::TestCapture(_) => return Ok(()),
             Input::Failed(input, serial) => {
-                if self.serial != serial {
+                if self.serial[input as usize] != serial {
                     return Ok(());
                 }
                 let target = match (&mut self.audio, &mut self.previous) {
@@ -905,11 +1009,12 @@ impl State {
                 self.retries[i] = 0;
             }
         }
+        let bitrate = self.config.as_ref().map_or(audio.bitrate, |c| c.bitrate(audio.bitrate));
         let mut counters = json!({
             "bytesSent":totals.udp_tx.bytes,"bytesReceived":totals.udp_rx.bytes,
             "packetsSent":current.0,"lostSent":current.1,
             "packetsReceived":self.downlink.0,"lostReceived":self.downlink.1,
-            "voiceBitrate":if audio.mic.activity().open {audio.bitrate}else{0}
+            "voiceBitrate":if audio.mic.activity().open {bitrate}else{0}
         });
         // Developer statistics (or any debug build): local only, never sent on.
         if cfg!(debug_assertions) || self.config.as_ref().is_some_and(|c| c.debug) {
@@ -918,6 +1023,7 @@ impl State {
                 "concealmentRequests":concealed,"rttMs":totals.path.rtt.as_millis(),
                 "lateTicks":self.late_ticks,"mostBlocksPerTick":self.most_blocks,
                 "fecLossPercent":(self.loss * 10.).round() / 10.,"frameMs":audio.mic.frame_ms(),
+                "profile":self.config.as_ref().and_then(|c| c.profile),
                 "timer1ms":self.timer_1ms,"audioPriority":self.audio_priority});
         }
         emit(json!({"event":"native.stats","channelId":self.channel,"counters":counters}));
@@ -989,8 +1095,19 @@ pub async fn connect(
     queues: Queues,
     events: impl Fn(String) -> Result<()> + Clone + Send + Sync + 'static,
 ) -> Result<()> {
-    let Queues { local, local_rx, capture_rx, control, control_rx, text_rx } = queues;
     let mut link = crate::transport::Transport::open(addr, host, verifier, ticket).await?;
+    attach(&mut link, queues, events).await
+}
+
+/// As `connect`, on a transport that is already open: one whose owner has
+/// read the server's hello and registered its device on the control stream.
+/// Records the server sent before this was called are the caller's to keep.
+pub async fn attach(
+    link: &mut crate::transport::Transport,
+    queues: Queues,
+    events: impl Fn(String) -> Result<()> + Clone + Send + Sync + 'static,
+) -> Result<()> {
+    let Queues { local, local_rx, capture_rx, control, control_rx, text_rx } = queues;
     let forward = events.clone();
     let receive = |data: String| -> Result<()> {
         let value: Value = serde_json::from_str(&data)?;

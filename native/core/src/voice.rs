@@ -1,0 +1,1372 @@
+//! The registered session: channel and member lists, and encrypted voice.
+//! The engine owns MLS, media keys and audio. This module decides when it
+//! may form a group: only in a channel the server admitted this device to,
+//! and only with devices whose signing keys are pinned here.
+use crate::{
+    audio_profile::{AudioDevice, AudioPrefs, Profile},
+    pins::Verdict,
+    session::{Connected, Error, Update, View, apply_event, members},
+    share::{Area, Choice, Event as ShareEvent, Permit, ShareView, Sharing},
+    sidebar::{Row, snapshot},
+};
+use invid_engine::session::{Input, Queues, attach};
+use serde_json::{Value, json};
+use std::time::Duration;
+use tokio::{
+    sync::{mpsc, watch},
+    time::Instant,
+};
+
+const AWAY_LOCKED: &str = "Come back from Away before changing mute or deafen.";
+
+pub enum Command {
+    ManageChannels {
+        snapshot: std::sync::Arc<Vec<Row>>,
+        ticket: u64,
+        change: crate::sidebar::Change,
+    },
+    ChannelFileNames {
+        channel: String,
+        files: Vec<crate::sidebar::ChannelFile>,
+        reply: tokio::sync::oneshot::Sender<std::collections::HashMap<String, String>>,
+    },
+    ChannelFileTransfer {
+        transfer: crate::sidebar::FileTransfer,
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+    },
+    Reorder(
+        std::sync::Arc<Vec<Row>>,
+        String,
+        crate::sidebar::Destination,
+    ),
+    Away(crate::away::Status, bool),
+    Activity,
+    Meter(std::sync::Weak<std::sync::atomic::AtomicU32>),
+    Join(String),
+    Leave,
+    /// The person's own mute and deafen. Deafened implies no microphone.
+    State {
+        muted: bool,
+        deafened: bool,
+    },
+    /// The voice profile, saved for later sessions and applied at once.
+    Profile(Profile),
+    /// The audio choices (devices, volumes, filters, activation), saved and
+    /// applied at once.
+    Audio(AudioPrefs),
+    /// The endpoints now present, as the shell listed them. A chosen device
+    /// that is not among them is replaced by the default meanwhile.
+    Devices(Vec<AudioDevice>),
+    /// Show a text channel: its history, then its new messages.
+    OpenText(String),
+    WriteText(String, String, crate::text::Write),
+    Attach(String, String, crate::text::Write, Vec<std::path::PathBuf>),
+    SaveAttachment(String, u64, usize, std::path::PathBuf),
+    ActText(String, u64, crate::text::Action),
+    OlderText(String),
+    TextPins(String, bool),
+    Threads(String, crate::text::Threads),
+    MarkRead(String, u64),
+    /// Encrypt and send a message to the open text channel.
+    SendText {
+        channel: String,
+        body: String,
+    },
+    /// Act on another member: poke, mute, move, kick, ban, time out, info.
+    Moderate {
+        user: u64,
+        action: crate::moderation::Action,
+    },
+    /// List the screens, windows and apps that can be shared.
+    ShareSources,
+    /// Share a screen or window into the voice channel, replacing a share
+    /// already running. Refused here when the grant does not allow it.
+    StartShare(Choice),
+    /// Stop this device's share, or the start in progress.
+    StopShare,
+    /// Show someone's share (this person's own for a preview), or nothing.
+    /// `area` is where, when the window's layout changed.
+    Watch {
+        user: Option<u64>,
+        area: Option<Area>,
+    },
+}
+
+impl Command {
+    pub fn file_names(
+        channel: String,
+        files: Vec<crate::sidebar::ChannelFile>,
+    ) -> (
+        Self,
+        tokio::sync::oneshot::Receiver<std::collections::HashMap<String, String>>,
+    ) {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        (
+            Self::ChannelFileNames {
+                channel,
+                files,
+                reply,
+            },
+            result,
+        )
+    }
+
+    pub fn transfer_file(
+        transfer: crate::sidebar::FileTransfer,
+    ) -> (Self, tokio::sync::oneshot::Receiver<Result<(), String>>) {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        (Self::ChannelFileTransfer { transfer, reply }, result)
+    }
+}
+
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct Voice {
+    /// The latest channel-management answer and its local form ticket.
+    pub channel_change: Option<crate::sidebar::ChangeResult>,
+    pub away: crate::away::Status,
+    /// The channel this device is in, once the server has admitted it.
+    pub channel: Option<String>,
+    /// A join request is waiting for the server's answer.
+    pub joining: bool,
+    /// Every member confirmed the same group and media keys are in use.
+    pub secured: bool,
+    pub muted: bool,
+    pub deafened: bool,
+    pub server_muted: bool,
+    /// This device's microphone is sending speech.
+    pub talking: bool,
+    /// Other people heard speaking now.
+    pub speaking: Vec<u64>,
+    /// The last thing that went wrong, in words for the person.
+    pub notice: Option<String>,
+    /// The chosen voice profile sets the bitrate under the channel's cap,
+    /// the capture channel count, and the playout delay.
+    pub profile: Profile,
+    /// The audio choices in effect.
+    pub audio: Box<AudioPrefs>,
+    /// The last device list given, if any.
+    pub devices: Option<Vec<AudioDevice>>,
+    /// Screen sharing: whether this device may share and why not, its own
+    /// share, and whose shares arrive.
+    pub share: Box<ShareView>,
+}
+
+/// How long a roster may wait for the device list that names its members.
+const PINS: Duration = Duration::from_secs(5);
+
+struct Session<'a> {
+    reorder: Option<u64>,
+    change: Option<(u64, u64, &'static str, crate::sidebar::Change)>,
+    away: &'a mut crate::away::Away,
+    hold: Option<bool>,
+    hello: &'a mut Value,
+    pins: Option<&'a mut crate::pins::Pins>,
+    device: Option<&'a crate::device::Device>,
+    profile: Option<&'a crate::migration::NativeProfile>,
+    tx: &'a watch::Sender<Option<Update>>,
+    control: mpsc::Sender<String>,
+    local: mpsc::Sender<Input>,
+    view: View,
+    me: u64,
+    server: String,
+    next: u64,
+    /// The request ID and channel of a join the server has not answered.
+    asked: Option<(u64, String)>,
+    /// A roster whose devices are not all listed yet, and when to give up.
+    roster: Option<(Value, Instant)>,
+    /// Channels, categories and grants arrive separately: when an
+    /// inconsistent set must have settled.
+    settling: Option<Instant>,
+    /// Encrypted text, when this device has a registered identity.
+    text: Option<crate::text::Text>,
+    moderation: crate::moderation::Moderation,
+    sharing: Sharing,
+    /// The generation of the last roster handed to the engine.
+    generation: Option<String>,
+    /// The screenshare permission of the last grant for it.
+    grant: Option<bool>,
+    /// Where shares are shown, as the window last said.
+    area: Option<Area>,
+}
+
+impl Session<'_> {
+    fn publish(&mut self) -> Result<(), Error> {
+        if let Some(channel) = &self.view.text.channel {
+            let grant_channel = self.view.text.parent.as_ref().unwrap_or(channel);
+            let grants = self.hello["channelPermissions"][grant_channel].as_array();
+            let has = |permission: &str| grants.is_some_and(|p| p.iter().any(|v| v == permission));
+            self.view.text.can_create =
+                self.view.text.parent.is_none() && has("thread.create") && has("text.send");
+            self.view.text.can_manage = has("text.manage");
+            self.view.text.can_attach = has("text.attach") && has("text.send");
+            self.view.text.can_react = has("text.react");
+        }
+        self.refresh_share();
+        let update = if self.settling.is_some() {
+            Update::Synchronising
+        } else {
+            Update::Ready(self.view.clone())
+        };
+        self.tx.send(Some(update)).map_err(|_| Error::Transport)
+    }
+
+    fn request(&mut self, mut record: Value) -> Result<u64, Error> {
+        self.next += 1;
+        record["id"] = json!(self.next);
+        self.control
+            .try_send(record.to_string())
+            .map_err(|_| Error::Transport)?;
+        Ok(self.next)
+    }
+
+    fn engine(&self, record: Value) -> Result<(), Error> {
+        self.local
+            .try_send(Input::Local(record.to_string()))
+            .map_err(|_| Error::Transport)
+    }
+
+    fn row(&self, channel: &str) -> Option<(bool, bool)> {
+        self.view.channels.iter().find_map(|row| match row {
+            Row::Voice {
+                id,
+                can_connect,
+                can_speak,
+                ..
+            } if id == channel => Some((*can_connect, *can_speak)),
+            _ => None,
+        })
+    }
+
+    /// Tell the engine what it may capture and play. The relay enforces the
+    /// same microphone rule; this keeps the device closed as well.
+    fn configure(&self, channel: &str) -> Result<(), Error> {
+        let voice = &self.view.voice;
+        let may_talk = self.settling.is_none()
+            && self.row(channel).is_some_and(|(_, speak)| speak)
+            && !voice.server_muted;
+        let mut config = json!({"op":"local.config","channelId":channel,
+            "muted":voice.muted,"deafened":voice.deafened,"mayTalk":may_talk,
+            "held":self.hold == Some(true),"pushMuted":voice.audio.activation == crate::audio_profile::Activation::Ptt && self.hold.is_none(),"profile":voice.profile});
+        if let (Some(base), Some(audio)) = (
+            config.as_object_mut(),
+            voice
+                .audio
+                .engine_fields(voice.devices.as_deref())
+                .as_object(),
+        ) {
+            base.extend(audio.clone());
+        }
+        self.engine(config)
+    }
+
+    /// Out of voice on this device: stop capture and playback and drop keys.
+    fn silence(&mut self, notice: Option<String>) -> Result<(), Error> {
+        self.roster = None;
+        self.asked = None;
+        self.hold = None;
+        let voice = &mut self.view.voice;
+        voice.channel = None;
+        voice.joining = false;
+        voice.secured = false;
+        voice.talking = false;
+        voice.speaking.clear();
+        if notice.is_some() {
+            voice.notice = notice;
+        }
+        self.leave_group();
+        self.engine(json!({"op":"local.leave"}))
+    }
+
+    /// The group is gone: its grant, its shares and this device's own.
+    fn leave_group(&mut self) {
+        self.generation = None;
+        self.grant = None;
+        self.end_shares();
+    }
+
+    /// Another channel: this device's share belongs to the one it started
+    /// in, and the shares there are not this channel's. The new channel's
+    /// roster and grant may already have arrived, so they stay.
+    fn end_shares(&mut self) {
+        let share = &mut self.view.voice.share;
+        if self.sharing.sharing() {
+            self.sharing.stop(share);
+        }
+        share.sharers.clear();
+    }
+
+    /// Whether this device may share now, from the grant and the channel.
+    fn permit(&self) -> Permit {
+        let voice = &self.view.voice;
+        let channel = voice.channel.as_deref().and_then(|id| {
+            (self.hello["channels"].as_array()?.iter())
+                .find(|ch| ch["id"] == id)
+                .and_then(|ch| ch["screenshare"].as_bool())
+        });
+        Permit {
+            in_channel: voice.channel.is_some(),
+            secured: voice.secured,
+            grant: self.grant,
+            channel,
+        }
+    }
+
+    /// Says why sharing is refused, and stops a share that may not go on.
+    fn refresh_share(&mut self) {
+        let refusal = crate::share::refusal(self.permit());
+        let share = &mut self.view.voice.share;
+        share.refusal = refusal.map(|(reason, _)| reason.to_owned());
+        if let Some((reason, true)) = refusal
+            && self.sharing.sharing()
+        {
+            self.sharing.stop(share);
+            if self.view.voice.channel.is_some() {
+                share.notice = Some(reason.to_owned());
+            }
+        }
+    }
+
+    /// Asks the engine to show or stop showing `user`'s share. This
+    /// person's own share is the engine's preview.
+    fn surface(&self, user: u64, shown: bool) -> Result<(), Error> {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            let area = self.area.unwrap_or(Area {
+                width: 1280,
+                height: 720,
+                ..Default::default()
+            });
+            // Only Windows takes a parent window. Elsewhere the presenter
+            // learns whose share a tile shows from it.
+            let parent = if cfg!(windows) {
+                area.parent
+            } else {
+                user as isize
+            };
+            let surface = shown.then_some(invid_engine::video::Surface {
+                parent,
+                x: area.x,
+                y: area.y,
+                width: area.width.max(1),
+                height: area.height.max(1),
+            });
+            let user = if user == self.me { 0 } else { user };
+            self.local
+                .try_send(Input::Surface(user, surface))
+                .map_err(|_| Error::Transport)
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = (user, shown);
+            Ok(())
+        }
+    }
+
+    /// Shows the share being watched, once the codec is ready.
+    fn show(&mut self) -> Result<(), Error> {
+        let Some(user) = self.view.voice.share.watching else {
+            return Ok(());
+        };
+        if self.view.voice.channel.is_none() {
+            return Ok(());
+        }
+        if self.sharing.codec() {
+            self.surface(user, true)
+        } else {
+            self.view.voice.share.notice = Some("Getting the video codec…".into());
+            Ok(())
+        }
+    }
+
+    fn share_event(&mut self, event: ShareEvent) -> Result<(), Error> {
+        let share = &mut self.view.voice.share;
+        match event {
+            ShareEvent::Listed(found) => self.sharing.listed(share, found),
+            ShareEvent::Started(serial, result) => self.sharing.started(share, serial, result),
+            ShareEvent::Ended(serial, reason) => self.sharing.ended(share, serial, reason),
+            ShareEvent::Codec(serial, result) => {
+                if !self.sharing.current_watch(serial) {
+                    return Ok(());
+                }
+                match result {
+                    Ok(()) => {
+                        share.notice = None;
+                        self.show()?;
+                    }
+                    Err(error) => share.notice = Some(error),
+                }
+            }
+        }
+        self.publish()
+    }
+
+    fn command(&mut self, command: Command) -> Result<(), Error> {
+        match command {
+            Command::Meter(slot) => {
+                return self
+                    .local
+                    .try_send(Input::Meter(slot))
+                    .map_err(|_| Error::Transport);
+            }
+            Command::Join(channel) => {
+                if self.asked.is_some() || self.view.voice.channel.as_deref() == Some(&channel) {
+                    return Ok(());
+                }
+                if self.device.is_none() || self.pins.is_none() {
+                    self.view.voice.notice = Some("This device cannot join voice.".into());
+                    return self.publish();
+                }
+                if !self.row(&channel).is_some_and(|(connect, _)| connect) {
+                    self.view.voice.notice = Some("You cannot join this channel.".into());
+                    return self.publish();
+                }
+                self.hold = None;
+                // The engine has its settings before any roster can arrive.
+                self.configure(&channel)?;
+                let id = self.request(json!({"op":"channel.join","channelId":channel}))?;
+                self.asked = Some((id, channel));
+                self.view.voice.joining = true;
+                self.view.voice.notice = None;
+            }
+            Command::Leave => {
+                if self.view.voice.channel.is_none() && self.asked.is_none() {
+                    return Ok(());
+                }
+                self.request(json!({"op":"channel.leave"}))?;
+                self.silence(None)?;
+            }
+            Command::ManageChannels {
+                snapshot,
+                ticket,
+                change,
+            } => {
+                let request = if change.requires_channel_manager()
+                    && !self.view.board.standing.can_manage_channels()
+                {
+                    Err("You do not have permission to manage channels.")
+                } else if self.settling.is_some()
+                    || !std::sync::Arc::ptr_eq(&snapshot, &self.view.channels)
+                {
+                    Err("The channel list changed. Reopen the editor.")
+                } else if self.change.is_some() || self.reorder.is_some() {
+                    Err("Wait for the current channel change to finish.")
+                } else {
+                    change.record(&self.view.channels)
+                };
+                match request {
+                    Ok((request, success)) => {
+                        self.change = Some((self.request(request)?, ticket, success, change));
+                    }
+                    Err(error) => {
+                        self.view.voice.channel_change = Some(crate::sidebar::ChangeResult {
+                            ticket,
+                            error: Some(error),
+                            files: None,
+                        });
+                    }
+                }
+            }
+            Command::ChannelFileNames {
+                channel,
+                files,
+                reply,
+            } => {
+                let visible = self.view.channels.iter().any(|row| {
+                    matches!(row,
+                    Row::Voice { id, .. } | Row::Text { id, .. } if id == &channel)
+                });
+                if let Some(text) = &mut self.text
+                    && visible
+                    && self.settling.is_none()
+                    && files.iter().all(|file| file.channel_id == channel)
+                {
+                    text.file_names(channel, files, reply);
+                }
+            }
+            Command::ChannelFileTransfer { transfer, reply } => {
+                let channel = transfer.channel();
+                let permitted = (self.view.channels.iter()).any(|row| match row {
+                    Row::Voice { id, details, .. } | Row::Text { id, details, .. }
+                        if id == channel =>
+                    {
+                        !matches!(transfer, crate::sidebar::FileTransfer::Upload { .. })
+                            || details.can_upload_files
+                    }
+                    _ => false,
+                });
+                if let Some(text) = &mut self.text
+                    && permitted
+                    && self.settling.is_none()
+                {
+                    text.channel_file(transfer, reply);
+                } else {
+                    let _ = reply.send(Err("Channel file transfer is unavailable.".into()));
+                }
+            }
+            Command::Reorder(snapshot, source, to) => {
+                if !self.view.board.standing.can_manage_channels() {
+                    self.view.voice.notice = Some("You cannot reorder channels.".into());
+                } else if self.settling.is_some()
+                    || !std::sync::Arc::ptr_eq(&snapshot, &self.view.channels)
+                    || self.reorder.is_some()
+                    || self.change.is_some()
+                {
+                    self.view.voice.notice =
+                        Some("The channel list changed or is updating. Try again.".into());
+                } else if let Some(ids) =
+                    crate::sidebar::reordered(&self.hello["channels"], &source, to)
+                {
+                    self.reorder = Some(self.request(json!({"op":"channel.reorder","ids":ids}))?);
+                    self.view.voice.notice = Some("Updating channel order…".into());
+                } else {
+                    self.view.voice.notice =
+                        Some("Move within the same channel type and category.".into());
+                }
+            }
+            Command::Activity => {
+                if self.view.voice.talking {
+                    self.request(json!({"op":"activity"}))?;
+                }
+                return Ok(());
+            }
+            Command::Away(status, mute) => {
+                self.hold = None;
+                if self.view.voice.notice.as_deref() == Some(AWAY_LOCKED) {
+                    self.view.voice.notice = None;
+                }
+                self.away.set(&mut self.view.voice, status, mute);
+                self.reconfigure()?;
+                let v = &self.view.voice;
+                self.request(json!({"op":"voice.state","away":status!=crate::away::Status::Here,"awayMessage":"","muted":v.muted,"deafened":v.deafened}))?;
+            }
+            Command::State { muted, deafened } => {
+                if self.away.locked() {
+                    self.view.voice.notice = Some(AWAY_LOCKED.into());
+                    return self.publish();
+                }
+                let voice = &mut self.view.voice;
+                if (voice.muted, voice.deafened) == (muted, deafened) {
+                    return Ok(());
+                }
+                self.hold = None;
+                (voice.muted, voice.deafened) = (muted, deafened);
+                self.request(json!({"op":"voice.state","muted":muted,"deafened":deafened}))?;
+                if let Some(profile) = self.profile {
+                    profile.remember_mute(muted, deafened);
+                }
+                self.reconfigure()?;
+            }
+            Command::Threads(channel, action) => {
+                if let Some(text) = self.text.as_mut() {
+                    text.request(crate::text::Request::Threads(channel, action));
+                }
+            }
+            Command::TextPins(channel, show) => {
+                if let Some(text) = self.text.as_mut() {
+                    text.request(crate::text::Request::Pins(channel, show));
+                }
+            }
+            Command::OlderText(channel) => {
+                if let Some(text) = self.text.as_mut() {
+                    text.request(crate::text::Request::Older(channel))
+                }
+            }
+            Command::MarkRead(channel, id) => {
+                if let Some(text) = self.text.as_mut() {
+                    text.request(crate::text::Request::Mark(channel, id))
+                }
+            }
+            Command::Attach(channel, body, mode, paths) => {
+                if let Some(text) = self.text.as_mut()
+                    && self.view.text.channel.as_ref() == Some(&channel)
+                    && self.view.text.can_attach
+                {
+                    text.request(crate::text::Request::Send {
+                        channel,
+                        body,
+                        mode,
+                        paths,
+                    });
+                }
+                return Ok(());
+            }
+            Command::SaveAttachment(channel, id, index, path) => {
+                if let Some(text) = self.text.as_mut() {
+                    text.request(crate::text::Request::Save(channel, id, index, path));
+                }
+                return Ok(());
+            }
+            Command::WriteText(channel, body, mode) => {
+                if let Some(text) = self.text.as_mut() {
+                    text.request(crate::text::Request::Send {
+                        paths: Vec::new(),
+                        channel,
+                        body,
+                        mode,
+                    });
+                }
+                return Ok(());
+            }
+            Command::ActText(channel, id, action) => {
+                if let Some(text) = self.text.as_mut() {
+                    text.request(crate::text::Request::Act(channel, id, action));
+                }
+                return Ok(());
+            }
+            Command::OpenText(channel) => {
+                let parent = self
+                    .view
+                    .text
+                    .threads
+                    .as_ref()
+                    .and_then(|list| list.iter().find(|t| t.id == channel))
+                    .map(|t| t.parent_id.clone());
+                let required = parent.as_ref().unwrap_or(&channel);
+                let readable = self.view.channels.iter().any(|row| match row {
+                    Row::Text { id, .. } | Row::Voice { id, .. } => id == required,
+                    Row::Category { .. } => false,
+                });
+                match self.text.as_mut() {
+                    Some(text) if readable => {
+                        text.request(crate::text::Request::Open(channel, parent))
+                    }
+                    _ => {
+                        *self.view.text = crate::text::TextView {
+                            channel: Some(channel),
+                            notice: Some("Encrypted text is unavailable on this device.".into()),
+                            ..Default::default()
+                        };
+                    }
+                }
+            }
+            Command::SendText { channel, body } => {
+                if let Some(text) = self.text.as_mut() {
+                    text.request(crate::text::Request::Send {
+                        paths: Vec::new(),
+                        channel,
+                        body,
+                        mode: crate::text::Write::New,
+                    });
+                }
+                return Ok(());
+            }
+            Command::Moderate { user, action } => return self.moderate(user, action),
+            Command::ShareSources => {
+                self.sharing.list();
+                return Ok(());
+            }
+            Command::StartShare(choice) => {
+                let refusal = crate::share::refusal(self.permit());
+                match (refusal, self.view.voice.channel.clone()) {
+                    (None, Some(channel)) => {
+                        self.sharing
+                            .start(&mut self.view.voice.share, choice, channel)
+                    }
+                    (refusal, _) => {
+                        self.view.voice.share.notice = Some(
+                            refusal
+                                .map_or("Join a voice channel to share your screen.", |r| r.0)
+                                .into(),
+                        )
+                    }
+                }
+            }
+            Command::StopShare => {
+                self.sharing.stop(&mut self.view.voice.share);
+                self.view.voice.share.notice = None;
+            }
+            Command::Watch { user, area } => {
+                let share = &mut self.view.voice.share;
+                let previous = share.watching.filter(|old| Some(*old) != user);
+                share.watching = user;
+                if area.is_some() {
+                    self.area = area;
+                }
+                if let Some(old) = previous {
+                    self.surface(old, false)?;
+                }
+                self.show()?;
+            }
+            Command::Audio(audio) => {
+                let audio = audio.sanitised();
+                if *self.view.voice.audio == audio {
+                    return Ok(());
+                }
+                if self.view.voice.audio.activation != audio.activation
+                    || self.view.voice.audio.ptt_key != audio.ptt_key
+                {
+                    self.hold = None;
+                }
+                *self.view.voice.audio = audio;
+                if let Some(saved) = self.profile
+                    && saved.save_audio_prefs(&self.view.voice.audio).is_err()
+                {
+                    self.view.voice.notice =
+                        Some("Audio settings apply until Invid closes.".into());
+                }
+                self.reconfigure()?;
+            }
+            Command::Devices(list) => {
+                if self.view.voice.devices.as_ref() == Some(&list) {
+                    return Ok(());
+                }
+                self.view.voice.devices = Some(list);
+                // Reapply even if both IDs still resolve to the system default.
+                // A previously absent default may now be available.
+                self.reconfigure()?;
+                self.local
+                    .try_send(Input::DevicesChanged)
+                    .map_err(|_| Error::Transport)?;
+            }
+            Command::Profile(profile) => {
+                if self.view.voice.profile == profile {
+                    return Ok(());
+                }
+                self.view.voice.profile = profile;
+                if let Some(saved) = self.profile
+                    && saved.save_voice_profile(profile).is_err()
+                {
+                    self.view.voice.notice =
+                        Some("The audio profile applies until Invid closes.".into());
+                }
+                // A join waiting for its answer already has the old settings.
+                let channel = (self.view.voice.channel.clone())
+                    .or_else(|| self.asked.as_ref().map(|(_, c)| c.clone()));
+                if let Some(channel) = channel {
+                    self.configure(&channel)?;
+                }
+            }
+        }
+        self.publish()
+    }
+
+    /// Send the current settings to the channel this device is in or is
+    /// joining (a join waiting for its answer already has the old ones).
+    fn reconfigure(&self) -> Result<(), Error> {
+        let channel = (self.view.voice.channel.clone())
+            .or_else(|| self.asked.as_ref().map(|(_, c)| c.clone()));
+        match channel {
+            Some(channel) => self.configure(&channel),
+            None => Ok(()),
+        }
+    }
+
+    fn moderate(&mut self, user: u64, action: crate::moderation::Action) -> Result<(), Error> {
+        use crate::e2ee::{Protected, seal_poke};
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let (me, device, pins) = (self.me, self.device, self.pins.as_deref());
+        let seal = |to: u64, text: &str| {
+            let (device, pins) = (device?, pins?);
+            let keys = Protected {
+                device: device.bundle.device_id.clone(),
+                credential: zeroize::Zeroizing::new(device.credential.clone()),
+            };
+            let trust = pins.trust();
+            let recipients: Vec<_> = (trust.devices.values())
+                .filter(|b| b.user_id == to)
+                .collect();
+            seal_poke(&keys, me, to, &recipients, text, now).ok()
+        };
+        if let Some((record, name, action)) =
+            self.moderation
+                .prepare(&mut self.view, user, action, now, seal)
+        {
+            let id = self.request(record)?;
+            self.moderation.sent(id, name, action);
+        }
+        self.publish()
+    }
+
+    /// A `poke` event: open its note, if any, with this device's keys.
+    fn poked(&mut self, event: &Value) {
+        use crate::e2ee::{Protected, open_poke};
+        let (me, device, pins) = (self.me, self.device, self.pins.as_deref());
+        let open = |sealed: &crate::e2ee::SealedPoke| {
+            let (device, pins) = (device?, pins?);
+            let keys = Protected {
+                device: device.bundle.device_id.clone(),
+                credential: zeroize::Zeroizing::new(device.credential.clone()),
+            };
+            let trust = pins.trust();
+            let sender = (trust.pinned.get(&sealed.device)).filter(|b| b.user_id == sealed.from);
+            open_poke(sealed, &keys, me, sender).ok()
+        };
+        self.moderation.poked(&mut self.view, event, open);
+    }
+
+    fn standing(&mut self) {
+        self.view.board.standing = crate::moderation::Standing::read(self.hello, self.me);
+    }
+
+    fn answered(&mut self, reply: &Value) -> Result<(), Error> {
+        if let Some((_, ticket, success, change)) =
+            self.change.take_if(|(id, _, _, _)| reply["re"] == *id)
+        {
+            let mut error =
+                (reply["ok"] != true).then(|| match (&change, reply["error"].as_str()) {
+                    (crate::sidebar::Change::DeleteFile { .. }, Some("forbidden")) => {
+                        "You do not have permission to delete this file."
+                    }
+                    (crate::sidebar::Change::DeleteFile { .. }, Some("not_found")) => {
+                        "This file is no longer available."
+                    }
+                    _ => crate::sidebar::refusal(reply),
+                });
+            let files = if error.is_none()
+                && let crate::sidebar::Change::ListFiles { channel } = &change
+            {
+                let listed = serde_json::from_value::<crate::sidebar::ChannelFiles>(reply.clone())
+                    .ok()
+                    .filter(|files| files.files.iter().all(|file| &file.channel_id == channel));
+                if listed.is_none() {
+                    error = Some("The server returned an invalid file list.");
+                }
+                listed
+            } else {
+                None
+            };
+            self.view.voice.channel_change = Some(crate::sidebar::ChangeResult {
+                ticket,
+                error,
+                files,
+            });
+            self.view.voice.notice = Some(error.unwrap_or(success).into());
+            return self.publish();
+        }
+        if self.reorder.take_if(|id| reply["re"] == *id).is_some() {
+            self.view.voice.notice = Some(
+                if reply["ok"] == true {
+                    "Channel order updated."
+                } else {
+                    "The server refused the channel order."
+                }
+                .into(),
+            );
+            return self.publish();
+        }
+        let Some((id, channel)) = self.asked.take_if(|(id, _)| reply["re"] == *id) else {
+            return Ok(());
+        };
+        let _ = id;
+        self.view.voice.joining = false;
+        if reply["ok"] == true {
+            self.end_shares();
+            self.view.voice.channel = Some(channel);
+            self.view.voice.secured = false;
+            return self.publish();
+        }
+        let notice = match reply["error"].as_str() {
+            Some("full") => "This channel is full.".to_owned(),
+            Some("forbidden") => "You cannot join this channel.".to_owned(),
+            Some("not_found") => "This channel no longer exists.".to_owned(),
+            Some("busy") => match reply["retryAfter"].as_u64() {
+                Some(seconds) => format!("Voice could not be secured. Try again in {seconds} s."),
+                None => "Voice is busy. Try again shortly.".to_owned(),
+            },
+            _ => "The server refused the join.".to_owned(),
+        };
+        self.view.voice.notice = Some(notice);
+        // A refused switch leaves this device where it was.
+        match self.view.voice.channel.clone() {
+            Some(current) => self.configure(&current)?,
+            None => self.engine(json!({"op":"local.leave"}))?,
+        }
+        self.publish()
+    }
+
+    fn devices(&mut self, list: &Value) -> Result<(), Error> {
+        let Some(pins) = self.pins.as_deref_mut() else {
+            return Ok(());
+        };
+        let change = pins.set(list)?;
+        let trust = pins.trust();
+        if let Some(profile) = self.profile {
+            // An unsaved pin would be trusted again as new after a restart.
+            profile
+                .save_pins(change.writes)
+                .map_err(|_| Error::Credential)?;
+        }
+        if let Some(text) = self.text.as_mut() {
+            text.trust(trust);
+        }
+        if !change.changed.is_empty() {
+            self.moderation
+                .log_security(&mut self.view, &change.changed);
+            let names: Vec<_> = (self.view.members.iter())
+                .filter(|m| change.changed.contains(&m.id))
+                .map(|m| m.username.as_str())
+                .collect();
+            self.view.voice.notice = Some(if names.is_empty() {
+                "Someone's devices changed.".into()
+            } else {
+                format!("Devices changed for {}.", names.join(", "))
+            });
+            self.publish()?;
+        }
+        self.approve()
+    }
+
+    /// Hand a roster to the engine once every member's key is pinned.
+    fn approve(&mut self) -> Result<(), Error> {
+        let Some((event, until)) = self.roster.take() else {
+            return Ok(());
+        };
+        let (Some(pins), Some(device)) = (self.pins.as_deref(), self.device) else {
+            return Ok(());
+        };
+        match pins.approves(&event["roster"]) {
+            Verdict::Approved => {
+                self.generation = event["generation"].as_str().map(str::to_owned);
+                self.engine(json!({"op":"local.roster","server":self.server,
+                "channelId":event["channelId"],"generation":event["generation"],
+                "roster":event["roster"],"device":device.bundle.device_id,
+                "credential":device.credential}))
+            }
+            Verdict::Waiting if Instant::now() < until => {
+                self.roster = Some((event, until));
+                Ok(())
+            }
+            _ => {
+                self.request(json!({"op":"channel.leave"}))?;
+                self.silence(Some("A voice device could not be verified.".into()))?;
+                self.publish()
+            }
+        }
+    }
+
+    fn record(&mut self, data: &str) -> Result<(), Error> {
+        let mut event: Value = serde_json::from_str(data).map_err(|_| Error::Invalid)?;
+        if event.get("re").is_some() {
+            if self.text.as_mut().is_some_and(|text| text.reply(&event)) {
+                return Ok(());
+            }
+            if self.moderation.reply(&mut self.view, &event) {
+                return self.publish();
+            }
+            return self.answered(&event);
+        }
+        if let Some(text) = self.text.as_mut()
+            && let Some(name) = event["event"].as_str()
+            && (name.starts_with("text.")
+                || name.starts_with("e2ee.")
+                || matches!(
+                    name,
+                    "message"
+                        | "message.updated"
+                        | "thread"
+                        | "thread.deleted"
+                        | "pins"
+                        | "read"
+                        | "history"
+                        | "roles"
+                        | "overrides"
+                        | "presence"
+                ))
+        {
+            text.event(event.clone());
+        }
+        let reason = || event["reason"].as_str().unwrap_or("").to_owned();
+        let here = |voice: &Voice| {
+            voice.channel.is_some() && event["channelId"].as_str() == voice.channel.as_deref()
+        };
+        let logged = self
+            .moderation
+            .log_event(&mut self.view, &event, self.settling.is_none());
+        match event["event"].as_str().unwrap_or("") {
+            "presence" => {
+                let next = members(&event["members"])?;
+                self.moderation.log_presence(&mut self.view, next, &event);
+                let me = self.view.members.iter().find(|m| m.id == self.me);
+                let muted = me.is_some_and(|m| m.server_muted);
+                if muted != self.view.voice.server_muted {
+                    self.hold = None;
+                    self.view.voice.server_muted = muted;
+                    if let Some(channel) = self.view.voice.channel.clone() {
+                        self.configure(&channel)?;
+                    }
+                }
+            }
+            "devices" => return self.devices(&event["devices"]),
+            "poke" => self.poked(&event),
+            "me" => {
+                self.hello["me"] = event["me"].take();
+                self.standing();
+            }
+            "roles" => {
+                self.hello["roles"] = event["roles"].take();
+                self.standing();
+            }
+            "voice.roster" => {
+                // Only for the channel this device asked for or is in.
+                let wanted = self.asked.as_ref().map(|(_, channel)| channel.as_str());
+                let channel = event["channelId"].as_str();
+                if channel.is_none()
+                    || (channel != wanted && channel != self.view.voice.channel.as_deref())
+                {
+                    return Ok(());
+                }
+                // The engine keeps the confirmed group in use while the
+                // next is agreed, and reports only a change.
+                self.roster = Some((event, Instant::now() + PINS));
+                self.approve()?;
+            }
+            "voice.elsewhere" => {
+                self.silence(Some("Voice moved to your other device.".into()))?;
+            }
+            "moved" => match event["channelId"].as_str() {
+                Some(channel) => {
+                    self.end_shares();
+                    self.asked = None;
+                    self.view.voice.joining = false;
+                    self.hold = None;
+                    self.view.voice.channel = Some(channel.to_owned());
+                    self.view.voice.secured = false;
+                    self.view.voice.notice = Some("You were moved to another channel.".into());
+                    self.configure(channel)?;
+                }
+                None => {
+                    let reason = reason();
+                    self.silence(Some(if reason.is_empty() {
+                        "You were removed from the channel.".into()
+                    } else {
+                        format!("You were removed from the channel: {reason}")
+                    }))?;
+                }
+            },
+            "kicked" => return Err(Error::Kicked(reason())),
+            "banned" => return Err(Error::Banned),
+            "replaced" => return Err(Error::Replaced),
+            "closing" => {
+                self.publish()?;
+                return Err(Error::Closing);
+            }
+            "files" | "voice" if logged => {}
+            "native.secured" => {
+                if !here(&self.view.voice) {
+                    return Ok(());
+                }
+                self.view.voice.secured = event["active"] == true;
+                if !self.view.voice.secured && self.hold.take().is_some() {
+                    self.reconfigure()?;
+                }
+                if self.view.voice.secured {
+                    self.view.voice.notice = None;
+                }
+            }
+            "native.speech" => {
+                if !here(&self.view.voice) {
+                    return Ok(());
+                }
+                let speaking = event["speaking"] == true;
+                let voice = &mut self.view.voice;
+                if event["local"] == true {
+                    voice.talking = speaking;
+                } else if let Some(user) = event["user"].as_u64() {
+                    voice.speaking.retain(|id| *id != user);
+                    if speaking {
+                        voice.speaking.push(user);
+                    }
+                }
+            }
+            "voice.grant" => {
+                let room = event["room"].as_str();
+                if event["epoch"] == 1 {
+                    // A held generation's grant is the engine's business.
+                    if room.is_some() && room == self.generation.as_deref() {
+                        self.grant = Some(event["screenshare"] == true);
+                    }
+                } else if (event["expired"].as_str())
+                    .is_none_or(|expired| Some(expired) == self.generation.as_deref())
+                {
+                    self.grant = None;
+                }
+            }
+            "native.share" => {
+                if !here(&self.view.voice) {
+                    return Ok(());
+                }
+                let Some(user) = event["user"].as_u64() else {
+                    return Ok(());
+                };
+                let share = &mut self.view.voice.share;
+                share.sharers.retain(|id| *id != user);
+                if event["active"] == true {
+                    share.sharers.push(user);
+                    // The engine opens a viewer only when asked, and a new
+                    // group starts without one.
+                    if share.watching == Some(user) {
+                        self.show()?;
+                    }
+                }
+            }
+            "native.failure" => {
+                if !here(&self.view.voice) {
+                    return Ok(());
+                }
+                // A failed group is retried by the server with a new roster.
+                self.view.voice.notice = Some(
+                    if event["group"] == true {
+                        "Securing voice again."
+                    } else if event["input"] == true {
+                        "The microphone could not be opened."
+                    } else {
+                        "The speakers could not be opened."
+                    }
+                    .into(),
+                );
+            }
+            name if name.starts_with("native.") => return Ok(()),
+            _ => {
+                if !apply_event(self.hello, event.take())? {
+                    return Ok(());
+                }
+                let allowed = |s: &Self| {
+                    s.settling.is_none()
+                        && s.view
+                            .voice
+                            .channel
+                            .as_deref()
+                            .and_then(|id| s.row(id))
+                            .is_some_and(|(_, talk)| talk)
+                };
+                let was = allowed(self);
+                match snapshot(self.hello, &[]) {
+                    Ok(rows) => {
+                        self.settling = None;
+                        self.view.channels = rows.into();
+                    }
+                    // Hide the previous view until the set is consistent.
+                    Err(_) => {
+                        self.settling
+                            .get_or_insert_with(|| Instant::now() + Duration::from_secs(3));
+                    }
+                }
+                if was != allowed(self) {
+                    self.hold = None;
+                    self.reconfigure()?;
+                }
+            }
+        }
+        self.publish()
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        [self.settling, self.roster.as_ref().map(|(_, until)| *until)]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    fn overdue(&mut self) -> Result<(), Error> {
+        if self.settling.is_some_and(|at| at <= Instant::now()) {
+            return Err(Error::Invalid);
+        }
+        self.approve()
+    }
+}
+
+impl Connected {
+    /// Run the registered connection until it ends or the feed is dropped.
+    pub(crate) async fn follow(
+        &mut self,
+        tx: &watch::Sender<Option<Update>>,
+        commands: &mut mpsc::Receiver<Command>,
+        held: &mut watch::Receiver<Option<bool>>,
+        away: &mut crate::away::Away,
+    ) -> Result<(), Error> {
+        let initial = std::mem::take(&mut self.initial_events);
+        let me = self.hello["me"]["id"].as_u64().ok_or(Error::Invalid)?;
+        let server = (self.hello["server"]["id"].as_str())
+            .ok_or(Error::Invalid)?
+            .to_owned();
+        let (muted, deafened) =
+            (self.profile.as_deref()).map_or((false, false), |p| p.starts_muted());
+        let profile =
+            (self.profile.as_deref()).map_or_else(Profile::default, |p| p.voice_profile());
+        let audio = (self.profile.as_deref()).map_or_else(AudioPrefs::default, |p| p.audio_prefs());
+        let (control, control_rx) = mpsc::channel(256);
+        let (text_tx, text_rx) = mpsc::channel(256);
+        let (local, local_rx) = mpsc::channel(1024);
+        let (capture, capture_rx) = mpsc::channel(8);
+        let (share_events, mut shares) = mpsc::channel(16);
+        let codec = crate::video_codec::folder(self.profile.as_deref().map(|p| p.root.as_path()));
+        let (events, mut records) = mpsc::channel::<String>(1024);
+        let (text, mut text_view) = match (self.device.as_ref(), self.pins.as_ref()) {
+            (Some(device), Some(pins)) => {
+                let (text, view) = crate::text::Text::start(crate::text::Setup {
+                    media: self.media.clone(),
+                    device: device.bundle.device_id.clone(),
+                    credential: zeroize::Zeroizing::new(device.credential.clone()),
+                    me,
+                    server: server.clone(),
+                    address: pins.server().to_owned(),
+                    profile: self.profile.clone(),
+                    trust: pins.trust(),
+                    secrets: std::mem::take(&mut self.epochs),
+                    control: control.clone(),
+                    text: text_tx,
+                });
+                (Some(text), Some(view))
+            }
+            _ => (None, None),
+        };
+        let mut session = Session {
+            reorder: None,
+            change: None,
+            away,
+            hold: None,
+            hello: &mut self.hello,
+            pins: self.pins.as_mut(),
+            device: self.device.as_ref(),
+            profile: self.profile.as_deref(),
+            tx,
+            control: control.clone(),
+            local: local.clone(),
+            view: View {
+                channels: Default::default(),
+                members: Default::default(),
+                text: Default::default(),
+                board: Default::default(),
+                voice: Voice {
+                    muted,
+                    deafened,
+                    profile,
+                    audio: Box::new(audio),
+                    ..Default::default()
+                },
+            },
+            me,
+            server,
+            next: 1,
+            asked: None,
+            roster: None,
+            settling: None,
+            text,
+            moderation: Default::default(),
+            sharing: Sharing::new(share_events, capture, codec),
+            generation: None,
+            grant: None,
+            area: None,
+        };
+        if let Some(text) = session.text.as_mut() {
+            text.hello(session.hello);
+        }
+        if let Some(list) = session.hello.get("devices").cloned() {
+            session.devices(&list)?;
+        }
+        for event in initial {
+            // Device registration can supply roles and overrides missing from hello.
+            if let Some(text) = session.text.as_mut()
+                && matches!(
+                    event["event"].as_str(),
+                    Some("roles" | "presence" | "overrides" | "history" | "read" | "reads")
+                )
+            {
+                text.event(event.clone());
+            }
+            if event["event"] == "devices" {
+                session.devices(&event["devices"])?;
+            } else if matches!(event["event"].as_str(), Some("me" | "roles")) {
+                let key = event["event"].as_str().unwrap_or_default().to_owned();
+                session.hello[&key] = event[&key].clone();
+            } else {
+                apply_event(session.hello, event)?;
+            }
+        }
+        session.standing();
+        session.view.channels = snapshot(session.hello, &[])?.into();
+        if let Some(list) = session.hello.get("members") {
+            session.view.members = members(list)?;
+        }
+        session
+            .moderation
+            .log_start(&mut session.view, session.hello);
+        session.view.voice.server_muted =
+            (session.view.members.iter()).any(|m| m.id == me && m.server_muted);
+        session.away.restore(&mut session.view.voice);
+        let v = &session.view.voice;
+        if v.away != crate::away::Status::Here {
+            session.request(
+                json!({"op":"voice.state","away":true,"muted":v.muted,"deafened":v.deafened}),
+            )?;
+        } else if muted || deafened {
+            session.request(json!({"op":"voice.state","muted":muted,"deafened":deafened}))?;
+        }
+        session.publish()?;
+        let queues = Queues {
+            local,
+            local_rx,
+            capture_rx,
+            control,
+            control_rx,
+            text_rx,
+        };
+        // A full queue means this loop stalled: end rather than lose a record.
+        let engine = attach(&mut self.transport, queues, move |record| {
+            events
+                .try_send(record)
+                .map_err(|_| "session stalled".into())
+        });
+        tokio::pin!(engine);
+        if let Some(channel) = self.rejoin.take() {
+            // Back after a lost connection: the server decides again.
+            session.command(Command::Join(channel))?;
+        }
+        held.borrow_and_update();
+        let result = async {
+            loop {
+                let wake = session.deadline();
+                tokio::select! {
+                    biased;
+                    change = held.changed() => {
+                        if change.is_err() { break Ok(()) }
+                        let next = *held.borrow_and_update();
+                        let v = &session.view.voice;
+                        if v.audio.activation == crate::audio_profile::Activation::Ptt && v.secured && !v.joining && !v.muted && !v.deafened && !v.server_muted && session.settling.is_none() && v.channel.as_deref().and_then(|id| session.row(id)).is_some_and(|(_,talk)|talk) {
+                            session.hold = next;
+                            session.reconfigure()?;
+                        }
+                    }
+                    record = records.recv() => match record {
+                        Some(record) => session.record(&record)?,
+                        None => break Err(Error::Transport),
+                    },
+                    // Records already queued are handled first, so a kick or ban
+                    // is reported as itself and not as a lost connection.
+                    _ = &mut engine => {
+                        while let Ok(record) = records.try_recv() {
+                            session.record(&record)?;
+                        }
+                        break Err(Error::Transport);
+                    }
+                    Ok(()) = async {
+                        match text_view.as_mut() {
+                            Some(view) => view.changed().await.map_err(|_| ()),
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        if let Some(view) = text_view.as_mut() {
+                            *session.view.text = view.borrow_and_update().clone();
+                        }
+                        session.publish()?;
+                    }
+                    Some(event) = shares.recv() => session.share_event(event)?,
+                    command = commands.recv() => match command {
+                        Some(command) => session.command(command)?,
+                        None => break Ok(()),
+                    },
+                    _ = async { tokio::time::sleep_until(wake.unwrap_or_else(Instant::now)).await }, if wake.is_some() => {
+                        session.overdue()?
+                    }
+                }
+            }
+        }
+        .await;
+        // Where to return to if this session is reopened.
+        self.rejoin = (session.view.voice.channel.take())
+            .or(session.asked.take().map(|(_, channel)| channel));
+        result
+    }
+}

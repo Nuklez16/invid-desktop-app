@@ -254,6 +254,10 @@ test("several devices: both get messages, and voice moves between them", async (
   await expect(laptop.getByRole("button", { name: "Take voice back" })).toBeVisible();
   await voiceUp(benPage);
   await channel(laptop, "Lobby").dblclick();
+  const moveVoice = laptop.getByRole("dialog", { name: "Move voice to this computer?" });
+  await expect(moveVoice).toBeVisible();
+  await voiceUp(benPage);
+  await moveVoice.getByRole("button", { name: "Join here", exact: true }).click();
   await voiceUp(laptop);
   await expect(benPage.getByRole("group", { name: "Voice" })).toContainText("Voice is on your other device", { timeout: 20_000 });
   await shot(benPage, "76-voice-elsewhere");

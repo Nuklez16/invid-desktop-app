@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# Only run on disposable Actions guests. A separate display, bus and keyring
+# belong to the test account. TLS traffic never leaves the guest.
+set -euo pipefail
+[[ $EUID == 0 && ${RUNNER_ENVIRONMENT:-} == github-hosted && ${GITHUB_REF:-} == refs/heads/master &&
+   ${GITHUB_REPOSITORY:-} == Nuklez16/invid-desktop-app ]]
+kind=$1
+case "$kind" in
+    deb|appimage|rpm) ;;
+    *) exit 2 ;;
+esac
+payload=$(realpath candidate)
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(mktemp -d)
+chmod 755 "$root"
+cp "$here/fixture.py" "$root/"
+cd "$root"
+bridge=$(python3 -c 'from fixture import PACKAGES; import sys; print(PACKAGES[sys.argv[1]][0].format("1.0.0"))' "$kind")
+curl --fail --location --silent --show-error --retry 3 --max-time 180 \
+    "https://github.com/Nuklez16/invid-desktop-app/releases/download/v1.0.0/$bridge" -o "$bridge"
+python3 - "$kind" "$bridge" <<'PY'
+from fixture import PACKAGES, Path, digest, sys
+if digest(Path(sys.argv[2])) != PACKAGES[sys.argv[1]][3]:
+    raise SystemExit("Bridge digest mismatch")
+PY
+useradd -m -s /bin/bash upgrade
+binary=/usr/bin/invid-desktop-app
+case "$kind" in
+    deb) apt-get -y install "./$bridge" ;;
+    rpm) dnf -y install "./$bridge" ;;
+    appimage)
+        binary=/home/upgrade/Invid.AppImage
+        install -m755 -o upgrade -g upgrade "$bridge" "$binary" ;;
+esac
+# Allow exactly the requested package manager through sudo on this guest.
+# The bridge tries a graphical privilege prompt first. Map that prompt to
+# unattended authorization for the real package transaction in this VM.
+if [[ $kind != appimage ]]; then
+    manager=dpkg
+    [[ $kind != rpm ]] || manager=rpm
+    printf 'upgrade ALL=(root) NOPASSWD: %s\n' "$(command -v "$manager")" >/etc/sudoers.d/invid-test
+    chmod 440 /etc/sudoers.d/invid-test
+    mkdir bin
+    printf '#!/bin/sh\nexec sudo -n "$@"\n' >bin/pkexec
+    chmod 755 bin/pkexec
+fi
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=InvidFixture -keyout ca.key -out ca.pem 2>/dev/null
+openssl req -newkey rsa:2048 -nodes -subj /CN=updates.invid.au -keyout leaf.key -out leaf.csr 2>/dev/null
+printf 'subjectAltName=DNS:updates.invid.au\nextendedKeyUsage=serverAuth\n' > extensions
+openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 -extfile extensions -out leaf.pem
+unlink ca.key
+if [[ $kind == rpm ]]; then
+    cp ca.pem /etc/pki/ca-trust/source/anchors/invid.crt
+    update-ca-trust
+else
+    cp ca.pem /usr/local/share/ca-certificates/invid.crt
+    update-ca-certificates
+fi
+printf '127.0.0.1 updates.invid.au\n' >> /etc/hosts
+[[ $(getent ahostsv4 updates.invid.au | awk '{print $1}' | sort -u) == 127.0.0.1 ]]
+python3 fixture.py "$payload" "$kind" &
+server=$!
+trap 'kill "$server" 2>/dev/null || true' EXIT
+for _ in {1..100}; do [[ -e ready ]] && break; sleep .1; done
+test -e ready
+# The worker enables the valid response only after seeing the corrupt download.
+mkdir markers
+chown upgrade markers
+ln -s markers/retry retry
+runuser -u upgrade -- env HOME=/home/upgrade PATH="$root/bin:$PATH" NO_PROXY=updates.invid.au \
+    XDG_RUNTIME_DIR=/home/upgrade/run XDG_DATA_HOME=/home/upgrade/data \
+    APPIMAGE_EXTRACT_AND_RUN=1 WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 \
+    bash -ec 'mkdir -m700 "$XDG_RUNTIME_DIR"; exec xvfb-run -a dbus-run-session -- bash -euo pipefail -s -- "$@"' bash "$binary" "$root" <<'TEST'
+cd "$HOME"
+app=$1
+work=$2
+before=$(sha256sum "$app")
+head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --foreground --unlock --components=secrets >/dev/null &
+keyring=$!
+gdbus wait --session --timeout 15 org.freedesktop.secrets
+wait_marker() {
+    for _ in {1..180}; do
+        [[ -e "$work/$1" ]] && return
+        sleep .5
+    done
+    echo "No $1 marker" >&2
+    exit 1
+}
+profile="$XDG_DATA_HOME/au.invid.desktop"
+setsid "$app" &
+old=$!
+wait_marker corrupt
+sleep 4
+kill -0 "$old"
+[[ $(sha256sum "$app") == "$before" && ! -e "$profile/handoff-v1.sealed" ]]
+kill -- "-$old"
+wait "$old" || true
+touch "$work/markers/retry"
+setsid "$app" &
+wait_marker valid
+wait_marker restarted
+[[ $(sha256sum "$app") != "$before" ]]
+cmp "$profile/handoff-v1.sealed" "$profile/native-profile-v1.sealed"
+timeout 45 xdotool search --onlyvisible --sync --name '^Invid$'
+kill -0 "$keyring"
+echo 'The installed bridge refused tampering and reopened the native profile after upgrade.'
+TEST
+case "$kind" in
+    deb) [[ $(dpkg-query -W -f='${Version}' invid-desktop) == '1.1.0' ]] ;;
+    rpm) [[ $(rpm -q --qf '%{VERSION}' invid-desktop) == '1.1.0' ]] ;;
+    appimage) cmp "$binary" "$payload/Invid.Desktop_1.1.0_amd64.AppImage" ;;
+esac

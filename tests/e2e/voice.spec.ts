@@ -855,6 +855,8 @@ test("chat: custom emoji from the panel, shortcuts, uploads, typing, away, the s
   await expect(person(benPage, "ana")).toHaveCount(0);
   await anaPage.reload();
   await anaPage.getByRole("button", { name: "Voice", exact: true }).click();
+  await anaPage.getByRole("dialog", { name: "Sync your saved servers?" })
+    .getByRole("button", { name: "Cancel" }).click();
   await anaPage.getByRole("region", { name: "Friday Night Squad" }).getByRole("button", { name: "Connect" }).click();
   await expect(person(benPage, "ana")).toHaveAttribute("aria-label", /muted/);
   await expect(anaPage.getByRole("button", { name: "Unmute microphone" })).toBeVisible();

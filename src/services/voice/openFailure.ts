@@ -20,3 +20,20 @@ export function openFailure(reason: string | null, port: number): VoiceError {
       return new VoiceError("unreachable", "The server closed the connection.");
   }
 }
+
+/**
+ * Whether a saved server may answer with a different server ID. Only when the
+ * person has just trusted a certificate other than the saved one: a rebuilt
+ * server has both a new certificate and a new ID. Without that say-so a
+ * changed ID is refused, as is one that another saved server holds (checked
+ * by the caller).
+ */
+export function identityChange(
+  saved: { pin?: string; serverId?: string } | undefined,
+  asked: { pin?: string; serverId?: string },
+  presented: string,
+): "same" | "rebuilt" | "refused" {
+  const expected = saved?.serverId ?? asked.serverId;
+  if (!expected || expected === presented) return "same";
+  return saved?.pin && asked.pin && asked.pin !== saved.pin ? "rebuilt" : "refused";
+}

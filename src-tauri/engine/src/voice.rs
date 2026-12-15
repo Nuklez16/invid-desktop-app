@@ -8,9 +8,18 @@ use crate::{
     media::{Receiver, Sender},
 };
 use quinn::Connection;
-use std::{collections::HashMap, sync::Weak, time::Instant};
+use std::{
+    collections::HashMap,
+    sync::Weak,
+    time::{Duration, Instant},
+};
 
 pub type Block = [f32; 240];
+pub(crate) type StereoBlock = [f32; 480];
+
+fn mono(block: &StereoBlock) -> Block {
+    std::array::from_fn(|i| (block[2 * i] + block[2 * i + 1]) * 0.5)
+}
 
 #[derive(Default, Clone, Copy)]
 pub struct Permission {
@@ -42,7 +51,7 @@ pub struct Microphone {
     echo: bool,
     gain: bool,
     suppression: Option<Suppression>,
-    pending: Option<Block>,
+    pending: Option<StereoBlock>,
     clock: u32,
     active: Weak<()>,
     capturing: bool,
@@ -81,16 +90,23 @@ impl Microphone {
         echo: bool,
         gain: bool,
         bitrate: u32,
+        stereo: bool,
     ) -> Result<()> {
+        let channels_changed = self.encoder.stereo() != stereo;
         if self.mode != settings.mode
             || self.suppression.is_some() != suppress
             || self.echo != echo
             || self.gain != gain
+            || channels_changed
         {
             self.echo = echo;
             self.gain = gain;
             self.close()?;
-            self.suppression = suppress.then(Suppression::default);
+            if channels_changed {
+                // The encoder changes channels while the SFrame sender keeps its counter.
+                self.encoder = VoiceEncoder::with_channels(self.size, bitrate, stereo)?;
+            }
+            self.suppression = suppress.then(|| Suppression::new(stereo));
         }
         self.mode = settings.mode;
         self.gate.configure(settings);
@@ -104,7 +120,7 @@ impl Microphone {
         self.duplex = None;
         self.gate.authorise(false, false);
         if self.suppression.is_some() {
-            self.suppression = Some(Suppression::default())
+            self.suppression = Some(Suppression::new(self.encoder.stereo()))
         }
         self.encoder.reset()?;
         Ok(())
@@ -122,7 +138,11 @@ impl Microphone {
             return Ok(false);
         }
         if !self.capturing && (self.echo || self.gain) {
-            self.duplex = Some(Duplex::new(self.echo, self.gain)?)
+            self.duplex = Some(Duplex::with_channels(
+                self.echo,
+                self.gain,
+                self.encoder.stereo(),
+            )?)
         }
         self.capturing = true;
         Ok(true)
@@ -139,11 +159,27 @@ impl Microphone {
         self.capturing
     }
     pub fn render(&mut self, block: Block) -> Result<()> {
+        self.render_stereo(std::array::from_fn(|i| block[i / 2]))
+    }
+
+    pub(crate) fn render_stereo(&mut self, block: StereoBlock) -> Result<()> {
         if let Some(filter) = &mut self.duplex {
-            filter.render(block)?
+            if self.encoder.stereo() {
+                filter.render_samples(&block)?
+            } else {
+                filter.render(mono(&block))?
+            }
         }
         Ok(())
     }
+    pub(crate) fn input_level(&self) -> f32 {
+        if self.capturing && self.active.strong_count() > 0 {
+            self.gate.rms()
+        } else {
+            0.
+        }
+    }
+
     pub fn activity(&self) -> Activity {
         if self.active.strong_count() == 0 {
             Activity::default()
@@ -158,36 +194,52 @@ impl Microphone {
         connection: &Connection,
         valid: impl Fn() -> bool,
     ) -> Result<()> {
+        self.capture_stereo(std::array::from_fn(|i| block[i / 2]), connection, valid)
+    }
+
+    pub(crate) fn capture_stereo(
+        &mut self,
+        mut block: StereoBlock,
+        connection: &Connection,
+        valid: impl Fn() -> bool,
+    ) -> Result<()> {
         if !self.capturing {
             return Ok(());
         }
         if !valid() || self.active.strong_count() == 0 || connection.close_reason().is_some() {
             return self.close();
         }
-        let mut samples = [0.; 480];
+        let channels = 1 + usize::from(self.encoder.stereo());
+        let block_len = 240 * channels;
+        if channels == 1 {
+            let mono = mono(&block);
+            block[..240].copy_from_slice(&mono);
+        }
+        let mut samples = [0.; 960];
         let count =
             if self.duplex.is_some() || self.suppression.is_some() || self.size.samples() == 480 {
                 let Some(first) = self.pending.take() else {
                     self.pending = Some(block);
                     return Ok(());
                 };
-                samples[..240].copy_from_slice(&first);
-                samples[240..].copy_from_slice(&block);
+                samples[..block_len].copy_from_slice(&first[..block_len]);
+                samples[block_len..2 * block_len].copy_from_slice(&block[..block_len]);
+                let samples = &mut samples[..2 * block_len];
                 if let Some(filter) = &mut self.duplex {
-                    filter.capture(&mut samples)?
+                    filter.capture(samples)?
                 }
                 if let Some(filter) = &mut self.suppression {
-                    filter.process(&mut samples)
+                    filter.process(samples)
                 }
-                480
+                2 * block_len
             } else {
-                samples[..240].copy_from_slice(&block);
-                240
+                samples[..block_len].copy_from_slice(&block[..block_len]);
+                block_len
             };
-        for frame in samples[..count].chunks_exact_mut(self.size.samples()) {
+        for frame in samples[..count].chunks_exact_mut(self.size.samples() * channels) {
             let timestamp = self.clock;
-            self.clock = self.clock.wrapping_add(frame.len() as u32);
-            self.gate.process(frame);
+            self.clock = self.clock.wrapping_add(self.size.samples() as u32);
+            self.gate.process_channels(frame, channels);
             if frame.iter().any(|s| *s != 0.) || self.gate.activity.open {
                 let mut encoded = [0; 512];
                 let n = self.encoder.encode(frame, &mut encoded)?;
@@ -212,7 +264,7 @@ struct Incoming {
     audio: Playout,
     volume: f32,
     meter: Option<Gate>,
-    second: Option<[f32; 480]>,
+    second: Option<StereoBlock>,
     speaking: bool,
 }
 
@@ -239,10 +291,8 @@ impl Mixer {
                     (peer, kind),
                     Incoming {
                         receiver: Receiver::new(group, device, peer, kind)?,
-                        audio: Playout::new(
-                            if kind == 2 { FrameSize::Ten } else { size },
-                            kind == 2,
-                        )?,
+                        // Opus places mono packets in both output channels.
+                        audio: Playout::new(if kind == 2 { FrameSize::Ten } else { size }, true)?,
                         volume: 1.,
                         meter,
                         second: None,
@@ -264,6 +314,15 @@ impl Mixer {
             } else {
                 0.
             };
+        }
+    }
+    /// The playout delay voice streams start from: the voice profile's
+    /// jitter target. Shared screen audio keeps its own, as it follows video.
+    pub fn jitter_target(&mut self, base: Duration) {
+        for (&(_, kind), stream) in &mut self.streams {
+            if kind == 1 {
+                stream.audio.set_base(base)
+            }
         }
     }
     pub fn receive(&mut self, packet: &[u8], now: Instant) -> Result<()> {
@@ -298,7 +357,7 @@ impl Mixer {
         now: Instant,
         gain: f32,
         mut activity: impl FnMut(u64, bool),
-    ) -> [f32; 480] {
+    ) -> StereoBlock {
         let mut out = [0.; 480];
         let active = self.active.strong_count() > 0;
         for (&(peer, kind), stream) in &mut self.streams {
@@ -309,26 +368,22 @@ impl Mixer {
                 }
                 continue;
             }
-            let block = stream.second.take().unwrap_or_else(|| {
+            let mut block = stream.second.take().unwrap_or_else(|| {
                 let mut pcm = [0.; 960];
-                let channels = if kind == 2 { 2 } else { 1 };
                 let len = if kind == 2 { 480 } else { self.size.samples() };
-                if stream.audio.pull(now, &mut pcm[..len * channels]).ok() != Some(len) {
+                if stream.audio.pull(now, &mut pcm[..len * 2]).ok() != Some(len) {
                     pcm.fill(0.)
                 }
                 if len == 480 {
-                    stream.second = Some(std::array::from_fn(|i| {
-                        pcm[240 * channels + i * channels / 2]
-                    }))
+                    stream.second = Some(pcm[480..].try_into().unwrap());
                 }
-                std::array::from_fn(|i| pcm[i * channels / 2])
+                pcm[..480].try_into().unwrap()
             });
             for (out, sample) in out.iter_mut().zip(block) {
                 *out += sample * stream.volume
             }
             if let Some(meter) = &mut stream.meter {
-                let mut mono: [f32; 240] = std::array::from_fn(|i| block[i * 2]);
-                meter.process(&mut mono);
+                meter.process_channels(&mut block, 2);
                 if stream.speaking != meter.activity.speaking {
                     stream.speaking = meter.activity.speaking;
                     activity(peer, stream.speaking);

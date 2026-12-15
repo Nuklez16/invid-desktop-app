@@ -1,0 +1,452 @@
+//! Direct Protocol 2 discovery. No website credentials, cookies, proxy,
+//! redirects or loopback tunnel are involved.
+use crate::{IdentityError, Servers, voice_tls::Target};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{Request, StatusCode, body::Bytes, client::conn::http1};
+use hyper_util::rt::TokioIo;
+use serde::Deserialize;
+use std::{net::Ipv6Addr, sync::Arc, time::Duration};
+use tokio::{task::AbortHandle, time::timeout};
+
+const MAX_RESPONSE: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    InvalidBookmark,
+    Untrusted([u8; 32]),
+    /// The certificate is not the saved one. Carries the one presented.
+    Changed([u8; 32]),
+    Identity(IdentityError),
+    /// A session or another change is in progress.
+    Busy,
+    Storage,
+    Transport,
+    Timeout,
+    InvalidResponse,
+    Protocol,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Info {
+    protocol: u32,
+    server_id: String,
+    password_required: bool,
+    online: u32,
+    max_users: u32,
+    version: String,
+    name: String,
+    #[serde(default)]
+    features: Vec<String>,
+}
+
+/// Only show values from a verified endpoint. A successful check does not
+/// imply that a voice session was established.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Status {
+    pub password_required: bool,
+    pub online: u32,
+    pub max_users: u32,
+}
+
+struct Cancel(AbortHandle);
+impl Drop for Cancel {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The only way to construct a verified destination is a fresh discovery.
+pub struct Verified<'a> {
+    pub(crate) bookmark: &'a crate::Bookmark,
+    pub(crate) fingerprint: [u8; 32],
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub status: Status,
+}
+
+impl Verified<'_> {
+    pub fn server_id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl Servers {
+    /// Check a saved server under a single deadline covering DNS through body.
+    pub async fn discover(&self, index: usize) -> Result<Status, Failure> {
+        Ok(self.verify(index).await?.status)
+    }
+
+    pub async fn verify(&self, index: usize) -> Result<Verified<'_>, Failure> {
+        self.verify_trusting(index, None).await
+    }
+
+    /// As `verify`, for a certificate a person has just confirmed by its
+    /// fingerprint: only that certificate is accepted.
+    pub async fn verify_trusting(
+        &self,
+        index: usize,
+        trusted: Option<[u8; 32]>,
+    ) -> Result<Verified<'_>, Failure> {
+        timeout(Duration::from_secs(10), self.fetch_info(index, trusted))
+            .await
+            .map_err(|_| Failure::Timeout)?
+    }
+
+    async fn fetch_info(
+        &self,
+        index: usize,
+        trusted: Option<[u8; 32]>,
+    ) -> Result<Verified<'_>, Failure> {
+        let bookmark = self.saved.get(index).ok_or(Failure::InvalidBookmark)?;
+        let (status, body, fingerprint, _) =
+            exchange(bookmark, trusted.or(bookmark.pin), None).await?;
+        if status != StatusCode::OK {
+            return Err(Failure::InvalidResponse);
+        }
+        let info: Info = serde_json::from_slice(&body).map_err(|_| Failure::InvalidResponse)?;
+        if info.protocol != 2 {
+            return Err(Failure::Protocol);
+        }
+        if info.max_users == 0
+            || info.name.trim().is_empty()
+            || info.version.is_empty()
+            || info.features.len() > 256
+        {
+            return Err(Failure::InvalidResponse);
+        }
+        self.verify_identity(bookmark, &fingerprint, &info.server_id, trusted.as_ref())
+            .map_err(Failure::Identity)?;
+        Ok(Verified {
+            bookmark,
+            fingerprint,
+            id: info.server_id,
+            name: info.name.trim().chars().take(100).collect(),
+            status: Status {
+                password_required: info.password_required,
+                online: info.online,
+                max_users: info.max_users,
+            },
+        })
+    }
+}
+
+/// A single background runtime for user-initiated checks. Dropping the caller's
+/// future cancels both the request and its connection driver.
+pub struct Discovery {
+    runtime: tokio::runtime::Runtime,
+    profile: Arc<crate::migration::NativeProfile>,
+    slot: Arc<tokio::sync::Mutex<()>>,
+    stopping: tokio::sync::watch::Sender<bool>,
+}
+
+impl Discovery {
+    pub(crate) fn new(profile: Arc<crate::migration::NativeProfile>) -> std::io::Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        Ok(Self {
+            runtime,
+            profile,
+            slot: Default::default(),
+            stopping: tokio::sync::watch::channel(false).0,
+        })
+    }
+
+    /// Called by the desktop outside the runtime after its window loop ends.
+    pub fn offline(&self) {
+        self.runtime.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.profile.offline()).await;
+        });
+    }
+
+    /// Call after the application event loop exits, outside the runtime.
+    pub fn shutdown(&self) {
+        self.stopping.send_replace(true);
+        self.runtime.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(3), self.slot.lock()).await;
+        });
+    }
+    /// Sign in explicitly and run the session on the core runtime. A
+    /// session that is lost is reopened with a fresh sign-in, and returns
+    /// to the voice channel it was in if that is still allowed.
+    pub fn connect(
+        &self,
+        index: usize,
+        password: Option<zeroize::Zeroizing<String>>,
+    ) -> crate::session::Feed {
+        use crate::session::Error;
+        let profile = self.profile.clone();
+        crate::session::Feed::start(
+            self.runtime.handle(),
+            self.slot.clone(),
+            Some(self.stopping.subscribe()),
+            true,
+            move || {
+                let (profile, password) = (profile.clone(), password.clone());
+                async move {
+                    let user = profile
+                        .remembered()
+                        .await
+                        .map_err(Error::Account)?
+                        .ok_or(Error::Account(crate::account::Error::Expired))?;
+                    profile
+                        .connect_account(index, user.id, password.as_ref().map(|p| p.as_str()))
+                        .await
+                }
+            },
+        )
+    }
+
+    pub fn check(&self, index: usize) -> impl Future<Output = Result<Status, Failure>> + use<> {
+        let servers = self.profile.servers();
+        let job = self
+            .runtime
+            .spawn(async move { servers.discover(index).await });
+        let cancel = Cancel(job.abort_handle());
+        async move {
+            let _cancel = cancel;
+            job.await.map_err(|_| Failure::Transport)?
+        }
+    }
+
+    /// Save the certificate a person confirmed by its fingerprint, after
+    /// checking that the server still presents it and that no other saved
+    /// server holds its identity. A rebuilt server is saved as it is now.
+    pub fn trust(
+        &self,
+        index: usize,
+        fingerprint: [u8; 32],
+    ) -> impl Future<Output = Result<Status, Failure>> + use<> {
+        let profile = self.profile.clone();
+        let slot = self.slot.clone();
+        let job = self.runtime.spawn(async move {
+            let _guard = slot.try_lock_owned().map_err(|_| Failure::Busy)?;
+            let servers = profile.servers();
+            let seen = servers.verify_trusting(index, Some(fingerprint)).await?;
+            let next = servers
+                .trusted(index, seen.fingerprint, &seen.id, &seen.name)
+                .map_err(|_| Failure::InvalidBookmark)?;
+            profile
+                .replace_servers(next)
+                .map_err(|_| Failure::Storage)?;
+            // Now it has an identity the account can hold: upload it. Failing
+            // or being signed out changes nothing here; the next round retries.
+            // A list reshuffled by the account would move the entry.
+            let _ = profile.sync_servers(&crate::account::Site).await;
+            if profile
+                .servers()
+                .bookmarks()
+                .get(index)
+                .and_then(|b| b.server_id.as_deref())
+                != Some(seen.id.as_str())
+            {
+                return Err(Failure::InvalidBookmark);
+            }
+            Ok(seen.status)
+        });
+        async move { job.await.map_err(|_| Failure::Transport)? }
+    }
+
+    /// Save a server a person typed in, then report its position. Connecting
+    /// to it asks them to confirm its certificate before anything is trusted.
+    pub fn add(
+        &self,
+        address: &str,
+        name: &str,
+    ) -> impl Future<Output = Result<usize, crate::AddError>> + use<> {
+        use crate::AddError;
+        let profile = self.profile.clone();
+        let slot = self.slot.clone();
+        let (address, name) = (address.to_owned(), name.to_owned());
+        let job = self.runtime.spawn(async move {
+            let _guard = slot.try_lock_owned().map_err(|_| AddError::Busy)?;
+            profile.add_server(&address, &name)
+        });
+        async move { job.await.map_err(|_| AddError::Busy)? }
+    }
+
+    /// Remove a saved server. Disconnect first: an open session keeps its
+    /// place. This computer's keys for the server are kept.
+    pub fn remove(&self, index: usize) -> impl Future<Output = Result<(), Failure>> + use<> {
+        let profile = self.profile.clone();
+        let slot = self.slot.clone();
+        let job = self.runtime.spawn(async move {
+            let _guard = slot.try_lock_owned().map_err(|_| Failure::Busy)?;
+            let next = profile
+                .servers()
+                .without(index)
+                .map_err(|_| Failure::InvalidBookmark)?;
+            profile.replace_servers(next).map_err(|_| Failure::Storage)
+        });
+        async move { job.await.map_err(|_| Failure::Transport)? }
+    }
+
+    /// Whether the signed-in account syncs its saved servers; None before
+    /// the person has chosen.
+    pub fn sync_choice(&self) -> impl Future<Output = Option<bool>> + use<> {
+        let profile = self.profile.clone();
+        let job = self
+            .runtime
+            .spawn(async move { profile.sync_choice().await.ok().flatten() });
+        async move { job.await.ok().flatten() }
+    }
+
+    /// Record the choice, then sync once when it was turned on. Returns
+    /// whether the saved list changed. Refused while a session is open.
+    pub fn sync(
+        &self,
+        choice: Option<bool>,
+    ) -> impl Future<Output = Result<bool, crate::bookmarks_sync::SyncError>> + use<> {
+        use crate::bookmarks_sync::SyncError;
+        let profile = self.profile.clone();
+        let slot = self.slot.clone();
+        let job = self.runtime.spawn(async move {
+            // A session addresses its server by position in the list.
+            let _guard = slot.try_lock_owned().map_err(|_| SyncError::Network)?;
+            if let Some(enabled) = choice {
+                profile.set_sync(enabled).await?;
+            }
+            profile.sync_servers(&crate::account::Site).await
+        });
+        async move { job.await.map_err(|_| SyncError::Network)? }
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.profile.server_names()
+    }
+
+    /// Direct messages and friends for the signed-in account, on this runtime.
+    pub fn inbox(&self) -> crate::inbox::Inbox {
+        crate::inbox::Inbox::new(self.runtime.handle().clone(), self.profile.clone())
+    }
+}
+
+pub(crate) async fn exchange(
+    bookmark: &crate::Bookmark,
+    pin: Option<[u8; 32]>,
+    payload: Option<Bytes>,
+) -> Result<(StatusCode, Bytes, [u8; 32], std::net::SocketAddr), Failure> {
+    let (builder, data) = match payload {
+        Some(data) => (
+            Request::post("/api/session").header("Content-Type", "application/json"),
+            data,
+        ),
+        None => (Request::get("/api/info"), Bytes::new()),
+    };
+    http(
+        &bookmark.host,
+        bookmark.port.get(),
+        pin,
+        builder.header("Accept", "application/json"),
+        data,
+        MAX_RESPONSE,
+    )
+    .await
+}
+
+pub(crate) async fn http(
+    host: &str,
+    port: u16,
+    pin: Option<[u8; 32]>,
+    builder: hyper::http::request::Builder,
+    data: Bytes,
+    limit: usize,
+) -> Result<(StatusCode, Bytes, [u8; 32], std::net::SocketAddr), Failure> {
+    let target = Target::new(host, port, pin).map_err(|_| Failure::InvalidBookmark)?;
+    let connected = target.connect().await;
+    let seen = target
+        .checker
+        .seen
+        .lock()
+        .map_err(|_| Failure::Transport)?
+        .ok_or(Failure::Transport)?;
+    if let Some(pin) = pin {
+        if pin != seen.fingerprint {
+            return Err(Failure::Changed(seen.fingerprint));
+        }
+    } else if !seen.trusted {
+        return Err(Failure::Untrusted(seen.fingerprint));
+    }
+    let tls = connected.map_err(|_| Failure::Transport)?;
+    let authority = if let Ok(address) = host.parse::<Ipv6Addr>() {
+        format!("[{address}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let addr = tls
+        .get_ref()
+        .0
+        .peer_addr()
+        .map_err(|_| Failure::Transport)?;
+    let request = builder
+        .header("Host", authority)
+        .header("Connection", "close")
+        .body(Full::new(data))
+        .map_err(|_| Failure::InvalidBookmark)?;
+    let (mut send, connection) = http1::Builder::new()
+        .max_headers(64)
+        .max_buf_size(16384)
+        .handshake(TokioIo::new(tls))
+        .await
+        .map_err(|_| Failure::Transport)?;
+    let _cancel = Cancel(tokio::spawn(connection).abort_handle());
+    let response = send
+        .send_request(request)
+        .await
+        .map_err(|_| Failure::Transport)?;
+    let status = response.status();
+    let body = Limited::new(response.into_body(), limit)
+        .collect()
+        .await
+        .map_err(|_| Failure::InvalidResponse)?
+        .to_bytes();
+    Ok((status, body, seen.fingerprint, addr))
+}
+
+/// Only the fixed website client accepts these account operations.
+pub enum AccountRequest {
+    Login(String, zeroize::Zeroizing<String>, bool),
+    Verify(crate::account::Challenge, zeroize::Zeroizing<String>, bool),
+    Logout,
+}
+
+impl Discovery {
+    pub fn address(&self, index: usize) -> Option<String> {
+        let servers = self.profile.servers();
+        let b = servers.bookmarks().get(index)?;
+        Some(format!("{}:{}", b.host, b.port))
+    }
+
+    pub fn account(
+        &self,
+        request: AccountRequest,
+    ) -> impl Future<Output = Result<Option<crate::account::Login>, crate::account::Error>> + use<>
+    {
+        use crate::account::{Error, Login};
+        let profile = self.profile.clone();
+        let slot = self.slot.clone();
+        let job = self.runtime.spawn(async move {
+            let _guard = slot.try_lock_owned().map_err(|_| Error::Cancelled)?;
+            // Do not replace or clear an account underneath a voice session.
+            let result = match request {
+                AccountRequest::Login(username, password, remember) => {
+                    if profile.remembered().await?.is_some() {
+                        return Err(Error::AlreadySignedIn);
+                    }
+                    Some(profile.login(username, password, remember).await?)
+                }
+                AccountRequest::Verify(challenge, code, remember) => Some(Login::SignedIn(
+                    profile.verify_code(challenge, code, remember).await?,
+                )),
+                AccountRequest::Logout => {
+                    profile.logout().await?;
+                    None
+                }
+            };
+            Ok(result)
+        });
+        async move { job.await.map_err(|_| Error::Cancelled)? }
+    }
+}

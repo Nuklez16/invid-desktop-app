@@ -172,6 +172,14 @@ impl Transport {
             text_recv,
         })
     }
+    /// Keep the endpoint alive long enough to transmit CONNECTION_CLOSE.
+    /// Locally closed connections can resolve closed() before the peer
+    /// has seen a single close packet, especially on process shutdown.
+    pub async fn shutdown(&self) {
+        self.connection.close(0u32.into(), b"session ended");
+        let _ = timeout(Duration::from_secs(2), self._endpoint.wait_idle()).await;
+    }
+
     /// Ends with Ok once the server finishes its side of the stream (after a
     /// kick or ban), having delivered every record before the finish.
     pub async fn records(

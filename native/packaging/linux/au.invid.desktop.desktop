@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Invid Desktop
+Comment=Desktop client for Invid.au
+Exec=/usr/bin/invid-desktop-app
+TryExec=/usr/bin/invid-desktop-app
+Icon=invid-desktop-app
+Terminal=false
+Categories=Network;Chat;
+StartupWMClass=au.invid.desktop
