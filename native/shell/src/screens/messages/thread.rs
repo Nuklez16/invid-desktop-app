@@ -14,8 +14,9 @@ use crate::{
     theme,
     ui::{
         Avatar, Button, ConfirmDialog, FieldChrome, FieldEvent, FieldKey, Icon, IconButton,
-        IconButtonSize, Lightbox, MenuRow, Popover, Scrollbar, Spaced, TextField, confirm::Confirm,
-        context_menu, popover::Placement, popover_surface, toast, tooltip::tooltip,
+        IconButtonSize, Lightbox, MenuRow, Popover, Scrollbar, Selection, Spaced, TextField,
+        confirm::Confirm, context_menu, popover::Placement, popover_surface, selectable, toast,
+        tooltip::tooltip,
     },
 };
 use gpui::{
@@ -104,6 +105,10 @@ pub struct ThreadView {
     picker_open: bool,
     /// Escape closes the open emoji picker (1.0.0's `useDismiss`).
     picker_layer: Option<crate::ui::layers::Layer>,
+    /// Message text selected with the pointer, and the focus it takes so
+    /// Ctrl+C copies it.
+    selection: Selection,
+    text_focus: FocusHandle,
     unread_from: Option<u64>,
     unread_at_open: u32,
     pending: Vec<Pending>,
@@ -246,6 +251,8 @@ impl ThreadView {
             menu_open: false,
             picker_open: false,
             picker_layer: None,
+            selection: Selection::new(),
+            text_focus: cx.focus_handle(),
             unread_from: None,
             unread_at_open,
             pending: Vec::new(),
@@ -1495,7 +1502,7 @@ impl ThreadView {
                 me,
                 blocked: self.blocked(),
                 photo: photo.is_some(),
-                selection: false,
+                selection: !self.selection.is_empty(),
             },
         );
         if entries.is_empty() {
@@ -1528,7 +1535,10 @@ impl ThreadView {
                 }
                 MessageAction::Reply => t.start_reply(message, window, cx),
                 MessageAction::Edit => t.start_edit(message, window, cx),
-                MessageAction::Copy | MessageAction::CopyText => {
+                MessageAction::Copy => {
+                    t.selection.copy(cx);
+                }
+                MessageAction::CopyText => {
                     cx.write_to_clipboard(ClipboardItem::new_string(message.text.clone()))
                 }
                 MessageAction::Profile => {
@@ -1625,13 +1635,27 @@ impl ThreadView {
             Line::New(_) => divider("New messages".into(), true),
             Line::System(i) => {
                 let text = self.entries[i].message.text.clone();
+                // 1.0.0's 4px margins collapse into a divider's 12px or the
+                // previous system line's 4px above it.
+                let collapsed = ix > 0
+                    && matches!(
+                        self.lines.get(ix - 1),
+                        Some(Line::Day(_) | Line::New(_) | Line::System(_))
+                    );
                 div()
                     .id(("system", ix))
                     .flex()
                     .items_center()
                     .justify_center()
                     .gap(sp(6.))
-                    .my(sp(4.))
+                    .mt(sp(if collapsed { 0. } else { 4. }))
+                    .mb(sp(
+                        if matches!(self.lines.get(ix + 1), Some(Line::Day(_) | Line::New(_))) {
+                            0.
+                        } else {
+                            4.
+                        },
+                    ))
                     .px(sp(20.))
                     .text_size(theme::TEXT_META)
                     .text_color(theme::TEXT_3)
@@ -1854,7 +1878,8 @@ impl ThreadView {
                     &members,
                     m.edited_at.is_some(),
                     entry.sending,
-                    cx,
+                    i as u64,
+                    &self.selection,
                 )
             }
         });
@@ -2867,7 +2892,9 @@ fn divider(label: String, new: bool) -> AnyElement {
 }
 
 /// Message text: plain, with members' @names highlighted in groups and web
-/// addresses that open in the browser, then "(edited)".
+/// addresses that open in the browser, then "(edited)". The text can be
+/// selected with the pointer (`selection`, under `key`).
+#[allow(clippy::too_many_arguments)]
 fn body(
     id: (&'static str, usize),
     text: &str,
@@ -2875,25 +2902,42 @@ fn body(
     members: &[String],
     edited: bool,
     sending: bool,
-    cx: &mut App,
+    key: u64,
+    selection: &Selection,
 ) -> AnyElement {
-    let _ = cx;
     let spans = logic::spans(text, group, members);
-    let mut shown = text.to_owned();
+    // `.mention` has 3px of padding each side; a thin space (about 3px at
+    // 14px) inside the highlight stands in for it and is left out of copies.
+    const PAD: &str = "\u{2009}";
+    let mut shown = String::with_capacity(text.len() + 8);
+    let mut hidden: Vec<std::ops::Range<usize>> = Vec::new();
     let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
     let mut links: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     for span in spans {
         match span {
-            logic::Span::Mention(r) => highlights.push((
-                r,
-                HighlightStyle {
-                    color: Some(theme::WARN.into()),
-                    background_color: Some(theme::WARN_TINT.into()),
-                    font_weight: Some(FontWeight::SEMIBOLD),
-                    ..Default::default()
-                },
-            )),
+            logic::Span::Text(r) => shown.push_str(&text[r]),
+            logic::Span::Mention(r) => {
+                let start = shown.len();
+                shown.push_str(PAD);
+                hidden.push(start..shown.len());
+                shown.push_str(&text[r]);
+                let pad = shown.len();
+                shown.push_str(PAD);
+                hidden.push(pad..shown.len());
+                highlights.push((
+                    start..shown.len(),
+                    HighlightStyle {
+                        color: Some(theme::WARN.into()),
+                        background_color: Some(theme::WARN_TINT.into()),
+                        font_weight: Some(FontWeight::SEMIBOLD),
+                        ..Default::default()
+                    },
+                ));
+            }
             logic::Span::Link(r, url) => {
+                let start = shown.len();
+                shown.push_str(&text[r]);
+                let r = start..shown.len();
                 highlights.push((
                     r.clone(),
                     HighlightStyle {
@@ -2908,7 +2952,6 @@ fn body(
                 ));
                 links.push((r, url));
             }
-            logic::Span::Text(_) => {}
         }
     }
     if edited {
@@ -2923,7 +2966,8 @@ fn body(
             },
         ));
     }
-    let styled = StyledText::new(shown).with_highlights(highlights);
+    let styled = StyledText::new(shown.clone()).with_highlights(highlights);
+    let layout = styled.layout().clone();
     let ranges: Vec<_> = links.iter().map(|(r, _)| r.clone()).collect();
     let urls: Vec<String> = links.into_iter().map(|(_, u)| u).collect();
     let content = if ranges.is_empty() {
@@ -2933,6 +2977,7 @@ fn body(
             .on_click(ranges, move |n, _, cx| cx.open_url(&urls[n]))
             .into_any_element()
     };
+    let content = selectable(key, layout, content, shown, hidden, selection);
     div()
         .max_w(sp(72. * 7.8))
         .text_color(if sending {
@@ -2979,8 +3024,28 @@ impl Render for ThreadView {
                 .into_any_element()
         } else {
             div()
+                .id("thread-messages")
                 .relative()
                 .size_full()
+                .track_focus(&self.text_focus)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|t, _, window, cx| match t.selection.press_elsewhere() {
+                        None => window.focus(&t.text_focus, cx),
+                        Some(true) => cx.notify(),
+                        Some(false) => {}
+                    }),
+                )
+                .on_key_down(cx.listener(|t, e: &gpui::KeyDownEvent, window, cx| {
+                    let k = &e.keystroke;
+                    if k.key == "c"
+                        && (k.modifiers.control || k.modifiers.platform)
+                        && t.text_focus.is_focused(window)
+                        && t.selection.copy(cx)
+                    {
+                        cx.stop_propagation();
+                    }
+                }))
                 .child(
                     list(
                         self.list.clone(),
