@@ -1,10 +1,7 @@
 //! 1.1.0 development shell. Fresh setup must be requested explicitly.
 #![forbid(unsafe_code)]
 mod prompt;
-use gpui::{
-    App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
-    uniform_list,
-};
+use gpui::{App, Context, Window, WindowOptions, div, prelude::*, rgb, uniform_list};
 use invid_core::{
     discovery::{Discovery, Failure},
     migration::NativeProfile,
@@ -16,6 +13,8 @@ use prompt::{Prompt, Step};
 use std::{env, io, path::Path, process::ExitCode};
 
 struct ServerList {
+    /// Saves where the window is; dropped with the view.
+    _window_state: Option<gpui::Entity<invid_shell::window_state::Tracker>>,
     prompt: Option<Prompt>,
     account_busy: bool,
     remember: bool,
@@ -1148,6 +1147,8 @@ fn main() -> ExitCode {
     let worker = std::sync::Arc::new(discovery);
     let discovery = worker.clone();
     let unconfigured = profile.is_unconfigured();
+    // Window placement is kept beside the profile.
+    let state_dir = Some(profile.folder().to_path_buf()).filter(|dir| dir.is_dir());
     let names = profile.server_names();
     let initial_status = if names.is_empty() {
         String::new()
@@ -1161,14 +1162,15 @@ fn main() -> ExitCode {
             }
         })
         .detach();
-        let bounds = Bounds::centered(None, size(px(480.), px(560.)), cx);
+        let window_bounds = invid_shell::window_state::initial_bounds(state_dir.as_deref(), cx);
         cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(window_bounds),
                 ..Default::default()
             },
             move |window, cx| {
                 window.set_window_title("Invid");
+                let tracker = invid_shell::window_state::Tracker::new(window, cx, state_dir);
                 let focus = cx.focus_handle();
                 window.focus(&focus, cx);
                 cx.new(|cx| {
@@ -1196,6 +1198,7 @@ fn main() -> ExitCode {
                     })
                     .detach();
                     ServerList {
+                        _window_state: Some(tracker),
                         prompt: None,
                         account_busy: false,
                         remember: false,

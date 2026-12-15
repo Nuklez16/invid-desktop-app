@@ -11,6 +11,12 @@ use std::{
 const FILE: &str = "native-voice-v1.json";
 
 impl NativeProfile {
+    /// The folder the profile lives in, for the app's own plain preferences
+    /// (window placement). Never for keys or trust material.
+    pub fn folder(&self) -> &Path {
+        &self.root
+    }
+
     /// The voice profile last chosen on this device, else Balanced.
     pub fn voice_profile(&self) -> Profile {
         load(&self.root)

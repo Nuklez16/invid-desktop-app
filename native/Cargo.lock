@@ -3258,10 +3258,14 @@ dependencies = [
 name = "invid-shell"
 version = "0.0.0"
 dependencies = [
+ "dirs",
  "gpui",
  "gpui_platform",
  "image",
  "invid-core",
+ "serde",
+ "serde_json",
+ "tempfile",
  "zeroize",
 ]
 
