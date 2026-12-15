@@ -1,0 +1,70 @@
+//! What the frame shows, kept apart from the views so a change in one screen
+//! (typing, a poll) redraws only what observes it. Screens own their own
+//! entities; this holds what the title bar and the root view need.
+use gpui::{App, Context, EventEmitter, Global};
+use std::{cell::Cell, rc::Rc};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Messages,
+    Voice,
+}
+
+/// The Voice tool's corner: a dot while a server is connected or trying,
+/// or the count of unread mentions on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VoiceSignal {
+    #[default]
+    Idle,
+    Connected,
+    /// Connecting or reconnecting.
+    Waiting,
+    /// Waiting for the computer to come back online.
+    Offline,
+    /// Reconnecting gave up.
+    Lost,
+    Mentions(usize),
+}
+
+#[derive(Default)]
+pub struct AppState {
+    pub mode: Mode,
+    /// Signed in to Invid.au: the title bar shows its tools.
+    pub signed_in: bool,
+    pub messages_unread: usize,
+    pub notifications_unread: usize,
+    /// None where this build cannot do voice.
+    pub voice: Option<VoiceSignal>,
+    pub notifications_open: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateEvent {
+    ModeChanged(Mode),
+    /// The brand mark was clicked: back to the conversation list.
+    Home,
+}
+
+impl EventEmitter<StateEvent> for AppState {}
+
+impl AppState {
+    pub fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        if self.mode != mode {
+            self.mode = mode;
+            cx.emit(StateEvent::ModeChanged(mode));
+        }
+        cx.notify();
+    }
+}
+
+/// Whether the window's close button hides it to the tray (when a tray icon
+/// is showing) rather than closing it. Set by the tray integration.
+#[derive(Clone, Default)]
+pub struct CloseToTray(pub Rc<Cell<bool>>);
+
+impl Global for CloseToTray {}
+
+pub fn close_to_tray(cx: &App) -> bool {
+    cx.try_global::<CloseToTray>().is_some_and(|c| c.0.get())
+}

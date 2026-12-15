@@ -1,0 +1,66 @@
+//! Components from 1.0.0's `src/components` and `base.css`, one per file.
+//! Screens build on these and on `theme`; see docs/native/ui.md.
+pub mod alert;
+pub mod avatar;
+pub mod badge;
+pub mod button;
+pub mod checkbox;
+pub mod chips;
+pub mod confirm;
+pub mod context_menu;
+pub mod dialog;
+pub mod empty;
+pub mod focus;
+pub mod icon;
+pub mod icon_button;
+pub mod label;
+pub mod layers;
+pub mod lightbox;
+pub mod popover;
+pub mod scrollbar;
+pub mod segmented;
+pub mod select;
+pub mod slider;
+pub mod spinner;
+pub mod switch;
+pub mod text_field;
+pub mod toast;
+pub mod tooltip;
+
+pub use alert::Alert;
+pub use avatar::{Avatar, Presence};
+pub use badge::{Count, ToolBadge};
+pub use button::{Button, ButtonSize, ButtonVariant};
+pub use checkbox::Checkbox;
+pub use chips::{Chip, chips_box};
+pub use confirm::{Confirm, ConfirmDialog};
+pub use dialog::Dialog;
+pub use empty::EmptyState;
+pub use icon::Icon;
+pub use icon_button::{IconButton, IconButtonSize};
+pub use label::{Spaced, display_title, overline};
+pub use layers::Layer;
+pub use lightbox::Lightbox;
+pub use popover::{MenuRow, Popover, menu_rule, popover_surface};
+pub use scrollbar::Scrollbar;
+pub use segmented::Segmented;
+pub use select::Select;
+pub use slider::Slider;
+pub use spinner::{Busy, Spinner};
+pub use switch::Switch;
+pub use text_field::{FieldChrome, FieldEvent, FieldKey, TextField};
+pub use toast::Toast;
+pub use tooltip::tooltip;
+
+use gpui::App;
+
+/// Fonts, key bindings and the shared overlay state. Call once at start-up.
+/// A callback that needs only the window and app, such as a menu action.
+pub type Handler = std::rc::Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>;
+
+pub fn init(cx: &mut App) {
+    if let Err(error) = crate::assets::load_fonts(cx) {
+        eprintln!("Invid could not load its fonts: {error}");
+    }
+    text_field::bind_keys(cx);
+}

@@ -1,0 +1,1297 @@
+//! A text field: `.input` (and `.input--lg`) from base.css, or a bare text
+//! area inside an owner's own box such as the message composer.
+//!
+//! Editing, masking and zeroizing follow `prompt::Buffer`. The field draws
+//! its own caret and selection, takes mouse and keyboard selection, word
+//! movement, the clipboard, undo and redo, and gives an input method the
+//! real bounds of the text it is composing.
+//!
+//! Owners create it with `cx.new(|cx| TextField::new(cx).placeholder(..))`,
+//! read `value()`, subscribe to [`FieldEvent`], and may intercept Enter, the
+//! arrows and Escape with [`TextField::on_key`] before the field acts on them.
+use crate::prompt::{Buffer, Rules};
+use crate::theme;
+use crate::ui::{context_menu, icon::Icon};
+use gpui::{
+    App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
+    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontWeight, GlobalElementId,
+    Hsla, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, ScrollHandle, SharedString, Style, Task, TextRun, UTF16Selection, UnderlineStyle,
+    Window, WrappedLine, actions, div, fill, prelude::*, px, relative, size,
+};
+use std::{ops::Range, rc::Rc, time::Duration};
+
+actions!(
+    text_field,
+    [
+        Backspace,
+        Delete,
+        DeleteWordLeft,
+        DeleteWordRight,
+        Left,
+        Right,
+        Up,
+        Down,
+        WordLeft,
+        WordRight,
+        SelectLeft,
+        SelectRight,
+        SelectUp,
+        SelectDown,
+        SelectWordLeft,
+        SelectWordRight,
+        SelectAll,
+        Home,
+        End,
+        SelectHome,
+        SelectEnd,
+        DocumentStart,
+        DocumentEnd,
+        Copy,
+        Cut,
+        Paste,
+        Undo,
+        Redo,
+        Enter,
+        ShiftEnter,
+        Escape,
+    ]
+);
+
+const CONTEXT: &str = "TextField";
+
+pub fn bind_keys(cx: &mut App) {
+    let context = Some(CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new("backspace", Backspace, context),
+        KeyBinding::new("shift-backspace", Backspace, context),
+        KeyBinding::new("delete", Delete, context),
+        KeyBinding::new("ctrl-backspace", DeleteWordLeft, context),
+        KeyBinding::new("ctrl-delete", DeleteWordRight, context),
+        KeyBinding::new("left", Left, context),
+        KeyBinding::new("right", Right, context),
+        KeyBinding::new("up", Up, context),
+        KeyBinding::new("down", Down, context),
+        KeyBinding::new("ctrl-left", WordLeft, context),
+        KeyBinding::new("ctrl-right", WordRight, context),
+        KeyBinding::new("shift-left", SelectLeft, context),
+        KeyBinding::new("shift-right", SelectRight, context),
+        KeyBinding::new("shift-up", SelectUp, context),
+        KeyBinding::new("shift-down", SelectDown, context),
+        KeyBinding::new("ctrl-shift-left", SelectWordLeft, context),
+        KeyBinding::new("ctrl-shift-right", SelectWordRight, context),
+        KeyBinding::new("ctrl-a", SelectAll, context),
+        KeyBinding::new("home", Home, context),
+        KeyBinding::new("end", End, context),
+        KeyBinding::new("shift-home", SelectHome, context),
+        KeyBinding::new("shift-end", SelectEnd, context),
+        KeyBinding::new("ctrl-home", DocumentStart, context),
+        KeyBinding::new("ctrl-end", DocumentEnd, context),
+        KeyBinding::new("ctrl-c", Copy, context),
+        KeyBinding::new("ctrl-insert", Copy, context),
+        KeyBinding::new("ctrl-x", Cut, context),
+        KeyBinding::new("shift-delete", Cut, context),
+        KeyBinding::new("ctrl-v", Paste, context),
+        KeyBinding::new("shift-insert", Paste, context),
+        KeyBinding::new("ctrl-z", Undo, context),
+        KeyBinding::new("ctrl-shift-z", Redo, context),
+        KeyBinding::new("ctrl-y", Redo, context),
+        KeyBinding::new("enter", Enter, context),
+        KeyBinding::new("shift-enter", ShiftEnter, context),
+        KeyBinding::new("escape", Escape, context),
+    ]);
+}
+
+/// A key the owner may handle before the field does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldKey {
+    Enter,
+    ShiftEnter,
+    Up,
+    Down,
+    Escape,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FieldEvent {
+    /// The value changed (typing, paste, undo, an input method's commit).
+    Changed,
+    /// Enter on a field that submits (every single-line field, and a
+    /// multi-line one unless Shift is held).
+    Submit,
+    Focused,
+    Blurred,
+}
+
+/// Which box the field draws around its text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldChrome {
+    /// `.input`: 36px, 13px text.
+    Default,
+    /// `.input--lg`: 44px, 14px text, for log-in and recipient fields.
+    Large,
+    /// No box: the owner draws one, as the composer and the chat search do.
+    Bare,
+}
+
+type KeyHook = Box<dyn Fn(FieldKey, &mut Window, &mut Context<TextField>) -> bool>;
+/// Extra right-click items for a byte offset into the value, such as spelling
+/// suggestions for the word under the pointer.
+type MenuHook = Box<dyn Fn(usize, &mut Window, &mut Context<TextField>) -> Vec<context_menu::Item>>;
+
+pub struct TextField {
+    focus: FocusHandle,
+    buffer: Buffer,
+    placeholder: SharedString,
+    chrome: FieldChrome,
+    leading_icon: Option<&'static str>,
+    /// Room kept on the right for a button the owner lays over the field.
+    trailing_space: bool,
+    disabled: bool,
+    /// Multi-line fields grow with their text up to this many pixels.
+    max_height: Option<Pixels>,
+    text_size: Option<Pixels>,
+    underlines: Vec<Range<usize>>,
+    label: SharedString,
+    on_key: Option<KeyHook>,
+    on_menu: Option<MenuHook>,
+    layout: Option<Layout>,
+    selecting: bool,
+    caret_visible: bool,
+    blink: Option<Task<()>>,
+    scroll: ScrollHandle,
+    scroll_x: Pixels,
+    was_focused: bool,
+}
+
+/// What the last paint drew, for hit testing and the input method.
+struct Layout {
+    lines: Vec<WrappedLine>,
+    /// Byte offset of each hard line in the drawn text.
+    starts: Vec<usize>,
+    bounds: Bounds<Pixels>,
+    line_height: Pixels,
+    scroll_x: Pixels,
+    shown: String,
+}
+
+impl Layout {
+    fn row_top(&self, line: usize) -> Pixels {
+        self.lines[..line]
+            .iter()
+            .map(|l| px(l.wrap_boundaries().len() as f32 + 1.) * self.line_height.as_f32())
+            .fold(px(0.), |a, b| a + b)
+    }
+
+    /// Position, relative to the text's origin, of a byte index into the drawn text.
+    fn position(&self, index: usize) -> Point<Pixels> {
+        let line = self.starts.partition_point(|start| *start <= index).max(1) - 1;
+        let local = index - self.starts[line];
+        let point = self.lines[line]
+            .position_for_index(local, self.line_height)
+            .unwrap_or_default();
+        gpui::point(point.x - self.scroll_x, point.y + self.row_top(line))
+    }
+
+    /// The byte index into the drawn text nearest a window position.
+    fn index(&self, position: Point<Pixels>) -> usize {
+        let local = position - self.bounds.origin;
+        let mut top = px(0.);
+        for (line, wrapped) in self.lines.iter().enumerate() {
+            let height =
+                px(wrapped.wrap_boundaries().len() as f32 + 1.) * self.line_height.as_f32();
+            if local.y < top + height || line + 1 == self.lines.len() {
+                let within = gpui::point(local.x + self.scroll_x, (local.y - top).max(px(0.)));
+                let index = match wrapped.closest_index_for_position(within, self.line_height) {
+                    Ok(i) | Err(i) => i,
+                };
+                return self.starts[line] + index.min(wrapped.len());
+            }
+            top += height;
+        }
+        0
+    }
+
+    fn height(&self) -> Pixels {
+        self.row_top(self.lines.len())
+    }
+}
+
+impl EventEmitter<FieldEvent> for TextField {}
+
+impl Focusable for TextField {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl TextField {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            focus: cx.focus_handle().tab_stop(true),
+            buffer: Buffer::new(Rules::default()),
+            placeholder: SharedString::default(),
+            chrome: FieldChrome::Default,
+            leading_icon: None,
+            trailing_space: false,
+            disabled: false,
+            max_height: None,
+            text_size: None,
+            underlines: Vec::new(),
+            label: SharedString::default(),
+            on_key: None,
+            on_menu: None,
+            layout: None,
+            selecting: false,
+            caret_visible: true,
+            blink: None,
+            scroll: ScrollHandle::new(),
+            scroll_x: px(0.),
+            was_focused: false,
+        }
+    }
+
+    pub fn placeholder(mut self, text: impl Into<SharedString>) -> Self {
+        self.placeholder = text.into();
+        self
+    }
+
+    /// The accessible name, when no visible label names the field.
+    pub fn label(mut self, text: impl Into<SharedString>) -> Self {
+        self.label = text.into();
+        self
+    }
+
+    /// Shown as dots; never copied, undone or given to the compositor.
+    pub fn secret(mut self) -> Self {
+        self.buffer.rules.secret = true;
+        self
+    }
+
+    /// Accepts line breaks and grows with its text up to `max_height`.
+    pub fn multiline(mut self, max_height: Pixels) -> Self {
+        self.buffer.rules.multiline = true;
+        self.max_height = Some(max_height);
+        self
+    }
+
+    pub fn chrome(mut self, chrome: FieldChrome) -> Self {
+        self.chrome = chrome;
+        self
+    }
+
+    pub fn text_size(mut self, size: Pixels) -> Self {
+        self.text_size = Some(size);
+        self
+    }
+
+    /// An icon inside the left edge, as in `.search`.
+    pub fn leading_icon(mut self, name: &'static str) -> Self {
+        self.leading_icon = Some(name);
+        self
+    }
+
+    /// Keeps 40px free on the right for a button laid over the field
+    /// (`.field__control .input`), such as Show password.
+    pub fn trailing_space(mut self) -> Self {
+        self.trailing_space = true;
+        self
+    }
+
+    /// Handles Enter, Up, Down or Escape before the field does. Returning
+    /// true stops the field acting on the key.
+    pub fn on_key(
+        mut self,
+        hook: impl Fn(FieldKey, &mut Window, &mut Context<TextField>) -> bool + 'static,
+    ) -> Self {
+        self.on_key = Some(Box::new(hook));
+        self
+    }
+
+    /// Adds items above Cut, Copy and Paste in the right-click menu.
+    pub fn on_context_menu(
+        mut self,
+        hook: impl Fn(usize, &mut Window, &mut Context<TextField>) -> Vec<context_menu::Item> + 'static,
+    ) -> Self {
+        self.on_menu = Some(Box::new(hook));
+        self
+    }
+
+    pub fn value(&self) -> &str {
+        self.buffer.value.as_str()
+    }
+
+    pub fn buffer(&self) -> &Buffer {
+        &self.buffer
+    }
+
+    /// Edits the buffer directly (mention completion, spelling replacement).
+    pub fn update_buffer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&mut Buffer),
+    ) {
+        let before = self.buffer.revision.clone();
+        edit(&mut self.buffer);
+        self.changed(&before, window, cx);
+    }
+
+    pub fn set_value(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.buffer.set(text);
+        self.buffer.move_to(self.buffer.len(), false);
+        cx.emit(FieldEvent::Changed);
+        cx.notify();
+    }
+
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.set_value("", cx);
+    }
+
+    pub fn set_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
+        self.disabled = disabled;
+        cx.notify();
+    }
+
+    pub fn set_placeholder(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.placeholder = text.into();
+        cx.notify();
+    }
+
+    /// Byte ranges of the value drawn with a wavy red underline (spelling).
+    pub fn set_underlines(&mut self, ranges: Vec<Range<usize>>, cx: &mut Context<Self>) {
+        if self.underlines != ranges {
+            self.underlines = ranges;
+            cx.notify();
+        }
+    }
+
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
+    }
+
+    fn changed(&mut self, before: &Rc<()>, window: &mut Window, cx: &mut Context<Self>) {
+        if !Rc::ptr_eq(before, &self.buffer.revision) {
+            cx.emit(FieldEvent::Changed);
+            window.notify_text_input_changed(&self.focus);
+        } else {
+            window.notify_text_selection_changed(&self.focus);
+        }
+        self.restart_blink(cx);
+        cx.notify();
+    }
+
+    fn edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&mut Buffer),
+    ) {
+        if self.disabled {
+            return;
+        }
+        self.update_buffer(window, cx, edit);
+    }
+
+    fn hook(&mut self, key: FieldKey, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.buffer.composing() {
+            return true;
+        }
+        match self.on_key.take() {
+            Some(hook) => {
+                let handled = hook(key, window, cx);
+                if self.on_key.is_none() {
+                    self.on_key = Some(hook);
+                }
+                handled
+            }
+            None => false,
+        }
+    }
+
+    fn restart_blink(&mut self, cx: &mut Context<Self>) {
+        self.caret_visible = true;
+        if cx.reduce_motion() {
+            self.blink = None;
+            return;
+        }
+        self.blink = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(530))
+                    .await;
+                let alive = this.update(cx, |field, cx| {
+                    field.caret_visible = !field.caret_visible;
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+
+    fn move_by(&mut self, to: usize, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.buffer.move_to(to, extend);
+        self.changed(&self.buffer.revision.clone(), window, cx);
+    }
+
+    fn horizontal(
+        &mut self,
+        forward: bool,
+        word: bool,
+        extend: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let b = &self.buffer;
+        let to = if !extend && !word && !b.selected.is_empty() {
+            if forward {
+                b.selected.end
+            } else {
+                b.selected.start
+            }
+        } else {
+            b.step(forward, word)
+        };
+        self.move_by(to, extend, window, cx);
+    }
+
+    /// The UTF-16 offset one row up or down from the caret, if there is a row.
+    fn vertical(&self, down: bool) -> Option<usize> {
+        let layout = self.layout.as_ref()?;
+        let caret = self
+            .buffer
+            .shown_range(&(self.buffer.caret()..self.buffer.caret()))
+            .start;
+        let at = layout.position(caret);
+        let y = if down {
+            at.y + layout.line_height * 1.5
+        } else {
+            at.y - layout.line_height * 0.5
+        };
+        if y < px(0.) || y >= layout.height() {
+            return None;
+        }
+        let target = layout.bounds.origin + gpui::point(at.x, y);
+        Some(self.buffer.from_shown(layout.index(target)))
+    }
+
+    fn vertical_key(
+        &mut self,
+        down: bool,
+        extend: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !extend && self.hook(if down { FieldKey::Down } else { FieldKey::Up }, window, cx) {
+            return;
+        }
+        if !self.buffer.rules.multiline {
+            cx.propagate();
+            return;
+        }
+        let to = self
+            .vertical(down)
+            .unwrap_or(if down { self.buffer.len() } else { 0 });
+        self.move_by(to, extend, window, cx);
+    }
+
+    fn copy_selection(&self, cx: &mut Context<Self>) -> bool {
+        match self.buffer.selected_text() {
+            Some(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        self.copy_selection(cx);
+    }
+
+    pub fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if self.copy_selection(cx) {
+            self.edit(window, cx, |b| b.edit(None, "", false, None));
+        }
+    }
+
+    pub fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        let multiline = self.buffer.rules.multiline;
+        let text = text.replace("\r\n", "\n");
+        let text = if multiline {
+            text
+        } else {
+            text.replace('\n', " ")
+        };
+        let text: String = text
+            .chars()
+            .filter(|c| !c.is_control() || (multiline && *c == '\n'))
+            .collect();
+        self.edit(window, cx, |b| b.edit(None, &text, false, None));
+    }
+
+    pub fn select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
+        self.buffer.select_all();
+        self.changed(&self.buffer.revision.clone(), window, cx);
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.disabled {
+            return;
+        }
+        window.focus(&self.focus, cx);
+        let Some(index) = self.index_at(event.position) else {
+            return;
+        };
+        match event.click_count {
+            2 if self.buffer.plain() => {
+                self.buffer.move_to(index, false);
+                let start = self.buffer.step(false, true);
+                self.buffer.move_to(index, false);
+                let end = self.buffer.step(true, true);
+                self.buffer.move_to(start.min(index), false);
+                self.buffer.move_to(end.max(index), true);
+            }
+            n if n >= 3 => self.buffer.select_all(),
+            _ => {
+                self.selecting = true;
+                self.buffer.move_to(index, event.modifiers.shift);
+            }
+        }
+        self.changed(&self.buffer.revision.clone(), window, cx);
+    }
+
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selecting
+            && let Some(index) = self.index_at(event.position)
+        {
+            self.buffer.move_to(index, true);
+            self.changed(&self.buffer.revision.clone(), window, cx);
+        }
+    }
+
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.selecting = false;
+    }
+
+    fn index_at(&self, position: Point<Pixels>) -> Option<usize> {
+        let layout = self.layout.as_ref()?;
+        if self.buffer.is_empty() {
+            return Some(0);
+        }
+        Some(self.buffer.from_shown(layout.index(position)))
+    }
+
+    fn open_menu(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
+        window.focus(&self.focus, cx);
+        let mut items = Vec::new();
+        if let (Some(hook), Some(index)) = (self.on_menu.take(), self.index_at(event.position)) {
+            let at = crate::prompt::byte(&self.buffer.value, index).unwrap_or(0);
+            items = hook(at, window, cx);
+            self.on_menu = Some(hook);
+            if !items.is_empty() {
+                items.push(context_menu::Item::Separator);
+            }
+        }
+        let field = cx.entity();
+        let selected = !self.buffer.selected.is_empty() && self.buffer.plain();
+        let action =
+            |field: &Entity<TextField>,
+             run: fn(&mut TextField, &mut Window, &mut Context<TextField>)| {
+                let field = field.clone();
+                move |window: &mut Window, cx: &mut App| {
+                    field.update(cx, |f, cx| run(f, window, cx));
+                }
+            };
+        // The same entries as 1.0.0's editEntries in contextMenu.tsx.
+        items.extend([
+            context_menu::Item::action("Cut", action(&field, |f, w, cx| f.cut(&Cut, w, cx)))
+                .icon("content_cut")
+                .hint("Ctrl+X")
+                .disabled(!selected),
+            context_menu::Item::action("Copy", action(&field, |f, w, cx| f.copy(&Copy, w, cx)))
+                .icon("content_copy")
+                .hint("Ctrl+C")
+                .disabled(!selected),
+            context_menu::Item::action("Paste", action(&field, |f, w, cx| f.paste(&Paste, w, cx)))
+                .icon("assignment")
+                .hint("Ctrl+V"),
+            context_menu::Item::Separator,
+            context_menu::Item::action(
+                "Select all",
+                action(&field, |f, w, cx| f.select_all(&SelectAll, w, cx)),
+            )
+            .icon("done_all")
+            .hint("Ctrl+A")
+            .disabled(self.buffer.is_empty()),
+        ]);
+        context_menu::open(event.position, items, window, cx);
+    }
+
+    fn font_size(&self) -> Pixels {
+        self.text_size.unwrap_or(match self.chrome {
+            FieldChrome::Default => theme::TEXT_CONTROL,
+            FieldChrome::Large | FieldChrome::Bare => theme::TEXT_BODY,
+        })
+    }
+}
+
+impl EntityInputHandler for TextField {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        actual: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let text = self.buffer.text_for_range(&range)?;
+        *actual = Some(range);
+        Some(text)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.buffer.selected.clone(),
+            reversed: self.buffer.reversed,
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.buffer.marked.clone()
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.buffer.marked = None;
+        window.notify_text_input_changed(&self.focus);
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit(window, cx, |b| b.edit(range, text, false, None));
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        selected: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit(window, cx, |b| b.edit(range, text, true, selected));
+    }
+
+    fn set_selected_text_range(
+        &mut self,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.buffer.valid(&range) {
+            self.buffer.selected = range;
+            self.buffer.reversed = false;
+            window.notify_text_selection_changed(&self.focus);
+            cx.notify();
+        }
+    }
+
+    fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        Some(self.buffer.len())
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range: Range<usize>,
+        _: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let layout = self.layout.as_ref()?;
+        let shown = self.buffer.shown_range(&range);
+        let start = layout.position(shown.start);
+        let end = layout.position(shown.end);
+        let end_x = if end.y > start.y {
+            start.x + px(1.)
+        } else {
+            end.x
+        };
+        Some(Bounds::from_corners(
+            layout.bounds.origin + start,
+            layout.bounds.origin
+                + gpui::point(end_x.max(start.x + px(1.)), start.y + layout.line_height),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        self.index_at(point)
+    }
+}
+
+impl Render for TextField {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focused = self.focus.is_focused(window);
+        if focused != self.was_focused {
+            self.was_focused = focused;
+            cx.emit(if focused {
+                FieldEvent::Focused
+            } else {
+                FieldEvent::Blurred
+            });
+            if focused {
+                self.restart_blink(cx);
+            } else {
+                self.blink = None;
+                self.selecting = false;
+            }
+        }
+        let size = self.font_size();
+        let (min_height, padding_y) = match self.chrome {
+            FieldChrome::Default => (theme::CONTROL, px(4.)),
+            FieldChrome::Large => (theme::CONTROL_LG, px(8.)),
+            FieldChrome::Bare => (px(0.), px(0.)),
+        };
+        let boxed = self.chrome != FieldChrome::Bare;
+        let text = TextElement {
+            field: cx.entity(),
+            size,
+        };
+        let body = match self.max_height {
+            Some(max) => div()
+                .id("text")
+                .flex_1()
+                .min_w_0()
+                .max_h(max)
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .child(text)
+                .into_any_element(),
+            None => div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .child(text)
+                .into_any_element(),
+        };
+        let role = if self.buffer.rules.secret {
+            gpui::Role::PasswordInput
+        } else if self.buffer.rules.multiline {
+            gpui::Role::MultilineTextInput
+        } else {
+            gpui::Role::TextInput
+        };
+        div()
+            .id("text-field")
+            .key_context(CONTEXT)
+            .track_focus(&self.focus)
+            .role(role)
+            .when(!self.label.is_empty(), |d| d.aria_label(self.label.clone()))
+            .when(!self.placeholder.is_empty(), |d| {
+                d.aria_placeholder(self.placeholder.clone())
+            })
+            .when(self.buffer.plain(), |d| {
+                d.aria_value(SharedString::from(self.buffer.value.to_string()))
+            })
+            .cursor(CursorStyle::IBeam)
+            .relative()
+            .flex()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .text_size(size)
+            .line_height(relative(1.4))
+            .font_weight(FontWeight::NORMAL)
+            .text_color(theme::TEXT)
+            .when(boxed, |d| {
+                d.min_h(min_height)
+                    .py(padding_y)
+                    .pl(if self.leading_icon.is_some() {
+                        px(40.)
+                    } else {
+                        px(12.)
+                    })
+                    .pr(if self.trailing_space {
+                        px(40.)
+                    } else {
+                        px(12.)
+                    })
+                    .border_1()
+                    .border_color(if focused {
+                        theme::ACCENT
+                    } else {
+                        theme::CONTROL_BORDER
+                    })
+                    .rounded(theme::RADIUS_CONTROL)
+                    .bg(theme::SUNKEN)
+                    .when(focused, |d| d.shadow(theme::focus_ring()))
+            })
+            .when(self.disabled, |d| d.opacity(0.5).cursor(CursorStyle::Arrow))
+            .when_some(self.leading_icon, |d, name| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(12.))
+                        .top_0()
+                        .bottom_0()
+                        .flex()
+                        .items_center()
+                        .child(Icon::new(name).color(theme::TEXT_3)),
+                )
+            })
+            .child(body)
+            .on_action(
+                cx.listener(|f, _: &Backspace, w, cx| f.edit(w, cx, |b| b.delete(false, false))),
+            )
+            .on_action(cx.listener(|f, _: &Delete, w, cx| f.edit(w, cx, |b| b.delete(true, false))))
+            .on_action(
+                cx.listener(|f, _: &DeleteWordLeft, w, cx| {
+                    f.edit(w, cx, |b| b.delete(false, true))
+                }),
+            )
+            .on_action(
+                cx.listener(|f, _: &DeleteWordRight, w, cx| {
+                    f.edit(w, cx, |b| b.delete(true, true))
+                }),
+            )
+            .on_action(cx.listener(|f, _: &Left, w, cx| f.horizontal(false, false, false, w, cx)))
+            .on_action(cx.listener(|f, _: &Right, w, cx| f.horizontal(true, false, false, w, cx)))
+            .on_action(
+                cx.listener(|f, _: &WordLeft, w, cx| f.horizontal(false, true, false, w, cx)),
+            )
+            .on_action(
+                cx.listener(|f, _: &WordRight, w, cx| f.horizontal(true, true, false, w, cx)),
+            )
+            .on_action(
+                cx.listener(|f, _: &SelectLeft, w, cx| f.horizontal(false, false, true, w, cx)),
+            )
+            .on_action(
+                cx.listener(|f, _: &SelectRight, w, cx| f.horizontal(true, false, true, w, cx)),
+            )
+            .on_action(
+                cx.listener(|f, _: &SelectWordLeft, w, cx| f.horizontal(false, true, true, w, cx)),
+            )
+            .on_action(
+                cx.listener(|f, _: &SelectWordRight, w, cx| f.horizontal(true, true, true, w, cx)),
+            )
+            .on_action(cx.listener(|f, _: &Up, w, cx| f.vertical_key(false, false, w, cx)))
+            .on_action(cx.listener(|f, _: &Down, w, cx| f.vertical_key(true, false, w, cx)))
+            .on_action(cx.listener(|f, _: &SelectUp, w, cx| f.vertical_key(false, true, w, cx)))
+            .on_action(cx.listener(|f, _: &SelectDown, w, cx| f.vertical_key(true, true, w, cx)))
+            .on_action(cx.listener(|f, _: &Home, w, cx| {
+                let to = f.buffer.line_edge(false);
+                f.move_by(to, false, w, cx)
+            }))
+            .on_action(cx.listener(|f, _: &End, w, cx| {
+                let to = f.buffer.line_edge(true);
+                f.move_by(to, false, w, cx)
+            }))
+            .on_action(cx.listener(|f, _: &SelectHome, w, cx| {
+                let to = f.buffer.line_edge(false);
+                f.move_by(to, true, w, cx)
+            }))
+            .on_action(cx.listener(|f, _: &SelectEnd, w, cx| {
+                let to = f.buffer.line_edge(true);
+                f.move_by(to, true, w, cx)
+            }))
+            .on_action(cx.listener(|f, _: &DocumentStart, w, cx| f.move_by(0, false, w, cx)))
+            .on_action(cx.listener(|f, _: &DocumentEnd, w, cx| {
+                let to = f.buffer.len();
+                f.move_by(to, false, w, cx)
+            }))
+            .on_action(cx.listener(Self::select_all))
+            .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::cut))
+            .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(|f, _: &Undo, w, cx| {
+                f.edit(w, cx, |b| {
+                    b.undo();
+                })
+            }))
+            .on_action(cx.listener(|f, _: &Redo, w, cx| {
+                f.edit(w, cx, |b| {
+                    b.redo();
+                })
+            }))
+            .on_action(cx.listener(|f, _: &Enter, w, cx| {
+                if !f.hook(FieldKey::Enter, w, cx) {
+                    cx.emit(FieldEvent::Submit);
+                }
+            }))
+            .on_action(cx.listener(|f, _: &ShiftEnter, w, cx| {
+                if f.hook(FieldKey::ShiftEnter, w, cx) {
+                    return;
+                }
+                if f.buffer.rules.multiline {
+                    f.edit(w, cx, |b| b.edit(None, "\n", false, None));
+                } else {
+                    cx.emit(FieldEvent::Submit);
+                }
+            }))
+            .on_action(cx.listener(|f, _: &Escape, w, cx| {
+                if !f.hook(FieldKey::Escape, w, cx) {
+                    cx.propagate();
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::open_menu))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+    }
+}
+
+/// Draws the field's text, placeholder, selection, caret and underlines.
+struct TextElement {
+    field: Entity<TextField>,
+    size: Pixels,
+}
+
+struct Prepared {
+    layout: Layout,
+    placeholder: bool,
+    selections: Vec<Bounds<Pixels>>,
+    caret: Option<Bounds<Pixels>>,
+    underlines: Vec<(Point<Pixels>, Pixels)>,
+}
+
+fn runs(text: &str, window: &Window, colour: Hsla, marked: Option<Range<usize>>) -> Vec<TextRun> {
+    let style = window.text_style();
+    let run = TextRun {
+        len: text.len(),
+        font: style.font(),
+        color: colour,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let Some(marked) = marked.filter(|m| m.end <= text.len()) else {
+        return vec![run];
+    };
+    [
+        TextRun {
+            len: marked.start,
+            ..run.clone()
+        },
+        TextRun {
+            len: marked.end - marked.start,
+            underline: Some(UnderlineStyle {
+                color: Some(colour),
+                thickness: px(1.),
+                wavy: false,
+            }),
+            ..run.clone()
+        },
+        TextRun {
+            len: text.len() - marked.end,
+            ..run
+        },
+    ]
+    .into_iter()
+    .filter(|run| run.len > 0)
+    .collect()
+}
+
+impl TextElement {
+    fn shape(
+        &self,
+        text: &str,
+        colour: Hsla,
+        marked: Option<Range<usize>>,
+        wrap: Option<Pixels>,
+        window: &mut Window,
+    ) -> (Vec<WrappedLine>, Vec<usize>) {
+        let runs = runs(text, window, colour, marked);
+        let lines: Vec<WrappedLine> = window
+            .text_system()
+            .shape_text(
+                SharedString::from(text.to_owned()),
+                self.size,
+                &runs,
+                wrap,
+                None,
+            )
+            .map(|lines| lines.into_iter().collect())
+            .unwrap_or_default();
+        let mut starts = Vec::new();
+        let mut at = 0;
+        for line in &lines {
+            starts.push(at);
+            at += line.len() + 1;
+        }
+        if starts.is_empty() {
+            starts.push(0);
+        }
+        (lines, starts)
+    }
+}
+
+impl Element for TextElement {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<Prepared>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let field = self.field.read(cx);
+        let line_height = window.line_height();
+        let mut style = Style::default();
+        style.size.width = relative(1.).into();
+        let rows = if field.buffer.rules.multiline {
+            // Height follows the last paint's wrapping; one row until then.
+            field
+                .layout
+                .as_ref()
+                .map_or(line_height, |layout| layout.height().max(line_height))
+        } else {
+            line_height
+        };
+        style.size.height = rows.into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Prepared> {
+        let field = self.field.read(cx);
+        let buffer = &field.buffer;
+        let line_height = window.line_height();
+        let multiline = buffer.rules.multiline;
+        let wrap = multiline.then_some(bounds.size.width);
+        let placeholder = buffer.is_empty() && !buffer.composing();
+        let shown = if placeholder {
+            field.placeholder.to_string()
+        } else {
+            buffer.shown().to_string()
+        };
+        let colour = theme::colour(if placeholder {
+            theme::TEXT_3
+        } else {
+            theme::TEXT
+        });
+        let marked = buffer.marked.as_ref().map(|m| buffer.shown_range(m));
+        let (lines, starts) = self.shape(&shown, colour, marked, wrap, window);
+        let focused = field.focus.is_focused(window);
+        let mut layout = Layout {
+            lines,
+            starts,
+            bounds,
+            line_height,
+            scroll_x: px(0.),
+            shown: shown.clone(),
+        };
+        let caret_index = if placeholder {
+            0
+        } else {
+            buffer.shown_range(&(buffer.caret()..buffer.caret())).start
+        };
+        if !multiline {
+            // Keep the caret in view by scrolling the single line sideways.
+            let caret_x = layout.position(caret_index).x;
+            let mut scroll = field.scroll_x;
+            let width = bounds.size.width;
+            if caret_x - scroll > width - px(2.) {
+                scroll = caret_x - width + px(2.);
+            } else if caret_x < scroll {
+                scroll = caret_x;
+            }
+            let content = layout.lines.first().map_or(px(0.), |l| l.width());
+            scroll = scroll
+                .min((content - width + px(2.)).max(px(0.)))
+                .max(px(0.));
+            layout.scroll_x = scroll;
+        }
+        let mut selections = Vec::new();
+        if !placeholder && !buffer.selected.is_empty() {
+            let range = buffer.shown_range(&buffer.selected);
+            let start = layout.position(range.start);
+            let end = layout.position(range.end);
+            let left = px(0.) - layout.scroll_x;
+            let right = bounds.size.width;
+            let mut y = start.y;
+            while y <= end.y {
+                let x0 = if y == start.y { start.x } else { left };
+                let x1 = if y == end.y { end.x } else { right };
+                if x1 > x0 {
+                    selections.push(Bounds::from_corners(
+                        bounds.origin + gpui::point(x0, y),
+                        bounds.origin + gpui::point(x1, y + line_height),
+                    ));
+                }
+                y += line_height;
+            }
+        }
+        let caret = (focused && field.caret_visible && buffer.selected.is_empty()).then(|| {
+            let at = layout.position(caret_index);
+            Bounds::new(
+                bounds.origin + gpui::point(at.x, at.y + (line_height - self.size * 1.2) / 2.),
+                size(px(1.), self.size * 1.2),
+            )
+        });
+        let mut underlines = Vec::new();
+        if !placeholder && buffer.plain() {
+            for range in &field.underlines {
+                if range.end > shown.len() {
+                    continue;
+                }
+                let start = layout.position(range.start);
+                let end = layout.position(range.end);
+                if end.y == start.y && end.x > start.x {
+                    underlines.push((
+                        bounds.origin + gpui::point(start.x, start.y + line_height - px(3.)),
+                        end.x - start.x,
+                    ));
+                }
+            }
+        }
+        if multiline && let Some(caret) = caret {
+            // Scroll the growing box so the caret stays visible.
+            let scroll = &field.scroll;
+            let view = scroll.bounds();
+            let offset = scroll.offset();
+            if caret.bottom() > view.bottom() {
+                scroll.set_offset(gpui::point(
+                    offset.x,
+                    offset.y - (caret.bottom() - view.bottom()),
+                ));
+            } else if caret.top() < view.top() {
+                scroll.set_offset(gpui::point(offset.x, offset.y + (view.top() - caret.top())));
+            }
+        }
+        Some(Prepared {
+            layout,
+            placeholder,
+            selections,
+            caret,
+            underlines,
+        })
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        prepared: &mut Option<Prepared>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(prepared) = prepared.take() else {
+            return;
+        };
+        let focus = self.field.read(cx).focus.clone();
+        window.handle_input(
+            &focus,
+            ElementInputHandler::new(bounds, self.field.clone()),
+            cx,
+        );
+        window.with_content_mask(
+            Some(gpui::ContentMask {
+                bounds: bounds.extend(gpui::Edges {
+                    left: px(2.),
+                    right: px(2.),
+                    top: px(0.),
+                    bottom: px(0.),
+                }),
+            }),
+            |window| {
+                for selection in &prepared.selections {
+                    window.paint_quad(fill(*selection, theme::colour(theme::SELECTION)));
+                }
+                let layout = &prepared.layout;
+                let mut top = px(0.);
+                for line in &layout.lines {
+                    let origin = bounds.origin + gpui::point(-layout.scroll_x, top);
+                    let _ = line.paint(
+                        origin,
+                        layout.line_height,
+                        gpui::TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                    top +=
+                        px(line.wrap_boundaries().len() as f32 + 1.) * layout.line_height.as_f32();
+                }
+                for (origin, width) in &prepared.underlines {
+                    window.paint_underline(
+                        *origin,
+                        *width,
+                        &UnderlineStyle {
+                            color: Some(theme::colour(theme::DANGER_TEXT)),
+                            thickness: px(1.),
+                            wavy: true,
+                        },
+                    );
+                }
+                if let Some(caret) = prepared.caret {
+                    window.paint_quad(fill(caret, theme::colour(theme::TEXT)));
+                }
+            },
+        );
+        let placeholder = prepared.placeholder;
+        let mut layout = prepared.layout;
+        if placeholder {
+            layout.shown.clear();
+        }
+        let grew = self.field.read(cx).layout.as_ref().map(Layout::height) != Some(layout.height());
+        self.field.update(cx, |field, cx| {
+            field.scroll_x = layout.scroll_x;
+            field.layout = Some(layout);
+            if grew && field.buffer.rules.multiline {
+                cx.notify();
+            }
+        });
+    }
+}

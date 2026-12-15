@@ -1,0 +1,205 @@
+//! Every value from 1.0.0's `src/styles/tokens.css`, plus the sizes that
+//! `base.css` and `docs/frontend/design-system.md` repeat. Screens take their
+//! colours and sizes from here, never from literals.
+use crate::assets;
+use gpui::{
+    BoxShadow, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Hsla, Pixels, Rgba, point,
+    px,
+};
+
+const fn hex(value: u32) -> Rgba {
+    Rgba {
+        r: ((value >> 16) & 0xff) as f32 / 255.0,
+        g: ((value >> 8) & 0xff) as f32 / 255.0,
+        b: (value & 0xff) as f32 / 255.0,
+        a: 1.0,
+    }
+}
+
+const fn alpha(value: u32, a: f32) -> Rgba {
+    let mut colour = hex(value);
+    colour.a = a;
+    colour
+}
+
+// Surfaces, lowest first.
+pub const CANVAS: Rgba = hex(0x0b0b0c);
+pub const SUNKEN: Rgba = hex(0x0f0f10);
+pub const SURFACE: Rgba = hex(0x141415);
+pub const RAISED: Rgba = hex(0x1b1b1d);
+pub const OVERLAY: Rgba = hex(0x232325);
+pub const MUTED_FILL: Rgba = hex(0x26262a);
+
+// Text.
+pub const TEXT: Rgba = hex(0xf4f4f5);
+pub const TEXT_2: Rgba = hex(0xd4d4d8);
+pub const TEXT_3: Rgba = hex(0x8b8b91);
+pub const DISABLED: Rgba = hex(0x5e5e64);
+pub const WHITE: Rgba = hex(0xffffff);
+
+// Accent and states.
+pub const ACCENT: Rgba = hex(0xf22043);
+pub const ACCENT_HOVER: Rgba = hex(0xd01a3a);
+pub const ACCENT_TEXT: Rgba = hex(0xff5c78);
+pub const ACCENT_TINT: Rgba = alpha(0xf22043, 0.12);
+pub const ACCENT_LINE: Rgba = alpha(0xf22043, 0.45);
+pub const DANGER_TEXT: Rgba = hex(0xff8a9e);
+pub const INFO: Rgba = hex(0x7fb0f0);
+pub const INFO_TINT: Rgba = alpha(0x3b7dd8, 0.12);
+pub const INFO_LINE: Rgba = alpha(0x3b7dd8, 0.45);
+pub const WARN: Rgba = hex(0xfbbf24);
+pub const WARN_TINT: Rgba = alpha(0xfbbf24, 0.12);
+pub const ONLINE: Rgba = hex(0x4ade80);
+pub const ONLINE_TINT: Rgba = alpha(0x4ade80, 0.12);
+
+// Lines.
+pub const BORDER: Rgba = hex(0x232325);
+pub const CONTROL_BORDER: Rgba = hex(0x2e2e31);
+pub const CONTROL_HOVER: Rgba = hex(0x45454a);
+/// `--ui-focus-ring`: a 3px ring of the accent at 25%.
+pub const FOCUS_RING: Rgba = alpha(0xf22043, 0.25);
+pub const SELECTION: Rgba = alpha(0xf22043, 0.35);
+/// The dialog backdrop, `rgb(0 0 0 / 60%)`. 1.0.0 also blurred it by 3px,
+/// which GPUI cannot do.
+pub const SCRIM: Rgba = alpha(0x000000, 0.6);
+/// The log-in card's busy cover, `rgb(20 20 21 / 92%)`.
+pub const BUSY_COVER: Rgba = alpha(0x141415, 0.92);
+/// The drop zone over a conversation, `rgb(11 11 12 / 95%)`.
+pub const DROP_COVER: Rgba = alpha(0x0b0b0c, 0.95);
+
+// Radii.
+pub const RADIUS_CONTROL: Pixels = px(4.);
+pub const RADIUS_PANEL: Pixels = px(6.);
+pub const RADIUS_PILL: Pixels = px(999.);
+
+// Fixed heights and widths.
+pub const NAV_HEIGHT: Pixels = px(64.);
+pub const PANE_HEAD: Pixels = px(72.);
+pub const CONTROL_SM: Pixels = px(28.);
+pub const CONTROL: Pixels = px(36.);
+pub const CONTROL_LG: Pixels = px(44.);
+pub const SIDEBAR_WIDTH: Pixels = px(300.);
+pub const DETAILS_WIDTH: Pixels = px(300.);
+pub const DIALOG_WIDTH: Pixels = px(520.);
+pub const ICON: Pixels = px(20.);
+
+// Window.
+pub const WINDOW_DEFAULT: (f32, f32) = (1280., 800.);
+pub const WINDOW_MIN: (f32, f32) = (940., 600.);
+/// Width of the invisible band at the window's edges that resizes it.
+pub const RESIZE_EDGE: Pixels = px(6.);
+
+// Type sizes from base.css and the design system.
+pub const TEXT_BODY: Pixels = px(14.);
+pub const TEXT_CONTROL: Pixels = px(13.);
+pub const TEXT_META: Pixels = px(12.);
+pub const TEXT_OVERLINE: Pixels = px(11.);
+pub const TEXT_TITLE: Pixels = px(20.);
+pub const TEXT_LOGIN_TITLE: Pixels = px(28.);
+/// `body { line-height: 1.5 }`.
+pub const LINE_HEIGHT: f32 = 1.5;
+/// Overlines: 0.1em tracking, 1.4 line height.
+pub const OVERLINE_TRACKING: f32 = 0.1;
+pub const OVERLINE_LINE_HEIGHT: f32 = 1.4;
+/// `.display-title`: 0.02em tracking, 1.2 line height.
+pub const DISPLAY_TRACKING: f32 = 0.02;
+pub const DISPLAY_LINE_HEIGHT: f32 = 1.2;
+
+/// Stacking for everything over the page (`--ui-z-*`), lowest first. Used as
+/// `deferred` priorities, so a higher value paints over a lower one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Z {
+    /// Menus and pickers anchored in the page.
+    Popover = 30,
+    TitleBar = 50,
+    /// The reaction picker, which may reach up over the title bar.
+    Floating = 55,
+    /// Dialogs and their backdrop.
+    Dialog = 60,
+    /// Photo and image viewers.
+    Viewer = 65,
+    /// The update card opened from the tray menu.
+    Overlay = 75,
+    /// The right-click menu.
+    Menu = 80,
+    /// Toasts, over everything.
+    Toast = 90,
+}
+
+impl Z {
+    pub const fn priority(self) -> usize {
+        self as usize
+    }
+}
+
+pub fn colour(value: Rgba) -> Hsla {
+    value.into()
+}
+
+fn font(family: &'static str, weight: FontWeight) -> Font {
+    Font {
+        family: family.into(),
+        features: FontFeatures::default(),
+        fallbacks: Some(FontFallbacks::from_fonts(vec![assets::FONT_EMOJI.into()])),
+        weight,
+        style: FontStyle::Normal,
+    }
+}
+
+/// Inter at a weight (`--ui-font-ui`), with the emoji face behind it.
+pub fn ui_font(weight: FontWeight) -> Font {
+    font(assets::FONT_UI, weight)
+}
+
+/// Saira Condensed 700 (`--ui-font-display`).
+pub fn display_font() -> Font {
+    font(assets::FONT_DISPLAY, FontWeight::BOLD)
+}
+
+/// Causten Bold (`--ui-font-brand`), the wordmark.
+pub fn brand_font() -> Font {
+    font(assets::FONT_BRAND, FontWeight::BOLD)
+}
+
+/// A CSS shadow. GPUI's blur radius is the Gaussian's sigma, half of CSS's.
+fn shadow(y: f32, blur: f32, a: f32) -> BoxShadow {
+    BoxShadow {
+        color: colour(alpha(0, a)),
+        offset: point(px(0.), px(y)),
+        blur_radius: px(blur / 2.),
+        spread_radius: px(0.),
+        inset: false,
+    }
+}
+
+/// `--ui-shadow-pop`: popovers, menus, toasts, a message's toolbar.
+pub fn shadow_pop() -> Vec<BoxShadow> {
+    vec![shadow(8., 24., 0.5)]
+}
+
+/// `--ui-shadow-dialog`: dialogs and cards.
+pub fn shadow_dialog() -> Vec<BoxShadow> {
+    vec![shadow(24., 64., 0.6)]
+}
+
+/// `--ui-focus-ring` on a focused field.
+pub fn focus_ring() -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: colour(FOCUS_RING),
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(3.),
+        inset: false,
+    }]
+}
+
+/// The 2px left edge of a mention or a selected row: `inset 2px 0 0 colour`.
+pub fn inset_left(colour_value: Rgba) -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: colour(colour_value),
+        offset: point(px(2.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(0.),
+        inset: true,
+    }]
+}

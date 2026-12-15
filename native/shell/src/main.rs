@@ -8,7 +8,7 @@ mod identity;
 mod inbox;
 mod integration;
 mod members;
-mod prompt;
+mod prompt_input;
 mod ptt;
 mod settings;
 mod sounds;
@@ -19,7 +19,7 @@ mod text;
 mod tray;
 mod update;
 use crate::focus::KeyboardButton as _;
-use gpui::{App, Context, Window, WindowOptions, div, prelude::*, rgb, uniform_list};
+use gpui::{App, Context, Window, div, prelude::*, rgb, uniform_list};
 use invid_core::{
     discovery::{Discovery, Failure},
     migration::NativeProfile,
@@ -27,6 +27,7 @@ use invid_core::{
     sidebar::Row,
     voice::{Command, Voice},
 };
+use invid_shell::prompt;
 use prompt::{Prompt, Step};
 use std::{env, io, path::Path, process::ExitCode};
 
@@ -39,7 +40,6 @@ struct ServerList {
     ptt: ptt::Binding,
     recording: bool,
     /// Saves where the window is; dropped with the view.
-    _window_state: Option<gpui::Entity<invid_shell::window_state::Tracker>>,
     prompt: Option<Prompt>,
     account_busy: bool,
     remember: bool,
@@ -438,15 +438,20 @@ impl ServerList {
             self.prompt = Some(p);
             return;
         }
-        let request = match p.step {
+        if matches!(p.step, Step::Address | Step::Name(_)) {
+            self.add_step(p, cx);
+            return;
+        }
+        let (step, value) = p.into_parts();
+        let request = match step {
             Step::Username => {
-                self.prompt = Some(Prompt::new(Step::Password(p.value.to_string())));
+                self.prompt = Some(Prompt::new(Step::Password(value.to_string())));
                 cx.notify();
                 return;
             }
             Step::Server(index) => {
                 if self.selected == Some(index) {
-                    self.start(Some(p.value), cx);
+                    self.start(Some(value), cx);
                 }
                 return;
             }
@@ -460,12 +465,9 @@ impl ServerList {
                 self.remove(index, cx);
                 return;
             }
-            Step::Address | Step::Name(_) => {
-                self.add_step(p, cx);
-                return;
-            }
-            Step::Password(name) => AccountRequest::Login(name, p.value, self.remember),
-            Step::Code(c) => AccountRequest::Verify(c, p.value, self.remember),
+            Step::Address | Step::Name(_) => return,
+            Step::Password(name) => AccountRequest::Login(name, value, self.remember),
+            Step::Code(c) => AccountRequest::Verify(c, value, self.remember),
             Step::Logout => AccountRequest::Logout,
             Step::Inbox | Step::Message | Step::Ask(_) => return,
         };
@@ -1597,20 +1599,23 @@ fn main() -> ExitCode {
     let gate = updates.clone();
     let worker = startup::Worker::default();
     let slot = worker.clone();
-    gpui_platform::application().run(move |cx: &mut App| {
-        cx.set_app_identity(integration::APP_ID, "Invid");
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
+    gpui_platform::application()
+        .with_assets(invid_shell::assets::Assets)
+        .run(move |cx: &mut App| {
+            cx.set_app_identity(integration::APP_ID, "Invid");
+            invid_shell::ui::init(cx);
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+            if let Some(profile) = profile {
+                gate.begin(profile, installed, hidden, None, slot, cx);
+            } else {
+                startup::show(slot, fresh, gate, cx);
             }
-        })
-        .detach();
-        if let Some(profile) = profile {
-            gate.begin(profile, installed, hidden, None, slot, cx);
-        } else {
-            startup::show(slot, fresh, gate, cx);
-        }
-    });
+        });
     if let Some(worker) = worker.take() {
         worker.offline();
         worker.shutdown();
@@ -1663,11 +1668,7 @@ fn launch(
     let open = move |cx: &mut App| {
         let window_bounds = invid_shell::window_state::initial_bounds(state_dir.as_deref(), cx);
         let window = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(window_bounds),
-                app_id: Some(integration::APP_ID.into()),
-                ..Default::default()
-            },
+            invid_shell::root::window_options(window_bounds, Some(integration::APP_ID.into())),
             move |window, cx| {
                 if let Some(setup) = setup {
                     cx.defer(move |cx| {
@@ -1679,7 +1680,7 @@ fn launch(
                 let tracker = invid_shell::window_state::Tracker::new(window, cx, state_dir);
                 let focus = cx.focus_handle();
                 window.focus(&focus, cx);
-                cx.new(|cx| {
+                let list = cx.new(|cx| {
                     // The choice is read from the protected profile, then
                     // the list is kept in step about once a minute.
                     let choice = discovery.sync_choice();
@@ -1734,7 +1735,6 @@ fn launch(
                         alerts: alerts::Alerts::new(window, &profile_for_view),
                         ptt: Default::default(),
                         recording: false,
-                        _window_state: Some(tracker),
                         prompt: None,
                         account_busy: false,
                         remember: false,
@@ -1767,7 +1767,9 @@ fn launch(
                         stage: Default::default(),
                         inbox: Default::default(),
                     }
-                })
+                });
+                let state = cx.new(|_| invid_shell::state::AppState::default());
+                cx.new(|cx| invid_shell::root::Root::new(state, list.into(), Some(tracker), cx))
             },
         );
         cx.activate(true);
@@ -1776,7 +1778,11 @@ fn launch(
     let muted = alerts::load_quiet(&root).unwrap_or_else(|| profile.mute_notifications());
     integration::open_on_launch(cx, root.clone(), hidden, muted, open, move |window, app| {
         if let Some(handle) = window {
-            let _ = handle.update(app, |view, _, cx| view.toggle_alerts(cx));
+            let _ = handle.update(app, |root, _, cx| {
+                if let Ok(list) = root.messages().clone().downcast::<ServerList>() {
+                    list.update(cx, |view, cx| view.toggle_alerts(cx));
+                }
+            });
         } else {
             let muted = !tray::notifications_muted(app);
             if alerts::save_quiet(&root, muted).is_ok() {

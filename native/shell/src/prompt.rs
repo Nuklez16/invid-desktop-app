@@ -1,12 +1,15 @@
-//! GPUI text entry. Secret bytes never become GPUI text or
-//! surrounding text supplied to the compositor.
-use super::ServerList;
-use gpui::{Bounds, Context, EntityInputHandler, Pixels, Point, UTF16Selection, Window};
-use invid_core::{AddError, account::Challenge};
+//! Text editing rules shared by every text field. Secret bytes never become
+//! GPUI text or surrounding text supplied to the compositor, and every copy
+//! of a value is zeroized when dropped. Offsets are UTF-16, as GPUI's input
+//! handler uses.
+use invid_core::account::Challenge;
 use std::ops::Range;
 use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
 use zeroize::Zeroizing;
+
+/// Longest value a field accepts, in bytes.
+pub const MAX_LEN: usize = 65536;
 
 pub enum Step {
     Username,
@@ -31,17 +34,8 @@ pub enum Step {
     Ask(&'static str),
 }
 
-pub struct Prompt {
-    pub step: Step,
-    pub value: Zeroizing<String>,
-    /// Why the last entry was refused, shown beside the field.
-    pub error: Option<&'static str>,
-    selected: Range<usize>,
-    marked: Option<Range<usize>>,
-    /// Identifies the displayed draft across paints and changes after an edit.
-    pub(super) revision: Rc<()>,
-}
-fn byte(text: &str, offset: usize) -> Option<usize> {
+/// The byte index of a UTF-16 offset, if it falls on a character boundary.
+pub fn byte(text: &str, offset: usize) -> Option<usize> {
     let mut n = 0;
     for (i, c) in text.char_indices() {
         if n == offset {
@@ -52,15 +46,461 @@ fn byte(text: &str, offset: usize) -> Option<usize> {
     (offset == n).then_some(text.len())
 }
 
-impl Prompt {
-    pub fn new(step: Step) -> Self {
+/// The UTF-16 offset of a byte index (clamped to the text).
+pub fn utf16(text: &str, byte: usize) -> usize {
+    text[..byte.min(text.len())].encode_utf16().count()
+}
+
+/// How a value is shown and what it may hold.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rules {
+    /// Shown as dots and never handed to the compositor or the clipboard.
+    pub secret: bool,
+    /// Accepts line breaks.
+    pub multiline: bool,
+    /// Accepts no typing at all (a question answered with Enter or Escape).
+    pub locked: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditKind {
+    Typing,
+    Other,
+}
+
+struct Snapshot {
+    value: Zeroizing<String>,
+    selected: Range<usize>,
+}
+
+/// A value being edited: its text, selection and composition.
+pub struct Buffer {
+    pub value: Zeroizing<String>,
+    pub selected: Range<usize>,
+    /// The caret is at the start of the selection (it was extended leftwards).
+    pub reversed: bool,
+    pub marked: Option<Range<usize>>,
+    /// Identifies the displayed draft across paints and changes after an edit.
+    pub revision: Rc<()>,
+    pub rules: Rules,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    last_edit: Option<EditKind>,
+}
+
+const UNDO_DEPTH: usize = 100;
+
+impl Buffer {
+    pub fn new(rules: Rules) -> Self {
         Self {
-            step,
             value: Default::default(),
-            error: None,
             selected: 0..0,
+            reversed: false,
             marked: None,
             revision: Rc::new(()),
+            rules,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            last_edit: None,
+        }
+    }
+
+    /// Typed text that is no secret, shown and given to the compositor as is.
+    pub fn plain(&self) -> bool {
+        !self.rules.secret
+    }
+
+    pub fn display(&self) -> String {
+        if self.plain() {
+            self.value.to_string()
+        } else {
+            "•".repeat(self.value.chars().count())
+        }
+    }
+
+    /// The text as drawn: the value, or one dot per character of a secret.
+    /// Offsets into it differ from the value's only for a secret.
+    pub fn shown(&self) -> Zeroizing<String> {
+        Zeroizing::new(self.display())
+    }
+
+    pub fn len(&self) -> usize {
+        self.value.encode_utf16().count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.value.is_empty()
+    }
+
+    pub fn valid(&self, range: &Range<usize>) -> bool {
+        range.start <= range.end
+            && byte(&self.value, range.start).is_some()
+            && byte(&self.value, range.end).is_some()
+    }
+
+    /// What the compositor may read of a range: the text, or dots for a secret.
+    pub fn text_for_range(&self, range: &Range<usize>) -> Option<String> {
+        if !self.valid(range) {
+            return None;
+        }
+        if self.plain() {
+            Some(
+                self.value[byte(&self.value, range.start)?..byte(&self.value, range.end)?]
+                    .to_owned(),
+            )
+        } else {
+            Some("•".repeat(range.len()))
+        }
+    }
+
+    pub fn edit(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        mark: bool,
+        selected: Option<Range<usize>>,
+    ) {
+        let r = range
+            .or_else(|| self.marked.clone())
+            .unwrap_or_else(|| self.selected.clone());
+        if self.rules.locked
+            || text.len() > MAX_LEN
+            || text
+                .chars()
+                .any(|c| c.is_control() && !(self.rules.multiline && c == '\n'))
+            || !self.valid(&r)
+        {
+            return;
+        }
+        let start = byte(&self.value, r.start).unwrap();
+        let end = byte(&self.value, r.end).unwrap();
+        let size = self.value.len() - (end - start) + text.len();
+        if size > MAX_LEN {
+            return;
+        }
+        let mut value = Zeroizing::new(String::with_capacity(size));
+        value.push_str(&self.value[..start]);
+        value.push_str(text);
+        value.push_str(&self.value[end..]);
+        if self.value.as_str() != value.as_str() {
+            self.revision = Rc::new(());
+            if !mark && self.marked.is_none() {
+                let kind =
+                    if r.is_empty() && !text.is_empty() && !text.contains(char::is_whitespace) {
+                        EditKind::Typing
+                    } else {
+                        EditKind::Other
+                    };
+                self.remember(kind);
+            }
+        }
+        self.value = value;
+        let finish = r.start + text.encode_utf16().count();
+        // Some input methods signal cancellation with an empty preedit.
+        // Leaving an empty mark would swallow Enter and Escape indefinitely.
+        self.marked = (mark && !text.is_empty()).then_some(r.start..finish);
+        self.selected = selected
+            .filter(|s| s.start <= s.end && s.end <= finish - r.start)
+            .map(|s| r.start + s.start..r.start + s.end)
+            .filter(|s| self.valid(s))
+            .unwrap_or(finish..finish);
+        self.reversed = false;
+    }
+
+    /// Records the value before an edit for Undo, merging a run of typing.
+    fn remember(&mut self, kind: EditKind) {
+        if self.rules.secret {
+            return;
+        }
+        self.redo.clear();
+        if kind == EditKind::Typing && self.last_edit == Some(EditKind::Typing) {
+            return;
+        }
+        self.last_edit = Some(kind);
+        self.undo.push(Snapshot {
+            value: self.value.clone(),
+            selected: self.selected.clone(),
+        });
+        if self.undo.len() > UNDO_DEPTH {
+            self.undo.remove(0);
+        }
+    }
+
+    fn restore(&mut self, from_undo: bool) -> bool {
+        if self.composing() {
+            return false;
+        }
+        let stack = if from_undo {
+            &mut self.undo
+        } else {
+            &mut self.redo
+        };
+        let Some(snapshot) = stack.pop() else {
+            return false;
+        };
+        let current = Snapshot {
+            value: std::mem::replace(&mut self.value, snapshot.value),
+            selected: std::mem::replace(&mut self.selected, snapshot.selected),
+        };
+        if from_undo {
+            self.redo.push(current);
+        } else {
+            self.undo.push(current);
+        }
+        self.reversed = false;
+        self.last_edit = None;
+        self.revision = Rc::new(());
+        true
+    }
+
+    pub fn undo(&mut self) -> bool {
+        self.restore(true)
+    }
+
+    pub fn redo(&mut self) -> bool {
+        self.restore(false)
+    }
+
+    /// Replaces the whole value, as when a draft is loaded. Not undoable.
+    pub fn set(&mut self, text: &str) {
+        let rules = self.rules;
+        *self = Self::new(Rules {
+            locked: false,
+            ..rules
+        });
+        self.edit(None, text, false, None);
+        self.undo.clear();
+        self.last_edit = None;
+        self.rules = rules;
+    }
+
+    pub fn clear(&mut self) {
+        self.set("");
+    }
+
+    /// A partial @name immediately before the caret. GPUI offsets are UTF-16.
+    pub fn mention(&self) -> Option<(Range<usize>, String)> {
+        if self.composing() || !self.selected.is_empty() {
+            return None;
+        }
+        let left = &self.value[..byte(&self.value, self.selected.start)?];
+        let (prefix, query) = left.rsplit_once('@')?;
+        if !prefix.chars().next_back().is_none_or(char::is_whitespace)
+            || query.chars().any(char::is_whitespace)
+        {
+            return None;
+        }
+        Some((
+            prefix.encode_utf16().count()..self.selected.start,
+            query.to_lowercase(),
+        ))
+    }
+
+    pub fn composing(&self) -> bool {
+        self.marked.is_some()
+    }
+
+    pub fn spelling_caret(&self) -> Option<usize> {
+        if self.selected.is_empty() {
+            byte(&self.value, self.selected.end)
+        } else {
+            None
+        }
+    }
+
+    pub fn replace_spelling(&mut self, range: Range<usize>, replacement: &str) {
+        let Some(prefix) = self.value.get(..range.start) else {
+            return;
+        };
+        let Some(word) = self.value.get(range) else {
+            return;
+        };
+        let start = prefix.encode_utf16().count();
+        let end = start + word.encode_utf16().count();
+        self.edit(Some(start..end), replacement, false, None);
+    }
+
+    pub fn select_all(&mut self) {
+        self.selected = 0..self.len();
+        self.reversed = false;
+    }
+
+    /// The end of the selection that moves when it is extended.
+    pub fn caret(&self) -> usize {
+        if self.reversed {
+            self.selected.start
+        } else {
+            self.selected.end
+        }
+    }
+
+    /// Moves the caret, or with `extend` the moving end of the selection.
+    pub fn move_to(&mut self, offset: usize, extend: bool) {
+        let offset = offset.min(self.len());
+        if !extend {
+            self.selected = offset..offset;
+            self.reversed = false;
+            return;
+        }
+        let anchor = if self.reversed {
+            self.selected.end
+        } else {
+            self.selected.start
+        };
+        if offset < anchor {
+            self.selected = offset..anchor;
+            self.reversed = true;
+        } else {
+            self.selected = anchor..offset;
+            self.reversed = false;
+        }
+    }
+
+    /// Where Left or Right goes from the caret: one grapheme, or with `word`
+    /// to the start of the previous word or the end of the next. Every
+    /// character of a secret counts as one word, so its length stays hidden
+    /// no more than the dots already show.
+    pub fn step(&self, forward: bool, word: bool) -> usize {
+        let caret = byte(&self.value, self.caret()).unwrap_or(self.value.len());
+        let text = self.value.as_str();
+        let target = if word && self.plain() {
+            if forward {
+                text[caret..]
+                    .split_word_bound_indices()
+                    .find(|(_, w)| !w.trim().is_empty())
+                    .map_or(text.len(), |(i, w)| caret + i + w.len())
+            } else {
+                text[..caret]
+                    .split_word_bound_indices()
+                    .rev()
+                    .find(|(_, w)| !w.trim().is_empty())
+                    .map_or(0, |(i, _)| i)
+            }
+        } else if forward {
+            text[caret..]
+                .graphemes(true)
+                .next()
+                .map_or(caret, |g| caret + g.len())
+        } else {
+            text[..caret]
+                .graphemes(true)
+                .next_back()
+                .map_or(caret, |g| caret - g.len())
+        };
+        utf16(text, target)
+    }
+
+    /// The start or end of the line holding the caret (of the whole value
+    /// for a single line).
+    pub fn line_edge(&self, end: bool) -> usize {
+        let caret = byte(&self.value, self.caret()).unwrap_or(self.value.len());
+        let text = self.value.as_str();
+        let target = if end {
+            text[caret..].find('\n').map_or(text.len(), |i| caret + i)
+        } else {
+            text[..caret].rfind('\n').map_or(0, |i| i + 1)
+        };
+        utf16(text, target)
+    }
+
+    /// Deletes the selection, or else from the caret to `step`'s target.
+    pub fn delete(&mut self, forward: bool, word: bool) {
+        let mut r = self.selected.clone();
+        if r.is_empty() {
+            let to = self.step(forward, word);
+            r = to.min(r.start)..to.max(r.end);
+        }
+        self.edit(Some(r), "", false, None);
+    }
+
+    pub fn backspace(&mut self) {
+        self.delete(false, false);
+    }
+
+    /// The selected text, for Copy and Cut. Never a secret's.
+    pub fn selected_text(&self) -> Option<Zeroizing<String>> {
+        if !self.plain() || self.selected.is_empty() {
+            return None;
+        }
+        let start = byte(&self.value, self.selected.start)?;
+        let end = byte(&self.value, self.selected.end)?;
+        Some(Zeroizing::new(self.value[start..end].to_owned()))
+    }
+
+    /// Byte ranges into the drawn text for UTF-16 offsets into the value.
+    pub fn shown_range(&self, range: &Range<usize>) -> Range<usize> {
+        if self.plain() {
+            let start = byte(&self.value, range.start).unwrap_or(self.value.len());
+            let end = byte(&self.value, range.end).unwrap_or(self.value.len());
+            return start..end;
+        }
+        let dot = '•'.len_utf8();
+        let chars = |offset: usize| {
+            let end = byte(&self.value, offset).unwrap_or(self.value.len());
+            self.value[..end].chars().count()
+        };
+        chars(range.start) * dot..chars(range.end) * dot
+    }
+
+    /// The UTF-16 offset into the value for a byte index into the drawn text.
+    pub fn from_shown(&self, index: usize) -> usize {
+        if self.plain() {
+            return utf16(&self.value, index);
+        }
+        let count = index / '•'.len_utf8();
+        let end = self
+            .value
+            .char_indices()
+            .nth(count)
+            .map_or(self.value.len(), |(i, _)| i);
+        utf16(&self.value, end)
+    }
+}
+
+pub struct Prompt {
+    pub step: Step,
+    pub buffer: Buffer,
+    /// Why the last entry was refused, shown beside the field.
+    pub error: Option<&'static str>,
+}
+
+impl std::ops::Deref for Prompt {
+    type Target = Buffer;
+    fn deref(&self) -> &Buffer {
+        &self.buffer
+    }
+}
+
+impl std::ops::DerefMut for Prompt {
+    fn deref_mut(&mut self) -> &mut Buffer {
+        &mut self.buffer
+    }
+}
+
+impl Prompt {
+    /// The step and what was typed, for submitting.
+    pub fn into_parts(self) -> (Step, Zeroizing<String>) {
+        (self.step, self.buffer.value)
+    }
+
+    pub fn mention(&self) -> Option<(Range<usize>, String)> {
+        self.buffer.mention()
+    }
+
+    pub fn composing(&self) -> bool {
+        self.buffer.composing()
+    }
+
+    pub fn new(step: Step) -> Self {
+        let rules = Rules {
+            secret: !Self::plain_step(&step),
+            multiline: matches!(step, Step::Inbox),
+            locked: matches!(step, Step::Logout | Step::Trust { .. } | Step::Remove(_)),
+        };
+        Self {
+            step,
+            buffer: Buffer::new(rules),
+            error: None,
         }
     }
     pub fn label(&self) -> String {
@@ -86,15 +526,11 @@ impl Prompt {
     }
     /// A question answered with Enter or Escape: nothing is typed.
     pub fn confirms(&self) -> bool {
-        matches!(
-            self.step,
-            Step::Logout | Step::Trust { .. } | Step::Remove(_)
-        )
+        self.rules.locked
     }
-    /// Typed text that is no secret, shown and given to the compositor as is.
-    fn plain(&self) -> bool {
+    fn plain_step(step: &Step) -> bool {
         matches!(
-            self.step,
+            step,
             Step::Username
                 | Step::Inbox
                 | Step::Message
@@ -103,315 +539,8 @@ impl Prompt {
                 | Step::Ask(_)
         )
     }
-    pub fn display(&self) -> String {
-        if self.plain() {
-            self.value.to_string()
-        } else {
-            "•".repeat(self.value.chars().count())
-        }
-    }
-    fn len(&self) -> usize {
-        self.value.encode_utf16().count()
-    }
-    fn valid(&self, range: &Range<usize>) -> bool {
-        range.start <= range.end
-            && byte(&self.value, range.start).is_some()
-            && byte(&self.value, range.end).is_some()
-    }
-    pub fn edit(
-        &mut self,
-        range: Option<Range<usize>>,
-        text: &str,
-        mark: bool,
-        selected: Option<Range<usize>>,
-    ) {
-        let r = range
-            .or_else(|| self.marked.clone())
-            .unwrap_or_else(|| self.selected.clone());
-        if self.confirms()
-            || text.len() > 65536
-            || text
-                .chars()
-                .any(|c| c.is_control() && !(matches!(self.step, Step::Inbox) && c == '\n'))
-            || !self.valid(&r)
-        {
-            return;
-        }
-        let start = byte(&self.value, r.start).unwrap();
-        let end = byte(&self.value, r.end).unwrap();
-        let size = self.value.len() - (end - start) + text.len();
-        if size > 65536 {
-            return;
-        }
-        let mut value = Zeroizing::new(String::with_capacity(size));
-        value.push_str(&self.value[..start]);
-        value.push_str(text);
-        value.push_str(&self.value[end..]);
-        if self.value.as_str() != value.as_str() {
-            self.revision = Rc::new(());
-        }
-        self.value = value;
-        let finish = r.start + text.encode_utf16().count();
-        // Some input methods signal cancellation with an empty preedit.
-        // Leaving an empty mark would swallow Enter and Escape indefinitely.
-        self.marked = (mark && !text.is_empty()).then_some(r.start..finish);
-        self.selected = selected
-            .filter(|s| s.start <= s.end && s.end <= finish - r.start)
-            .map(|s| r.start + s.start..r.start + s.end)
-            .filter(|s| self.valid(s))
-            .unwrap_or(finish..finish);
-    }
-    /// A partial @name immediately before the caret. GPUI offsets are UTF-16.
-    pub fn mention(&self) -> Option<(Range<usize>, String)> {
-        if self.composing() || !self.selected.is_empty() {
-            return None;
-        }
-        let left = &self.value[..byte(&self.value, self.selected.start)?];
-        let (prefix, query) = left.rsplit_once('@')?;
-        if !prefix.chars().next_back().is_none_or(char::is_whitespace)
-            || query.chars().any(char::is_whitespace)
-        {
-            return None;
-        }
-        Some((
-            prefix.encode_utf16().count()..self.selected.start,
-            query.to_lowercase(),
-        ))
-    }
-    pub fn composing(&self) -> bool {
-        self.marked.is_some()
-    }
-    pub(super) fn allows_spelling(&self) -> bool {
+    pub fn allows_spelling(&self) -> bool {
         matches!(self.step, Step::Message | Step::Inbox)
-    }
-    pub(super) fn spelling_caret(&self) -> Option<usize> {
-        if self.selected.is_empty() {
-            byte(&self.value, self.selected.end)
-        } else {
-            None
-        }
-    }
-    pub(super) fn replace_spelling(&mut self, range: Range<usize>, replacement: &str) {
-        let Some(prefix) = self.value.get(..range.start) else {
-            return;
-        };
-        let Some(word) = self.value.get(range) else {
-            return;
-        };
-        let start = prefix.encode_utf16().count();
-        let end = start + word.encode_utf16().count();
-        self.edit(Some(start..end), replacement, false, None);
-    }
-    pub fn select_all(&mut self) {
-        self.selected = 0..self.len();
-    }
-    pub fn backspace(&mut self) {
-        let mut r = self.selected.clone();
-        if r.is_empty() && r.start > 0 {
-            let Some(end) = byte(&self.value, r.start) else {
-                return;
-            };
-            if let Some(previous) = self.value[..end].graphemes(true).next_back() {
-                r.start -= previous.encode_utf16().count();
-            }
-        }
-        self.edit(Some(r), "", false, None);
-    }
-}
-
-impl ServerList {
-    /// The prompt when one is open, else the inbox's box while it is open,
-    /// else the open text channel's message box.
-    pub(super) fn editor(&self) -> Option<&Prompt> {
-        if self.prompt.is_none() && self.inbox.open {
-            return self.inbox.editor();
-        }
-        if self.prompt.is_none() && self.people.channel_form.is_some() {
-            return self.people.editor();
-        }
-        self.prompt
-            .as_ref()
-            .or(self.people.editor())
-            .or(self.text.as_ref().map(|t| &t.draft))
-    }
-    pub(super) fn editor_mut(&mut self) -> Option<&mut Prompt> {
-        match &mut self.prompt {
-            Some(p) => Some(p),
-            None if self.inbox.open => self.inbox.editor_mut(),
-            None if self.people.channel_form.is_some() || self.people.ask.is_some() => {
-                self.people.editor_mut()
-            }
-            None => self.text.as_mut().map(|t| &mut t.draft),
-        }
-    }
-}
-
-/// What a person is told when an address cannot be saved.
-fn refusal(error: AddError) -> &'static str {
-    match error {
-        AddError::Invalid => "Not a valid address or name · try example.com:9987",
-        AddError::Duplicate => "That server is already saved",
-        AddError::Full => "The list is full · remove a server first",
-        AddError::Busy => "Disconnect before adding a server",
-        AddError::Storage => "Cannot save to the protected profile",
-    }
-}
-
-impl ServerList {
-    /// Enter on the address or name field. The address is checked before the
-    /// name is asked for, so a typo is corrected where it was made.
-    pub fn add_step(&mut self, p: Prompt, cx: &mut Context<Self>) {
-        let address = match p.step {
-            Step::Address => {
-                let text = p.value.trim().to_owned();
-                if invid_core::parse_address(&text).is_none() {
-                    let mut again = Prompt::new(Step::Address);
-                    again.edit(None, &text, false, None);
-                    again.error = Some(refusal(AddError::Invalid));
-                    self.prompt = Some(again);
-                } else {
-                    self.prompt = Some(Prompt::new(Step::Name(text)));
-                }
-                cx.notify();
-                return;
-            }
-            Step::Name(address) => address,
-            _ => return,
-        };
-        let name = p.value.trim().to_owned();
-        let job = self.discovery.add(&address, &name);
-        self.status = "Saving…".into();
-        cx.spawn(async move |this, cx| {
-            let result = job.await;
-            let _ = this.update(cx, |view, cx| {
-                match result {
-                    Ok(index) => {
-                        view.names = view.discovery.names();
-                        view.generation += 1;
-                        view.channels = Default::default();
-                        view.members = Default::default();
-                        view.selected = Some(index);
-                        view.scroll
-                            .scroll_to_item(index, gpui::ScrollStrategy::Nearest);
-                        view.status =
-                            "Added · press Enter to connect and check its identity".into();
-                    }
-                    Err(error) => {
-                        // Back to the field, with what was typed.
-                        let mut again = Prompt::new(Step::Address);
-                        again.edit(None, &address, false, None);
-                        again.error = Some(refusal(error));
-                        view.prompt = Some(again);
-                        view.status.clear();
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-}
-
-impl EntityInputHandler for ServerList {
-    fn text_for_range(
-        &mut self,
-        r: Range<usize>,
-        actual: &mut Option<Range<usize>>,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) -> Option<String> {
-        let p = self.editor()?;
-        if !p.valid(&r) {
-            return None;
-        }
-        *actual = Some(r.clone());
-        if p.plain() {
-            Some(p.value[byte(&p.value, r.start)?..byte(&p.value, r.end)?].to_owned())
-        } else {
-            Some("•".repeat(r.len()))
-        }
-    }
-    fn selected_text_range(
-        &mut self,
-        _: bool,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) -> Option<UTF16Selection> {
-        Some(UTF16Selection {
-            range: self.editor()?.selected.clone(),
-            reversed: false,
-        })
-    }
-    fn set_selected_text_range(&mut self, r: Range<usize>, w: &mut Window, cx: &mut Context<Self>) {
-        let focus = self.focus.clone();
-        if let Some(p) = self.editor_mut()
-            && p.valid(&r)
-        {
-            p.selected = r;
-            w.notify_text_selection_changed(&focus);
-            cx.notify();
-        }
-    }
-    fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
-        Some(self.editor()?.len())
-    }
-    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        self.editor()?.marked.clone()
-    }
-    fn unmark_text(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let focus = self.focus.clone();
-        if let Some(p) = self.editor_mut() {
-            p.marked = None;
-            w.notify_text_input_changed(&focus);
-            cx.notify();
-        }
-    }
-    fn replace_text_in_range(
-        &mut self,
-        r: Option<Range<usize>>,
-        text: &str,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let focus = self.focus.clone();
-        if let Some(p) = self.editor_mut() {
-            p.edit(r, text, false, None);
-            w.notify_text_input_changed(&focus);
-            cx.notify();
-        }
-    }
-    fn replace_and_mark_text_in_range(
-        &mut self,
-        r: Option<Range<usize>>,
-        text: &str,
-        selection: Option<Range<usize>>,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let focus = self.focus.clone();
-        if let Some(p) = self.editor_mut() {
-            p.edit(r, text, true, selection);
-            w.notify_text_input_changed(&focus);
-            cx.notify();
-        }
-    }
-    fn bounds_for_range(
-        &mut self,
-        _: Range<usize>,
-        bounds: Bounds<Pixels>,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) -> Option<Bounds<Pixels>> {
-        Some(bounds)
-    }
-    fn character_index_for_point(
-        &mut self,
-        _: Point<Pixels>,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) -> Option<usize> {
-        Some(self.editor()?.len())
     }
 }
 
@@ -475,5 +604,104 @@ mod tests {
         assert_eq!(input.display(), "•••");
         input.edit(None, "\n", false, None);
         assert_eq!(input.value.as_str(), "two");
+    }
+
+    #[test]
+    fn secrets_keep_no_history_and_never_reach_the_clipboard() {
+        let mut secret = Buffer::new(Rules {
+            secret: true,
+            ..Rules::default()
+        });
+        secret.edit(None, "hunter2", false, None);
+        secret.select_all();
+        assert!(secret.selected_text().is_none());
+        assert_eq!(secret.text_for_range(&(0..3)).as_deref(), Some("•••"));
+        assert!(!secret.undo());
+        let mut plain = Buffer::new(Rules::default());
+        plain.edit(None, "hunter2", false, None);
+        plain.select_all();
+        assert_eq!(
+            plain.selected_text().as_deref().map(String::as_str),
+            Some("hunter2")
+        );
+    }
+
+    #[test]
+    fn caret_moves_by_grapheme_and_word_and_extends_both_ways() {
+        let mut b = Buffer::new(Rules::default());
+        b.edit(None, "say 👩🏾‍💻 hello, world", false, None);
+        b.move_to(0, false);
+        b.move_to(b.step(true, true), false);
+        assert_eq!(b.caret(), 3);
+        b.move_to(b.step(true, false), false);
+        b.move_to(b.step(true, false), false);
+        assert_eq!(b.caret(), 4 + "👩🏾‍💻".encode_utf16().count());
+        b.move_to(b.len(), false);
+        b.move_to(b.step(false, true), true);
+        assert_eq!(
+            b.selected_text().as_deref().map(String::as_str),
+            Some("world")
+        );
+        b.move_to(b.step(false, true), true);
+        b.move_to(b.step(false, true), true);
+        assert!(b.reversed);
+        assert_eq!(
+            b.selected_text().as_deref().map(String::as_str),
+            Some("hello, world")
+        );
+        b.move_to(b.len(), true);
+        assert!(b.selected.is_empty());
+        b.delete(false, true);
+        assert!(b.value.ends_with("hello, "));
+    }
+
+    #[test]
+    fn undo_merges_a_run_of_typing_and_redo_restores_it() {
+        let mut b = Buffer::new(Rules::default());
+        for c in ["h", "e", "y"] {
+            b.edit(None, c, false, None);
+        }
+        b.edit(None, " ", false, None);
+        b.edit(None, "you", false, None);
+        assert!(b.undo());
+        assert_eq!(b.value.as_str(), "hey ");
+        assert!(b.undo());
+        assert_eq!(b.value.as_str(), "hey");
+        assert!(b.undo());
+        assert_eq!(b.value.as_str(), "");
+        assert!(!b.undo());
+        assert!(b.redo());
+        assert_eq!(b.value.as_str(), "hey");
+        b.edit(None, "!", false, None);
+        assert!(!b.redo());
+    }
+
+    #[test]
+    fn lines_bound_home_and_end_and_only_multiline_accepts_breaks() {
+        let mut b = Buffer::new(Rules {
+            multiline: true,
+            ..Rules::default()
+        });
+        b.edit(None, "one\ntwo\nthree", false, None);
+        b.move_to(5, false);
+        assert_eq!(b.line_edge(false), 4);
+        assert_eq!(b.line_edge(true), 7);
+        let mut single = Buffer::new(Rules::default());
+        single.edit(None, "a\nb", false, None);
+        assert!(single.is_empty());
+    }
+
+    #[test]
+    fn drawn_offsets_map_back_for_secrets() {
+        let mut b = Buffer::new(Rules {
+            secret: true,
+            ..Rules::default()
+        });
+        b.edit(None, "a🦀b", false, None);
+        assert_eq!(b.shown_range(&(1..3)), 3..6);
+        assert_eq!(b.from_shown(6), 3);
+        b.set("new");
+        assert_eq!(b.display(), "•••");
+        assert!(b.rules.secret);
     }
 }

@@ -1,0 +1,194 @@
+//! `IconButton` from ui.tsx (`.icon-button`, `--md`, `--outlined`,
+//! `.is-active`): a square button holding one icon, named for screen
+//! readers and its tooltip by `label`.
+use crate::theme;
+use crate::ui::{focus, icon::Icon, tooltip::tooltip};
+use gpui::{
+    AnyElement, App, ClickEvent, ElementId, FocusHandle, Hsla, IntoElement, Pixels, RenderOnce,
+    SharedString, Window, div, prelude::*,
+};
+use std::rc::Rc;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IconButtonSize {
+    /// 28px.
+    #[default]
+    Small,
+    /// 36px.
+    Medium,
+}
+
+type Handler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+#[derive(IntoElement)]
+pub struct IconButton {
+    id: ElementId,
+    icon: SharedString,
+    label: SharedString,
+    size: IconButtonSize,
+    icon_size: Option<Pixels>,
+    fill: bool,
+    active: bool,
+    outlined: bool,
+    expanded: Option<bool>,
+    colour: Option<Hsla>,
+    background: Option<Hsla>,
+    focus: Option<FocusHandle>,
+    on_click: Option<Handler>,
+    children: Vec<AnyElement>,
+    tooltip: bool,
+}
+
+impl IconButton {
+    pub fn new(
+        id: impl Into<ElementId>,
+        icon: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            icon: icon.into(),
+            label: label.into(),
+            size: IconButtonSize::Small,
+            icon_size: None,
+            fill: false,
+            active: false,
+            outlined: false,
+            expanded: None,
+            colour: None,
+            background: None,
+            focus: None,
+            on_click: None,
+            children: Vec::new(),
+            tooltip: true,
+        }
+    }
+
+    pub fn size(mut self, size: IconButtonSize) -> Self {
+        self.size = size;
+        self
+    }
+
+    pub fn medium(self) -> Self {
+        self.size(IconButtonSize::Medium)
+    }
+
+    pub fn icon_size(mut self, size: Pixels) -> Self {
+        self.icon_size = Some(size);
+        self
+    }
+
+    pub fn fill(mut self, fill: bool) -> Self {
+        self.fill = fill;
+        self
+    }
+
+    /// `.is-active`: drawn as if hovered, for a panel that is open.
+    pub fn active(mut self, active: bool) -> Self {
+        self.active = active;
+        self
+    }
+
+    pub fn outlined(mut self) -> Self {
+        self.outlined = true;
+        self
+    }
+
+    /// `aria-expanded`, for a button that opens a popover.
+    pub fn expanded(mut self, expanded: bool) -> Self {
+        self.expanded = Some(expanded);
+        self
+    }
+
+    /// Overrides the resting icon colour (`--ui-text-2`).
+    pub fn color(mut self, colour: impl Into<Hsla>) -> Self {
+        self.colour = Some(colour.into());
+        self
+    }
+
+    /// Overrides the resting background (transparent), as the lightbox's close does.
+    pub fn background(mut self, colour: impl Into<Hsla>) -> Self {
+        self.background = Some(colour.into());
+        self
+    }
+
+    pub fn track_focus(mut self, handle: &FocusHandle) -> Self {
+        self.focus = Some(handle.clone());
+        self
+    }
+
+    /// No tooltip, where the label is shown beside the button anyway.
+    pub fn no_tooltip(mut self) -> Self {
+        self.tooltip = false;
+        self
+    }
+
+    /// A badge or dot laid over the button's corner.
+    pub fn child(mut self, child: impl IntoElement) -> Self {
+        self.children.push(child.into_any_element());
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for IconButton {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let handle = self
+            .focus
+            .clone()
+            .unwrap_or_else(|| focus::handle(self.id.clone(), window, cx));
+        let ring = focus::visible(&handle, window);
+        let side = match self.size {
+            IconButtonSize::Small => theme::CONTROL_SM,
+            IconButtonSize::Medium => theme::CONTROL,
+        };
+        let group = SharedString::from(format!("icon-button-{:?}", self.id));
+        let rest = self.colour.unwrap_or(theme::colour(theme::TEXT_2));
+        let lit = theme::colour(theme::TEXT);
+        let on_click = self.on_click.clone();
+        let label = self.label.clone();
+        div()
+            .id(self.id)
+            .group(group.clone())
+            .track_focus(&handle)
+            .role(gpui::Role::Button)
+            .aria_label(label.clone())
+            .when_some(self.expanded, |d, e| d.aria_expanded(e))
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(side)
+            .rounded(theme::RADIUS_CONTROL)
+            .cursor_pointer()
+            .when_some(self.background, |d, bg| d.bg(bg))
+            .when(self.outlined, |d| {
+                d.border_1()
+                    .border_color(theme::CONTROL_BORDER)
+                    .hover(|s| s.border_color(theme::CONTROL_HOVER))
+            })
+            .when(self.active, |d| d.bg(theme::RAISED))
+            .hover(|s| s.bg(theme::RAISED))
+            .child(
+                Icon::new(self.icon)
+                    .fill(self.fill)
+                    .size(self.icon_size.unwrap_or(theme::ICON))
+                    .color(if self.active { lit } else { rest })
+                    .hover_color(group, lit),
+            )
+            .children(self.children)
+            .when(self.tooltip, |d| d.tooltip(tooltip(label)))
+            .when(ring, |d| d.child(focus::ring(theme::RADIUS_CONTROL)))
+            .when_some(on_click, |d, handler| {
+                d.on_click(move |event, window, cx| handler(event, window, cx))
+            })
+    }
+}

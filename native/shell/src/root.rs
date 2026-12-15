@@ -1,0 +1,229 @@
+//! The window's root view: the title bar, the screen for the current mode,
+//! and everything that floats over them (toasts, the right-click menu; the
+//! screens draw their own dialogs and popovers through `deferred`). It also
+//! owns the window frame: resize edges for a client-decorated window, and
+//! the Escape that closes the newest layer.
+use crate::state::{AppState, Mode};
+use crate::titlebar::TitleBar;
+use crate::window_state::Tracker;
+use crate::{theme, ui};
+use gpui::{
+    AnyView, App, Bounds, Context, CursorStyle, Decorations, Entity, FontWeight, HitboxBehavior,
+    IntoElement, KeyDownEvent, MouseButton, Pixels, Point, Render, ResizeEdge, Size,
+    TitlebarOptions, Window, WindowBounds, WindowDecorations, WindowOptions, canvas, div, point,
+    prelude::*, px, relative, size,
+};
+
+pub struct Root {
+    state: Entity<AppState>,
+    titlebar: Entity<TitleBar>,
+    messages: AnyView,
+    voice: Option<AnyView>,
+    _tracker: Option<Entity<Tracker>>,
+}
+
+/// Options for the main window: frameless, 1280x800 unless a saved
+/// placement says otherwise, never smaller than 940x600.
+pub fn window_options(bounds: WindowBounds, app_id: Option<String>) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(bounds),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Invid".into()),
+            appears_transparent: true,
+            traffic_light_position: None,
+        }),
+        window_min_size: Some(size(px(theme::WINDOW_MIN.0), px(theme::WINDOW_MIN.1))),
+        window_decorations: Some(WindowDecorations::Client),
+        app_id,
+        ..Default::default()
+    }
+}
+
+impl Root {
+    /// `messages` is the screen for messages mode (and for voice mode until
+    /// one is given with [`Root::set_voice`]).
+    pub fn new(
+        state: Entity<AppState>,
+        messages: AnyView,
+        tracker: Option<Entity<Tracker>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let titlebar = cx.new(|cx| TitleBar::new(state.clone(), cx));
+        cx.observe(&state, |_, _, cx| cx.notify()).detach();
+        Self {
+            state,
+            titlebar,
+            messages,
+            voice: None,
+            _tracker: tracker,
+        }
+    }
+
+    pub fn set_voice(&mut self, view: AnyView, cx: &mut Context<Self>) {
+        self.voice = Some(view);
+        cx.notify();
+    }
+
+    pub fn set_messages(&mut self, view: AnyView, cx: &mut Context<Self>) {
+        self.messages = view;
+        cx.notify();
+    }
+
+    pub fn messages(&self) -> &AnyView {
+        &self.messages
+    }
+
+    pub fn state(&self) -> &Entity<AppState> {
+        &self.state
+    }
+
+    pub fn titlebar(&self) -> &Entity<TitleBar> {
+        &self.titlebar
+    }
+
+    /// The screen showing now.
+    pub fn content(&self, cx: &App) -> AnyView {
+        match (self.state.read(cx).mode, &self.voice) {
+            (Mode::Voice, Some(voice)) => voice.clone(),
+            _ => self.messages.clone(),
+        }
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        if key.key == "escape" && !key.modifiers.modified() && ui::layers::escape(window, cx) {
+            cx.stop_propagation();
+        }
+    }
+}
+
+/// Which edge or corner of a window of `size` a point is on, within `band`.
+pub fn resize_edge(
+    position: Point<Pixels>,
+    band: Pixels,
+    size: Size<Pixels>,
+) -> Option<ResizeEdge> {
+    let left = position.x < band;
+    let right = position.x > size.width - band;
+    let top = position.y < band;
+    let bottom = position.y > size.height - band;
+    Some(match (top, bottom, left, right) {
+        (true, _, true, _) => ResizeEdge::TopLeft,
+        (true, _, _, true) => ResizeEdge::TopRight,
+        (_, true, true, _) => ResizeEdge::BottomLeft,
+        (_, true, _, true) => ResizeEdge::BottomRight,
+        (true, ..) => ResizeEdge::Top,
+        (_, true, ..) => ResizeEdge::Bottom,
+        (.., true, _) => ResizeEdge::Left,
+        (.., true) => ResizeEdge::Right,
+        _ => return None,
+    })
+}
+
+fn cursor(edge: ResizeEdge) -> CursorStyle {
+    match edge {
+        ResizeEdge::Top | ResizeEdge::Bottom => CursorStyle::ResizeUpDown,
+        ResizeEdge::Left | ResizeEdge::Right => CursorStyle::ResizeLeftRight,
+        ResizeEdge::TopLeft | ResizeEdge::BottomRight => CursorStyle::ResizeUpLeftDownRight,
+        ResizeEdge::TopRight | ResizeEdge::BottomLeft => CursorStyle::ResizeUpRightDownLeft,
+    }
+}
+
+/// The invisible band round a client-decorated window that resizes it.
+fn resize_band(window: &Window) -> Option<impl IntoElement + use<>> {
+    let Decorations::Client { tiling } = window.window_decorations() else {
+        return None;
+    };
+    if tiling.is_tiled() || window.is_maximized() || cfg!(windows) {
+        return None;
+    }
+    Some(
+        canvas(
+            |bounds: Bounds<Pixels>, window, _| {
+                // Only the edges block the page; the middle stays clickable.
+                let band = theme::RESIZE_EDGE;
+                let size = bounds.size;
+                [
+                    Bounds::new(point(px(0.), px(0.)), gpui::size(size.width, band)),
+                    Bounds::new(
+                        point(px(0.), size.height - band),
+                        gpui::size(size.width, band),
+                    ),
+                    Bounds::new(point(px(0.), px(0.)), gpui::size(band, size.height)),
+                    Bounds::new(
+                        point(size.width - band, px(0.)),
+                        gpui::size(band, size.height),
+                    ),
+                ]
+                .map(|edge| window.insert_hitbox(edge, HitboxBehavior::BlockMouse))
+            },
+            |bounds, hitboxes, window, _| {
+                let size = bounds.size;
+                for hitbox in &hitboxes {
+                    if let Some(edge) =
+                        resize_edge(window.mouse_position(), theme::RESIZE_EDGE, size)
+                    {
+                        window.set_cursor_style(cursor(edge), hitbox);
+                    }
+                }
+                let hits = hitboxes.clone();
+                window.on_mouse_event(move |event: &gpui::MouseDownEvent, phase, window, _| {
+                    if phase != gpui::DispatchPhase::Bubble || event.button != MouseButton::Left {
+                        return;
+                    }
+                    if hits.iter().any(|h| h.is_hovered(window))
+                        && let Some(edge) = resize_edge(event.position, theme::RESIZE_EDGE, size)
+                    {
+                        window.start_window_resize(edge);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_full(),
+    )
+}
+
+impl Render for Root {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        ui::layers::sweep(window, cx);
+        let content = self.content(cx);
+        let menu = ui::context_menu::render_host(window, cx);
+        let toasts = ui::toast::render_host(window, cx);
+        div()
+            .id("root")
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(theme::CANVAS)
+            .text_color(theme::TEXT)
+            .font(theme::ui_font(FontWeight::NORMAL))
+            .text_size(theme::TEXT_BODY)
+            .line_height(relative(theme::LINE_HEIGHT))
+            .on_key_down(cx.listener(Self::key_down))
+            .child(self.titlebar.clone())
+            .child(div().flex().flex_1().min_h_0().child(content))
+            .child(toasts)
+            .children(menu)
+            .children(resize_band(window))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corners_win_over_edges_and_the_middle_is_not_an_edge() {
+        let window = size(px(1280.), px(800.));
+        let band = px(6.);
+        let at = |x: f32, y: f32| resize_edge(point(px(x), px(y)), band, window);
+        assert_eq!(at(2., 2.), Some(ResizeEdge::TopLeft));
+        assert_eq!(at(1278., 798.), Some(ResizeEdge::BottomRight));
+        assert_eq!(at(640., 1.), Some(ResizeEdge::Top));
+        assert_eq!(at(1279., 400.), Some(ResizeEdge::Right));
+        assert_eq!(at(640., 400.), None);
+    }
+}

@@ -134,6 +134,7 @@ pub fn open_on_launch<V: Render>(
                     Ok(handle) => {
                         let available = tray.availability();
                         let _ = cx.update(|app| {
+                            app.set_global(invid_shell::state::CloseToTray(available.clone()));
                             handle.update(app, |_, win, cx| {
                                 win.on_window_should_close(cx, move |win, _| {
                                     if available.get() {
