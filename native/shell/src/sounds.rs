@@ -15,7 +15,7 @@ pub struct Sounds {
     output: String,
     event: usize,
     failed: bool,
-    importing: bool,
+    busy: bool,
     note: Option<&'static str>,
     ready: bool,
     poke: u64,
@@ -29,7 +29,7 @@ impl Sounds {
             output: profile.audio_prefs().output_id,
             event: 0,
             failed: false,
-            importing: false,
+            busy: false,
             note: None,
             ready: false,
             poke: 0,
@@ -105,10 +105,10 @@ impl ServerList {
     }
 
     fn import_pack(&mut self, cx: &mut Context<Self>) {
-        if self.alerts.sounds.importing {
+        if self.alerts.sounds.busy {
             return;
         }
-        self.alerts.sounds.importing = true;
+        self.alerts.sounds.busy = true;
         self.alerts.sounds.note = None;
         let dialog = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
@@ -133,7 +133,7 @@ impl ServerList {
             };
             let _ = this.update(cx, |v, cx| {
                 let s = &mut v.alerts.sounds;
-                s.importing = false;
+                s.busy = false;
                 match result {
                     Some(Ok((id, packs))) => {
                         s.packs = packs;
@@ -154,7 +154,62 @@ impl ServerList {
         .detach();
         cx.notify();
     }
+    fn remove_pack(&mut self, id: String, cx: &mut Context<Self>) {
+        let sounds = &mut self.alerts.sounds;
+        let mut prefs = sounds.prefs.clone();
+        prefs.sound_pack = "tones".into();
+        sounds.failed = prefs.save(&self.profile).is_err();
+        if sounds.failed {
+            cx.notify();
+            return;
+        }
+        sounds.prefs = prefs;
+        sounds.busy = true;
+        let profile = self.profile.clone();
+        let task = cx.background_executor().spawn(async move {
+            let result = profile.remove_sound_pack(&id);
+            (result, profile.sound_packs())
+        });
+        cx.spawn(async move |this, cx| {
+            let (result, packs) = task.await;
+            let _ = this.update(cx, |v, cx| {
+                let s = &mut v.alerts.sounds;
+                s.busy = false;
+                s.packs = packs;
+                s.note = Some(
+                    result
+                        .err()
+                        .unwrap_or("Removed the local pack. Original files are unchanged."),
+                );
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub fn sound_key(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(panel) = self.settings.as_mut() else {
+            return;
+        };
+        let sounds = &mut self.alerts.sounds;
+        if sounds.busy {
+            return;
+        }
+        sounds.note = None;
+        let confirm = panel.remove_pack.take();
+        cx.notify();
+        if key == "delete" && sounds.prefs.sound_pack.starts_with("local:") {
+            panel.remove_pack = Some(sounds.prefs.sound_pack.clone());
+            return;
+        }
+        if key == "y"
+            && let Some(id) = confirm
+            && id == sounds.prefs.sound_pack
+        {
+            self.remove_pack(id, cx);
+            return;
+        }
         if key == "i" {
             self.import_pack(cx);
             return;
@@ -228,7 +283,14 @@ impl ServerList {
             .child(button("space",format!("{} · Space",if p.enabled(event.id){"Enabled"}else{"Disabled"})))
             .child(div().flex().gap_3().child(button("left","−".into())).child(format!("{label} volume · {:.0}%",level*100.)).child(button("right","+".into())))
             .child(button("enter","Preview · Enter".into()))
-            .child(button("i",if s.importing{"Importing…"}else{"Import audio files · I"}.into()))
+            .child(button("i",if s.busy{"Working…"}else{"Import audio files · I"}.into()))
+            .when(!s.busy && p.sound_pack.starts_with("local:"), |d| {
+                if self.settings.as_ref().and_then(|panel|panel.remove_pack.as_ref()) == Some(&p.sound_pack) {
+                    d.child(button("y",format!("Remove {pack}? · Y to confirm"))).child(button("cancel","Cancel".into()))
+                }else{
+                    d.child(button("delete","Remove local pack · Delete".into()))
+                }
+            })
             .child(format!("File name · {}.wav or {}.mp3",event.id,event.id))
             .child("Use ↑ ↓ to choose an event and ← → to adjust volume. Mentions have their own volume and switch.")
             .when_some(s.note,|d,n|d.child(n))

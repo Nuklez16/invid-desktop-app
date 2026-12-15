@@ -3337,6 +3337,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "webpki-roots",
+ "windows 0.62.2",
  "x25519-dalek",
  "zeroize",
 ]

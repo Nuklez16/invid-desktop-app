@@ -113,6 +113,7 @@ impl Section {
 
 pub struct Settings {
     section: Section,
+    pub(super) remove_pack: Option<String>,
     details_scroll: gpui::ScrollHandle,
     appearance_row: AppearanceRow,
     display_error: bool,
@@ -142,6 +143,7 @@ impl Settings {
         let row = Profile::ALL.iter().position(|p| *p == current).unwrap_or(0);
         Self {
             section: Section::Audio,
+            remove_pack: None,
             details_scroll: Default::default(),
             appearance_row: AppearanceRow::Scale,
             display_error: false,
@@ -377,6 +379,7 @@ impl ServerList {
         if settings.section == section {
             return;
         }
+        settings.remove_pack = None;
         settings.section = section;
         settings.details_scroll = Default::default();
         settings.copied = false;

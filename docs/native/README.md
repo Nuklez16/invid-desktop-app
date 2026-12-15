@@ -228,9 +228,9 @@ A member with channel management permission can create a voice channel, text cha
 
 On Xvfb, changing scale to 125% and enabling reduced motion survived restart. A left step then selected 110%. Check the layout on physical displays at every scale.
 
-Sound supports the 19 voice events, quiet settings and separate mentions. P cycles packs and I imports event files such as `mic_muted.wav` or `connected.mp3`. Select an event with Up or Down, toggle it with Space, change the level with Left or Right and preview with Enter. Imported clips are bounded to ten seconds and the pack to 20 MiB. The protected keyring test covered round trips and refusal to overwrite corrupt data. Missing clips fall back to tones. Linux speech uses local espeak-ng or espeak when available. Windows still uses tones for spoken cues.
+Sound supports the 19 voice events, quiet settings and separate mentions. P cycles packs and I imports event files such as `mic_muted.wav` or `connected.mp3`. Select an event with Up or Down, toggle it with Space, change the level with Left or Right and preview with Enter. Imported clips are bounded to ten seconds and the pack to 20 MiB. The protected keyring test covered round trips and refusal to overwrite corrupt data. Missing clips fall back to tones. Linux speech uses local espeak-ng or espeak when available. Windows uses the local WinRT speech synthesizer and falls back to tones on failure. The isolated speech module passed a type check for x86_64-pc-windows-msvc. Playback is pending.
 
-A private PipeWire sink recorded a signed-out preview with peak amplitude 3539 out of 32767. The settings file reflected a 70% level and a disabled connection cue. Check bridge packs on real devices and add pack removal.
+A private PipeWire sink recorded a signed-out preview with peak amplitude 3539 out of 32767. The settings file reflected a 70% level and a disabled connection cue. Check bridge packs on real devices. Delete then Y removes a selected local import after switching to tones. The protected test verified removal, preservation of original files and refusal to remove a damaged pack or a bridge ID.
 
 ### Windows development installer
 

@@ -1,6 +1,8 @@
 //! Local voice feedback. Event identifiers are shared with the 1.0.0 bridge.
 mod decode;
 mod import;
+#[cfg(target_os = "windows")]
+mod speech;
 use crate::migration::NativeProfile;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use serde::{Deserialize, Serialize};
@@ -301,6 +303,10 @@ impl Player {
 fn speak(phrase: &str) -> Option<Vec<f32>> {
     if phrase.is_empty() {
         return None;
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(wav) = speech::wav(phrase) {
+        return decode::decode(wav);
     }
     #[cfg(target_os = "linux")]
     for program in ["/usr/bin/espeak-ng", "/usr/bin/espeak"] {

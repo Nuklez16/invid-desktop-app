@@ -134,7 +134,20 @@ pub(super) fn local(root: &Path) -> Vec<(String, String)> {
     packs.sort();
     packs
 }
+fn remove(root: &Path, id: &str) -> Result<(), Failure> {
+    let key = id
+        .strip_prefix("local:")
+        .filter(|k| valid(k))
+        .ok_or("Only locally imported packs can be removed.")?;
+    load(root, key).ok_or("Cannot verify this pack. Unlock your keyring and retry.")?;
+    std::fs::remove_file(root.join(format!("{PREFIX}{key}.sealed")))
+        .map_err(|_| "Cannot remove the selected pack.")
+}
 impl NativeProfile {
+    pub fn remove_sound_pack(&self, id: &str) -> Result<(), Failure> {
+        remove(self.folder(), id)
+    }
+
     pub fn import_sounds(&self, files: Vec<PathBuf>) -> Result<String, Failure> {
         persist(self.folder(), &read_pack(files)?)
             .map_err(|_| "Cannot protect the new sound pack. Unlock your keyring and retry.")
@@ -182,8 +195,14 @@ mod tests {
                 .len(),
             8
         );
+        assert!(remove(dir.path(), "custom:bridge").is_err());
+        assert!(remove(dir.path(), "local:../handoff-v1").is_err());
+        remove(dir.path(), &id).unwrap();
+        assert!(local(dir.path()).is_empty());
+        assert_eq!(persist(dir.path(), &pack).unwrap(), id);
         let path = dir.path().join(format!("{PREFIX}{key}.sealed"));
         std::fs::write(&path, b"corrupt").unwrap();
+        assert!(remove(dir.path(), &id).is_err());
         assert!(persist(dir.path(), &pack).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"corrupt");
         assert_eq!(std::fs::read(file).unwrap(), wav);

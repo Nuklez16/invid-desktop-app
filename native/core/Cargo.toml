@@ -26,6 +26,9 @@ opus = "=0.4.0"
 libcrux-ml-kem = "0.0.13"
 x25519-dalek = "3"
 
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "=0.62.2", features = ["Media_Core", "Media_SpeechSynthesis", "Storage_Streams"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["process", "net", "fs"] }
 # Cisco's OpenH264 for share video, unpacked (src/video_codec.rs).
