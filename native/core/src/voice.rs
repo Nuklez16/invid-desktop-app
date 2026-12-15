@@ -3,7 +3,7 @@
 //! may form a group: only in a channel the server admitted this device to,
 //! and only with devices whose signing keys are pinned here.
 use crate::{
-    audio_profile::Profile,
+    audio_profile::{AudioDevice, AudioPrefs, Profile},
     pins::Verdict,
     session::{Connected, Error, Update, View, apply_event, members},
     share::{Area, Choice, Event as ShareEvent, Permit, ShareView, Sharing},
@@ -27,6 +27,12 @@ pub enum Command {
     },
     /// The voice profile, saved for later sessions and applied at once.
     Profile(Profile),
+    /// The audio choices (devices, volumes, filters, activation), saved and
+    /// applied at once.
+    Audio(AudioPrefs),
+    /// The endpoints now present, as the shell listed them. A chosen device
+    /// that is not among them is replaced by the default meanwhile.
+    Devices(Vec<AudioDevice>),
     /// Show a text channel: its history, then its new messages.
     OpenText(String),
     /// Encrypt and send a message to the open text channel.
@@ -74,6 +80,10 @@ pub struct Voice {
     /// The chosen voice profile. It lowers the bitrate the channel grants
     /// and sets the playout delay; it never raises either beyond the grant.
     pub profile: Profile,
+    /// The audio choices in effect.
+    pub audio: Box<AudioPrefs>,
+    /// The last device list given, if any.
+    pub devices: Option<Vec<AudioDevice>>,
     /// Screen sharing: whether this device may share and why not, its own
     /// share, and whose shares arrive.
     pub share: Box<ShareView>,
@@ -156,13 +166,20 @@ impl Session<'_> {
     fn configure(&self, channel: &str) -> Result<(), Error> {
         let voice = &self.view.voice;
         let may_talk = self.row(channel).is_some_and(|(_, speak)| speak) && !voice.server_muted;
-        self.engine(json!({"op":"local.config","channelId":channel,
+        let mut config = json!({"op":"local.config","channelId":channel,
             "muted":voice.muted,"deafened":voice.deafened,"mayTalk":may_talk,
-            "held":false,"pushMuted":false,"transmit":"voice","sensitivity":-45,
-            "autoSensitivity":false,"voiceReleaseMs":500,"pttReleaseMs":200,
-            "noiseSuppression":true,"echoCancellation":true,"autoGainControl":true,
-            "outputVolume":1.0,"userVolume":{},"mutedUsers":[],"quietShares":[],
-            "quietAll":false,"inputId":"","outputId":"","profile":voice.profile}))
+            "held":false,"pushMuted":false,"pttReleaseMs":200,"autoSensitivity":false,
+            "quietShares":[],"quietAll":false,"profile":voice.profile});
+        if let (Some(base), Some(audio)) = (
+            config.as_object_mut(),
+            voice
+                .audio
+                .engine_fields(voice.devices.as_deref())
+                .as_object(),
+        ) {
+            base.extend(audio.clone());
+        }
+        self.engine(config)
     }
 
     /// Out of voice on this device: stop capture and playback and drop keys.
@@ -406,6 +423,51 @@ impl Session<'_> {
                 }
                 self.show()?;
             }
+            Command::Audio(audio) => {
+                let audio = audio.sanitised();
+                if *self.view.voice.audio == audio {
+                    return Ok(());
+                }
+                *self.view.voice.audio = audio;
+                if let Some(saved) = self.profile
+                    && saved.save_audio_prefs(&self.view.voice.audio).is_err()
+                {
+                    self.view.voice.notice =
+                        Some("Audio settings apply until Invid closes.".into());
+                }
+                self.reconfigure()?;
+            }
+            Command::Devices(list) => {
+                if self.view.voice.devices.as_ref() == Some(&list) {
+                    return Ok(());
+                }
+                let voice = &self.view.voice;
+                let was = (
+                    voice
+                        .audio
+                        .resolve_opt(voice.devices.as_deref(), true)
+                        .to_owned(),
+                    voice
+                        .audio
+                        .resolve_opt(voice.devices.as_deref(), false)
+                        .to_owned(),
+                );
+                self.view.voice.devices = Some(list);
+                let voice = &self.view.voice;
+                let now = (
+                    voice
+                        .audio
+                        .resolve_opt(voice.devices.as_deref(), true)
+                        .to_owned(),
+                    voice
+                        .audio
+                        .resolve_opt(voice.devices.as_deref(), false)
+                        .to_owned(),
+                );
+                if was != now {
+                    self.reconfigure()?;
+                }
+            }
             Command::Profile(profile) => {
                 if self.view.voice.profile == profile {
                     return Ok(());
@@ -426,6 +488,17 @@ impl Session<'_> {
             }
         }
         self.publish()
+    }
+
+    /// Send the current settings to the channel this device is in or is
+    /// joining (a join waiting for its answer already has the old ones).
+    fn reconfigure(&self) -> Result<(), Error> {
+        let channel = (self.view.voice.channel.clone())
+            .or_else(|| self.asked.as_ref().map(|(_, c)| c.clone()));
+        match channel {
+            Some(channel) => self.configure(&channel),
+            None => Ok(()),
+        }
     }
 
     fn moderate(&mut self, user: u64, action: crate::moderation::Action) -> Result<(), Error> {
@@ -777,6 +850,7 @@ impl Connected {
             (self.profile.as_deref()).map_or((false, false), |p| p.starts_muted());
         let profile =
             (self.profile.as_deref()).map_or_else(Profile::default, |p| p.voice_profile());
+        let audio = (self.profile.as_deref()).map_or_else(AudioPrefs::default, |p| p.audio_prefs());
         let (control, control_rx) = mpsc::channel(256);
         let (text_tx, text_rx) = mpsc::channel(256);
         let (local, local_rx) = mpsc::channel(1024);
@@ -819,6 +893,7 @@ impl Connected {
                     muted,
                     deafened,
                     profile,
+                    audio: Box::new(audio),
                     ..Default::default()
                 },
             },
