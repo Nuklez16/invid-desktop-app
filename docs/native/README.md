@@ -201,3 +201,7 @@ Alt+L opens a 200-entry local event log per connection. The protected three-clie
 ### Startup recovery
 
 A normal launch with missing data checks every legacy root before offering explicit profile creation. With an existing root, Retry only reopens the installed profile. Hidden startup and explicit profile paths fail closed. The Xvfb profile test verified ordinary Enter cannot create a profile, Ctrl+Enter creates a protected one, and a retry after restoring the handoff imports it byte for byte. It also covered relaunch after process termination and switching autostart on and off. The test matches both PID and window title to distinguish the startup window from the main one. Installed updater rollback still needs separate validation.
+
+### Away
+
+The Account menu sets or clears Away. Settings imports the original timeout and mute preference. Enter cycles the timeout and M toggles temporary mute and deafen. Xvfb covered tab navigation and both saved preferences. A protected second client observed Away, mute, deafen and restoration. Unit tests cover manual status, idle thresholds and keeping temporary mute through reconnects without losing the previous mute choice. Verify a real reconnect during speech. Activity follows key presses, clicks and local speech in Invid. Custom away messages and Windows system-wide idle remain outstanding.

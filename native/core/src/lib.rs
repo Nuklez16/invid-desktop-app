@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 pub mod account;
 pub mod audio_profile;
+pub mod away;
 pub mod bookmarks_sync;
 mod device;
 pub mod discovery;

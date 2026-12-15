@@ -17,7 +17,11 @@ use tokio::{
     time::Instant,
 };
 
+const AWAY_LOCKED: &str = "Come back from Away before changing mute or deafen.";
+
 pub enum Command {
+    Away(crate::away::Status, bool),
+    Activity,
     Meter(std::sync::Weak<std::sync::atomic::AtomicU32>),
     Join(String),
     Leave,
@@ -71,6 +75,7 @@ pub enum Command {
 
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Voice {
+    pub away: crate::away::Status,
     /// The channel this device is in, once the server has admitted it.
     pub channel: Option<String>,
     /// A join request is waiting for the server's answer.
@@ -102,6 +107,7 @@ pub struct Voice {
 const PINS: Duration = Duration::from_secs(5);
 
 struct Session<'a> {
+    away: &'a mut crate::away::Away,
     hold: Option<bool>,
     hello: &'a mut Value,
     pins: Option<&'a mut crate::pins::Pins>,
@@ -379,7 +385,27 @@ impl Session<'_> {
                 self.request(json!({"op":"channel.leave"}))?;
                 self.silence(None)?;
             }
+            Command::Activity => {
+                if self.view.voice.talking {
+                    self.request(json!({"op":"activity"}))?;
+                }
+                return Ok(());
+            }
+            Command::Away(status, mute) => {
+                self.hold = None;
+                if self.view.voice.notice.as_deref() == Some(AWAY_LOCKED) {
+                    self.view.voice.notice = None;
+                }
+                self.away.set(&mut self.view.voice, status, mute);
+                self.reconfigure()?;
+                let v = &self.view.voice;
+                self.request(json!({"op":"voice.state","away":status!=crate::away::Status::Here,"awayMessage":"","muted":v.muted,"deafened":v.deafened}))?;
+            }
             Command::State { muted, deafened } => {
+                if self.away.locked() {
+                    self.view.voice.notice = Some(AWAY_LOCKED.into());
+                    return self.publish();
+                }
                 let voice = &mut self.view.voice;
                 if (voice.muted, voice.deafened) == (muted, deafened) {
                     return Ok(());
@@ -390,9 +416,7 @@ impl Session<'_> {
                 if let Some(profile) = self.profile {
                     profile.remember_mute(muted, deafened);
                 }
-                if let Some(channel) = self.view.voice.channel.clone() {
-                    self.configure(&channel)?;
-                }
+                self.reconfigure()?;
             }
             Command::Threads(channel, action) => {
                 if let Some(text) = self.text.as_mut() {
@@ -967,6 +991,7 @@ impl Connected {
         tx: &watch::Sender<Option<Update>>,
         commands: &mut mpsc::Receiver<Command>,
         held: &mut watch::Receiver<Option<bool>>,
+        away: &mut crate::away::Away,
     ) -> Result<(), Error> {
         let initial = std::mem::take(&mut self.initial_events);
         let me = self.hello["me"]["id"].as_u64().ok_or(Error::Invalid)?;
@@ -1005,6 +1030,7 @@ impl Connected {
             _ => (None, None),
         };
         let mut session = Session {
+            away,
             hold: None,
             hello: &mut self.hello,
             pins: self.pins.as_mut(),
@@ -1074,7 +1100,13 @@ impl Connected {
             .log_start(&mut session.view, session.hello);
         session.view.voice.server_muted =
             (session.view.members.iter()).any(|m| m.id == me && m.server_muted);
-        if muted || deafened {
+        session.away.restore(&mut session.view.voice);
+        let v = &session.view.voice;
+        if v.away != crate::away::Status::Here {
+            session.request(
+                json!({"op":"voice.state","away":true,"muted":v.muted,"deafened":v.deafened}),
+            )?;
+        } else if muted || deafened {
             session.request(json!({"op":"voice.state","muted":muted,"deafened":deafened}))?;
         }
         session.publish()?;

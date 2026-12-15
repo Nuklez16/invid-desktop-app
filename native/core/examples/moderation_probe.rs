@@ -167,6 +167,22 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
         })
         .await?;
     }
+    use invid_core::away::Status;
+    let before = (a.view.voice.muted, a.view.voice.deafened);
+    a.feed.voice(Command::Away(Status::Manual, true));
+    b.until("away", 15, |v| {
+        v.members
+            .iter()
+            .any(|m| m.id == admin && m.away && m.muted && m.deafened)
+    })
+    .await?;
+    a.feed.voice(Command::Away(Status::Here, false));
+    b.until("returned", 15, |v| {
+        v.members
+            .iter()
+            .any(|m| m.id == admin && !m.away && (m.muted, m.deafened) == before)
+    })
+    .await?;
     // What each may do, from the roles the server sent.
     let rank = |peer: &Peer, user: u64| {
         let member = peer.view.members.iter().find(|m| m.id == user).unwrap();

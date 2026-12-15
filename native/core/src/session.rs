@@ -386,6 +386,7 @@ impl Feed {
             let mut attempt = None;
             // The voice channel to return to after a reconnection.
             let mut rejoin = None;
+            let mut away = crate::away::Away::default();
             let error = loop {
                 let result = tokio::select! {
                     biased;
@@ -405,7 +406,7 @@ impl Feed {
                             biased;
                             _ = &mut stop=>Ok(()),
                             _ = tx.closed()=>Ok(()),
-                            result = peer.follow(&tx, &mut requests, &mut held)=>result,
+                            result = peer.follow(&tx, &mut requests, &mut held, &mut away)=>result,
                         };
                         peer.transport.shutdown().await;
                         rejoin = peer.rejoin.take();
