@@ -50,22 +50,25 @@ Var AppReplaced
 Var UninstallerReplaced
 Var MarkerChanged
 Var Failure
+Var GuardFailure
 Var Updating
 Var Restart
 
-; The legacy installer stores InstallLocation with literal surrounding quotes.
+; Strip the legacy InstallLocation quotes before assigning to $INSTDIR.
+; Expanding $INSTDIR sanitizes paths and would strip the quoted drive colon.
 !macro RegisteredPath
-  ReadRegStr $INSTDIR HKCU "${KEY}" "InstallLocation"
-  StrCpy $0 $INSTDIR 1
-  ${If} $0 == '$\"'
-    StrCpy $INSTDIR $INSTDIR "" 1
-    StrCpy $0 $INSTDIR 1 -1
-    ${If} $0 == '$\"'
-      StrCpy $INSTDIR $INSTDIR -1
+  ReadRegStr $0 HKCU "${KEY}" "InstallLocation"
+  StrCpy $1 $0 1
+  ${If} $1 == '$\"'
+    StrCpy $0 $0 "" 1
+    StrCpy $1 $0 1 -1
+    ${If} $1 == '$\"'
+      StrCpy $0 $0 -1
     ${Else}
-      StrCpy $INSTDIR ""
+      StrCpy $0 ""
     ${EndIf}
   ${EndIf}
+  StrCpy $INSTDIR $0
 !macroend
 
 !macro RefuseRunning
@@ -147,6 +150,7 @@ Function .onInit
   ${EndIf}
 
   ; All-user installs are outside this per-user migration.
+  StrCpy $GuardFailure 20
   ReadRegStr $0 HKLM "${KEY}" "InstallLocation"
   ReadRegStr $1 HKLM "${KEY}" "DisplayVersion"
   ${If} $0 != ""
@@ -171,6 +175,7 @@ Function .onInit
   ${EndIf}
 
   StrCpy $Fresh 0
+  StrCpy $GuardFailure 21
   StrCpy $0 $INSTDIR 2 1
   ${If} $0 != ":\"
     Goto ambiguous
@@ -180,6 +185,7 @@ Function .onInit
   ${If} $0 < 4
     Goto ambiguous
   ${EndIf}
+  StrCpy $GuardFailure 22
   ReadRegStr $0 HKCU "${KEY}" "MainBinaryName"
   ${If} $0 != "${APP}"
   ${AndIf} $0 != "invid-desktop-app"
@@ -188,6 +194,7 @@ Function .onInit
   !insertmacro OrdinaryFile "$INSTDIR\${APP}" ambiguous
   !insertmacro OrdinaryFile "$INSTDIR\${UNINSTALL}" ambiguous
   ${If} $NativeMarker == 1
+    StrCpy $GuardFailure 23
     ${VersionCompare} "$InstalledVersion" "${NATIVE_MIN}" $0
     ${If} $0 == 2
       Goto ambiguous
@@ -201,6 +208,7 @@ Function .onInit
     ${OrIf} $NativeMarker != ""
       Goto bridge_required
     ${EndIf}
+    StrCpy $GuardFailure 24
     !insertmacro RejectExisting "$INSTDIR\${BRIDGE_RECOVERY}"
     !insertmacro OrdinaryFile "$APPDATA\${PROFILE}\handoff-v1.sealed" bridge_required
     ClearErrors
@@ -219,6 +227,7 @@ Function .onInit
 fresh:
   ; An unrecognised registration, autostart entry or profile may still hold
   ; recoverable data. In that case require the original installation.
+  StrCpy $GuardFailure 25
   EnumRegValue $0 HKCU "${KEY}" 0
   EnumRegKey $1 HKCU "${KEY}" 0
   ReadRegStr $2 HKCU "${KEY}" ""
@@ -236,6 +245,7 @@ fresh:
     Goto ambiguous
   ${EndIf}
   StrCpy $INSTDIR "$LOCALAPPDATA\${PRODUCT}"
+  StrCpy $GuardFailure 26
   !insertmacro RejectExisting "$INSTDIR"
   !insertmacro RejectExisting "$APPDATA\${PROFILE}"
   !insertmacro RejectExisting "$LOCALAPPDATA\${PROFILE}"
@@ -260,7 +270,7 @@ bridge_required:
   Abort
 ambiguous:
   MessageBox MB_OK|MB_ICONSTOP "Setup could not verify the existing Invid installation or profile. Keep those files and reopen Invid 1.0.0 before trying again." /SD IDOK
-  SetErrorLevel 13
+  SetErrorLevel $GuardFailure
   Abort
 FunctionEnd
 

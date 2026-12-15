@@ -16,10 +16,17 @@ $old = Join-Path $work.FullName 'bridge.exe'
 $exe = Join-Path $dir 'invid-desktop-app.exe'
 if ((Test-Path -LiteralPath $profile) -or (Test-Path -LiteralPath $registry)) { throw 'Expected an empty profile and registry.' }
 
+function Show-Registration([string]$Phase) {
+    $record = Get-ItemProperty -LiteralPath $registry -ErrorAction SilentlyContinue
+    Write-Host "$Phase registration: version=$($record.DisplayVersion) native=$($record.InvidNative) binary=$($record.MainBinaryName) location=$($record.InstallLocation)"
+}
+
 function Install-Package([string]$Installer, [string]$Arguments, [string]$Version, [string]$Phase) {
     Write-Host "Running $Phase (version $Version)."
+    Show-Registration 'Before'
     $process = Start-Process -FilePath $Installer -ArgumentList $Arguments -PassThru
     if (!$process.WaitForExit(90000)) { $process.Kill(); throw "Installer timed out during $Phase." }
+    Show-Registration 'After'
     if ($process.ExitCode -ne 0) { throw "Installer exited with $($process.ExitCode) during $Phase." }
     $record = Get-ItemProperty -LiteralPath $registry
     if ($record.DisplayVersion -ne $Version -or $record.InstallLocation.Trim('"') -ne $dir) {
