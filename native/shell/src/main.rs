@@ -1022,12 +1022,9 @@ impl Render for ServerList {
             )
         })
         .when(self.selected.is_some(), |view| {
-            view.child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(0xc3c3cb))
-                    .child("Uses your saved sign-in. Voice and chat are unavailable."),
-            )
+            view.child(div().text_sm().text_color(rgb(0xc3c3cb)).child(
+                "Uses your saved sign-in. Click a voice channel to join. Chat is unavailable.",
+            ))
             .child(
                 div()
                     .id("register")

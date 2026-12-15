@@ -11,6 +11,16 @@ fn main() -> io::Result<()> {
         server["host"] = "127.0.0.1".into();
         server["pin"] = pin.into();
     }
+    // A local test server on another port, and the identity saved for it.
+    if let Some(port) = env::var("INVID_TEST_LOOPBACK_PORT")
+        .ok()
+        .and_then(|p| p.parse::<u16>().ok())
+    {
+        server["port"] = port.into();
+    }
+    if let Ok(id) = env::var("INVID_TEST_SERVER_ID") {
+        server["serverId"] = id.into();
+    }
     let mut data = serde_json::to_vec(&serde_json::json!({
         "schema":1, "source":"1.0.0",
         "preferences":{"invid.voice.servers":serde_json::json!([server]).to_string()},
