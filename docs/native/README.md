@@ -16,7 +16,7 @@ All replacements below are pending acceptance. Match the [existing design](../fr
 | Inbox, thread, people, pin, mute, archive, edit, delete, reactions | 02-thread, 10–12 menus, 17-message-keyboard | Virtualised GPUI lists with keyboard actions, focus restoration and polling |
 | Friends, requests, block, compose, mentions, emoji, spelling | 03-friends, 04-compose, 13-menu-spelling | Native text input and IME, suggestions, personal dictionary and picker |
 | Photos, GIFs, gallery, drag and drop, downloads | 13-attach, 14-drop, 15-menu-photo | Validated media decoding, Rust transfers and OS save/open |
-| Notifications, unread, sound and taskbar | 05-notifications | Private system alerts, unread counts and system bell. Protected packs and audio preview tested. Windows taskbar badge pending |
+| Notifications, unread, sound and taskbar | 05-notifications | Private system alerts, unread counts and system bell. Protected packs and audio preview tested. Windows taskbar adapter checked separately. Runtime test pending |
 | Settings, shortcuts, away, security, diagnostics | 18-dialog-short-window, 19-settings-messages | Seven GPUI tabs, scale, reduced motion and redacted diagnostics tested on Xvfb. App-wide focus review pending |
 | Saved servers, trust, resume, cancellation | voice-startup-server, voice-connection.spec | Direct pinned TLS, generation ownership, retry policy and explicit identity change refusal |
 | Channel tree, categories, members, context menus, drag, log | voice-modes and voice-polish specs | Virtualised GPUI panes with stable selection and permission checks |
@@ -218,7 +218,7 @@ On 15 December the locked workspace passed formatting, strict Clippy and 161 tes
 
 ### Tray and launcher counts
 
-The tray reflects unread conversations even when a minimized window stops repainting. A private StatusNotifier host observed count 7 in the tooltip, a changed icon and restoration at zero. The same D-Bus sender advertised count and visibility to compatible Linux launchers. The native desktop file must match the URI `application://au.invid.desktop.desktop`. Verify an installed dock, Windows tray and login behavior. The Windows taskbar overlay is still pending.
+The tray reflects unread conversations even when a minimized window stops repainting. A private StatusNotifier host observed count 7 in the tooltip, a changed icon and restoration at zero. The same D-Bus sender advertised count and visibility to compatible Linux launchers. The native desktop file must match the URI `application://au.invid.desktop.desktop`. Verify an installed dock, Windows tray and login behavior. The Windows taskbar overlay uses the same count independently of repaints. The adapter passed strict Clippy for x86_64-pc-windows-msvc and a Linux bitmap test verified transparency, symmetry and mask alignment. The stage and taskbar explicitly request the raw window handle from GPUI. On Windows, verify count changes while minimized, clearing at zero, recovery after Explorer restarts and the stage parent window. The full GPUI binary has yet to be built there.
 
 ### Channel and category management
 

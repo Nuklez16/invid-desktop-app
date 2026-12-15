@@ -1,6 +1,6 @@
 # Invid 1.1.0 — development and release checklist
 
-Moves Invid Desktop (Tauri + Preact → native Rust/GPUI, `native/`) and Invid Voice Server (Node.js → native Rust, `/srv/invid-voice-server/native/`) to 1.1.0. Status as of 15 December 2026: 69 of 86 work items implemented (80%), including 30 tested on Linux. Counts exclude standing rules and give each item equal weight. Both repositories' `develop` branches hold all finished work; nothing is on `master`.
+Moves Invid Desktop (Tauri + Preact → native Rust/GPUI, `native/`) and Invid Voice Server (Node.js → native Rust, `/srv/invid-voice-server/native/`) to 1.1.0. Status as of 15 December 2026: 70 of 86 work items implemented (81%), including 30 tested on Linux. Counts exclude standing rules and give each item equal weight. Both repositories' `develop` branches hold all finished work; nothing is on `master`.
 
 Evidence for each item lives in `docs/native/README.md` (desktop, including the feature parity matrix) and `docs/native-migration.md` in the server repository.
 
@@ -104,7 +104,7 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 - [x] Verified channel unread and mention counts, including a background thread and read clearance.
 - [~] Private system notifications, unread badges and window attention. Check on both desktops.
 - [~] Unread tray count and Linux launcher badge. D-Bus probe passed. Verify on installed desktops.
-- [ ] Windows taskbar overlay.
+- [~] Windows taskbar overlay. MSVC Clippy passed for the adapter and Linux verified the bitmap. Check the running app on Windows.
 - [~] Sound packs, protected imports, event controls and previews. Private PipeWire recording verified. Check physical devices, Windows and legacy packs.
 - [~] Confirmed local pack removal and Windows spoken cues. Protected deletion passed and the isolated WinRT module type-checked for MSVC. Check UI and playback on Windows.
 

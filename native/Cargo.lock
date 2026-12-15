@@ -3403,6 +3403,7 @@ dependencies = [
  "gpui_platform",
  "image",
  "invid-core",
+ "invid-taskbar",
  "ksni",
  "raw-window-handle",
  "regex",
@@ -3413,6 +3414,14 @@ dependencies = [
  "tray-icon",
  "windows-registry",
  "zeroize",
+]
+
+[[package]]
+name = "invid-taskbar"
+version = "0.0.0"
+dependencies = [
+ "raw-window-handle",
+ "windows 0.62.2",
 ]
 
 [[package]]

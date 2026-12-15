@@ -381,7 +381,7 @@ fn place(cell: std::rc::Rc<std::cell::Cell<Option<Area>>>) -> impl IntoElement +
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     gpui::canvas(
         move |bounds, window: &mut Window, _| {
-            let parent = match window.window_handle().map(|h| h.as_raw()) {
+            let parent = match HasWindowHandle::window_handle(&*window).map(|h| h.as_raw()) {
                 Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
                 _ => return,
             };

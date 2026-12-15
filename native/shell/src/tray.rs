@@ -148,6 +148,11 @@ impl Tray {
         }
     }
 
+    #[cfg(windows)]
+    pub fn overlay_description(&self) -> String {
+        unread_description(self.unread.load(Ordering::Relaxed))
+    }
+
     pub fn availability(&self) -> Rc<Cell<bool>> {
         self.available.clone()
     }

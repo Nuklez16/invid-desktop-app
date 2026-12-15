@@ -126,6 +126,8 @@ pub fn open_on_launch<V: Render>(
     cx.spawn(async move |cx| {
         let mut window = None;
         let mut opening = initial;
+        #[cfg(windows)]
+        let mut overlay = (String::new(), None::<Instant>);
         loop {
             if let Some(task) = opening.take() {
                 match task.await {
@@ -157,6 +159,31 @@ pub fn open_on_launch<V: Render>(
                 executor.spawn(async move { take_activation(&root) }).await
             };
             tray.refresh(&executor);
+            // Windows can stop painting minimized windows. Update on our existing
+            // timer and reapply an active overlay if Explorer has restarted.
+            #[cfg(windows)]
+            if let Some(handle) = window {
+                use raw_window_handle::HasWindowHandle;
+                let text = tray.overlay_description();
+                if overlay.0 != text || overlay.1.is_some_and(|due| Instant::now() >= due) {
+                    let applied = cx.update(|app| {
+                        handle
+                            .update(app, |_, win, _| {
+                                HasWindowHandle::window_handle(&*win)
+                                    .is_ok_and(|hwnd| invid_taskbar::overlay(hwnd, &text).is_ok())
+                            })
+                            .unwrap_or(false)
+                    });
+                    let next = if !applied {
+                        Some(Instant::now() + Duration::from_secs(5))
+                    } else if text.is_empty() {
+                        None
+                    } else {
+                        Some(Instant::now() + Duration::from_secs(30))
+                    };
+                    overlay = (text, next);
+                }
+            }
             for _ in 0..16 {
                 match tray.next_action() {
                     Some(Action::Open) => requested = true,

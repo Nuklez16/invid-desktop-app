@@ -22,6 +22,7 @@ tempfile = "3"
 # The window's handle, for the engine's share window (src/stage.rs).
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
+invid-taskbar = { path = "../taskbar" }
 tray-icon = { version = "=0.27.0", default-features = false }
 windows-registry = "=0.6.1"
 
