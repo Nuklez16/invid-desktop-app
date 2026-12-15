@@ -359,3 +359,54 @@ pub fn tray_menu(_: &Entity<AppState>, _: &mut Window, cx: &mut App) -> Built {
     built.bare = true;
     built
 }
+
+/// Three 120x120 photos decoded like message photos, side by side at
+/// (40, 40), (200, 40) and (360, 40) on the surface colour: solid
+/// #c83c1e PNG, solid #1e78dc JPEG (quality 100) and #00c800 at 50% alpha.
+pub fn photo_colours(_: &Entity<AppState>, _: &mut Window, cx: &mut App) -> Built {
+    use invid_shell::screens::messages::photo;
+    let encode = |rgba: [u8; 4], format: image::ImageFormat| {
+        let image = image::RgbaImage::from_pixel(120, 120, image::Rgba(rgba));
+        let mut bytes = Vec::new();
+        if format == image::ImageFormat::Jpeg {
+            let rgb = image::DynamicImage::ImageRgba8(image).into_rgb8();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 100)
+                .encode_image(&rgb)
+                .expect("JPEG");
+        } else {
+            image::DynamicImage::ImageRgba8(image)
+                .write_to(&mut std::io::Cursor::new(&mut bytes), format)
+                .expect("PNG");
+        }
+        let p = invid_core::inbox::Photo::from_bytes(bytes).expect("photo");
+        photo::decode(&p, photo::INLINE_SIDE, true).expect("decoded")
+    };
+    let shots = [
+        encode([0xc8, 0x3c, 0x1e, 0xff], image::ImageFormat::Png),
+        encode([0x1e, 0x78, 0xdc, 0xff], image::ImageFormat::Jpeg),
+        encode([0x00, 0xc8, 0x00, 0x80], image::ImageFormat::Png),
+    ];
+    let view = cx.new(|_| PhotoColours(shots));
+    let mut built = Built::view(view.into());
+    built.bare = true;
+    built
+}
+
+struct PhotoColours([std::sync::Arc<gpui::RenderImage>; 3]);
+
+impl gpui::Render for PhotoColours {
+    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::{ParentElement as _, Styled as _};
+        gpui::div()
+            .size_full()
+            .bg(invid_shell::theme::SURFACE)
+            .flex()
+            .gap(gpui::px(40.))
+            .p(gpui::px(40.))
+            .children(self.0.iter().map(|i| {
+                gpui::img(gpui::ImageSource::Render(i.clone()))
+                    .w(gpui::px(120.))
+                    .h(gpui::px(120.))
+            }))
+    }
+}

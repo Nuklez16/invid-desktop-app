@@ -129,6 +129,11 @@ const STATES: &[(&str, &str, Build)] = &[
     ("lightbox", "The photo viewer's frame", |_, w, cx| {
         Built::view(overlays::lightbox(w, cx))
     }),
+    (
+        "photo-colours",
+        "Solid PNG, JPEG and half-transparent PNG photos, for colour checks",
+        screens::photo_colours,
+    ),
 ];
 
 fn main() {
