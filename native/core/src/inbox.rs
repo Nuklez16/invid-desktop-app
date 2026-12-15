@@ -554,20 +554,14 @@ impl<'a> Obj<'a> {
     }
 }
 
-/// A profile picture on the website, as a path. Anything elsewhere, and the
-/// default picture, is not shown.
+/// A profile picture on the website, as a path. Anything elsewhere, the
+/// default picture and any odd value show the default picture: presentation
+/// only, so it never refuses the row.
 fn avatar(o: &Obj, key: &str) -> Result<Option<String>, Error> {
-    let Some(url) = o.opt_text(key, 2048, false)? else {
-        return Ok(None);
-    };
-    let path = url.strip_prefix(SITE).unwrap_or(&url);
-    let ok = path.starts_with("/uploads/avatars/")
-        && path != "/uploads/avatars/default.png"
-        && !path.contains("..")
-        && path
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"/_-.%".contains(&c));
-    Ok(ok.then(|| path.to_owned()))
+    Ok(o.0
+        .get(key)
+        .and_then(Value::as_str)
+        .and_then(crate::avatars::avatar_path))
 }
 
 fn person(value: &Value, avatar_key: &str) -> Result<Person, Error> {
@@ -703,13 +697,22 @@ pub(crate) fn message(value: &Value) -> Result<Message, Error> {
             .collect::<Result<_, _>>()?,
         sender_id,
         sender: o.opt_username("senderUsername")?,
-        sender_avatar: avatar(&o, "senderAvatar")?,
+        // Presentation only: an odd picture shows the default.
+        sender_avatar: o
+            .0
+            .get("senderAvatar")
+            .and_then(Value::as_str)
+            .and_then(crate::avatars::avatar_path),
         created_at: o.time("createdAt")?,
         system,
         client_msg_id,
         reactions: reactions(o.0.get("reactions").unwrap_or(&Value::Null))?,
         reply_to,
-        pending_attachments: o.opt_list("pendingAttachments", MAX_MEDIA)?.len() as u32,
+        pending_attachments: o
+            .0
+            .get("pendingAttachments")
+            .and_then(Value::as_array)
+            .map_or(0, |list| list.len().min(MAX_MEDIA) as u32),
     })
 }
 
@@ -1214,52 +1217,62 @@ pub(crate) async fn summary(c: &impl Client) -> Result<Summary, Error> {
     })
 }
 
-fn notification(value: &Value) -> Result<Notification, Error> {
-    let o = obj(value)?;
+/// Text shown as it came where possible: control and direction-override
+/// characters dropped (line breaks become spaces) and cut to `max` characters.
+pub(crate) fn display_text(text: &str, max: usize) -> String {
+    text.chars()
+        .map(|c| {
+            if matches!(c, '\n' | '\r' | '\t') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .filter(|c| !c.is_control() && !bidi(*c))
+        .take(max)
+        .collect()
+}
+
+/// One notification row, or None when its id or read state is unusable.
+/// Presentation fields that are odd are shown plainly or left out, so one
+/// unusual row never empties the panel.
+fn notification(value: &Value) -> Option<Notification> {
+    let o = value.as_object()?;
+    let id = o.get("id")?.as_u64().filter(|n| (1..=MAX_ID).contains(n))?;
     let unread = match o.get("is_read")? {
         Value::Bool(read) => !read,
         Value::Number(n) => match n.as_u64() {
             Some(0) => true,
             Some(1) => false,
-            _ => return Err(Error::Invalid),
+            _ => return None,
         },
-        _ => return Err(Error::Invalid),
+        _ => return None,
     };
-    let icon = if o.none("category") {
-        None
-    } else {
-        obj(o.get("category")?)?
-            .opt_text("icon", 64, false)?
-            .filter(|i| !i.is_empty())
-            .map(|i| {
-                i.bytes()
+    let icon = o
+        .get("category")
+        .and_then(|c| c.get("icon"))
+        .and_then(Value::as_str)
+        .filter(|i| {
+            (1..=64).contains(&i.len())
+                && i.bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-                    .then_some(i)
-                    .ok_or(Error::Invalid)
-            })
-            .transpose()?
-    };
-    let (text, link) = if o.none("ui") {
-        (None, None)
-    } else {
-        let ui = obj(o.get("ui")?)?;
-        let text = ui
-            .opt_text("text", 1000, true)?
-            .filter(|t| !t.trim().is_empty());
-        if text.as_ref().is_some_and(|t| t.chars().any(bidi)) {
-            return Err(Error::Invalid);
-        }
-        // A link that leaves the website is dropped, never followed.
-        let link = ui
-            .opt_text("link", 2048, false)?
-            .and_then(|l| site_path(&l));
-        (text, link)
-    };
-    Ok(Notification {
-        id: o.id("id")?,
+        })
+        .map(str::to_owned);
+    let ui = o.get("ui");
+    let text = ui
+        .and_then(|u| u.get("text"))
+        .and_then(Value::as_str)
+        .map(|t| display_text(t, 1000))
+        .filter(|t| !t.trim().is_empty());
+    // A link that leaves the website is dropped, never followed.
+    let link = ui
+        .and_then(|u| u.get("link"))
+        .and_then(Value::as_str)
+        .and_then(site_path);
+    Some(Notification {
+        id,
         unread,
         created_at: o
-            .0
             .get("created_at")
             .and_then(Value::as_str)
             .and_then(timestamp),
@@ -1280,7 +1293,8 @@ pub(crate) async fn notifications(c: &impl Client) -> Result<Vec<Notification>, 
     obj(&reply)?
         .opt_list("items", MAX_PAGE)?
         .iter()
-        .map(notification)
+        .map(|row| Ok(notification(row)))
+        .filter_map(Result::transpose)
         .collect()
 }
 
@@ -2785,29 +2799,26 @@ mod tests {
             let m = message(&with(&messages()[1], "/senderAvatar", Some(other))).unwrap();
             assert_eq!(m.sender_avatar, None);
         }
+        // An odd value never drops the message.
         for bad in [
             json!(5),
             json!("x".repeat(3000)),
             json!("/uploads/avatars/a\nb"),
         ] {
-            assert!(message(&with(&messages()[1], "/senderAvatar", Some(bad))).is_err());
+            let m = message(&with(&messages()[1], "/senderAvatar", Some(bad))).unwrap();
+            assert_eq!(m.sender_avatar, None);
         }
-        assert!(
-            message(&with(
-                &messages()[1],
-                "/pendingAttachments",
-                Some(json!(vec![json!({}); 11]))
-            ))
-            .is_err()
+        let many = with(
+            &messages()[1],
+            "/pendingAttachments",
+            Some(json!(vec![json!({}); 11])),
         );
-        assert!(
-            message(&with(
-                &messages()[1],
-                "/pendingAttachments",
-                Some(json!("x"))
-            ))
-            .is_err()
+        assert_eq!(
+            message(&many).unwrap().pending_attachments,
+            MAX_MEDIA as u32
         );
+        let odd = with(&messages()[1], "/pendingAttachments", Some(json!("x")));
+        assert_eq!(message(&odd).unwrap().pending_attachments, 0);
     }
 
     #[tokio::test]
@@ -2870,21 +2881,64 @@ mod tests {
         assert_eq!(rows[3].text.as_deref(), Some("Off site"));
 
         let first = notes()["items"][0].clone();
+        // An unusable id or read state skips the row; the others stay.
         for (pointer, bad) in [
             ("/is_read", json!(2)),
             ("/is_read", json!("0")),
             ("/id", json!(0)),
             ("/id", json!(-1)),
-            ("/category/icon", json!("<b>")),
-            ("/category/icon", json!("a".repeat(65))),
-            ("/ui/text", json!("a\u{202E}b")),
-            ("/ui/text", json!("bell\u{7}")),
-            ("/ui/text", json!("x".repeat(1001))),
-            ("/ui", json!("text")),
+            ("/id", Value::Null),
         ] {
-            let site = Fixture::answering(json!({"items": [with(&first, pointer, Some(bad))]}));
-            assert_eq!(notifications(&site).await, Err(Error::Invalid), "{pointer}");
+            let site = Fixture::answering(
+                json!({"items": [with(&first, pointer, Some(bad)), notes()["items"][1]]}),
+            );
+            let rows = notifications(&site).await.unwrap();
+            assert_eq!(
+                rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+                vec![2],
+                "{pointer}"
+            );
         }
+        // Odd presentation fields degrade within the row.
+        async fn odd_row(first: &Value, pointer: &str, bad: Value) -> Notification {
+            let site = Fixture::answering(json!({"items": [with(first, pointer, Some(bad))]}));
+            notifications(&site).await.unwrap().remove(0)
+        }
+        let odd = |pointer: &'static str, bad: Value| {
+            let first = first.clone();
+            async move { odd_row(&first, pointer, bad).await }
+        };
+        assert_eq!(odd("/category/icon", json!("<b>")).await.icon, None);
+        assert_eq!(
+            odd("/category/icon", json!("a".repeat(65))).await.icon,
+            None
+        );
+        assert_eq!(
+            odd("/ui/text", json!("a\u{202E}b\u{7}\nc"))
+                .await
+                .text
+                .as_deref(),
+            Some("ab c")
+        );
+        assert_eq!(
+            odd("/ui/text", json!("x".repeat(1500)))
+                .await
+                .text
+                .unwrap()
+                .chars()
+                .count(),
+            1000
+        );
+        assert_eq!(odd("/ui/text", json!(5)).await.text, None);
+        let row = odd("/ui", json!("text")).await;
+        assert_eq!((row.text, row.link), (None, None));
+        assert_eq!(odd("/ui/link", json!("//evil.example")).await.link, None);
+        assert!(
+            notifications(&Fixture::answering(json!({"items": "x"})))
+                .await
+                .is_err()
+        );
+        assert!(notifications(&Fixture::answering(json!([]))).await.is_err());
         let many = json!({"items": vec![first.clone(); MAX_PAGE + 1]});
         assert_eq!(
             notifications(&Fixture::answering(many)).await,
