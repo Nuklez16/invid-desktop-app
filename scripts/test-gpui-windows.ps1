@@ -4,6 +4,27 @@ $ErrorActionPreference = 'Stop'
 $root = Join-Path $env:RUNNER_TEMP ("gpui-" + [guid]::NewGuid())
 $exe = (Resolve-Path "target/debug/invid-shell.exe").Path
 $seed = (Resolve-Path "target/debug/examples/seed_profile.exe").Path
+# Closing the window minimizes it when the notification area is available.
+# Exercise the explicit Quit action through the same UI Automation provider
+# a screen reader uses. Restrict all searches to the synthetic profile window.
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+function Invoke-InvidButton([IntPtr]$Handle, [string]$Name) {
+    $window = [System.Windows.Automation.AutomationElement]::FromHandle($Handle)
+    $match = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::NameProperty, $Name)
+    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    do {
+        $element = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $match)
+        if ($element) {
+            $pattern = $element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+            $pattern.Invoke()
+            return
+        }
+        Start-Sleep -Milliseconds 200
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "Missing Invid action: $Name"
+}
+
 $proc = $null
 try {
     & $seed $root
@@ -25,7 +46,9 @@ try {
         if ((Get-FileHash (Join-Path $root 'native-profile-v1.sealed')).Hash -ne $original) {
             throw 'Profile changed during import or restart.'
         }
-        if (!$proc.CloseMainWindow() -or !$proc.WaitForExit(10000) -or $proc.ExitCode -ne 0) {
+        Invoke-InvidButton $proc.MainWindowHandle 'Account'
+        Invoke-InvidButton $proc.MainWindowHandle 'Quit Invid'
+        if (!$proc.WaitForExit(10000) -or $proc.ExitCode -ne 0) {
             throw "GPUI did not exit cleanly after $phase."
         }
         if ($phase -eq 'import') { Remove-Item -LiteralPath (Join-Path $root 'handoff-v1.sealed') }

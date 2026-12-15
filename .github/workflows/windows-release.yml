@@ -78,6 +78,7 @@ jobs:
       - run: node ../scripts/test-direct-discovery.mjs
       - run: cargo build --locked -p invid-core --example seed_profile
       - run: ../scripts/test-gpui-windows.ps1
+        shell: powershell
 
   windows-x64:
     # Only a manual dispatch by the repository owner can sign a reviewed bridge.
