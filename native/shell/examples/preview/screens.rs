@@ -1,0 +1,255 @@
+//! Messages-mode states, each set up like its 1.0.0 reference image.
+use crate::{
+    Built,
+    messages::{self, GROUP, PRAXIS},
+};
+use gpui::{AnyView, App, AppContext, Entity, Window, point, px};
+use invid_shell::{
+    screens::{
+        messages::{logic::FriendTab, login::Login, model::View, screen::MessagesScreen},
+        settings,
+    },
+    state::AppState,
+    ui::{Toast, toast},
+};
+use std::rc::Rc;
+
+fn signed_out(
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> (AnyView, Entity<Login>) {
+    state.update(cx, |s, _| {
+        s.signed_in = false;
+        s.messages_unread = 0;
+        s.notifications_unread = 0;
+    });
+    let s = state.clone();
+    let screen = cx.new(|cx| MessagesScreen::fixture_login(s, window, cx));
+    let login = screen.read(cx).login().cloned().expect("log-in card");
+    (screen.into(), login)
+}
+
+pub fn login(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    Built::view(signed_out(state, window, cx).0)
+}
+
+pub fn login_error(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    let (view, login) = signed_out(state, window, cx);
+    login.update(cx, |l, _| l.show_error("Invalid credentials"));
+    Built::view(view)
+}
+
+pub fn login_two_factor(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    let (view, login) = signed_out(state, window, cx);
+    login.update(cx, |l, cx| l.show_two_factor("totp", window, cx));
+    Built::view(view)
+}
+
+fn view(screen: &Entity<MessagesScreen>) -> AnyView {
+    screen.clone().into()
+}
+
+pub fn thread(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    let (screen, _) = messages::screen(
+        state,
+        Some((GROUP, messages::group_thread(), Some(14))),
+        window,
+        cx,
+    );
+    Built::view(view(&screen))
+}
+
+pub fn friends(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    let (screen, messenger) = messages::screen(state, None, window, cx);
+    messenger.update(cx, |m, cx| m.show(View::Friends, cx));
+    screen.update(cx, |s, cx| s.sync_view(&messenger, window, cx));
+    Built::view(view(&screen))
+}
+
+fn friend_added(cx: &mut App) {
+    toast::show(
+        Toast::info("Friend added", "dez is now on your friends list."),
+        cx,
+    );
+}
+
+pub fn compose(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    let (screen, messenger) = messages::screen(state, None, window, cx);
+    messenger.update(cx, |m, cx| {
+        m.show(
+            View::Compose {
+                to: vec![messages::praxis()],
+                add_to: None,
+            },
+            cx,
+        )
+    });
+    screen.update(cx, |s, cx| s.sync_view(&messenger, window, cx));
+    if let Some(c) = screen.read(cx).compose().cloned() {
+        c.update(cx, |c, cx| c.set_message("Scrim Wednesday?", window, cx));
+    }
+    friend_added(cx);
+    Built::view(view(&screen))
+}
+
+pub fn notifications(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    let (screen, messenger) = messages::screen(
+        state,
+        Some((
+            PRAXIS,
+            messages::direct_thread(PRAXIS, messages::praxis()),
+            None,
+        )),
+        window,
+        cx,
+    );
+    state.update(cx, |s, _| s.notifications_open = true);
+    friend_added(cx);
+    let panel = messages::notifications_view(&messenger, cx);
+    Built {
+        view: view(&screen),
+        notifications: Some(panel),
+        after: None,
+    }
+}
+
+pub fn conversation_menu(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    let (screen, _) = messages::screen(state, None, window, cx);
+    let sidebar = screen.read(cx).sidebar().cloned();
+    Built {
+        view: view(&screen),
+        notifications: None,
+        after: Some(Box::new(move |window, cx| {
+            if let Some(sidebar) = sidebar {
+                sidebar.update(cx, |s, cx| {
+                    s.show_row_menu(GROUP, point(px(149.), px(247.)), window, cx)
+                });
+            }
+        })),
+    }
+}
+
+pub fn message_menu(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    let (screen, _) = messages::screen(
+        state,
+        Some((GROUP, messages::group_thread(), None)),
+        window,
+        cx,
+    );
+    let thread = screen.read(cx).thread().cloned();
+    Built {
+        view: view(&screen),
+        notifications: None,
+        after: Some(Box::new(move |window, cx| {
+            if let Some(thread) = thread {
+                thread.update(cx, |t, cx| {
+                    t.show_message_menu(14, point(px(480.), px(388.)), window, cx)
+                });
+            }
+        })),
+    }
+}
+
+pub fn account_menu(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    let (screen, _) = messages::screen(state, None, window, cx);
+    if let Some(sidebar) = screen.read(cx).sidebar().cloned() {
+        let footer = sidebar.read(cx).account.clone();
+        footer.update(cx, |f, cx| f.show_menu(cx));
+    }
+    Built::view(view(&screen))
+}
+
+/// The six voice tabs as the voice screens will register them.
+fn voice_tabs(cx: &mut App) {
+    for id in [
+        "audio",
+        "sounds",
+        "hotkeys",
+        "away",
+        "notifications",
+        "security",
+    ] {
+        settings::register(id, Rc::new(|_, _| gpui::Empty.into_any_element()), cx);
+    }
+}
+
+pub fn settings_messages(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    let (screen, _) = messages::screen(state, None, window, cx);
+    voice_tabs(cx);
+    screen.update(cx, |s, cx| s.open_settings("messages", window, cx));
+    Built::view(view(&screen))
+}
+
+pub fn empty_inbox(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    state.update(cx, |s, _| {
+        s.messages_unread = 0;
+        s.notifications_unread = 0;
+    });
+    let messenger = messages::messenger(state, Vec::new(), cx);
+    let s = state.clone();
+    let screen = cx.new(|cx| MessagesScreen::fixture(messenger, s, window, cx));
+    Built::view(view(&screen))
+}
+
+pub fn inbox(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    let (screen, _) = messages::screen(state, None, window, cx);
+    Built::view(view(&screen))
+}
+
+pub fn confirm(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    let screen = with_photo(state, window, cx);
+    if let Some(t) = screen.read(cx).thread().cloned() {
+        t.update(cx, |t, cx| t.show_delete(12, cx));
+    }
+    friend_added(cx);
+    Built::view(view(&screen))
+}
+
+pub fn emoji_picker(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    let screen = with_photo(state, window, cx);
+    if let Some(t) = screen.read(cx).thread().cloned() {
+        t.update(cx, |t, cx| t.show_picker(cx));
+    }
+    friend_added(cx);
+    Built::view(view(&screen))
+}
+
+/// The group after lockjaw's photo, open, as in the later extra-* images.
+fn with_photo(
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<MessagesScreen> {
+    let (thread, media) = messages::group_thread_with_photo();
+    let messenger = messages::messenger(state, messages::rows_after_photo(Some(GROUP)), cx);
+    let (screen, _) = messages::screen_over(
+        state,
+        messenger,
+        Some((GROUP, thread, Some(14))),
+        window,
+        cx,
+    );
+    if let Some(t) = screen.read(cx).thread().cloned() {
+        let (photo, image) = messages::photo();
+        t.update(cx, |t, _| t.fixture_picture(&media, image, photo));
+    }
+    screen
+}
+
+pub fn toast(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    // dez accepted: no requests left, the Pending tab empty.
+    let mut people = messages::people();
+    people.requests.clear();
+    let messenger = messages::messenger_with(state, messages::rows_after_photo(None), people, cx);
+    let (screen, messenger) = messages::screen_over(state, messenger, None, window, cx);
+    messenger.update(cx, |m, cx| m.show(View::Friends, cx));
+    screen.update(cx, |s, cx| s.sync_view(&messenger, window, cx));
+    if let Some(f) = screen.read(cx).friends().cloned() {
+        f.update(cx, |f, _| f.set_tab(FriendTab::Pending));
+    }
+    friend_added(cx);
+    Built::view(view(&screen))
+}
+
+use gpui::IntoElement as _;

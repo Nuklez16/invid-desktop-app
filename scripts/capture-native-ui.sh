@@ -11,14 +11,22 @@ cd "$(dirname "$0")/../native"
 size=${1:-1440x900}
 shift || true
 [[ $size =~ ^[0-9]+x[0-9]+$ ]] || { echo "size must be WIDTHxHEIGHT" >&2; exit 2; }
-cargo build --locked -p invid-shell --example preview
-app=target/debug/examples/preview
+# PREVIEW_APP names an already built preview (a copy, when the target
+# folder is shared and another build may replace it meanwhile).
+if [[ -n ${PREVIEW_APP:-} ]]; then
+  app=$PREVIEW_APP
+else
+  cargo build --locked -p invid-shell --example preview
+  app=${CARGO_TARGET_DIR:-target}/debug/examples/preview
+fi
 if (( $# == 0 )); then
   mapfile -t states < <("$app" 2>&1 | awk '/^  [a-z]/ { print $1 }')
   set -- "${states[@]}"
 fi
 mkdir -p target/preview
 unset WAYLAND_DISPLAY
+# The fixtures' "Today at 7:01 AM" are UTC times.
+export TZ=UTC
 export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json
 width=${size%x*} height=${size#*x}
 xvfb-run -a -s "-screen 0 $((width + 64))x$((height + 64))x24" bash -eu -o pipefail -s "$app" "$size" "$@" <<'CAPTURE'
