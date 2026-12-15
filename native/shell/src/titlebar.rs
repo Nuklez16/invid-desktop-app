@@ -361,8 +361,9 @@ impl TitleBar {
 
 impl Render for TitleBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let own_buttons =
-            cfg!(windows) || matches!(window.window_decorations(), Decorations::Client { .. });
+        let own_buttons = cfg!(windows)
+            || self.state.read(cx).force_window_controls
+            || matches!(window.window_decorations(), Decorations::Client { .. });
         let tools = self.tools(window, cx);
         let tools = tools.map(|tools| {
             div()

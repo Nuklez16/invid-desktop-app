@@ -171,12 +171,20 @@ impl RenderOnce for IconButton {
             .cursor_pointer()
             .when_some(self.background, |d, bg| d.bg(bg))
             .when(self.outlined, |d| {
-                d.border_1()
-                    .border_color(theme::CONTROL_BORDER)
-                    .hover(|s| s.border_color(theme::CONTROL_HOVER))
+                d.border_1().border_color(theme::CONTROL_BORDER)
             })
             .when(self.active, |d| d.bg(theme::RAISED))
-            .hover(|s| s.bg(theme::RAISED))
+            .hover({
+                let outlined = self.outlined;
+                move |s| {
+                    let s = s.bg(theme::RAISED);
+                    if outlined {
+                        s.border_color(theme::CONTROL_HOVER)
+                    } else {
+                        s
+                    }
+                }
+            })
             .child(
                 Icon::new(self.icon)
                     .fill(self.fill)

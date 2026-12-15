@@ -37,6 +37,9 @@ pub struct AppState {
     /// None where this build cannot do voice.
     pub voice: Option<VoiceSignal>,
     pub notifications_open: bool,
+    /// Draws the window buttons even where the system frames the window
+    /// (the preview, captured under X11 without a compositor).
+    pub force_window_controls: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

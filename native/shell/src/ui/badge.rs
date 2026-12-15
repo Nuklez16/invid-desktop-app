@@ -70,23 +70,29 @@ impl ToolBadge {
 
 impl RenderOnce for ToolBadge {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        // A 2px ring in the tools group's colour, drawn as padding rather
+        // than a border so the red cannot show at the corners.
         div()
             .absolute()
             .top(px(-5.))
             .right(px(-5.))
-            .flex()
-            .justify_center()
-            .min_w(px(14. + 6. + 4.))
-            .h(px(14. + 4.))
-            .px(px(3.))
-            .border_2()
-            .border_color(theme::SUNKEN)
+            .p(px(2.))
             .rounded(theme::RADIUS_CONTROL)
-            .bg(theme::ACCENT)
-            .text_color(theme::WHITE)
-            .text_size(theme::TEXT_OVERLINE)
-            .font_weight(FontWeight::BOLD)
-            .line_height(px(14.))
-            .child(count_text(self.count))
+            .bg(theme::SUNKEN)
+            .child(
+                div()
+                    .flex()
+                    .justify_center()
+                    .min_w(px(20.))
+                    .h(px(14.))
+                    .px(px(3.))
+                    .rounded(px(2.))
+                    .bg(theme::ACCENT)
+                    .text_color(theme::WHITE)
+                    .text_size(theme::TEXT_OVERLINE)
+                    .font_weight(FontWeight::BOLD)
+                    .line_height(px(14.))
+                    .child(count_text(self.count)),
+            )
     }
 }

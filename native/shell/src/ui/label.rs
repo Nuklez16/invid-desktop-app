@@ -6,7 +6,7 @@
 use crate::theme;
 use gpui::{
     App, Bounds, Element, ElementId, Font, FontWeight, GlobalElementId, Hsla, LayoutId, Pixels,
-    ShapedLine, SharedString, Style, TextRun, Window, point,
+    ShapedLine, SharedString, Style, TextRun, Window, point, px,
 };
 
 pub struct Spaced {
@@ -72,6 +72,30 @@ impl Spaced {
     fn spacing(&self) -> Pixels {
         self.size * self.tracking
     }
+
+    /// Each glyph's x offset, and the width of the whole line.
+    fn layout(&self, line: &ShapedLine) -> (Vec<Pixels>, Pixels) {
+        let glyphs: Vec<_> = line.runs.iter().flat_map(|run| run.glyphs.iter()).collect();
+        let whole = theme::whole_pixel_advances(&self.font);
+        let spacing = self.spacing();
+        let mut offsets = Vec::with_capacity(glyphs.len());
+        let mut pen = px(0.);
+        for (i, glyph) in glyphs.iter().enumerate() {
+            let before = self.text[..glyph.index.min(self.text.len())]
+                .chars()
+                .count() as f32;
+            offsets.push(if whole {
+                pen + spacing * before
+            } else {
+                glyph.position.x + spacing * before
+            });
+            let next = glyphs.get(i + 1).map_or(line.width, |g| g.position.x);
+            pen += (next - glyph.position.x).round();
+        }
+        let count = self.text.chars().count() as f32;
+        let width = if whole { pen } else { line.width };
+        (offsets, width + spacing * count)
+    }
 }
 
 /// `.overline`: 11px, 600, upper case, 0.1em tracking, `--ui-text-3`.
@@ -125,9 +149,8 @@ impl Element for Spaced {
         let line = window
             .text_system()
             .shape_line(self.text.clone(), self.size, &[run], None);
-        let count = self.text.chars().count() as f32;
         let mut style = Style::default();
-        style.size.width = (line.width + self.spacing() * count).into();
+        style.size.width = self.layout(&line).1.into();
         style.size.height = self.line_height.into();
         style.flex_shrink = 0.;
         (window.request_layout(style, [], cx), line)
@@ -156,16 +179,11 @@ impl Element for Spaced {
     ) {
         let padding = (self.line_height - line.ascent - line.descent) / 2.;
         let baseline = bounds.origin.y + padding + line.ascent;
-        let spacing = self.spacing();
+        let mut offsets = self.layout(line).0.into_iter();
         for run in &line.runs {
             for glyph in run.glyphs.iter() {
-                let before = self.text[..glyph.index.min(self.text.len())]
-                    .chars()
-                    .count() as f32;
-                let origin = point(
-                    bounds.origin.x + glyph.position.x + spacing * before,
-                    baseline + glyph.position.y,
-                );
+                let x = offsets.next().unwrap_or_default();
+                let origin = point(bounds.origin.x + x, baseline + glyph.position.y);
                 let _ = if glyph.is_emoji {
                     window.paint_emoji(origin, run.font_id, glyph.id, self.size)
                 } else {

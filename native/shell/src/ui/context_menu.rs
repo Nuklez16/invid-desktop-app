@@ -51,6 +51,53 @@ impl Item {
         Item::Custom(Rc::new(build))
     }
 
+    /// The quick reactions across the top of a message's menu
+    /// (`.context-menu__reactions`). Picking one closes the menu.
+    pub fn reactions(
+        emojis: Vec<SharedString>,
+        pick: impl Fn(SharedString, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        let pick = Rc::new(pick);
+        Item::custom(move |_, _| {
+            div()
+                .id("context-menu-reactions")
+                .flex()
+                .gap(px(2.))
+                .pt(px(2.))
+                .px(px(2.))
+                .pb(px(4.))
+                .mb(px(2.))
+                .border_b_1()
+                .border_color(theme::BORDER)
+                .role(gpui::Role::Group)
+                .aria_label("Quick reactions")
+                .children(emojis.iter().cloned().enumerate().map(|(i, emoji)| {
+                    let pick = pick.clone();
+                    let chosen = emoji.clone();
+                    div()
+                        .id(("reaction", i))
+                        .role(gpui::Role::Button)
+                        .aria_label(emoji.clone())
+                        .flex()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .h(px(34.))
+                        .rounded(theme::RADIUS_CONTROL)
+                        .bg(theme::RAISED)
+                        .text_size(px(18.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::OVERLAY))
+                        .on_click(move |_, window, cx| {
+                            close(window, cx);
+                            pick(chosen.clone(), window, cx);
+                        })
+                        .child(emoji)
+                }))
+                .into_any_element()
+        })
+    }
+
     fn with(mut self, change: impl FnOnce(&mut Action)) -> Self {
         if let Item::Action(action) = &mut self {
             change(action);
@@ -273,7 +320,7 @@ impl Render for ContextMenu {
                         .items_center()
                         .gap(px(10.))
                         .w_full()
-                        .min_h(theme::CONTROL)
+                        .min_h(theme::CONTROL_SM + px(4.))
                         .px(px(10.))
                         .rounded(theme::RADIUS_CONTROL)
                         .text_size(theme::TEXT_CONTROL)
@@ -296,6 +343,7 @@ impl Render for ContextMenu {
                         .when_some(action.icon.clone(), |d, name| {
                             d.child(
                                 Icon::new(name)
+                                    .size(px(18.))
                                     .color(icon)
                                     .when(!action.disabled, |i| i.hover_color("context-row", lit)),
                             )

@@ -92,7 +92,8 @@ grep -q 'Existing data detected' "$HOME/refused"
 start returning
 compare -metric AE target/profile-fresh.png target/profile-returning.png null:
 width=$(xdotool getwindowgeometry --shell "$id" | sed -n 's/^WIDTH=//p')
-xdotool windowfocus "$id" mousemove --window "$id" "$((width - 42))" 28 click 1
+# Settings, in the legacy panel under the 64px title bar.
+xdotool windowfocus "$id" mousemove --window "$id" "$((width - 42))" 92 click 1
 sleep 0.4
 xdotool key End Return
 entry="$XDG_CONFIG_HOME/autostart/Invid Desktop.desktop"
@@ -242,14 +243,14 @@ if [[ -n ${INVID_TEST_LOOPBACK_PIN:-} ]]; then
   stop_shell
   unset pid
   start pointer
-  xdotool windowfocus "$id" mousemove --window "$id" 65 148 click 1
-  xdotool mousemove --window "$id" 240 380
+  xdotool windowfocus "$id" mousemove --window "$id" 65 212 click 1
+  xdotool mousemove --window "$id" 240 444
   sleep 2
   kill -0 "$pid"
   import -window "$id" target/profile-pointer-result.png
   compare -metric AE target/profile-keyboard.png target/profile-pointer-result.png null:
-  xdotool mousemove --window "$id" 85 492 click 1
-  xdotool mousemove --window "$id" 240 380
+  xdotool mousemove --window "$id" 85 556 click 1
+  xdotool mousemove --window "$id" 240 444
   sleep 1
   import -window "$id" target/profile-no-account-click.png
   compare -metric AE target/profile-no-account.png target/profile-no-account-click.png null:

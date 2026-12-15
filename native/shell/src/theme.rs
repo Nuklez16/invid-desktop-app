@@ -161,6 +161,13 @@ pub fn brand_font() -> Font {
     font(assets::FONT_BRAND, FontWeight::BOLD)
 }
 
+/// Whether 1.0.0's WebView placed this font's glyphs on whole-pixel
+/// advances. It does so for fonts with hinting instructions, which Saira
+/// and Causten have and Inter does not; `Spaced` copies it.
+pub fn whole_pixel_advances(font: &Font) -> bool {
+    font.family == assets::FONT_DISPLAY || font.family == assets::FONT_BRAND
+}
+
 /// A CSS shadow. GPUI's blur radius is the Gaussian's sigma, half of CSS's.
 fn shadow(y: f32, blur: f32, a: f32) -> BoxShadow {
     BoxShadow {

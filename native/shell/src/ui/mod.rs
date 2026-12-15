@@ -63,4 +63,6 @@ pub fn init(cx: &mut App) {
         eprintln!("Invid could not load its fonts: {error}");
     }
     text_field::bind_keys(cx);
+    // 1.0.0's text was antialiased in grey, without colour fringes.
+    cx.set_text_rendering_mode(gpui::TextRenderingMode::Grayscale);
 }
