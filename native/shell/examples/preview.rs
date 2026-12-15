@@ -12,6 +12,8 @@ mod gallery;
 mod overlays;
 #[path = "preview/thread.rs"]
 mod thread;
+#[path = "preview/voice.rs"]
+mod voice;
 
 use gpui::{AnyView, App, AppContext, Bounds, WindowBounds, point, px, size};
 use invid_shell::{
@@ -52,10 +54,15 @@ const STATES: &[(&str, &str, Build)] = &[
 fn main() {
     let mut args = std::env::args().skip(1);
     let name = args.next().unwrap_or_default();
-    let Some(&(_, _, build)) = STATES.iter().find(|(n, ..)| *n == name) else {
+    let voice_state = invid_shell::screens::voice::fixtures::STATES.contains(&name.as_str());
+    let found = STATES.iter().find(|(n, ..)| *n == name).map(|s| s.2);
+    let Some(build) = found.or(voice_state.then_some(thread::build as Build)) else {
         eprintln!("usage: preview <state> [WIDTHxHEIGHT]\n\nstates:");
         for (name, about, _) in STATES {
             eprintln!("  {name:10} {about}");
+        }
+        for name in invid_shell::screens::voice::fixtures::STATES {
+            eprintln!("  {name:10} Voice mode");
         }
         std::process::exit(2);
     };
@@ -80,7 +87,21 @@ fn main() {
                 window.set_window_title(&format!("Invid preview: {name}"));
                 let state = cx.new(|_| fixture_state());
                 let content = build(window, cx);
-                cx.new(|cx| Root::new(state, content, None, cx))
+                let voice = voice::build(&name, window, cx);
+                if let Some((_, signal)) = &voice {
+                    let signal = *signal;
+                    state.update(cx, |s, _| {
+                        s.mode = invid_shell::state::Mode::Voice;
+                        s.voice = Some(signal);
+                    });
+                }
+                cx.new(|cx| {
+                    let mut root = Root::new(state, content, None, cx);
+                    if let Some((voice, _)) = voice {
+                        root.set_voice(voice, cx);
+                    }
+                    root
+                })
             });
             cx.spawn(async move |cx| {
                 if let Err(error) = opening.await {
