@@ -1,0 +1,119 @@
+# Native UI
+
+The GPUI app in `native/shell` is being rebuilt to look and behave like
+1.0.0, whose Preact source is at git tag `v1.0.0` (`src/`). Values come from
+`src/styles/tokens.css`, `base.css`, `shell.css` and `messages.css`; rules
+from `docs/frontend/design-system.md`. Reference captures at 1440x900, with
+per-element measurements in JSON, are in `native/target/reference-100/`.
+
+## Layout of the code
+
+- `src/root.rs`: the window's root view. It draws the title bar, the screen
+  for the current mode, toasts and the right-click menu, gives Escape to the
+  newest layer and owns the resize edges. `root::window_options` makes the
+  frameless 1280x800 window (minimum 940x600).
+- `src/state.rs`: `AppState`, what the frame shows (mode, signed in, unread
+  counts, the Voice tool's signal). Views observe it; a screen's own state
+  lives in the screen's entities, so typing redraws only that screen.
+- `src/titlebar.rs`: the 64px bar. On Windows the system drags and runs the
+  buttons through `window_control_area`; on Linux the app does, and hides its
+  buttons when GPUI reports server decorations. The notifications popover's
+  content is a view handed to `TitleBar::set_notifications`.
+- `src/screens/messages/*` and `src/screens/voice/*`: one module per screen,
+  stubs for now. The messages side and the voice side never touch each
+  other's files. Until a screen exists, the legacy `ServerList` panel (in
+  the binary) is hosted as Root's messages view; replace it with
+  `Root::set_messages` / `Root::set_voice`.
+- `src/theme.rs`: every token. Screens use these and never colour or size
+  literals. `theme::Z` is the z-order table from `layers.ts`.
+- `src/ui/*`: the components, one per file, with base.css's hover, active,
+  focus-visible and disabled states.
+- `src/assets.rs` and `assets/`: fonts, icons, logo, default avatar and the
+  notification sound, embedded. Regenerate with
+  `scripts/generate-native-assets.py` (fonttools and brotli in a venv), which
+  also exports every Material Symbol named in `src/`. Font families are
+  "Invid Inter", "Invid Saira Condensed", "Invid Causten" and "Invid Emoji".
+
+## Components (`invid_shell::ui`)
+
+Call `ui::init(cx)` once, after `Application::with_assets(Assets)`.
+
+| Component | Use |
+| --- | --- |
+| `Button::new(id, label)` | `.primary()`, `.ghost()`, `.danger(true)`, `.small()`, `.large()`, `.icon(name)`, `.square()`, `.block()`, `.disabled(b)`, `.title(tooltip)`, `.on_click` |
+| `IconButton::new(id, icon, label)` | 28px; `.medium()` for 36px, `.active(b)`, `.outlined()`, `.fill(b)`, `.expanded(b)`, `.child(badge)` |
+| `Icon::new(name)` | `.size`, `.fill(true)`, `.color`, `.hover_color(group, c)`. Names are Material Symbols; `assets::has_icon` checks one |
+| `TextField` (entity) | `cx.new(\|cx\| TextField::new(cx).placeholder(..))`; `.secret()`, `.multiline(max_h)`, `.chrome(FieldChrome::Large/Bare)`, `.leading_icon`, `.on_key(\|FieldKey, w, cx\| handled)` for Enter, Up, Escape; `.on_context_menu` for spelling items; `set_underlines(ranges)`; subscribe to `FieldEvent` |
+| `Switch`, `Checkbox` | `::new(id, checked, label).on_change(\|bool, w, cx\|)` |
+| `Slider::new(id, value, min, max)` | `.step`, `.label`, `.on_change(\|f32, ..\|)`; drag, click and keys |
+| `Select::new(id, options, selected)` | a dropdown list in a popover |
+| `Segmented::new(id, options, selected)` | `.compact()` for the share popover's size |
+| `chips_box(focused)` with `Chip` | the New message recipient box; put a `Bare` field inside |
+| `Avatar::new(name)` | `.picture(src)`, `.size`, `.round(true)`, `.icon(name)`, `.presence(Some(Presence::Online))`, `.surface(colour under the dot)` |
+| `Count::new(n)`, `ToolBadge::new(n)` | pill counts; the title bar tool's corner badge |
+| `tooltip(text)` | for `.tooltip(..)` on any stateful element |
+| `Popover::new(id, open, trigger, on_dismiss)` | `.content(popover_surface().child(menu_list()..))`, `.placement`, `.gap`; outside clicks and Escape dismiss |
+| `MenuRow::new(id, label)` | rows for popover menus: `.icon`, `.checked`, `.danger`, `.small()` |
+| `context_menu::open(pos, items, w, cx)` | right-click menu: `Item::action(label, run)` with `.icon .hint .danger .disabled`, `Item::Separator`, `Item::reactions(..)`, `Item::custom(..)`; `open_from_keyboard` for Shift+F10 |
+| `Dialog::new(id, title, on_close)` | `.child`, `.footer`, `.autofocus(&handle)`, `.width`; scrim below the title bar, focus trap, focus return |
+| `ConfirmDialog::new(id, Confirm, on_close, on_confirm)` | delete confirmations; `.busy(b)` |
+| `toast::show(Toast::info/danger/done(..).action(..), cx)` | one at a time, 5s (8s with a button) |
+| `Lightbox::new(id, picture, on_close)` | the photo viewer's frame |
+| `Scrollbar::new(id, &scroll_handle)` / `Scrollbar::list(id, &list_state)` | overlay scrollbar; place in a relative parent beside the scroller |
+| `Spinner`, `Busy::new(label)`, `Alert`, `EmptyState` | status pieces |
+| `Spaced`, `overline(text)`, `display_title(text)` | letter-spaced text (GPUI has no letter-spacing) |
+| `focus::handle(id, w, cx)`, `focus::visible`, `focus::ring` | keyboard focus and the focus-visible ring for custom controls |
+
+Rules that are easy to miss:
+
+- Set line heights explicitly (`relative(1.5)` for body). GPUI's default
+  is about 1.6.
+- CSS margins collapse; GPUI's do not, and list items ignore margins. Use
+  padding and work out the collapsed gap (see the system message in
+  `examples/preview/thread.rs`).
+- `svg()` does not inherit the text colour: use `Icon` with `.color`.
+- An element takes one `.hover(..)`; a second call panics.
+- Do not read an entity in a callback that runs while that entity is being
+  updated (keep what a close needs outside the entity, as `context_menu` does).
+- Inline styled runs (mentions, links) need `StyledText` highlights; the
+  proof screen draws its mention as a separate box, which only works for a
+  leading mention.
+
+## Layers
+
+`ui::layers` keeps the open dialogs, viewers and popovers per window, in the
+order they opened. Each registers with `Layer::open(Z::…, region, w, cx,
+close)` and keeps the `Layer` while it shows (`Dialog`, `Popover` and
+`Lightbox` do this themselves). Escape, handled by `Root`, closes only the
+newest. A press outside a popover dismisses it, except on its own trigger.
+When a layer closes or its owner drops it, focus returns to what had it
+before, unless it has since moved elsewhere. Paint order is `theme::Z` through
+`deferred(..).priority(z.priority())`: popover 30, title bar 50, floating 55,
+dialog 60, viewer 65, overlay 75, menu 80, toast 90.
+
+## Previews and captures
+
+`examples/preview.rs` opens a named state from fixture data with no account,
+keyring or server, with reduced motion so captures are stable:
+
+    cargo run -p invid-shell --example preview -- thread 1440x900
+
+States: `thread` (the proof screen from 02-thread.png), `gallery`, `dialog`,
+`menu`, `toast`, `lightbox`. To add one, write `pub fn build(window, cx) ->
+AnyView` in `examples/preview/<name>.rs`, declare the module in `preview.rs`
+and add a line to `STATES`. Keep screen fixtures in the example, not in
+`src/`.
+
+`scripts/capture-native-ui.sh [WxH] [state…]` captures states under Xvfb with
+the lavapipe Vulkan driver into `native/target/preview/<state>-<W>x<H>.png`
+(all states at 1440x900 by default). Compare with the reference at the same
+size; the JSON next to each reference gives element boxes to check against.
+
+## Known differences from 1.0.0
+
+- The window's own buttons are hidden on X11 without a compositor, where the
+  system draws the frame.
+- Text in text fields sits on GPUI's line box; Chromium's default input
+  padding (1px 2px) is not reproduced unless a screen adds it.
+- Causten (the wordmark) has no licence file in `src/assets/fonts`; its
+  terms need confirming before release.
