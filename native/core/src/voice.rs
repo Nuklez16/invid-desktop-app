@@ -26,6 +26,13 @@ pub enum Command {
     },
     /// The voice profile, saved for later sessions and applied at once.
     Profile(Profile),
+    /// Show a text channel: its history, then its new messages.
+    OpenText(String),
+    /// Encrypt and send a message to the open text channel.
+    SendText {
+        channel: String,
+        body: String,
+    },
 }
 
 #[derive(Clone, Default, Debug, PartialEq)]
@@ -72,6 +79,8 @@ struct Session<'a> {
     /// Channels, categories and grants arrive separately: when an
     /// inconsistent set must have settled.
     settling: Option<Instant>,
+    /// Encrypted text, when this device has a registered identity.
+    text: Option<crate::text::Text>,
 }
 
 impl Session<'_> {
@@ -183,6 +192,28 @@ impl Session<'_> {
                     self.configure(&channel)?;
                 }
             }
+            Command::OpenText(channel) => {
+                let readable = self.view.channels.iter().any(|row| match row {
+                    Row::Text { id, .. } | Row::Voice { id, .. } => *id == channel,
+                    Row::Category(_) => false,
+                });
+                match self.text.as_mut() {
+                    Some(text) if readable => text.request(crate::text::Request::Open(channel)),
+                    _ => {
+                        self.view.text = crate::text::TextView {
+                            channel: Some(channel),
+                            notice: Some("Encrypted text is unavailable on this device.".into()),
+                            ..Default::default()
+                        };
+                    }
+                }
+            }
+            Command::SendText { channel, body } => {
+                if let Some(text) = self.text.as_mut() {
+                    text.request(crate::text::Request::Send { channel, body });
+                }
+                return Ok(());
+            }
             Command::Profile(profile) => {
                 if self.view.voice.profile == profile {
                     return Ok(());
@@ -240,11 +271,15 @@ impl Session<'_> {
             return Ok(());
         };
         let change = pins.set(list)?;
+        let trust = pins.trust();
         if let Some(profile) = self.profile {
             // An unsaved pin would be trusted again as new after a restart.
             profile
                 .save_pins(change.writes)
                 .map_err(|_| Error::Credential)?;
+        }
+        if let Some(text) = self.text.as_mut() {
+            text.trust(trust);
         }
         if !change.changed.is_empty() {
             let names: Vec<_> = (self.view.members.iter())
@@ -289,7 +324,21 @@ impl Session<'_> {
     fn record(&mut self, data: &str) -> Result<(), Error> {
         let mut event: Value = serde_json::from_str(data).map_err(|_| Error::Invalid)?;
         if event.get("re").is_some() {
+            if self.text.as_mut().is_some_and(|text| text.reply(&event)) {
+                return Ok(());
+            }
             return self.answered(&event);
+        }
+        if let Some(text) = self.text.as_mut()
+            && let Some(name) = event["event"].as_str()
+            && (name.starts_with("text.")
+                || name.starts_with("e2ee.")
+                || matches!(
+                    name,
+                    "message" | "message.updated" | "history" | "roles" | "overrides" | "presence"
+                ))
+        {
+            text.event(event.clone());
         }
         let reason = || event["reason"].as_str().unwrap_or("").to_owned();
         let here = |voice: &Voice| {
@@ -440,11 +489,28 @@ impl Connected {
         let profile =
             (self.profile.as_deref()).map_or_else(Profile::default, |p| p.voice_profile());
         let (control, control_rx) = mpsc::channel(256);
-        // Text is not subscribed: nothing is sent or acknowledged on it.
-        let (_text, text_rx) = mpsc::channel(1);
+        let (text_tx, text_rx) = mpsc::channel(256);
         let (local, local_rx) = mpsc::channel(1024);
         let (_capture, capture_rx) = mpsc::channel(8);
         let (events, mut records) = mpsc::channel::<String>(1024);
+        let (text, mut text_view) = match (self.device.as_ref(), self.pins.as_ref()) {
+            (Some(device), Some(pins)) => {
+                let (text, view) = crate::text::Text::start(crate::text::Setup {
+                    device: device.bundle.device_id.clone(),
+                    credential: zeroize::Zeroizing::new(device.credential.clone()),
+                    me,
+                    server: server.clone(),
+                    address: pins.server().to_owned(),
+                    profile: self.profile.clone(),
+                    trust: pins.trust(),
+                    secrets: std::mem::take(&mut self.epochs),
+                    control: control.clone(),
+                    text: text_tx,
+                });
+                (Some(text), Some(view))
+            }
+            _ => (None, None),
+        };
         let mut session = Session {
             hello: &mut self.hello,
             pins: self.pins.as_mut(),
@@ -456,6 +522,7 @@ impl Connected {
             view: View {
                 channels: Default::default(),
                 members: Default::default(),
+                text: Default::default(),
                 voice: Voice {
                     muted,
                     deafened,
@@ -469,7 +536,11 @@ impl Connected {
             asked: None,
             roster: None,
             settling: None,
+            text,
         };
+        if let Some(text) = session.text.as_mut() {
+            text.hello(session.hello);
+        }
         if let Some(list) = session.hello.get("devices").cloned() {
             session.devices(&list)?;
         }
@@ -525,6 +596,17 @@ impl Connected {
                             session.record(&record)?;
                         }
                         break Err(Error::Transport);
+                    }
+                    Ok(()) = async {
+                        match text_view.as_mut() {
+                            Some(view) => view.changed().await.map_err(|_| ()),
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        if let Some(view) = text_view.as_mut() {
+                            session.view.text = view.borrow_and_update().clone();
+                        }
+                        session.publish()?;
                     }
                     command = commands.recv() => match command {
                         Some(command) => session.command(command)?,

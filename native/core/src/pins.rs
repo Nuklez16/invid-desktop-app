@@ -209,22 +209,69 @@ impl Pins {
 
     /// Whether this device may form a group with exactly these members.
     pub(crate) fn approves(&self, roster: &Value) -> Verdict {
-        let Ok(seats) = Vec::<Seat>::deserialize(roster) else {
-            return Verdict::Refused;
-        };
-        if seats.iter().any(|seat| !self.listed.contains(&seat.device)) {
-            return Verdict::Waiting;
+        judge(&self.listed, &self.devices, &self.own.device_id, roster)
+    }
+
+    /// `host:port`, which this computer's keys for the server are kept under.
+    pub(crate) fn server(&self) -> &str {
+        &self.server
+    }
+
+    /// The devices encrypted text may be shared with and accepted from, as of
+    /// the last device list.
+    pub(crate) fn trust(&self) -> Trust {
+        let mut pinned: HashMap<String, Bundle> = (self.pinned.values().flatten())
+            .map(|b| (b.device_id.clone(), b.clone()))
+            .collect();
+        pinned.insert(self.own.device_id.clone(), self.own.clone());
+        Trust {
+            own: self.own.device_id.clone(),
+            listed: self.listed.clone(),
+            devices: self.devices.clone(),
+            pinned,
         }
-        let known = |seat: &Seat| {
-            self.devices
-                .get(&seat.device)
-                .is_some_and(|b| b.user_id == seat.user && b.ed25519 == seat.signing_key)
-        };
-        if seats.iter().any(|seat| seat.device == self.own.device_id) && seats.iter().all(known) {
-            Verdict::Approved
-        } else {
-            Verdict::Refused
-        }
+    }
+}
+
+/// A snapshot of the pins for encrypted text.
+#[derive(Clone, Default)]
+pub(crate) struct Trust {
+    pub(crate) own: String,
+    pub(crate) listed: HashSet<String>,
+    /// Listed devices of people not blocked: who keys go to and come from.
+    pub(crate) devices: HashMap<String, Bundle>,
+    /// The first pinned bundle of every device seen here, listed now or
+    /// not: what an archived message's signature is checked against.
+    pub(crate) pinned: HashMap<String, Bundle>,
+}
+
+impl Trust {
+    pub(crate) fn approves(&self, roster: &Value) -> Verdict {
+        judge(&self.listed, &self.devices, &self.own, roster)
+    }
+}
+
+fn judge(
+    listed: &HashSet<String>,
+    devices: &HashMap<String, Bundle>,
+    own: &str,
+    roster: &Value,
+) -> Verdict {
+    let Ok(seats) = Vec::<Seat>::deserialize(roster) else {
+        return Verdict::Refused;
+    };
+    if seats.iter().any(|seat| !listed.contains(&seat.device)) {
+        return Verdict::Waiting;
+    }
+    let known = |seat: &Seat| {
+        devices
+            .get(&seat.device)
+            .is_some_and(|b| b.user_id == seat.user && b.ed25519 == seat.signing_key)
+    };
+    if seats.iter().any(|seat| seat.device == own) && seats.iter().all(known) {
+        Verdict::Approved
+    } else {
+        Verdict::Refused
     }
 }
 

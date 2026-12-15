@@ -87,6 +87,8 @@ pub struct Connected {
     /// In: the voice channel to return to. Out: the one this session was in
     /// when it ended.
     pub(crate) rejoin: Option<String>,
+    /// Text epoch secrets this computer holds for the account.
+    pub(crate) epochs: std::collections::HashMap<(String, u64), crate::e2ee::Secret>,
 }
 
 impl Verified<'_> {
@@ -202,6 +204,7 @@ impl Pending {
                 pins: None,
                 profile: None,
                 rejoin: None,
+                epochs: Default::default(),
             })
         })
         .await
@@ -230,6 +233,8 @@ pub struct View {
     pub channels: std::sync::Arc<Vec<crate::sidebar::Row>>,
     pub members: std::sync::Arc<Vec<Member>>,
     pub voice: crate::voice::Voice,
+    /// The text channel open on this device.
+    pub text: crate::text::TextView,
 }
 
 pub(crate) fn members(value: &serde_json::Value) -> Result<std::sync::Arc<Vec<Member>>, Error> {

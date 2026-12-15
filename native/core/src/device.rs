@@ -264,6 +264,7 @@ impl NativeProfile {
             crate::pins::Pins::open(self, &address, user, device.bundle.clone())
                 .map_err(|_| Error::Credential)?,
         );
+        peer.epochs = crate::text::load(self, &address, user).map_err(|_| Error::Credential)?;
         peer.device = Some(device);
         tokio::time::timeout(Duration::from_secs(10), async {
             Transport::write(&mut peer.transport.send, &request)

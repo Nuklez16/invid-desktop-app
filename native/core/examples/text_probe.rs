@@ -1,0 +1,230 @@
+//! Integration fixture for the sibling server repository: native clients
+//! with protected test identities exchange encrypted text in one channel.
+//! Two open it and talk through the live MLS group and the archive; a third
+//! arrives later and reads the history once a member shares the keys
+//! (`e2ee.need`); after the harness removes that device, the server asks a
+//! member for a new epoch (`e2ee.rekey`) and the next message uses it.
+//! The fixture is the first line of stdin; later lines are the harness's
+//! go-aheads. Credentials come from a disposable issuer. Never print a
+//! ticket or pass.
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use invid_core::{
+    migration::NativeProfile,
+    session::{Error, Feed, Update, View},
+    text::Content,
+    voice::Command,
+};
+use invid_engine::{handoff, identity};
+use serde::Deserialize;
+use serde_json::json;
+use std::{
+    io::{self, BufRead},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use zeroize::Zeroizing;
+
+#[derive(Deserialize)]
+struct Fixture {
+    port: u16,
+    pin: String,
+    server: String,
+    channel: String,
+    clients: Vec<Client>,
+}
+#[derive(Deserialize)]
+struct Client {
+    account: u64,
+    /// One pass for each sign-in, in order.
+    passes: Vec<String>,
+}
+
+struct Peer {
+    feed: Feed,
+    view: View,
+    _root: tempfile::TempDir,
+    _profile: Arc<NativeProfile>,
+}
+
+impl Peer {
+    /// The first view within `seconds` that satisfies `done`.
+    async fn until(
+        &mut self,
+        what: &str,
+        seconds: u64,
+        done: impl Fn(&View) -> bool,
+    ) -> Result<(), Error> {
+        let wait = async {
+            while !done(&self.view) {
+                match self.feed.next().await {
+                    Some(Update::Ready(view)) => self.view = view,
+                    Some(Update::Synchronising | Update::Reconnecting(_)) => {}
+                    Some(Update::Ended(error)) => return Err(error),
+                    None => return Err(Error::Transport),
+                }
+            }
+            Ok(())
+        };
+        match tokio::time::timeout(Duration::from_secs(seconds), wait).await {
+            Ok(result) => result,
+            Err(_) => {
+                eprintln!("timed out waiting for {what}: {:?}", self.view.text);
+                Err(Error::Timeout)
+            }
+        }
+    }
+}
+
+/// Whether the open channel shows `body` from `author`, decrypted and verified.
+fn shows(view: &View, author: u64, body: &str) -> bool {
+    view.text.messages.iter().any(|m| {
+        m.author_id == author
+            && m.content
+                == Content::Text {
+                    body: body.into(),
+                    verified: true,
+                    attachments: 0,
+                }
+    })
+}
+
+fn opened(view: &View, channel: &str) -> bool {
+    view.text.channel.as_deref() == Some(channel) && !view.text.loading
+}
+
+async fn connect(fixture: &Fixture, index: usize) -> Result<Peer, Error> {
+    let client = &fixture.clients[index];
+    let saved = json!([{"host":"127.0.0.1","name":"Test","port":fixture.port,
+        "serverId":fixture.server,"pin":fixture.pin}])
+    .to_string();
+    let root = tempfile::tempdir().unwrap();
+    // One device for each account: a device ID belongs to whoever registered it.
+    let id = B64.encode([client.account as u8; 16]);
+    let keys =
+        identity::handle(json!({"op":"create","device":id})).map_err(|_| Error::Credential)?;
+    let mut input = b"invid-e2ee-device-v1\n".to_vec();
+    let fields = (
+        1,
+        client.account,
+        &id,
+        &keys["x25519"],
+        &keys["mlkem"],
+        &keys["ed25519"],
+        1000,
+    );
+    serde_json::to_writer(&mut input, &fields).unwrap();
+    let sig = identity::handle(
+        json!({"op":"sign","device":id,"credential":keys["credential"],
+        "data":B64.encode(input)}),
+    )
+    .map_err(|_| Error::Credential)?;
+    let device = json!({"credential":keys["credential"],"bundle":{"v":1,"userId":client.account,
+        "deviceId":id,"x25519":keys["x25519"],"mlkem":keys["mlkem"],"ed25519":keys["ed25519"],
+        "createdAt":1000,"sig":sig}});
+    let mut bytes = Zeroizing::new(
+        serde_json::to_vec(&json!({"schema":1,"source":"1.0.0",
+            "preferences":{"invid.voice.servers":saved},
+            "records":[{"store":"devices","slot":format!("127.0.0.1:{}\0{}",fixture.port,client.account),
+                "data":B64.encode(device.to_string())}],"packs":[]}))
+        .unwrap(),
+    );
+    let sealed = handoff::seal(&mut bytes).map_err(|_| Error::Credential)?;
+    std::fs::write(root.path().join(handoff::FILE), sealed.as_slice()).unwrap();
+    let profile = Arc::new(NativeProfile::open(root.path()).map_err(|_| Error::Credential)?);
+    let passes = Arc::new(Mutex::new(client.passes.clone().into_iter()));
+    let (account, server) = (client.account, fixture.server.clone());
+    let source = profile.clone();
+    // As the application does: every connection signs in with a fresh pass.
+    let mut feed = Feed::open(move || {
+        let (profile, passes, server) = (source.clone(), passes.clone(), server.clone());
+        async move {
+            profile
+                .connect_imported(0, account, None, |audience| {
+                    let pass = passes.lock().unwrap().next().filter(|_| audience == server);
+                    std::future::ready(pass.map(Zeroizing::new).ok_or(Error::Identity))
+                })
+                .await
+        }
+    });
+    let view = match feed.next().await {
+        Some(Update::Ready(view)) => view,
+        Some(Update::Ended(error)) => return Err(error),
+        _ => return Err(Error::Invalid),
+    };
+    Ok(Peer {
+        feed,
+        view,
+        _root: root,
+        _profile: profile,
+    })
+}
+
+async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Error> {
+    let channel = fixture.channel.clone();
+    let (first, second) = (fixture.clients[0].account, fixture.clients[1].account);
+    let mut a = connect(&fixture, 0).await?;
+    let mut b = connect(&fixture, 1).await?;
+    for peer in [&mut a, &mut b] {
+        peer.feed.voice(Command::OpenText(channel.clone()));
+        peer.until("the empty channel", 20, |v| opened(v, &channel))
+            .await?;
+        assert!(peer.view.text.messages.is_empty());
+    }
+    // The first message makes epoch 1 and the channel's live group.
+    a.feed.voice(Command::SendText {
+        channel: channel.clone(),
+        body: "hello from a".into(),
+    });
+    b.until("a's message", 60, |v| shows(v, first, "hello from a"))
+        .await?;
+    a.until("a's own message", 20, |v| {
+        shows(v, first, "hello from a") && !v.text.sending
+    })
+    .await?;
+    assert_eq!(a.view.text.notice, None);
+    b.feed.voice(Command::SendText {
+        channel: channel.clone(),
+        body: "reply from b ✓".into(),
+    });
+    a.until("b's reply", 60, |v| shows(v, second, "reply from b ✓"))
+        .await?;
+    println!("Exchanged");
+
+    // A newcomer has no wrap for epoch 1: a member shares it on request.
+    let mut c = connect(&fixture, 2).await?;
+    c.feed.voice(Command::OpenText(channel.clone()));
+    c.until("the history, shared", 90, |v| {
+        shows(v, first, "hello from a") && shows(v, second, "reply from b ✓")
+    })
+    .await?;
+    println!("Shared");
+    c.feed.disconnect().await?;
+    // The harness removes the newcomer's device; the server asks a member
+    // still here for a new epoch, which the next message uses.
+    assert_eq!(go(), "removed");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    a.feed.voice(Command::SendText {
+        channel: channel.clone(),
+        body: "after the rekey".into(),
+    });
+    b.until("the message after the rekey", 60, |v| {
+        shows(v, first, "after the rekey")
+    })
+    .await?;
+    for peer in [a, b] {
+        peer.feed.disconnect().await?;
+    }
+    Ok(())
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+async fn main() {
+    let mut lines = io::stdin().lock().lines();
+    let fixture = Zeroizing::new(lines.next().expect("a fixture").expect("stdin"));
+    let fixture: Fixture = serde_json::from_str(&fixture).expect("invalid fixture");
+    let go = move || lines.next().and_then(Result::ok).unwrap_or_default();
+    match run(fixture, go).await {
+        Ok(()) => println!("Done"),
+        Err(error) => println!("{error:?}"),
+    }
+}

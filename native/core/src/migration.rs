@@ -19,6 +19,8 @@ const PINS: &str = "native-pins-v1.sealed";
 const PINS_DOMAIN: &[u8] = b"au.invid.desktop:native-pins:v1";
 const DEVICES: &str = "native-devices-v1.sealed";
 const DEVICES_DOMAIN: &[u8] = b"au.invid.desktop:native-devices:v1";
+const EPOCHS: &str = "native-epochs-v1.sealed";
+const EPOCHS_DOMAIN: &[u8] = b"au.invid.desktop:native-epochs:v1";
 const LIMIT: u64 = handoff::MAX as u64 + 65536;
 
 pub(crate) fn read(path: &Path) -> io::Result<Vec<u8>> {
@@ -52,6 +54,7 @@ pub struct NativeProfile {
     pins: std::sync::Mutex<()>,
     /// Held while a device is looked up and, if there is none, made and saved.
     pub(crate) devices: std::sync::Mutex<()>,
+    epochs: std::sync::Mutex<()>,
     mute: std::sync::Mutex<Option<(bool, bool)>>,
     _lock: File,
 }
@@ -73,6 +76,7 @@ impl NativeProfile {
                 servers: std::sync::Arc::new(current(app_data, None, b"[]")?).into(),
                 pins: Default::default(),
                 devices: Default::default(),
+                epochs: Default::default(),
                 mute: Default::default(),
                 _lock: lock,
             });
@@ -87,6 +91,7 @@ impl NativeProfile {
             servers: std::sync::Arc::new(servers).into(),
             pins: Default::default(),
             devices: Default::default(),
+            epochs: Default::default(),
             mute: Default::default(),
             _lock: lock,
         })
@@ -228,6 +233,71 @@ impl NativeProfile {
         temp.write_all(&sealed)?;
         temp.as_file().sync_all()?;
         temp.persist(self.root.join(DEVICES)).map_err(|e| e.error)?;
+        #[cfg(unix)]
+        File::open(&self.root)?.sync_all()?;
+        Ok(())
+    }
+
+    /// Text epoch secrets whose slot starts with `prefix` (base64url), as
+    /// 1.0.0 kept them: `host:port\0user\0text\0channel\0epoch` with the
+    /// epoch zero-padded to 12 digits. Those received here, else imported.
+    pub(crate) fn epoch_slots(
+        &self,
+        prefix: &str,
+    ) -> io::Result<HashMap<String, zeroize::Zeroizing<String>>> {
+        let mut found = HashMap::new();
+        for record in self.imported.iter().flat_map(|p| &p.records) {
+            if record.store == handoff::Store::Epochs && record.slot.starts_with(prefix) {
+                let secret: String = serde_json::from_slice(&record.decode()?)
+                    .map_err(|_| io::Error::from(ErrorKind::InvalidData))?;
+                found.insert(record.slot.clone(), zeroize::Zeroizing::new(secret));
+            }
+        }
+        let _guard = self.epochs.lock().unwrap_or_else(|p| p.into_inner());
+        for (slot, secret) in self.epoch_file()? {
+            if slot.starts_with(prefix) {
+                found.insert(slot, secret);
+            }
+        }
+        Ok(found)
+    }
+
+    fn epoch_file(&self) -> io::Result<Vec<(String, zeroize::Zeroizing<String>)>> {
+        let path = self.root.join(EPOCHS);
+        if !exists(&path)? {
+            return Ok(Vec::new());
+        }
+        let mut sealed = read(&path)?;
+        let plain = protect(&mut sealed, &mut EPOCHS_DOMAIN.to_vec(), false)?;
+        let all: HashMap<String, String> =
+            serde_json::from_slice(&plain).map_err(|_| io::Error::from(ErrorKind::InvalidData))?;
+        Ok(all
+            .into_iter()
+            .map(|(slot, secret)| (slot, zeroize::Zeroizing::new(secret)))
+            .collect())
+    }
+
+    /// Keep newly received epoch secrets, sealed under the OS protection
+    /// like every other secret here. Never written in a plain file.
+    pub(crate) fn save_epochs(
+        &self,
+        changes: Vec<(String, zeroize::Zeroizing<String>)>,
+    ) -> io::Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let _guard = self.epochs.lock().unwrap_or_else(|p| p.into_inner());
+        let mut all: HashMap<String, zeroize::Zeroizing<String>> =
+            self.epoch_file()?.into_iter().collect();
+        all.extend(changes);
+        let view: HashMap<&str, &str> = all.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let mut plain =
+            zeroize::Zeroizing::new(serde_json::to_vec(&view).map_err(|_| ErrorKind::InvalidData)?);
+        let sealed = protect(&mut plain, &mut EPOCHS_DOMAIN.to_vec(), true)?;
+        let mut temp = tempfile::NamedTempFile::new_in(&self.root)?;
+        temp.write_all(&sealed)?;
+        temp.as_file().sync_all()?;
+        temp.persist(self.root.join(EPOCHS)).map_err(|e| e.error)?;
         #[cfg(unix)]
         File::open(&self.root)?.sync_all()?;
         Ok(())
