@@ -3,6 +3,8 @@
 //! menu key) and choose. Only what the server would allow is listed; the core
 //! checks again and the server decides. Results show in the status line and
 //! incoming pokes as a notice.
+mod log;
+
 use super::ServerList;
 use crate::prompt::{Prompt, Step};
 use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*, rgb};
@@ -146,6 +148,7 @@ pub struct State {
     menu: Option<Menu>,
     pub ask: Option<Ask>,
     board: Board,
+    log: log::LogView,
     /// The newest result, shown in the status line until the next action.
     result: Option<String>,
     seen_result: u64,
@@ -173,6 +176,7 @@ impl State {
                 n => format!("{} (and {} more)", last.text(), n - 1),
             });
         }
+        self.log.sync(&board.log);
         self.board = *board;
     }
 
@@ -379,6 +383,13 @@ impl ServerList {
             cx.notify();
             return true;
         }
+        if !event.is_held
+            && ((key.key == "l" && key.modifiers.alt && !key.modifiers.control)
+                || (key.key == "escape" && self.people.log.open))
+        {
+            self.toggle_server_log(cx);
+            return true;
+        }
         let ids = self.online();
         let plain = !key.modifiers.control && !key.modifiers.alt && !key.modifiers.platform;
         let menu_key = matches!(key.key.as_str(), "menu" | "contextmenu")
@@ -423,9 +434,7 @@ impl ServerList {
             )
         });
         let menu = (self.people.menu.as_ref()).map(|m| (m.name.clone(), m.items.clone(), m.row));
-        if poke.is_none() && ask.is_none() && menu.is_none() {
-            return None;
-        }
+        let log = self.server_log_panel(cx);
         let handle = cx.entity();
         let focus = self.focus.clone();
         Some(
@@ -433,6 +442,7 @@ impl ServerList {
                 .flex()
                 .flex_col()
                 .gap_1()
+                .child(log)
                 .when_some(poke, |p, text| {
                     p.child(
                         div()

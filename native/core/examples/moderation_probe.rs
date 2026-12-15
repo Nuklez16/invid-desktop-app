@@ -8,7 +8,7 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use invid_core::{
     migration::NativeProfile,
-    moderation::{Action, Outcome},
+    moderation::{Action, LogKind, Outcome},
     session::{Error, Feed, Update, View},
     voice::Command,
 };
@@ -174,6 +174,14 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     };
     assert!(rank(&a, victim).kick && rank(&a, victim).ban && rank(&a, victim).poke);
     assert!(rank(&b, admin).poke && !rank(&b, admin).kick && !rank(&b, admin).ban);
+    assert!(
+        a.view
+            .board
+            .log
+            .entries
+            .iter()
+            .any(|entry| entry.kind == LogKind::People && entry.text == "probe12 connected")
+    );
     println!("Allowed");
 
     // A poke with a sealed note arrives with its sender and words.
@@ -188,6 +196,11 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     let poke = b.view.board.pokes[0].clone();
     assert_eq!(poke.text(), "probe11 poked you: wake up");
     assert!(!poke.unreadable);
+    assert!(
+        b.view.board.log.entries.iter().any(
+            |entry| entry.kind == LogKind::People && entry.text == "probe11 poked you: wake up"
+        )
+    );
     // And one without a note, the other way.
     b.act(admin, Action::Poke(None)).await?;
     a.until("the poke back", 20, |v| !v.board.pokes.is_empty())
@@ -237,6 +250,18 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
         other => panic!("expected a kick, got {other:?}"),
     }
     println!("Kicked");
+    a.until("presence and server log entries", 20, |view| {
+        view.board.log.entries.iter().any(|entry| {
+            entry.kind == LogKind::Status && entry.text == "probe13 was muted by an admin"
+        }) && view
+            .board
+            .log
+            .entries
+            .iter()
+            .any(|entry| entry.kind == LogKind::People && entry.text == "probe12 disconnected")
+    })
+    .await?;
+    println!("Logged");
     a.feed.disconnect().await?;
     c.feed.disconnect().await?;
     Ok(())

@@ -2,6 +2,9 @@
 //! (the server's permission and rank rules, as `permissions.ts` of the 1.0.0
 //! client reads them), the requests that do it, and their answers in words.
 //! The server decides; this only hides what it would refuse.
+mod log;
+pub use log::{LogEntry, LogKind, LogPreferences, ServerLog};
+
 use crate::{
     e2ee::{POKE_TEXT_MAX, SealedPoke},
     session::{Member, View},
@@ -118,6 +121,7 @@ pub struct Board {
     pub result: Option<(u64, Outcome)>,
     /// Pokes, oldest first, by increasing id.
     pub pokes: Vec<Poke>,
+    pub log: ServerLog,
 }
 
 /// What each action needs.
@@ -427,6 +431,7 @@ impl Moderation {
         if pokes.len() > POKES_KEPT {
             pokes.remove(0);
         }
+        self.log_poke(view);
     }
 }
 

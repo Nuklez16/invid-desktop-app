@@ -64,6 +64,7 @@ try {
     ["Refused", "A member without the key was refused"],
     ["Muted", "The server mute and the time-out reached their target, and member.info answered"],
     ["Kicked", "A kick ended the other session with its reason"],
+    ["Logged", "The local server log recorded presence, a verified poke, a server mute and a disconnect"],
   ]) {
     assert.equal(await word(), step);
     console.log(note);

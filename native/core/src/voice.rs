@@ -685,6 +685,8 @@ impl Session<'_> {
             text.trust(trust);
         }
         if !change.changed.is_empty() {
+            self.moderation
+                .log_security(&mut self.view, &change.changed);
             let names: Vec<_> = (self.view.members.iter())
                 .filter(|m| change.changed.contains(&m.id))
                 .map(|m| m.username.as_str())
@@ -762,9 +764,13 @@ impl Session<'_> {
         let here = |voice: &Voice| {
             voice.channel.is_some() && event["channelId"].as_str() == voice.channel.as_deref()
         };
+        let logged = self
+            .moderation
+            .log_event(&mut self.view, &event, self.settling.is_none());
         match event["event"].as_str().unwrap_or("") {
             "presence" => {
-                self.view.members = members(&event["members"])?;
+                let next = members(&event["members"])?;
+                self.moderation.log_presence(&mut self.view, next, &event);
                 let me = self.view.members.iter().find(|m| m.id == self.me);
                 let muted = me.is_some_and(|m| m.server_muted);
                 if muted != self.view.voice.server_muted {
@@ -825,7 +831,11 @@ impl Session<'_> {
             "kicked" => return Err(Error::Kicked(reason())),
             "banned" => return Err(Error::Banned),
             "replaced" => return Err(Error::Replaced),
-            "closing" => return Err(Error::Closing),
+            "closing" => {
+                self.publish()?;
+                return Err(Error::Closing);
+            }
+            "files" | "voice" if logged => {}
             "native.secured" => {
                 if !here(&self.view.voice) {
                     return Ok(());
@@ -1059,6 +1069,9 @@ impl Connected {
         if let Some(list) = session.hello.get("members") {
             session.view.members = members(list)?;
         }
+        session
+            .moderation
+            .log_start(&mut session.view, session.hello);
         session.view.voice.server_muted =
             (session.view.members.iter()).any(|m| m.id == me && m.server_muted);
         if muted || deafened {
