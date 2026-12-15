@@ -33,6 +33,8 @@ registry=$!
 trap 'kill "${app:-}" "$launcher" "$registry" 2>/dev/null || true; wait || true' EXIT
 gdbus wait --session --timeout 10 org.a11y.Bus
 gdbus wait --session --timeout 10 org.a11y.atspi.Registry
+# Exercise XKB compose in the real display-name field.
+xmodmap -e 'keycode 135 = Multi_key'
 target/debug/invid-shell &
 app=$!
 window() {
@@ -74,21 +76,25 @@ wait_for_name 'Server address · example.com, example.com:9000 or [::1]:9987'
 xdotool type --delay 25 'voice.invalid:9987'
 xdotool key Return
 wait_for_name 'Display name · optional, Enter to skip'
-xdotool type --delay 25 'Test bookmark'
+xdotool type --delay 25 'Caf'
+xdotool key --delay 70 Multi_key apostrophe e
+# Clear a second composed character as one grapheme.
+xdotool key --delay 70 Multi_key asciitilde n BackSpace
+xdotool type --delay 25 ' bookmark'
 xdotool key Return
-wait_for_name 'Test bookmark'
+wait_for_name 'Café bookmark'
 saved="$XDG_DATA_HOME/au.invid.desktop/native-servers-v1.sealed"
 test -s "$saved"
-if grep -aEq 'voice[.]invalid|Test bookmark' "$saved"; then exit 1; fi
+if grep -aEq 'voice[.]invalid|Café bookmark' "$saved"; then exit 1; fi
 xdotool key Delete
 sleep 0.4
 xdotool key Return
 for _ in {1..60}; do
   read_tree
-  if [[ $items != *"'Test bookmark',"* && $items == *"'Add server',"* ]]; then break; fi
+  if [[ $items != *"'Café bookmark',"* && $items == *"'Add server',"* ]]; then break; fi
   sleep 0.1
 done
-[[ $items != *"'Test bookmark',"* && $items == *"'Add server',"* ]]
+[[ $items != *"'Café bookmark',"* && $items == *"'Add server',"* ]]
 xdotool key ctrl+l
 wait_for_name 'Invid.au username'
 xdotool type fixture
@@ -98,5 +104,5 @@ xdotool type --delay 25 'private-fixture-2486'
 sleep 0.4
 read_tree
 [[ $items == *"'Invid.au password',"* && $items != *private-fixture-2486* ]]
-echo "Saved-server actions and protected prompt accessibility passed."
+echo "XKB composition, saved-server actions and protected prompt accessibility passed."
 TEST
