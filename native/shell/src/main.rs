@@ -1,6 +1,7 @@
 //! 1.1.0 development shell. Fresh setup must be requested explicitly.
 #![forbid(unsafe_code)]
 mod prompt;
+mod settings;
 use gpui::{App, Context, Window, WindowOptions, div, prelude::*, rgb, uniform_list};
 use invid_core::{
     discovery::{Discovery, Failure},
@@ -36,6 +37,9 @@ struct ServerList {
     generation: u64,
     /// Whether saved servers sync with the account; None before it is chosen.
     sync: Option<bool>,
+    /// The open settings panel, which replaces the main list.
+    settings: Option<settings::Settings>,
+    profile: std::sync::Arc<NativeProfile>,
 }
 
 enum Line {
@@ -132,11 +136,50 @@ impl ServerList {
         }
     }
 
+    fn open_settings(&mut self, cx: &mut Context<Self>) {
+        if self.prompt.is_none() && !self.account_busy {
+            self.settings = Some(settings::Settings::new(self.profile.voice_profile()));
+            cx.notify();
+        }
+    }
+
+    /// Choose a voice profile. A live voice session saves and applies it
+    /// itself (`Command::Profile`); otherwise it is saved here for the next.
+    fn choose_profile(
+        &mut self,
+        profile: invid_core::audio_profile::Profile,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remote.is_some() && self.connected {
+            self.say(Command::Profile(profile), cx);
+        } else if self.profile.save_voice_profile(profile).is_err() {
+            self.status = "Cannot save the audio profile".into();
+        }
+        if let Some(s) = &mut self.settings {
+            s.current = profile;
+            s.row = invid_core::audio_profile::Profile::ALL
+                .iter()
+                .position(|p| *p == profile)
+                .unwrap_or(s.row);
+        }
+        cx.notify();
+    }
+
     fn key_down(&mut self, event: &gpui::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.account_busy {
             return;
         }
         let key = &event.keystroke;
+        if let Some(s) = &mut self.settings {
+            match s.key(key.key.as_str(), event.is_held) {
+                Some(settings::Action::Move(row)) => s.row = row,
+                Some(settings::Action::Choose(p)) => self.choose_profile(p, cx),
+                Some(settings::Action::Back) => self.settings = None,
+                None => return,
+            }
+            cx.notify();
+            return;
+        }
         if let Some(p) = &mut self.prompt {
             if p.composing() {
                 return;
@@ -681,9 +724,34 @@ impl Render for ServerList {
             .text_color(rgb(0xf4f4f5))
             .p_4()
             .gap_3()
-            .child(div().text_xl().child("Invid"));
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_xl().child("Invid"))
+                    .child(
+                        div()
+                            .id("settings")
+                            .text_sm()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|v, _, _, cx| v.open_settings(cx)))
+                            .child("Settings"),
+                    ),
+            );
         if self.account_busy {
             return base.child("Contacting Invid.au…");
+        }
+        if let Some(s) = &self.settings {
+            return base.child(settings::view(
+                s,
+                cx,
+                |v, cx| {
+                    v.settings = None;
+                    cx.notify();
+                },
+                |v, p, cx| v.choose_profile(p, cx),
+            ));
         }
         if let Some(p) = &self.prompt {
             let handle = cx.entity();
@@ -966,13 +1034,11 @@ impl Render for ServerList {
                                 }),
                         )
                         .child(
-                            // Cycles Competitive, Balanced, Studio, Unstable.
+                            // A shortcut into Settings, where the profile is chosen.
                             div()
                                 .id("audio-profile")
                                 .cursor_pointer()
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    v.say(Command::Profile(profile.next()), cx)
-                                }))
+                                .on_click(cx.listener(|v, _, _, cx| v.open_settings(cx)))
                                 .child(format!("Audio: {} ▸", profile.label())),
                         )
                         .child(
@@ -1147,6 +1213,7 @@ fn main() -> ExitCode {
     let worker = std::sync::Arc::new(discovery);
     let discovery = worker.clone();
     let unconfigured = profile.is_unconfigured();
+    let profile_for_view = profile.clone();
     // Window placement is kept beside the profile.
     let state_dir = Some(profile.folder().to_path_buf()).filter(|dir| dir.is_dir());
     let names = profile.server_names();
@@ -1218,6 +1285,8 @@ fn main() -> ExitCode {
                         pending: None,
                         status: initial_status,
                         sync: None,
+                        settings: None,
+                        profile: profile_for_view,
                     }
                 })
             },
