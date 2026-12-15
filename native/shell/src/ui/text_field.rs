@@ -135,6 +135,8 @@ pub enum FieldChrome {
 }
 
 type KeyHook = Box<dyn Fn(FieldKey, &mut Window, &mut Context<TextField>) -> bool>;
+/// Takes a paste before the field does (pictures pasted into the composer).
+type PasteHook = Box<dyn Fn(&ClipboardItem, &mut Window, &mut Context<TextField>) -> bool>;
 /// Extra right-click items for a byte offset into the value, such as spelling
 /// suggestions for the word under the pointer.
 type MenuHook = Box<dyn Fn(usize, &mut Window, &mut Context<TextField>) -> Vec<context_menu::Item>>;
@@ -155,6 +157,8 @@ pub struct TextField {
     label: SharedString,
     on_key: Option<KeyHook>,
     on_menu: Option<MenuHook>,
+    on_paste: Option<PasteHook>,
+    background: gpui::Rgba,
     layout: Option<Layout>,
     selecting: bool,
     caret_visible: bool,
@@ -241,6 +245,8 @@ impl TextField {
             label: SharedString::default(),
             on_key: None,
             on_menu: None,
+            on_paste: None,
+            background: theme::SUNKEN,
             layout: None,
             selecting: false,
             caret_visible: true,
@@ -317,6 +323,22 @@ impl TextField {
         self
     }
 
+    /// Looks at a paste first; returning true keeps it out of the field.
+    pub fn on_paste(
+        mut self,
+        hook: impl Fn(&ClipboardItem, &mut Window, &mut Context<TextField>) -> bool + 'static,
+    ) -> Self {
+        self.on_paste = Some(Box::new(hook));
+        self
+    }
+
+    /// The box's fill, when it sits on a surface other than the page (the
+    /// sidebar's search is on the canvas colour).
+    pub fn background(mut self, colour: gpui::Rgba) -> Self {
+        self.background = colour;
+        self
+    }
+
     pub fn value(&self) -> &str {
         self.buffer.value.as_str()
     }
@@ -346,6 +368,12 @@ impl TextField {
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.set_value("", cx);
+    }
+
+    /// Shows a secret field's text or hides it again (Show password).
+    pub fn set_revealed(&mut self, revealed: bool, cx: &mut Context<Self>) {
+        self.buffer.set_secret(!revealed);
+        cx.notify();
     }
 
     pub fn set_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
@@ -518,7 +546,17 @@ impl TextField {
     }
 
     pub fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        if let Some(hook) = self.on_paste.take() {
+            let taken = hook(&item, window, cx);
+            self.on_paste = Some(hook);
+            if taken {
+                return;
+            }
+        }
+        let Some(text) = item.text() else {
             return;
         };
         let multiline = self.buffer.rules.multiline;
@@ -855,7 +893,7 @@ impl Render for TextField {
                         theme::CONTROL_BORDER
                     })
                     .rounded(theme::RADIUS_CONTROL)
-                    .bg(theme::SUNKEN)
+                    .bg(self.background)
                     .when(focused, |d| d.shadow(theme::focus_ring()))
             })
             .when(self.disabled, |d| d.opacity(0.5).cursor(CursorStyle::Arrow))

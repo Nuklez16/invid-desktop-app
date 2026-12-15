@@ -1,0 +1,1005 @@
+//! The signed-in account and its inbox, kept apart from the views: the
+//! sign-in itself (`Login.tsx`, `App.tsx`), the presence heartbeat
+//! (`presence.ts`), the unread summary and its announcements (`notify.ts`),
+//! and what `Messages.tsx` holds (the list, friends, drafts, the open
+//! conversation). Views observe these entities; typing in a field changes
+//! only the field.
+use super::logic;
+use crate::state::AppState;
+use gpui::{
+    App, AppContext, Context, Entity, EventEmitter, Global, RenderImage, SystemNotification, Task,
+    WeakEntity, Window,
+};
+use invid_core::{
+    account::{Challenge, Error as AccountError, Login, User},
+    avatars::Avatars,
+    discovery::{AccountRequest, Discovery},
+    inbox::{Change, Conversation, Error, Filter, Inbox, People, Person, Request, Summary},
+    migration::NativeProfile,
+    settings::MessagePrefs,
+};
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use zeroize::Zeroizing;
+
+/// The website the app belongs to; every link it opens is on it.
+pub const SITE: &str = "https://invid.au";
+/// The desktop notification's tag for a direct message.
+pub const INBOX_TAG: &str = "invid-inbox";
+
+/// A website page in the browser (`openSite`): only paths on the site.
+pub fn open_site(path: &str, cx: &App) {
+    if path.starts_with('/') && !path.starts_with("//") {
+        cx.open_url(&format!("{SITE}{path}"));
+    }
+}
+
+pub fn profile_path(id: u64) -> String {
+    format!("/profile/id/{id}")
+}
+
+// ---- Input, for the presence heartbeat ------------------------------------------
+
+/// When the person last moved the pointer or pressed a key, for presence.
+#[derive(Clone)]
+pub struct LastInput(pub Rc<Cell<Instant>>);
+impl Global for LastInput {}
+
+/// Note input; the root view calls this for every key and pointer event.
+pub fn input(cx: &mut App) {
+    match cx.try_global::<LastInput>() {
+        Some(last) => last.0.set(Instant::now()),
+        None => cx.set_global(LastInput(Rc::new(Cell::new(Instant::now())))),
+    }
+}
+
+fn idle(cx: &App) -> Duration {
+    cx.try_global::<LastInput>()
+        .map_or(Duration::ZERO, |l| l.0.get().elapsed())
+}
+
+/// Whether a heartbeat is due, and whether it says active (the 1.0 rules:
+/// at most once a minute, sooner when activity returns after ten seconds).
+pub fn heartbeat_due(idle: Duration, last: Option<(Duration, bool)>) -> Option<bool> {
+    if let Some((age, active)) = last
+        && age < Duration::from_secs(60)
+        && (active || idle >= Duration::from_secs(10))
+    {
+        return None;
+    }
+    Some(idle < Duration::from_secs(65))
+}
+
+// ---- The account -----------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AccountEvent {
+    SignedIn,
+    SignedOut,
+}
+
+/// The sign-in's answer for the log-in card.
+pub enum Attempt {
+    SignedIn,
+    TwoFactor(Challenge),
+    Failed(String),
+}
+
+fn login_error(error: AccountError) -> String {
+    match error {
+        AccountError::Refused => "Invalid credentials".into(),
+        AccountError::Expired => "Your session expired. Log in again.".into(),
+        AccountError::Storage => {
+            "The protected account could not be opened. Unlock your keyring and try again.".into()
+        }
+        AccountError::AlreadySignedIn => "Already signed in. Sign out to switch accounts.".into(),
+        AccountError::Invalid => "Invid returned an unexpected response.".into(),
+        AccountError::Cancelled => "Something went wrong. Try again.".into(),
+        _ => "Could not reach Invid. Check your connection and try again.".into(),
+    }
+}
+
+pub struct Account {
+    pub discovery: Arc<Discovery>,
+    pub profile: Arc<NativeProfile>,
+    pub user: Option<User>,
+    /// Still finding out whether someone is remembered.
+    pub restoring: bool,
+    /// Said on the log-in card, as "Your session expired. Log in again."
+    pub notice: Option<String>,
+    heartbeat: Option<Task<()>>,
+}
+
+impl EventEmitter<AccountEvent> for Account {}
+
+impl Account {
+    pub fn new(
+        discovery: Arc<Discovery>,
+        profile: Arc<NativeProfile>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let me = discovery.inbox().me();
+        cx.spawn(async move |this, cx| {
+            let user = me.await.ok().flatten();
+            let _ = this.update(cx, |account, cx| {
+                account.restoring = false;
+                if let Some(user) = user {
+                    account.signed_in(user, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        Self {
+            discovery,
+            profile,
+            user: None,
+            restoring: true,
+            notice: None,
+            heartbeat: None,
+        }
+    }
+
+    fn signed_in(&mut self, user: User, cx: &mut Context<Self>) {
+        let id = user.id;
+        self.user = Some(user);
+        self.notice = None;
+        let api = self.discovery.inbox();
+        let timer = cx.background_executor().clone();
+        self.heartbeat = Some(cx.spawn(async move |this, cx| {
+            let mut last: Option<(Instant, bool)> = None;
+            loop {
+                let idle = cx.update(|cx| idle(cx));
+                if let Some(active) = heartbeat_due(idle, last.map(|(at, a)| (at.elapsed(), a))) {
+                    last = Some((Instant::now(), active));
+                    if api.heartbeat(id, active).await == Err(Error::SignedOut) {
+                        let _ = this.update(cx, |account, cx| account.expired(cx));
+                        return;
+                    }
+                }
+                timer.timer(Duration::from_secs(5)).await;
+            }
+        }));
+        cx.emit(AccountEvent::SignedIn);
+        cx.notify();
+    }
+
+    /// The website ended the sign-in: back to the log-in card, saying why.
+    pub fn expired(&mut self, cx: &mut Context<Self>) {
+        if self.user.take().is_some() {
+            self.heartbeat = None;
+            self.notice = Some("Your session expired. Log in again.".into());
+            cx.emit(AccountEvent::SignedOut);
+            cx.notify();
+        }
+    }
+
+    pub fn sign_in(
+        &mut self,
+        name: String,
+        password: Zeroizing<String>,
+        remember: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Attempt> {
+        let job = self
+            .discovery
+            .account(AccountRequest::Login(name, password, remember));
+        self.attempt(job, cx)
+    }
+
+    pub fn verify(
+        &mut self,
+        challenge: Challenge,
+        code: Zeroizing<String>,
+        remember: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Attempt> {
+        let job = self
+            .discovery
+            .account(AccountRequest::Verify(challenge, code, remember));
+        self.attempt(job, cx)
+    }
+
+    fn attempt(
+        &mut self,
+        job: impl Future<Output = Result<Option<Login>, AccountError>> + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<Attempt> {
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            this.update(cx, |account, cx| match result {
+                Ok(Some(Login::SignedIn(user))) => {
+                    account.signed_in(user, cx);
+                    Attempt::SignedIn
+                }
+                Ok(Some(Login::TwoFactor(challenge))) => Attempt::TwoFactor(challenge),
+                Ok(None) => Attempt::Failed(login_error(AccountError::Invalid)),
+                Err(error) => Attempt::Failed(login_error(error)),
+            })
+            .unwrap_or(Attempt::Failed(login_error(AccountError::Cancelled)))
+        })
+    }
+
+    /// Sign out: the website hears the person has gone, then the account is
+    /// forgotten. Voice is left first by whoever listens for `SignedOut`.
+    pub fn sign_out(&mut self, cx: &mut Context<Self>) {
+        let job = self.discovery.account(AccountRequest::Logout);
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |account, cx| match result {
+                Ok(_) => {
+                    account.user = None;
+                    account.heartbeat = None;
+                    account.notice = None;
+                    cx.emit(AccountEvent::SignedOut);
+                    cx.notify();
+                }
+                Err(_) => crate::ui::toast::show(
+                    crate::ui::Toast::danger(
+                        "Couldn't sign out",
+                        "Something went wrong. Try again.",
+                    ),
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+}
+
+// ---- Pictures ----------------------------------------------------------------------
+
+enum Picture {
+    Loading(#[allow(dead_code)] Task<()>),
+    Ready(Arc<RenderImage>),
+    Failed,
+}
+
+/// Website avatars as images for the window, fetched once each.
+pub struct Pictures {
+    avatars: Option<Avatars>,
+    all: HashMap<String, Picture>,
+}
+
+impl Pictures {
+    pub fn new(avatars: Option<Avatars>) -> Self {
+        Self {
+            avatars,
+            all: HashMap::new(),
+        }
+    }
+
+    /// The picture for an avatar path, starting its fetch the first time;
+    /// None draws the default picture meanwhile.
+    pub fn get(&mut self, url: Option<&str>, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        let url = url?;
+        let avatars = self.avatars.as_ref()?;
+        if let Some(picture) = self.all.get(url) {
+            return match picture {
+                Picture::Ready(image) => Some(image.clone()),
+                _ => None,
+            };
+        }
+        if let Some(cached) = avatars.cached(url) {
+            let image = crate::video_frame(cached.width, cached.height, cached.bgra());
+            self.all.insert(
+                url.to_owned(),
+                image.clone().map_or(Picture::Failed, Picture::Ready),
+            );
+            return image;
+        }
+        let job = avatars.fetch(url);
+        let key = url.to_owned();
+        let task = cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |pictures, cx| {
+                let image = result
+                    .ok()
+                    .and_then(|a| crate::video_frame(a.width, a.height, a.bgra()));
+                pictures
+                    .all
+                    .insert(key, image.map_or(Picture::Failed, Picture::Ready));
+                cx.notify();
+            });
+        });
+        self.all.insert(url.to_owned(), Picture::Loading(task));
+        None
+    }
+}
+
+/// An avatar's picture for `Avatar::picture`, from the shared cache.
+pub fn picture(
+    pictures: &Entity<Pictures>,
+    url: Option<&str>,
+    cx: &mut App,
+) -> Option<Arc<RenderImage>> {
+    pictures.update(cx, |p, cx| p.get(url, cx))
+}
+
+// ---- The inbox ---------------------------------------------------------------------
+
+/// What fills the space beside the conversation list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum View {
+    Messages,
+    Friends,
+    /// New message to these people, or adding people to a group.
+    Compose {
+        to: Vec<Person>,
+        add_to: Option<AddTo>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddTo {
+    pub id: String,
+    pub name: String,
+    pub members: Vec<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MessengerEvent {
+    /// A conversation was opened (from the list, a notification or Compose).
+    Opened(String),
+    /// The list's search and filter were reset (the brand or Messages tool).
+    Home,
+}
+
+/// The website and the profile behind the inbox; absent in the preview.
+pub struct Backend {
+    pub inbox: Inbox,
+    pub profile: Arc<NativeProfile>,
+    player: invid_core::sounds::Player,
+}
+
+impl Backend {
+    pub fn new(inbox: Inbox, profile: Arc<NativeProfile>) -> Self {
+        let player = invid_core::sounds::Player::start(&profile);
+        Self {
+            inbox,
+            profile,
+            player,
+        }
+    }
+}
+
+pub struct Messenger {
+    pub backend: Option<Backend>,
+    pub pictures: Entity<Pictures>,
+    pub state: Entity<AppState>,
+    pub me: User,
+    pub rows: Option<Vec<Conversation>>,
+    pub has_more: bool,
+    pub list_error: Option<String>,
+    /// Unread conversations in the unfiltered list, for the filter menu.
+    pub unread_threads: usize,
+    pub filter: Filter,
+    /// The search applied to the list (the field's text after 250 ms).
+    pub query: String,
+    pages: u32,
+    list: Option<Task<()>>,
+    pub friends: Vec<Person>,
+    pub requests: Vec<Request>,
+    people: Option<Task<()>>,
+    pub summary: Summary,
+    summary_poll: Option<Task<()>>,
+    seen_unread: Option<u32>,
+    announced: String,
+    /// The conversation the last desktop notification was about.
+    pub notified: Option<String>,
+    pub view: View,
+    pub active: Option<String>,
+    /// Unread messages when the open conversation was opened.
+    pub unread_at_open: u32,
+    /// Unsent text per conversation; changing it redraws nothing.
+    pub drafts: HashMap<String, String>,
+    pub details_open: bool,
+    pub prefs: MessagePrefs,
+    /// The list has loaded once (1.0.0 shows "Loading messages" until then).
+    pub ready: bool,
+    /// The window is in front: open conversations are marked read.
+    pub reading: Arc<AtomicBool>,
+    window: Option<gpui::AnyWindowHandle>,
+}
+
+impl EventEmitter<MessengerEvent> for Messenger {}
+
+impl Messenger {
+    /// The inbox of `me`, polling the website from now on.
+    pub fn new(
+        backend: Backend,
+        avatars: Avatars,
+        me: User,
+        state: Entity<AppState>,
+        window: Option<gpui::AnyWindowHandle>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let prefs = backend.profile.message_prefs();
+        let details_open = backend.profile.details_open();
+        let mut this = Self::empty(Some(backend), Some(avatars), me, state, window, cx);
+        this.prefs = prefs;
+        this.details_open = details_open;
+        this.watch_list(cx);
+        this.watch_people(cx);
+        this.watch_summary(cx);
+        this
+    }
+
+    /// Fixture data for the preview: no website, no polling.
+    pub fn fixture(
+        me: User,
+        state: Entity<AppState>,
+        rows: Vec<Conversation>,
+        people: People,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::empty(None, None, me, state, None, cx);
+        this.unread_threads = logic::unread_threads(&rows);
+        this.rows = Some(rows);
+        this.friends = people.friends;
+        this.requests = people.requests;
+        this.ready = true;
+        this
+    }
+
+    fn empty(
+        backend: Option<Backend>,
+        avatars: Option<Avatars>,
+        me: User,
+        state: Entity<AppState>,
+        window: Option<gpui::AnyWindowHandle>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            backend,
+            pictures: cx.new(|_| Pictures::new(avatars)),
+            state,
+            me,
+            rows: None,
+            has_more: false,
+            list_error: None,
+            unread_threads: 0,
+            filter: Filter::All,
+            query: String::new(),
+            pages: 1,
+            list: None,
+            friends: Vec::new(),
+            requests: Vec::new(),
+            people: None,
+            summary: Summary::default(),
+            summary_poll: None,
+            seen_unread: None,
+            announced: String::new(),
+            notified: None,
+            view: View::Messages,
+            active: None,
+            unread_at_open: 0,
+            drafts: HashMap::new(),
+            details_open: true,
+            prefs: MessagePrefs::default(),
+            ready: false,
+            reading: Arc::new(AtomicBool::new(true)),
+            window,
+        }
+    }
+
+    pub fn inbox(&self) -> Option<&Inbox> {
+        self.backend.as_ref().map(|b| &b.inbox)
+    }
+
+    /// Show the newest pages of conversations for the filter and search,
+    /// asking at once and every 15 seconds.
+    fn watch_list(&mut self, cx: &mut Context<Self>) {
+        let Some(inbox) = self.inbox() else { return };
+        let pages = Arc::new(AtomicU32::new(self.pages));
+        let (filter, query) = (self.filter, self.query.clone());
+        let mut poll = inbox.watch_list(filter, query.clone(), pages);
+        self.list = Some(cx.spawn(async move |this, cx| {
+            while let Some(result) = poll.next().await {
+                let alive = this.update(cx, |m, cx| {
+                    if m.filter != filter || m.query != query {
+                        return;
+                    }
+                    match result {
+                        Ok(page) => {
+                            if filter == Filter::All && query.is_empty() {
+                                m.unread_threads = logic::unread_threads(&page.items);
+                            }
+                            let mut rows = page.items;
+                            // The open conversation reads as read at once.
+                            if let Some(active) = &m.active
+                                && m.view == View::Messages
+                                && let Some(row) = rows.iter_mut().find(|r| &r.id == active)
+                            {
+                                row.unread = 0;
+                                row.mention = false;
+                            }
+                            m.rows = Some(rows);
+                            m.has_more = page.has_more;
+                            m.list_error = None;
+                        }
+                        Err(Error::SignedOut) => m.signed_out(cx),
+                        Err(error) => m.list_error = Some(logic::error_text(error).into()),
+                    }
+                    if !m.ready {
+                        m.ready = true;
+                        let unread = m.summary.messages as usize;
+                        let notes = m.summary.notifications as usize;
+                        m.state.update(cx, |s, cx| {
+                            s.signed_in = true;
+                            s.messages_unread = unread;
+                            s.notifications_unread = notes;
+                            cx.notify();
+                        });
+                    }
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn watch_people(&mut self, cx: &mut Context<Self>) {
+        let Some(inbox) = self.inbox() else { return };
+        let mut poll = inbox.watch_people();
+        self.people = Some(cx.spawn(async move |this, cx| {
+            while let Some(result) = poll.next().await {
+                let alive = this.update(cx, |m, cx| {
+                    match result {
+                        Ok(people) => {
+                            m.friends = people.friends;
+                            m.requests = people.requests;
+                        }
+                        Err(Error::SignedOut) => m.signed_out(cx),
+                        Err(_) => {}
+                    }
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn watch_summary(&mut self, cx: &mut Context<Self>) {
+        let Some(inbox) = self.inbox() else { return };
+        let mut poll = inbox.watch_summary();
+        self.summary_poll = Some(cx.spawn(async move |this, cx| {
+            while let Some(result) = poll.next().await {
+                let alive = this.update(cx, |m, cx| match result {
+                    Ok(summary) => m.summary_arrived(summary, cx),
+                    Err(Error::SignedOut) => m.signed_out(cx),
+                    Err(_) => {}
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Ask for the summary again now (after something read or answered).
+    pub fn refresh_summary(&mut self, cx: &mut Context<Self>) {
+        self.watch_summary(cx);
+    }
+
+    fn summary_arrived(&mut self, summary: Summary, cx: &mut Context<Self>) {
+        if self.seen_unread.is_some_and(|seen| summary.messages > seen) {
+            self.announce(cx);
+        }
+        self.seen_unread = Some(summary.messages);
+        self.summary = summary;
+        if self.ready {
+            self.state.update(cx, |s, cx| {
+                s.messages_unread = summary.messages as usize;
+                s.notifications_unread = summary.notifications as usize;
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    /// The unread count went up: find the conversation and, unless it is
+    /// muted, play the sound and (behind other windows) notify and flash.
+    fn announce(&mut self, cx: &mut Context<Self>) {
+        let Some(inbox) = self.inbox() else { return };
+        let job = inbox.announce();
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |m, cx| {
+                let prefs = m.prefs;
+                let focused = m.reading.load(Ordering::Relaxed);
+                let latest = match result {
+                    Ok(latest) => latest,
+                    Err(_) => {
+                        // The count went up but the list did not load: still worth a sound.
+                        if prefs.plays_sound(focused) {
+                            m.play_sound();
+                        }
+                        return;
+                    }
+                };
+                let Some(latest) = latest.filter(|_| !prefs.muted) else {
+                    return;
+                };
+                if latest.key == m.announced {
+                    return;
+                }
+                m.announced = latest.key.clone();
+                if prefs.plays_sound(focused) {
+                    m.play_sound();
+                }
+                if focused {
+                    return;
+                }
+                if prefs.desktop {
+                    m.notified = Some(latest.conversation.clone());
+                    cx.show_system_notification(SystemNotification {
+                        tag: INBOX_TAG.into(),
+                        title: latest.title.into(),
+                        body: latest.body.into(),
+                        actions: Vec::new(),
+                    });
+                }
+                if prefs.flash
+                    && let Some(window) = m.window
+                {
+                    cx.defer(move |cx| {
+                        let _ = window.update(cx, |_, w, _| w.request_attention());
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn play_sound(&self) {
+        if let (Some(clip), Some(b)) = (
+            crate::assets::get(crate::assets::NOTIFICATION_SOUND),
+            &self.backend,
+        ) {
+            b.player
+                .play_clip(clip, 0.6, &b.profile.audio_prefs().output_id);
+        }
+    }
+
+    fn signed_out(&mut self, cx: &mut Context<Self>) {
+        self.list = None;
+        self.people = None;
+        self.summary_poll = None;
+        cx.emit(MessengerEvent::Home);
+    }
+
+    pub fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
+        if self.filter != filter {
+            self.filter = filter;
+            self.pages = 1;
+            self.rows = None;
+            self.watch_list(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn set_query(&mut self, query: String, cx: &mut Context<Self>) {
+        if self.query != query {
+            self.query = query;
+            self.pages = 1;
+            self.rows = None;
+            self.watch_list(cx);
+            cx.notify();
+        }
+    }
+
+    /// Ask again now (Try again, and after a change the list shows).
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.watch_list(cx);
+    }
+
+    pub fn show_more(&mut self, cx: &mut Context<Self>) {
+        self.pages = (self.pages + 1).min(invid_core::inbox::MAX_PAGES);
+        self.watch_list(cx);
+    }
+
+    /// Something the list shows changed: ask for it and the summary again.
+    pub fn changed(&mut self, cx: &mut Context<Self>) {
+        self.watch_list(cx);
+        self.watch_summary(cx);
+    }
+
+    pub fn reload_people(&mut self, cx: &mut Context<Self>) {
+        self.watch_people(cx);
+        self.watch_summary(cx);
+    }
+
+    pub fn go_home(&mut self, cx: &mut Context<Self>) {
+        self.view = View::Messages;
+        let reset = self.filter != Filter::All || !self.query.is_empty();
+        self.filter = Filter::All;
+        self.query.clear();
+        if reset {
+            self.pages = 1;
+            self.rows = None;
+            self.watch_list(cx);
+        }
+        cx.emit(MessengerEvent::Home);
+        cx.notify();
+    }
+
+    pub fn show(&mut self, view: View, cx: &mut Context<Self>) {
+        self.view = view;
+        cx.notify();
+    }
+
+    pub fn open(&mut self, id: String, cx: &mut Context<Self>) {
+        self.unread_at_open = self
+            .rows
+            .iter()
+            .flatten()
+            .find(|r| r.id == id)
+            .map_or(0, |r| r.unread);
+        if let Some(row) = self.rows.iter_mut().flatten().find(|r| r.id == id) {
+            row.unread = 0;
+            row.mention = false;
+        }
+        self.active = Some(id.clone());
+        self.view = View::Messages;
+        cx.emit(MessengerEvent::Opened(id));
+        cx.notify();
+    }
+
+    /// Compose finished: the list goes back to everything and opens it.
+    pub fn started(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.filter != Filter::All || !self.query.is_empty() {
+            self.filter = Filter::All;
+            self.query.clear();
+            cx.emit(MessengerEvent::Home);
+        }
+        self.pages = 1;
+        self.open(id, cx);
+        self.changed(cx);
+    }
+
+    /// A friend's direct conversation, or a new message to the people.
+    pub fn message(&mut self, people: Vec<Person>, cx: &mut Context<Self>) {
+        let direct = (people.len() == 1)
+            .then(|| {
+                self.rows.iter().flatten().find(|r| {
+                    !logic::is_group(r) && r.primary.as_ref().is_some_and(|p| p.id == people[0].id)
+                })
+            })
+            .flatten()
+            .map(|r| r.id.clone());
+        match direct {
+            Some(id) => self.open(id, cx),
+            None => self.show(
+                View::Compose {
+                    to: people,
+                    add_to: None,
+                },
+                cx,
+            ),
+        }
+    }
+
+    /// Whether there is a direct conversation with this person already.
+    pub fn has_direct(&self, person: u64) -> bool {
+        self.rows
+            .iter()
+            .flatten()
+            .any(|r| !logic::is_group(r) && r.primary.as_ref().is_some_and(|p| p.id == person))
+    }
+
+    pub fn row(&self, id: &str) -> Option<&Conversation> {
+        self.rows.iter().flatten().find(|r| r.id == id)
+    }
+
+    pub fn patch_row(
+        &mut self,
+        id: &str,
+        change: impl FnOnce(&mut Conversation),
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(row) = self.rows.iter_mut().flatten().find(|r| r.id == id) {
+            change(row);
+            cx.notify();
+        }
+    }
+
+    /// Pin, mute or archive from the list, then refresh; a toast says so.
+    pub fn change_row(&mut self, id: String, what: Change, cx: &mut Context<Self>) {
+        let Some(inbox) = self.inbox() else { return };
+        let job = inbox.change(id.clone(), what);
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |m, cx| match result {
+                Ok(()) => {
+                    m.patch_row(
+                        &id,
+                        |r| match what {
+                            Change::Pin(on) => r.pinned = on,
+                            Change::Mute(on) => r.muted = on,
+                            Change::Archive(on) => r.archived = on,
+                        },
+                        cx,
+                    );
+                    m.changed(cx);
+                    match what {
+                        Change::Archive(true) => crate::ui::toast::show(
+                            crate::ui::Toast::info(
+                                "Conversation archived",
+                                "It comes back when someone replies.",
+                            ),
+                            cx,
+                        ),
+                        Change::Archive(false) => {
+                            crate::ui::toast::show(crate::ui::Toast::info("Moved to inbox", ""), cx)
+                        }
+                        _ => {}
+                    }
+                }
+                Err(e) => fail("Couldn't update the conversation", e, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn mark_read(&mut self, id: String, up_to: Option<u64>, cx: &mut Context<Self>) {
+        let Some(inbox) = self.inbox() else { return };
+        let job = inbox.mark_read(id.clone(), up_to);
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |m, cx| match result {
+                Ok(()) => {
+                    m.patch_row(
+                        &id,
+                        |r| {
+                            r.unread = 0;
+                            r.mention = false;
+                        },
+                        cx,
+                    );
+                    m.changed(cx);
+                }
+                Err(e) => fail("Couldn't mark it as read", e, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Leave a group; the open conversation closes if it was this one.
+    pub fn leave(&mut self, id: String, cx: &mut Context<Self>) -> Task<Result<(), Error>> {
+        let Some(inbox) = self.inbox() else {
+            return Task::ready(Err(Error::Cancelled));
+        };
+        let job = inbox.leave(id.clone());
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |m, cx| {
+                if result.is_ok() {
+                    if m.active.as_deref() == Some(id.as_str()) {
+                        m.active = None;
+                    }
+                    m.changed(cx);
+                    cx.notify();
+                }
+            });
+            result
+        })
+    }
+
+    /// The conversation is gone for this person (left, removed, deleted).
+    pub fn gone(&mut self, cx: &mut Context<Self>) {
+        self.active = None;
+        self.changed(cx);
+        cx.notify();
+    }
+
+    pub fn set_details(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.details_open = open;
+        if let Some(b) = &self.backend {
+            let _ = b.profile.save_details_open(open);
+        }
+        cx.notify();
+    }
+
+    pub fn set_prefs(&mut self, prefs: MessagePrefs, cx: &mut Context<Self>) {
+        if self
+            .backend
+            .as_ref()
+            .is_some_and(|b| b.profile.save_message_prefs(prefs).is_err())
+        {
+            crate::ui::toast::show(
+                crate::ui::Toast::danger(
+                    "Couldn't save the setting",
+                    "Unlock your keyring and try again.",
+                ),
+                cx,
+            );
+            return;
+        }
+        self.prefs = prefs;
+        if let Some(hook) = cx.try_global::<PrefsHook>().map(|h| h.0.clone()) {
+            hook(prefs, cx);
+        }
+        cx.notify();
+    }
+
+    /// The tray menu changed the mute: show it without saving again.
+    pub fn prefs_changed(&mut self, prefs: MessagePrefs, cx: &mut Context<Self>) {
+        self.prefs = prefs;
+        cx.notify();
+    }
+
+    /// Mark the window in front or behind: open conversations are read only in front.
+    pub fn set_reading(&self, reading: bool) {
+        self.reading.store(reading, Ordering::Relaxed);
+    }
+}
+
+/// Told when message settings change here, so the tray menu can follow.
+#[derive(Clone)]
+pub struct PrefsHook(pub Rc<dyn Fn(MessagePrefs, &mut App)>);
+impl Global for PrefsHook {}
+
+/// A request failed: a toast with 1.0.0's wording.
+pub fn fail(title: &str, error: Error, cx: &mut App) {
+    crate::ui::toast::show(
+        crate::ui::Toast::danger(title.to_owned(), logic::error_text(error)),
+        cx,
+    );
+}
+
+/// The open Messenger in this app, for the notification response.
+#[derive(Clone)]
+pub struct Current(pub WeakEntity<Messenger>);
+impl Global for Current {}
+
+/// A desktop notification was chosen: bring the window forward and open
+/// the conversation it was about.
+pub fn notification_chosen(window: &mut Window, cx: &mut App) {
+    window.activate_window();
+    let Some(messenger) = cx.try_global::<Current>().and_then(|c| c.0.upgrade()) else {
+        return;
+    };
+    messenger.update(cx, |m, cx| {
+        m.state
+            .update(cx, |s, cx| s.set_mode(crate::state::Mode::Messages, cx));
+        if let Some(id) = m.notified.take() {
+            m.open(id, cx);
+        }
+    });
+    cx.dismiss_system_notification(INBOX_TAG).detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heartbeats_are_paced_and_say_when_active() {
+        let s = Duration::from_secs;
+        assert_eq!(heartbeat_due(s(0), None), Some(true));
+        assert_eq!(heartbeat_due(s(70), None), Some(false));
+        assert_eq!(heartbeat_due(s(0), Some((s(30), true))), None);
+        assert_eq!(heartbeat_due(s(20), Some((s(30), false))), None);
+        assert_eq!(heartbeat_due(s(5), Some((s(30), false))), Some(true));
+        assert_eq!(heartbeat_due(s(0), Some((s(61), true))), Some(true));
+    }
+
+    #[test]
+    fn site_paths_stay_on_the_site() {
+        assert_eq!(profile_path(42), "/profile/id/42");
+        assert_eq!(login_error(AccountError::Refused), "Invalid credentials");
+    }
+}
