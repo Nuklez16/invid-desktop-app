@@ -277,17 +277,22 @@ impl Pictures {
         }
     }
 
+    /// A picture as if fetched (the preview's fixtures).
+    pub fn insert(&mut self, url: &str, image: Arc<RenderImage>) {
+        self.all.insert(url.to_owned(), Picture::Ready(image));
+    }
+
     /// The picture for an avatar path, starting its fetch the first time;
     /// None draws the default picture meanwhile.
     pub fn get(&mut self, url: Option<&str>, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         let url = url?;
-        let avatars = self.avatars.as_ref()?;
         if let Some(picture) = self.all.get(url) {
             return match picture {
                 Picture::Ready(image) => Some(image.clone()),
                 _ => None,
             };
         }
+        let avatars = self.avatars.as_ref()?;
         if let Some(cached) = avatars.cached(url) {
             let image = crate::video_frame(cached.width, cached.height, cached.bgra());
             self.all.insert(
