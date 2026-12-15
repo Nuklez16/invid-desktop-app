@@ -1,0 +1,92 @@
+# Native core API for the 1.0.0 interface
+
+This page lists where the native interface finds each 1.0.0 feature in
+`invid-core`. Voice-server features go through a session `Feed`: send
+`voice::Command`s with `Feed::voice` and read `session::View`.
+`Command::Community(community::Request::…)` answers in
+`View::community.result`, a `(seq, Outcome)` pair whose `seq` grows with
+each answer.
+
+## Account and messages (Invid.au)
+
+| 1.0.0 feature | Core |
+| --- | --- |
+| Avatars (own, people, senders) | `Discovery::avatars()` → `Avatars::cached` / `fetch(url)`; `inbox::my_avatar`, `Message::sender_avatar` |
+| Unread summary, bell | `Inbox::watch_summary()` → `Summary { messages, notifications }` |
+| Notifications panel | `Inbox::notifications`, `open_notification(id)`, `read_all_notifications` |
+| Add people, leave a group | `Inbox::add_participants(id, names)`, `Inbox::leave(id)` |
+| New-message notification text | `Inbox::announce()` → `Announcement` |
+| Pending attachments | `Message::pending_attachments` |
+| Presence offline on sign-out/quit | done inside `account` sign-out (waits at most 3 s) |
+| Message preferences | `NativeProfile::message_prefs` / `save_message_prefs` (`settings::MessagePrefs`) |
+| Details panel open | `NativeProfile::details_open` / `save_details_open` |
+| Time formats (`time.ts`) | `local_time::{short_time, day_label, clock_time, message_time, relative_time, relative_time_inline, same_day}` |
+| Drafts | 1.0.0 kept them in memory only; the window keeps them |
+
+## Voice servers: people and administration
+
+| 1.0.0 feature | Core |
+| --- | --- |
+| Online members, avatar, away message, time-out | `View::members` (`Member::avatar`, `away_message`, `timeout_until`) |
+| Everyone incl. offline, last seen | `Request::ListMembers` → `Community::known` (kept current by member events) |
+| Roles (colour, hoist, position, mentionable, permissions) | `Community::roles`, `role(id)`, `name_colour`, `hoisted`, `author_colour` |
+| Role create/update/delete/reorder | `Request::CreateRole`, `UpdateRole`, `DeleteRole`, `ReorderRoles` |
+| Member roles, Admin | `Request::MemberRoles`, `MemberAdmin` |
+| Bans, unban | `Request::ListBans` → `Community::bans`; `Request::Unban` |
+| Privilege key | `Request::RedeemKey` |
+| Leave server (deletes local keys) | `Request::Leave` → session ends with `Error::Left` |
+| Away message | `Request::AwayMessage` (saved) + `Command::Away` |
+| Keys changed | `Community::keys_changed` |
+| Voice on another device, take it back | `Community::elsewhere`; `Command::Join(channel)` |
+| Typing | `Request::Typing(channel)`; `Community::typing_in(channel)` |
+| Custom emoji, category pictures | `Community::emojis`, `category_images`; `Command::picture(ServerPicture)` |
+| Client info | `Request::Info(user)` → `Community::info` (`MemberInfo::stats`) |
+
+## Connection
+
+| 1.0.0 feature | Core |
+| --- | --- |
+| Server name, colour, features | `Community::server` (`ServerInfo::has`) |
+| Next retry, "Try now" | `Remote::next_retry()`, `Remote::retry_now()` |
+| Voice offline | `Community::service` |
+| Ban reason, restart message, device limit | `Update::Ended(Error::Banned(reason) / Closing(msg) / TooManyDevices(msg))` |
+| Connect on startup, resume | `NativeProfile::startup_target`, `set_connect_on_startup`, `save_resume`; `Discovery::connect_to(index, password, channel)` |
+| Quality, ping, loss | `Community::quality` |
+| Own media stats, developer stats | `Community::stats`; `Request::DeveloperStats(true)` → `Community::developer` |
+
+## Text
+
+| 1.0.0 feature | Core |
+| --- | --- |
+| Who reacted | `Message::reactors` (aligned with `reactions`) |
+| Author avatar, role colour | `Message::author_avatar`; `Community::author_colour(id, &members)` |
+| Inline images, audio, video | `Message::attachments`; `Command::media(channel, id, index)` → `text::Media` (bytes, decoded `picture`) |
+| Search | `Command::Search(text)`, `StopSearch`, `ClearSearch` → `TextView::search` (`search::Status`, `Hit`) |
+| Notification with sender and text | `TextView::alert`; `View::notification(&alert)` → (title, body) |
+
+## Security
+
+| 1.0.0 feature | Core |
+| --- | --- |
+| Own code, own devices | `Request::SecurityCode(me)` → `Community::security.own_code`, `own_devices` |
+| Someone's code and trust | `Request::SecurityCode(user)` → `security.code` (`KeyTrust`) |
+| Confirm a code | `Request::ConfirmCode(user, code)` |
+| Remove a device | `Request::RemoveDevice(id)` |
+| Reset keys for a server | disconnect; `NativeProfile::reset_keys(index, user)`; connect; then `RemoveDevice(old)` |
+
+## Saved settings (sealed, starting from 1.0.0's)
+
+| 1.0.0 feature | Core |
+| --- | --- |
+| Notification levels, mutes, suppression | `NativeProfile::server_notify(id)`; apply and save with `Command::Notify(ServerNotify)` |
+| Folded categories | `NativeProfile::collapsed` / `save_collapsed` |
+| Hotkeys (13 actions, stored only) | `NativeProfile::voice_settings()` (`VoiceSettings::hotkeys`, `HotkeyAction::ALL`) / `save_voice_settings` |
+| Share choices, panels | `VoiceSettings::{share_height, share_fps, share_audio, show_log, show_users, group_by_role}` |
+| Remember mute and deafen | `VoiceSettings::remember_mute` (sessions start muted from it) |
+
+## Screen share
+
+| 1.0.0 feature | Core |
+| --- | --- |
+| Source thumbnails | `ShareView::sources` → `Sources::thumbnails` (Windows); `share::thumbnail(jpeg)` |
+| Watching several shares | `Command::Watch` for the main one; `Command::Tile { user, area }` for more (`ShareView::tiles`) |
