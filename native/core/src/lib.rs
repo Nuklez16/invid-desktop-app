@@ -16,6 +16,7 @@ pub mod reconnect;
 pub mod session;
 pub mod share;
 pub mod sidebar;
+pub mod sounds;
 pub mod text;
 mod video_codec;
 pub mod voice;

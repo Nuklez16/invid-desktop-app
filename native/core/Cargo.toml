@@ -21,6 +21,8 @@ dirs = "6"
 tempfile = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+symphonia = { version = "=0.6.1", default-features = false, features = ["wav", "pcm", "mp3", "ogg", "vorbis", "flac", "aac", "isomp4", "mkv", "id3v2"] }
+opus = "=0.4.0"
 libcrux-ml-kem = "0.0.13"
 x25519-dalek = "3"
 
