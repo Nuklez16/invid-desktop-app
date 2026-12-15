@@ -212,6 +212,102 @@ impl ServerList {
             .when(!c.picking, |p| {
                 p.child("Shift+Enter new line · Enter sends · Esc cancels")
                     .child(self.input_box(c.draft.display(), cx))
+                    .child(self.picker(cx))
+            })
+    }
+}
+
+const EMOJI: [&str; 16] = [
+    "👍", "🔥", "💀", "😂", "🙌", "🎯", "🧠", "😤", "😅", "🥶", "👀", "🫡", "💪", "🏆", "⚡", "🎮",
+];
+
+fn insert_name(editor: &mut Prompt, name: &str) {
+    if let Some((range, query)) = editor.mention()
+        && name.to_lowercase().starts_with(&query)
+    {
+        editor.edit(Some(range), &format!("@{name} "), false, None);
+    }
+}
+
+impl ServerList {
+    pub(super) fn picker(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let editor = self.inbox.editor();
+        let query = editor.and_then(Prompt::mention).map(|(_, q)| q);
+        let names = if let Some(c) = &self.inbox.compose {
+            c.recipients.clone()
+        } else {
+            self.inbox
+                .thread
+                .as_ref()
+                .and_then(|o| o.thread.as_ref())
+                .map(|t| {
+                    t.participants
+                        .iter()
+                        .filter(|p| !p.is_me && Some(p.id) != self.inbox.me)
+                        .map(|p| p.username.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .text_sm()
+            .when(editor.is_some(), |d| {
+                d.child(
+                    div()
+                        .id("insert-emoji")
+                        .cursor_pointer()
+                        .child(if self.inbox.emoji {
+                            "Hide emoji"
+                        } else {
+                            "Emoji"
+                        })
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.inbox.emoji = !v.inbox.emoji;
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(self.inbox.emoji && editor.is_some(), |d| {
+                d.children(EMOJI.into_iter().enumerate().map(|(i, s)| {
+                    div()
+                        .id(("emoji", i))
+                        .cursor_pointer()
+                        .child(s)
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if let Some(p) = v.inbox.editor_mut()
+                                && !p.composing()
+                            {
+                                p.edit(None, s, false, None);
+                                v.inbox.emoji = false;
+                                cx.notify();
+                            }
+                        }))
+                }))
+            })
+            .when_some(query, |d, q| {
+                d.children(
+                    names
+                        .into_iter()
+                        .filter(|name| name.to_lowercase().starts_with(&q))
+                        .take(8)
+                        .enumerate()
+                        .map(|(i, name)| {
+                            div()
+                                .id(("inbox-mention", i))
+                                .cursor_pointer()
+                                .text_color(rgb(0x9bbafa))
+                                .child(format!("@{name}"))
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    if let Some(p) = v.inbox.editor_mut() {
+                                        insert_name(p, &name);
+                                        cx.notify();
+                                    }
+                                }))
+                        }),
+                )
             })
     }
 }
@@ -219,6 +315,18 @@ impl ServerList {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mention_replaces_only_the_current_prefix_after_unicode() {
+        let mut p = Prompt::new(Step::Inbox);
+        p.edit(None, "hello 🙂\n@Mi", false, None);
+        insert_name(&mut p, "Sam");
+        assert_eq!(p.display(), "hello 🙂\n@Mi");
+        insert_name(&mut p, "Mira");
+        assert_eq!(p.display(), "hello 🙂\n@Mira ");
+        p.edit(None, "test@example", false, None);
+        insert_name(&mut p, "example");
+        assert!(p.display().ends_with("test@example"));
+    }
     #[test]
     fn recipients_are_unique_and_bounded_and_preserve_the_message() {
         let mut c = Compose::new(None);

@@ -60,6 +60,7 @@ pub struct Open {
 pub struct State {
     pub open: bool,
     gone: bool,
+    emoji: bool,
     sending: Option<Arc<()>>,
     core: Option<Inbox>,
     me: Option<u64>,
@@ -88,6 +89,7 @@ impl Default for State {
         Self {
             open: false,
             gone: false,
+            emoji: false,
             sending: None,
             core: None,
             me: None,
@@ -141,6 +143,7 @@ impl State {
     fn close(&mut self) {
         self.open = false;
         self.gone = false;
+        self.emoji = false;
         self.sending = None;
         self.people_poll = None;
         self.thread = None;
@@ -1502,7 +1505,7 @@ impl ServerList {
             .when(!blocked, |p| {
                 p.when(can_choose,|p|p.child(div().id("inbox-reply").cursor_pointer().child("Reply · Alt+R").on_click(cx.listener(|v,_,_,cx|{v.reply_chosen();cx.notify();}))))
                 .child(div().text_sm().child(label))
-                    .child(self.input_box(draft, cx))
+                    .child(self.input_box(draft, cx)).child(self.picker(cx))
             })
             .child(div().text_sm().text_color(rgb(0xc3c3cb)).child(format!(
                 "Up/Down choose · Alt+E edit · Del delete · {reactions} · Alt+P pin · Alt+M mute · Alt+A archive"

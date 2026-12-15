@@ -157,3 +157,5 @@ A 403 or 404 while opening or paging through an Invid.au conversation closes tha
 In the inbox, choose a message and click Reply or press Alt+R. Escape cancels the reply. Shift+Enter inserts a line break. Sending, composing and editing retain the draft until success. Group threads list participants and direct conversations blocked by you offer Unblock. These controls need a signed-in display check.
 
 New message (Alt+N in the inbox) lists friends. Enter searches Invid.au for the typed username. Click a result to add it, Tab to switch between recipients and the draft, and click a recipient to remove them. Up to 20 names are allowed. Unit tests cover duplicate names, the recipient limit and retaining the draft.
+
+Type @ and part of a name to pick a recipient or participant. Emoji opens the same 16 choices as the old inbox. A GPUI editor test checks the replacement range after an emoji and line break, and leaves email addresses unchanged.

@@ -83,7 +83,8 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 - [~] Invid.au messaging: inbox, threads, send/edit/delete/react, pin/mute/archive, friends and requests, block, compose from friends; polling with backoff.
 - [~] Inbox replies, group participants, unblock and multiline composition.
 - [~] New message recipient picker, including username search and group composition.
-- [ ] Messaging extras: mention and emoji pickers, spelling, photos and GIFs (upload, fetch, gallery), drag and drop, downloads.
+- [~] Inbox mention suggestions and emoji picker in new and existing conversations.
+- [ ] Messaging extras: spelling, photos and GIFs (upload, fetch, gallery), drag and drop, downloads.
 - [x] Closed or inaccessible conversation ends polling and shows a dedicated error (fixture tested).
 - [ ] Notifications, unread badges, sounds, taskbar.
 
