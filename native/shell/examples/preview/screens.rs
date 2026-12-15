@@ -253,3 +253,94 @@ pub fn toast(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Bui
 }
 
 use gpui::IntoElement as _;
+
+/// The start-up card in one state.
+struct Boot(fn(&mut App) -> gpui::AnyElement);
+
+impl gpui::Render for Boot {
+    fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        (self.0)(cx)
+    }
+}
+
+fn boot(state: &Entity<AppState>, card: fn(&mut App) -> gpui::AnyElement, cx: &mut App) -> Built {
+    state.update(cx, |s, _| {
+        s.signed_in = false;
+        s.messages_unread = 0;
+        s.notifications_unread = 0;
+    });
+    Built::view(cx.new(|_| Boot(card)).into())
+}
+
+use invid_shell::{
+    screens::boot::{self as card, Indicator},
+    ui::Button,
+};
+
+pub fn update_download(state: &Entity<AppState>, _: &mut Window, cx: &mut App) -> Built {
+    boot(
+        state,
+        |_| {
+            card::card(
+                "Downloading update",
+                "2.0 of 4.0 MB",
+                Indicator::Progress(0.5),
+                Vec::new(),
+            )
+            .into_any_element()
+        },
+        cx,
+    )
+}
+
+pub fn update_install(state: &Entity<AppState>, _: &mut Window, cx: &mut App) -> Built {
+    boot(
+        state,
+        |_| {
+            card::card(
+                "Installing update",
+                "v1.0.0 → v1.0.1",
+                Indicator::Spinner,
+                Vec::new(),
+            )
+            .into_any_element()
+        },
+        cx,
+    )
+}
+
+pub fn boot_checking(state: &Entity<AppState>, _: &mut Window, cx: &mut App) -> Built {
+    boot(
+        state,
+        |_| {
+            card::card("Checking for updates", "", Indicator::Spinner, Vec::new())
+                .into_any_element()
+        },
+        cx,
+    )
+}
+
+pub fn update_error(state: &Entity<AppState>, _: &mut Window, cx: &mut App) -> Built {
+    boot(
+        state,
+        |_| {
+            card::card(
+                "Couldn't check for updates",
+                "Check your connection and try again.",
+                Indicator::Failed("wifi_off"),
+                vec![
+                    Button::new("retry", "Try again")
+                        .primary()
+                        .block()
+                        .icon("refresh")
+                        .into_any_element(),
+                    Button::new("skip", "Continue without updating")
+                        .block()
+                        .into_any_element(),
+                ],
+            )
+            .into_any_element()
+        },
+        cx,
+    )
+}

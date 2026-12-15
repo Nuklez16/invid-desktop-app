@@ -197,7 +197,11 @@ impl Render for Notifications {
                     .child(
                         div()
                             .flex()
-                            .flex_1()
+                            .flex_none()
+                            // The panel is laid out at its content's size, so
+                            // the text gets its width here to wrap: 380 less
+                            // the list and row padding, the icon and the gaps.
+                            .w(px(if item.unread { 284. } else { 304. }))
                             .flex_col()
                             .gap(px(2.))
                             .min_w_0()

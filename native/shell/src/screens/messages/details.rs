@@ -93,6 +93,7 @@ pub fn panel(
                         .child(
                             div()
                                 .text_size(px(14. * 0.83))
+                                .line_height(px(18.))
                                 .text_color(theme::TEXT_2)
                                 .child(if you {
                                     "You"

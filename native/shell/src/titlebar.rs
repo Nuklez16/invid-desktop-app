@@ -279,7 +279,16 @@ fn window_controls(cx: &mut Context<TitleBar>) -> impl IntoElement + use<> {
                 true,
             )
             .when(linux, |d| {
-                d.on_click(cx.listener(|_, _, window, cx| {
+                d.on_click(cx.listener(|bar, _, window, cx| {
+                    let refused = bar
+                        .state
+                        .read(cx)
+                        .may_close
+                        .as_ref()
+                        .is_some_and(|may| !may.get());
+                    if refused {
+                        return;
+                    }
                     if close_to_tray(cx) {
                         window.minimize_window();
                     } else {

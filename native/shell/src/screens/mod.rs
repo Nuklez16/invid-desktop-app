@@ -2,6 +2,7 @@
 //! separate trees so they can be built at the same time without touching
 //! the same files. Until a screen is written here, the legacy panel in the
 //! binary stands in for it inside the new frame (see `root.rs`).
+pub mod boot;
 pub mod messages;
 pub mod settings;
 pub mod voice;

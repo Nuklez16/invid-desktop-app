@@ -86,6 +86,22 @@ const STATES: &[(&str, &str, Build)] = &[
         screens::emoji_picker,
     ),
     ("toast", "extra-toast.png", screens::toast),
+    ("update-error", "07-update-error.png", screens::update_error),
+    (
+        "update-download",
+        "08-update-download.png",
+        screens::update_download,
+    ),
+    (
+        "update-install",
+        "09-update-install.png",
+        screens::update_install,
+    ),
+    (
+        "boot-checking",
+        "extra-boot-checking.png",
+        screens::boot_checking,
+    ),
     ("gallery", "Every component in its states", |_, w, cx| {
         Built::view(gallery::build(w, cx))
     }),

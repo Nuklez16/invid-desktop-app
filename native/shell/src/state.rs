@@ -40,6 +40,9 @@ pub struct AppState {
     /// Draws the window buttons even where the system frames the window
     /// (the preview, captured under X11 without a compositor).
     pub force_window_controls: bool,
+    /// Whether the close button may close the window now (the update
+    /// window refuses while it installs); None always may.
+    pub may_close: Option<Rc<Cell<bool>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
