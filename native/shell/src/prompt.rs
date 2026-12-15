@@ -19,6 +19,8 @@ pub enum Step {
         changed: bool,
     },
     Remove(usize),
+    /// A message for the open text channel: shown as typed.
+    Message,
 }
 
 pub struct Prompt {
@@ -62,6 +64,7 @@ impl Prompt {
             Step::Trust { changed: true, .. } => "This server’s identity changed".into(),
             Step::Trust { .. } => "Check this server’s identity".into(),
             Step::Remove(_) => "Remove this saved server?".into(),
+            Step::Message => "Message".into(),
         }
     }
     /// A question answered with Enter or Escape: nothing is typed.
@@ -71,8 +74,12 @@ impl Prompt {
             Step::Logout | Step::Trust { .. } | Step::Remove(_)
         )
     }
+    /// Typed text that is no secret, shown and given to the compositor as is.
+    fn plain(&self) -> bool {
+        matches!(self.step, Step::Username | Step::Message)
+    }
     pub fn display(&self) -> String {
-        if matches!(self.step, Step::Username) {
+        if self.plain() {
             self.value.to_string()
         } else {
             "•".repeat(self.value.chars().count())
@@ -140,6 +147,21 @@ impl Prompt {
     }
 }
 
+impl ServerList {
+    /// The prompt when one is open, else the open text channel's message box.
+    fn editor(&self) -> Option<&Prompt> {
+        self.prompt
+            .as_ref()
+            .or(self.text.as_ref().map(|t| &t.draft))
+    }
+    fn editor_mut(&mut self) -> Option<&mut Prompt> {
+        match &mut self.prompt {
+            Some(p) => Some(p),
+            None => self.text.as_mut().map(|t| &mut t.draft),
+        }
+    }
+}
+
 impl EntityInputHandler for ServerList {
     fn text_for_range(
         &mut self,
@@ -148,12 +170,12 @@ impl EntityInputHandler for ServerList {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let p = self.prompt.as_ref()?;
+        let p = self.editor()?;
         if !p.valid(&r) {
             return None;
         }
         *actual = Some(r.clone());
-        if matches!(p.step, Step::Username) {
+        if p.plain() {
             Some(p.value[byte(&p.value, r.start)?..byte(&p.value, r.end)?].to_owned())
         } else {
             Some("•".repeat(r.len()))
@@ -166,29 +188,31 @@ impl EntityInputHandler for ServerList {
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
         Some(UTF16Selection {
-            range: self.prompt.as_ref()?.selected.clone(),
+            range: self.editor()?.selected.clone(),
             reversed: false,
         })
     }
     fn set_selected_text_range(&mut self, r: Range<usize>, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(p) = &mut self.prompt
+        let focus = self.focus.clone();
+        if let Some(p) = self.editor_mut()
             && p.valid(&r)
         {
             p.selected = r;
-            w.notify_text_selection_changed(&self.focus);
+            w.notify_text_selection_changed(&focus);
             cx.notify();
         }
     }
     fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
-        Some(self.prompt.as_ref()?.len())
+        Some(self.editor()?.len())
     }
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        self.prompt.as_ref()?.marked.clone()
+        self.editor()?.marked.clone()
     }
     fn unmark_text(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(p) = &mut self.prompt {
+        let focus = self.focus.clone();
+        if let Some(p) = self.editor_mut() {
             p.marked = None;
-            w.notify_text_input_changed(&self.focus);
+            w.notify_text_input_changed(&focus);
             cx.notify();
         }
     }
@@ -199,9 +223,10 @@ impl EntityInputHandler for ServerList {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(p) = &mut self.prompt {
+        let focus = self.focus.clone();
+        if let Some(p) = self.editor_mut() {
             p.edit(r, text, false, None);
-            w.notify_text_input_changed(&self.focus);
+            w.notify_text_input_changed(&focus);
             cx.notify();
         }
     }
@@ -213,9 +238,10 @@ impl EntityInputHandler for ServerList {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(p) = &mut self.prompt {
+        let focus = self.focus.clone();
+        if let Some(p) = self.editor_mut() {
             p.edit(r, text, true, selection);
-            w.notify_text_input_changed(&self.focus);
+            w.notify_text_input_changed(&focus);
             cx.notify();
         }
     }
@@ -234,7 +260,7 @@ impl EntityInputHandler for ServerList {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
-        Some(self.prompt.as_ref()?.len())
+        Some(self.editor()?.len())
     }
 }
 

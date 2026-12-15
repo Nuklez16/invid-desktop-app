@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 mod prompt;
 mod settings;
+mod text;
 use gpui::{App, Context, Window, WindowOptions, div, prelude::*, rgb, uniform_list};
 use invid_core::{
     discovery::{Discovery, Failure},
@@ -40,13 +41,17 @@ struct ServerList {
     /// The open settings panel, which replaces the main list.
     settings: Option<settings::Settings>,
     profile: std::sync::Arc<NativeProfile>,
+    /// The open text channel and what the core shows of it.
+    text: Option<text::Panel>,
+    text_view: invid_core::text::TextView,
 }
 
 enum Line {
     Heading(String),
     /// A voice channel: its ID, label and whether a click may join it.
     Voice(String, String, bool),
-    Text(String),
+    /// A text channel: its ID, name and label.
+    Text(String, String, String),
     Person(String),
 }
 
@@ -81,10 +86,11 @@ fn lines(channels: &[Row], members: &[Member], voice: &Voice) -> Vec<Line> {
     for row in channels {
         match row {
             Row::Category(name) => lines.push(Line::Heading(name.clone())),
-            Row::Text { name, can_send, .. } => lines.push(Line::Text(format!(
-                "# {name}{}",
-                if *can_send { "" } else { " · read only" }
-            ))),
+            Row::Text { id, name, can_send } => lines.push(Line::Text(
+                id.clone(),
+                name.clone(),
+                format!("# {name}{}", if *can_send { "" } else { " · read only" }),
+            )),
             Row::Voice {
                 id,
                 name,
@@ -206,6 +212,9 @@ impl ServerList {
             cx.notify();
             return;
         }
+        if self.connected && self.text_key(event, cx) {
+            return;
+        }
         if key.modifiers.control && !event.is_held && self.connected {
             let voice = &self.voice;
             let command = match key.key.as_str() {
@@ -294,6 +303,7 @@ impl ServerList {
             self.members = Default::default();
             self.connected = false;
             self.pending.take();
+            self.text = None;
             self.status = "Press Enter to check this server".into();
         }
         self.selected = Some(index);
@@ -309,6 +319,7 @@ impl ServerList {
         self.members = Default::default();
         self.lines.clear();
         self.voice = Voice::default();
+        self.text = None;
         self.remote = None;
         self.status = if self.connected {
             "Disconnected"
@@ -355,6 +366,7 @@ impl ServerList {
             Step::Password(name) => AccountRequest::Login(name, p.value, self.remember),
             Step::Code(c) => AccountRequest::Verify(c, p.value, self.remember),
             Step::Logout => AccountRequest::Logout,
+            Step::Message => return,
         };
         self.account_busy = true;
         let job = self.discovery.account(request);
@@ -558,6 +570,7 @@ impl ServerList {
                 let mut channels = Default::default();
                 let mut members = Default::default();
                 let mut voice = Voice::default();
+                let mut text = invid_core::text::TextView::default();
                 let prompt_password = matches!(
                     update,
                     Some(Update::Ended(
@@ -576,6 +589,7 @@ impl ServerList {
                         channels = rows.channels;
                         members = rows.members;
                         voice = rows.voice;
+                        text = rows.text;
                         ""
                     }
                     Some(Update::Synchronising) => "Updating channel access…",
@@ -633,7 +647,9 @@ impl ServerList {
                     };
                     if !connected {
                         view.remote = None;
+                        view.text = None;
                     }
+                    view.text_view = text;
                     view.channels = channels;
                     view.members = members;
                     view.voice = voice;
@@ -884,6 +900,7 @@ impl Render for ServerList {
                         .child("Cancel · Esc"),
                 );
         }
+        let text = self.connected.then(|| self.text_panel(cx)).flatten();
         base.child(
             div()
                 .text_sm()
@@ -961,7 +978,14 @@ impl Render for ServerList {
                                         Line::Heading(name) => {
                                             row.bg(rgb(0x24242a)).child(name.clone())
                                         }
-                                        Line::Text(label) => row.child(label.clone()),
+                                        Line::Text(id, name, label) => {
+                                            let (id, name) = (id.clone(), name.clone());
+                                            row.cursor_pointer()
+                                                .on_click(cx.listener(move |view, _, _, cx| {
+                                                    view.open_text(id.clone(), name.clone(), cx)
+                                                }))
+                                                .child(label.clone())
+                                        }
                                         Line::Person(label) => row
                                             .pl_8()
                                             .text_color(rgb(0xc3c3cb))
@@ -1051,6 +1075,7 @@ impl Render for ServerList {
                 )
             },
         )
+        .when_some(text, |view, text| view.child(text))
         .when(!self.members.is_empty(), |view| {
             view.child(
                 div()
@@ -1287,6 +1312,8 @@ fn main() -> ExitCode {
                         sync: None,
                         settings: None,
                         profile: profile_for_view,
+                        text: None,
+                        text_view: Default::default(),
                     }
                 })
             },
