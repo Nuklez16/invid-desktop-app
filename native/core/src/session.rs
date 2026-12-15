@@ -317,6 +317,8 @@ pub(crate) struct Retry {
     now: tokio::sync::Notify,
     /// The server's message when the session was lost to a restart.
     restarting: std::sync::Mutex<Option<String>>,
+    /// While reconnecting: the system says there is no network.
+    offline: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone)]
@@ -339,6 +341,12 @@ impl Remote {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    /// While reconnecting: the system says this computer has no network, so
+    /// attempts wait for it and are not counted (`crate::network`).
+    pub fn offline(&self) -> bool {
+        self.2.offline.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Try to reconnect now instead of waiting for the next attempt.
@@ -470,6 +478,7 @@ impl Feed {
                             Retries::finish(&mut cycle, &token, Instant::now(), Outcome::Connected);
                         }
                         opened = true;
+                        waits.offline.store(false, std::sync::atomic::Ordering::Relaxed);
                         *waits.restarting.lock().unwrap_or_else(|p| p.into_inner()) = None;
                         peer.rejoin = rejoin.take();
                         let result = tokio::select! {
@@ -496,7 +505,11 @@ impl Feed {
                         };
                         Retries::finish(&mut cycle, &token, Instant::now(), outcome);
                     }
-                    None if again => cycle = Some(Retries::new(Instant::now(), false)),
+                    None if again => {
+                        let offline = !network_online().await;
+                        waits.offline.store(offline, std::sync::atomic::Ordering::Relaxed);
+                        cycle = Some(Retries::new(Instant::now(), offline));
+                    }
                     None => {}
                 }
                 // None once refused, or after the last allowed attempt.
@@ -514,14 +527,29 @@ impl Feed {
                 {
                     return;
                 }
-                let due = waiting.deadline().unwrap_or_else(Instant::now);
-                *waits.next.lock().unwrap_or_else(|p| p.into_inner()) = Some(due);
-                tokio::select! {
-                    biased;
-                    _ = &mut stop=>return,
-                    _ = tx.closed()=>return,
-                    _ = waits.now.notified()=>{}
-                    _ = tokio::time::sleep_until(due.into())=>{}
+                // Waits for the next attempt, looking at the system's network
+                // now and then: coming back online tries at once, going
+                // offline waits longer and stops counting attempts.
+                loop {
+                    let due = waiting.deadline().unwrap_or_else(Instant::now);
+                    *waits.next.lock().unwrap_or_else(|p| p.into_inner()) = Some(due);
+                    tokio::select! {
+                        biased;
+                        _ = &mut stop=>return,
+                        _ = tx.closed()=>return,
+                        _ = waits.now.notified()=>break,
+                        _ = tokio::time::sleep_until(due.into())=>break,
+                        _ = tokio::time::sleep(NETWORK_CHECK)=>{
+                            let offline = !network_online().await;
+                            let was = waits.offline.swap(offline, std::sync::atomic::Ordering::Relaxed);
+                            if was != offline {
+                                waiting.set_offline(Instant::now(), offline);
+                                if tx.send(Some(Update::Reconnecting(waiting.number()))).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
                 }
                 *waits.next.lock().unwrap_or_else(|p| p.into_inner()) = None;
                 attempt = waiting.begin(Instant::now(), true);
@@ -530,6 +558,16 @@ impl Feed {
         });
         Self(rx, job, commands, hold, retries)
     }
+}
+
+/// How often a reconnecting session looks at the system's network.
+const NETWORK_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `crate::network::online` off the async threads.
+async fn network_online() -> bool {
+    tokio::task::spawn_blocking(crate::network::online)
+        .await
+        .unwrap_or(true)
 }
 
 impl Error {

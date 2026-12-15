@@ -328,6 +328,7 @@ impl VoiceSession {
                 if let Some(remote) = &live.remote {
                     r.trying = remote.next_retry().is_none();
                     r.restarting = remote.restarting();
+                    r.offline = remote.offline();
                 }
                 Some(Phase::Reconnecting(r))
             }
@@ -343,6 +344,7 @@ impl VoiceSession {
                 if let Some(remote) = &live.remote {
                     r.trying = remote.next_retry().is_none();
                     r.restarting = remote.restarting();
+                    r.offline = remote.offline();
                 }
                 Some(Phase::Reconnecting(r))
             }

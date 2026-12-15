@@ -14,6 +14,7 @@ pub mod local_time;
 mod mentions;
 pub mod migration;
 pub mod moderation;
+pub mod network;
 mod pins;
 pub mod reconnect;
 pub mod session;
