@@ -79,6 +79,7 @@ pub struct Connected {
     pub hello: serde_json::Value,
     pub initial_events: Vec<serde_json::Value>,
     pub token: Zeroizing<String>,
+    pub(crate) media: crate::text::files::Endpoint,
     /// This computer's registered identity. Voice needs it to join a group.
     pub(crate) device: Option<crate::device::Device>,
     pub(crate) pins: Option<crate::pins::Pins>,
@@ -199,6 +200,12 @@ impl Pending {
                 transport,
                 hello,
                 initial_events: Vec::new(),
+                media: crate::text::files::Endpoint::new(
+                    self.host,
+                    self.address.port(),
+                    self.fingerprint,
+                    self.token.clone(),
+                ),
                 token: self.token,
                 device: None,
                 pins: None,

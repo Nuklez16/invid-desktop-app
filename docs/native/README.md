@@ -169,3 +169,9 @@ Threads and Archived threads list the current channel’s conversations. New thr
 The protected fixture loads a saved read marker at 17 and advances it to 53. It then creates a thread on a message after the parent reaches epoch 2. Another client opens the thread and verifies a live message. SQLite shows an empty body, a separate thread epoch 1, and key wraps for the two readers only. A third registered device denied access to the parent sees no override for it and gets no wrap. The desktop consumes roles, overrides, presence, history and read markers received during registration.
 
 The creator can archive or reopen an unlocked thread. Channel managers can also lock and unlock it. The fixture checks that a second reader sees all four changes. The GPUI controls and Back to channel still need a display check.
+
+### Encrypted channel attachments
+
+Attach media or drop up to four images, videos or sounds into channel chat. The desktop checks file signatures, encrypts each file with an independent AES-256-GCM key and IV, and sends ciphertext over HTTPS pinned to the session certificate. The server receives generic names. Keys and original names travel inside the signed, encrypted message. The local per-file ceiling is 64 MiB to bound in-memory encryption. Server limits still apply.
+
+Select a verified message and use Save. The dialog suggests a generic media filename. The client checks signed IDs, sizes, media kinds and the authentication tag before saving, and never overwrites a file. The protected test sends a PNG, edits the caption and downloads the original bytes at a second client. SQLite contains a generic name and type and an empty message body. Unit tests reject tampering, mismatched file signatures, unsafe IDs and existing destinations. File dialogs and dropping files still need desktop validation.

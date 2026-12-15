@@ -132,6 +132,11 @@ try {
   await once(child, "exit");
   const check = new DatabaseSync(db, { readOnly: true });
   const threadRow = check.prepare("SELECT id FROM channels WHERE parent_id=? AND kind='thread'").get(notes.id);
+  const media = check.prepare("SELECT a.name,a.type,a.size,g.body,g.edited_at FROM attachments a JOIN messages g ON a.message_id=g.id WHERE a.channel_id=?").get(threadRow.id);
+  assert.equal(media.name, "attachment");
+  assert.equal(media.type, "application/octet-stream");
+  assert.equal(media.body, "");
+  assert(media.edited_at && media.size > 16);
   const childMessage = check.prepare("SELECT body,sealed FROM messages WHERE channel_id=?").get(threadRow.id);
   const wrapped = check.prepare("SELECT device_id FROM epoch_wraps WHERE channel_id=? ORDER BY device_id").all(threadRow.id);
   assert.deepEqual(wrapped.map(r => r.device_id), [11, 12].map(n => Buffer.alloc(16, n).toString("base64url")).sort());

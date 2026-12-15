@@ -11,6 +11,8 @@ use invid_core::{
 };
 
 pub struct Panel {
+    owner: std::sync::Arc<()>,
+    files: Vec<std::path::PathBuf>,
     pub channel: String,
     pub name: String,
     pub draft: Prompt,
@@ -39,7 +41,11 @@ pub fn line(m: &Message) -> String {
         } => {
             let mut text = body.replace(['\n', '\r'], " ");
             if *attachments > 0 {
-                text.push_str(&format!(" · {attachments} attachment(s) not shown"));
+                if m.filenames.is_empty() {
+                    text.push_str(&format!(" · {attachments} attachment(s) not shown"));
+                } else {
+                    text.push_str(&format!(" · {attachments} attachment(s) · select to save"));
+                }
             }
             if !verified {
                 text.push_str(" · sender's device not verified");
@@ -178,6 +184,8 @@ impl ServerList {
             return;
         }
         self.text = Some(Panel {
+            owner: Default::default(),
+            files: Vec::new(),
             channel: channel.clone(),
             name,
             draft: Prompt::new(Step::Message),
@@ -194,6 +202,66 @@ impl ServerList {
             first: None,
         });
         self.say(Command::OpenText(channel), cx);
+    }
+
+    fn choose_files(&mut self, owner: std::sync::Arc<()>, cx: &mut Context<Self>) {
+        let dialog = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Choose up to four images, videos or sounds".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = dialog.await else {
+                return;
+            };
+            let _ = this.update(cx, |v, cx| {
+                if let Some(p) = &mut v.text
+                    && std::sync::Arc::ptr_eq(&p.owner, &owner)
+                    && p.pending.is_none()
+                    && !p.naming
+                    && p.saved.is_none()
+                    && !matches!(p.mode, Write::Edit(_))
+                {
+                    p.files = paths;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn save_media(
+        &mut self,
+        owner: std::sync::Arc<()>,
+        id: u64,
+        index: usize,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dir) = dirs::download_dir()
+            .filter(|d| d.is_dir())
+            .or_else(dirs::home_dir)
+        else {
+            return;
+        };
+        let dialog = cx.prompt_for_new_path(&dir, Some(name));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = dialog.await else {
+                return;
+            };
+            let _ = this.update(cx, |v, cx| {
+                if let Some(p) = &v.text
+                    && std::sync::Arc::ptr_eq(&p.owner, &owner)
+                {
+                    v.say(
+                        Command::SaveAttachment(p.channel.clone(), id, index, path),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
     }
 
     fn send_text(&mut self, cx: &mut Context<Self>) {
@@ -215,8 +283,10 @@ impl ServerList {
             .thread
             .as_ref()
             .is_some_and(|t| t.locked && !self.text_view.can_manage)
+            || panel.files.len() > 4
+            || (!panel.files.is_empty() && !self.text_view.can_attach)
             || panel.draft.composing()
-            || panel.draft.value.trim().is_empty()
+            || (panel.draft.value.trim().is_empty() && panel.files.is_empty())
             || self.text_view.sending
         {
             return;
@@ -243,10 +313,13 @@ impl ServerList {
         }
         if panel.pending.is_none()
             && self.text_view.channel.as_ref() == Some(&channel)
-            && self
-                .remote
-                .as_ref()
-                .is_some_and(|r| r.try_voice(Command::WriteText(channel, body, panel.mode)))
+            && self.remote.as_ref().is_some_and(|r| {
+                r.try_voice(if panel.files.is_empty() {
+                    Command::WriteText(channel, body, panel.mode)
+                } else {
+                    Command::Attach(channel, body, panel.mode, panel.files.clone())
+                })
+            })
         {
             panel.pending = Some((self.text_view.completed, panel.draft.value.clone()));
             cx.notify();
@@ -333,6 +406,7 @@ impl ServerList {
             && (!current || *serial != view.completed)
         {
             if current && view.write_ok {
+                panel.files.clear();
                 if panel.draft.value == *body {
                     panel.draft = Prompt::new(Step::Message);
                 }
@@ -379,12 +453,82 @@ impl ServerList {
         panel.shown = count;
         let selected = panel.selected;
         let mut buttons = Vec::new();
+        let owner = panel.owner.clone();
+        let can_pick = current
+            && view.can_attach
+            && panel.pending.is_none()
+            && panel.saved.is_none()
+            && !matches!(panel.mode, Write::Edit(_))
+            && !panel.naming;
+        if current
+            && (view.can_attach || !panel.files.is_empty())
+            && panel.pending.is_none()
+            && panel.saved.is_none()
+            && !matches!(panel.mode, Write::Edit(_))
+            && !panel.naming
+        {
+            if can_pick {
+                let ticket = owner.clone();
+                buttons.push(
+                    div()
+                        .id(("attach", 0usize))
+                        .cursor_pointer()
+                        .text_sm()
+                        .child(if panel.files.is_empty() {
+                            "Attach media"
+                        } else {
+                            "Replace files"
+                        })
+                        .on_click(
+                            cx.listener(move |v, _, _, cx| v.choose_files(ticket.clone(), cx)),
+                        ),
+                );
+            }
+            if !panel.files.is_empty() {
+                let labels = panel
+                    .files
+                    .iter()
+                    .filter_map(|path| path.file_name()?.to_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                buttons.push(
+                    div()
+                        .id(("clear-files", 0usize))
+                        .cursor_pointer()
+                        .text_sm()
+                        .child(format!("Remove · {labels}"))
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            if let Some(panel) = &mut v.text
+                                && panel.pending.is_none()
+                            {
+                                panel.files.clear();
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+        }
         if let Some(m) = view.messages.iter().find(|m| Some(m.id) == selected)
             && current
             && panel.pending.is_none()
             && panel.saved.is_none()
         {
             let id = m.id;
+            if !view.saving {
+                for (index, name) in m.filenames.iter().cloned().enumerate() {
+                    let ticket = owner.clone();
+                    buttons.push(
+                        div()
+                            .id(("save-media", index))
+                            .cursor_pointer()
+                            .text_sm()
+                            .child(format!("Save {} · {name}", index + 1))
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.save_media(ticket.clone(), id, index, &name, cx)
+                            })),
+                    );
+                }
+            }
             for (i, (label, choice)) in actions(
                 m,
                 view.can_manage,
@@ -395,7 +539,8 @@ impl ServerList {
             .enumerate()
             {
                 if matches!(choice, Choice::Edit)
-                    && (!panel.draft.value.is_empty()
+                    && (!panel.files.is_empty()
+                        || !panel.draft.value.is_empty()
                         || matches!(&m.content,Content::Text{body,..} if body.chars().any(char::is_control)))
                 {
                     continue;
@@ -476,13 +621,23 @@ impl ServerList {
         if current && view.loading {
             state.push("loading history…");
         }
+        if panel.files.len() > 4 {
+            state.push("Choose up to four files");
+        }
+        if current && !panel.files.is_empty() && !view.can_attach {
+            state.push("Remove attachments to send here");
+        }
+        if current && view.saving {
+            state.push("saving attachment…");
+        }
         if current && view.sending {
             state.push("sending…");
         }
         if current && view.operator_reads {
             state.push("history on this server can be read by its operator");
         }
-        let navigate = panel.draft.value.is_empty()
+        let navigate = panel.files.is_empty()
+            && panel.draft.value.is_empty()
             && panel.pending.is_none()
             && !naming
             && !searching
@@ -613,6 +768,19 @@ impl ServerList {
                 .flex_col()
                 .gap_2()
                 .flex_1()
+                .when(can_pick, |d| {
+                    d.on_drop(cx.listener(|v, drop: &gpui::ExternalPaths, _, cx| {
+                        if let Some(p) = &mut v.text
+                            && p.pending.is_none()
+                            && p.saved.is_none()
+                            && !p.naming
+                            && !matches!(p.mode, Write::Edit(_))
+                        {
+                            p.files = drop.paths().to_vec();
+                            cx.notify();
+                        }
+                    }))
+                })
                 .child(div().text_sm().text_color(rgb(0xc3c3cb)).child(format!(
                     "# {} · {} · Esc closes",
                     panel.name,
@@ -834,6 +1002,7 @@ mod tests {
                 mine: false,
                 reply_to: None,
                 quote: None,
+                filenames: vec![],
                 pinned: false,
                 reactions: vec![],
                 content: if id == 2 {
@@ -863,6 +1032,7 @@ mod tests {
             mine: false,
             reply_to: None,
             quote: None,
+            filenames: vec![],
             pinned: false,
             reactions: vec![],
             content: Content::Text {

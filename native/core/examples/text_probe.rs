@@ -364,6 +364,54 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
         })
         .await?;
     }
+    let files = tempfile::tempdir().unwrap();
+    let sample=base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap();
+    let input = files.path().join("private-name.png");
+    std::fs::write(&input, &sample).unwrap();
+    assert!(a.view.text.can_attach);
+    a.feed.voice(Command::Attach(
+        child.clone(),
+        "attached".into(),
+        Write::New,
+        vec![input],
+    ));
+    a.until("attachment send", 30, |v| v.text.completed == 2)
+        .await?;
+    assert!(a.view.text.write_ok, "{:?}", a.view.text.notice);
+    b.until("verified attachment", 20, |v| {
+        v.text
+            .messages
+            .last()
+            .is_some_and(|m| !m.filenames.is_empty())
+    })
+    .await?;
+    let message_id = b.view.text.messages.last().unwrap().id;
+    a.feed.voice(Command::WriteText(
+        child.clone(),
+        "new caption".into(),
+        Write::Edit(message_id),
+    ));
+    b.until("attachment after edit", 20, |v| {
+        v.text
+            .messages
+            .last()
+            .is_some_and(|m| m.edited && m.id == message_id && m.filenames == ["attachment.png"])
+    })
+    .await?;
+    let message = b.view.text.messages.last().unwrap();
+    let output = files.path().join("download.png");
+    b.feed.voice(Command::SaveAttachment(
+        child.clone(),
+        message.id,
+        0,
+        output.clone(),
+    ));
+    b.until("saved attachment", 20, |v| {
+        !v.text.saving && v.text.notice.is_some()
+    })
+    .await?;
+    assert_eq!(b.view.text.notice.as_deref(), Some("Attachment saved."));
+    assert_eq!(std::fs::read(output).unwrap(), sample);
     for peer in [a, b] {
         peer.feed.disconnect().await?;
     }

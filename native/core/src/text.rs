@@ -3,6 +3,7 @@
 //! for on every new message (docs/native-communications.md). The engine
 //! holds the MLS groups; this module holds epoch secrets, decides whom to
 //! trust, and opens and seals messages. Nothing is ever sent in plain text.
+pub(crate) mod files;
 use crate::{
     device::Bundle,
     e2ee::{self, Commit, Protected, Sealed, Secret},
@@ -12,6 +13,7 @@ use crate::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::path::PathBuf;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{
@@ -58,6 +60,8 @@ pub struct TextView {
     pub threads: Option<Arc<Vec<Thread>>>,
     pub archived: bool,
     pub can_create: bool,
+    pub can_attach: bool,
+    pub saving: bool,
     pub last_read: u64,
     /// A message is on its way.
     pub sending: bool,
@@ -83,6 +87,7 @@ pub struct Message {
     pub mine: bool,
     pub reply_to: Option<u64>,
     pub quote: Option<String>,
+    pub filenames: Vec<String>,
     pub pinned: bool,
     pub reactions: Vec<(String, usize, bool)>,
     pub content: Content,
@@ -157,6 +162,7 @@ pub enum Threads {
 }
 
 pub enum Request {
+    Save(String, u64, usize, PathBuf),
     Threads(String, Threads),
     Pins(String, bool),
     Act(String, u64, Action),
@@ -167,6 +173,7 @@ pub enum Request {
         channel: String,
         body: String,
         mode: Write,
+        paths: Vec<PathBuf>,
     },
 }
 
@@ -302,6 +309,7 @@ impl Access {
 /// The open channel's messages as the server sent them, re-read whenever a
 /// key arrives.
 struct Open {
+    saving: bool,
     thread: Option<Thread>,
     parent: Option<String>,
     threads: Option<Arc<Vec<Thread>>>,
@@ -382,6 +390,7 @@ impl State {
 }
 
 struct Shared {
+    media: files::Endpoint,
     publishing: Mutex<()>,
     keys: Arc<Protected>,
     me: u64,
@@ -408,6 +417,7 @@ pub(crate) struct Text {
 }
 
 pub(crate) struct Setup {
+    pub(crate) media: files::Endpoint,
     pub(crate) device: String,
     pub(crate) credential: Zeroizing<String>,
     pub(crate) me: u64,
@@ -449,6 +459,7 @@ impl Text {
     pub(crate) fn start(setup: Setup) -> (Self, watch::Receiver<TextView>) {
         let (view, view_rx) = watch::channel(TextView::default());
         let shared = Arc::new(Shared {
+            media: setup.media,
             publishing: Mutex::new(()),
             keys: Arc::new(Protected {
                 device: setup.device,
@@ -817,6 +828,7 @@ impl Text {
                         }
                     }
                     state.open = Some(Open {
+                        saving: false,
                         thread,
                         parent,
                         threads: None,
@@ -882,13 +894,48 @@ impl Text {
                     shared.publish();
                 });
             }
+            Request::Save(channel, id, index, path) => {
+                let owner = {
+                    let mut state = shared.lock();
+                    let Some(open) = state
+                        .open
+                        .as_mut()
+                        .filter(|o| o.channel == channel && !o.saving)
+                    else {
+                        return;
+                    };
+                    open.saving = true;
+                    open.owner.clone()
+                };
+                shared.publish();
+                self.spawn(async move {
+                    let result = match shared.attachment(&channel, id, index) {
+                        Ok(file) => shared.media.download(file, path).await,
+                        Err(e) => Err(e),
+                    };
+                    if let Some(open) = shared
+                        .lock()
+                        .open
+                        .as_mut()
+                        .filter(|o| Arc::ptr_eq(&o.owner, &owner))
+                    {
+                        open.saving = false;
+                        open.notice = Some(match result {
+                            Ok(()) => "Attachment saved.".into(),
+                            Err(Fail(e)) => e,
+                        });
+                    }
+                    shared.publish();
+                });
+            }
             Request::Send {
                 channel,
                 body,
                 mode,
+                paths,
             } => {
                 let body = body.trim().to_owned();
-                if body.is_empty() {
+                if body.is_empty() && paths.is_empty() {
                     return;
                 }
                 let owner = {
@@ -908,7 +955,7 @@ impl Text {
                     let result = if body.chars().count() > MAX_BODY {
                         fail("The message is too long.")
                     } else {
-                        shared.send(&channel, &body, mode).await
+                        shared.send(&channel, &body, mode, paths).await
                     };
                     let mut state = shared.lock();
                     if let Some(open) = state
@@ -1081,6 +1128,8 @@ impl Shared {
             threads: open.threads.clone(),
             archived: open.archived,
             can_create: false,
+            can_attach: false,
+            saving: open.saving,
             loading: open.loading,
             has_before: open.before.is_some(),
             last_read: state.reads.get(&channel).copied().unwrap_or_default(),
@@ -1123,6 +1172,7 @@ impl Shared {
             mine: author_id == self.me,
             reply_to: message["replyTo"]["id"].as_u64(),
             quote: None,
+            filenames: Vec::new(),
             pinned: !message["pinnedAt"].is_null(),
             reactions: message["reactions"]
                 .as_array()
@@ -1191,6 +1241,13 @@ impl Shared {
         };
         if first != id {
             return (line, false);
+        }
+        if opened.signed
+            && opened.attachments > 0
+            && !quote
+            && let Ok(files) = files::verified(&opened, message)
+        {
+            line.filenames = files.iter().map(files::suggestion).collect();
         }
         line.content = Content::Text {
             body: opened.body,
@@ -1527,6 +1584,21 @@ impl Shared {
         Ok(wanted.1)
     }
 
+    fn attachment(&self, channel: &str, id: u64, index: usize) -> Result<files::File> {
+        let state = self.lock();
+        let m = state
+            .open
+            .as_ref()
+            .filter(|o| o.channel == channel)
+            .and_then(|o| o.raw.get(&id))
+            .ok_or_else(|| Fail("The message is unavailable.".into()))?;
+        let opened = Self::verified(&state, channel, id, m)?;
+        files::verified(&opened, m)?
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| Fail("Attachment unavailable.".into()))
+    }
+
     fn original(&self, channel: &str, mode: Write) -> Result<Option<e2ee::Opened>> {
         let id = match mode {
             Write::New => return Ok(None),
@@ -1546,6 +1618,14 @@ impl Shared {
         if m["author"]["id"] != self.me {
             return fail("You can only edit your own messages.");
         }
+        Self::verified(&state, channel, id, m).map(Some)
+    }
+
+    fn verified(state: &State, channel: &str, id: u64, m: &Value) -> Result<e2ee::Opened> {
+        let author = m["author"]["id"]
+            .as_u64()
+            .filter(|_| m["deleted"] != true)
+            .ok_or_else(|| Fail("Cannot verify this message.".into()))?;
         let sealed = Sealed::deserialize(&m["sealed"])
             .map_err(|_| Fail("Cannot verify this message.".into()))?;
         let secret = state
@@ -1556,9 +1636,13 @@ impl Shared {
         let original = e2ee::open(
             &key,
             channel,
-            self.me,
+            author,
             &sealed,
-            state.trust.pinned.get(&sealed.device),
+            state
+                .trust
+                .pinned
+                .get(&sealed.device)
+                .filter(|b| b.user_id == author),
         )?;
         if !original.signed
             || state.uids.get(&original.uid) != Some(&id)
@@ -1570,11 +1654,25 @@ impl Shared {
         {
             return fail("Cannot verify this message.");
         }
-        Ok(Some(original))
+        Ok(original)
     }
 
-    async fn send(self: &Arc<Self>, channel: &str, body: &str, mode: Write) -> Result<()> {
+    async fn send(
+        self: &Arc<Self>,
+        channel: &str,
+        body: &str,
+        mode: Write,
+        paths: Vec<PathBuf>,
+    ) -> Result<()> {
         let original = self.original(channel, mode)?;
+        if original.is_some() && !paths.is_empty() {
+            return fail("Cannot add attachments to an edit.");
+        }
+        let files = self.media.upload(channel, paths).await?;
+        let ids: Vec<_> = files.iter().map(|f| f.id.clone()).collect();
+        let descriptors = Zeroizing::new(
+            serde_json::to_string(&files).map_err(|_| Fail("Invalid attachments.".into()))?,
+        );
         let epoch = self.sending_epoch(channel).await?;
         let generation = self.live_group(channel).await?;
         let key = {
@@ -1590,7 +1688,24 @@ impl Shared {
             self.me,
         );
         let draft = blocking(move || match original {
-            Some(old) => e2ee::write_draft(&*keys, &owned, epoch, me, &text, now_ms(), Some(&old)),
+            Some(old) => e2ee::write_draft(
+                &*keys,
+                &owned,
+                epoch,
+                me,
+                &text,
+                now_ms(),
+                e2ee::Source::Edit(&old),
+            ),
+            None if !files.is_empty() => e2ee::write_draft(
+                &*keys,
+                &owned,
+                epoch,
+                me,
+                &text,
+                now_ms(),
+                e2ee::Source::Fresh(&descriptors),
+            ),
             None => e2ee::draft(&*keys, &owned, epoch, me, &text, now_ms()),
         })
         .await??;
@@ -1636,6 +1751,9 @@ impl Shared {
                 request["messageId"] = json!(id);
                 request.as_object_mut().unwrap().remove("channelId");
             }
+        }
+        if !ids.is_empty() {
+            request["attachmentIds"] = json!(ids);
         }
         if let Some(tags) = draft.mentions {
             request["mentions"] = json!(tags);

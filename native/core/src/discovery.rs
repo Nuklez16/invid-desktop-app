@@ -321,8 +321,33 @@ pub(crate) async fn exchange(
     pin: Option<[u8; 32]>,
     payload: Option<Bytes>,
 ) -> Result<(StatusCode, Bytes, [u8; 32], std::net::SocketAddr), Failure> {
-    let target = Target::new(&bookmark.host, bookmark.port.get(), pin)
-        .map_err(|_| Failure::InvalidBookmark)?;
+    let (builder, data) = match payload {
+        Some(data) => (
+            Request::post("/api/session").header("Content-Type", "application/json"),
+            data,
+        ),
+        None => (Request::get("/api/info"), Bytes::new()),
+    };
+    http(
+        &bookmark.host,
+        bookmark.port.get(),
+        pin,
+        builder.header("Accept", "application/json"),
+        data,
+        MAX_RESPONSE,
+    )
+    .await
+}
+
+pub(crate) async fn http(
+    host: &str,
+    port: u16,
+    pin: Option<[u8; 32]>,
+    builder: hyper::http::request::Builder,
+    data: Bytes,
+    limit: usize,
+) -> Result<(StatusCode, Bytes, [u8; 32], std::net::SocketAddr), Failure> {
+    let target = Target::new(host, port, pin).map_err(|_| Failure::InvalidBookmark)?;
     let connected = target.connect().await;
     let seen = target
         .checker
@@ -338,26 +363,18 @@ pub(crate) async fn exchange(
         return Err(Failure::Untrusted(seen.fingerprint));
     }
     let tls = connected.map_err(|_| Failure::Transport)?;
-    let authority = if let Ok(address) = bookmark.host.parse::<Ipv6Addr>() {
-        format!("[{address}]:{}", bookmark.port)
+    let authority = if let Ok(address) = host.parse::<Ipv6Addr>() {
+        format!("[{address}]:{port}")
     } else {
-        format!("{}:{}", bookmark.host, bookmark.port)
+        format!("{host}:{port}")
     };
     let addr = tls
         .get_ref()
         .0
         .peer_addr()
         .map_err(|_| Failure::Transport)?;
-    let (builder, data) = match payload {
-        Some(data) => (
-            Request::post("/api/session").header("Content-Type", "application/json"),
-            data,
-        ),
-        None => (Request::get("/api/info"), Bytes::new()),
-    };
     let request = builder
         .header("Host", authority)
-        .header("Accept", "application/json")
         .header("Connection", "close")
         .body(Full::new(data))
         .map_err(|_| Failure::InvalidBookmark)?;
@@ -373,7 +390,7 @@ pub(crate) async fn exchange(
         .await
         .map_err(|_| Failure::Transport)?;
     let status = response.status();
-    let body = Limited::new(response.into_body(), MAX_RESPONSE)
+    let body = Limited::new(response.into_body(), limit)
         .collect()
         .await
         .map_err(|_| Failure::InvalidResponse)?

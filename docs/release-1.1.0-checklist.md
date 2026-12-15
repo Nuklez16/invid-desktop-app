@@ -1,6 +1,6 @@
 # Invid 1.1.0 — development and release checklist
 
-Moves Invid Desktop (Tauri + Preact → native Rust/GPUI, `native/`) and Invid Voice Server (Node.js → native Rust, `/srv/invid-voice-server/native/`) to 1.1.0. Status as of 15 December 2026: about 50%. Both repositories' `develop` branches hold all finished work; nothing is on `master`.
+Moves Invid Desktop (Tauri + Preact → native Rust/GPUI, `native/`) and Invid Voice Server (Node.js → native Rust, `/srv/invid-voice-server/native/`) to 1.1.0. Status as of 15 December 2026: 50 of 69 work items implemented (72%), including 29 tested on Linux. Counts exclude standing rules and give each item equal weight. Both repositories' `develop` branches hold all finished work; nothing is on `master`.
 
 Evidence for each item lives in `docs/native/README.md` (desktop, including the feature parity matrix) and `docs/native-migration.md` in the server repository.
 
@@ -50,7 +50,7 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 
 ## M4 — GPUI interface screens and quality
 
-- [~] Server list, channels and members, voice bar, Settings (audio profile and audio controls), text panel, member action menu, stage, inbox. All compiled and unit-tested; none seen on a display.
+- [~] Server list, channels and members, voice bar, Settings (audio profile and audio controls), text panel, member action menu, stage, inbox. Compiled and unit-tested. Xvfb covered welcome and Audio. Check all screens on the target desktops.
 - [~] Window position and size remembered; UI refresh paused while hidden.
 - [ ] Title bar, account menu, presence and idle status, tray, single instance, autostart.
 - [ ] Settings tabs beyond Audio: shortcuts, away, security, diagnostics; tab order, scaling, reduced motion.
@@ -83,7 +83,8 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 - [~] Thread creation, opening and listing open and archived threads in GPUI.
 - [x] Live thread lock, unlock, archive and reopen events through the Rust server.
 - [~] GPUI thread management and parent navigation.
-- [ ] Text channel attachment transfers.
+- [x] Encrypted channel attachment upload, caption edit and download with signature, metadata and tag verification.
+- [~] GPUI media chooser, drop and Save dialogs for channel attachments. Check on both platforms.
 - [~] Invid.au messaging: inbox, threads, send/edit/delete/react, pin/mute/archive, friends and requests, block, compose from friends; polling with backoff.
 - [~] Inbox replies, group participants, unblock and multiline composition.
 - [~] New message recipient picker, including username search and group composition.

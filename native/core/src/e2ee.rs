@@ -104,7 +104,12 @@ fn gcm(key: &[u8; 32]) -> aead::LessSafeKey {
     aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_256_GCM, key).expect("32-byte key"))
 }
 
-fn encrypt(key: &[u8; 32], iv: [u8; IV_BYTES], plain: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn encrypt(
+    key: &[u8; 32],
+    iv: [u8; IV_BYTES],
+    plain: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>> {
     let mut buffer = plain.to_vec();
     gcm(key)
         .seal_in_place_append_tag(
@@ -116,7 +121,12 @@ fn encrypt(key: &[u8; 32], iv: [u8; IV_BYTES], plain: &[u8], aad: &[u8]) -> Resu
     Ok(buffer)
 }
 
-fn decrypt(key: &[u8; 32], iv: &[u8], ct: &[u8], aad: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn decrypt(
+    key: &[u8; 32],
+    iv: &[u8],
+    ct: &[u8],
+    aad: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
     let nonce = aead::Nonce::try_assume_unique_for_key(iv).map_err(|_| Invalid)?;
     let mut buffer = Zeroizing::new(ct.to_vec());
     let len = gcm(key)
@@ -442,7 +452,20 @@ pub(crate) fn draft(
     body: &str,
     sent_at: u64,
 ) -> Result<Draft> {
-    write_draft(keys, channel, epoch, author, body, sent_at, None)
+    write_draft(
+        keys,
+        channel,
+        epoch,
+        author,
+        body,
+        sent_at,
+        Source::Fresh("[]"),
+    )
+}
+
+pub(crate) enum Source<'a> {
+    Fresh(&'a str),
+    Edit(&'a Opened),
 }
 
 /// An edit keeps the original UID and the sealed attachment descriptors.
@@ -453,7 +476,7 @@ pub(crate) fn write_draft(
     author: u64,
     body: &str,
     sent_at: u64,
-    previous: Option<&Opened>,
+    source: Source<'_>,
 ) -> Result<Draft> {
     if !(1..=SAFE).contains(&epoch) || sent_at > SAFE {
         return Err(Invalid);
@@ -467,12 +490,11 @@ pub(crate) fn write_draft(
         .map(serde_json::value::to_raw_value)
         .transpose()
         .map_err(|_| Invalid)?;
-    let uid = match previous {
-        Some(old) if old.signed => old.uid.clone(),
-        Some(_) => return Err(Invalid),
-        None => B64.encode(random::<UID_BYTES>()?),
+    let (uid, descriptors) = match source {
+        Source::Edit(old) if old.signed => (old.uid.clone(), old.descriptors.as_str()),
+        Source::Edit(_) => return Err(Invalid),
+        Source::Fresh(files) => (B64.encode(random::<UID_BYTES>()?), files),
     };
-    let descriptors = previous.map_or("[]", |old| old.descriptors.as_str());
     let files: &RawValue = serde_json::from_str(descriptors).map_err(|_| Invalid)?;
     let sig = keys.sign(&message_input(
         (channel, epoch, author),
@@ -534,7 +556,7 @@ pub(crate) struct Opened {
     pub(crate) uid: String,
     pub(crate) sent_at: u64,
     pub(crate) attachments: usize,
-    descriptors: Zeroizing<String>,
+    pub(crate) descriptors: Zeroizing<String>,
     /// The plaintext's signature verifies against `sender`.
     pub(crate) signed: bool,
     /// SHA-384 of the plaintext, for comparing with the live record.

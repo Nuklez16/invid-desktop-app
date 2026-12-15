@@ -37,6 +37,8 @@ pub enum Command {
     /// Show a text channel: its history, then its new messages.
     OpenText(String),
     WriteText(String, String, crate::text::Write),
+    Attach(String, String, crate::text::Write, Vec<std::path::PathBuf>),
+    SaveAttachment(String, u64, usize, std::path::PathBuf),
     ActText(String, u64, crate::text::Action),
     OlderText(String),
     TextPins(String, bool),
@@ -140,6 +142,7 @@ impl Session<'_> {
             self.view.text.can_create =
                 self.view.text.parent.is_none() && has("thread.create") && has("text.send");
             self.view.text.can_manage = has("text.manage");
+            self.view.text.can_attach = has("text.attach") && has("text.send");
             self.view.text.can_react = has("text.react");
         }
         self.refresh_share();
@@ -411,9 +414,30 @@ impl Session<'_> {
                     text.request(crate::text::Request::Mark(channel, id))
                 }
             }
+            Command::Attach(channel, body, mode, paths) => {
+                if let Some(text) = self.text.as_mut()
+                    && self.view.text.channel.as_ref() == Some(&channel)
+                    && self.view.text.can_attach
+                {
+                    text.request(crate::text::Request::Send {
+                        channel,
+                        body,
+                        mode,
+                        paths,
+                    });
+                }
+                return Ok(());
+            }
+            Command::SaveAttachment(channel, id, index, path) => {
+                if let Some(text) = self.text.as_mut() {
+                    text.request(crate::text::Request::Save(channel, id, index, path));
+                }
+                return Ok(());
+            }
             Command::WriteText(channel, body, mode) => {
                 if let Some(text) = self.text.as_mut() {
                     text.request(crate::text::Request::Send {
+                        paths: Vec::new(),
                         channel,
                         body,
                         mode,
@@ -456,6 +480,7 @@ impl Session<'_> {
             Command::SendText { channel, body } => {
                 if let Some(text) = self.text.as_mut() {
                     text.request(crate::text::Request::Send {
+                        paths: Vec::new(),
                         channel,
                         body,
                         mode: crate::text::Write::New,
@@ -953,6 +978,7 @@ impl Connected {
         let (text, mut text_view) = match (self.device.as_ref(), self.pins.as_ref()) {
             (Some(device), Some(pins)) => {
                 let (text, view) = crate::text::Text::start(crate::text::Setup {
+                    media: self.media.clone(),
                     device: device.bundle.device_id.clone(),
                     credential: zeroize::Zeroizing::new(device.credential.clone()),
                     me,
