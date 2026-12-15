@@ -723,14 +723,14 @@ impl ServerList {
                         "Unable to verify this server"
                     }
                     Some(Update::Ended(Error::Full)) => "Server full",
-                    Some(Update::Ended(Error::Banned)) => "Access denied",
+                    Some(Update::Ended(Error::Banned(_))) => "Access denied",
                     Some(Update::Ended(Error::SlowDown)) => "Too many attempts · try again later",
                     Some(Update::Ended(Error::Timeout)) => "Connection timed out",
                     Some(Update::Ended(Error::Kicked(_))) => "You were removed from the server",
                     Some(Update::Ended(Error::Replaced)) => {
                         "This device connected from another window"
                     }
-                    Some(Update::Ended(Error::Closing)) => "The server is restarting",
+                    Some(Update::Ended(Error::Closing(_))) => "The server is restarting",
                     _ => "Disconnected",
                 };
                 let current = this.update(cx, |view, cx| {

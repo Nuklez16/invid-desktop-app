@@ -5,6 +5,7 @@ pub mod audio_profile;
 pub mod avatars;
 pub mod away;
 pub mod bookmarks_sync;
+pub mod community;
 mod device;
 pub mod discovery;
 mod e2ee;
@@ -322,6 +323,18 @@ impl Servers {
             server_id: None,
             startup: false,
         });
+        Self::checked(saved, self.resume.clone())
+    }
+
+    /// The list with only `index` (or none) marked to connect on startup.
+    pub fn with_startup(&self, index: Option<usize>) -> Result<Self, ImportError> {
+        if index.is_some_and(|i| i >= self.saved.len()) {
+            return Err(ImportError::InvalidRecord);
+        }
+        let mut saved = self.saved.clone();
+        for (i, b) in saved.iter_mut().enumerate() {
+            b.startup = Some(i) == index;
+        }
         Self::checked(saved, self.resume.clone())
     }
 

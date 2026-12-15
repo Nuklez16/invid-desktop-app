@@ -20,7 +20,6 @@ pub enum Error {
     PasswordRequired,
     WrongPassword,
     BadPass,
-    Banned,
     Full,
     SlowDown,
     Unavailable,
@@ -32,8 +31,14 @@ pub enum Error {
     Kicked(String),
     /// The same device connected again elsewhere.
     Replaced,
-    /// The server is shutting down or restarting.
-    Closing,
+    /// The server is shutting down or restarting, with its message (may be empty).
+    Closing(String),
+    /// Banned, with the reason given (empty when refused at sign-in).
+    Banned(String),
+    /// This person left the server (`member.leave`); never reconnected.
+    Left,
+    /// A sixth device: the server's message.
+    TooManyDevices(String),
 }
 
 #[derive(Serialize)]
@@ -138,7 +143,7 @@ impl Verified<'_> {
                 "password_required" => Error::PasswordRequired,
                 "wrong_password" => Error::WrongPassword,
                 "bad_pass" => Error::BadPass,
-                "banned" => Error::Banned,
+                "banned" => Error::Banned(String::new()),
                 "full" => Error::Full,
                 "slow_down" => Error::SlowDown,
                 "unavailable" => Error::Unavailable,
@@ -219,7 +224,22 @@ impl Pending {
     }
 }
 
-#[derive(Clone, Deserialize)]
+fn lenient_avatar<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_str().and_then(crate::avatars::avatar_path))
+}
+
+fn lenient_away<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(crate::community::display(&v, crate::community::AWAY_MAX))
+}
+
+fn lenient_time<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_u64())
+}
+
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Member {
     pub id: u64,
@@ -236,6 +256,16 @@ pub struct Member {
     /// Role ids, not counting everyone.
     #[serde(default)]
     pub roles: Vec<String>,
+    /// Their picture as a path under Invid.au's `/uploads/avatars/`; None
+    /// for the default (also for anything odd).
+    #[serde(default, deserialize_with = "lenient_avatar")]
+    pub avatar: Option<String>,
+    /// Shown while away; cleaned and cut to 80 characters.
+    #[serde(default, deserialize_with = "lenient_away")]
+    pub away_message: String,
+    /// When their time-out ends (ms since the epoch), or None.
+    #[serde(default, deserialize_with = "lenient_time")]
+    pub timeout_until: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -247,6 +277,9 @@ pub struct View {
     pub text: Box<crate::text::TextView>,
     /// Moderation: what this member may do to others, results and pokes.
     pub board: Box<crate::moderation::Board>,
+    /// Server name and features, roles, everyone known, bans, quality,
+    /// emoji, typing and administration results.
+    pub community: Box<crate::community::Community>,
 }
 
 pub(crate) fn members(value: &serde_json::Value) -> Result<std::sync::Arc<Vec<Member>>, Error> {
@@ -276,12 +309,31 @@ pub enum Update {
     Ended(Error),
 }
 
+/// When the next attempt to reopen a lost session is due, and a way to
+/// make it now ("Try now").
+#[derive(Default)]
+pub(crate) struct Retry {
+    next: std::sync::Mutex<Option<std::time::Instant>>,
+    now: tokio::sync::Notify,
+}
+
 #[derive(Clone)]
 pub struct Remote(
     tokio::sync::mpsc::Sender<crate::voice::Command>,
     tokio::sync::watch::Sender<Option<bool>>,
+    std::sync::Arc<Retry>,
 );
 impl Remote {
+    /// When the next attempt to reconnect is due, while reconnecting.
+    pub fn next_retry(&self) -> Option<std::time::Instant> {
+        *self.2.next.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Try to reconnect now instead of waiting for the next attempt.
+    pub fn retry_now(&self) {
+        self.2.now.notify_one();
+    }
+
     /// None revokes the shortcut immediately, bypassing the release tail.
     pub fn push_to_talk(&self, held: Option<bool>) {
         self.1.send_replace(held);
@@ -300,6 +352,7 @@ pub struct Feed(
     tokio::task::JoinHandle<()>,
     tokio::sync::mpsc::Sender<crate::voice::Command>,
     tokio::sync::watch::Sender<Option<bool>>,
+    std::sync::Arc<Retry>,
 );
 impl Feed {
     /// Dropping the feed cancels login or closes the existing connection.
@@ -318,7 +371,7 @@ impl Feed {
     /// A handle for the same requests, for a window that gave the feed to
     /// its reader. It does nothing once the session has ended.
     pub fn remote(&self) -> Remote {
-        Remote(self.2.clone(), self.3.clone())
+        Remote(self.2.clone(), self.3.clone(), self.4.clone())
     }
 
     /// Wait for the endpoint to drain before shutting the runtime down.
@@ -339,6 +392,7 @@ impl Feed {
             Default::default(),
             None,
             true,
+            None,
             login,
         )
     }
@@ -353,6 +407,7 @@ impl Feed {
         slot: std::sync::Arc<tokio::sync::Mutex<()>>,
         stopping: Option<tokio::sync::watch::Receiver<bool>>,
         retry: bool,
+        rejoin: Option<String>,
         mut login: L,
     ) -> Self
     where
@@ -364,6 +419,9 @@ impl Feed {
         let (tx, rx) = tokio::sync::watch::channel(None);
         let (hold, mut held) = tokio::sync::watch::channel(None);
         let (commands, mut requests) = tokio::sync::mpsc::channel(16);
+        let retries = std::sync::Arc::new(Retry::default());
+        let waits = retries.clone();
+        let mut rejoin = rejoin;
         let job = runtime.spawn(async move {
             let stop = async move {
                 let Some(mut stopping) = stopping else {
@@ -384,8 +442,7 @@ impl Feed {
             let mut opened = false;
             let mut cycle: Option<Retries> = None;
             let mut attempt = None;
-            // The voice channel to return to after a reconnection.
-            let mut rejoin = None;
+            // The voice channel to return to: on startup, or after a reconnection.
             let mut away = crate::away::Away::default();
             let error = loop {
                 let result = tokio::select! {
@@ -440,17 +497,20 @@ impl Feed {
                     return;
                 }
                 let due = waiting.deadline().unwrap_or_else(Instant::now);
+                *waits.next.lock().unwrap_or_else(|p| p.into_inner()) = Some(due);
                 tokio::select! {
                     biased;
                     _ = &mut stop=>return,
                     _ = tx.closed()=>return,
+                    _ = waits.now.notified()=>{}
                     _ = tokio::time::sleep_until(due.into())=>{}
                 }
+                *waits.next.lock().unwrap_or_else(|p| p.into_inner()) = None;
                 attempt = waiting.begin(Instant::now(), true);
             };
             let _ = tx.send(Some(Update::Ended(error)));
         });
-        Self(rx, job, commands, hold)
+        Self(rx, job, commands, hold, retries)
     }
 }
 
@@ -464,7 +524,7 @@ impl Error {
             self,
             Self::Transport
                 | Self::Timeout
-                | Self::Closing
+                | Self::Closing(_)
                 | Self::Unavailable
                 | Self::SlowDown
                 | Self::Full
@@ -482,6 +542,7 @@ impl Connected {
             Default::default(),
             None,
             false,
+            None,
             {
                 let mut peer = Some(self);
                 move || std::future::ready(peer.take().ok_or(Error::Transport))
@@ -538,6 +599,7 @@ mod tests {
             slot.clone(),
             None,
             true,
+            None,
             || async { panic!("cancelled login ran") },
         );
         tokio::task::yield_now().await;
@@ -557,6 +619,7 @@ mod tests {
             slot.clone(),
             Some(rx),
             true,
+            None,
             std::future::pending,
         );
         tokio::task::yield_now().await;
@@ -587,10 +650,12 @@ mod tests {
     async fn only_a_lost_session_is_reopened() {
         for (error, again) in [
             (Error::Transport, true),
-            (Error::Closing, true),
+            (Error::Closing(String::new()), true),
+            (Error::Left, false),
+            (Error::TooManyDevices(String::new()), false),
             (Error::Timeout, true),
             (Error::Kicked("spam".into()), false),
-            (Error::Banned, false),
+            (Error::Banned("spam".into()), false),
             (Error::Replaced, false),
             (Error::Identity, false),
             (Error::WrongPassword, false),
@@ -606,6 +671,7 @@ mod tests {
             Default::default(),
             None,
             true,
+            None,
             move || {
                 seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 std::future::ready(Err(Error::Transport))
@@ -623,7 +689,7 @@ mod tests {
 fn release_survives_a_full_command_queue() {
     let (tx, _rx) = tokio::sync::mpsc::channel(1);
     let (hold, mut state) = tokio::sync::watch::channel(None);
-    let remote = Remote(tx, hold);
+    let remote = Remote(tx, hold, Default::default());
     remote.voice(crate::voice::Command::Leave);
     assert_eq!(remote.0.capacity(), 0);
     remote.push_to_talk(Some(true));

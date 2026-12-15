@@ -179,6 +179,17 @@ impl Discovery {
         index: usize,
         password: Option<zeroize::Zeroizing<String>>,
     ) -> crate::session::Feed {
+        self.connect_to(index, password, None)
+    }
+
+    /// As `connect`, then join `channel` once connected, if still allowed:
+    /// for going back where the app closed (`NativeProfile::startup_target`).
+    pub fn connect_to(
+        &self,
+        index: usize,
+        password: Option<zeroize::Zeroizing<String>>,
+        channel: Option<String>,
+    ) -> crate::session::Feed {
         use crate::session::Error;
         let profile = self.profile.clone();
         crate::session::Feed::start(
@@ -186,6 +197,7 @@ impl Discovery {
             self.slot.clone(),
             Some(self.stopping.subscribe()),
             true,
+            channel,
             move || {
                 let (profile, password) = (profile.clone(), password.clone());
                 async move {
