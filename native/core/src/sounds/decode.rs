@@ -8,6 +8,12 @@ use symphonia::core::{
 const SECONDS: usize = 10;
 const RATE: usize = 48000;
 pub(super) fn decode(bytes: Vec<u8>) -> Option<Vec<f32>> {
+    decode_for(bytes, SECONDS)
+}
+
+/// Decodes up to `seconds` of sound to 48 kHz stereo; None past that, or
+/// for anything that is not sound.
+pub(super) fn decode_for(bytes: Vec<u8>, seconds: usize) -> Option<Vec<f32>> {
     let input = MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes)), Default::default());
     let mut reader = symphonia::default::get_probe()
         .probe(&Hint::new(), input, Default::default(), Default::default())
@@ -37,7 +43,7 @@ pub(super) fn decode(bytes: Vec<u8>) -> Option<Vec<f32>> {
     let mut frame = Vec::new();
     while let Some(packet) = reader.next_packet().ok()? {
         packet_count += 1;
-        if packet_count > 8192 {
+        if packet_count > 8192.max(seconds * 100) {
             return None;
         }
         if packet.track_id != id {
@@ -53,7 +59,7 @@ pub(super) fn decode(bytes: Vec<u8>) -> Option<Vec<f32>> {
             let channels = audio.spec().channels().count();
             if !(8000..=192000).contains(&rate)
                 || !(1..=2).contains(&channels)
-                || audio.frames() > rate * SECONDS
+                || audio.frames() > rate * seconds
             {
                 return None;
             }
@@ -69,7 +75,7 @@ pub(super) fn decode(bytes: Vec<u8>) -> Option<Vec<f32>> {
                 }
             }
         }
-        if out.len() > RATE * SECONDS * 2 {
+        if out.len() > RATE * seconds * 2 {
             return None;
         }
     }

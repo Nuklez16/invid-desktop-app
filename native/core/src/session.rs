@@ -315,6 +315,8 @@ pub enum Update {
 pub(crate) struct Retry {
     next: std::sync::Mutex<Option<std::time::Instant>>,
     now: tokio::sync::Notify,
+    /// The server's message when the session was lost to a restart.
+    restarting: std::sync::Mutex<Option<String>>,
 }
 
 #[derive(Clone)]
@@ -327,6 +329,16 @@ impl Remote {
     /// When the next attempt to reconnect is due, while reconnecting.
     pub fn next_retry(&self) -> Option<std::time::Instant> {
         *self.2.next.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// While reconnecting: the server's message (may be empty) when the
+    /// session was lost because the server is restarting, else None.
+    pub fn restarting(&self) -> Option<String> {
+        self.2
+            .restarting
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// Try to reconnect now instead of waiting for the next attempt.
@@ -458,6 +470,7 @@ impl Feed {
                             Retries::finish(&mut cycle, &token, Instant::now(), Outcome::Connected);
                         }
                         opened = true;
+                        *waits.restarting.lock().unwrap_or_else(|p| p.into_inner()) = None;
                         peer.rejoin = rejoin.take();
                         let result = tokio::select! {
                             biased;
@@ -490,6 +503,11 @@ impl Feed {
                 let Some(waiting) = cycle.as_mut() else {
                     break error;
                 };
+                // Kept through later failed attempts, as 1.0.0 kept saying so.
+                if let Error::Closing(message) = &error {
+                    *waits.restarting.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(message.clone());
+                }
                 if tx
                     .send(Some(Update::Reconnecting(waiting.number())))
                     .is_err()
