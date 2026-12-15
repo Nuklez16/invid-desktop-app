@@ -7,8 +7,10 @@
 //! declines it, Alt+B blocks.
 //!
 //! The core validates everything shown here. Text is drawn as plain text.
+mod compose;
 use super::ServerList;
 use crate::prompt::{Prompt, Step};
+use compose::Compose;
 use gpui::{
     Context, IntoElement, ParentElement, Styled, Task, Window, div, prelude::*, rgb, uniform_list,
 };
@@ -70,8 +72,7 @@ pub struct State {
     pub people: People,
     pub person: Option<usize>,
     pub thread: Option<Open>,
-    /// A message to a friend: their name and the text.
-    pub compose: Option<(String, Prompt)>,
+    compose: Option<Compose>,
     pub confirm: Option<Confirm>,
     pub status: String,
     list_scroll: gpui::UniformListScrollHandle,
@@ -118,7 +119,7 @@ impl State {
             return None;
         }
         match &self.compose {
-            Some((_, p)) => Some(p),
+            Some(c) => Some(c.editor()),
             None => self.thread.as_ref().map(|t| &t.draft),
         }
     }
@@ -127,7 +128,7 @@ impl State {
             return None;
         }
         match &mut self.compose {
-            Some((_, p)) => Some(p),
+            Some(c) => Some(c.editor_mut()),
             None => self.thread.as_mut().map(|t| &mut t.draft),
         }
     }
@@ -611,14 +612,18 @@ impl ServerList {
         let Some(core) = self.inbox.core.clone() else {
             return;
         };
-        if let Some((to, p)) = &self.inbox.compose {
+        if let Some(c) = &self.inbox.compose {
+            let p = &c.draft;
+            if c.picking || c.recipients.is_empty() {
+                return;
+            }
             if p.composing() || p.value.trim().is_empty() {
                 return;
             }
-            let (to, text) = (to.clone(), p.value.to_string());
+            let (to, text) = (c.recipients.join(", "), p.value.to_string());
 
             self.inbox.status = format!("Sending to {to}…");
-            let job = core.compose(vec![to.clone()], text);
+            let job = core.compose(c.recipients.clone(), text);
             return self.submit_draft(
                 job,
                 move |view, (id, _), cx| {
@@ -858,7 +863,7 @@ impl ServerList {
         let Some(i) = self.inbox.person else { return };
         let friends = self.inbox.people.friends.len();
         if let Some(friend) = self.inbox.people.friends.get(i) {
-            self.inbox.compose = Some((friend.username.clone(), Prompt::new(Step::Inbox)));
+            self.inbox.compose = Some(Compose::new(Some(friend.username.clone())));
         } else if i - friends < self.inbox.people.requests.len() {
             self.answer_request(i - friends, true, cx);
         }
@@ -957,12 +962,7 @@ impl ServerList {
             }
         }
         if self.inbox.compose.is_some() {
-            match k {
-                "enter" if fresh => self.send_inbox(cx),
-                "escape" => self.inbox.compose = None,
-                _ => return !ctrl,
-            }
-            return true;
+            return self.compose_key(k, fresh, cx) || !ctrl;
         }
         if alt && !ctrl && matches!(k, "p" | "m" | "a") && fresh {
             if self.inbox.pane == Pane::Conversations {
@@ -978,6 +978,7 @@ impl ServerList {
             return false;
         }
         match (self.inbox.pane, k) {
+            (_, "n") if alt && fresh => self.inbox.compose = Some(Compose::new(None)),
             (_, "escape") => self.toggle_inbox(cx),
             (_, "tab") => {
                 self.inbox.pane = match self.inbox.pane {
@@ -1183,14 +1184,8 @@ impl ServerList {
                 ),
             }));
         }
-        if let Some((to, p)) = &self.inbox.compose {
-            let text = p.display();
-            return panel
-                .child(format!(
-                    "Message to {to} · Shift+Enter new line · Enter sends · Esc cancels"
-                ))
-                .child(self.input_box(text, cx))
-                .into_any_element();
+        if self.inbox.compose.is_some() {
+            return panel.child(self.compose_panel(cx)).into_any_element();
         }
         if self.inbox.thread.is_some() {
             return panel.child(self.thread_panel(cx)).into_any_element();
@@ -1230,7 +1225,18 @@ impl ServerList {
                         self.inbox.people.requests.len()
                     )),
             );
-        panel = panel.child(tabs);
+        panel = panel.child(
+            tabs.child(
+                div()
+                    .id("compose")
+                    .cursor_pointer()
+                    .child("New message · Alt+N")
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.inbox.compose = Some(Compose::new(None));
+                        cx.notify();
+                    })),
+            ),
+        );
         match self.inbox.pane {
             Pane::Conversations => panel
                 .child(
@@ -1636,7 +1642,7 @@ mod tests {
     #[test]
     fn the_inbox_editor_exists_only_while_open() {
         let mut state = State {
-            compose: Some(("mira".into(), Prompt::new(Step::Inbox))),
+            compose: Some(Compose::new(Some("mira".into()))),
             ..Default::default()
         };
         assert!(state.editor().is_none());

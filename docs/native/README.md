@@ -155,3 +155,5 @@ Click a message to choose Reply, react, or, for your own messages, confirm delet
 A 403 or 404 while opening or paging through an Invid.au conversation closes that thread and ends its polling. Escape returns to the inbox. The fixture tests distinguish these responses from a transient failure and a signed-out session.
 
 In the inbox, choose a message and click Reply or press Alt+R. Escape cancels the reply. Shift+Enter inserts a line break. Sending, composing and editing retain the draft until success. Group threads list participants and direct conversations blocked by you offer Unblock. These controls need a signed-in display check.
+
+New message (Alt+N in the inbox) lists friends. Enter searches Invid.au for the typed username. Click a result to add it, Tab to switch between recipients and the draft, and click a recipient to remove them. Up to 20 names are allowed. Unit tests cover duplicate names, the recipient limit and retaining the draft.

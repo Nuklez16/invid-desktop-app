@@ -82,7 +82,8 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 - [ ] Text channel extras: attachment transfers and threads.
 - [~] Invid.au messaging: inbox, threads, send/edit/delete/react, pin/mute/archive, friends and requests, block, compose from friends; polling with backoff.
 - [~] Inbox replies, group participants, unblock and multiline composition.
-- [ ] Messaging extras: "To:" people picker, mention and emoji pickers, spelling, photos and GIFs (upload, fetch, gallery), drag and drop, downloads.
+- [~] New message recipient picker, including username search and group composition.
+- [ ] Messaging extras: mention and emoji pickers, spelling, photos and GIFs (upload, fetch, gallery), drag and drop, downloads.
 - [x] Closed or inaccessible conversation ends polling and shows a dedicated error (fixture tested).
 - [ ] Notifications, unread badges, sounds, taskbar.
 
