@@ -13,6 +13,7 @@ async fn main() {
             status.online, status.max_users, status.password_required
         ),
         Err(Failure::Untrusted(_)) => println!("Untrusted"),
+        Err(Failure::Changed(_)) => println!("Identity(ChangedCertificate)"),
         Err(error) => println!("{error:?}"),
     }
 }

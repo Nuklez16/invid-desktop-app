@@ -30,6 +30,7 @@ cargo fmt -p invid-core -p invid-shell --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo build --locked -p invid-core --examples
+node ../scripts/test-direct-discovery.mjs
 cargo build --locked -p invid-core --example share_probe --features test-source
 
 # Keep secrets and test identities out of the running desktop session.
@@ -39,16 +40,35 @@ mkdir "$scratch"/{home,run,data,config,cache}
 export HOME="$scratch/home" XDG_RUNTIME_DIR="$scratch/run" XDG_DATA_HOME="$scratch/data"
 export XDG_CONFIG_HOME="$scratch/config" XDG_CACHE_HOME="$scratch/cache" INVID_TEST_PROTECTED=1
 dbus-run-session -- bash -eu -o pipefail <<'TEST'
-head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+# Keep the daemon attached to this test session. If D-Bus replaces it,
+# fail at the fixture boundary instead of prompting for a keyring password.
+head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --foreground --unlock --components=secrets >/dev/null &
+keyring=$!
+trap 'kill "$keyring" 2>/dev/null || true; wait "$keyring" || true' EXIT
+check_keyring() {
+  kill -0 "$keyring"
+  local owner
+  owner=$(gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+    --method org.freedesktop.DBus.GetConnectionUnixProcessID org.freedesktop.secrets)
+  [[ $owner == "(uint32 $keyring,)" ]] || { echo 'Disposable keyring changed.' >&2; exit 1; }
+}
+gdbus wait --session --timeout 10 org.freedesktop.secrets
+check_keyring
 cargo test -p invid-core --locked -- --ignored --test-threads=1
 probes="$desktop/native/target/debug/examples"
 control="$server/native/target/debug/invid-control"
 peer="$server/native/target/debug/examples/peer"
 cd "$server"
+check_keyring
 node native/control/tests/session.mjs "$probes/session_probe" --native "$control" "$peer"
+check_keyring
 node native/control/tests/voice.mjs "$control" "$peer" "$probes/voice_probe"
 cd "$desktop"
+check_keyring
 node native/core/tests/text.mjs "$control" "$peer" "$probes/text_probe"
+check_keyring
 node native/core/tests/moderation.mjs "$control" "$probes/moderation_probe"
+check_keyring
 node native/core/tests/share.mjs "$control" "$probes/share_probe"
+check_keyring
 TEST
