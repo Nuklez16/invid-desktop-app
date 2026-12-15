@@ -16,8 +16,8 @@ All replacements below are pending acceptance. Match the [existing design](../fr
 | Inbox, thread, people, pin, mute, archive, edit, delete, reactions | 02-thread, 10–12 menus, 17-message-keyboard | Virtualised GPUI lists with keyboard actions, focus restoration and polling |
 | Friends, requests, block, compose, mentions, emoji, spelling | 03-friends, 04-compose, 13-menu-spelling | Native text input and IME, suggestions, personal dictionary and picker |
 | Photos, GIFs, gallery, drag and drop, downloads | 13-attach, 14-drop, 15-menu-photo | Validated media decoding, Rust transfers and OS save/open |
-| Notifications, unread, sound and taskbar | 05-notifications | Private system alerts, unread counts and system bell. Sound packs and taskbar badges pending |
-| Settings, shortcuts, away, security, diagnostics | 18-dialog-short-window, 19-settings-messages | Five GPUI tabs and redacted diagnostics tested on Xvfb. App-wide focus order, scaling and reduced motion pending |
+| Notifications, unread, sound and taskbar | 05-notifications | Private system alerts, unread counts and system bell. Protected packs and audio preview tested. Windows taskbar badge pending |
+| Settings, shortcuts, away, security, diagnostics | 18-dialog-short-window, 19-settings-messages | Seven GPUI tabs, scale, reduced motion and redacted diagnostics tested on Xvfb. App-wide focus review pending |
 | Saved servers, trust, resume, cancellation | voice-startup-server, voice-connection.spec | Direct pinned TLS, generation ownership, retry policy and explicit identity change refusal |
 | Channel tree, categories, members, context menus, drag, log | voice-modes and voice-polish specs | Virtualised GPUI panes with stable selection and permission checks |
 | Roles, overrides, bans, timeout, poke, multi-device | voice-community.spec | Typed Protocol 2 commands with refusal handling |
@@ -194,7 +194,7 @@ Spelling uses the legacy Australian dictionary offline with Spellbook. Right-cli
 
 The header shows the inbox unread count and an Account menu. Opening the app with a remembered account starts list polling. The active thread stops marking reads when the window loses focus. The website receives a boolean heartbeat roughly once a minute and an early update on returning from idle. Activity currently uses window input on both platforms. System-wide Windows idle, activity before opening a hidden startup window, and real website presence remain to verify or complete.
 
-A private Linux StatusNotifier watcher exercised Open, Mute, Unmute and Quit, including late watcher registration and a hidden launch with no window yet. Check tray minimize and restore on real desktops. Tab and Shift+Tab move among Audio, Shortcuts, Security, Away and Diagnostics. Clipboard diagnostics use an explicit list of fields without addresses, account names, device IDs or message contents.
+A private Linux StatusNotifier watcher exercised Open, Mute, Unmute and Quit, including late watcher registration and a hidden launch with no window yet. Check tray minimize and restore on real desktops. Tab and Shift+Tab move among Audio, Appearance, Sound, Shortcuts, Security, Away and Diagnostics. Clipboard diagnostics use an explicit list of fields without addresses, account names, device IDs or message contents.
 
 Alt+L opens a 200-entry local event log per connection. The protected three-client moderation fixture covered connections, signed pokes, mute and disconnect. Check filters, unread count, clear and mute controls on a display.
 
@@ -223,3 +223,11 @@ The tray reflects unread conversations even when a minimized window stops repain
 ### Channel and category management
 
 A member with channel management permission can create a voice channel, text channel or category. Right-click to rename, change a channel topic or description, move it between categories or change a category icon. The protected three-client test exercised creation, rename, topic and icon changes, observation from another client and refusal for a stale snapshot or an ordinary member. Verify dialogs, keyboard input and focus on a display. Permission overrides, file management, defaults, limits and confirmed deletion remain open.
+
+### Appearance and sound
+
+On Xvfb, changing scale to 125% and enabling reduced motion survived restart. A left step then selected 110%. Check the layout on physical displays at every scale.
+
+Sound supports the 19 voice events, quiet settings and separate mentions. P cycles packs and I imports event files such as `mic_muted.wav` or `connected.mp3`. Select an event with Up or Down, toggle it with Space, change the level with Left or Right and preview with Enter. Imported clips are bounded to ten seconds and the pack to 20 MiB. The protected keyring test covered round trips and refusal to overwrite corrupt data. Missing clips fall back to tones. Linux speech uses local espeak-ng or espeak when available. Windows still uses tones for spoken cues.
+
+A private PipeWire sink recorded a signed-out preview with peak amplitude 3539 out of 32767. The settings file reflected a 70% level and a disabled connection cue. Check bridge packs on real devices and add pack removal.

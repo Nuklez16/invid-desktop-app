@@ -1,6 +1,6 @@
 # Invid 1.1.0 — development and release checklist
 
-Moves Invid Desktop (Tauri + Preact → native Rust/GPUI, `native/`) and Invid Voice Server (Node.js → native Rust, `/srv/invid-voice-server/native/`) to 1.1.0. Status as of 15 December 2026: 64 of 82 work items implemented (78%), including 30 tested on Linux. Counts exclude standing rules and give each item equal weight. Both repositories' `develop` branches hold all finished work; nothing is on `master`.
+Moves Invid Desktop (Tauri + Preact → native Rust/GPUI, `native/`) and Invid Voice Server (Node.js → native Rust, `/srv/invid-voice-server/native/`) to 1.1.0. Status as of 15 December 2026: 66 of 84 work items implemented (79%), including 30 tested on Linux. Counts exclude standing rules and give each item equal weight. Both repositories' `develop` branches hold all finished work; nothing is on `master`.
 
 Evidence for each item lives in `docs/native/README.md` (desktop, including the feature parity matrix) and `docs/native-migration.md` in the server repository.
 
@@ -50,14 +50,15 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 
 ## M4 — GPUI interface screens and quality
 
-- [~] Server list, channels and members, voice bar, Settings (audio profile and audio controls), text panel, member action menu, stage, inbox. Compiled and unit-tested. Xvfb covered welcome, setup, recovery and all five Settings tabs. Check all screens on the target desktops.
+- [~] Server list, channels and members, voice bar, Settings (audio profile and audio controls), text panel, member action menu, stage, inbox. Compiled and unit-tested. Xvfb covered welcome, setup, recovery and all seven Settings tabs. Check all screens on the target desktops.
 - [~] Window position and size remembered; UI refresh paused while hidden.
 - [~] Window title, account menu and presence. Activity uses input within Invid. Check signed-in behavior and Windows system idle detection.
 - [~] Tray controls. Xvfb verified Open, Mute and Quit with early and late Linux tray hosts. Check Windows and desktop minimize behavior.
 - [~] Single instance and autostart. Linux activation tested under Xvfb. Check desktop login and Windows.
 - [~] Shortcuts, Security and Diagnostics tabs, keyboard navigation and redacted clipboard diagnostics.
 - [~] Manual and automatic Away, idle timeout, temporary mute and deafen. Check on real calls.
-- [ ] App-wide tab order, scaling and reduced motion.
+- [~] Appearance settings for 80–150% scaling and reduced motion. Xvfb verified persistence. Check Windows and Wayland.
+- [ ] App-wide tab order and focus review.
 - [~] Local server log and filters. Protected fixture passed, desktop review pending.
 - [~] Channel context actions and drag within the same category and channel type. Reordering tested through the Rust server. Check pointer behavior.
 - [~] Create and edit channels and categories, including icons, descriptions and category moves. Protected multi-client fixture passed. Check GPUI dialogs.
@@ -104,7 +105,8 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 - [~] Private system notifications, unread badges and window attention. Check on both desktops.
 - [~] Unread tray count and Linux launcher badge. D-Bus probe passed. Verify on installed desktops.
 - [ ] Windows taskbar overlay.
-- [ ] Sound packs.
+- [~] Sound packs, protected imports, event controls and previews. Private PipeWire recording verified. Check physical devices, Windows and legacy packs.
+- [ ] Pack removal and native Windows spoken cues.
 
 ## M7 — Networking and security
 

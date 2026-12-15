@@ -1,6 +1,10 @@
 //! Settings sections and keyboard navigation. Audio choices are saved through
 //! the same profile and live session used by the voice controls.
+mod appearance;
 mod details;
+
+use appearance::AppearanceRow;
+pub(super) use appearance::DisplayPreferences;
 
 use super::{ServerList, integration};
 use gpui::{Context, KeyDownEvent, div, prelude::*, px, rgb};
@@ -66,6 +70,8 @@ pub enum Action {
 enum Section {
     #[default]
     Audio,
+    Appearance,
+    Sounds,
     Shortcuts,
     Security,
     Away,
@@ -73,8 +79,10 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::Audio,
+        Self::Appearance,
+        Self::Sounds,
         Self::Shortcuts,
         Self::Security,
         Self::Away,
@@ -84,6 +92,8 @@ impl Section {
     fn label(self) -> &'static str {
         match self {
             Self::Audio => "Audio",
+            Self::Appearance => "Appearance",
+            Self::Sounds => "Sound",
             Self::Shortcuts => "Shortcuts",
             Self::Security => "Security",
             Self::Away => "Away",
@@ -104,6 +114,8 @@ impl Section {
 pub struct Settings {
     section: Section,
     details_scroll: gpui::ScrollHandle,
+    appearance_row: AppearanceRow,
+    display_error: bool,
     copied: bool,
     /// Index into the rows of the highlighted row.
     pub row: usize,
@@ -131,6 +143,8 @@ impl Settings {
         Self {
             section: Section::Audio,
             details_scroll: Default::default(),
+            appearance_row: AppearanceRow::Scale,
+            display_error: false,
             copied: false,
             row,
             scroll: Default::default(),
@@ -301,6 +315,14 @@ impl ServerList {
         if pressed == "tab" && !event.is_held {
             let section = settings.section.next(key.modifiers.shift);
             self.show_settings_section(section, cx);
+        } else if pressed == "escape" && settings.section != Section::Audio {
+            self.close_settings(cx);
+        } else if settings.section == Section::Appearance {
+            self.appearance_key(pressed, event.is_held, cx);
+        } else if settings.section == Section::Sounds {
+            if !event.is_held && pressed != "tab" {
+                self.sound_key(pressed, cx);
+            }
         } else if settings.section == Section::Audio {
             match settings.key(pressed, event.is_held) {
                 Some(Action::Move(row)) => {
@@ -316,7 +338,6 @@ impl ServerList {
             cx.notify();
         } else {
             match pressed {
-                "escape" => self.close_settings(cx),
                 "m" if !event.is_held && settings.section == Section::Away => {
                     self.change_away(true, cx)
                 }
@@ -324,7 +345,7 @@ impl ServerList {
                     Section::Shortcuts => self.record(cx),
                     Section::Away => self.change_away(false, cx),
                     Section::Diagnostics => self.copy_diagnostics(cx),
-                    Section::Audio | Section::Security => {}
+                    Section::Audio | Section::Appearance | Section::Sounds | Section::Security => {}
                 },
                 "up" | "down" | "pageup" | "pagedown" | "home" | "end" => {
                     let scroll = &settings.details_scroll;
@@ -723,6 +744,9 @@ mod tests {
     fn settings_sections_cycle_in_both_directions() {
         assert_eq!(Section::Audio.next(true), Section::Diagnostics);
         assert_eq!(Section::Diagnostics.next(false), Section::Audio);
+        assert_eq!(Section::Audio.next(false), Section::Appearance);
+        assert_eq!(Section::Appearance.next(false), Section::Sounds);
+        assert_eq!(Section::Sounds.next(false), Section::Shortcuts);
         assert_eq!(Section::Shortcuts.next(false), Section::Security);
         assert_eq!(Section::Security.next(true), Section::Shortcuts);
     }

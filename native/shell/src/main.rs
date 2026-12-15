@@ -10,6 +10,7 @@ mod members;
 mod prompt;
 mod ptt;
 mod settings;
+mod sounds;
 mod spelling;
 mod stage;
 mod startup;
@@ -29,6 +30,7 @@ use std::{env, io, path::Path, process::ExitCode};
 struct ServerList {
     identity: identity::Identity,
     away: away::Away,
+    display: settings::DisplayPreferences,
     spelling: spelling::Spelling,
     alerts: alerts::Alerts,
     ptt: ptt::Binding,
@@ -367,6 +369,7 @@ impl ServerList {
 
     fn stop(&mut self, cx: &mut Context<Self>) {
         self.pending.take();
+        self.alerts.sounds.end("disconnected", self.alerts.quiet);
         self.alerts.reset(cx);
         self.text_view = Default::default();
         self.generation += 1;
@@ -632,6 +635,9 @@ impl ServerList {
                     update,
                     Some(Update::Ready(_) | Update::Synchronising | Update::Reconnecting(_))
                 );
+                let ready = matches!(update, Some(Update::Ready(_)));
+                let lost = matches!(update, Some(Update::Reconnecting(_)));
+                let kicked = matches!(update, Some(Update::Ended(Error::Kicked(_))));
                 let retrying = match update {
                     Some(Update::Reconnecting(attempt)) => {
                         format!("Connection lost · reconnecting (attempt {attempt} of 15)")
@@ -708,6 +714,20 @@ impl ServerList {
                             fingerprint,
                             changed,
                         }));
+                    }
+                    if ready {
+                        view.voice_feedback(&voice, &members, &board);
+                    } else if lost || !connected {
+                        view.alerts.sounds.end(
+                            if kicked {
+                                "kicked"
+                            } else if lost {
+                                "connection_lost"
+                            } else {
+                                "disconnected"
+                            },
+                            view.alerts.quiet,
+                        );
                     }
                     view.connected = connected;
                     view.lines = lines(&channels, &members, &voice);
@@ -829,6 +849,7 @@ impl ServerList {
 
 impl Render for ServerList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.display.apply_scale(window);
         let unread = self.inbox.unread();
         tray::set_unread(cx, unread);
         let title = if unread == 0 {
@@ -866,6 +887,7 @@ impl Render for ServerList {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .flex_wrap()
                     .child(div().text_xl().child("Invid"))
                     .child(self.inbox_button(cx))
@@ -1452,6 +1474,8 @@ fn launch(
     *slot.borrow_mut() = Some(worker.clone());
     let discovery = worker.clone();
     let unconfigured = profile.is_unconfigured();
+    let display = settings::DisplayPreferences::load(profile.folder());
+    cx.set_reduce_motion(display.reduce_motion());
     let profile_for_view = profile.clone();
 
     let root = profile.folder().to_path_buf();
@@ -1527,6 +1551,7 @@ fn launch(
                     });
                     ServerList {
                         identity: Default::default(),
+                        display,
                         away: away::Away::new(profile_for_view.away_preferences()),
                         spelling: spelling::Spelling::new(profile_for_view.folder().to_path_buf()),
                         alerts: alerts::Alerts::new(window, &profile_for_view),

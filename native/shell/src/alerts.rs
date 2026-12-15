@@ -14,6 +14,7 @@ const CHANNEL: &str = "invid-channel";
 const INBOX: &str = "invid-inbox";
 
 pub(super) struct Alerts {
+    pub sounds: crate::sounds::Sounds,
     window: AnyWindowHandle,
     pub focused: bool,
     pub quiet: bool,
@@ -61,8 +62,9 @@ fn unseen(sent: &mut HashMap<String, u64>, channel: &str, id: u64) -> bool {
 }
 
 impl Alerts {
-    pub fn new(window: &Window, profile: &NativeProfile) -> Self {
+    pub fn new(window: &Window, profile: &std::sync::Arc<NativeProfile>) -> Self {
         Self {
+            sounds: crate::sounds::Sounds::new(profile),
             window: window.window_handle(),
             focused: window.is_window_active(),
             quiet: load_quiet(profile.folder()).unwrap_or_else(|| profile.mute_notifications()),
@@ -105,7 +107,7 @@ impl Alerts {
         let (window, flash, sound) = (
             self.window,
             self.flash && !self.focused,
-            self.sound && !self.focused,
+            tag == INBOX && self.sound && !self.focused,
         );
         cx.defer(move |cx| {
             let _ = window.update(cx, |_, w, _| {
@@ -134,6 +136,10 @@ impl Alerts {
             }
         }
         if let Some(mention) = alert {
+            if !self.quiet {
+                self.sounds
+                    .play(if mention { "mention" } else { "message" });
+            }
             self.announce(
                 CHANNEL,
                 if mention {

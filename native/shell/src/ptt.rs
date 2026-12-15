@@ -61,6 +61,13 @@ impl ServerList {
         if down == Some(true) && self.ptt.down {
             return;
         }
+        if self.ptt.down != (down == Some(true)) && self.connected && !self.alerts.quiet {
+            self.alerts.sounds.play(if down == Some(true) {
+                "ptt_on"
+            } else {
+                "ptt_off"
+            });
+        }
         self.ptt.down = down == Some(true);
         if let Some(r) = &self.remote {
             r.push_to_talk(down);

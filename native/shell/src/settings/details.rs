@@ -10,6 +10,8 @@ pub(super) fn view(
 ) -> Div {
     match section {
         Section::Audio => unreachable!(),
+        Section::Appearance => super::appearance::view(owner, settings, cx),
+        Section::Sounds => owner.sound_settings(cx),
         Section::Away => owner.away_settings(cx),
         Section::Shortcuts => shortcuts(owner, settings, cx),
         Section::Security => security(owner, settings),
@@ -17,7 +19,7 @@ pub(super) fn view(
     }
 }
 
-fn scroll(settings: &Settings) -> gpui::Stateful<Div> {
+pub(super) fn scroll(settings: &Settings) -> gpui::Stateful<Div> {
     div()
         .id("settings-details")
         .track_scroll(&settings.details_scroll)

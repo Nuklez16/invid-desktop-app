@@ -3,7 +3,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/../native"
 cargo build --locked -p invid-core --example seed_profile
-cargo build --locked -p invid-shell --bin invid-shell
+if [[ -n ${INVID_TEST_SHELL:-} ]]; then
+  [[ $INVID_TEST_SHELL == /* && -x $INVID_TEST_SHELL ]]
+else
+  cargo build --locked -p invid-shell --bin invid-shell
+fi
 umask 077
 root=$(mktemp -d)
 cleanup() {
@@ -27,7 +31,7 @@ export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json
 xvfb-run -a dbus-run-session -- bash -eu -o pipefail <<'TEST'
 head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --unlock --components=secrets >/dev/null
 profile="$HOME/profile"
-app=target/debug/invid-shell
+app=${INVID_TEST_SHELL:-target/debug/invid-shell}
 mkdir -m 700 "$HOME/empty"
 if timeout 10 "$app" "$HOME/empty" 2>"$HOME/missing"; then exit 1; fi
 grep -q 'Cannot open the protected profile' "$HOME/missing"
@@ -104,7 +108,7 @@ for _ in {1..20}; do
 done
 test ! -e "$entry"
 # Exercise every settings section, then verify the two Away controls.
-for section in shortcuts security away diagnostics; do
+for section in appearance sound shortcuts security away diagnostics; do
   xdotool key Tab
   sleep 0.35
   import -window "$id" "target/profile-$section.png"
