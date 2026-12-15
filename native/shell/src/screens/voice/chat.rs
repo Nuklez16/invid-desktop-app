@@ -370,7 +370,9 @@ impl Chat {
         cx.notify();
     }
 
-    fn send(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The box keeps the focus after sending, as 1.0.0's did.
+        window.focus(&self.composer.focus_handle(cx), cx);
         if let Some((_, chosen)) = self.picker {
             self.pick(chosen, cx);
             return;
@@ -999,6 +1001,11 @@ impl Chat {
                 }))
             })
             .into_any_element()
+    }
+
+    /// Puts the caret in the message box (after sending, as 1.0.0 did).
+    pub fn focus_composer(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.composer.focus_handle(cx), cx);
     }
 
     /// Saves the Members grouping and whether Members or the log is open.
@@ -2165,7 +2172,7 @@ impl Chat {
                                     })),
                             )
                             .child({
-                                let send = IconButton::new("vsend", "send", "Send")
+                                let send = IconButton::new("vsend", "send", "Send message")
                                     .medium()
                                     .icon_size(theme::sp(20.))
                                     .on_click(cx.listener(|this, _, w, cx| this.send(w, cx)));

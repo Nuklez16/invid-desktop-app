@@ -284,7 +284,7 @@ pub fn render(
         Ask::Bans => bans(screen, dismiss, cx),
         Ask::MemberRoles(user) => member_roles(screen, user, dismiss, cx),
         Ask::Roles => super::roles::render(screen, dismiss, cx),
-        Ask::Files(channel) => files(screen, channel, dismiss, cx),
+        Ask::Files(channel) => super::files::render(screen, channel, dismiss, cx),
         Ask::Permissions(channel) => permissions(screen, channel, dismiss, cx),
     }
 }
@@ -684,95 +684,6 @@ fn member_roles(
         .footer(
             Button::new("vmember-roles-close", "Done")
                 .primary()
-                .on_click(cx.listener(|this, _, _, cx| close(this, cx))),
-        )
-        .into_any_element()
-}
-
-fn files(
-    screen: &mut VoiceScreen,
-    channel: String,
-    dismiss: impl Fn(&mut Window, &mut gpui::App) + 'static,
-    cx: &mut Context<VoiceScreen>,
-) -> AnyElement {
-    let session = screen.session.read(cx);
-    let name = session
-        .connected_view()
-        .and_then(|v| model::find_channel(&v.channels, &channel).map(|c| c.name.to_owned()))
-        .unwrap_or_default();
-    let files = session
-        .connected_view()
-        .and_then(|v| v.voice.channel_change.clone())
-        .and_then(|r| r.files);
-    if files.is_none() {
-        super::channels::manage(
-            session,
-            Change::ListFiles {
-                channel: channel.clone(),
-            },
-        );
-    }
-    let mut body = div().flex().flex_col().gap(theme::sp(4.));
-    match files {
-        None => body = body.child(div().text_color(theme::TEXT_3).child("Loading…")),
-        Some(list) if list.files.is_empty() => {
-            body = body.child(
-                div()
-                    .text_color(theme::TEXT_3)
-                    .child("No files in this channel yet."),
-            )
-        }
-        Some(list) => {
-            for (i, f) in list.files.iter().enumerate() {
-                let file = f.clone();
-                body = body.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(theme::sp(8.))
-                        .py(theme::sp(4.))
-                        .child(Icon::new("draft").size(theme::sp(18.)).color(theme::TEXT_3))
-                        .child(div().flex_1().truncate().child(f.name.clone()))
-                        .child(
-                            div()
-                                .text_size(theme::TEXT_META)
-                                .text_color(theme::TEXT_3)
-                                .child(model::format_bytes(f.size)),
-                        )
-                        .child(Button::new(("vfile-save", i), "Download").small().on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                let Some(dir) = dirs::download_dir().or_else(dirs::home_dir) else {
-                                    return;
-                                };
-                                let dialog = cx.prompt_for_new_path(&dir, Some(&file.name));
-                                let session = this.session.clone();
-                                let file = file.clone();
-                                cx.spawn(async move |_, cx| {
-                                    let Ok(Ok(Some(path))) = dialog.await else {
-                                        return;
-                                    };
-                                    session.update(cx, |s, _| {
-                                        let (command, _reply) = Command::transfer_file(
-                                            invid_core::sidebar::FileTransfer::Download {
-                                                file,
-                                                path,
-                                            },
-                                        );
-                                        s.send(command);
-                                    });
-                                })
-                                .detach();
-                            }),
-                        )),
-                );
-            }
-        }
-    }
-    Dialog::new("vfiles", format!("Files in #{name}"), dismiss)
-        .width(theme::sp(560.))
-        .child(body)
-        .footer(
-            Button::new("vfiles-close", "Close")
                 .on_click(cx.listener(|this, _, _, cx| close(this, cx))),
         )
         .into_any_element()

@@ -145,6 +145,9 @@ pub struct ChannelFile {
     pub uploader: FileUploader,
     #[serde(default)]
     pub meta: Value,
+    /// When it went up, in milliseconds; 0 when the server did not say.
+    #[serde(default)]
+    pub created_at: u64,
 }
 
 pub enum FileTransfer {

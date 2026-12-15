@@ -97,6 +97,8 @@ pub enum ConfirmRun {
     RemoveDevice(String),
     DeleteRole(String),
     Unban(u64),
+    /// A channel's file: the channel and the file.
+    DeleteFile(String, String),
 }
 
 pub struct VoiceScreen {
@@ -111,6 +113,9 @@ pub struct VoiceScreen {
     pub(super) ask: Option<Ask>,
     /// The Roles dialog's state while it is open.
     pub(super) roles: Option<super::roles::RolesEditor>,
+    /// The Files dialog's uploads, going or failed.
+    pub(super) uploads: Vec<super::files::Upload>,
+    pub(super) next_upload: u64,
     pub(super) confirm: Option<(Confirm, ConfirmRun)>,
     pub(super) fields: Fields,
     pub(super) drag: super::sidebar::Drag,
@@ -236,6 +241,8 @@ impl VoiceScreen {
             channels_scroll: ScrollHandle::new(),
             ask: None,
             roles: None,
+            uploads: Vec::new(),
+            next_upload: 0,
             confirm: None,
             fields,
             drag: Default::default(),
@@ -484,6 +491,10 @@ impl VoiceScreen {
                 session.update(cx, |s, _| s.request(Request::DeleteRole(id)))
             }
             ConfirmRun::Unban(id) => session.update(cx, |s, _| s.request(Request::Unban(id))),
+            ConfirmRun::DeleteFile(channel, file) => {
+                let change = invid_core::sidebar::Change::DeleteFile { channel, file };
+                let _ = super::channels::manage(session.read(cx), change);
+            }
         }
         let _ = window;
         cx.notify();

@@ -4,6 +4,7 @@
 pub mod channels;
 pub mod chat;
 pub mod dialogs;
+pub mod files;
 pub mod fixtures;
 pub mod hotkeys;
 pub mod lines;
