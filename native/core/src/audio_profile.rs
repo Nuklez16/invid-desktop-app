@@ -492,3 +492,61 @@ mod tests {
         assert_eq!(cycle_device("gone", &list, false, 1), "o");
     }
 }
+
+/// One sample shared with the audio thread. A stopped source decays to zero
+/// on the next read. No PCM or level is put on the network.
+#[derive(Default)]
+pub struct Meter(std::sync::Arc<std::sync::atomic::AtomicU32>);
+
+impl Meter {
+    pub fn subscribe(&self) -> crate::voice::Command {
+        crate::voice::Command::Meter(std::sync::Arc::downgrade(&self.0))
+    }
+
+    pub fn percent(&self) -> u8 {
+        let rms = f32::from_bits(self.0.swap(0, std::sync::atomic::Ordering::Relaxed));
+        if !rms.is_finite() || rms <= 0.0 {
+            return 0;
+        }
+        ((1.0 + 20.0 * rms.log10() / 70.0).clamp(0.0, 1.0) * 100.0).round() as u8
+    }
+
+    /// Explicit local loopback. Dropping the handle disconnects the worker.
+    pub fn test(&self, prefs: &AudioPrefs, devices: &[AudioDevice]) -> io::Result<MicTest> {
+        let mut config = prefs.engine_fields(Some(devices));
+        config["allowed"] = true.into();
+        config["held"] = true.into();
+        config["transmit"] = "continuous".into();
+        let options = serde_json::from_value(config)?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let slot = self.0.clone();
+        let worker = std::thread::Builder::new()
+            .name("invid-mic-test".into())
+            .spawn(move || {
+                let _ = invid_engine::monitor::run(options, rx, |_, _, rms| {
+                    slot.store(rms.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                    true
+                });
+            })?;
+        Ok(MicTest { _stop: tx, worker })
+    }
+}
+pub struct MicTest {
+    _stop: std::sync::mpsc::Sender<invid_engine::monitor::Options>,
+    worker: std::thread::JoinHandle<()>,
+}
+impl MicTest {
+    pub fn ended(&self) -> bool {
+        self.worker.is_finished()
+    }
+}
+
+#[test]
+fn meter_is_bounded_and_clears_when_input_stops() {
+    let m = Meter::default();
+    for (value, expected) in [(0., 0), (f32::NAN, 0), (0.01, 43), (1., 100), (2., 100)] {
+        m.0.store(value.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(m.percent(), expected);
+        assert_eq!(m.percent(), 0);
+    }
+}

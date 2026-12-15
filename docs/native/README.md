@@ -127,3 +127,7 @@ Registration starts read-only, virtualised channel and online member lists. The 
 In Audio settings choose Push to talk, then record a function key or a letter with Ctrl, Alt or Super. Backspace clears the key. The release delay ranges from zero to one second. Wayland uses GlobalShortcuts and shows the desktop's assigned trigger. X11 and Windows use global-hotkey. A failed registration shows a focus-only warning. The previous app's imported push-to-talk setting still starts muted.
 
 The shortcut state travels separately from the bounded command queue. Linux tests cover recording, release limits and revocation with the queue full. On each desktop, check permission denial, a conflicting key, press and release while another app has focus, focus loss in local mode, mute, switching channels and reconnecting while holding the key. Verify with a second listener that revocation stops transmission and that reconnecting requires a fresh press.
+
+### Audio meter
+
+On 15 December 2026, Xvfb with software Vulkan showed the GPUI welcome and Audio screens. Recording F8 persisted the shortcut and reported a system-wide X11 binding. In an isolated PipeWire session, a generated tone routed to a virtual microphone raised the local loopback meter from 0% to 66%. The in-call meter reads the active gate through a local atomic slot. Closing Settings drops the subscription and stops any local test. Check physical devices, the call meter, Windows and Wayland separately.

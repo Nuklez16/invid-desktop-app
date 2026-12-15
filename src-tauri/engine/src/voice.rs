@@ -148,6 +148,14 @@ impl Microphone {
         }
         Ok(())
     }
+    pub(crate) fn input_level(&self) -> f32 {
+        if self.capturing && self.active.strong_count() > 0 {
+            self.gate.rms()
+        } else {
+            0.
+        }
+    }
+
     pub fn activity(&self) -> Activity {
         if self.active.strong_count() == 0 {
             Activity::default()

@@ -17,6 +17,8 @@ use std::{
 use tokio::sync::mpsc;
 
 pub enum Input {
+    /// A local RMS sample slot, owned by the open settings panel.
+    Meter(std::sync::Weak<std::sync::atomic::AtomicU32>),
     #[cfg(devices)]
     Surface(u64, Option<invid_devices::video::Surface>),
     Local(String),
@@ -101,6 +103,7 @@ const GRACE: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 struct State {
+    meter: std::sync::Weak<std::sync::atomic::AtomicU32>,
     generation: String,
     channel: String,
     room: Option<Room>,
@@ -543,6 +546,9 @@ impl State {
             event["channelId"] = json!(self.channel);
             emit(event)
         });
+        if let Some(slot) = self.meter.upgrade() {
+            slot.store(audio.mic.input_level().to_bits(), std::sync::atomic::Ordering::Relaxed);
+        }
         let speaking = audio.mic.activity().speaking;
         if audio.local != speaking {
             audio.local = speaking;
@@ -881,6 +887,10 @@ impl State {
                 if let Some((audio, _)) = self.sending() {
                     audio.shares.display(user, rect)
                 }
+                return Ok(());
+            }
+            Input::Meter(slot) => {
+                self.meter = slot;
                 return Ok(());
             }
             Input::Local(record) => match serde_json::from_str(&record) {

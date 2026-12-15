@@ -58,11 +58,18 @@ pub enum Action {
 pub struct Settings {
     /// Index into the rows of the highlighted row.
     pub row: usize,
+    pub scroll: gpui::ScrollHandle,
     /// The profile in effect, marked in the list.
     pub current: Profile,
     pub audio: AudioPrefs,
     /// The endpoints listed when the panel opened.
     pub devices: Vec<AudioDevice>,
+    meter: invid_core::audio_profile::Meter,
+    test: Option<invid_core::audio_profile::MicTest>,
+    failed: bool,
+    subscribed: bool,
+    level: u8,
+    refresh: Option<gpui::Task<()>>,
 }
 
 impl Settings {
@@ -71,9 +78,16 @@ impl Settings {
         let row = Profile::ALL.iter().position(|p| *p == current).unwrap_or(0);
         Self {
             row,
+            scroll: Default::default(),
             current,
             audio,
             devices,
+            meter: Default::default(),
+            test: None,
+            failed: false,
+            subscribed: false,
+            level: 0,
+            refresh: None,
         }
     }
 
@@ -140,10 +154,9 @@ impl Settings {
 /// then the values the profile prefers.
 pub fn row_label(profile: Profile, current: bool) -> String {
     format!(
-        "{} {} · {} ms frames · {} kbps · {} ms jitter",
+        "{} {} · {} kbps · {} ms jitter",
         if current { "●" } else { "○" },
         profile.label(),
-        profile.preferred_frame_ms(),
         profile.preferred_bitrate() / 1000,
         profile.jitter_target().as_millis(),
     )
@@ -202,7 +215,57 @@ impl ServerList {
         } else {
             self.profile.audio_prefs()
         };
-        Settings::new(self.profile.voice_profile(), audio, devices)
+        let mut panel = Settings::new(self.profile.voice_profile(), audio, devices);
+        let timer = cx.background_executor().clone();
+        panel.refresh = Some(cx.spawn(async move |this, cx| {
+            loop {
+                timer.timer(std::time::Duration::from_millis(80)).await;
+                if this.update(cx, |v, cx| v.refresh_meter(cx)).is_err() {
+                    return;
+                }
+            }
+        }));
+        panel
+    }
+
+    fn refresh_meter(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = &mut self.settings else { return };
+        if self.voice.joining || self.voice.channel.is_some() {
+            if s.test.take().is_some() {
+                cx.notify();
+            }
+            if !s.subscribed {
+                s.subscribed = self
+                    .remote
+                    .as_ref()
+                    .is_some_and(|r| r.try_voice(s.meter.subscribe()));
+            }
+        } else {
+            s.subscribed = false;
+            if s.test.as_ref().is_some_and(|t| t.ended()) {
+                s.test = None;
+                s.failed = true;
+                cx.notify();
+            }
+        }
+        let level = s.meter.percent();
+        if s.level != level {
+            s.level = level;
+            cx.notify();
+        }
+    }
+
+    fn toggle_test(&mut self, cx: &mut Context<Self>) {
+        if self.voice.joining || self.voice.channel.is_some() {
+            return;
+        }
+        let Some(s) = &mut self.settings else { return };
+        s.failed = false;
+        if s.test.take().is_none() {
+            s.test = s.meter.test(&s.audio, &s.devices).ok();
+            s.failed = s.test.is_none();
+        }
+        cx.notify();
     }
 
     pub(super) fn record(&mut self, cx: &mut Context<Self>) {
@@ -226,6 +289,8 @@ impl ServerList {
         }
         self.bind(&audio, cx);
         if let Some(s) = &mut self.settings {
+            s.test = None;
+            s.failed = false;
             s.audio = audio.sanitised();
         }
         cx.notify();
@@ -243,6 +308,7 @@ pub(super) fn view(
         div()
             .id(("setting", index))
             .h_8()
+            .flex_none()
             .px_3()
             .flex()
             .items_center()
@@ -250,24 +316,28 @@ pub(super) fn view(
             .when(index == settings.row, |row| row.bg(rgb(0x303036)))
             .hover(|style| style.bg(rgb(0x44444c)))
     };
-    let mut profiles = div().flex().flex_col();
-    let mut controls = div().flex().flex_col();
+    let mut items = Vec::new();
     for (index, row) in rows().into_iter().enumerate() {
         match row {
-            Row::Profile(profile) => {
-                profiles = profiles.child(
-                    line(index)
-                        .on_click(
-                            cx.listener(move |view, _, _, cx| view.choose_profile(profile, cx)),
-                        )
-                        .child(row_label(profile, profile == settings.current)),
-                )
-            }
+            Row::Profile(profile) => items.push(
+                line(index)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if let Some(s) = &mut view.settings {
+                            s.row = index;
+                        }
+                        view.choose_profile(profile, cx)
+                    }))
+                    .child(row_label(profile, profile == settings.current)),
+            ),
             _ => {
                 let next = settings.activate(index);
-                controls = controls.child(
+                items.push(
                     line(index)
                         .on_click(cx.listener(move |view, _, _, cx| {
+                            if let Some(s) = &mut view.settings {
+                                s.row = index;
+                            }
+                            cx.notify();
                             if matches!(next, Some(Action::Record)) {
                                 view.record(cx)
                             } else if let Some(Action::Audio(a)) = next.clone() {
@@ -282,28 +352,76 @@ pub(super) fn view(
     div()
         .flex()
         .flex_col()
-        .gap_3()
+        .flex_1()
+        .min_h_0()
+        .gap_2()
         .child(
             div()
                 .id("settings-back")
                 .text_sm()
                 .cursor_pointer()
                 .on_click(cx.listener(move |view, _, _, cx| {
-                    if view.recording {view.bind(&view.profile.audio_prefs(),cx);}
-                    view.recording=false;
-                    view.settings=None;
+                    if view.recording {
+                        view.bind(&view.profile.audio_prefs(), cx);
+                    }
+                    view.recording = false;
+                    view.settings = None;
                     cx.notify();
                 }))
                 .child("◂ Back · Esc"),
         )
-        .child(div().text_lg().child("Settings"))
-        .child(div().text_sm().text_color(rgb(0xc3c3cb)).child("Audio"))
-        .child(profiles)
-        .child(controls)
-        .child(if recording {"Press F1–F24 or Ctrl/Alt/Super + letter · Backspace clears · Esc cancels".to_owned()}else{status.clone()})
-        .child(div().text_sm().text_color(rgb(0xc3c3cb)).child(
-            "Up/Down to move, Enter to choose or switch, Left/Right to adjust. Applies to a voice session at once.",
-        ))
+        .child(div().text_lg().child("Audio settings"))
+        .child(
+            div()
+                .text_sm()
+                .child(format!("Input level · {}%", settings.level)),
+        )
+        .child(
+            div().w_full().h_2().bg(rgb(0x303036)).child(
+                div()
+                    .h_full()
+                    .w(gpui::relative(settings.level as f32 / 100.))
+                    .bg(rgb(0x52cc94)),
+            ),
+        )
+        .when(!owner.voice.joining && owner.voice.channel.is_none(), |d| {
+            d.child(
+                div()
+                    .id("test-mic")
+                    .cursor_pointer()
+                    .text_sm()
+                    .on_click(cx.listener(|v, _, _, cx| v.toggle_test(cx)))
+                    .child(if settings.failed {
+                        "Mic test failed · retry"
+                    } else if settings.test.is_some() {
+                        "Stop microphone test"
+                    } else {
+                        "Test microphone · hear yourself locally (use headphones)"
+                    }),
+            )
+        })
+        .child(
+            div()
+                .id("audio-scroll")
+                .track_scroll(&settings.scroll)
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .children(items),
+        )
+        .child(if recording {
+            "Press F1–F24 or Ctrl/Alt/Super + letter · Backspace clears · Esc cancels".to_owned()
+        } else {
+            status.clone()
+        })
+        .child(
+            div()
+                .text_sm()
+                .text_color(rgb(0xc3c3cb))
+                .child("↑ ↓ Move · Enter Choose · ← → Adjust"),
+        )
 }
 
 #[cfg(test)]
@@ -341,9 +459,7 @@ mod tests {
     fn labels_mark_the_current_profile_and_show_values() {
         let on = row_label(Profile::Competitive, true);
         assert!(on.starts_with('●') && on.contains("Competitive"));
-        assert!(
-            on.contains("5 ms frames") && on.contains("64 kbps") && on.contains("20 ms jitter")
-        );
+        assert!(on.contains("64 kbps") && on.contains("20 ms jitter"));
         assert!(row_label(Profile::Studio, false).starts_with('○'));
         assert!(row_label(Profile::Studio, false).contains("128 kbps"));
     }

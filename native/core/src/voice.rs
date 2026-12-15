@@ -18,6 +18,7 @@ use tokio::{
 };
 
 pub enum Command {
+    Meter(std::sync::Weak<std::sync::atomic::AtomicU32>),
     Join(String),
     Leave,
     /// The person's own mute and deafen. Deafened implies no microphone.
@@ -328,6 +329,12 @@ impl Session<'_> {
 
     fn command(&mut self, command: Command) -> Result<(), Error> {
         match command {
+            Command::Meter(slot) => {
+                return self
+                    .local
+                    .try_send(Input::Meter(slot))
+                    .map_err(|_| Error::Transport);
+            }
             Command::Join(channel) => {
                 if self.asked.is_some() || self.view.voice.channel.as_deref() == Some(&channel) {
                     return Ok(());

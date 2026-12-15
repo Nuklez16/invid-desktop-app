@@ -193,7 +193,10 @@ impl ServerList {
         let key = &event.keystroke;
         if let Some(s) = &mut self.settings {
             match s.key(key.key.as_str(), event.is_held) {
-                Some(settings::Action::Move(row)) => s.row = row,
+                Some(settings::Action::Move(row)) => {
+                    s.row = row;
+                    s.scroll.scroll_to_item(row);
+                }
                 Some(settings::Action::Choose(p)) => self.choose_profile(p, cx),
                 Some(settings::Action::Audio(a)) => self.set_audio(a, cx),
                 Some(settings::Action::Record) => self.record(cx),
@@ -800,12 +803,7 @@ impl Render for ServerList {
             return base.child("Contacting Invid.au…");
         }
         if let Some(s) = &self.settings {
-            return base.child(
-                div()
-                    .id("audio-scroll")
-                    .overflow_y_scroll()
-                    .child(settings::view(self, s, cx)),
-            );
+            return base.child(settings::view(self, s, cx));
         }
         if let Some(p) = &self.prompt {
             let handle = cx.entity();
