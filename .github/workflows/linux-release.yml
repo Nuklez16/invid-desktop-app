@@ -7,6 +7,10 @@ on:
         description: Sign the tested master candidate after production-signing approval
         type: boolean
         default: false
+      smoke_run:
+        description: Reuse an unsigned develop build with the same package sources for install checks
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -20,7 +24,10 @@ jobs:
     if: >-
       github.actor == github.repository_owner && github.triggering_actor == github.repository_owner &&
       ((github.ref == 'refs/heads/develop' && !inputs.signed_candidate) ||
-      (github.ref == 'refs/heads/master' && inputs.signed_candidate))
+      (github.ref == 'refs/heads/master' && inputs.signed_candidate && inputs.smoke_run == ''))
+    permissions:
+      actions: read
+      contents: read
     # Build with the oldest supported Ubuntu runner's glibc.
     runs-on: ubuntu-22.04
     timeout-minutes: 90
@@ -28,32 +35,68 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
+      - name: Reuse an earlier unsigned develop build for install checks
+        if: inputs.smoke_run != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SMOKE_RUN: ${{ inputs.smoke_run }}
+        run: |
+          [[ $SMOKE_RUN =~ ^[1-9][0-9]*$ ]]
+          source=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SMOKE_RUN" --jq '
+            select(.head_branch == "develop" and .event == "workflow_dispatch" and .status == "completed" and
+              .path == ".github/workflows/linux-release.yml" and .actor.login == .repository.owner.login and
+              .triggering_actor.login == .repository.owner.login) | .head_sha')
+          [[ $source =~ ^[0-9a-f]{40}$ ]]
+          test "$(gh run view "$SMOKE_RUN" --repo "$GITHUB_REPOSITORY" --json jobs \
+            --jq '.jobs[] | select(.name == "linux-x64") | .conclusion')" = success
+          git fetch --no-tags --depth=1 origin "$source"
+          if ! git diff --quiet "$source" HEAD -- . ':(exclude).github/workflows/linux-release.yml' ':(exclude)native/packaging/linux/test-installed.sh'; then
+            echo 'The source tree changed outside the Linux install tests. Build a new candidate.' >&2
+            exit 1
+          fi
+          gh run download "$SMOKE_RUN" --repo "$GITHUB_REPOSITORY" --name invid-desktop-linux-x64 --dir linux-artifact
+          gh run download "$SMOKE_RUN" --repo "$GITHUB_REPOSITORY" --name invid-desktop-linux-x64-profile-fixture \
+            --dir native/target/x86_64-unknown-linux-gnu/debug/examples
+          shopt -s nullglob
+          signatures=(linux-artifact/*.sig)
+          [[ ${#signatures[@]} == 0 ]]
+          (cd linux-artifact && sha256sum --strict --check ./*.sha256)
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        if: inputs.smoke_run == ''
         with:
           node-version-file: .nvmrc
       - name: Install the native build and packaging dependencies
+        if: inputs.smoke_run == ''
         run: |
           sudo apt-get update
           sudo apt-get install -y libpulse-dev libopus-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libfontconfig1-dev libfreetype-dev libpipewire-0.3-dev libclang-dev rpm dpkg-dev cpio
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: inputs.smoke_run == ''
         with:
           workspaces: native
           key: release-x86_64-unknown-linux-gnu
       - name: Check the native runtime dependency graph
+        if: inputs.smoke_run == ''
         run: scripts/check-native-runtime.sh
       - name: Test the native workspace
+        if: inputs.smoke_run == ''
         working-directory: native
         run: cargo test --locked --workspace --target x86_64-unknown-linux-gnu
       - name: Build the GPUI release and the protected-profile fixture
+        if: inputs.smoke_run == ''
         working-directory: native
         run: |
           cargo build --locked --release --target x86_64-unknown-linux-gnu -p invid-shell --bin invid-shell
           cargo build --locked --target x86_64-unknown-linux-gnu -p invid-core --example seed_profile
       - name: Package the DEB, RPM and AppImage
+        if: inputs.smoke_run == ''
         run: native/packaging/linux/build-release.sh native/target/x86_64-unknown-linux-gnu/release/invid-shell linux-artifact
       - name: Check the extracted native payloads and upgrade guards
+        if: inputs.smoke_run == ''
         run: native/packaging/test-linux.sh native/target/x86_64-unknown-linux-gnu/release/invid-shell linux-artifact
       - name: Exercise dpkg's 1.0.0 upgrade, rollback, reinstall and removal
+        if: inputs.smoke_run == ''
         run: |
           bridge="$RUNNER_TEMP/Invid.Desktop_1.0.0_amd64.deb"
           curl --fail --silent --show-error --location --retry 3 --max-time 120 \
@@ -96,9 +139,9 @@ jobs:
           printf '69b38983dc243b7938805ffb9ff3f2ffdebbfaa3bf26537ee78b070a53b3d0c6  %s\n' "$bridge" | sha256sum --strict --check
           sudo apt-get update
           sudo apt-get install -y xvfb xauth xdotool imagemagick dbus-x11 libglib2.0-bin gnome-keyring mesa-vulkan-drivers "$bridge"
-          test "$(dpkg-query -W -f='\${Version}' invid-desktop)" = 1.0.0
+          test "$(dpkg-query -W -f='${Version}' invid-desktop)" = 1.0.0
           sudo apt-get install -y ./linux-artifact/*.deb
-          test "$(dpkg-query -W -f='\${Version}' invid-desktop)" = "$(dpkg-deb -f linux-artifact/*.deb Version)"
+          test "$(dpkg-query -W -f='${Version}' invid-desktop)" = "$(dpkg-deb -f linux-artifact/*.deb Version)"
           chmod +x profile-fixture/seed_profile linux-artifact/*.AppImage
           native/packaging/linux/test-installed.sh /usr/bin/invid-desktop-app profile-fixture/seed_profile
           native/packaging/linux/test-installed.sh linux-artifact/*.AppImage profile-fixture/seed_profile
@@ -139,7 +182,7 @@ jobs:
 
   sign:
     if: >-
-      github.ref == 'refs/heads/master' && inputs.signed_candidate &&
+      github.ref == 'refs/heads/master' && inputs.signed_candidate && inputs.smoke_run == '' &&
       github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
     needs: [linux-x64, ubuntu, fedora]
     environment: production-signing
