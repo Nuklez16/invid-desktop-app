@@ -1,6 +1,6 @@
 # Invid 1.1.0 — development and release checklist
 
-Moves Invid Desktop (Tauri + Preact → native Rust/GPUI, `native/`) and Invid Voice Server (Node.js → native Rust, `/srv/invid-voice-server/native/`) to 1.1.0. Status as of 15 December 2026: 73 of 86 work items implemented (85%), including 30 tested on Linux. Counts exclude standing rules and give each item equal weight. Both repositories' `develop` branches hold all finished work; nothing is on `master`.
+Moves Invid Desktop (Tauri + Preact → native Rust/GPUI, `native/`) and Invid Voice Server (Node.js → native Rust, `/srv/invid-voice-server/native/`) to 1.1.0. Status as of 15 December 2026: 74 of 86 work items implemented (86%), including 30 tested on Linux. Counts exclude standing rules and give each item equal weight. Both repositories' `develop` branches hold all finished work; nothing is on `master`.
 
 Evidence for each item lives in `docs/native/README.md` (desktop, including the feature parity matrix) and `docs/native-migration.md` in the server repository.
 
@@ -65,7 +65,7 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 - [ ] Remaining channel administration, including permissions, files, defaults, limits and confirmed deletion.
 - [~] Explicit setup and startup retry screens. Xvfb verified fresh creation and a missing handoff restored before retry.
 - [~] Interrupted upgrade and rollback on installed copies. Private dpkg root recovered the 1.0.0 binary and the upgraded app passed Xvfb profile checks. Test remaining installers and target OS images.
-- [ ] Accessibility and international IME checked on each platform.
+- [ ] Check accessibility and international IME on each platform. Automated composition, grapheme deletion and keyboard tests passed. Real assistive technology and input methods pending.
 
 ## M5 — Audio profiles and advanced voice
 
@@ -126,7 +126,7 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 - [~] Native Debian, RPM and AppImage development packages. Extraction, guard fixtures and disposable signatures passed. Test target distributions and installed copies.
 - [~] Windows native installer source compiled against a synthetic executable. Real Windows installation and recovery pending.
 - [ ] Build and sign the desktop Linux and Windows release installers with the existing keys.
-- [ ] Server packages: Linux (Debian 12 sysroot via `packaging/sysroot.sh`), Windows zip and Setup.exe (`node packaging/build.ts`).
+- [~] Server development packages built for Linux with the Debian 12 sysroot and Windows zip and Setup.exe. Verify final packages after version approval.
 - [ ] Upgrade tests from 1.0.0 on each platform, with preferences and data intact.
 - [ ] CI green (GitHub Actions is blocked by billing; run the checks locally meanwhile).
 - [ ] Upload to R2, sign and publish `stable-v1.json` at 1.1.0 (not `latest.json`).

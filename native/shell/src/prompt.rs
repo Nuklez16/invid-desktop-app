@@ -5,6 +5,7 @@ use gpui::{Bounds, Context, EntityInputHandler, Pixels, Point, UTF16Selection, W
 use invid_core::{AddError, account::Challenge};
 use std::ops::Range;
 use std::rc::Rc;
+use unicode_segmentation::UnicodeSegmentation;
 use zeroize::Zeroizing;
 
 pub enum Step {
@@ -151,7 +152,9 @@ impl Prompt {
         }
         self.value = value;
         let finish = r.start + text.encode_utf16().count();
-        self.marked = mark.then_some(r.start..finish);
+        // Some input methods signal cancellation with an empty preedit.
+        // Leaving an empty mark would swallow Enter and Escape indefinitely.
+        self.marked = (mark && !text.is_empty()).then_some(r.start..finish);
         self.selected = selected
             .filter(|s| s.start <= s.end && s.end <= finish - r.start)
             .map(|s| r.start + s.start..r.start + s.end)
@@ -205,9 +208,11 @@ impl Prompt {
     pub fn backspace(&mut self) {
         let mut r = self.selected.clone();
         if r.is_empty() && r.start > 0 {
-            r.start -= 1;
-            if byte(&self.value, r.start).is_none() {
-                r.start -= 1;
+            let Some(end) = byte(&self.value, r.start) else {
+                return;
+            };
+            if let Some(previous) = self.value[..end].graphemes(true).next_back() {
+                r.start -= previous.encode_utf16().count();
             }
         }
         self.edit(Some(r), "", false, None);
@@ -423,6 +428,37 @@ mod tests {
         assert_eq!(name.display(), "");
         assert!(name.error.is_none());
     }
+    #[test]
+    fn preedit_replacement_and_cancel_leave_utf16_caret_ready_for_typing() {
+        let mut p = Prompt::new(Step::Inbox);
+        p.edit(None, "🙂 café", false, None);
+        p.edit(Some(3..7), "にほ", true, Some(2..2));
+        assert_eq!(p.marked, Some(3..5));
+        p.edit(None, "にほん", true, Some(0..3));
+        assert_eq!(p.selected, 3..6);
+        p.edit(None, "日本", false, None);
+        assert_eq!(p.display(), "🙂 日本");
+        assert_eq!(p.selected, 5..5);
+        p.edit(None, "か", true, None);
+        p.edit(None, "", true, None);
+        assert!(!p.composing());
+        p.edit(None, "語", false, None);
+        assert_eq!(p.display(), "🙂 日本語");
+    }
+
+    #[test]
+    fn backspace_removes_one_user_perceived_character() {
+        for grapheme in ["e\u{301}", "🇦🇺", "👩🏾‍💻", "क्ष", "한"] {
+            let mut p = Prompt::new(Step::Message);
+            p.edit(None, &format!("🙂{grapheme}!"), false, None);
+            let end = p.len() - 1;
+            p.selected = end..end;
+            p.backspace();
+            assert_eq!(p.display(), "🙂!");
+            assert_eq!(p.selected, 2..2);
+        }
+    }
+
     #[test]
     fn secrets_mask_composition_and_reject_split_surrogates() {
         let mut input = Prompt::new(Step::Server(1));

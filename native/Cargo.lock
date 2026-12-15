@@ -3412,6 +3412,7 @@ dependencies = [
  "spellbook",
  "tempfile",
  "tray-icon",
+ "unicode-segmentation",
  "windows-registry",
  "zeroize",
 ]

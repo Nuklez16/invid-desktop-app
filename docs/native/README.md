@@ -271,3 +271,5 @@ On Linux, `cargo test --manifest-path src-tauri/engine/Cargo.toml --locked --lib
 F6 and Shift+F6 enter control navigation. Tab and Shift+Tab then follow the rendered controls. Enter or Space activates a button and Escape returns to the panel or editor. Outside traversal, existing Tab shortcuts still work. The focus handler defers to active input-method composition.
 
 The isolated Xvfb profile test confirmed visible forward and reverse focus, scrolling to Autostart, keyboard activation and typing into the next sign-in field. Audio rows have dedicated focus handles. Virtualized lists register only their rendered rows. Check offscreen reachability, screen readers and keyboard input under Wayland and Windows.
+
+An empty IME preedit now clears the composition state so Enter and Escape work after cancellation. Prompt tests replace a Japanese preedit beside an emoji using UTF-16 ranges. Backspace removes a whole grapheme, including combining accents, flags, skin-tone and joiner sequences, Indic conjuncts and Hangul. Physical IME candidate positioning and assistive technology remain unverified.
