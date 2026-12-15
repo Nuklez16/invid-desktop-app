@@ -7,6 +7,9 @@
 //! kind, an unknown value or too many rows is refused as a whole. Fields the
 //! website adds later are ignored, never shown. Message text is plain text;
 //! nothing here (or in the shell) interprets markup.
+mod photos;
+pub use photos::{MAX_PHOTOS, Photo, PhotoKind};
+
 use crate::{
     account::{Api, Error as AccountError, Site, User},
     migration::NativeProfile,
@@ -173,12 +176,22 @@ pub enum MediaKind {
     File,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Media {
     /// The path on the website, under `/mobile/messages/media/`.
     pub path: String,
     pub attachment_id: Option<u64>,
     pub kind: MediaKind,
+}
+
+// The path can carry a signed query string.
+impl std::fmt::Debug for Media {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Media")
+            .field("attachment_id", &self.attachment_id)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -578,15 +591,7 @@ pub(crate) fn conversation(value: &Value) -> Result<Conversation, Error> {
 fn media(value: &Value) -> Result<Media, Error> {
     let o = obj(value)?;
     let url = o.text("url", 2048, false)?;
-    let path = url.strip_prefix(SITE).unwrap_or(&url);
-    if !path.starts_with("/mobile/messages/media/")
-        || path.contains("..")
-        || !path
-            .bytes()
-            .all(|c| c.is_ascii_graphic() && !b"\\\"<>`".contains(&c))
-    {
-        return Err(Error::Invalid);
-    }
+    let path = photos::media_path(&url).ok_or(Error::Invalid)?;
     let kind = match o.get("type")?.as_str() {
         Some("image") => MediaKind::Image,
         Some("video") => MediaKind::Video,
@@ -956,10 +961,24 @@ pub(crate) async fn send(
     reply_to: Option<u64>,
     client_id: &str,
 ) -> Result<Message, Error> {
-    let text = outgoing(text)?;
+    send_with_media(c, id, text, reply_to, client_id, &[]).await
+}
+
+async fn send_with_media(
+    c: &impl Client,
+    id: &str,
+    text: &str,
+    reply_to: Option<u64>,
+    client_id: &str,
+    media_urls: &[String],
+) -> Result<Message, Error> {
+    let text = if text.trim().is_empty() && !media_urls.is_empty() {
+        ""
+    } else {
+        outgoing(text)?
+    };
     thread_path(id)?;
-    let mut body =
-        json!({"conversationId": id, "message": text, "mediaUrls": [], "clientMsgId": client_id});
+    let mut body = json!({"conversationId": id, "message": text, "mediaUrls": media_urls, "clientMsgId": client_id});
     if let Some(reply) = reply_to {
         body["replyToMessageId"] = json!(message_id(reply)?);
     }
@@ -1848,6 +1867,36 @@ mod tests {
                 "case {n}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn send_accepts_a_photo_without_text_and_keeps_the_reply() {
+        let url = "https://invid.au/mobile/messages/media/2026/12/15/a.gif?sig=ok";
+        let site = Fixture::answering(json!({
+            "id": 15, "message": "", "senderId": 1, "senderUsername": "NuKleZ",
+            "createdAt": "2026-12-15T10:05:00Z", "clientMsgId": "desktop-1-aa",
+            "type":"user", "media": [{"url": url, "type": "image", "attachmentId": 20}]
+        }));
+        let saved = send_with_media(
+            &site,
+            "group-1",
+            "  \n",
+            Some(13),
+            "desktop-1-aa",
+            &[url.to_owned()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved.media[0].attachment_id, Some(20));
+        let (method, path, body) = site.only();
+        assert_eq!((method, path.as_str()), (Method::POST, "/messages/send"));
+        assert_eq!(
+            body.unwrap(),
+            json!({
+                "conversationId": "group-1", "message": "", "mediaUrls": [url],
+                "clientMsgId": "desktop-1-aa", "replyToMessageId": 13
+            })
+        );
     }
 
     #[tokio::test]

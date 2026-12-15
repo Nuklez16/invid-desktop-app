@@ -131,7 +131,50 @@ impl Site {
         access: Option<&str>,
         limit: usize,
     ) -> Result<Value, Error> {
-        timeout(Duration::from_secs(15), async {
+        let data = Zeroizing::new(match body {
+            Some(body) => serde_json::to_vec(&body).map_err(|_| Error::Invalid)?,
+            None => Vec::new(),
+        });
+        let bytes = Self::exchange_bytes(
+            SiteRequest {
+                method,
+                path: format!("/mobile{path}"),
+                accept: "application/json",
+                content_type: "application/json".into(),
+                bytes: Bytes::from_owner(data),
+                limit,
+                deadline: Duration::from_secs(15),
+            },
+            access,
+        )
+        .await?;
+        match bytes {
+            None => Ok(Value::Null),
+            Some(bytes) => json_object(&bytes),
+        }
+    }
+
+    async fn exchange_bytes(
+        request: SiteRequest,
+        access: Option<&str>,
+    ) -> Result<Option<Bytes>, Error> {
+        let SiteRequest {
+            method,
+            path,
+            accept,
+            content_type,
+            bytes,
+            limit,
+            deadline,
+        } = request;
+        let uri: hyper::Uri = path.parse().map_err(|_| Error::Invalid)?;
+        if uri.scheme().is_some()
+            || uri.authority().is_some()
+            || !uri.path().starts_with("/mobile/")
+        {
+            return Err(Error::Invalid);
+        }
+        timeout(deadline, async {
             let roots =
                 rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
             let config = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -150,10 +193,10 @@ impl Site {
                 .map_err(|_| Error::Network)?;
             let mut request = Request::builder()
                 .method(method)
-                .uri(format!("/mobile{path}"))
+                .uri(uri)
                 .header("Host", HOST)
-                .header("Accept", "application/json")
-                .header("Content-Type", "application/json")
+                .header("Accept", accept)
+                .header("Content-Type", content_type)
                 .header("Connection", "close");
             if let Some(token) = access {
                 let mut value = hyper::header::HeaderValue::from_str(&format!("Bearer {token}"))
@@ -161,13 +204,7 @@ impl Site {
                 value.set_sensitive(true);
                 request = request.header("Authorization", value);
             }
-            let data = Zeroizing::new(match &body {
-                Some(body) => serde_json::to_vec(body).map_err(|_| Error::Invalid)?,
-                None => Vec::new(),
-            });
-            let request = request
-                .body(Full::new(Bytes::from_owner(data)))
-                .map_err(|_| Error::Invalid)?;
+            let request = request.body(Full::new(bytes)).map_err(|_| Error::Invalid)?;
             let (mut tx, conn) = http1::Builder::new()
                 .max_headers(64)
                 .max_buf_size(16384)
@@ -191,23 +228,38 @@ impl Site {
             }
             // Nothing to read: callers that need a reply refuse a null.
             if status.as_u16() == 204 {
-                return Ok(Value::Null);
+                return Ok(None);
             }
             let bytes = Limited::new(reply.into_body(), limit)
                 .collect()
                 .await
                 .map_err(|_| Error::Invalid)?
                 .to_bytes();
-            let value: Value = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
-            if !value.is_object() || value["success"] == false {
-                return Err(Error::Invalid);
-            }
-            Ok(value)
+            Ok(Some(bytes))
         })
         .await
         .map_err(|_| Error::Network)?
     }
 }
+pub(crate) fn json_object(bytes: &[u8]) -> Result<Value, Error> {
+    let value: Value = serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?;
+    if !value.is_object() || value["success"] == false {
+        return Err(Error::Invalid);
+    }
+    Ok(value)
+}
+
+#[derive(Clone)]
+pub(crate) struct SiteRequest {
+    pub method: hyper::Method,
+    pub path: String,
+    pub accept: &'static str,
+    pub content_type: String,
+    pub bytes: Bytes,
+    pub limit: usize,
+    pub deadline: Duration,
+}
+
 struct Driver(tokio::task::AbortHandle);
 impl Drop for Driver {
     fn drop(&mut self) {
@@ -506,6 +558,58 @@ impl NativeProfile {
                 .await
             {
                 Err(Error::Refused) if attempt == 0 => self.rotate(&mut state, api).await?,
+                other => return other,
+            }
+        }
+        Err(Error::Refused)
+    }
+
+    /// Transfers use the same fixed origin and refresh policy as the inbox.
+    /// Release the account lock during the bounded exchange so files cannot
+    /// postpone sign-out, and stop the transfer as soon as sign-out completes.
+    pub(crate) async fn transfer(
+        self: &Arc<Self>,
+        user: u64,
+        mut ended: tokio::sync::watch::Receiver<u64>,
+        request: SiteRequest,
+    ) -> Result<Option<Bytes>, Error> {
+        let mut previous = None;
+        for attempt in 0..2 {
+            let profile = self.clone();
+            let generation = *ended.borrow();
+            if ended.has_changed().unwrap_or(true) {
+                return Err(Error::Expired);
+            }
+            // Once a refresh starts, persist its rotation even if the photo
+            // view closes while the request is in flight.
+            let token = tokio::spawn(async move {
+                let mut state = profile.account.lock().await;
+                profile.restore(&mut state).await?;
+                if generation != *state.ended.borrow() {
+                    return Err(Error::Expired);
+                }
+                let active = state
+                    .active
+                    .as_ref()
+                    .filter(|a| a.stored.user.id == user)
+                    .ok_or(Error::Expired)?;
+                if active.access.is_empty() || previous.as_ref() == Some(&active.access) {
+                    profile.rotate(&mut state, &Site).await?;
+                }
+                Ok(state.active.as_ref().ok_or(Error::Expired)?.access.clone())
+            })
+            .await
+            .map_err(|_| Error::Cancelled)??;
+            let result = tokio::select! {
+                biased;
+                _ = ended.changed() => Err(Error::Expired),
+                result = Site::exchange_bytes(request.clone(), Some(token.as_str())) => result,
+            };
+            if ended.has_changed().unwrap_or(true) {
+                return Err(Error::Expired);
+            }
+            match result {
+                Err(Error::Refused) if attempt == 0 => previous = Some(token),
                 other => return other,
             }
         }

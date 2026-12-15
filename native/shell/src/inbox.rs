@@ -8,6 +8,7 @@
 //!
 //! The core validates everything shown here. Text is drawn as plain text.
 mod compose;
+mod photos;
 use super::ServerList;
 use crate::prompt::{Prompt, Step};
 use compose::Compose;
@@ -51,6 +52,7 @@ pub struct Open {
     /// The message being edited in the box.
     pub editing: Option<u64>,
     reply: Option<u64>,
+    photos: photos::Attachments,
     scroll: gpui::UniformListScrollHandle,
     shown: usize,
     loading_older: bool,
@@ -62,6 +64,7 @@ pub struct State {
     gone: bool,
     emoji: bool,
     sending: Option<Arc<()>>,
+    send_job: Option<Task<()>>,
     core: Option<Inbox>,
     me: Option<u64>,
     pub pane: Pane,
@@ -91,6 +94,7 @@ impl Default for State {
             gone: false,
             emoji: false,
             sending: None,
+            send_job: None,
             core: None,
             me: None,
             pane: Pane::default(),
@@ -122,7 +126,11 @@ impl State {
         }
         match &self.compose {
             Some(c) => Some(c.editor()),
-            None => self.thread.as_ref().map(|t| &t.draft),
+            None => self
+                .thread
+                .as_ref()
+                .filter(|t| t.photos.gallery.is_none())
+                .map(|t| &t.draft),
         }
     }
     pub fn editor_mut(&mut self) -> Option<&mut Prompt> {
@@ -131,7 +139,11 @@ impl State {
         }
         match &mut self.compose {
             Some(c) => Some(c.editor_mut()),
-            None => self.thread.as_mut().map(|t| &mut t.draft),
+            None => self
+                .thread
+                .as_mut()
+                .filter(|t| t.photos.gallery.is_none())
+                .map(|t| &mut t.draft),
         }
     }
     /// Unread messages across the conversations shown.
@@ -145,6 +157,7 @@ impl State {
         self.gone = false;
         self.emoji = false;
         self.sending = None;
+        self.send_job = None;
         self.people_poll = None;
         self.thread = None;
         self.compose = None;
@@ -283,7 +296,7 @@ pub fn message_line(m: &Message, me: Option<u64>) -> String {
     }
     line.push_str(&one_line(&m.text));
     if !m.media.is_empty() {
-        line.push_str(&format!(" · {} attachment(s) not shown", m.media.len()));
+        line.push_str(&format!(" · {} attachment(s)", m.media.len()));
     }
     if m.edited_at.is_some() {
         line.push_str(" · edited");
@@ -316,6 +329,9 @@ impl ServerList {
     /// Open or close the inbox. Closing stops every refresh but the list's.
     pub(super) fn toggle_inbox(&mut self, cx: &mut Context<Self>) {
         if self.inbox.open {
+            if self.inbox.sending.is_some() {
+                return;
+            }
             self.inbox.close();
             cx.notify();
             return;
@@ -412,6 +428,7 @@ impl ServerList {
             self.inbox.thread = None;
             self.inbox.confirm = None;
             self.inbox.sending = None;
+            self.inbox.send_job = None;
             self.inbox.gone = true;
             self.inbox.status.clear();
             return;
@@ -428,6 +445,7 @@ impl ServerList {
     pub(super) fn open_conversation(&mut self, id: String, name: String, cx: &mut Context<Self>) {
         let Some(core) = &self.inbox.core else { return };
         self.inbox.sending = None;
+        self.inbox.send_job = None;
         self.inbox.gone = false;
         self.inbox.reading.store(true, Ordering::Relaxed);
         let mut poll = core.watch_thread(id.clone(), self.inbox.reading.clone());
@@ -455,6 +473,7 @@ impl ServerList {
             chosen: None,
             editing: None,
             reply: None,
+            photos: Default::default(),
             scroll: Default::default(),
             shown: 0,
             loading_older: false,
@@ -489,6 +508,7 @@ impl ServerList {
             open.reply = None;
         }
         open.thread = Some(thread);
+        open.prune_gallery();
         // Read now: the list shows it without waiting for its refresh.
         if let Some(row) = self.inbox.rows.iter_mut().find(|c| c.id == open.id) {
             row.unread = 0;
@@ -564,7 +584,7 @@ impl ServerList {
         let token = Arc::new(());
         self.inbox.sending = Some(token.clone());
         self.inbox.status = "Sending…".into();
-        cx.spawn(async move |this, cx| {
+        self.inbox.send_job = Some(cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |view, cx| {
                 if !view
@@ -577,7 +597,19 @@ impl ServerList {
                 }
                 view.inbox.sending = None;
                 match result {
-                    Err(error) => view.inbox_failed(error),
+                    Err(error) => {
+                        if let Some(open) = &mut view.inbox.thread
+                            && open.photos.has_files()
+                        {
+                            open.photos.notice = match error {
+                                Error::Network => {
+                                    "Could not confirm the send. Press Enter to retry."
+                                }
+                                _ => say(error),
+                            };
+                        }
+                        view.inbox_failed(error);
+                    }
                     Ok(saved) => {
                         view.inbox.status.clear();
                         view.inbox.compose = None;
@@ -585,14 +617,14 @@ impl ServerList {
                             open.draft = Prompt::new(Step::Inbox);
                             open.editing = None;
                             open.reply = None;
+                            open.photos.sent();
                         }
                         done(view, saved, cx);
                     }
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     fn reply_chosen(&mut self) {
@@ -645,7 +677,8 @@ impl ServerList {
             .as_ref()
             .is_none_or(|t| t.blocked_either || t.account_deleted)
             || open.draft.composing()
-            || open.draft.value.trim().is_empty()
+            || open.photos.preparing()
+            || (open.draft.value.trim().is_empty() && !open.photos.has_files())
         {
             return;
         }
@@ -672,7 +705,22 @@ impl ServerList {
             );
         }
         self.inbox.status = "Sending…".into();
-        let job = core.send(id.clone(), text, open.reply);
+        let reply = open.reply;
+        let job = if open.photos.has_files() {
+            let Some(user) = self.inbox.me else { return };
+            open.photos.notice = "Sending photos…";
+            let (client_id, photos) = open.photos.outgoing(&text, reply);
+            futures_util::future::Either::Left(core.send_photos(
+                user,
+                id.clone(),
+                text,
+                reply,
+                client_id,
+                photos,
+            ))
+        } else {
+            futures_util::future::Either::Right(core.send(id.clone(), text, reply))
+        };
         self.submit_draft(
             job,
             move |view, saved, _cx| {
@@ -927,6 +975,20 @@ impl ServerList {
             }
             return !ctrl;
         }
+        if self
+            .inbox
+            .thread
+            .as_ref()
+            .is_some_and(|open| open.photos.gallery.is_some())
+        {
+            match k {
+                "escape" => self.close_inbox_gallery(cx),
+                "left" => self.move_inbox_gallery(false, cx),
+                "right" => self.move_inbox_gallery(true, cx),
+                _ => return !ctrl,
+            }
+            return true;
+        }
         if self.inbox.confirm.is_some() {
             match k {
                 "enter" if fresh => self.run_confirm(cx),
@@ -1076,7 +1138,14 @@ impl ServerList {
             }
             "pageup" => self.older(cx),
             "r" if alt && fresh => self.reply_chosen(),
-            "e" if alt && fresh && open.draft.value.is_empty() && open.reply.is_none() => {
+            "g" if alt && fresh => self.open_inbox_gallery(cx),
+            "e" if alt
+                && fresh
+                && open.draft.value.is_empty()
+                && open.reply.is_none()
+                && !open.photos.has_files()
+                && !open.photos.preparing() =>
+            {
                 if let Some(m) = open
                     .chosen
                     .and_then(|i| open.messages.get(i))
@@ -1190,8 +1259,12 @@ impl ServerList {
         if self.inbox.compose.is_some() {
             return panel.child(self.compose_panel(cx)).into_any_element();
         }
-        if self.inbox.thread.is_some() {
-            return panel.child(self.thread_panel(cx)).into_any_element();
+        if let Some(open) = &self.inbox.thread {
+            return if open.photos.gallery.is_some() {
+                panel.child(self.inbox_gallery(cx)).into_any_element()
+            } else {
+                panel.child(self.thread_panel(cx)).into_any_element()
+            };
         }
         let filter = match self.inbox.filter {
             Filter::All => "All",
@@ -1440,6 +1513,7 @@ impl ServerList {
         };
         let draft = open.draft.display();
         let scroll = open.scroll.clone();
+        let editing = open.editing.is_some();
         div()
             .flex()
             .flex_col()
@@ -1502,8 +1576,15 @@ impl ServerList {
                 .track_scroll(&scroll)
                 .flex_1(),
             )
+            .child(self.inbox_gallery_button(cx))
             .when(!blocked, |p| {
-                p.when(can_choose,|p|p.child(div().id("inbox-reply").cursor_pointer().child("Reply · Alt+R").on_click(cx.listener(|v,_,_,cx|{v.reply_chosen();cx.notify();}))))
+                p.when(!editing, |p| {
+                    p.on_drop(cx.listener(|v, paths: &gpui::ExternalPaths, _, cx| {
+                        v.attach_inbox_photos(paths.paths(), cx);
+                    }))
+                    .child(self.inbox_photo_draft(cx))
+                })
+                .when(can_choose,|p|p.child(div().id("inbox-reply").cursor_pointer().child("Reply · Alt+R").on_click(cx.listener(|v,_,_,cx|{v.reply_chosen();cx.notify();}))))
                 .child(div().text_sm().child(label))
                     .child(self.input_box(draft, cx)).child(self.picker(cx))
             })
