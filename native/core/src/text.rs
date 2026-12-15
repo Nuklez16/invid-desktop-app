@@ -6,6 +6,7 @@
 mod activity;
 mod channel_files;
 pub(crate) mod files;
+pub mod search;
 use crate::{
     device::Bundle,
     e2ee::{self, Commit, Protected, Sealed, Secret},
@@ -78,6 +79,8 @@ pub struct TextView {
     pub notice: Option<String>,
     /// The server keeps a history device: its operator can read text history.
     pub operator_reads: bool,
+    /// The server-wide search (`voice::Command::Search`).
+    pub search: Arc<search::Status>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -85,6 +88,10 @@ pub struct Message {
     pub id: u64,
     pub author: String,
     pub author_id: u64,
+    /// The author's picture as the server knew it (an `/uploads/avatars/`
+    /// path; fetch with `Discovery::avatars`). Their name colour comes
+    /// from `Community::author_colour`.
+    pub author_avatar: Option<String>,
     /// When the server took it, in ms since the epoch.
     pub created_at: u64,
     pub edited: bool,
@@ -94,7 +101,119 @@ pub struct Message {
     pub filenames: Vec<String>,
     pub pinned: bool,
     pub reactions: Vec<(String, usize, bool)>,
+    /// Who gave each reaction, in the order of `reactions`: at most
+    /// `MAX_REACTORS` ids each.
+    pub reactors: Vec<Vec<u64>>,
+    /// The verified attachments, as their sender described them. Fetch one
+    /// with `voice::Command::media`.
+    pub attachments: Vec<Attachment>,
     pub content: Content,
+}
+
+/// The most people listed for one reaction.
+pub const MAX_REACTORS: usize = 100;
+/// The most decrypted attachment bytes kept in memory for a connection.
+const MEDIA_CACHE: usize = 192 * 1024 * 1024;
+
+/// What an attachment holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaKind {
+    Image,
+    Audio,
+    Video,
+}
+
+/// One verified attachment of a message.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Attachment {
+    pub kind: MediaKind,
+    /// The type the sender gave, checked against the bytes when fetched.
+    pub mime: String,
+    /// Plain size in bytes, at most 64 MiB.
+    pub size: usize,
+    /// The sender's file name, cleaned for display; never a path.
+    pub name: String,
+}
+
+/// An attachment's decrypted bytes, held in memory only and wiped when the
+/// last copy is dropped.
+#[derive(Clone)]
+pub struct Media {
+    pub kind: MediaKind,
+    pub mime: String,
+    pub bytes: Arc<Zeroizing<Vec<u8>>>,
+    /// An image's first frame, decoded with bounds (at most 2048 a side).
+    pub picture: Option<Arc<crate::avatars::Avatar>>,
+}
+
+impl std::fmt::Debug for Media {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Media")
+            .field("kind", &self.kind)
+            .field("mime", &self.mime)
+            .field("size", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+fn kind_of(kind: &str) -> Option<MediaKind> {
+    match kind {
+        "image" => Some(MediaKind::Image),
+        "audio" => Some(MediaKind::Audio),
+        "video" => Some(MediaKind::Video),
+        _ => None,
+    }
+}
+
+/// A picture the server holds for everyone: a custom emoji or a category's.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ServerPicture {
+    /// `community::Emoji::id`.
+    Emoji(String),
+    /// A path from `Community::category_images`.
+    Category(String),
+}
+
+impl ServerPicture {
+    fn path(&self) -> Option<String> {
+        match self {
+            Self::Emoji(id) => files::valid_id(id).then(|| format!("/api/emojis/{id}")),
+            Self::Category(path) => crate::community::category_image(&json!(path)),
+        }
+    }
+}
+
+/// The most server pictures kept decoded.
+const MAX_PICTURES: usize = 512;
+
+/// Recently fetched attachments, newest last, within `MEDIA_CACHE` bytes.
+#[derive(Default)]
+struct MediaCache {
+    items: std::collections::VecDeque<((String, u64, usize), Media)>,
+    bytes: usize,
+}
+
+impl MediaCache {
+    fn get(&mut self, key: &(String, u64, usize)) -> Option<Media> {
+        let at = self.items.iter().position(|(k, _)| k == key)?;
+        let item = self.items.remove(at)?;
+        let media = item.1.clone();
+        self.items.push_back(item);
+        Some(media)
+    }
+    fn put(&mut self, key: (String, u64, usize), media: Media) {
+        if self.items.iter().any(|(k, _)| *k == key) {
+            return;
+        }
+        self.bytes += media.bytes.len();
+        self.items.push_back((key, media));
+        while self.bytes > MEDIA_CACHE {
+            let Some((_, old)) = self.items.pop_front() else {
+                break;
+            };
+            self.bytes -= old.bytes.len();
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -167,6 +286,22 @@ pub enum Threads {
 
 pub enum Request {
     Save(String, u64, usize, PathBuf),
+    /// Search every channel this person can view, replacing a search running.
+    Search(String, search::Scope),
+    StopSearch,
+    ClearSearch,
+    /// A custom emoji or category picture, decoded (at most 256 a side).
+    Picture(
+        ServerPicture,
+        oneshot::Sender<std::result::Result<Arc<crate::avatars::Avatar>, String>>,
+    ),
+    /// An attachment of a message in the open channel, decrypted in memory.
+    Media(
+        String,
+        u64,
+        usize,
+        oneshot::Sender<std::result::Result<Media, String>>,
+    ),
     Threads(String, Threads),
     Pins(String, bool),
     Act(String, u64, Action),
@@ -358,6 +493,9 @@ struct State {
     sent: HashMap<String, (String, String, u64, [u8; 48])>,
     uids: HashMap<String, u64>,
     open: Option<Open>,
+    search: Arc<search::Status>,
+    /// Bumped to stop the search running.
+    search_run: u64,
 }
 
 impl State {
@@ -414,6 +552,8 @@ struct Shared {
     replies: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
     state: Mutex<State>,
     groups: Arc<Mutex<invid_engine::text::Groups>>,
+    cache: Mutex<MediaCache>,
+    pictures: Mutex<HashMap<ServerPicture, Arc<crate::avatars::Avatar>>>,
     /// Bumped on every change a waiting task may be waiting for.
     revision: watch::Sender<u64>,
     view: watch::Sender<TextView>,
@@ -490,6 +630,8 @@ impl Text {
                 ..Default::default()
             }),
             groups: Default::default(),
+            cache: Default::default(),
+            pictures: Default::default(),
             revision: watch::channel(0).0,
             view,
         });
@@ -910,6 +1052,93 @@ impl Text {
                     shared.publish();
                 });
             }
+            Request::Search(input, scope) => {
+                let run = {
+                    let mut state = shared.lock();
+                    state.search_run += 1;
+                    state.search_run
+                };
+                self.spawn(shared.search(input, scope, run));
+            }
+            Request::StopSearch => shared.search_stop(),
+            Request::ClearSearch => shared.search_clear(),
+            Request::Picture(picture, answer) => {
+                let cached = (shared.pictures.lock().unwrap_or_else(|p| p.into_inner()))
+                    .get(&picture)
+                    .cloned();
+                if let Some(found) = cached {
+                    let _ = answer.send(Ok(found));
+                    return;
+                }
+                let Some(path) = picture.path() else {
+                    let _ = answer.send(Err("This picture is unavailable.".into()));
+                    return;
+                };
+                self.spawn(async move {
+                    let result = async {
+                        let request = hyper::Request::get(path);
+                        let bytes = shared
+                            .media
+                            .request(request, Default::default(), crate::avatars::MAX_BYTES)
+                            .await?;
+                        let decoded = blocking(move || crate::avatars::decode(&bytes)).await?;
+                        decoded
+                            .map(Arc::new)
+                            .map_err(|_| Fail("This picture cannot be shown.".into()))
+                    }
+                    .await;
+                    if let Ok(found) = &result {
+                        let mut pictures =
+                            shared.pictures.lock().unwrap_or_else(|p| p.into_inner());
+                        if pictures.len() >= MAX_PICTURES {
+                            pictures.clear();
+                        }
+                        pictures.insert(picture, found.clone());
+                    }
+                    let _ = answer.send(result.map_err(|Fail(e)| e));
+                });
+            }
+            Request::Media(channel, id, index, answer) => {
+                let key = (channel.clone(), id, index);
+                let cached = (shared.cache.lock().unwrap_or_else(|p| p.into_inner())).get(&key);
+                if let Some(media) = cached {
+                    let _ = answer.send(Ok(media));
+                    return;
+                }
+                let file = shared.attachment(&channel, id, index);
+                self.spawn(async move {
+                    let result = async {
+                        let file = file?;
+                        let kind = kind_of(file.kind())
+                            .ok_or_else(|| Fail("Attachment unavailable.".into()))?;
+                        let mime = file.mime().to_owned();
+                        let bytes = shared.media.plain(file).await?;
+                        let bytes = Arc::new(bytes);
+                        let picture = if kind == MediaKind::Image {
+                            let data = bytes.clone();
+                            let picture = blocking(move || crate::avatars::picture(&data)).await?;
+                            Some(Arc::new(
+                                picture
+                                    .map_err(|_| Fail("This picture cannot be shown.".into()))?,
+                            ))
+                        } else {
+                            None
+                        };
+                        Ok(Media {
+                            kind,
+                            mime,
+                            bytes,
+                            picture,
+                        })
+                    }
+                    .await;
+                    if let Ok(media) = &result {
+                        (shared.cache.lock().unwrap_or_else(|p| p.into_inner()))
+                            .put(key, media.clone());
+                    }
+                    let _ = answer.send(result.map_err(|Fail(e)| e));
+                });
+            }
             Request::Save(channel, id, index, path) => {
                 let owner = {
                     let mut state = shared.lock();
@@ -1075,9 +1304,11 @@ impl Shared {
         let state = self.lock();
         let Some(open) = &state.open else {
             let badges = state.activity.badges.clone();
+            let search = state.search.clone();
             drop(state);
             self.view.send_replace(TextView {
                 badges,
+                search,
                 ..Default::default()
             });
             return;
@@ -1161,6 +1392,7 @@ impl Shared {
             can_react: false,
             notice: open.notice.clone(),
             operator_reads: state.history.is_some(),
+            search: state.search.clone(),
         };
         let due = refetch && (state.fetched.get(&channel)).is_none_or(|at| at.elapsed() >= REFETCH);
         if due {
@@ -1188,6 +1420,9 @@ impl Shared {
                 .unwrap_or("")
                 .to_owned(),
             author_id,
+            author_avatar: message["author"]["avatar"]
+                .as_str()
+                .and_then(crate::avatars::avatar_path),
             created_at: message["createdAt"].as_u64().unwrap_or(0),
             edited: !message["editedAt"].is_null(),
             mine: author_id == self.me,
@@ -1195,21 +1430,27 @@ impl Shared {
             quote: None,
             filenames: Vec::new(),
             pinned: !message["pinnedAt"].is_null(),
-            reactions: message["reactions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|r| {
-                    let ids = r["userIds"].as_array()?;
-                    Some((
-                        r["emoji"].as_str()?.to_owned(),
-                        ids.len(),
-                        ids.iter().any(|id| *id == self.me),
-                    ))
-                })
-                .collect(),
+            reactions: Vec::new(),
+            reactors: Vec::new(),
+            attachments: Vec::new(),
             content: Content::Unreadable,
         };
+        for r in message["reactions"].as_array().into_iter().flatten() {
+            let (Some(ids), Some(emoji)) = (r["userIds"].as_array(), r["emoji"].as_str()) else {
+                continue;
+            };
+            line.reactions.push((
+                emoji.to_owned(),
+                ids.len(),
+                ids.iter().any(|id| *id == self.me),
+            ));
+            line.reactors.push(
+                ids.iter()
+                    .filter_map(crate::community::user_id)
+                    .take(MAX_REACTORS)
+                    .collect(),
+            );
+        }
         if message["deleted"] == true {
             line.content = Content::Deleted;
             return (line, false);
@@ -1269,6 +1510,17 @@ impl Shared {
             && let Ok(files) = files::verified(&opened, message)
         {
             line.filenames = files.iter().map(files::suggestion).collect();
+            line.attachments = files
+                .iter()
+                .filter_map(|f| {
+                    Some(Attachment {
+                        kind: kind_of(f.kind())?,
+                        mime: f.mime().to_owned(),
+                        size: f.size(),
+                        name: f.display_name(),
+                    })
+                })
+                .collect();
         }
         line.content = Content::Text {
             body: opened.body,

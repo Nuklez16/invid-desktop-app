@@ -11,7 +11,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use invid_core::{
     migration::NativeProfile,
     session::{Error, Feed, Update, View},
-    text::{Action, Content, Threads, Write},
+    text::{Action, Content, MediaKind, Threads, Write},
     voice::Command,
 };
 use invid_engine::{handoff, identity};
@@ -261,6 +261,8 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
             .any(|(e, n, _)| e == "👍" && *n == 1)
     })
     .await?;
+    // Who reacted, for the reaction's tooltip.
+    assert_eq!(a.view.text.messages[0].reactors, [vec![second]]);
     assert!(
         a.view.text.messages[1]
             .quote
@@ -423,6 +425,38 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
     .await?;
     assert_eq!(b.view.text.notice.as_deref(), Some("Attachment saved."));
     assert_eq!(std::fs::read(output).unwrap(), sample);
+    // Shown inline: described, then decrypted in memory and decoded.
+    let message = b.view.text.messages.last().unwrap();
+    assert_eq!(message.attachments.len(), 1);
+    let described = &message.attachments[0];
+    assert_eq!(
+        (
+            described.kind,
+            described.mime.as_str(),
+            described.size,
+            described.name.as_str()
+        ),
+        (
+            MediaKind::Image,
+            "image/png",
+            sample.len(),
+            "private-name.png"
+        )
+    );
+    let (command, answer) = Command::media(child.clone(), message.id, 0);
+    b.feed.voice(command);
+    let media = tokio::time::timeout(Duration::from_secs(30), answer)
+        .await
+        .map_err(|_| Error::Timeout)?
+        .map_err(|_| Error::Transport)?
+        .expect("the attachment opens in memory");
+    assert_eq!(media.kind, MediaKind::Image);
+    assert_eq!(media.bytes.as_slice(), sample.as_slice());
+    let picture = media.picture.as_ref().expect("a decoded picture");
+    assert_eq!((picture.width, picture.height), (1, 1));
+    let (command, answer) = Command::media(child.clone(), message.id, 1);
+    b.feed.voice(command);
+    assert!(answer.await.unwrap().is_err());
     b.feed.voice(Command::OpenText(channel.clone()));
     b.until("back to parent", 20, |v| opened(v, &channel))
         .await?;
@@ -437,6 +471,49 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
             .is_some_and(|b| b.mentions == 1 && b.alert.is_some())
     })
     .await?;
+    // Searching every channel: words, filters, and a stop.
+    b.feed.voice(Command::Search("rekey".into()));
+    b.until("a word search", 60, |v| {
+        !v.text.search.running && v.text.search.done
+    })
+    .await?;
+    let found = &b.view.text.search;
+    assert!(found.error.is_none(), "{:?}", found.error);
+    assert!(
+        found.results.iter().any(|hit| hit.channel_id == channel
+            && hit.author_id == first
+            && hit.snippet == "after the rekey"
+            && hit.ranges == [(10, 15)]),
+        "{:?}",
+        found.results
+    );
+    assert!(found.channels >= 2 && found.searched > 0);
+    b.feed.voice(Command::Search(format!(
+        "from:probe{first} has:image in:\"Side topic\""
+    )));
+    b.until("a filtered search", 60, |v| {
+        !v.text.search.running && v.text.search.query.starts_with("from:")
+    })
+    .await?;
+    let found = &b.view.text.search;
+    assert_eq!(found.results.len(), 1, "{:?}", found.results);
+    let hit = &found.results[0];
+    assert_eq!(
+        (hit.channel_id.as_str(), hit.attachments),
+        (child.as_str(), 1)
+    );
+    assert_eq!(
+        hit.thread.as_ref().map(|t| t.1.as_str()),
+        Some("Side topic")
+    );
+    b.feed.voice(Command::Search("has:pdf".into()));
+    b.until("a refused search", 20, |v| {
+        v.text.search.query == "has:pdf" && v.text.search.error.is_some()
+    })
+    .await?;
+    b.feed.voice(Command::ClearSearch);
+    b.until("a cleared search", 20, |v| v.text.search.query.is_empty())
+        .await?;
     for peer in [a, b] {
         peer.feed.disconnect().await?;
     }

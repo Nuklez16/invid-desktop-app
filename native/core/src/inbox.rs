@@ -1228,7 +1228,9 @@ pub(crate) fn display_text(text: &str, max: usize) -> String {
                 c
             }
         })
-        .filter(|c| !c.is_control() && !bidi(*c))
+        .filter(|c| {
+            !c.is_control() && !bidi(*c) && !matches!(c, '\u{200E}' | '\u{200F}' | '\u{061C}')
+        })
         .take(max)
         .collect()
 }

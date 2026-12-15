@@ -184,6 +184,32 @@ pub struct Emoji {
     pub name: String,
 }
 
+/// A category picture's path on the server: `/api/category-icons/<id>`
+/// with an optional `?v=<n>`, nothing else, so a hostile server cannot
+/// point the session elsewhere (as 1.0.0's `categoryImageUrl`).
+pub(crate) fn category_image(value: &Value) -> Option<String> {
+    let path = value.as_str()?;
+    let rest = path.strip_prefix("/api/category-icons/")?;
+    let (id, version) = rest.split_once("?v=").unwrap_or((rest, "0"));
+    let id_ok = (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    let version_ok =
+        (1..=15).contains(&version.len()) && version.bytes().all(|b| b.is_ascii_digit());
+    (id_ok && version_ok).then(|| path.to_owned())
+}
+
+fn category_images(value: &Value) -> HashMap<String, String> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| Some((plain_id(&c["id"], 128)?, category_image(&c["image"])?)))
+        .take(MAX_KNOWN)
+        .collect()
+}
+
 fn emojis(value: &Value) -> Vec<Emoji> {
     let ok = |n: &str| {
         (2..=32).contains(&n.len())
@@ -406,6 +432,9 @@ pub struct Community {
     /// People whose devices changed since their code was last confirmed.
     pub keys_changed: Vec<u64>,
     pub emojis: Vec<Emoji>,
+    /// Categories with a picture of their own: category id to its
+    /// `/api/category-icons/...` path (fetch with `voice::Command::picture`).
+    pub category_images: HashMap<String, String>,
     /// Who is typing where: (channel, user, until).
     pub typing: Vec<(String, u64, Instant)>,
     /// The away message last set here.
@@ -446,6 +475,16 @@ impl Community {
             .filter(|r| role_ids.contains(&r.id) || (admin && r.id == "admin"))
             .find_map(|r| r.colour.clone())
             .or_else(|| self.server.name_colour.clone())
+    }
+
+    /// The colour of a message author's name: from the roles of the member
+    /// online (`members`), else as the full member list knows them.
+    pub fn author_colour(&self, user: u64, members: &[crate::session::Member]) -> Option<String> {
+        if let Some(m) = members.iter().find(|m| m.id == user) {
+            return self.name_colour(&m.roles, m.admin);
+        }
+        let known = self.known.as_ref()?.iter().find(|m| m.user_id == user)?;
+        self.name_colour(&known.role_ids, false)
     }
 
     /// The highest hoisted role someone holds, for grouping the member list.
@@ -799,6 +838,11 @@ impl Tracker {
             "roles" => view.roles = roles(&event["roles"]),
             "bans" => view.bans = Some(bans(&event["bans"])),
             "emojis" => view.emojis = emojis(&event["emojis"]),
+            // The sidebar reads the rest of this event too.
+            "categories" => {
+                view.category_images = category_images(&event["categories"]);
+                return false;
+            }
             "quality" => {
                 view.quality = event["members"]
                     .as_array()
@@ -895,6 +939,7 @@ impl Tracker {
         view.server.features = strings(&hello["features"], 64, 64);
         view.roles = roles(&hello["roles"]);
         view.emojis = emojis(&hello["emojis"]);
+        view.category_images = category_images(&hello["categories"]);
     }
 
     /// People who left since the last presence were last seen now; their
@@ -918,6 +963,33 @@ impl Tracker {
                 entry.timeout_until = gone.timeout_until;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+
+    #[test]
+    fn category_pictures_stay_on_their_path() {
+        for good in ["/api/category-icons/abc", "/api/category-icons/a_b-1?v=3"] {
+            assert_eq!(category_image(&json!(good)).as_deref(), Some(good));
+        }
+        for bad in [
+            json!("https://evil.example/api/category-icons/a"),
+            json!("/api/category-icons/../attachments/x"),
+            json!("/api/category-icons/a?v=1&token=x"),
+            json!("/api/category-icons/a?v="),
+            json!("/api/category-icons/"),
+            json!("/api/emojis/a"),
+            json!(7),
+        ] {
+            assert_eq!(category_image(&bad), None, "{bad}");
+        }
+        let images = category_images(&json!([{"id":"c1","image":"/api/category-icons/c1?v=2"},
+            {"id":"c2","image":null},{"id":"c3","image":"//evil"},{"image":"/api/category-icons/x"}]));
+        assert_eq!(images.len(), 1);
+        assert_eq!(images["c1"], "/api/category-icons/c1?v=2");
     }
 }
 

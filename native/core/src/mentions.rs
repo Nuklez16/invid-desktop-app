@@ -4,10 +4,10 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Mentions {
-    users: Vec<u64>,
-    roles: Vec<String>,
-    everyone: bool,
-    here: bool,
+    pub(crate) users: Vec<u64>,
+    pub(crate) roles: Vec<String>,
+    pub(crate) everyone: bool,
+    pub(crate) here: bool,
 }
 
 fn word(b: u8) -> bool {

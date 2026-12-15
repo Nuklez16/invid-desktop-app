@@ -62,6 +62,24 @@ pub enum Command {
     WriteText(String, String, crate::text::Write),
     Attach(String, String, crate::text::Write, Vec<std::path::PathBuf>),
     SaveAttachment(String, u64, usize, std::path::PathBuf),
+    /// Search the text of every channel this person can view (1.0.0's
+    /// search box, with from:, in:, has:, mentions:, before:, after: and
+    /// pinned:). Progress and results arrive in `TextView::search`.
+    Search(String),
+    StopSearch,
+    ClearSearch,
+    /// See `Command::picture`.
+    Picture(
+        crate::text::ServerPicture,
+        tokio::sync::oneshot::Sender<Result<std::sync::Arc<crate::avatars::Avatar>, String>>,
+    ),
+    /// See `Command::media`.
+    Media(
+        String,
+        u64,
+        usize,
+        tokio::sync::oneshot::Sender<Result<crate::text::Media, String>>,
+    ),
     ActText(String, u64, crate::text::Action),
     OlderText(String),
     TextPins(String, bool),
@@ -112,6 +130,31 @@ impl Command {
             },
             result,
         )
+    }
+
+    /// Fetch and decrypt an attachment of a message in the open text
+    /// channel, in memory, for showing a picture or playing a sound or video.
+    pub fn media(
+        channel: String,
+        id: u64,
+        index: usize,
+    ) -> (
+        Self,
+        tokio::sync::oneshot::Receiver<Result<crate::text::Media, String>>,
+    ) {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        (Self::Media(channel, id, index, reply), result)
+    }
+
+    /// Fetch a custom emoji or category picture over the session.
+    pub fn picture(
+        picture: crate::text::ServerPicture,
+    ) -> (
+        Self,
+        tokio::sync::oneshot::Receiver<Result<std::sync::Arc<crate::avatars::Avatar>, String>>,
+    ) {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        (Self::Picture(picture, reply), result)
     }
 
     pub fn transfer_file(
@@ -603,6 +646,64 @@ impl Session<'_> {
                 }
                 return Ok(());
             }
+            Command::Search(input) => {
+                let channels = self
+                    .view
+                    .channels
+                    .iter()
+                    .filter_map(|row| match row {
+                        Row::Voice { id, name, .. } | Row::Text { id, name, .. } => {
+                            Some((id.clone(), name.clone()))
+                        }
+                        Row::Category { .. } => None,
+                    })
+                    .collect();
+                let community = &self.view.community;
+                let mut users: std::collections::HashMap<u64, String> = community
+                    .known
+                    .iter()
+                    .flatten()
+                    .map(|m| (m.user_id, m.name.clone()))
+                    .collect();
+                users.extend(self.view.members.iter().map(|m| (m.id, m.username.clone())));
+                let roles = community
+                    .roles
+                    .iter()
+                    .map(|r| (r.id.clone(), r.name.clone()))
+                    .collect();
+                if let Some(text) = self.text.as_mut() {
+                    text.request(crate::text::Request::Search(
+                        input,
+                        crate::text::search::Scope {
+                            channels,
+                            users,
+                            roles,
+                        },
+                    ));
+                }
+            }
+            Command::StopSearch => {
+                if let Some(text) = self.text.as_mut() {
+                    text.request(crate::text::Request::StopSearch);
+                }
+            }
+            Command::ClearSearch => {
+                if let Some(text) = self.text.as_mut() {
+                    text.request(crate::text::Request::ClearSearch);
+                }
+            }
+            Command::Picture(picture, answer) => match self.text.as_mut() {
+                Some(text) => text.request(crate::text::Request::Picture(picture, answer)),
+                None => {
+                    let _ = answer.send(Err("The connection was lost.".into()));
+                }
+            },
+            Command::Media(channel, id, index, answer) => match self.text.as_mut() {
+                Some(text) => text.request(crate::text::Request::Media(channel, id, index, answer)),
+                None => {
+                    let _ = answer.send(Err("The connection was lost.".into()));
+                }
+            },
             Command::SaveAttachment(channel, id, index, path) => {
                 if let Some(text) = self.text.as_mut() {
                     text.request(crate::text::Request::Save(channel, id, index, path));
