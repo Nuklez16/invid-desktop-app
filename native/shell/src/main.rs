@@ -1655,6 +1655,7 @@ fn launch(
     let display = settings::DisplayPreferences::load(profile.folder());
     cx.set_reduce_motion(display.reduce_motion());
     let profile_for_view = profile.clone();
+    let (voice_profile, voice_discovery) = (profile.clone(), worker.clone());
 
     let root = profile.folder().to_path_buf();
     // Window placement is kept beside the profile.
@@ -1769,7 +1770,20 @@ fn launch(
                     }
                 });
                 let state = cx.new(|_| invid_shell::state::AppState::default());
-                cx.new(|cx| invid_shell::root::Root::new(state, list.into(), Some(tracker), cx))
+                // Voice mode is its own screen (`screens::voice`).
+                let voice = invid_shell::screens::voice::start(
+                    voice_profile.clone(),
+                    voice_discovery.clone(),
+                    &state,
+                    window,
+                    cx,
+                );
+                cx.new(|cx| {
+                    let mut root =
+                        invid_shell::root::Root::new(state, list.into(), Some(tracker), cx);
+                    root.set_voice(voice.into(), cx);
+                    root
+                })
             },
         );
         cx.activate(true);
