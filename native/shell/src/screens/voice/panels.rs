@@ -639,6 +639,7 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
                                         .border_color(theme::CONTROL_BORDER)
                                         .text_size(theme::sp(11.))
                                         .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::TEXT_2)
                                         .child(div().size(theme::sp(6.)).rounded_full().bg(dot))
                                         .child(role.name.clone()),
                                 )
