@@ -227,7 +227,7 @@ impl ServerList {
         let idle = share.local == Local::Idle;
         let button = div().id("share").child(match &refused {
             Some(reason) => format!("{label} · {reason}"),
-            None => label,
+            None => label.clone(),
         });
         let button = if refused.is_some() {
             button.text_color(rgb(0x7a7a85))
@@ -235,6 +235,7 @@ impl ServerList {
             button
                 .cursor_pointer()
                 .keyboard_button()
+                .aria_label(label)
                 .on_click(cx.listener(move |v, _, _, cx| {
                     if !idle {
                         v.stage.picker = false;
@@ -272,6 +273,7 @@ impl ServerList {
                             .cursor_pointer()
                             .hover(|style| style.bg(rgb(0x303036)))
                             .keyboard_button()
+                            .aria_label(label.clone())
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 v.stage.picker = false;
                                 v.say(Command::StartShare(choice.clone()), cx)
@@ -285,16 +287,19 @@ impl ServerList {
             })
             .children(watchable.into_iter().map(|(user, name)| {
                 let shown = watching == Some(user);
+                let label = if shown {
+                    format!("Stop watching {name}")
+                } else {
+                    format!("Watch {name}'s screen")
+                };
+                let icon = if shown { "■" } else { "▶" };
                 div()
                     .id(("watch", user))
                     .cursor_pointer()
                     .keyboard_button()
+                    .aria_label(label.clone())
                     .on_click(cx.listener(move |v, _, _, cx| v.watch((!shown).then_some(user), cx)))
-                    .child(if shown {
-                        format!("■ Stop watching {name}")
-                    } else {
-                        format!("▶ Watch {name}'s screen")
-                    })
+                    .child(format!("{icon} {label}"))
             }))
     }
 
@@ -370,6 +375,7 @@ impl ServerList {
                                 .id("close-stage")
                                 .cursor_pointer()
                                 .keyboard_button()
+                                .aria_label("Close")
                                 .on_click(cx.listener(|v, _, _, cx| v.watch(None, cx)))
                                 .child("✕ Close"),
                         ),

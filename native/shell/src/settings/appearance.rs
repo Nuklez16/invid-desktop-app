@@ -136,6 +136,7 @@ pub(super) fn view(owner: &ServerList, settings: &Settings, cx: &mut Context<Ser
                                 .cursor_pointer()
                                 .text_color(rgb(0x9bbafa))
                                 .keyboard_button()
+                                .aria_label(label)
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     view.apply_display(AppearanceRow::Scale, next, cx)
                                 }))
@@ -156,6 +157,12 @@ pub(super) fn view(owner: &ServerList, settings: &Settings, cx: &mut Context<Ser
                     on_off(display.reduce_motion)
                 ))
                 .keyboard_button()
+                .aria_label("Reduced motion")
+                .aria_toggled(if display.reduce_motion {
+                    gpui::Toggled::True
+                } else {
+                    gpui::Toggled::False
+                })
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.apply_display(
                         AppearanceRow::Motion,

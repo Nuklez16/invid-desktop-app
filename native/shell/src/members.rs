@@ -473,6 +473,7 @@ impl ServerList {
                             .p_2()
                             .bg(rgb(0x3a3320))
                             .keyboard_button()
+                            .aria_label("Dismiss poke")
                             .on_click(cx.listener(|v, _, _, cx| {
                                 v.people.poke = None;
                                 cx.notify();
@@ -496,6 +497,7 @@ impl ServerList {
                             .cursor_pointer()
                             .bg(rgb(if i == row { 0x303036 } else { 0x1a1a1e }))
                             .keyboard_button()
+                            .aria_label(item.label())
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 v.run_item(item, cx);
                                 cx.notify();
@@ -514,6 +516,9 @@ impl ServerList {
                     })
                     .child(
                         div()
+                            .id("member-action-editor")
+                            .role(gpui::Role::TextInput)
+                            .aria_label(label)
                             .relative()
                             .overflow_hidden()
                             .whitespace_nowrap()

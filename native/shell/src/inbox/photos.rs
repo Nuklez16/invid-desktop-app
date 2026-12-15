@@ -346,6 +346,7 @@ impl ServerList {
                                         .cursor_pointer()
                                         .child("Remove")
                                         .keyboard_button()
+                                        .aria_label(format!("Remove photo {}", index + 1))
                                         .on_click(cx.listener(move |v, _, _, cx| {
                                             if editable(v)
                                                 && let Some(open) = &mut v.inbox.thread
@@ -368,6 +369,7 @@ impl ServerList {
                         .cursor_pointer()
                         .child("Attach photos or drop them here")
                         .keyboard_button()
+                        .aria_label("Attach photos")
                         .on_click(cx.listener(|v, _, _, cx| v.choose_inbox_photos(cx))),
                 )
             })
@@ -396,6 +398,11 @@ impl ServerList {
                         "Photo gallery · Alt+G"
                     })
                     .keyboard_button()
+                    .aria_label(if selected.is_some() {
+                        "View message photos"
+                    } else {
+                        "Photo gallery"
+                    })
                     .on_click(cx.listener(move |v, _, _, cx| v.show_inbox_photo(key, cx))),
             )
         })
@@ -604,6 +611,7 @@ impl ServerList {
                             .cursor_pointer()
                             .child("Close · Esc")
                             .keyboard_button()
+                            .aria_label("Close photo gallery")
                             .on_click(cx.listener(|v, _, _, cx| v.close_inbox_gallery(cx))),
                     )
                     .when(before, |d| {
@@ -613,6 +621,7 @@ impl ServerList {
                                 .cursor_pointer()
                                 .child("Previous")
                                 .keyboard_button()
+                                .aria_label("Previous photo")
                                 .on_click(
                                     cx.listener(|v, _, _, cx| v.move_inbox_gallery(false, cx)),
                                 ),
@@ -625,6 +634,7 @@ impl ServerList {
                                 .cursor_pointer()
                                 .child("Next")
                                 .keyboard_button()
+                                .aria_label("Next photo")
                                 .on_click(
                                     cx.listener(|v, _, _, cx| v.move_inbox_gallery(true, cx)),
                                 ),
@@ -637,6 +647,7 @@ impl ServerList {
                                 .cursor_pointer()
                                 .child("Save photo…")
                                 .keyboard_button()
+                                .aria_label("Save photo")
                                 .on_click(cx.listener(|v, _, _, cx| v.save_inbox_photo(cx))),
                         )
                     }),

@@ -1218,6 +1218,13 @@ impl ServerList {
             .text_sm()
             .cursor_pointer()
             .keyboard_button()
+            .aria_label(if self.inbox.open {
+                "Servers".to_owned()
+            } else if unread > 0 {
+                format!("Inbox, {unread} unread")
+            } else {
+                "Inbox".to_owned()
+            })
             .on_click(cx.listener(|v, _, _, cx| v.toggle_inbox(cx)))
             .child(match (self.inbox.open, unread) {
                 (true, _) => "Servers · Ctrl+I".to_owned(),
@@ -1231,6 +1238,18 @@ impl ServerList {
         let focus = self.focus.clone();
         let input = div()
             .id("inbox-message-input")
+            .aria_label(
+                if self
+                    .inbox
+                    .compose
+                    .as_ref()
+                    .is_some_and(|compose| compose.picking)
+                {
+                    "Search by username"
+                } else {
+                    "Inbox message"
+                },
+            )
             .relative()
             .max_h(gpui::px(120.))
             .overflow_y_scroll()
@@ -1319,6 +1338,7 @@ impl ServerList {
                     .cursor_pointer()
                     .when(self.inbox.pane == Pane::Conversations, |d| d.underline())
                     .keyboard_button()
+                    .aria_label(format!("Conversations, {filter}"))
                     .on_click(cx.listener(|v, _, _, cx| {
                         v.inbox.pane = Pane::Conversations;
                         cx.notify();
@@ -1331,6 +1351,10 @@ impl ServerList {
                     .cursor_pointer()
                     .when(self.inbox.pane == Pane::People, |d| d.underline())
                     .keyboard_button()
+                    .aria_label(format!(
+                        "People, {} requests",
+                        self.inbox.people.requests.len()
+                    ))
                     .on_click(cx.listener(|v, _, _, cx| {
                         v.inbox.pane = Pane::People;
                         cx.notify();
@@ -1347,6 +1371,7 @@ impl ServerList {
                     .cursor_pointer()
                     .child("New message · Alt+N")
                     .keyboard_button()
+                    .aria_label("New message")
                     .on_click(cx.listener(|v, _, _, cx| {
                         v.inbox.compose = Some(Compose::new(None));
                         cx.notify();
@@ -1387,6 +1412,11 @@ impl ServerList {
                                             0xc3c3cb
                                         }))
                                         .keyboard_button()
+                                        .aria_label(if name.trim().is_empty() {
+                                            "Open conversation".to_owned()
+                                        } else {
+                                            format!("Open conversation with {name}")
+                                        })
                                         .on_click(cx.listener(move |v, _, _, cx| {
                                             v.inbox.row = Some(i);
                                             v.open_conversation(id.clone(), name.clone(), cx)
@@ -1448,6 +1478,7 @@ impl ServerList {
                                                 0x0b0b0c
                                             }))
                                             .keyboard_button()
+                                            .aria_label(label.clone())
                                             .on_click(cx.listener(move |v, _, _, cx| {
                                                 v.inbox.person = Some(i);
                                                 cx.notify();
@@ -1557,6 +1588,7 @@ impl ServerList {
         let scroll = open.scroll.clone();
         let editing = open.editing.is_some();
         div()
+            .id("inbox-thread-panel")
             .flex()
             .flex_col()
             .gap_2()
@@ -1570,7 +1602,7 @@ impl ServerList {
                     .child(about.join(" · ")),
             )
             .when_some(participants,|p,names|p.child(div().id("participants").max_h(gpui::px(72.)).overflow_y_scroll().text_sm().child(format!("Participants · {names}"))))
-            .when_some(unblock,|p,(id,name)|p.child(div().id("unblock").cursor_pointer().child(format!("Unblock {name}")).keyboard_button().on_click(cx.listener(move|v,_,_,cx|{
+            .when_some(unblock,|p,(id,name)|p.child(div().id("unblock").cursor_pointer().child(format!("Unblock {name}")).keyboard_button().aria_label(format!("Unblock {name}")).on_click(cx.listener(move|v,_,_,cx|{
                 if let Some(core)=v.inbox.core.clone(){v.inbox_do(core.block(id,false),|v,_,_|v.inbox.status="Unblocked".into(),cx);}
             }))))
             .child(
@@ -1605,6 +1637,7 @@ impl ServerList {
                                         0xf4f4f5
                                     }))
                                     .keyboard_button()
+                                    .aria_label(format!("Select message {}", i + 1))
                                     .on_click(cx.listener(move |v, _, _, cx| {
                                         if let Some(open) = &mut v.inbox.thread {
                                             open.chosen = Some(i);
@@ -1622,12 +1655,12 @@ impl ServerList {
             .child(self.inbox_gallery_button(cx))
             .when(!blocked, |p| {
                 p.when(!editing, |p| {
-                    p.on_drop(cx.listener(|v, paths: &gpui::ExternalPaths, _, cx| {
+                    p.aria_label("Drop inbox photos here").on_drop(cx.listener(|v, paths: &gpui::ExternalPaths, _, cx| {
                         v.attach_inbox_photos(paths.paths(), cx);
                     }))
                     .child(self.inbox_photo_draft(cx))
                 })
-                .when(can_choose,|p|p.child(div().id("inbox-reply").cursor_pointer().child("Reply · Alt+R").keyboard_button().on_click(cx.listener(|v,_,_,cx|{v.reply_chosen();cx.notify();}))))
+                .when(can_choose,|p|p.child(div().id("inbox-reply").cursor_pointer().child("Reply · Alt+R").keyboard_button().aria_label("Reply to selected message").on_click(cx.listener(|v,_,_,cx|{v.reply_chosen();cx.notify();}))))
                 .child(div().text_sm().child(label))
                     .child(self.input_box(draft, cx)).child(self.picker(cx))
             })

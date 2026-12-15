@@ -49,6 +49,11 @@ impl Identity {
                 "Sign in · Ctrl+L"
             })
             .keyboard_button()
+            .aria_label(if self.user.is_some() {
+                "Sign out"
+            } else {
+                "Sign in"
+            })
             .on_click(cx.listener(|v, _, _, cx| {
                 v.identity.menu = false;
                 v.prompt = Some(Prompt::new(if v.identity.user.is_some() {
@@ -114,6 +119,8 @@ impl ServerList {
                 "Account ▾"
             })
             .keyboard_button()
+            .aria_label("Account")
+            .aria_expanded(self.identity.menu)
             .on_click(cx.listener(|view, _, _, cx| {
                 if view.prompt.is_none() && !view.account_busy && view.settings.is_none() {
                     view.identity.menu = !view.identity.menu;
@@ -146,6 +153,7 @@ impl ServerList {
                     .cursor_pointer()
                     .child("Minimize")
                     .keyboard_button()
+                    .aria_label("Minimize")
                     .on_click(cx.listener(|v, _, w, cx| {
                         v.identity.menu = false;
                         w.minimize_window();
@@ -158,6 +166,7 @@ impl ServerList {
                     .cursor_pointer()
                     .child("Quit Invid")
                     .keyboard_button()
+                    .aria_label("Quit Invid")
                     .on_click(cx.listener(|_, _, _, cx| cx.quit())),
             )
     }

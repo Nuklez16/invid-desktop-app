@@ -119,6 +119,9 @@ impl Render for Startup {
             )
         };
         div()
+            .id("startup-panel")
+            .role(gpui::Role::Group)
+            .aria_label(title)
             .track_focus(&self.focus)
             .tab_group()
             .size_full()
@@ -181,6 +184,11 @@ impl Render for Startup {
                                 .cursor_pointer()
                                 .child(action)
                                 .keyboard_button()
+                                .aria_label(if self.fresh {
+                                    "Create profile"
+                                } else {
+                                    "Retry"
+                                })
                                 .on_click(cx.listener(|v, _, _, cx| v.proceed(cx))),
                         )
                         .child(
@@ -191,6 +199,7 @@ impl Render for Startup {
                                 .cursor_pointer()
                                 .child("Quit · Esc")
                                 .keyboard_button()
+                                .aria_label("Quit")
                                 .on_click(cx.listener(|_, _, _, cx| cx.quit())),
                         ),
                 )

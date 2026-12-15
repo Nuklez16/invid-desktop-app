@@ -65,7 +65,7 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 - [~] Channel permissions, encrypted files, defaults, limits and confirmed deletion. Protected multi-client checks passed. Check dialogs on target desktops.
 - [~] Explicit setup and startup retry screens. Xvfb verified fresh creation and a missing handoff restored before retry.
 - [~] Interrupted upgrade and rollback on installed copies. Private dpkg root recovered the 1.0.0 binary and the upgraded app passed Xvfb profile checks. Test remaining installers and target OS images.
-- [ ] Check accessibility and international IME on each platform. Automated composition, grapheme deletion and keyboard tests passed. Real assistive technology and input methods pending.
+- [ ] Check accessibility and international IME on each platform. Linux AT-SPI verified setup labels. Composition, grapheme deletion and keyboard tests passed. Check screen readers and real input methods.
 
 ## M5 — Audio profiles and advanced voice
 

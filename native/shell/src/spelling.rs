@@ -207,27 +207,30 @@ impl Spelling {
             .with_highlights(wrong.iter().cloned().map(|range| (range, underline)));
         let layout = styled.layout().clone();
         let revision = draft.revision.clone();
-        div().child(styled).when(!wrong.is_empty(), |field| {
-            field.on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
-                    let Ok(index) = layout.index_for_position(event.position) else {
-                        return;
-                    };
-                    let Some(word) = wrong.iter().find(|range| range.contains(&index)) else {
-                        return;
-                    };
-                    view.open_spelling(
-                        Rc::new(Target {
-                            revision: revision.clone(),
-                            word: word.clone(),
-                        }),
-                        cx,
-                    );
-                    cx.stop_propagation();
-                }),
-            )
-        })
+        div()
+            .id("draft-spelling")
+            .child(styled)
+            .when(!wrong.is_empty(), |field| {
+                field.aria_label("Spelling suggestions").on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
+                        let Ok(index) = layout.index_for_position(event.position) else {
+                            return;
+                        };
+                        let Some(word) = wrong.iter().find(|range| range.contains(&index)) else {
+                            return;
+                        };
+                        view.open_spelling(
+                            Rc::new(Target {
+                                revision: revision.clone(),
+                                word: word.clone(),
+                            }),
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }),
+                )
+            })
     }
 
     pub fn controls(
@@ -348,13 +351,15 @@ impl Spelling {
 }
 
 fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    let label = label.into();
     div()
         .id(id)
         .cursor_pointer()
         .text_color(rgb(0x9bbafa))
         .hover(|style| style.underline())
         .keyboard_button()
-        .child(label.into())
+        .aria_label(label.clone())
+        .child(label)
 }
 
 impl ServerList {

@@ -75,15 +75,17 @@ impl ServerList {
         cx.notify();
     }
     pub fn away_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let label = if self.voice.away == Status::Here {
+            "Set away"
+        } else {
+            "Come back"
+        };
         div()
             .id("away-state")
             .cursor_pointer()
-            .child(if self.voice.away == Status::Here {
-                "Set away"
-            } else {
-                "Come back"
-            })
+            .child(label)
             .keyboard_button()
+            .aria_label(label)
             .on_click(cx.listener(|v, _, _, cx| v.toggle_away(cx)))
     }
     pub fn change_away(&mut self, mute: bool, cx: &mut Context<Self>) {
@@ -104,10 +106,15 @@ impl ServerList {
     }
     pub fn away_settings(&self, cx: &mut Context<Self>) -> gpui::Div {
         let p = self.away.prefs;
+        let time = if p.minutes == 0 {
+            "Automatic Away off · Enter".into()
+        } else {
+            format!("Away after {} min · Enter", p.minutes)
+        };
         div().flex().flex_col().gap_3().text_sm()
             .child("Server status follows typing, clicks and speaking in Invid. Manual Away stays on until you come back.")
-            .child(div().id("away-time").cursor_pointer().text_color(rgb(0x9bbafa)).child(if p.minutes==0{"Automatic Away off · Enter".into()}else{format!("Away after {} min · Enter",p.minutes)}).keyboard_button().on_click(cx.listener(|v,_,_,cx|v.change_away(false,cx))))
-            .child(div().id("away-mute").cursor_pointer().text_color(rgb(0x9bbafa)).child(if p.mute{"Mute and deafen when away · On · M"}else{"Mute and deafen when away · Off · M"}).keyboard_button().on_click(cx.listener(|v,_,_,cx|v.change_away(true,cx))))
+            .child(div().id("away-time").cursor_pointer().text_color(rgb(0x9bbafa)).aria_label(time.clone()).child(time).keyboard_button().on_click(cx.listener(|v,_,_,cx|v.change_away(false,cx))))
+            .child(div().id("away-mute").cursor_pointer().text_color(rgb(0x9bbafa)).aria_label("Mute and deafen when away").aria_toggled(if p.mute { gpui::Toggled::True } else { gpui::Toggled::False }).child(if p.mute{"Mute and deafen when away · On · M"}else{"Mute and deafen when away · Off · M"}).keyboard_button().on_click(cx.listener(|v,_,_,cx|v.change_away(true,cx))))
             .child("Mute changes apply next time you go away. Returning restores the microphone and sound settings you had before.")
             .when(self.connected,|d|d.child(self.away_button(cx)))
             .when(self.away.failed,|d|d.child("Could not save Away preferences."))

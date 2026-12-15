@@ -199,16 +199,18 @@ impl ServerList {
         }
     }
     pub(super) fn alerts_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let label = if self.alerts.quiet {
+            "Unmute alerts"
+        } else {
+            "Mute alerts"
+        };
         div()
             .id("quiet-alerts")
             .cursor_pointer()
             .text_sm()
-            .child(if self.alerts.quiet {
-                "Unmute alerts"
-            } else {
-                "Mute alerts"
-            })
+            .child(label)
             .keyboard_button()
+            .aria_label(label)
             .on_click(cx.listener(|v, _, _, cx| v.toggle_alerts(cx)))
     }
     pub(super) fn toggle_alerts(&mut self, cx: &mut Context<Self>) {

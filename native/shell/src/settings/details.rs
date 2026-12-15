@@ -52,6 +52,7 @@ fn shortcuts(owner: &ServerList, settings: &Settings, cx: &mut Context<ServerLis
                 .cursor_pointer()
                 .text_color(rgb(0x9bbafa))
                 .keyboard_button()
+                .aria_label(label.clone())
                 .on_click(cx.listener(|view, _, _, cx| view.record(cx)))
                 .child(label),
         )
@@ -173,6 +174,7 @@ fn diagnostics(owner: &ServerList, settings: &Settings, cx: &mut Context<ServerL
                 .cursor_pointer()
                 .text_color(rgb(0x9bbafa))
                 .keyboard_button()
+                .aria_label("Copy diagnostics")
                 .on_click(cx.listener(|view, _, _, cx| view.copy_diagnostics(cx)))
                 .child("Copy diagnostics · Enter"),
         )

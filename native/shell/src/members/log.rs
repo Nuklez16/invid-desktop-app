@@ -121,18 +121,25 @@ impl ServerList {
         let prefs = state.prefs.clone().unwrap_or_default();
         let unread = state.unread(&prefs);
         let open = state.open;
+        let label = if !open && unread > 0 {
+            format!("Server log ({unread} new) · Alt+L")
+        } else {
+            "Server log · Alt+L".to_owned()
+        };
+        let mute_label = if prefs.muted {
+            "Unmute feed"
+        } else {
+            "Mute feed"
+        };
         let mut contents = div().flex().flex_col().gap_1().child(
             div()
                 .id("toggle-server-log")
                 .text_sm()
                 .cursor_pointer()
                 .keyboard_button()
+                .aria_label(label.clone())
                 .on_click(cx.listener(|v, _, _, cx| v.toggle_server_log(cx)))
-                .child(if !open && unread > 0 {
-                    format!("Server log ({unread} new) · Alt+L")
-                } else {
-                    "Server log · Alt+L".to_owned()
-                }),
+                .child(label),
         );
         if !open {
             return contents;
@@ -169,6 +176,7 @@ impl ServerList {
                                 kind.label()
                             ))
                             .keyboard_button()
+                            .aria_label(kind.label())
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 v.change_log_preferences(Some(kind), cx)
                             }))
@@ -177,12 +185,9 @@ impl ServerList {
                         div()
                             .id("mute-server-log")
                             .cursor_pointer()
-                            .child(if prefs.muted {
-                                "Unmute feed"
-                            } else {
-                                "Mute feed"
-                            })
+                            .child(mute_label)
                             .keyboard_button()
+                            .aria_label(mute_label)
                             .on_click(
                                 cx.listener(|v, _, _, cx| v.change_log_preferences(None, cx)),
                             ),
@@ -193,6 +198,7 @@ impl ServerList {
                             .cursor_pointer()
                             .child("Clear log")
                             .keyboard_button()
+                            .aria_label("Clear log")
                             .on_click(cx.listener(|v, _, _, cx| {
                                 v.people.log.clear();
                                 cx.notify();
@@ -204,6 +210,7 @@ impl ServerList {
                             .cursor_pointer()
                             .child("Close · Esc")
                             .keyboard_button()
+                            .aria_label("Close · Esc")
                             .on_click(cx.listener(|v, _, _, cx| v.toggle_server_log(cx))),
                     ),
             )

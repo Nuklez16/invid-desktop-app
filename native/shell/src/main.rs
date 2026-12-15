@@ -916,6 +916,8 @@ impl Render for ServerList {
             window.focus(&self.focus, cx);
         }
         let base = div()
+            .id("main-panel")
+            .role(gpui::Role::Group)
             .track_focus(&self.focus)
             .tab_group()
             .on_mouse_move(cx.listener(|v, _, _, _| v.identity.input()))
@@ -969,6 +971,7 @@ impl Render for ServerList {
                                         .text_sm()
                                         .cursor_pointer()
                                         .keyboard_button()
+                                        .aria_label("Settings")
                                         .on_click(cx.listener(|v, _, _, cx| v.open_settings(cx)))
                                         .child("Settings"),
                                 )
@@ -988,7 +991,8 @@ impl Render for ServerList {
         if let Some(p) = &self.prompt {
             let handle = cx.entity();
             let focus = self.focus.clone();
-            let mut form = base.child(p.label());
+            let label = p.label();
+            let mut form = base.child(label.clone());
             if let Step::Name(address) = &p.step {
                 form = form.child(address.clone());
             }
@@ -1045,15 +1049,27 @@ impl Render for ServerList {
                 _ => {}
             }
             if !p.confirms() {
+                let protected =
+                    matches!(p.step, Step::Password(_) | Step::Server(_) | Step::Code(_));
+                let display = p.display();
                 form = form.child(
                     div()
+                        .id("prompt-input")
+                        .role(if protected {
+                            gpui::Role::PasswordInput
+                        } else {
+                            gpui::Role::TextInput
+                        })
+                        .aria_label(label)
+                        .aria_active_descendant()
+                        .when(!protected, |field| field.aria_value(display.clone()))
                         .relative()
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .border_2()
                         .border_color(rgb(0x9bbafa))
                         .p_2()
-                        .child(format!("{}│", p.display()))
+                        .child(format!("{display}│"))
                         .child(
                             gpui::canvas(
                                 |_, _, _| (),
@@ -1076,6 +1092,12 @@ impl Render for ServerList {
                         .id("remember")
                         .cursor_pointer()
                         .keyboard_button()
+                        .aria_label("Remember me")
+                        .aria_toggled(if self.remember {
+                            gpui::Toggled::True
+                        } else {
+                            gpui::Toggled::False
+                        })
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.remember = !view.remember;
                             cx.notify();
@@ -1095,6 +1117,7 @@ impl Render for ServerList {
                         .p_2()
                         .bg(rgb(0x303036))
                         .keyboard_button()
+                        .aria_label(go)
                         .on_click(cx.listener(|view, _, _, cx| view.submit(cx)))
                         .child(go),
                 )
@@ -1105,6 +1128,7 @@ impl Render for ServerList {
                             .cursor_pointer()
                             .p_2()
                             .keyboard_button()
+                            .aria_label("Remove this saved server")
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.prompt = Some(Prompt::new(Step::Remove(index)));
                                 cx.notify();
@@ -1118,6 +1142,7 @@ impl Render for ServerList {
                         .cursor_pointer()
                         .p_2()
                         .keyboard_button()
+                        .aria_label("Cancel")
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.prompt = None;
                             view.remember = false;
@@ -1183,6 +1208,7 @@ impl Render for ServerList {
                                 }))
                                 .hover(|style| style.bg(rgb(0x303036)))
                                 .keyboard_button()
+                                .aria_label(view.names[index].clone())
                                 .on_click(cx.listener(move |view, _, _, cx| view.check(index, cx)))
                                 .px_3()
                                 .h_10()
@@ -1236,6 +1262,7 @@ impl Render for ServerList {
                                     match &view.lines[index] {
                                         Line::Heading(id, name) => view
                                             .category_row(row, id, cx)
+                                            .aria_label(name.clone())
                                             .bg(rgb(0x24242a))
                                             .child(name.clone()),
                                         Line::Text(id, name, label) => {
@@ -1244,6 +1271,7 @@ impl Render for ServerList {
                                             let (id, name) = (id.clone(), name.clone());
                                             row.cursor_pointer()
                                                 .keyboard_button()
+                                                .aria_label(label.clone())
                                                 .on_click(cx.listener(move |view, _, _, cx| {
                                                     view.open_text(id.clone(), name.clone(), cx)
                                                 }))
@@ -1257,14 +1285,15 @@ impl Render for ServerList {
                                             let row = view.channel_row(row, id, cx);
                                             let label = view.badge_label(id, label);
                                             let id = id.clone();
-                                            row.when(*joinable, |row| {
-                                                row.cursor_pointer().keyboard_button().on_click(
-                                                    cx.listener(move |view, _, _, cx| {
-                                                        view.say(Command::Join(id.clone()), cx)
-                                                    }),
-                                                )
-                                            })
-                                            .child(label)
+                                            row.aria_label(label.clone())
+                                                .when(*joinable, |row| {
+                                                    row.cursor_pointer().keyboard_button().on_click(
+                                                        cx.listener(move |view, _, _, cx| {
+                                                            view.say(Command::Join(id.clone()), cx)
+                                                        }),
+                                                    )
+                                                })
+                                                .child(label)
                                         }
                                     }
                                 })
@@ -1289,6 +1318,7 @@ impl Render for ServerList {
                                 .id("mute")
                                 .cursor_pointer()
                                 .keyboard_button()
+                                .aria_label(if muted { "Unmute" } else { "Mute" })
                                 .on_click(cx.listener(move |v, _, _, cx| {
                                     v.say(
                                         Command::State {
@@ -1309,6 +1339,7 @@ impl Render for ServerList {
                                 .id("deafen")
                                 .cursor_pointer()
                                 .keyboard_button()
+                                .aria_label(if deafened { "Undeafen" } else { "Deafen" })
                                 .on_click(cx.listener(move |v, _, _, cx| {
                                     v.say(
                                         Command::State {
@@ -1330,6 +1361,7 @@ impl Render for ServerList {
                                 .id("audio-profile")
                                 .cursor_pointer()
                                 .keyboard_button()
+                                .aria_label(format!("Audio: {}", profile.label()))
                                 .on_click(cx.listener(|v, _, _, cx| v.open_settings(cx)))
                                 .child(format!("Audio: {} ▸", profile.label())),
                         )
@@ -1338,6 +1370,7 @@ impl Render for ServerList {
                                 .id("leave")
                                 .cursor_pointer()
                                 .keyboard_button()
+                                .aria_label("Leave voice")
                                 .on_click(cx.listener(|v, _, _, cx| v.say(Command::Leave, cx)))
                                 .child("Leave voice · Ctrl+H"),
                         ),
@@ -1378,6 +1411,7 @@ impl Render for ServerList {
                                 if member.deafened {
                                     parts.push("Deafened");
                                 }
+                                let label = parts.join(" · ");
                                 div()
                                     .id(("member", id))
                                     .h_8()
@@ -1390,10 +1424,11 @@ impl Render for ServerList {
                                     .border_2()
                                     .border_color(rgb(if chosen { 0xf4f4f5 } else { 0x0b0b0c }))
                                     .keyboard_button()
+                                    .aria_label(label.clone())
                                     .on_click(
                                         cx.listener(move |view, _, _, cx| view.pick_member(id, cx)),
                                     )
-                                    .child(parts.join(" · "))
+                                    .child(label)
                             })
                             .collect()
                     }),
@@ -1414,6 +1449,13 @@ impl Render for ServerList {
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(0x44444c)))
                     .keyboard_button()
+                    .aria_label(if self.connected {
+                        "Disconnect"
+                    } else if self.pending.is_none() {
+                        "Connect"
+                    } else {
+                        "Cancel connection"
+                    })
                     .on_click(cx.listener(|view, _, _, cx| view.register(cx)))
                     .child(if self.connected {
                         "Disconnect · Esc"
@@ -1430,6 +1472,7 @@ impl Render for ServerList {
                     .text_sm()
                     .cursor_pointer()
                     .keyboard_button()
+                    .aria_label("Remove server")
                     .on_click(cx.listener(|v, _, _, cx| {
                         if let Some(index) = v.selected {
                             v.prompt = Some(Prompt::new(Step::Remove(index)));
@@ -1454,6 +1497,7 @@ impl Render for ServerList {
                             .id("add-server")
                             .cursor_pointer()
                             .keyboard_button()
+                            .aria_label("Add server")
                             .on_click(cx.listener(|v, _, _, cx| {
                                 v.prompt = Some(Prompt::new(Step::Address));
                                 cx.notify();
@@ -1465,6 +1509,12 @@ impl Render for ServerList {
                             .id("sync")
                             .cursor_pointer()
                             .keyboard_button()
+                            .aria_label("Sync servers")
+                            .aria_toggled(if self.sync == Some(true) {
+                                gpui::Toggled::True
+                            } else {
+                                gpui::Toggled::False
+                            })
                             .on_click(cx.listener(|v, _, _, cx| {
                                 v.sync_servers(Some(v.sync != Some(true)), cx);
                             }))

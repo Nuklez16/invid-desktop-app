@@ -147,8 +147,9 @@ fn button(
         .cursor_pointer()
         .bg(rgb(0x24242a))
         .hover(|style| style.bg(rgb(0x303036)))
-        .child(label)
+        .child(label.clone())
         .keyboard_button()
+        .aria_label(label)
         .on_click(cx.listener(move |view, _, _, cx| action(view, cx)))
 }
 
@@ -649,6 +650,9 @@ impl ServerList {
                     .child(action.label())
                     .child(
                         div()
+                            .id("channel-editor")
+                            .role(gpui::Role::TextInput)
+                            .aria_label(action.label())
                             .relative()
                             .p_2()
                             .border_1()

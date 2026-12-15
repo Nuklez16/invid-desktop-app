@@ -10,14 +10,14 @@ All replacements below are pending acceptance. Match the [existing design](../fr
 
 | 0.7 surface | Reference or fixture | Native replacement and verification |
 |---|---|---|
-| Setup, startup, retry, download, reinstall | setup.spec, 01-options through 09-update-install | GPUI first setup and retry exercised on Xvfb. Signed installer and interrupted upgrades pending |
+| Setup, startup, retry, download, reinstall | setup.spec, 01-options through 09-update-install | GPUI setup, retry and Debian interrupted unpack tested. Other installers and production signing pending |
 | Login, two-factor, refresh, logout | 01-login, desktop.spec | GPUI forms and Rust session owner. Replay mock /mobile requests including 401 and cancellation |
 | Title bar, account, mode switch, presence, tray | 16-tray-menu, 20-account-menu | Native window, single instance, idle status, tray commands, badges and autostart |
 | Inbox, thread, people, pin, mute, archive, edit, delete, reactions | 02-thread, 10–12 menus, 17-message-keyboard | Virtualised GPUI lists with keyboard actions, focus restoration and polling |
 | Friends, requests, block, compose, mentions, emoji, spelling | 03-friends, 04-compose, 13-menu-spelling | Native text input and IME, suggestions, personal dictionary and picker |
 | Photos, GIFs, gallery, drag and drop, downloads | 13-attach, 14-drop, 15-menu-photo | Validated media decoding, Rust transfers and OS save/open |
 | Notifications, unread, sound and taskbar | 05-notifications | Private system alerts, unread counts and system bell. Protected packs and audio preview tested. Windows taskbar adapter checked separately. Runtime test pending |
-| Settings, shortcuts, away, security, diagnostics | 18-dialog-short-window, 19-settings-messages | Seven GPUI tabs, scale, reduced motion and redacted diagnostics tested on Xvfb. App-wide focus review pending |
+| Settings, shortcuts, away, security, diagnostics | 18-dialog-short-window, 19-settings-messages | Seven GPUI tabs, scale, reduced motion and redacted diagnostics tested on Xvfb. F6 traversal tested on Xvfb. Offscreen list review pending |
 | Saved servers, trust, resume, cancellation | voice-startup-server, voice-connection.spec | Direct pinned TLS, generation ownership, retry policy and explicit identity change refusal |
 | Channel tree, categories, members, context menus, drag, log | voice-modes and voice-polish specs | Virtualised GPUI panes with stable selection and permission checks |
 | Roles, overrides, bans, timeout, poke, multi-device | voice-community.spec | Typed Protocol 2 commands with refusal handling |
@@ -218,11 +218,11 @@ On 15 December the locked workspace passed formatting, strict Clippy and 161 tes
 
 ### Tray and launcher counts
 
-The tray reflects unread conversations even when a minimized window stops repainting. A private StatusNotifier host observed count 7 in the tooltip, a changed icon and restoration at zero. The same D-Bus sender advertised count and visibility to compatible Linux launchers. The native desktop file must match the URI `application://au.invid.desktop.desktop`. Verify an installed dock, Windows tray and login behavior. The Windows taskbar overlay uses the same count independently of repaints. The adapter passed strict Clippy for x86_64-pc-windows-msvc and a Linux bitmap test verified transparency, symmetry and mask alignment. The stage and taskbar explicitly request the raw window handle from GPUI. On Windows, verify count changes while minimized, clearing at zero, recovery after Explorer restarts and the stage parent window. The full GPUI binary has yet to be built there.
+The tray reflects unread conversations even when a minimized window stops repainting. A private StatusNotifier host observed count 7 in the tooltip, a changed icon and restoration at zero. The same D-Bus sender advertised count and visibility to compatible Linux launchers. The native desktop file must match the URI `application://au.invid.desktop.desktop`. Verify an installed dock, Windows tray and login behavior. The Windows taskbar overlay uses the same count independently of repaints. The adapter passed strict Clippy for x86_64-pc-windows-msvc and a Linux bitmap test verified transparency, symmetry and mask alignment. The stage and taskbar explicitly request the raw window handle from GPUI. On Windows, verify count changes while minimized, clearing at zero, recovery after Explorer restarts and the stage parent window. A Linux cross-build linked the full executable. Windows runtime coverage remains open.
 
 ### Channel and category management
 
-A member with channel management permission can create a voice channel, text channel or category. Right-click to rename, change a channel topic or description, move it between categories or change a category icon. The protected three-client test exercised creation, rename, topic and icon changes, observation from another client and refusal for a stale snapshot or an ordinary member. Verify dialogs, keyboard input and focus on a display. Permission overrides, file management, defaults, limits and confirmed deletion remain open.
+A member with channel management permission can create a voice channel, text channel or category. Right-click to rename, change a channel topic or description, move it between categories or change a category icon. The protected three-client test exercised creation, rename, topic and icon changes, observation from another client and refusal for a stale snapshot or an ordinary member. Verify dialogs, keyboard input and focus on a display.
 
 ### Appearance and sound
 
@@ -289,3 +289,7 @@ GPUI 0.3.0 writes empty Windows shaders on non-Windows debug builds without `GPU
 The cross-check used the locked gpui_renderer_d3d11 0.3.0 shaders.hlsl (SHA-256 `2ad091dc17a94084f160656f1bedd7fb76dbe0691e6a2908bd952cd94695b8e2`). Microsoft.Windows.SDK.CPP 10.0.26100.3916 was verified against NuGet's SHA-512 before extracting the x64 compiler and DLL. Their SHA-256 values were `a5cc32564a657c19244e406a0648f0ed952472eabd3b0ca27b12b9c817f81f64` for fxc.exe and `4cbc59bd615e4936cf7de09f2aaee7d39feda11decb754c0ddd369585c05f4d5` for d3dcompiler_47.dll. In an isolated Wine 10 prefix, each module in the hash list was compiled with `fxc /nologo /O3 /T vs_4_1 /E MODULE_vertex /Fo MODULE_vs.cso shaders.hlsl` and the corresponding `ps_4_1`, `MODULE_fragment`, `MODULE_ps.cso` invocation.
 
 NSIS 3.11 compiled a development installer with the cross-built shell. `python3 scripts/test-linux-packages.py --windows-setup PATH_x64-setup.exe` signed a temporary copy with a disposable key. The updater rejected a truncated payload, wrong version and the test signature under the production key. The original package was unsigned and never installed or published.
+
+### Accessible names
+
+Under Xvfb the AT-SPI cache originally showed two anonymous setup buttons. After adding names to keyboard controls, `scripts/test-native-accessibility.sh` verified that the actual app process exports Create profile and Quit as named push buttons. The test uses a private session bus, the AT-SPI registry and the setup window without creating an account. It requires the AT-SPI 2 launcher and registry in /usr/libexec or `INVID_ATSPI_LIBEXEC`. The profile regression also passed with the new labels. Sign-in prompts use a password role for protected fields and omit their values from the accessibility tree. Verify a complete screen-reader session and candidate positioning with native input methods on each target desktop.

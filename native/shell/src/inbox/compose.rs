@@ -150,6 +150,7 @@ impl ServerList {
                         .cursor_pointer()
                         .child(format!("{name} ×"))
                         .keyboard_button()
+                        .aria_label(format!("Remove recipient {name}"))
                         .on_click(cx.listener(move |v, _, _, cx| {
                             if v.inbox.sending.is_none()
                                 && let Some(c) = &mut v.inbox.compose
@@ -173,6 +174,11 @@ impl ServerList {
                             "Add people · Tab"
                         })
                         .keyboard_button()
+                        .aria_label(if c.picking {
+                            "Finish choosing recipients"
+                        } else {
+                            "Add people"
+                        })
                         .on_click(cx.listener(|v, _, _, cx| {
                             if let Some(c) = &mut v.inbox.compose {
                                 c.toggle();
@@ -203,6 +209,7 @@ impl ServerList {
                                         .p_1()
                                         .child(person_label(person))
                                         .keyboard_button()
+                                        .aria_label(format!("Add {name} as a recipient"))
                                         .on_click(cx.listener(move |v, _, _, cx| {
                                             if let Some(c) = &mut v.inbox.compose {
                                                 c.add(name.clone());
@@ -269,6 +276,11 @@ impl ServerList {
                             "Emoji"
                         })
                         .keyboard_button()
+                        .aria_label(if self.inbox.emoji {
+                            "Hide emoji"
+                        } else {
+                            "Show emoji"
+                        })
                         .on_click(cx.listener(|v, _, _, cx| {
                             v.inbox.emoji = !v.inbox.emoji;
                             cx.notify();
@@ -282,6 +294,7 @@ impl ServerList {
                         .cursor_pointer()
                         .child(s)
                         .keyboard_button()
+                        .aria_label(format!("Insert {s}"))
                         .on_click(cx.listener(move |v, _, _, cx| {
                             if let Some(p) = v.inbox.editor_mut()
                                 && !p.composing()
@@ -307,6 +320,7 @@ impl ServerList {
                                 .text_color(rgb(0x9bbafa))
                                 .child(format!("@{name}"))
                                 .keyboard_button()
+                                .aria_label(format!("Mention {name}"))
                                 .on_click(cx.listener(move |v, _, _, cx| {
                                     if let Some(p) = v.inbox.editor_mut() {
                                         insert_name(p, &name);

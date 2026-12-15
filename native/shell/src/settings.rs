@@ -604,6 +604,9 @@ pub(super) fn view(
             .when(section == settings.section, |tab| tab.bg(rgb(0x303036)))
             .hover(|tab| tab.bg(rgb(0x44444c)))
             .keyboard_button()
+            .role(gpui::Role::Tab)
+            .aria_label(section.label())
+            .aria_selected(section == settings.section)
             .on_click(cx.listener(move |view, _, _, cx| view.show_settings_section(section, cx)))
             .child(section.label())
     });
@@ -623,10 +626,20 @@ pub(super) fn view(
                 .text_sm()
                 .cursor_pointer()
                 .keyboard_button()
+                .aria_label("Back")
                 .on_click(cx.listener(|view, _, _, cx| view.close_settings(cx)))
                 .child("◂ Back · Esc"),
         )
-        .child(div().flex().flex_wrap().gap_1().children(tabs))
+        .child(
+            div()
+                .id("settings-tabs")
+                .role(gpui::Role::TabList)
+                .aria_label("Settings sections")
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .children(tabs),
+        )
         .child(content)
         .when(!owner.recording, |panel| {
             panel.child(
@@ -676,16 +689,20 @@ fn audio_view(owner: &ServerList, settings: &Settings, cx: &mut Context<ServerLi
     let mut items = Vec::new();
     for (index, row) in settings.rows().into_iter().enumerate() {
         match row {
-            Row::Profile(profile) => items.push(
-                line(index, row, cx)
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        if let Some(s) = &mut view.settings {
-                            s.row = index;
-                        }
-                        view.choose_profile(profile, cx)
-                    }))
-                    .child(row_label(profile, profile == settings.current)),
-            ),
+            Row::Profile(profile) => {
+                let label = row_label(profile, profile == settings.current);
+                items.push(
+                    line(index, row, cx)
+                        .aria_label(label.clone())
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if let Some(s) = &mut view.settings {
+                                s.row = index;
+                            }
+                            view.choose_profile(profile, cx)
+                        }))
+                        .child(label),
+                );
+            }
             Row::Autostart => {
                 let label = match (settings.autostart, settings.autostart_error) {
                     (Some(on), None) => format!("Open Invid at sign-in: {}", on_off(on)),
@@ -694,6 +711,7 @@ fn audio_view(owner: &ServerList, settings: &Settings, cx: &mut Context<ServerLi
                 };
                 items.push(
                     line(index, row, cx)
+                        .aria_label(label.clone())
                         .on_click(cx.listener(move |view, _, _, cx| {
                             if let Some(s) = &mut view.settings {
                                 s.row = index;
@@ -717,6 +735,7 @@ fn audio_view(owner: &ServerList, settings: &Settings, cx: &mut Context<ServerLi
                 }
                 items.push(
                     line(index, row, cx)
+                        .aria_label(label.clone())
                         .on_click(cx.listener(move |view, _, _, cx| {
                             if let Some(s) = &mut view.settings {
                                 s.row = index;
@@ -751,20 +770,22 @@ fn audio_view(owner: &ServerList, settings: &Settings, cx: &mut Context<ServerLi
             ),
         )
         .when(!owner.voice.joining && owner.voice.channel.is_none(), |d| {
+            let label = if settings.failed {
+                "Mic test failed · retry"
+            } else if settings.test.is_some() {
+                "Stop microphone test"
+            } else {
+                "Test microphone · hear yourself locally (use headphones)"
+            };
             d.child(
                 div()
                     .id("test-mic")
                     .cursor_pointer()
                     .text_sm()
                     .keyboard_button()
+                    .aria_label(label)
                     .on_click(cx.listener(|v, _, _, cx| v.toggle_test(cx)))
-                    .child(if settings.failed {
-                        "Mic test failed · retry"
-                    } else if settings.test.is_some() {
-                        "Stop microphone test"
-                    } else {
-                        "Test microphone · hear yourself locally (use headphones)"
-                    }),
+                    .child(label),
             )
         })
         .child(

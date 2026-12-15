@@ -481,6 +481,11 @@ impl ServerList {
                             "Replace files"
                         })
                         .keyboard_button()
+                        .aria_label(if panel.files.is_empty() {
+                            "Attach media"
+                        } else {
+                            "Replace files"
+                        })
                         .on_click(
                             cx.listener(move |v, _, _, cx| v.choose_files(ticket.clone(), cx)),
                         ),
@@ -500,6 +505,7 @@ impl ServerList {
                         .text_sm()
                         .child(format!("Remove · {labels}"))
                         .keyboard_button()
+                        .aria_label("Remove attachments")
                         .on_click(cx.listener(|v, _, _, cx| {
                             if let Some(panel) = &mut v.text
                                 && panel.pending.is_none()
@@ -527,6 +533,7 @@ impl ServerList {
                             .text_sm()
                             .child(format!("Save {} · {name}", index + 1))
                             .keyboard_button()
+                            .aria_label(format!("Save attachment {}", index + 1))
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 v.save_media(ticket.clone(), id, index, &name, cx)
                             })),
@@ -554,8 +561,9 @@ impl ServerList {
                         .id(("text-action", i))
                         .cursor_pointer()
                         .text_sm()
-                        .child(label)
+                        .child(label.clone())
                         .keyboard_button()
+                        .aria_label(label)
                         .on_click(
                             cx.listener(move |v, _, _, cx| {
                                 v.message_action(id, choice.clone(), cx)
@@ -592,6 +600,7 @@ impl ServerList {
                         .cursor_pointer()
                         .child(format!("@{}", member.username))
                         .keyboard_button()
+                        .aria_label(format!("Mention {}", member.username))
                         .on_click(cx.listener(move |v, _, _, cx| {
                             if let Some(p) = v
                                 .text
@@ -665,6 +674,7 @@ impl ServerList {
                         .cursor_pointer()
                         .child(label)
                         .keyboard_button()
+                        .aria_label(label)
                         .on_click(cx.listener(move |v, _, _, cx| {
                             v.say(Command::Threads(here.clone(), action.clone()), cx);
                         })),
@@ -686,6 +696,11 @@ impl ServerList {
                             "New thread"
                         })
                         .keyboard_button()
+                        .aria_label(if origin.is_some() {
+                            "Start thread on message"
+                        } else {
+                            "New thread"
+                        })
                         .on_click(cx.listener(move |v, _, _, cx| {
                             if let Some(p) = &mut v.text
                                 && p.draft.value.is_empty()
@@ -737,6 +752,7 @@ impl ServerList {
                         .cursor_pointer()
                         .child(label)
                         .keyboard_button()
+                        .aria_label(label)
                         .on_click(cx.listener(move |v, _, _, cx| {
                             v.say(Command::Threads(id.clone(), action.clone()), cx);
                         })),
@@ -758,6 +774,7 @@ impl ServerList {
                         .cursor_pointer()
                         .child(format!("Back to {title}"))
                         .keyboard_button()
+                        .aria_label(format!("Back to {title}"))
                         .on_click(cx.listener(move |v, _, _, cx| {
                             if v.text.as_ref().is_some_and(|p| {
                                 p.draft.value.is_empty() && p.saved.is_none() && p.pending.is_none()
@@ -774,22 +791,24 @@ impl ServerList {
         let focus = self.focus.clone();
         Some(
             div()
+                .id("channel-text-panel")
                 .flex()
                 .flex_col()
                 .gap_2()
                 .flex_1()
                 .when(can_pick, |d| {
-                    d.on_drop(cx.listener(|v, drop: &gpui::ExternalPaths, _, cx| {
-                        if let Some(p) = &mut v.text
-                            && p.pending.is_none()
-                            && p.saved.is_none()
-                            && !p.naming
-                            && !matches!(p.mode, Write::Edit(_))
-                        {
-                            p.files = drop.paths().to_vec();
-                            cx.notify();
-                        }
-                    }))
+                    d.aria_label("Drop channel attachments here")
+                        .on_drop(cx.listener(|v, drop: &gpui::ExternalPaths, _, cx| {
+                            if let Some(p) = &mut v.text
+                                && p.pending.is_none()
+                                && p.saved.is_none()
+                                && !p.naming
+                                && !matches!(p.mode, Write::Edit(_))
+                            {
+                                p.files = drop.paths().to_vec();
+                                cx.notify();
+                            }
+                        }))
                 })
                 .child(div().text_sm().text_color(rgb(0xc3c3cb)).child(format!(
                     "# {} · {} · Esc closes",
@@ -828,8 +847,10 @@ impl ServerList {
                                 div().id(("open-thread", i)).p_1().child(label).when(
                                     navigate,
                                     |d| {
-                                        d.cursor_pointer().keyboard_button().on_click(cx.listener(
-                                            move |v, _, _, cx| {
+                                        d.cursor_pointer()
+                                            .keyboard_button()
+                                            .aria_label(format!("Open thread {name}"))
+                                            .on_click(cx.listener(move |v, _, _, cx| {
                                                 if v.text.as_ref().is_some_and(|p| {
                                                     p.draft.value.is_empty()
                                                         && p.saved.is_none()
@@ -837,8 +858,7 @@ impl ServerList {
                                                 }) {
                                                     v.open_text(id.clone(), name.clone(), cx);
                                                 }
-                                            },
-                                        ))
+                                            }))
                                     },
                                 )
                             })),
@@ -852,6 +872,7 @@ impl ServerList {
                             .cursor_pointer()
                             .child(if show { "Show pins" } else { "Hide pins" })
                             .keyboard_button()
+                            .aria_label(if show { "Show pins" } else { "Hide pins" })
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 v.say(Command::TextPins(pin_channel.clone(), show), cx)
                             })),
@@ -877,6 +898,7 @@ impl ServerList {
                             .text_sm()
                             .child("Load older messages · Page Up")
                             .keyboard_button()
+                            .aria_label("Load older messages")
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 v.say(Command::OlderText(channel.clone()), cx)
                             })),
@@ -890,6 +912,7 @@ impl ServerList {
                             .text_sm()
                             .child("Mark channel as read")
                             .keyboard_button()
+                            .aria_label("Mark channel as read")
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 v.say(Command::MarkRead(read_channel.clone(), id), cx)
                             })),
@@ -910,6 +933,7 @@ impl ServerList {
                                         .id(("channel-message", id))
                                         .cursor_pointer()
                                         .keyboard_button()
+                                        .aria_label(format!("Select message from {}", m.author))
                                         .on_click(cx.listener(move |v, _, _, cx| {
                                             if let Some(p) = &mut v.text
                                                 && p.saved.is_none()
@@ -950,6 +974,14 @@ impl ServerList {
                 })
                 .child(
                     div()
+                        .id("channel-text-input")
+                        .aria_label(if naming {
+                            "Thread name"
+                        } else if searching {
+                            "Search messages"
+                        } else {
+                            "Channel message"
+                        })
                         .relative()
                         .overflow_hidden()
                         .whitespace_nowrap()
@@ -982,6 +1014,13 @@ impl ServerList {
                         .cursor_pointer()
                         .text_sm()
                         .keyboard_button()
+                        .aria_label(if naming {
+                            "Create thread"
+                        } else if searching {
+                            "Find next"
+                        } else {
+                            "Send message"
+                        })
                         .on_click(cx.listener(|v, _, _, cx| v.send_text(cx)))
                         .child(if naming {
                             "Create thread · Enter"

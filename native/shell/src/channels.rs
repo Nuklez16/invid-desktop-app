@@ -71,6 +71,7 @@ impl ServerList {
         let drag = channel.clone();
         let keyboard = channel.clone();
         row.keyboard_button()
+            .aria_label(channel.name())
             .on_key_down(
                 cx.listener(move |v, event: &gpui::KeyDownEvent, window, cx| {
                     if context_key(event) {
@@ -111,6 +112,7 @@ impl ServerList {
             let keyboard = target.clone();
             row.cursor_pointer()
                 .keyboard_button()
+                .aria_label(target.name())
                 .on_key_down(
                     cx.listener(move |v, event: &gpui::KeyDownEvent, window, cx| {
                         if context_key(event) {
@@ -175,6 +177,7 @@ impl ServerList {
                     .cursor_pointer()
                     .child(action)
                     .keyboard_button()
+                    .aria_label(action)
                     .when_some(first_focus.take(), |control, focus| {
                         control.track_focus(&focus)
                     })
@@ -213,6 +216,7 @@ impl ServerList {
                     .cursor_pointer()
                     .child("Files")
                     .keyboard_button()
+                    .aria_label("Files")
                     .when_some(first_focus.take(), |control, focus| {
                         control.track_focus(&focus)
                     })
@@ -247,6 +251,7 @@ impl ServerList {
                                 .cursor_pointer()
                                 .child(label)
                                 .keyboard_button()
+                                .aria_label(label)
                                 .on_click(cx.listener(move |v, _, _, cx| {
                                     if Arc::ptr_eq(&target.rows, &v.channels) {
                                         v.channel_text_form(action.clone(), &initial, cx);
@@ -274,6 +279,7 @@ impl ServerList {
                             .cursor_pointer()
                             .child("Permissions")
                             .keyboard_button()
+                            .aria_label("Permissions")
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 v.channel_mode(
                                     &target,
@@ -311,6 +317,7 @@ impl ServerList {
                                     .cursor_pointer()
                                     .child(label)
                                     .keyboard_button()
+                                    .aria_label(label)
                                     .on_click(cx.listener(move |v, _, _, cx| {
                                         if Arc::ptr_eq(&target.rows, &v.channels) {
                                             v.channel_text_form(action.clone(), &initial, cx);
@@ -371,6 +378,7 @@ impl ServerList {
                             .cursor_pointer()
                             .child("Change category")
                             .keyboard_button()
+                            .aria_label("Change category")
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 v.channel_mode(
                                     &target,
@@ -408,6 +416,7 @@ impl ServerList {
                                 .cursor_pointer()
                                 .child(label)
                                 .keyboard_button()
+                                .aria_label(label)
                                 .when_some(first_focus.take(), |control, focus| {
                                     control.track_focus(&focus)
                                 })
@@ -434,6 +443,7 @@ impl ServerList {
                             .cursor_pointer()
                             .child("Change icon")
                             .keyboard_button()
+                            .aria_label("Change icon")
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 v.channel_mode(
                                     &target,
@@ -459,6 +469,7 @@ impl ServerList {
                         .cursor_pointer()
                         .child(label)
                         .keyboard_button()
+                        .aria_label(label)
                         .on_click(cx.listener(move |v, _, _, cx| {
                             v.move_channel(
                                 &ch,
@@ -479,6 +490,7 @@ impl ServerList {
                 .cursor_pointer()
                 .child("Copy ID")
                 .keyboard_button()
+                .aria_label("Copy ID")
                 .when_some(first_focus.take(), |control, focus| {
                     control.track_focus(&focus)
                 })
@@ -495,6 +507,7 @@ impl ServerList {
                 .cursor_pointer()
                 .child("Close · Esc")
                 .keyboard_button()
+                .aria_label("Close · Esc")
                 .on_click(cx.listener(|v, _, _, cx| {
                     v.channel_menu = None;
                     cx.notify();
@@ -517,6 +530,7 @@ impl ServerList {
             .cursor_pointer()
             .child(menu_label)
             .keyboard_button()
+            .aria_label(menu_label)
             .on_click(cx.listener(move |v, _, _, cx| {
                 v.channel_mode(
                     &target,

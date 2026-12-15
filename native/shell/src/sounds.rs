@@ -271,12 +271,30 @@ impl ServerList {
             ("Event", p.sound_volume)
         };
         let button = |key: &'static str, label: String| {
+            let name = match key {
+                "up" => "Previous sound event".into(),
+                "down" => "Next sound event".into(),
+                "space" => format!(
+                    "{} sound for {}",
+                    if p.enabled(event.id) {
+                        "Disable"
+                    } else {
+                        "Enable"
+                    },
+                    event.label
+                ),
+                "left" => "Decrease volume".into(),
+                "right" => "Increase volume".into(),
+                "enter" => format!("Preview {}", event.label),
+                _ => label.clone(),
+            };
             div()
                 .id(key)
                 .cursor_pointer()
                 .text_color(rgb(0x9bbafa))
                 .child(label)
                 .keyboard_button()
+                .aria_label(name)
                 .on_click(cx.listener(move |v, _, _, cx| v.sound_key(key, cx)))
         };
         div().child(div().id("sound-settings").overflow_y_scroll().size_full().flex().flex_col().gap_3().text_sm()
