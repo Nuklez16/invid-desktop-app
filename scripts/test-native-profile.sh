@@ -9,8 +9,8 @@ root=$(mktemp -d)
 cleanup() {
   # The D-Bus document portal may still be releasing its FUSE mount.
   for _ in {1..100}; do
-    if ! mountpoint -q "$root/run/doc"; then
-      find "$root" -xdev -depth -delete
+    if ! mountpoint -q "$root/run/doc" && ! grep -Fq " $root/run/doc " /proc/self/mountinfo; then
+      find "$root" -xdev -depth -delete 2>/dev/null || continue
       return
     fi
     sleep 0.1
@@ -37,7 +37,7 @@ start() {
   shift
   "$app" "$@" &
   pid=$!
-  id=$(timeout 30 xdotool search --sync --onlyvisible --pid "$pid" --name '^Invid$' | head -1)
+  id=$(timeout 30 xdotool search --all --sync --onlyvisible --pid "$pid" --name '^Invid$' | head -1)
   # A mapped window may still be blank while Vulkan starts. Require two
   # consecutive non-blank, identical paints before comparing across launches.
   local image="target/profile-$label.png" previous="$HOME/$label.png" painted=0
@@ -65,7 +65,19 @@ stop_shell() {
   fi
 }
 trap stop_shell EXIT
-start fresh --first-install
+# A new user must request profile creation explicitly.
+"$app" &
+pid=$!
+id=$(timeout 30 xdotool search --all --sync --onlyvisible --pid "$pid" --name '^Set up Invid$' | head -1)
+sleep 0.5
+xdotool windowfocus "$id" key Return
+sleep 0.3
+test ! -e "$XDG_DATA_HOME/au.invid.desktop"
+xdotool key ctrl+Return
+timeout 30 xdotool search --all --sync --onlyvisible --pid "$pid" --name '^Invid$' >/dev/null
+stop_shell
+unset pid
+start fresh
 fresh="$XDG_DATA_HOME/au.invid.desktop"
 test -s "$fresh/native-first-run-v1.sealed"
 test ! -e "$fresh/handoff-v1.sealed"
@@ -98,9 +110,9 @@ pid=$!
 sleep 1
 kill -0 "$pid"
 timeout 10 "$app" --hidden
-if xdotool search --onlyvisible --pid "$pid" --name '^Invid$'; then exit 1; fi
+if xdotool search --all --onlyvisible --pid "$pid" --name '^Invid$'; then exit 1; fi
 timeout 10 "$app"
-timeout 30 xdotool search --sync --onlyvisible --pid "$pid" --name '^Invid$' >/dev/null
+timeout 30 xdotool search --all --sync --onlyvisible --pid "$pid" --name '^Invid$' >/dev/null
 kill -0 "$pid"
 test ! -e "$fresh/native-activate-v1.request"
 stop_shell
@@ -108,17 +120,30 @@ unset pid
 # Emulate another OS account with a legacy profile in the standard location.
 export XDG_DATA_HOME="$HOME/legacy-data"
 mkdir -m 700 "$XDG_DATA_HOME"
-if timeout 10 "$app" 2>"$HOME/no-handoff"; then exit 1; fi
+# An existing legacy root must only offer recovery, even without the handoff.
+mkdir -m 700 "$XDG_CONFIG_HOME/au.invid.desktop"
+"$app" 2>"$HOME/no-handoff" &
+pid=$!
+id=$(timeout 30 xdotool search --all --sync --onlyvisible --pid "$pid" --name '^Reopen Invid$' | head -1)
+sleep 0.5
+xdotool windowfocus "$id" key Return
+sleep 0.5
+kill -0 "$pid"
 grep -q 'Cannot open the protected profile' "$HOME/no-handoff"
 test ! -e "$XDG_DATA_HOME/au.invid.desktop"
 mv "$profile" "$XDG_DATA_HOME/au.invid.desktop"
 profile="$XDG_DATA_HOME/au.invid.desktop"
+xdotool key Return
+timeout 30 xdotool search --all --sync --onlyvisible --pid "$pid" --name '^Invid$' >/dev/null
+cmp "$profile/handoff-v1.sealed" "$profile/native-profile-v1.sealed"
+stop_shell
+unset pid
 start first
 cmp "$profile/handoff-v1.sealed" "$profile/native-profile-v1.sealed"
 timeout 10 "$app" "$profile"
 kill -0 "$pid"
 test ! -e "$profile/native-activate-v1.request"
-test "$(xdotool search --onlyvisible --pid "$pid" --name '^Invid$')" = "$id"
+test "$(xdotool search --all --onlyvisible --pid "$pid" --name '^Invid$')" = "$id"
 kill -KILL "$pid"
 wait "$pid" 2>/dev/null || [[ $? == 137 ]]
 unset pid
@@ -178,5 +203,5 @@ if [[ -n ${INVID_TEST_LOOPBACK_PIN:-} ]]; then
   xdotool key Escape
   test ! -e "$profile/native-session-v1.sealed"
 fi
-echo "Native import, activation, hidden launch, autostart setting and restart after process termination passed."
+echo "Explicit setup, protected recovery, native import, activation, hidden launch, autostart setting and restart after process termination passed."
 TEST

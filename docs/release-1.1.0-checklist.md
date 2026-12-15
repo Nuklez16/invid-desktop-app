@@ -1,6 +1,6 @@
 # Invid 1.1.0 — development and release checklist
 
-Moves Invid Desktop (Tauri + Preact → native Rust/GPUI, `native/`) and Invid Voice Server (Node.js → native Rust, `/srv/invid-voice-server/native/`) to 1.1.0. Status as of 15 December 2026: 59 of 76 work items implemented (78%), including 30 tested on Linux. Counts exclude standing rules and give each item equal weight. Both repositories' `develop` branches hold all finished work; nothing is on `master`.
+Moves Invid Desktop (Tauri + Preact → native Rust/GPUI, `native/`) and Invid Voice Server (Node.js → native Rust, `/srv/invid-voice-server/native/`) to 1.1.0. Status as of 15 December 2026: 60 of 77 work items implemented (78%), including 30 tested on Linux. Counts exclude standing rules and give each item equal weight. Both repositories' `develop` branches hold all finished work; nothing is on `master`.
 
 Evidence for each item lives in `docs/native/README.md` (desktop, including the feature parity matrix) and `docs/native-migration.md` in the server repository.
 
@@ -59,7 +59,8 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 - [ ] Away settings, app-wide tab order, scaling and reduced motion.
 - [~] Local server log and filters. Protected fixture passed, desktop review pending.
 - [ ] Channel tree context menus and drag.
-- [ ] Setup, startup and retry screens; interrupted upgrade handling.
+- [~] Explicit setup and startup retry screens. Xvfb verified fresh creation and a missing handoff restored before retry.
+- [ ] Interrupted installer upgrade and rollback on installed copies.
 - [ ] Accessibility and international IME checked on each platform.
 
 ## M5 — Audio profiles and advanced voice

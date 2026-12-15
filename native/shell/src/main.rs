@@ -10,6 +10,7 @@ mod ptt;
 mod settings;
 mod spelling;
 mod stage;
+mod startup;
 mod text;
 mod tray;
 use gpui::{App, Context, Window, WindowOptions, div, prelude::*, rgb, uniform_list};
@@ -1332,8 +1333,13 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let fresh = result
+        .as_ref()
+        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        && args.is_empty()
+        && NativeProfile::can_offer_setup();
     let profile = match result {
-        Ok(profile) => profile,
+        Ok(profile) => Some(profile),
         Err(e) => {
             if e.kind() == io::ErrorKind::WouldBlock
                 && (hidden
@@ -1344,29 +1350,70 @@ fn main() -> ExitCode {
             {
                 return ExitCode::SUCCESS;
             }
-            eprintln!(
-                "{}",
-                if e.kind() == io::ErrorKind::WouldBlock {
-                    "Another instance is using this profile."
-                } else if e.kind() == io::ErrorKind::AlreadyExists {
-                    "Existing data detected. Reopen the native profile or upgrade through 1.0.0."
-                } else {
-                    "Cannot open the protected profile. Check the 1.0.0 handoff and unlock the original keyring."
-                }
-            );
-            return ExitCode::FAILURE;
+            if !fresh {
+                eprintln!(
+                    "{}",
+                    if e.kind() == io::ErrorKind::WouldBlock {
+                        "Another instance is using this profile."
+                    } else if e.kind() == io::ErrorKind::AlreadyExists {
+                        "Existing data detected. Reopen the native profile or upgrade through 1.0.0."
+                    } else {
+                        "Cannot open the protected profile. Check the 1.0.0 handoff and unlock the original keyring."
+                    }
+                );
+            }
+            if !args.is_empty() {
+                return ExitCode::FAILURE;
+            }
+            None
         }
     };
+    let installed = custom_root.is_none();
+    let worker = startup::Worker::default();
+    let slot = worker.clone();
+    gpui_platform::application().run(move |cx: &mut App| {
+        cx.set_app_identity(integration::APP_ID, "Invid");
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        if let Some(profile) = profile {
+            launch(profile, installed, hidden, None, slot, cx);
+        } else {
+            startup::show(slot, fresh, cx);
+        }
+    });
+    if let Some(worker) = worker.take() {
+        worker.offline();
+        worker.shutdown();
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn launch(
+    profile: NativeProfile,
+    installed: bool,
+    hidden: bool,
+    setup: Option<gpui::AnyWindowHandle>,
+    slot: startup::Worker,
+    cx: &mut App,
+) {
     let profile = std::sync::Arc::new(profile);
     let Ok(discovery) = profile.discovery() else {
         eprintln!("Unable to start the network worker.");
-        return ExitCode::FAILURE;
+        cx.quit();
+        return;
     };
     let worker = std::sync::Arc::new(discovery);
+    *slot.borrow_mut() = Some(worker.clone());
     let discovery = worker.clone();
     let unconfigured = profile.is_unconfigured();
     let profile_for_view = profile.clone();
-    let installed = custom_root.is_none();
+
     let root = profile.folder().to_path_buf();
     // Window placement is kept beside the profile.
     let state_dir = Some(profile.folder().to_path_buf()).filter(|dir| dir.is_dir());
@@ -1385,6 +1432,11 @@ fn main() -> ExitCode {
                 ..Default::default()
             },
             move |window, cx| {
+                if let Some(setup) = setup {
+                    cx.defer(move |cx| {
+                        let _ = setup.update(cx, |_, window, _| window.remove_window());
+                    });
+                }
                 window.set_window_title("Invid");
                 alerts::listen(window, cx);
                 let tracker = invid_shell::window_state::Tracker::new(window, cx, state_dir);
@@ -1473,30 +1525,17 @@ fn main() -> ExitCode {
         cx.activate(true);
         window
     };
-    gpui_platform::application().run(move |cx: &mut App| {
-        cx.set_app_identity(integration::APP_ID, "Invid");
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-        let muted = alerts::load_quiet(&root).unwrap_or_else(|| profile.mute_notifications());
-        integration::open_on_launch(cx, root.clone(), hidden, muted, open, move |window, app| {
-            if let Some(handle) = window {
-                let _ = handle.update(app, |view, _, cx| view.toggle_alerts(cx));
+    let muted = alerts::load_quiet(&root).unwrap_or_else(|| profile.mute_notifications());
+    integration::open_on_launch(cx, root.clone(), hidden, muted, open, move |window, app| {
+        if let Some(handle) = window {
+            let _ = handle.update(app, |view, _, cx| view.toggle_alerts(cx));
+        } else {
+            let muted = !tray::notifications_muted(app);
+            if alerts::save_quiet(&root, muted).is_ok() {
+                tray::set_notifications_muted(app, muted);
             } else {
-                let muted = !tray::notifications_muted(app);
-                if alerts::save_quiet(&root, muted).is_ok() {
-                    tray::set_notifications_muted(app, muted);
-                } else {
-                    eprintln!("Could not save the notification preference.");
-                }
+                eprintln!("Could not save the notification preference.");
             }
-        });
+        }
     });
-    worker.offline();
-    worker.shutdown();
-
-    ExitCode::SUCCESS
 }

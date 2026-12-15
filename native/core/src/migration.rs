@@ -113,10 +113,20 @@ impl NativeProfile {
         Self::open(&root)
     }
 
+    /// A setup screen may offer creation only after checking every bridge root.
+    /// The actual write independently repeats the check to handle races.
+    pub fn can_offer_setup() -> bool {
+        Self::install_paths().is_ok_and(|paths| empty_roots(&paths).is_ok())
+    }
+
     /// Explicit first installation only. Never call as fallback on import errors.
     /// Check all legacy per-user roots, including the separate Windows WebView store.
     pub fn first_install() -> io::Result<Self> {
-        initialise(&[
+        initialise(&Self::install_paths()?)
+    }
+
+    fn install_paths() -> io::Result<[std::path::PathBuf; 4]> {
+        Ok([
             application_path(dirs::data_dir())?,
             application_path(dirs::data_local_dir())?,
             application_path(dirs::config_dir())?,
@@ -393,13 +403,18 @@ fn validate_first_run(bytes: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn initialise(paths: &[std::path::PathBuf]) -> io::Result<NativeProfile> {
-    let root = paths.first().ok_or(ErrorKind::InvalidInput)?;
+fn empty_roots(paths: &[std::path::PathBuf]) -> io::Result<()> {
     for path in paths {
         if !path.is_absolute() || exists(path)? {
             return Err(ErrorKind::AlreadyExists.into());
         }
     }
+    Ok(())
+}
+
+fn initialise(paths: &[std::path::PathBuf]) -> io::Result<NativeProfile> {
+    let root = paths.first().ok_or(ErrorKind::InvalidInput)?;
+    empty_roots(paths)?;
     // Use a distinct protection domain. Never synthesise a 1.0.0 handoff.
     let mut sealed = protect(&mut EMPTY.to_vec(), &mut FRESH_DOMAIN.to_vec(), true)?;
     validate_first_run(&mut sealed)?;

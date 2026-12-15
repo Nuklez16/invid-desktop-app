@@ -197,3 +197,7 @@ The header shows the inbox unread count and an Account menu. Opening the app wit
 A private Linux StatusNotifier watcher exercised Open, Mute, Unmute and Quit, including late watcher registration and a hidden launch with no window yet. Check tray minimize and restore on real desktops. Tab and Shift+Tab move among Audio, Shortcuts, Security and Diagnostics. Clipboard diagnostics use an explicit list of fields without addresses, account names, device IDs or message contents.
 
 Alt+L opens a 200-entry local event log per connection. The protected three-client moderation fixture covered connections, signed pokes, mute and disconnect. Check filters, unread count, clear and mute controls on a display.
+
+### Startup recovery
+
+A normal launch with missing data checks every legacy root before offering explicit profile creation. With an existing root, Retry only reopens the installed profile. Hidden startup and explicit profile paths fail closed. The Xvfb profile test verified ordinary Enter cannot create a profile, Ctrl+Enter creates a protected one, and a retry after restoring the handoff imports it byte for byte. It also covered relaunch after process termination and switching autostart on and off. The test matches both PID and window title to distinguish the startup window from the main one. Installed updater rollback still needs separate validation.
