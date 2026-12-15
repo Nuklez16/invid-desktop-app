@@ -138,6 +138,7 @@ pub struct Discovery {
     profile: Arc<crate::migration::NativeProfile>,
     slot: Arc<tokio::sync::Mutex<()>>,
     stopping: tokio::sync::watch::Sender<bool>,
+    avatars: crate::avatars::Avatars,
 }
 
 impl Discovery {
@@ -146,11 +147,13 @@ impl Discovery {
             .worker_threads(1)
             .enable_all()
             .build()?;
+        let avatars = crate::avatars::Avatars::new(runtime.handle().clone());
         Ok(Self {
             runtime,
             profile,
             slot: Default::default(),
             stopping: tokio::sync::watch::channel(false).0,
+            avatars,
         })
     }
 
@@ -320,6 +323,11 @@ impl Discovery {
     /// Direct messages and friends for the signed-in account, on this runtime.
     pub fn inbox(&self) -> crate::inbox::Inbox {
         crate::inbox::Inbox::new(self.runtime.handle().clone(), self.profile.clone())
+    }
+
+    /// The run's profile picture cache, shared by messages and voice members.
+    pub fn avatars(&self) -> crate::avatars::Avatars {
+        self.avatars.clone()
     }
 }
 

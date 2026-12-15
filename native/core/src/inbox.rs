@@ -219,11 +219,15 @@ pub struct Message {
     pub media: Vec<Media>,
     pub sender_id: Option<u64>,
     pub sender: Option<String>,
+    /// The sender's picture as a path under `/uploads/avatars/`; None for the default.
+    pub sender_avatar: Option<String>,
     pub created_at: i64,
     pub system: bool,
     pub client_msg_id: Option<String>,
     pub reactions: Vec<Reaction>,
     pub reply_to: Option<Reply>,
+    /// Attachments the website is still processing ("Attachment processing").
+    pub pending_attachments: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -260,6 +264,28 @@ pub struct Request {
     /// The website's own wording, such as "2 days ago".
     pub sent: String,
     pub notification_id: Option<u64>,
+}
+
+/// Unread counts from the website for the title bar and taskbar badge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Summary {
+    pub messages: u32,
+    pub notifications: u32,
+}
+
+/// One row of the website's notifications panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notification {
+    pub id: u64,
+    pub unread: bool,
+    /// Seconds since the Unix epoch; None when the website's time is unreadable.
+    pub created_at: Option<i64>,
+    /// A Material Symbols name; None shows "notifications".
+    pub icon: Option<String>,
+    /// Plain text; None shows "You have a new notification."
+    pub text: Option<String>,
+    /// A path on https://invid.au to open when the row is chosen.
+    pub link: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -677,11 +703,13 @@ pub(crate) fn message(value: &Value) -> Result<Message, Error> {
             .collect::<Result<_, _>>()?,
         sender_id,
         sender: o.opt_username("senderUsername")?,
+        sender_avatar: avatar(&o, "senderAvatar")?,
         created_at: o.time("createdAt")?,
         system,
         client_msg_id,
         reactions: reactions(o.0.get("reactions").unwrap_or(&Value::Null))?,
         reply_to,
+        pending_attachments: o.opt_list("pendingAttachments", MAX_MEDIA)?.len() as u32,
     })
 }
 
@@ -1145,6 +1173,202 @@ pub(crate) async fn block(c: &impl Client, user: u64, blocked: bool) -> Result<(
     ack(c, Method::POST, path, None).await
 }
 
+// ---- Account summary, notifications and group membership --------------------------
+
+/// How often the unread summary is refreshed, as the 1.0 app did.
+pub const SUMMARY_EVERY: Duration = Duration::from_secs(20);
+/// Notifications the panel asks for.
+const NOTIFICATIONS: usize = 25;
+
+/// A website link reduced to a path on the fixed origin, or None for a link
+/// elsewhere or one that could be read two ways.
+pub fn site_path(link: &str) -> Option<String> {
+    let path = link.strip_prefix(SITE).unwrap_or(link);
+    let ok = path.starts_with('/')
+        && !path.starts_with("//")
+        && path.len() <= 2048
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !b"\\\"<>`".contains(&b));
+    ok.then(|| path.to_owned())
+}
+
+/// The signed-in person's own picture, as 1.0.0 found it: from their entry
+/// among the participants of the conversations loaded.
+pub fn my_avatar(conversations: &[Conversation], me: u64) -> Option<String> {
+    conversations
+        .iter()
+        .flat_map(|c| &c.participants)
+        .find(|p| p.id == me)
+        .and_then(|p| p.avatar.clone())
+}
+
+pub(crate) async fn summary(c: &impl Client) -> Result<Summary, Error> {
+    let reply = c
+        .request(Method::GET, "/unread-summary".into(), None)
+        .await?;
+    let o = obj(&reply)?;
+    Ok(Summary {
+        messages: o.count("messagesUnread", 1_000_000)?,
+        notifications: o.count("notificationsUnread", 1_000_000)?,
+    })
+}
+
+fn notification(value: &Value) -> Result<Notification, Error> {
+    let o = obj(value)?;
+    let unread = match o.get("is_read")? {
+        Value::Bool(read) => !read,
+        Value::Number(n) => match n.as_u64() {
+            Some(0) => true,
+            Some(1) => false,
+            _ => return Err(Error::Invalid),
+        },
+        _ => return Err(Error::Invalid),
+    };
+    let icon = if o.none("category") {
+        None
+    } else {
+        obj(o.get("category")?)?
+            .opt_text("icon", 64, false)?
+            .filter(|i| !i.is_empty())
+            .map(|i| {
+                i.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                    .then_some(i)
+                    .ok_or(Error::Invalid)
+            })
+            .transpose()?
+    };
+    let (text, link) = if o.none("ui") {
+        (None, None)
+    } else {
+        let ui = obj(o.get("ui")?)?;
+        let text = ui
+            .opt_text("text", 1000, true)?
+            .filter(|t| !t.trim().is_empty());
+        if text.as_ref().is_some_and(|t| t.chars().any(bidi)) {
+            return Err(Error::Invalid);
+        }
+        // A link that leaves the website is dropped, never followed.
+        let link = ui
+            .opt_text("link", 2048, false)?
+            .and_then(|l| site_path(&l));
+        (text, link)
+    };
+    Ok(Notification {
+        id: o.id("id")?,
+        unread,
+        created_at: o
+            .0
+            .get("created_at")
+            .and_then(Value::as_str)
+            .and_then(timestamp),
+        icon,
+        text,
+        link,
+    })
+}
+
+pub(crate) async fn notifications(c: &impl Client) -> Result<Vec<Notification>, Error> {
+    let reply = c
+        .request(
+            Method::GET,
+            format!("/notifications?limit={NOTIFICATIONS}"),
+            None,
+        )
+        .await?;
+    obj(&reply)?
+        .opt_list("items", MAX_PAGE)?
+        .iter()
+        .map(notification)
+        .collect()
+}
+
+pub(crate) async fn open_notification(c: &impl Client, id: u64) -> Result<(), Error> {
+    let path = format!("/notifications/{}/open", message_id(id)?);
+    ack(c, Method::POST, path, None).await
+}
+
+pub(crate) async fn read_all_notifications(c: &impl Client) -> Result<(), Error> {
+    ack(c, Method::POST, "/notifications/read-all".into(), None).await
+}
+
+/// Add people to a group conversation. Returns those the website added.
+pub(crate) async fn add_participants(
+    c: &impl Client,
+    id: &str,
+    usernames: &[String],
+) -> Result<Vec<String>, Error> {
+    if usernames.is_empty() || usernames.len() > 20 || !usernames.iter().all(|u| username(u)) {
+        return Err(Error::Rejected);
+    }
+    let path = format!("{}/participants", thread_path(id)?);
+    let reply = c
+        .request(Method::POST, path, Some(json!({ "usernames": usernames })))
+        .await?;
+    obj(&reply)?
+        .opt_list("addedUsernames", MAX_PEOPLE)?
+        .iter()
+        .map(|u| {
+            u.as_str()
+                .filter(|u| username(u))
+                .map(str::to_owned)
+                .ok_or(Error::Invalid)
+        })
+        .collect()
+}
+
+pub(crate) async fn leave(c: &impl Client, id: &str) -> Result<(), Error> {
+    ack(c, Method::POST, format!("{}/leave", thread_path(id)?), None).await
+}
+
+/// A desktop notification for a new direct message, built as 1.0.0's
+/// `announceNewMessage` did. `key` changes only for a new message, so the
+/// same one is never announced twice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Announcement {
+    pub conversation: String,
+    pub key: String,
+    /// "sender" or, in a group, "sender (group)".
+    pub title: String,
+    /// The message, cut to 180 characters, or "Sent an attachment".
+    pub body: String,
+}
+
+/// The conversation `announce` chooses, if any.
+pub fn announcement(rows: &[Conversation], me: u64) -> Option<Announcement> {
+    let latest = rows
+        .iter()
+        .filter(|r| r.unread > 0 && r.last_sender_id != Some(me))
+        .max_by_key(|r| r.last_message_at.unwrap_or(i64::MIN))?;
+    if latest.muted {
+        return None;
+    }
+    let sender = latest.last_sender.as_deref().unwrap_or(&latest.name);
+    let title = if latest.kind == Kind::Group {
+        format!("{sender} ({})", latest.name)
+    } else {
+        sender.to_owned()
+    };
+    let text = latest
+        .last_message
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or("Sent an attachment");
+    let body = if text.chars().count() > 180 {
+        format!("{}…", text.chars().take(179).collect::<String>())
+    } else {
+        text.to_owned()
+    };
+    Some(Announcement {
+        conversation: latest.id.clone(),
+        key: format!("{}:{}", latest.id, latest.last_message_at.unwrap_or(0)),
+        title,
+        body,
+    })
+}
+
 // ---- Merging pages ---------------------------------------------------------------
 
 /// Fold the newest page from a poll into what is shown: older pages already
@@ -1461,6 +1685,51 @@ impl Inbox {
         blocked: bool,
     ) -> impl Future<Output = Result<(), Error>> + use<> {
         self.run(move |c, _| async move { block(&c, user, blocked).await })
+    }
+
+    /// Unread message and notification counts, refreshed every 20 seconds.
+    /// When `messages` rises, call `announce` to find what to notify about.
+    pub fn watch_summary(&self) -> Poll<Summary> {
+        self.poll(SUMMARY_EVERY, |c, _| async move { summary(&c).await })
+    }
+
+    /// The newest 25 website notifications, for the bell's panel.
+    pub fn notifications(&self) -> impl Future<Output = Result<Vec<Notification>, Error>> + use<> {
+        self.run(|c, _| async move { notifications(&c).await })
+    }
+
+    /// Mark a notification read and dealt with, as opening it on the site does.
+    pub fn open_notification(&self, id: u64) -> impl Future<Output = Result<(), Error>> + use<> {
+        self.run(move |c, _| async move { open_notification(&c, id).await })
+    }
+
+    /// Mark every website notification read.
+    pub fn read_all_notifications(&self) -> impl Future<Output = Result<(), Error>> + use<> {
+        self.run(|c, _| async move { read_all_notifications(&c).await })
+    }
+
+    /// Add people (by username, up to 20) to a group; returns those added.
+    pub fn add_participants(
+        &self,
+        id: String,
+        usernames: Vec<String>,
+    ) -> impl Future<Output = Result<Vec<String>, Error>> + use<> {
+        self.run(move |c, _| async move { add_participants(&c, &id, &usernames).await })
+    }
+
+    /// Leave a group conversation.
+    pub fn leave(&self, id: String) -> impl Future<Output = Result<(), Error>> + use<> {
+        self.run(move |c, _| async move { leave(&c, &id).await })
+    }
+
+    /// What to show for a rise in unread messages, as 1.0.0's notify.ts did:
+    /// the newest unread conversation whose last message is someone else's,
+    /// unless it is muted. The caller applies `MessagePrefs` and focus rules.
+    pub fn announce(&self) -> impl Future<Output = Result<Option<Announcement>, Error>> + use<> {
+        self.run(|c, me| async move {
+            let page = conversations(&c, Filter::Unread, "", 1).await?;
+            Ok(announcement(&page.items, me.id))
+        })
     }
 }
 
@@ -2226,11 +2495,13 @@ mod tests {
             media: vec![],
             sender_id: Some(1),
             sender: None,
+            sender_avatar: None,
             created_at: 0,
             system: false,
             client_msg_id: None,
             reactions: vec![],
             reply_to: None,
+            pending_attachments: 0,
         }
     }
 
@@ -2489,5 +2760,277 @@ mod tests {
         assert_eq!(rx.recv().await, None);
         task.await.unwrap();
         assert!(profile.remembered().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn sender_avatar_and_pending_attachments() {
+        let raw = with(
+            &messages()[1],
+            "/senderAvatar",
+            Some(json!("https://invid.au/uploads/avatars/lockjaw.png")),
+        );
+        let raw = with(&raw, "/pendingAttachments", Some(json!([{}, {}])));
+        let m = message(&raw).unwrap();
+        assert_eq!(
+            m.sender_avatar.as_deref(),
+            Some("/uploads/avatars/lockjaw.png")
+        );
+        assert_eq!(m.pending_attachments, 2);
+        // Off-site and default pictures show the default; the message stays.
+        for other in [
+            json!("https://evil.example/x.png"),
+            json!("/uploads/avatars/default.png"),
+            Value::Null,
+        ] {
+            let m = message(&with(&messages()[1], "/senderAvatar", Some(other))).unwrap();
+            assert_eq!(m.sender_avatar, None);
+        }
+        for bad in [
+            json!(5),
+            json!("x".repeat(3000)),
+            json!("/uploads/avatars/a\nb"),
+        ] {
+            assert!(message(&with(&messages()[1], "/senderAvatar", Some(bad))).is_err());
+        }
+        assert!(
+            message(&with(
+                &messages()[1],
+                "/pendingAttachments",
+                Some(json!(vec![json!({}); 11]))
+            ))
+            .is_err()
+        );
+        assert!(
+            message(&with(
+                &messages()[1],
+                "/pendingAttachments",
+                Some(json!("x"))
+            ))
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn unread_summary_matches_the_website() {
+        let site =
+            Fixture::answering(json!({"notificationsUnread": 2, "messagesUnread": 3, "total": 5}));
+        assert_eq!(
+            summary(&site).await.unwrap(),
+            Summary {
+                messages: 3,
+                notifications: 2
+            }
+        );
+        assert_eq!(site.only(), (Method::GET, "/unread-summary".into(), None));
+        for bad in [
+            json!({"messagesUnread": 3}),
+            json!({"messagesUnread": -1, "notificationsUnread": 0}),
+            json!({"messagesUnread": "3", "notificationsUnread": 0}),
+            json!([]),
+            json!({"messagesUnread": 2_000_000, "notificationsUnread": 0}),
+        ] {
+            assert_eq!(summary(&Fixture::answering(bad)).await, Err(Error::Invalid));
+        }
+    }
+
+    fn notes() -> Value {
+        json!({"items": [
+            {"id": 1, "is_read": 0, "created_at": "2026-12-16T10:00:00Z", "category": {"icon": "emoji_events"},
+             "ui": {"text": "Quarterfinal scheduled for Saturday 8:00 PM", "link": "/matches/1"}},
+            {"id": 2, "is_read": 1, "created_at": "2026-12-16T08:00:00Z", "category": {"icon": "forum"},
+             "ui": {"text": "New reply in Map pool feedback", "link": null}},
+            {"id": 3, "is_read": true, "created_at": "yesterday", "category": null, "ui": null},
+            {"id": 4, "is_read": false, "created_at": "2026-12-16T08:00:00Z",
+             "ui": {"text": "Off site", "link": "https://evil.example/x"}},
+        ]})
+    }
+
+    #[tokio::test]
+    async fn notifications_list_open_and_read_all() {
+        let site = Fixture::answering(notes());
+        let rows = notifications(&site).await.unwrap();
+        assert_eq!(
+            site.only(),
+            (Method::GET, "/notifications?limit=25".into(), None)
+        );
+        assert_eq!(rows.len(), 4);
+        assert!(rows[0].unread && !rows[1].unread && !rows[2].unread && rows[3].unread);
+        assert_eq!(rows[0].icon.as_deref(), Some("emoji_events"));
+        assert_eq!(rows[0].link.as_deref(), Some("/matches/1"));
+        assert_eq!(rows[0].created_at, timestamp("2026-12-16T10:00:00Z"));
+        assert_eq!(
+            (
+                rows[2].icon.as_ref(),
+                rows[2].text.as_ref(),
+                rows[2].created_at
+            ),
+            (None, None, None)
+        );
+        assert_eq!(rows[3].link, None);
+        assert_eq!(rows[3].text.as_deref(), Some("Off site"));
+
+        let first = notes()["items"][0].clone();
+        for (pointer, bad) in [
+            ("/is_read", json!(2)),
+            ("/is_read", json!("0")),
+            ("/id", json!(0)),
+            ("/id", json!(-1)),
+            ("/category/icon", json!("<b>")),
+            ("/category/icon", json!("a".repeat(65))),
+            ("/ui/text", json!("a\u{202E}b")),
+            ("/ui/text", json!("bell\u{7}")),
+            ("/ui/text", json!("x".repeat(1001))),
+            ("/ui", json!("text")),
+        ] {
+            let site = Fixture::answering(json!({"items": [with(&first, pointer, Some(bad))]}));
+            assert_eq!(notifications(&site).await, Err(Error::Invalid), "{pointer}");
+        }
+        let many = json!({"items": vec![first.clone(); MAX_PAGE + 1]});
+        assert_eq!(
+            notifications(&Fixture::answering(many)).await,
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            notifications(&Fixture::answering(json!({}))).await,
+            Ok(vec![])
+        );
+
+        let site = Fixture::answering(json!({"success": true}));
+        open_notification(&site, 7).await.unwrap();
+        read_all_notifications(&site).await.unwrap();
+        assert_eq!(
+            site.calls(),
+            vec![
+                (Method::POST, "/notifications/7/open".into(), None),
+                (Method::POST, "/notifications/read-all".into(), None),
+            ]
+        );
+        assert_eq!(open_notification(&site, 0).await, Err(Error::Rejected));
+        assert_eq!(
+            read_all_notifications(&Fixture::answering(json!([1]))).await,
+            Err(Error::Invalid)
+        );
+    }
+
+    #[test]
+    fn site_links_stay_on_the_website() {
+        assert_eq!(
+            site_path("/matches/1?x=2#y").as_deref(),
+            Some("/matches/1?x=2#y")
+        );
+        assert_eq!(
+            site_path("https://invid.au/profile/id/3").as_deref(),
+            Some("/profile/id/3")
+        );
+        for bad in [
+            "https://evil.example/",
+            "//evil.example/x",
+            "matches/1",
+            "/a b",
+            "/a\\b",
+            "javascript:alert(1)",
+            "https://invid.au.evil/x",
+            "",
+        ] {
+            assert_eq!(site_path(bad), None, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn add_people_and_leave() {
+        let site = Fixture::answering(json!({"success": true, "addedUsernames": ["mira"]}));
+        let added = add_participants(&site, "group-1", &["mira".into(), "praxis".into()])
+            .await
+            .unwrap();
+        assert_eq!(added, vec!["mira".to_owned()]);
+        assert_eq!(
+            site.only(),
+            (
+                Method::POST,
+                "/messages/conversations/group-1/participants".into(),
+                Some(json!({"usernames": ["mira", "praxis"]}))
+            )
+        );
+        for bad in [
+            vec![],
+            vec!["bad name".to_owned()],
+            vec!["a".to_owned(); 21],
+        ] {
+            assert_eq!(
+                add_participants(&site, "group-1", &bad).await,
+                Err(Error::Rejected)
+            );
+        }
+        assert_eq!(
+            add_participants(&site, "../x", &["mira".into()]).await,
+            Err(Error::Rejected)
+        );
+        let hostile = Fixture::answering(json!({"addedUsernames": ["<script>"]}));
+        assert_eq!(
+            add_participants(&hostile, "g", &["mira".into()]).await,
+            Err(Error::Invalid)
+        );
+
+        let site = Fixture::answering(json!({"success": true}));
+        leave(&site, "group-1").await.unwrap();
+        assert_eq!(
+            site.only(),
+            (
+                Method::POST,
+                "/messages/conversations/group-1/leave".into(),
+                None
+            )
+        );
+        assert_eq!(leave(&site, "a/b").await, Err(Error::Rejected));
+        assert_eq!(
+            leave(&Fixture::answering(json!({"success": false})), "g").await,
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn announcements_follow_1_0_0() {
+        let rows: Vec<Conversation> = [
+            conv("group-1"),
+            with(
+                &with(
+                    &conv("direct-2"),
+                    "/conversationType",
+                    Some(json!("direct")),
+                ),
+                "/lastMessageAt",
+                Some(json!("2026-12-07T11:00:00Z")),
+            ),
+            with(
+                &with(&conv("mine"), "/lastSenderId", Some(json!(1))),
+                "/lastMessageAt",
+                Some(json!("2026-12-08T11:00:00Z")),
+            ),
+        ]
+        .iter()
+        .map(|v| conversation(v).unwrap())
+        .collect();
+        let a = announcement(&rows, 1).unwrap();
+        assert_eq!(
+            (a.conversation.as_str(), a.title.as_str()),
+            ("direct-2", "lockjaw")
+        );
+        assert_eq!(a.body, "Server is live, join when ready.");
+        let group = announcement(&rows[..1], 1).unwrap();
+        assert_eq!(group.title, "lockjaw (ANZ Open — Div 1)");
+        let mut muted = rows.clone();
+        muted[1].muted = true;
+        assert_eq!(announcement(&muted, 1), None);
+        let mut long = rows[..1].to_vec();
+        long[0].last_message = Some("é".repeat(300));
+        assert_eq!(announcement(&long, 1).unwrap().body.chars().count(), 180);
+        long[0].last_message = Some("  ".into());
+        assert_eq!(announcement(&long, 1).unwrap().body, "Sent an attachment");
+        assert_eq!(announcement(&rows[2..], 1), None);
+        assert_eq!(
+            my_avatar(&rows, 2).as_deref(),
+            Some("/uploads/avatars/lockjaw.png")
+        );
+        assert_eq!(my_avatar(&rows, 1), None);
     }
 }

@@ -17,6 +17,8 @@ use zeroize::{Zeroize, Zeroizing};
 const HOST: &str = "invid.au";
 const ACCOUNT: &str = "native-session-v1.sealed";
 const DOMAIN: &[u8] = b"au.invid.desktop:account-session:v1";
+/// The longest sign-out waits for the website to show the person offline.
+const OFFLINE_WAIT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -174,6 +176,55 @@ impl Site {
         {
             return Err(Error::Invalid);
         }
+        Self::send(
+            uri,
+            method,
+            accept,
+            content_type,
+            bytes,
+            limit,
+            deadline,
+            access,
+        )
+        .await
+    }
+
+    /// A public profile picture under `/uploads/avatars/` on the fixed
+    /// origin. Sends no credentials and no body; nothing else is reachable.
+    pub(crate) async fn avatar_bytes(path: &str, limit: usize) -> Result<Option<Bytes>, Error> {
+        let uri: hyper::Uri = path.parse().map_err(|_| Error::Invalid)?;
+        if uri.scheme().is_some()
+            || uri.authority().is_some()
+            || uri.query().is_some()
+            || !uri.path().starts_with("/uploads/avatars/")
+            || uri.path().contains("..")
+        {
+            return Err(Error::Invalid);
+        }
+        Self::send(
+            uri,
+            hyper::Method::GET,
+            "image/png,image/jpeg,image/webp,image/gif",
+            "application/octet-stream".into(),
+            Bytes::new(),
+            limit,
+            Duration::from_secs(15),
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send(
+        uri: hyper::Uri,
+        method: hyper::Method,
+        accept: &'static str,
+        content_type: String,
+        bytes: Bytes,
+        limit: usize,
+        deadline: Duration,
+        access: Option<&str>,
+    ) -> Result<Option<Bytes>, Error> {
         timeout(deadline, async {
             let roots =
                 rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -666,6 +717,22 @@ impl NativeProfile {
         tokio::spawn(async move {
             let mut state = profile.account.lock().await;
             profile.restore(&mut state).await?;
+            // Show the person offline first, as 1.0.0 did, without waiting
+            // long on the website or refreshing a token to do it.
+            if let Some(active) = &state.active
+                && !active.access.is_empty()
+            {
+                let _ = timeout(
+                    OFFLINE_WAIT,
+                    api.call(
+                        hyper::Method::POST,
+                        "/presence/offline".into(),
+                        None,
+                        &active.access,
+                    ),
+                )
+                .await;
+            }
             let previous = state.active.take();
             profile.persist(&mut state, None).await?;
             if let Some(active) = previous {
@@ -840,7 +907,22 @@ mod tests {
                 _ => panic!("unexpected account operation"),
             }
         }
+
+        async fn call(
+            &self,
+            method: hyper::Method,
+            path: String,
+            body: Option<Value>,
+            access: &str,
+        ) -> Result<Value, Error> {
+            assert_eq!(method, hyper::Method::POST);
+            assert_eq!((path.as_str(), access), ("/presence/offline", "session"));
+            assert!(body.is_none());
+            OFFLINE.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({"success":true}))
+        }
     }
+    static OFFLINE: AtomicUsize = AtomicUsize::new(0);
 
     #[tokio::test]
     #[ignore = "requires disposable OS keyring"]
@@ -871,7 +953,9 @@ mod tests {
                 .unwrap();
             assert_eq!(user.id, 7);
             assert_eq!(load(root, None).unwrap().is_some(), remember);
+            let before = OFFLINE.load(Ordering::SeqCst);
             profile.logout_with(Auth).await.unwrap();
+            assert_eq!(OFFLINE.load(Ordering::SeqCst), before + 1);
             drop(profile);
             assert!(
                 NativeProfile::open(root)
