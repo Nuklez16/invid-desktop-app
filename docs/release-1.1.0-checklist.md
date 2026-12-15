@@ -1,0 +1,112 @@
+# Invid 1.1.0 — development and release checklist
+
+Moves Invid Desktop (Tauri + Preact → native Rust/GPUI, `native/`) and Invid Voice Server (Node.js → native Rust, `/srv/invid-voice-server/native/`) to 1.1.0. Status as of 15 December 2026: about 50%. Both repositories' `develop` branches hold all finished work; nothing is on `master`.
+
+Evidence for each item lives in `docs/native/README.md` (desktop, including the feature parity matrix) and `docs/native-migration.md` in the server repository.
+
+## Rules
+
+- [ ] Work on `develop` in both repositories, one commit per step, and push each finished stage. One `develop → master` PR per repository, and the release, only once everything below passes and is approved.
+- [ ] Legacy `latest.json` stays at 1.0.0. Only `stable-v1.json` moves to 1.1.0, at release.
+- [ ] Keep all current signing keys, the update public key and the Cloudflare R2 distribution.
+- [ ] Protocol 2 only. No plaintext fallback anywhere.
+- [ ] Security failures and data loss block the release.
+- [ ] Nothing is deployed to the live website checkout (`/srv/invid`) without asking.
+- [ ] The native server is reached only from 1.0.0 or a later native release (older installs and downgrades are refused).
+
+Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on real hardware, Windows or a display · `[ ]` not done.
+
+## Saved servers and certificate trust (done first)
+
+- [x] A changed certificate can be trusted, and an explicit trust also accepts a changed server ID no other saved server holds.
+- [x] Saved servers can be removed whether connected or not, including the only one.
+- [x] Saved servers sync with the account (three-way merge, 20-server cap, pins never leave the device).
+- [~] Add server (Ctrl+N): address and optional name, unpinned until the first connect's trust prompt. Not seen on screen; trust-time upload not run against the live website.
+
+## M1 — Native encrypted voice
+
+- [x] Server voice rooms: key packages, welcome, confirm, grants, rotation, strikes, seats and resumption.
+- [x] Desktop voice session: join, leave, mute/deafen, roster pinning, recovery after a dropped connection or server restart.
+- [x] Engine end-to-end suite runs against the Rust server with nothing skipped (voice, text, kick, leave).
+- [~] Two GPUI clients in a real call with real microphones and speakers, Linux and Windows.
+
+## M2 — Native server: runtime, database, permissions, packaging
+
+- [x] Runtime, database schema 11, permissions, moderation, panel, discovery and TLS, Let's Encrypt (against a test ACME).
+- [x] Signed updates from `stable-v1.json`, upgrade path rule, status in the panel.
+- [x] History device carried over from 1.0.0, shared with new devices, removed and remade from the panel.
+- [x] Limits event; devices unused for 90 days expire; five devices at once, a sixth told why.
+- [x] Malformed and hostile input test (operations, frames, HTTP, connection flood).
+- [x] Linux package without Node, built against a Debian 12 sysroot; installer rehearsal (install, reinstall, roll back, uninstall, upgrade 1.0.0 data).
+- [~] Windows package without Node (service and tray modes, switching, signed updates, upgrade from 1.0.0, rollback). Builds here; never run on Windows. Run the checklist in the server's `docs/native-migration.md`, "The Windows package", on Windows Server 2022, 2025 and Windows 11.
+- [ ] Real systemd install on Debian 12 and 13 (not only the sandbox rehearsal).
+- [ ] Let's Encrypt against a real domain.
+
+## M3 — Desktop services: account, bookmarks, trust, IPC
+
+- [x] Website sign-in, two-factor, refresh rotation, sign-out; protected storage.
+- [x] Import of the 1.0.0 profile; devices made on first connect when none exists (an existing device that fails is never replaced).
+- [x] Device pins and confirmed security codes kept in protected files.
+
+## M4 — GPUI interface screens and quality
+
+- [~] Server list, channels and members, voice bar, Settings (audio profile and audio controls), text panel, member action menu, stage, inbox. All compiled and unit-tested; none seen on a display.
+- [~] Window position and size remembered; UI refresh paused while hidden.
+- [ ] Title bar, account menu, presence and idle status, tray, single instance, autostart.
+- [ ] Settings tabs beyond Audio: shortcuts, away, security, diagnostics; tab order, scaling, reduced motion.
+- [ ] Channel tree context menus and drag; server log.
+- [ ] Setup, startup and retry screens; interrupted upgrade handling.
+- [ ] Accessibility and international IME checked on each platform.
+
+## M5 — Audio profiles and advanced voice
+
+- [x] Profiles Competitive, Balanced, Studio, Unstable (bitrate, jitter target).
+- [~] Input and output device choice with fallback, output volume, per-person volume and local mute, noise suppression, echo cancellation, auto gain, voice activation and release.
+- [ ] Push-to-talk global hotkeys (needs the desktop portal on Linux).
+- [ ] Input level meter (the engine reports no level yet).
+- [ ] Device hot-plug during a call (the engine has no device-change event).
+- [ ] Settings rows for sensitivity and quiet shares.
+- [ ] Studio stereo (voice is mono; 20 ms frames are not possible with the server's fixed frame sizes).
+
+## M6 — Messaging and encrypted storage
+
+- [x] Voice-server text channels: history, live messages through the MLS group, send, answer `e2ee.need`, answer `e2ee.rekey`; epoch secrets protected; cross-checked with the 1.0.0 client.
+- [x] Optional server history device (server side) and its use by the desktop.
+- [ ] Text channel extras: attachments, mentions, edits, deletes, replies, threads, paging beyond 50, pins, search, read markers.
+- [~] Invid.au messaging: inbox, threads, send/edit/delete/react, pin/mute/archive, friends and requests, block, compose from friends; polling with backoff.
+- [ ] Messaging extras: reply control, group participants, "To:" people picker, unblock control, multi-line composer, mention and emoji pickers, spelling, photos and GIFs (upload, fetch, gallery), drag and drop, downloads.
+- [ ] Clear error for a conversation that no longer exists (currently shown as a network error).
+- [ ] Notifications, unread badges, sounds, taskbar.
+
+## M7 — Networking and security
+
+- [x] Pinned TLS with hybrid post-quantum key exchange, QUIC with the pinned certificate, device proof.
+- [x] Bounded responses and frames on both sides; hostile-input test on the server.
+- [ ] Independent audit of the encryption (must be disclosed as pending if not done).
+
+## M8 — Screen sharing and video
+
+- [x] Share and watch through the engine's encrypted share pipeline; refused before capture where not allowed (tested with a synthetic source through real H.264 and SFrame).
+- [~] Real capture through the PipeWire portal on Linux and Windows Graphics Capture; the stage on screen; first codec download from Cisco.
+- [ ] Windows build of the shared capture code and the stage window.
+
+## Packaging, migration and release
+
+- [ ] Set version 1.1.0 in both repositories (including `native/control/Cargo.toml`).
+- [ ] Desktop native installers for Linux and Windows, signed with the existing keys.
+- [ ] Server packages: Linux (Debian 12 sysroot via `packaging/sysroot.sh`), Windows zip and Setup.exe (`node packaging/build.ts`).
+- [ ] Upgrade tests from 1.0.0 on each platform, with preferences and data intact.
+- [ ] CI green (GitHub Actions is blocked by billing; run the checks locally meanwhile).
+- [ ] Upload to R2, sign and publish `stable-v1.json` at 1.1.0 (not `latest.json`).
+- [ ] One `develop → master` PR per repository, approved before merge.
+
+## Checks to run after every change
+
+Desktop, in `native/` (with `RUSTFLAGS="-L $PWD/target/local-lib"` and `LD_LIBRARY_PATH` set to the same folder):
+
+- `cargo fmt -p invid-core -p invid-shell --check` (not `--all`, which reformats `src-tauri/engine`)
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`
+- `cargo test --workspace --locked`, and the keyring tests with `-- --ignored` inside `dbus-run-session` with an unlocked gnome-keyring
+- End to end against the Rust server, with `INVID_TEST_PROTECTED=1` and a fresh scratch `HOME` (keep `CARGO_HOME` and `RUSTUP_HOME` pointing at the real ones): the server's `native/control/tests/session.mjs` and `voice.mjs`, and this repository's `native/core/tests/text.mjs`, `moderation.mjs` and `share.mjs`.
+
+Server, in `/srv/invid-voice-server`: everything listed in `.github/workflows/ci.yml` (`cargo fmt`, clippy, tests, `npm test`, and each `native/control/tests/*.mjs`).
