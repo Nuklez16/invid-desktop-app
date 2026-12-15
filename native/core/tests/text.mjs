@@ -51,6 +51,7 @@ try {
   const seed = new DatabaseSync(db);
   const insert = seed.prepare("INSERT INTO messages(channel_id,author_id,body,created_at,deleted_at) VALUES (?,20,'',1,2)");
   for (let i = 0; i < 53; i++) insert.run(archive.id);
+  seed.prepare("INSERT INTO read_markers(member_id,channel_id,last_read_id) VALUES (11,?,17)").run(archive.id);
   seed.close();
   const pair = await makeSelfSigned(["127.0.0.1"]);
   mkdirSync(join(dir, "tls"));
@@ -86,6 +87,7 @@ try {
         const result = await Promise.race([lines.next(), sleep(10000, null, { ref: false })]);
         assert(result && !result.done, "the keeper heard nothing");
         const record = JSON.parse(result.value);
+        if (record.event === "overrides") assert.notEqual(record.channelId, notes.id);
         if (matches(record)) return record;
       }
     };
@@ -129,6 +131,12 @@ try {
   child.kill();
   await once(child, "exit");
   const check = new DatabaseSync(db, { readOnly: true });
+  const threadRow = check.prepare("SELECT id FROM channels WHERE parent_id=? AND kind='thread'").get(notes.id);
+  const childMessage = check.prepare("SELECT body,sealed FROM messages WHERE channel_id=?").get(threadRow.id);
+  const wrapped = check.prepare("SELECT device_id FROM epoch_wraps WHERE channel_id=? ORDER BY device_id").all(threadRow.id);
+  assert.deepEqual(wrapped.map(r => r.device_id), [11, 12].map(n => Buffer.alloc(16, n).toString("base64url")).sort());
+  assert.equal(childMessage.body, "");
+  assert.equal(JSON.parse(childMessage.sealed).epoch, 1);
   const epochs = check.prepare("SELECT epoch FROM text_epochs WHERE channel_id = ? ORDER BY epoch").all(notes.id).map(r => r.epoch);
   const last = check.prepare("SELECT * FROM messages WHERE channel_id = ? ORDER BY id DESC LIMIT 1").get(notes.id);
   const tagged = check.prepare("SELECT body,mentions FROM messages WHERE channel_id=? AND author_id=12 LIMIT 1").get(notes.id);

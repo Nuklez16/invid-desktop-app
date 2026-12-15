@@ -237,7 +237,7 @@ pub struct View {
     pub members: std::sync::Arc<Vec<Member>>,
     pub voice: crate::voice::Voice,
     /// The text channel open on this device.
-    pub text: crate::text::TextView,
+    pub text: Box<crate::text::TextView>,
     /// Moderation: what this member may do to others, results and pokes.
     pub board: Box<crate::moderation::Board>,
 }

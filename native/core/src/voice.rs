@@ -40,6 +40,7 @@ pub enum Command {
     ActText(String, u64, crate::text::Action),
     OlderText(String),
     TextPins(String, bool),
+    Threads(String, crate::text::Threads),
     MarkRead(String, u64),
     /// Encrypt and send a message to the open text channel.
     SendText {
@@ -133,8 +134,11 @@ struct Session<'a> {
 impl Session<'_> {
     fn publish(&mut self) -> Result<(), Error> {
         if let Some(channel) = &self.view.text.channel {
-            let grants = self.hello["channelPermissions"][channel].as_array();
+            let grant_channel = self.view.text.parent.as_ref().unwrap_or(channel);
+            let grants = self.hello["channelPermissions"][grant_channel].as_array();
             let has = |permission: &str| grants.is_some_and(|p| p.iter().any(|v| v == permission));
+            self.view.text.can_create =
+                self.view.text.parent.is_none() && has("thread.create") && has("text.send");
             self.view.text.can_manage = has("text.manage");
             self.view.text.can_react = has("text.react");
         }
@@ -387,6 +391,11 @@ impl Session<'_> {
                     self.configure(&channel)?;
                 }
             }
+            Command::Threads(channel, action) => {
+                if let Some(text) = self.text.as_mut() {
+                    text.request(crate::text::Request::Threads(channel, action));
+                }
+            }
             Command::TextPins(channel, show) => {
                 if let Some(text) = self.text.as_mut() {
                     text.request(crate::text::Request::Pins(channel, show));
@@ -419,14 +428,24 @@ impl Session<'_> {
                 return Ok(());
             }
             Command::OpenText(channel) => {
+                let parent = self
+                    .view
+                    .text
+                    .threads
+                    .as_ref()
+                    .and_then(|list| list.iter().find(|t| t.id == channel))
+                    .map(|t| t.parent_id.clone());
+                let required = parent.as_ref().unwrap_or(&channel);
                 let readable = self.view.channels.iter().any(|row| match row {
-                    Row::Text { id, .. } | Row::Voice { id, .. } => *id == channel,
+                    Row::Text { id, .. } | Row::Voice { id, .. } => id == required,
                     Row::Category(_) => false,
                 });
                 match self.text.as_mut() {
-                    Some(text) if readable => text.request(crate::text::Request::Open(channel)),
+                    Some(text) if readable => {
+                        text.request(crate::text::Request::Open(channel, parent))
+                    }
                     _ => {
-                        self.view.text = crate::text::TextView {
+                        *self.view.text = crate::text::TextView {
                             channel: Some(channel),
                             notice: Some("Encrypted text is unavailable on this device.".into()),
                             ..Default::default()
@@ -702,6 +721,8 @@ impl Session<'_> {
                     name,
                     "message"
                         | "message.updated"
+                        | "thread"
+                        | "thread.deleted"
                         | "pins"
                         | "read"
                         | "history"
@@ -989,6 +1010,15 @@ impl Connected {
             session.devices(&list)?;
         }
         for event in initial {
+            // Device registration can supply roles and overrides missing from hello.
+            if let Some(text) = session.text.as_mut()
+                && matches!(
+                    event["event"].as_str(),
+                    Some("roles" | "presence" | "overrides" | "history" | "read" | "reads")
+                )
+            {
+                text.event(event.clone());
+            }
             if event["event"] == "devices" {
                 session.devices(&event["devices"])?;
             } else if matches!(event["event"].as_str(), Some("me" | "roles")) {
@@ -1062,7 +1092,7 @@ impl Connected {
                         }
                     } => {
                         if let Some(view) = text_view.as_mut() {
-                            session.view.text = view.borrow_and_update().clone();
+                            *session.view.text = view.borrow_and_update().clone();
                         }
                         session.publish()?;
                     }

@@ -11,7 +11,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use invid_core::{
     migration::NativeProfile,
     session::{Error, Feed, Update, View},
-    text::{Action, Content, Write},
+    text::{Action, Content, Threads, Write},
     voice::Command,
 };
 use invid_engine::{handoff, identity};
@@ -169,6 +169,7 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
     a.until("first history page", 20, |v| opened(v, archive))
         .await?;
     assert!(a.view.text.has_before);
+    assert_eq!(a.view.text.last_read, 17);
     assert_eq!(a.view.text.messages.len(), 50);
     a.feed.voice(Command::OlderText(archive.clone()));
     a.until("oldest page", 20, |v| {
@@ -307,6 +308,45 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
         shows(v, first, "after the rekey")
     })
     .await?;
+    let origin = b.view.text.messages.last().unwrap().id;
+    a.feed.voice(Command::Threads(
+        channel.clone(),
+        Threads::Create("Side topic".into(), Some(origin)),
+    ));
+    a.until("thread creation", 20, |v| {
+        v.text
+            .threads
+            .as_ref()
+            .is_some_and(|ts| ts.len() == 1 && ts[0].origin_id == Some(origin))
+    })
+    .await?;
+    let child = a.view.text.threads.as_ref().unwrap()[0].id.clone();
+    b.feed
+        .voice(Command::Threads(channel.clone(), Threads::List(false)));
+    b.until("thread listing", 20, |v| {
+        v.text
+            .threads
+            .as_ref()
+            .is_some_and(|ts| ts.len() == 1 && ts[0].id == child)
+    })
+    .await?;
+    for peer in [&mut a, &mut b] {
+        peer.feed.voice(Command::OpenText(child.clone()));
+        peer.until("open child", 20, |v| {
+            opened(v, &child) && v.text.parent.as_ref() == Some(&channel)
+        })
+        .await?;
+        assert!(peer.view.text.messages.is_empty());
+    }
+    a.feed.voice(Command::SendText {
+        channel: child.clone(),
+        body: "child message".into(),
+    });
+    a.until("thread send", 20, |v| v.text.completed == 1)
+        .await?;
+    assert!(a.view.text.write_ok, "{:?}", a.view.text.notice);
+    b.until("thread message", 20, |v| shows(v, first, "child message"))
+        .await?;
     for peer in [a, b] {
         peer.feed.disconnect().await?;
     }

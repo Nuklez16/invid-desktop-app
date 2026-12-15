@@ -273,7 +273,8 @@ impl NativeProfile {
             // The released server may send presence and quality before the
             // acknowledgement. Retain these in order for the session owner.
             let mut budget = 4 * 1024 * 1024usize;
-            while peer.initial_events.len() < 64 {
+            // Up to 200 channel override records plus registration events.
+            while peer.initial_events.len() < 264 {
                 let bytes = Transport::read(&mut peer.transport.recv)
                     .await
                     .map_err(|_| Error::Registration)?;

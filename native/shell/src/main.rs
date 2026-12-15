@@ -625,7 +625,7 @@ impl ServerList {
                         channels = rows.channels;
                         members = rows.members;
                         voice = rows.voice;
-                        text = rows.text;
+                        text = *rows.text;
                         board = rows.board;
                         ""
                     }

@@ -52,6 +52,10 @@ pub struct TextView {
     pub loading: bool,
     pub has_before: bool,
     pub pins: Option<Arc<Vec<Message>>>,
+    pub parent: Option<String>,
+    pub threads: Option<Arc<Vec<Thread>>>,
+    pub archived: bool,
+    pub can_create: bool,
     pub last_read: u64,
     /// A message is on its way.
     pub sending: bool,
@@ -114,10 +118,44 @@ pub enum Action {
     Reaction { emoji: String, add: bool },
 }
 
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Thread {
+    pub id: String,
+    pub name: String,
+    pub parent_id: String,
+    pub origin_id: Option<u64>,
+    pub count: u64,
+    pub locked: bool,
+    pub archived: bool,
+    kind: String,
+}
+impl Thread {
+    fn valid(&self, parent: &str, archived: bool) -> bool {
+        self.kind == "thread"
+            && self.parent_id == parent
+            && self.id != parent
+            && !self.id.is_empty()
+            && self.id.len() <= 128
+            && !self.id.chars().any(char::is_control)
+            && self.archived == archived
+            && !self.name.trim().is_empty()
+            && self.name.chars().count() <= 100
+            && !self.name.chars().any(char::is_control)
+    }
+}
+#[derive(Debug, Clone)]
+pub enum Threads {
+    List(bool),
+    Create(String, Option<u64>),
+    Hide,
+}
+
 pub enum Request {
+    Threads(String, Threads),
     Pins(String, bool),
     Act(String, u64, Action),
-    Open(String),
+    Open(String, Option<String>),
     Older(String),
     Mark(String, u64),
     Send {
@@ -149,6 +187,7 @@ fn now_ms() -> u64 {
 /// overrides and online members' roles the server sends.
 #[derive(Default)]
 struct Access {
+    parents: HashMap<String, String>,
     roles: HashMap<String, Vec<String>>,
     overrides: HashMap<String, Vec<Override>>,
     members: HashMap<u64, Vec<String>>,
@@ -211,6 +250,7 @@ impl Access {
     /// then every held role's overrides together. `strict` refuses a guess
     /// for someone offline, whose roles are not known here.
     fn may_read(&self, channel: &str, user: u64, strict: bool) -> bool {
+        let channel = self.parents.get(channel).map_or(channel, String::as_str);
         if self.roles.is_empty() {
             return !strict;
         }
@@ -257,6 +297,10 @@ impl Access {
 /// The open channel's messages as the server sent them, re-read whenever a
 /// key arrives.
 struct Open {
+    parent: Option<String>,
+    threads: Option<Arc<Vec<Thread>>>,
+    archived: bool,
+    listing: Option<Arc<()>>,
     pins: Option<Vec<Value>>,
     pin_request: Option<Arc<()>>,
     owner: Arc<()>,
@@ -298,6 +342,17 @@ struct State {
 }
 
 impl State {
+    fn markers(&mut self, list: &Value) {
+        for entry in list.as_array().into_iter().flatten() {
+            if let (Some(id), Some(last)) =
+                (entry["channelId"].as_str(), entry["lastReadId"].as_u64())
+            {
+                let marker = self.reads.entry(id.to_owned()).or_default();
+                *marker = last.max(*marker);
+            }
+        }
+    }
+
     /// A device a commit may be signed by: a listed one, or the history device.
     fn signer(&self, device: &str) -> Option<Bundle> {
         match &self.history {
@@ -437,13 +492,7 @@ impl Text {
     /// The server's hello: roles, overrides, who is online, the history device.
     pub(crate) fn hello(&mut self, hello: &Value) {
         let mut state = self.shared.lock();
-        for entry in hello["reads"].as_array().into_iter().flatten() {
-            if let (Some(id), Some(last)) =
-                (entry["channelId"].as_str(), entry["lastReadId"].as_u64())
-            {
-                state.reads.insert(id.to_owned(), last);
-            }
-        }
+        state.markers(&hello["reads"]);
         state.access.roles(&hello["roles"]);
         state.access.overrides(&hello["overrides"], None);
         state.access.members(&hello["members"]);
@@ -491,6 +540,7 @@ impl Text {
             }),
             "e2ee.need" => self.spawn(async move { shared.need(&event).await }),
             "e2ee.rekey" => self.spawn(async move { shared.rekey(&event).await }),
+            "reads" => shared.lock().markers(&event["reads"]),
             "read" => {
                 if let (Some(id), Some(last)) =
                     (event["channelId"].as_str(), event["lastReadId"].as_u64())
@@ -502,6 +552,30 @@ impl Text {
                         drop(state);
                         shared.publish();
                     }
+                }
+            }
+            "thread" | "thread.deleted" => {
+                let parent = event["thread"]["parentId"]
+                    .as_str()
+                    .or_else(|| event["parentId"].as_str());
+                let Some(parent) = parent else {
+                    return;
+                };
+                let mut state = shared.lock();
+                let Some(o) = state.open.as_mut() else {
+                    return;
+                };
+                if o.channel == parent && o.threads.is_some() && o.listing.is_none() {
+                    let archived = o.archived;
+                    drop(state);
+                    self.request(Request::Threads(parent.into(), Threads::List(archived)));
+                } else if o.parent.as_deref() == Some(parent)
+                    && event["threadId"] == o.channel
+                    && event["event"] == "thread.deleted"
+                {
+                    state.open = None;
+                    drop(state);
+                    shared.publish();
                 }
             }
             "pins" => {
@@ -527,6 +601,50 @@ impl Text {
     pub(crate) fn request(&mut self, request: Request) {
         let shared = self.shared.clone();
         match request {
+            Request::Threads(channel, action) => {
+                let token = Arc::new(());
+                let archived = matches!(action, Threads::List(true));
+                {
+                    let mut state = shared.lock();
+                    let Some(open) = state
+                        .open
+                        .as_mut()
+                        .filter(|o| o.channel == channel && o.parent.is_none())
+                    else {
+                        return;
+                    };
+                    if matches!(action, Threads::Hide) {
+                        open.listing = None;
+                        open.threads = None;
+                        drop(state);
+                        shared.publish();
+                        return;
+                    }
+                    open.listing = Some(token.clone());
+                }
+                self.spawn(async move {
+                    let result = shared.threads(&channel, action, archived).await;
+                    let mut state = shared.lock();
+                    let Some(open) = state
+                        .open
+                        .as_mut()
+                        .filter(|o| o.listing.as_ref().is_some_and(|t| Arc::ptr_eq(t, &token)))
+                    else {
+                        return;
+                    };
+                    open.listing = None;
+                    match result {
+                        Ok(list) => {
+                            open.threads = Some(Arc::new(list));
+                            open.archived = archived;
+                            open.notice = None;
+                        }
+                        Err(Fail(e)) => open.notice = Some(e),
+                    }
+                    drop(state);
+                    shared.publish();
+                });
+            }
             Request::Pins(channel, show) => {
                 let token = Arc::new(());
                 {
@@ -617,14 +735,39 @@ impl Text {
                     }
                 });
             }
-            Request::Open(channel) => {
+            Request::Open(channel, parent) => {
                 let owner = Arc::new(());
                 {
                     let mut state = shared.lock();
                     if state.open.as_ref().is_some_and(|o| o.channel == channel) {
                         return;
                     }
+                    if let Some(id) = &parent
+                        && !state.open.as_ref().is_some_and(|o| {
+                            o.channel == *id
+                                && o.threads
+                                    .as_ref()
+                                    .is_some_and(|list| list.iter().any(|t| t.id == channel))
+                        })
+                    {
+                        return;
+                    }
+                    // Keep this binding for in-flight writes even after navigation.
+                    if let Some(id) = &parent {
+                        let bound = state
+                            .access
+                            .parents
+                            .entry(channel.clone())
+                            .or_insert_with(|| id.clone());
+                        if bound != id {
+                            return;
+                        }
+                    }
                     state.open = Some(Open {
+                        parent,
+                        threads: None,
+                        archived: false,
+                        listing: None,
                         pins: None,
                         pin_request: None,
                         owner: owner.clone(),
@@ -784,6 +927,31 @@ impl Shared {
         }
     }
 
+    async fn threads(&self, channel: &str, action: Threads, archived: bool) -> Result<Vec<Thread>> {
+        if let Threads::Create(name, origin) = action {
+            if name.trim().is_empty()
+                || name.chars().count() > 100
+                || name.chars().any(char::is_control)
+            {
+                return fail("Choose a thread name of 1 to 100 characters.");
+            }
+            let response=self.ask(json!({"op":"thread.create","channelId":channel,"name":name,"messageId":origin})).await?;
+            if response["ok"] != true {
+                return fail("Could not create the thread.");
+            }
+        }
+        let response = self
+            .ask(json!({"op":"threads.list","channelId":channel,"archived":archived}))
+            .await?;
+        if response["ok"] == true
+            && let Ok(list) = Vec::<Thread>::deserialize(&response["threads"])
+            && list.iter().all(|t| t.valid(channel, archived))
+        {
+            return Ok(list);
+        }
+        fail("Could not load threads.")
+    }
+
     fn publish(self: &Arc<Self>) {
         // Do not let a slow history render replace a newer live snapshot.
         let _publishing = self.publishing.lock().unwrap_or_else(|e| e.into_inner());
@@ -850,6 +1018,10 @@ impl Shared {
             channel: Some(channel.clone()),
             messages: Arc::new(messages),
             pins,
+            parent: open.parent.clone(),
+            threads: open.threads.clone(),
+            archived: open.archived,
+            can_create: false,
             loading: open.loading,
             has_before: open.before.is_some(),
             last_read: state.reads.get(&channel).copied().unwrap_or_default(),
@@ -1702,6 +1874,9 @@ mod tests {
         assert!(access.may_read("open", 2, true));
         assert!(access.may_read("staff", 1, true));
         assert!(!access.may_read("staff", 2, true));
+        access.parents.insert("child".into(), "staff".into());
+        assert!(!access.may_read("child", 2, true));
+        assert!(access.may_read("child", 3, true));
         assert!(access.may_read("staff", 3, true));
         // Someone offline: their roles are unknown.
         assert!(!access.may_read("staff", 9, false) && !access.may_read("open", 9, true));

@@ -6,7 +6,7 @@ use gpui::{
     Context, IntoElement, ParentElement, Styled, Window, div, prelude::*, rgb, uniform_list,
 };
 use invid_core::{
-    text::{Action, Content, Message, Write},
+    text::{Action, Content, Message, Threads, Write},
     voice::Command,
 };
 
@@ -15,6 +15,8 @@ pub struct Panel {
     pub name: String,
     pub draft: Prompt,
     selected: Option<u64>,
+    naming: bool,
+    origin: Option<u64>,
     mode: Write,
     confirm: Option<u64>,
     pending: Option<(u64, zeroize::Zeroizing<String>)>,
@@ -129,7 +131,8 @@ fn actions(m: &Message, manage: bool, react: bool, confirm: bool) -> Vec<(String
 impl ServerList {
     fn message_action(&mut self, id: u64, choice: Choice, cx: &mut Context<Self>) {
         let Some(p) = &mut self.text else { return };
-        if p.selected != Some(id)
+        if p.naming
+            || p.selected != Some(id)
             || p.pending.is_some()
             || p.saved.is_some()
             || self.text_view.channel.as_ref() != Some(&p.channel)
@@ -179,6 +182,8 @@ impl ServerList {
             name,
             draft: Prompt::new(Step::Message),
             selected: None,
+            naming: false,
+            origin: None,
             mode: Write::New,
             confirm: None,
             pending: None,
@@ -211,6 +216,24 @@ impl ServerList {
         }
         let body = panel.draft.value.to_string();
         let channel = panel.channel.clone();
+        if panel.naming {
+            if body.chars().count() <= 100
+                && self.text_view.channel.as_ref() == Some(&channel)
+                && self.text_view.can_create
+                && self.remote.as_ref().is_some_and(|r| {
+                    r.try_voice(Command::Threads(
+                        channel,
+                        Threads::Create(body, panel.origin),
+                    ))
+                })
+            {
+                panel.draft = Prompt::new(Step::Message);
+                panel.naming = false;
+                panel.origin = None;
+                cx.notify();
+            }
+            return;
+        }
         if panel.pending.is_none()
             && self.text_view.channel.as_ref() == Some(&channel)
             && self
@@ -233,6 +256,11 @@ impl ServerList {
         }
         let key = &event.keystroke;
         match key.key.as_str() {
+            "escape" if panel.naming => {
+                panel.naming = false;
+                panel.origin = None;
+                panel.draft = Prompt::new(Step::Message);
+            }
             "escape" if panel.selected.is_some() => {
                 panel.selected = None;
                 panel.confirm = None;
@@ -245,7 +273,11 @@ impl ServerList {
                 }
                 panel.mode = Write::New;
             }
-            "f" if key.modifiers.control && !event.is_held && panel.pending.is_none() => {
+            "f" if !panel.naming
+                && key.modifiers.control
+                && !event.is_held
+                && panel.pending.is_none() =>
+            {
                 if panel.saved.is_none() {
                     panel.saved = Some(std::mem::replace(
                         &mut panel.draft,
@@ -383,7 +415,10 @@ impl ServerList {
         let found = panel.found;
         let searching = panel.saved.is_some();
         let mut choices = Vec::new();
-        if !searching && let Some((range, prefix)) = panel.draft.mention() {
+        if !panel.naming
+            && !searching
+            && let Some((range, prefix)) = panel.draft.mention()
+        {
             for member in self
                 .members
                 .iter()
@@ -418,12 +453,19 @@ impl ServerList {
                 );
             }
         }
-        let mut state = vec!["End-to-end encrypted"];
-        state.push(if searching {
-            "Find in loaded messages · Esc returns to draft"
+        let naming = panel.naming;
+        let mut state = if naming {
+            vec!["Thread name visible to the server · 1–100 characters · Esc cancels"]
         } else {
-            "Ctrl+F to find"
-        });
+            vec!["End-to-end encrypted"]
+        };
+        if !naming {
+            state.push(if searching {
+                "Find in loaded messages · Esc returns to draft"
+            } else {
+                "Ctrl+F to find"
+            });
+        }
         if current && view.loading {
             state.push("loading history…");
         }
@@ -433,6 +475,63 @@ impl ServerList {
         if current && view.operator_reads {
             state.push("history on this server can be read by its operator");
         }
+        let navigate = panel.draft.value.is_empty()
+            && panel.pending.is_none()
+            && !naming
+            && !searching
+            && panel.mode == Write::New;
+        let mut thread_bar = div().flex().flex_wrap().gap_3().text_sm();
+        if current && view.parent.is_none() && !naming {
+            let mut ops = vec![
+                ("Threads", Threads::List(false)),
+                ("Archived threads", Threads::List(true)),
+            ];
+            if view.threads.is_some() {
+                ops.push(("Hide threads", Threads::Hide));
+            }
+            for (i, (label, action)) in ops.into_iter().enumerate() {
+                let here = channel.clone();
+                thread_bar = thread_bar.child(
+                    div()
+                        .id(("threads", i))
+                        .cursor_pointer()
+                        .child(label)
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.say(Command::Threads(here.clone(), action.clone()), cx);
+                        })),
+                );
+            }
+            let origin = selected.filter(|id| {
+                view.messages
+                    .iter()
+                    .any(|m| m.id == *id && !matches!(m.content, Content::Deleted))
+            });
+            if navigate && view.can_create {
+                thread_bar = thread_bar.child(
+                    div()
+                        .id("new-thread")
+                        .cursor_pointer()
+                        .child(if origin.is_some() {
+                            "Start thread on message"
+                        } else {
+                            "New thread"
+                        })
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if let Some(p) = &mut v.text
+                                && p.draft.value.is_empty()
+                                && p.saved.is_none()
+                                && p.pending.is_none()
+                            {
+                                p.naming = true;
+                                p.origin = origin;
+                                p.selected = None;
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+        }
+        let listed = view.threads.as_ref().filter(|_| current && !naming);
         let notice = view.notice.clone().filter(|_| current);
         let handle = cx.entity();
         let focus = self.focus.clone();
@@ -447,6 +546,54 @@ impl ServerList {
                     panel.name,
                     state.join(" · ")
                 )))
+                .child(thread_bar)
+                .when_some(listed, |p, list| {
+                    p.child(
+                        div()
+                            .id("thread-list")
+                            .max_h(gpui::px(144.))
+                            .overflow_y_scroll()
+                            .text_sm()
+                            .bg(rgb(0x24242a))
+                            .child(if !navigate {
+                                "Finish the draft before switching"
+                            } else if view.archived {
+                                "Archived threads"
+                            } else {
+                                "Open threads"
+                            })
+                            .when(list.is_empty(), |d| d.child(" · None"))
+                            .children(list.iter().enumerate().map(|(i, t)| {
+                                let id = t.id.clone();
+                                let name = t.name.clone();
+                                let label = format!(
+                                    "{} · {} messages{}{}",
+                                    name,
+                                    t.count,
+                                    if t.locked { " · locked" } else { "" },
+                                    t.origin_id
+                                        .map(|n| format!(" · from #{n}"))
+                                        .unwrap_or_default()
+                                );
+                                div().id(("open-thread", i)).p_1().child(label).when(
+                                    navigate,
+                                    |d| {
+                                        d.cursor_pointer().on_click(cx.listener(
+                                            move |v, _, _, cx| {
+                                                if v.text.as_ref().is_some_and(|p| {
+                                                    p.draft.value.is_empty()
+                                                        && p.saved.is_none()
+                                                        && p.pending.is_none()
+                                                }) {
+                                                    v.open_text(id.clone(), name.clone(), cx);
+                                                }
+                                            },
+                                        ))
+                                    },
+                                )
+                            })),
+                    )
+                })
                 .when(current, |p| {
                     p.child(
                         div()
@@ -577,7 +724,9 @@ impl ServerList {
                         .cursor_pointer()
                         .text_sm()
                         .on_click(cx.listener(|v, _, _, cx| v.send_text(cx)))
-                        .child(if searching {
+                        .child(if naming {
+                            "Create thread · Enter"
+                        } else if searching {
                             "Find next · Enter"
                         } else {
                             "Send · Enter"

@@ -161,3 +161,9 @@ In the inbox, choose a message and click Reply or press Alt+R. Escape cancels th
 New message (Alt+N in the inbox) lists friends. Enter searches Invid.au for the typed username. Click a result to add it, Tab to switch between recipients and the draft, and click a recipient to remove them. Up to 20 names are allowed. Unit tests cover duplicate names, the recipient limit and retaining the draft.
 
 Type @ and part of a name to pick a recipient or participant. Emoji opens the same 16 choices as the old inbox. A GPUI editor test checks the replacement range after an emoji and line break, and leaves email addresses unchanged.
+
+### Voice-server threads
+
+Threads and Archived threads list the current channel’s conversations. New thread takes a server-visible name in an empty composer. Select a message first to attach a thread to it. The desktop resolves channel grants against the parent while using the thread ID for encryption.
+
+The protected fixture loads a saved read marker at 17 and advances it to 53. It then creates a thread on a message after the parent reaches epoch 2. Another client opens the thread and verifies a live message. SQLite shows an empty body, a separate thread epoch 1, and key wraps for the two readers only. A third registered device denied access to the parent sees no override for it and gets no wrap. The desktop consumes roles, overrides, presence, history and read markers received during registration.
