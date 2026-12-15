@@ -1,5 +1,7 @@
 # Desktop upgrade path
 
+For 1.1.0 use the [paired release procedure](../native/paired-release.md). The historical bridge instructions below apply only to earlier releases.
+
 Existing 0.x installations require Desktop 1.0.0 before Desktop 1.1.0. New users may install 1.1.0 directly once released. [Desktop 1.0.0](https://github.com/Nuklez16/invid-desktop-app/releases/tag/v1.0.0) was published on 15 December 2026 (Melbourne). The native successor remains in development. The 1.0.0 bridge keeps the current Tauri runtime, WebView origin, application identifier, updater keys and native engine. Desktop 1.1.0 is the GPUI migration target. Do not ship either from develop.
 
 ## How each client advances

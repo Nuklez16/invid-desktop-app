@@ -1,12 +1,12 @@
 # Invid 1.1.0 — development and release checklist
 
-Moves Invid Desktop (Tauri + Preact → native Rust/GPUI, `native/`) and Invid Voice Server (Node.js → native Rust, `/srv/invid-voice-server/native/`) to 1.1.0. Status as of 15 December 2026: 76 of 86 work items implemented (88%), including 31 verified on Linux or Windows. Counts exclude standing rules and give each item equal weight. Both repositories' `develop` branches hold all finished work; nothing is on `master`.
+Moves Invid Desktop (Tauri + Preact → native Rust/GPUI, `native/`) and Invid Voice Server (Node.js → native Rust, `/srv/invid-voice-server/native/`) to 1.1.0. Status as of 15 December 2026: 78 of 86 work items implemented (91%), including 33 verified on Linux or Windows. Counts exclude standing rules and give each item equal weight. Both repositories' `develop` branches hold all finished work; nothing is on `master`.
 
 Evidence for each item lives in `docs/native/README.md` (desktop, including the feature parity matrix) and `docs/native-migration.md` in the server repository.
 
 ## Rules
 
-- [ ] Work on `develop` in both repositories, one commit per step, and push each finished stage. One `develop → master` PR per repository, and the release, only once everything below passes and is approved.
+- [ ] Work on `develop` and push each finished stage. The owner reviews and merges both PRs. Require passing master CI, signed upgrades, recovery, security and data integrity before publishing the developer release. Track hardware, real-domain and independent audit evidence separately. See the [paired release procedure](native/paired-release.md).
 - [ ] Legacy `latest.json` stays at 1.0.0. Only `stable-v1.json` moves to 1.1.0, at release.
 - [ ] Keep all current signing keys, the update public key and the Cloudflare R2 distribution.
 - [ ] Protocol 2 only. No plaintext fallback anywhere.
@@ -39,7 +39,7 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 - [x] Malformed and hostile input test (operations, frames, HTTP, connection flood).
 - [x] Linux package without Node, built against a Debian 12 sysroot; installer rehearsal (install, reinstall, roll back, uninstall, upgrade 1.0.0 data).
 - [~] Windows package without Node (service and tray modes, switching, signed updates, upgrade from 1.0.0, rollback). Native tests passed on Server 2025. Hosted Service and Tray upgrades exercised the 1.0.0 bridge. Native installation still needs validation. Run the checklist in the server's `docs/native-migration.md`, "The Windows package", on Windows Server 2022, 2025 and Windows 11.
-- [ ] Real systemd install on Debian 12 and 13 (not only the sandbox rehearsal).
+- [x] Real systemd service installation and rollback passed in booted Debian [12](https://github.com/Nuklez16/invid-voice-server/actions/runs/49520879845/job/152460302827) and [13](https://github.com/Nuklez16/invid-voice-server/actions/runs/49520879845/job/152460302956) systemd-nspawn guests. Dedicated host validation remains separate. Repeat with the final signed envelope.
 - [ ] Let's Encrypt against a real domain.
 
 ## M3 — Desktop services: account, bookmarks, trust, IPC
@@ -122,15 +122,15 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 
 ## Packaging, migration and release
 
-- [ ] Set version 1.1.0 in both repositories (including `native/control/Cargo.toml`).
+- [x] Set version 1.1.0 in both repositories (including `native/control/Cargo.toml`).
 - [~] Native Debian, RPM and AppImage development packages. Extraction, guard fixtures and disposable signatures passed. Test target distributions and installed copies.
 - [~] Windows NSIS installer compiled with the cross-built GPUI executable. Disposable signature tests passed. Real Windows installation and recovery pending.
-- [ ] Build and sign the desktop Linux and Windows release installers with the existing keys. The signing jobs still build Tauri. The GPUI app still needs to check and install signed updates. Verify native payloads and the installed update path before publication.
+- [ ] Build and sign the desktop Linux and Windows release installers with the existing keys. Native packaging, signing jobs and the GPUI stable updater are implemented. Production signing awaits owner merges and master CI. Verify native payloads and the installed update path before publication.
 - [~] Server development packages built for Linux with the Debian 12 sysroot and Windows zip and Setup.exe. Verify final packages after version approval.
-- [ ] Upgrade tests from 1.0.0 on each platform, with preferences and data intact. The Linux server package preserved the certificate, server ID, both device bundles and access to encrypted text and an image. Installed desktop and Windows checks remain.
+- [ ] Upgrade tests from 1.0.0 on each platform, with preferences and data intact. The Linux server package preserved the certificate, server ID, both device bundles and access to encrypted text and an image. The installed AppImage also passed a disposable-key 1.1.0 to test 1.1.1 upgrade and rollback. Production-key installed desktop and Windows checks remain.
 - [ ] CI green. [Server CI](https://github.com/Nuklez16/invid-voice-server/actions/runs/49496958247) passed on 15 December, including the Linux installer rehearsal. Full desktop CI still requires verification. Local Linux checks passed for native desktop and server, plus 34 desktop and setup browser cases and 59 voice cases across runs.
 - [ ] Upload to R2, sign and publish `stable-v1.json` at 1.1.0 (not `latest.json`).
-- [ ] One `develop → master` PR per repository, approved before merge.
+- [ ] Owner review and merge of [desktop PR 70](https://github.com/Nuklez16/invid-desktop-app/pull/70) and [server PR 26](https://github.com/Nuklez16/invid-voice-server/pull/26). Both PRs are open.
 
 ## Checks to run after every change
 

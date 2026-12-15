@@ -1,5 +1,7 @@
 # Release prompt: Invid Desktop (Windows and Linux)
 
+For 1.1.0 use the [paired release procedure](../native/paired-release.md). The historical bridge instructions below apply only to earlier releases.
+
 Paste this into Claude Code from `/srv/invid-desktop-app` on the release machine, with `$VERSION` filled in. It is how 0.6.5 was released. GitHub builds and signs. This machine publishes the update feeds with the keys in `/root/.config/invid/release.env` (see [windows-updates.md](windows-updates.md#publish-from-this-machine)).
 
 ````markdown

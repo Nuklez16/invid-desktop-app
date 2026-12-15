@@ -20,7 +20,13 @@ test "$("$work/new/invid-voice" --version)" = 1.1.0
 git archive 931538788a5c14c9b9af12c3beba48eb8abeee18 | tar xf - -C "$work/desktop"
 cp tests/e2e/{voice-upgrade.spec.ts,voiceServer.ts} "$work/desktop/tests/e2e/"
 ln -s "$root/node_modules" "$work/desktop/node_modules"
-ln -s "$root/src-tauri/engine/target" "$work/desktop/src-tauri/engine/target"
+# The preview embeds its build directory to locate the codec. Keep all
+# 1.0.0 compilation outputs private, even when the checkout has a warm cache.
+unset CARGO_TARGET_DIR CARGO_BUILD_BUILD_DIR
+mkdir "$work/desktop/src-tauri/engine/target"
+if [[ -f "$root/src-tauri/engine/target/codec.so" ]]; then
+    cp "$root/src-tauri/engine/target/codec.so" "$work/desktop/src-tauri/engine/target/"
+fi
 export INVID_VOICE_SERVER_DIR="$work/old/app" INVID_NATIVE_CANDIDATE="$work/new/invid-voice"
 unset INVID_LEGACY_PACKAGE
 export PATH="$work/old/node/bin:$PATH"
