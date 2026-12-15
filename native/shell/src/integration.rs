@@ -119,7 +119,8 @@ pub fn open_on_launch<V: Render>(
     mut toggle_notifications: impl FnMut(Option<WindowHandle<V>>, &mut App) + 'static,
 ) {
     let executor = cx.background_executor().clone();
-    let mut tray = Tray::start(cx, initially_muted);
+    let installed = installed_root().is_some_and(|installed| installed == root);
+    let mut tray = Tray::start(cx, initially_muted, installed);
     let mut open = Some(open);
     let initial = (!hidden).then(|| open.take().unwrap()(cx));
     cx.spawn(async move |cx| {

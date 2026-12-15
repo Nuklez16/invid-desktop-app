@@ -397,6 +397,7 @@ impl ServerList {
                                 .and_then(|i| view.inbox.rows.get(i))
                                 .map(|c| c.id.clone());
                             view.inbox.rows = page.items;
+                            crate::tray::set_unread(cx, view.inbox.unread());
                             if view.inbox.filter == Filter::All {
                                 view.check_inbox_alerts(cx);
                             }

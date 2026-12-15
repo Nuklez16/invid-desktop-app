@@ -1,6 +1,6 @@
 # Invid 1.1.0 — development and release checklist
 
-Moves Invid Desktop (Tauri + Preact → native Rust/GPUI, `native/`) and Invid Voice Server (Node.js → native Rust, `/srv/invid-voice-server/native/`) to 1.1.0. Status as of 15 December 2026: 62 of 79 work items implemented (78%), including 30 tested on Linux. Counts exclude standing rules and give each item equal weight. Both repositories' `develop` branches hold all finished work; nothing is on `master`.
+Moves Invid Desktop (Tauri + Preact → native Rust/GPUI, `native/`) and Invid Voice Server (Node.js → native Rust, `/srv/invid-voice-server/native/`) to 1.1.0. Status as of 15 December 2026: 63 of 81 work items implemented (78%), including 30 tested on Linux. Counts exclude standing rules and give each item equal weight. Both repositories' `develop` branches hold all finished work; nothing is on `master`.
 
 Evidence for each item lives in `docs/native/README.md` (desktop, including the feature parity matrix) and `docs/native-migration.md` in the server repository.
 
@@ -101,7 +101,9 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 - [x] Closed or inaccessible conversation ends polling and shows a dedicated error (fixture tested).
 - [x] Verified channel unread and mention counts, including a background thread and read clearance.
 - [~] Private system notifications, unread badges and window attention. Check on both desktops.
-- [ ] Sound packs and taskbar badges.
+- [~] Unread tray count and Linux launcher badge. D-Bus probe passed. Verify on installed desktops.
+- [ ] Windows taskbar overlay.
+- [ ] Sound packs.
 
 ## M7 — Networking and security
 

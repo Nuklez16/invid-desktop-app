@@ -828,6 +828,7 @@ impl ServerList {
 impl Render for ServerList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let unread = self.inbox.unread();
+        tray::set_unread(cx, unread);
         let title = if unread == 0 {
             "Invid".to_string()
         } else {

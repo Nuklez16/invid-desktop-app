@@ -1,8 +1,8 @@
-use super::{Action, ICON, MUTE, OPEN, QUIT, TITLE};
+use super::{Action, MUTE, OPEN, QUIT, TITLE, icon_pixels, unread_description};
 use gpui::BackgroundExecutor;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use tray_icon::{
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
@@ -14,19 +14,25 @@ pub(super) struct Tray {
     open: MenuItem,
     mute: CheckMenuItem,
     quit: MenuItem,
+    displayed_unread: u64,
 }
 
 impl Tray {
-    pub async fn start(online: Arc<AtomicBool>, muted: Arc<AtomicBool>) -> Option<Self> {
+    pub async fn start(
+        online: Arc<AtomicBool>,
+        muted: Arc<AtomicBool>,
+        unread: Arc<AtomicU64>,
+    ) -> Option<Self> {
         let menu = Menu::new();
         let open = MenuItem::new(OPEN, true, None);
         let mute = CheckMenuItem::new(MUTE, true, muted.load(Ordering::Relaxed), None);
         let quit = MenuItem::new(QUIT, true, None);
         menu.append_items(&[&open, &mute, &PredefinedMenuItem::separator(), &quit])
             .ok()?;
+        let displayed_unread = unread.load(Ordering::Relaxed);
         let icon = TrayIconBuilder::new()
-            .with_tooltip(TITLE)
-            .with_icon(Icon::from_rgba(ICON.to_vec(), 32, 32).ok()?)
+            .with_tooltip(tooltip(displayed_unread))
+            .with_icon(Icon::from_rgba(icon_pixels(displayed_unread).to_vec(), 32, 32).ok()?)
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
             .build()
@@ -37,12 +43,22 @@ impl Tray {
             open,
             mute,
             quit,
+            displayed_unread,
         })
     }
 
-    pub fn refresh(&mut self, muted: bool, _: &BackgroundExecutor) {
+    pub fn refresh(&mut self, muted: bool, unread: u64, _: &BackgroundExecutor) {
         if self.mute.is_checked() != muted {
             self.mute.set_checked(muted);
+        }
+        if self.displayed_unread != unread {
+            if (self.displayed_unread == 0) != (unread == 0)
+                && let Ok(icon) = Icon::from_rgba(icon_pixels(unread).to_vec(), 32, 32)
+            {
+                let _ = self.icon.set_icon(Some(icon));
+            }
+            let _ = self.icon.set_tooltip(Some(tooltip(unread)));
+            self.displayed_unread = unread;
         }
     }
 
@@ -71,5 +87,13 @@ impl Tray {
                 } if &id == self.icon.id() => Some(Action::Open),
                 _ => None,
             })
+    }
+}
+
+fn tooltip(count: u64) -> String {
+    if count == 0 {
+        TITLE.into()
+    } else {
+        format!("{TITLE} — {}", unread_description(count))
     }
 }

@@ -75,6 +75,7 @@ impl Alerts {
         }
     }
     pub fn clear_inbox(&mut self, cx: &mut App) {
+        crate::tray::set_unread(cx, 0);
         self.inbox = None;
         cx.dismiss_system_notification(INBOX).detach();
     }
