@@ -1,6 +1,6 @@
 # Invid 1.1.0 — development and release checklist
 
-Moves Invid Desktop (Tauri + Preact → native Rust/GPUI, `native/`) and Invid Voice Server (Node.js → native Rust, `/srv/invid-voice-server/native/`) to 1.1.0. Status as of 15 December 2026: 50 of 69 work items implemented (72%), including 29 tested on Linux. Counts exclude standing rules and give each item equal weight. Both repositories' `develop` branches hold all finished work; nothing is on `master`.
+Moves Invid Desktop (Tauri + Preact → native Rust/GPUI, `native/`) and Invid Voice Server (Node.js → native Rust, `/srv/invid-voice-server/native/`) to 1.1.0. Status as of 15 December 2026: 55 of 73 work items implemented (75%), including 30 tested on Linux. Counts exclude standing rules and give each item equal weight. Both repositories' `develop` branches hold all finished work; nothing is on `master`.
 
 Evidence for each item lives in `docs/native/README.md` (desktop, including the feature parity matrix) and `docs/native-migration.md` in the server repository.
 
@@ -90,7 +90,8 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 - [~] Inbox replies, group participants, unblock and multiline composition.
 - [~] New message recipient picker, including username search and group composition.
 - [~] Inbox mention suggestions and emoji picker in new and existing conversations.
-- [ ] Messaging extras: spelling, photos and GIFs (upload, fetch, gallery), drag and drop, downloads.
+- [~] Offline Australian English spelling in channel and inbox drafts. Check corrections on desktop.
+- [~] Inbox photos and GIFs in existing conversations, drag and drop, gallery and downloads. Check with signed-in accounts.
 - [x] Closed or inaccessible conversation ends polling and shows a dedicated error (fixture tested).
 - [x] Verified channel unread and mention counts, including a background thread and read clearance.
 - [~] Private system notifications, unread badges and window attention. Check on both desktops.

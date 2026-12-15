@@ -183,3 +183,9 @@ The protected text fixture checks own messages, an ordinary unread message, a ve
 ### Desktop activation and alerts
 
 Xvfb covered a second launch activating the existing instance and changing the startup preference. Check XDG login and Windows startup on real desktops. Native alerts use generic text with no sender or message preview, an optional system bell and window attention. Tests cover per-channel deduplication and the persistent mute toggle. Check notification delivery, sound and focus on both platforms.
+
+### Inbox media and spelling
+
+The authenticated photo gallery and existing conversation composer support JPEG, PNG, WebP and GIF. Select or drop up to four images of 10 MiB each. Saving refuses overwrite. Thirty targeted inbox tests passed. Check signed-in uploads, animation, file dialogs and downloads on both desktops.
+
+Spelling uses the legacy Australian dictionary offline with Spellbook. Right-click for suggestions. Only explicitly added words and the enabled preference persist locally. Legacy personal words are not imported yet. Four spelling tests passed. Verify underline placement and corrections on a display.

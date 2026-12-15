@@ -1202,7 +1202,7 @@ impl ServerList {
     fn input_box(&self, text: String, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let handle = cx.entity();
         let focus = self.focus.clone();
-        div()
+        let input = div()
             .id("inbox-message-input")
             .relative()
             .max_h(gpui::px(120.))
@@ -1210,7 +1210,10 @@ impl ServerList {
             .border_2()
             .border_color(rgb(0x9bbafa))
             .p_2()
-            .child(format!("{text}│"))
+            .child(match self.inbox.editor() {
+                Some(draft) => self.spelling.field(draft, true, cx).into_any_element(),
+                None => div().child(format!("{text}│")).into_any_element(),
+            })
             .child(
                 gpui::canvas(
                     |_, _, _| (),
@@ -1220,7 +1223,14 @@ impl ServerList {
                 )
                 .absolute()
                 .inset_0(),
-            )
+            );
+        div()
+            .flex()
+            .flex_col()
+            .child(input)
+            .when_some(self.inbox.editor(), |p, d| {
+                p.child(self.spelling.controls(d, true, cx))
+            })
     }
 
     /// The inbox, in place of the server list.

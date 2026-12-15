@@ -7,6 +7,7 @@ mod members;
 mod prompt;
 mod ptt;
 mod settings;
+mod spelling;
 mod stage;
 mod text;
 use gpui::{App, Context, Window, WindowOptions, div, prelude::*, rgb, uniform_list};
@@ -21,6 +22,7 @@ use prompt::{Prompt, Step};
 use std::{env, io, path::Path, process::ExitCode};
 
 struct ServerList {
+    spelling: spelling::Spelling,
     alerts: alerts::Alerts,
     ptt: ptt::Binding,
     recording: bool,
@@ -1428,6 +1430,7 @@ fn main() -> ExitCode {
                         })
                     });
                     ServerList {
+                        spelling: spelling::Spelling::new(profile_for_view.folder().to_path_buf()),
                         alerts: alerts::Alerts::new(window, &profile_for_view),
                         ptt: Default::default(),
                         recording: false,

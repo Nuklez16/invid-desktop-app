@@ -4,6 +4,7 @@ use super::ServerList;
 use gpui::{Bounds, Context, EntityInputHandler, Pixels, Point, UTF16Selection, Window};
 use invid_core::{AddError, account::Challenge};
 use std::ops::Range;
+use std::rc::Rc;
 use zeroize::Zeroizing;
 
 pub enum Step {
@@ -36,6 +37,8 @@ pub struct Prompt {
     pub error: Option<&'static str>,
     selected: Range<usize>,
     marked: Option<Range<usize>>,
+    /// Identifies the displayed draft across paints and changes after an edit.
+    pub(super) revision: Rc<()>,
 }
 fn byte(text: &str, offset: usize) -> Option<usize> {
     let mut n = 0;
@@ -56,6 +59,7 @@ impl Prompt {
             error: None,
             selected: 0..0,
             marked: None,
+            revision: Rc::new(()),
         }
     }
     pub fn label(&self) -> String {
@@ -142,6 +146,9 @@ impl Prompt {
         value.push_str(&self.value[..start]);
         value.push_str(text);
         value.push_str(&self.value[end..]);
+        if self.value.as_str() != value.as_str() {
+            self.revision = Rc::new(());
+        }
         self.value = value;
         let finish = r.start + text.encode_utf16().count();
         self.marked = mark.then_some(r.start..finish);
@@ -171,6 +178,27 @@ impl Prompt {
     pub fn composing(&self) -> bool {
         self.marked.is_some()
     }
+    pub(super) fn allows_spelling(&self) -> bool {
+        matches!(self.step, Step::Message | Step::Inbox)
+    }
+    pub(super) fn spelling_caret(&self) -> Option<usize> {
+        if self.selected.is_empty() {
+            byte(&self.value, self.selected.end)
+        } else {
+            None
+        }
+    }
+    pub(super) fn replace_spelling(&mut self, range: Range<usize>, replacement: &str) {
+        let Some(prefix) = self.value.get(..range.start) else {
+            return;
+        };
+        let Some(word) = self.value.get(range) else {
+            return;
+        };
+        let start = prefix.encode_utf16().count();
+        let end = start + word.encode_utf16().count();
+        self.edit(Some(start..end), replacement, false, None);
+    }
     pub fn select_all(&mut self) {
         self.selected = 0..self.len();
     }
@@ -189,7 +217,7 @@ impl Prompt {
 impl ServerList {
     /// The prompt when one is open, else the inbox's box while it is open,
     /// else the open text channel's message box.
-    fn editor(&self) -> Option<&Prompt> {
+    pub(super) fn editor(&self) -> Option<&Prompt> {
         if self.prompt.is_none() && self.inbox.open {
             return self.inbox.editor();
         }
@@ -198,7 +226,7 @@ impl ServerList {
             .or(self.people.editor())
             .or(self.text.as_ref().map(|t| &t.draft))
     }
-    fn editor_mut(&mut self) -> Option<&mut Prompt> {
+    pub(super) fn editor_mut(&mut self) -> Option<&mut Prompt> {
         match &mut self.prompt {
             Some(p) => Some(p),
             None if self.inbox.open => self.inbox.editor_mut(),

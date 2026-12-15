@@ -942,7 +942,7 @@ impl ServerList {
                         .border_2()
                         .border_color(rgb(0x9bbafa))
                         .p_2()
-                        .child(format!("{}│", panel.draft.display()))
+                        .child(self.spelling.field(&panel.draft, !searching && !naming, cx))
                         .child(
                             gpui::canvas(
                                 |_, _, _| (),
@@ -957,6 +957,10 @@ impl ServerList {
                             .absolute()
                             .inset_0(),
                         ),
+                )
+                .child(
+                    self.spelling
+                        .controls(&panel.draft, !searching && !naming, cx),
                 )
                 .child(
                     div()
