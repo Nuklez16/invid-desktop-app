@@ -316,16 +316,24 @@ The Linux and Windows workflows now package GPUI and sign tested master artifact
 
 On 15 December the local Linux protected suites passed session, voice, encrypted text, moderation and screen sharing against the Rust server. All 13 protected core tests passed with an isolated keyring. The returning-device test used the published 1.0.0 server archive and the Debian 12 sysroot build of 1.1.0. The 1.0.0 client decrypted the original message and picture.
 
-[Server CI](https://github.com/Nuklez16/invid-voice-server/actions/runs/49496958247) passed the native and Node tests and the Ubuntu 22.04 private-root package rehearsal. [Windows server checks](https://github.com/Nuklez16/invid-voice-server/actions/runs/49496282249) covered the native workspace and the earlier bridge packages. The native 1.1.0 service and tray installers still need installed-copy tests.
+[Server CI](https://github.com/Nuklez16/invid-voice-server/actions/runs/49496958247) passed the native and Node tests and the Ubuntu 22.04 private-root package rehearsal. [Windows server checks](https://github.com/Nuklez16/invid-voice-server/actions/runs/49496282249) covered the native workspace and the earlier bridge packages. The subsequent [1.1.0 guest matrix](https://github.com/Nuklez16/invid-voice-server/actions/runs/49522659541) passed Windows Service and Tray and Debian 12 and 13 systemd installations and rollback.
 
 ### MSVC and GPUI on Windows Server 2025
 
 [Hosted run 49500854593](https://github.com/Nuklez16/invid-desktop-app/actions/runs/49500854593) passed all five test jobs on 15 December 2026. Both signing and publication were disabled. The Windows Server 2025 job built the native GPUI shell with MSVC, ran direct discovery checks and started it with a synthetic DPAPI handoff. Windows UI Automation expanded, collapsed and reopened Account, then invoked Quit Invid. The process exited with code zero. After removing the handoff the probe repeated the checks using the imported native profile. Both launches verified a responsive window, unchanged protected bytes and absence of WebView2 and WebKitGTK modules.
 
-This uncovered two test issues and an app issue. A window close can minimize to tray, Windows PowerShell could lose the exit code, and the expandable Account control needed handlers for accessibility actions. The test retains the process handle and checks explicit Quit on each launch. The installed bridge jobs passed on Windows Server 2022 and 2025. Native NSIS installation, Windows 11, interactive input methods and physical capture and call tests remain outstanding.
+This uncovered two test issues and an app issue. A window close can minimize to tray, Windows PowerShell could lose the exit code, and the expandable Account control needed handlers for accessibility actions. The test retains the process handle and checks explicit Quit on each launch. The installed bridge jobs passed on Windows Server 2022 and 2025. Native NSIS installation subsequently passed in [the optimized Windows build](https://github.com/Nuklez16/invid-desktop-app/actions/runs/49524538284). Windows 11, interactive input methods and physical capture and call tests remain outstanding.
 
 ### 1.1.0 installed updater and recovery
 
 An isolated AppImage rehearsal used disposable signing keys and loopback TLS. The installed 1.1.0 build rejected a truncated download, an unexpected key and changed bytes. A signed test 1.1.1 build installed and reopened the same sealed profile. An unstartable signed payload restored the earlier executable byte for byte and Continue reopened the unchanged profile. The rehearsal exposed an incorrect inner executable name, fixed in `74917d6`. Windows GNU cross-compilation passed. Production-key and installed cross-platform checks remain separate.
 
 The returning-device test also passed with the Linux archive from [hosted server package run 49519730300](https://github.com/Nuklez16/invid-voice-server/actions/runs/49519730300). Its SHA-256 was `0541ef8e092cef3e52340558ca2144d4ba95828b30663e17c45723c5cc1e403b`.
+
+### Unsigned package tests on 15 December 2026
+
+The [Windows release build](https://github.com/Nuklez16/invid-desktop-app/actions/runs/49524538284) installed over the published 1.0.0 bridge. The installer strips the registry path's surrounding quotes before NSIS validates the drive. The test checked the original directory, exact payload, protected profile, GPUI launch, reinstall and retained bridge executable.
+
+The [Linux build](https://github.com/Nuklez16/invid-desktop-app/actions/runs/49524537093) passed extraction, rollback and Fedora checks. A quoting error in the Ubuntu version check stopped that job after installing the bridge. The [repeat installation checks](https://github.com/Nuklez16/invid-desktop-app/actions/runs/49528324729) passed with the same unsigned payloads on Ubuntu 24.04 and Fedora 43. Debian 13 also ran the optimized DEB payload and AppImage and retained the sealed profile. Ubuntu 22.04 remains the build host. Its earlier Xvfb run displayed a blank window, so runtime compatibility on that distribution remains open.
+
+These results cover development builds. Master signing requires new builds and a separate installed upgrade matrix.

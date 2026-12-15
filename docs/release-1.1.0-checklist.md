@@ -1,6 +1,6 @@
 # Invid 1.1.0 — development and release checklist
 
-Moves Invid Desktop (Tauri + Preact → native Rust/GPUI, `native/`) and Invid Voice Server (Node.js → native Rust, `/srv/invid-voice-server/native/`) to 1.1.0. Status as of 15 December 2026: 78 of 86 work items implemented (91%), including 33 verified on Linux or Windows. Counts exclude standing rules and give each item equal weight. Both repositories' `develop` branches hold all finished work; nothing is on `master`.
+Moves Invid Desktop (Tauri + Preact → native Rust/GPUI, `native/`) and Invid Voice Server (Node.js → native Rust, `/srv/invid-voice-server/native/`) to 1.1.0. Status as of 15 December 2026: 79 of 86 work items implemented (92%), including 37 verified on Linux or Windows. Counts exclude standing rules and give each item equal weight. Both repositories' `develop` branches hold all finished work; nothing is on `master`.
 
 Evidence for each item lives in `docs/native/README.md` (desktop, including the feature parity matrix) and `docs/native-migration.md` in the server repository.
 
@@ -38,7 +38,7 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 - [x] Limits event; devices unused for 90 days expire; five devices at once, a sixth told why.
 - [x] Malformed and hostile input test (operations, frames, HTTP, connection flood).
 - [x] Linux package without Node, built against a Debian 12 sysroot; installer rehearsal (install, reinstall, roll back, uninstall, upgrade 1.0.0 data).
-- [~] Windows package without Node (service and tray modes, switching, signed updates, upgrade from 1.0.0, rollback). Native tests passed on Server 2025. Hosted Service and Tray upgrades exercised the 1.0.0 bridge. Native installation still needs validation. Run the checklist in the server's `docs/native-migration.md`, "The Windows package", on Windows Server 2022, 2025 and Windows 11.
+- [~] Windows package without Node. [Native upgrades](https://github.com/Nuklez16/invid-voice-server/actions/runs/49522659541) passed Service on Server 2022 and 2025, Tray on 2025, switching, Setup.exe and recovery. [Signed bridge checks](https://github.com/Nuklez16/invid-voice-server/actions/runs/49521236013) passed. Final signed native updates and separate Windows 11 checks remain.
 - [x] Real systemd service installation and rollback passed in booted Debian [12](https://github.com/Nuklez16/invid-voice-server/actions/runs/49520879845/job/152460302827) and [13](https://github.com/Nuklez16/invid-voice-server/actions/runs/49520879845/job/152460302956) systemd-nspawn guests. Dedicated host validation remains separate. Repeat with the final signed envelope.
 - [ ] Let's Encrypt against a real domain.
 
@@ -123,12 +123,12 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 ## Packaging, migration and release
 
 - [x] Set version 1.1.0 in both repositories (including `native/control/Cargo.toml`).
-- [~] Native Debian, RPM and AppImage development packages. Extraction, guard fixtures and disposable signatures passed. Test target distributions and installed copies.
-- [~] Windows NSIS installer compiled with the cross-built GPUI executable. Disposable signature tests passed. Real Windows installation and recovery pending.
+- [x] Native Debian, RPM and AppImage development packages. [Package checks](https://github.com/Nuklez16/invid-desktop-app/actions/runs/49524537093) passed extraction, Debian rollback and Fedora installation. [Ubuntu 24.04 and Fedora 43](https://github.com/Nuklez16/invid-desktop-app/actions/runs/49528324729) passed installed checks on the same artifacts. Ubuntu 22.04 Xvfb displayed a blank window and remains unverified for runtime use.
+- [x] [Windows NSIS installer and ZIP](https://github.com/Nuklez16/invid-desktop-app/actions/runs/49524538284) built with MSVC. Installed the optimized GPUI executable over 1.0.0, imported the DPAPI profile, checked recovery bytes and reinstalled. The [debug rehearsal](https://github.com/Nuklez16/invid-desktop-app/actions/runs/49524537670) also passed.
 - [ ] Build and sign the desktop Linux and Windows release installers with the existing keys. Native packaging, signing jobs and the GPUI stable updater are implemented. Production signing awaits owner merges and master CI. Verify native payloads and the installed update path before publication.
-- [~] Server development packages built for Linux with the Debian 12 sysroot and Windows zip and Setup.exe. Verify final packages after version approval.
-- [ ] Upgrade tests from 1.0.0 on each platform, with preferences and data intact. The Linux server package preserved the certificate, server ID, both device bundles and access to encrypted text and an image. The installed AppImage also passed a disposable-key 1.1.0 to test 1.1.1 upgrade and rollback. Production-key installed desktop and Windows checks remain.
-- [ ] CI green. [Server CI](https://github.com/Nuklez16/invid-voice-server/actions/runs/49496958247) passed on 15 December, including the Linux installer rehearsal. Full desktop CI still requires verification. Local Linux checks passed for native desktop and server, plus 34 desktop and setup browser cases and 59 voice cases across runs.
+- [x] [Server packages](https://github.com/Nuklez16/invid-voice-server/actions/runs/49519730300) built for Linux with the Debian 12 sysroot, Windows ZIP and Setup.exe. The five-guest installation and rollback matrix passed on this development build.
+- [ ] Upgrade tests from 1.0.0 on each platform, with preferences and data intact. The Linux server package preserved the certificate, server ID, both device bundles and access to encrypted text and an image. The installed AppImage also passed a disposable-key 1.1.0 to test 1.1.1 upgrade and rollback. Production-key upgrades from the installed bridge remain mandatory.
+- [x] Development CI green on [desktop 14a0fad](https://github.com/Nuklez16/invid-desktop-app/actions/runs/49524529091) and [server 8207285](https://github.com/Nuklez16/invid-voice-server/actions/runs/49523400706). All five protected desktop integration suites passed locally. Both PR heads and the merged master commits must independently pass CI before release.
 - [ ] Upload to R2, sign and publish `stable-v1.json` at 1.1.0 (not `latest.json`).
 - [ ] Owner review and merge of [desktop PR 70](https://github.com/Nuklez16/invid-desktop-app/pull/70) and [server PR 26](https://github.com/Nuklez16/invid-voice-server/pull/26). Both PRs are open.
 
