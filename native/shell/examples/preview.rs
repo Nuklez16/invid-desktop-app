@@ -8,12 +8,14 @@
 
 #[path = "preview/gallery.rs"]
 mod gallery;
+#[path = "preview/messages.rs"]
+mod messages;
 #[path = "preview/overlays.rs"]
 mod overlays;
-#[path = "preview/thread.rs"]
-mod thread;
+#[path = "preview/screens.rs"]
+mod screens;
 
-use gpui::{AnyView, App, AppContext, Bounds, WindowBounds, point, px, size};
+use gpui::{AnyView, App, AppContext, Bounds, Entity, WindowBounds, point, px, size};
 use invid_shell::{
     assets::Assets,
     root::{Root, window_options},
@@ -21,32 +23,149 @@ use invid_shell::{
     theme, ui,
 };
 
-type Build = fn(&mut gpui::Window, &mut App) -> AnyView;
+/// What a state shows, and what it does once the frame exists.
+pub type After = Box<dyn FnOnce(&mut gpui::Window, &mut App)>;
+
+pub struct Built {
+    pub view: AnyView,
+    /// The title bar's notifications panel.
+    pub notifications: Option<AnyView>,
+    /// Run after the first frame (menus open at a place on screen).
+    pub after: Option<After>,
+    /// Shown alone, without the app frame (the tray menu's own window).
+    pub bare: bool,
+}
+
+impl Built {
+    pub fn view(view: AnyView) -> Self {
+        Self {
+            view,
+            notifications: None,
+            after: None,
+            bare: false,
+        }
+    }
+}
+
+type Build = fn(&Entity<AppState>, &mut gpui::Window, &mut App) -> Built;
 
 /// Every state: its name, what it shows, and how to build it.
 const STATES: &[(&str, &str, Build)] = &[
+    ("login", "01-login.png", screens::login),
+    ("login-error", "extra-login-error.png", screens::login_error),
     (
-        "thread",
-        "Title bar and the conversation of 02-thread.png",
-        thread::build,
+        "login-two-factor",
+        "extra-login-two-factor.png",
+        screens::login_two_factor,
     ),
-    ("gallery", "Every component in its states", gallery::build),
+    ("thread", "02-thread.png", screens::thread),
+    ("friends", "03-friends.png", screens::friends),
+    ("compose", "04-compose.png", screens::compose),
     (
-        "dialog",
-        "A confirm dialog over the gallery",
-        overlays::dialog,
+        "notifications",
+        "05-notifications.png",
+        screens::notifications,
     ),
     (
-        "menu",
-        "A right-click menu over the gallery",
-        overlays::menu,
+        "conversation-menu",
+        "10-menu-conversation.png",
+        screens::conversation_menu,
+    ),
+    ("message-menu", "11-menu-message.png", screens::message_menu),
+    ("account-menu", "17-account-menu.png", screens::account_menu),
+    (
+        "settings-messages",
+        "19-settings-messages.png",
+        screens::settings_messages,
+    ),
+    ("empty-inbox", "extra-empty-inbox.png", screens::empty_inbox),
+    (
+        "inbox",
+        "extra-940x600-inbox.png (at 940x600)",
+        screens::inbox,
+    ),
+    ("confirm", "extra-confirm-dialog.png", screens::confirm),
+    (
+        "emoji-picker",
+        "extra-emoji-picker.png",
+        screens::emoji_picker,
+    ),
+    ("toast", "extra-toast.png", screens::toast),
+    (
+        "tray-menu",
+        "16-tray-menu.png (at 248x250)",
+        screens::tray_menu,
+    ),
+    ("update-error", "07-update-error.png", screens::update_error),
+    (
+        "update-download",
+        "08-update-download.png",
+        screens::update_download,
     ),
     (
-        "toast",
+        "update-install",
+        "09-update-install.png",
+        screens::update_install,
+    ),
+    (
+        "boot-checking",
+        "extra-boot-checking.png",
+        screens::boot_checking,
+    ),
+    ("gallery", "Every component in its states", |_, w, cx| {
+        Built::view(gallery::build(w, cx))
+    }),
+    ("dialog", "A confirm dialog over the gallery", |_, w, cx| {
+        Built::view(overlays::dialog(w, cx))
+    }),
+    ("menu", "A right-click menu over the gallery", |_, w, cx| {
+        Built::view(overlays::menu(w, cx))
+    }),
+    (
+        "component-toast",
         "A toast with a button over the gallery",
-        overlays::toast,
+        |_, w, cx| Built::view(overlays::toast(w, cx)),
     ),
-    ("lightbox", "The photo viewer's frame", overlays::lightbox),
+    ("lightbox", "The photo viewer's frame", |_, w, cx| {
+        Built::view(overlays::lightbox(w, cx))
+    }),
+    (
+        "reply",
+        "Replying with \"hello\" (12-menu-text before the right-click)",
+        screens::reply,
+    ),
+    ("attach", "13-attach.png", screens::attach),
+    ("drop", "14-drop.png", screens::drop),
+    (
+        "photo-thread",
+        "The group with lockjaw's photo (15-menu-photo, extra-photo-lightbox before the click)",
+        screens::photo_thread,
+    ),
+    (
+        "upgrade-paused",
+        "extra-boot-upgrade-paused.png",
+        screens::upgrade_paused,
+    ),
+    (
+        "polish-dm",
+        "polish-dm-grouped.png (at 1280x800)",
+        screens::polish_dm,
+    ),
+    (
+        "polish-dm-reply",
+        "polish-dm-composer-reply.png (at 1280x800)",
+        screens::polish_dm_reply,
+    ),
+    (
+        "polish-dm-photo-emoji",
+        "polish-dm-composer-photo-emoji.png (at 1280x800)",
+        screens::polish_dm_photo_emoji,
+    ),
+    (
+        "photo-colours",
+        "Solid PNG, JPEG and half-transparent PNG photos, for colour checks",
+        screens::photo_colours,
+    ),
 ];
 
 fn main() {
@@ -55,7 +174,7 @@ fn main() {
     let Some(&(_, _, build)) = STATES.iter().find(|(n, ..)| *n == name) else {
         eprintln!("usage: preview <state> [WIDTHxHEIGHT]\n\nstates:");
         for (name, about, _) in STATES {
-            eprintln!("  {name:10} {about}");
+            eprintln!("  {name:18} {about}");
         }
         std::process::exit(2);
     };
@@ -71,6 +190,13 @@ fn main() {
         .with_assets(Assets)
         .run(move |cx: &mut App| {
             ui::init(cx);
+            // INVID_PREVIEW_SCALE=150 shows the state at the 150% interface size.
+            if let Some(scale) = std::env::var("INVID_PREVIEW_SCALE")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+            {
+                invid_shell::state::UiScale::set(scale / 100., cx);
+            }
             // Captures must not depend on where a caret blink or a spinner was.
             cx.set_reduce_motion(true);
             let bounds = Bounds::new(point(px(0.), px(0.)), size(px(width), px(height)));
@@ -79,8 +205,19 @@ fn main() {
             let opening = cx.open_window(options, move |window, cx| {
                 window.set_window_title(&format!("Invid preview: {name}"));
                 let state = cx.new(|_| fixture_state());
-                let content = build(window, cx);
-                cx.new(|cx| Root::new(state, content, None, cx))
+                let built = build(&state, window, cx);
+                if built.bare {
+                    return cx.new(|_| Bare(built.view));
+                }
+                let root = cx.new(|cx| Root::new(state, built.view, None, cx));
+                if let Some(panel) = built.notifications {
+                    let bar = root.read(cx).titlebar().clone();
+                    bar.update(cx, |b, cx| b.set_notifications(panel, cx));
+                }
+                if let Some(after) = built.after {
+                    window.on_next_frame(move |window, cx| after(window, cx));
+                }
+                cx.new(|_| Bare(root.into()))
             });
             cx.spawn(async move |cx| {
                 if let Err(error) = opening.await {
@@ -91,6 +228,20 @@ fn main() {
             .detach();
             cx.activate(true);
         });
+}
+
+/// The window's root: the frame, or a state shown alone.
+struct Bare(AnyView);
+
+impl gpui::Render for Bare {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        _: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        use gpui::{ParentElement as _, Styled as _};
+        gpui::div().size_full().child(self.0.clone())
+    }
 }
 
 /// What the title bar shows in 02-thread.png: signed in, three unread

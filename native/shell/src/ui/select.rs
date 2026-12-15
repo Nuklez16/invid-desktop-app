@@ -2,6 +2,7 @@
 //! field with a chevron; it opens a list in which the chosen option wears
 //! the accent. Enter, Space or the arrows open it; the arrows move through it.
 use crate::theme;
+use crate::theme::sp;
 use crate::ui::{
     focus,
     icon::Icon,
@@ -9,7 +10,7 @@ use crate::ui::{
 };
 use gpui::{
     App, ElementId, IntoElement, KeyDownEvent, RenderOnce, SharedString, Window, div, prelude::*,
-    px, relative,
+    relative,
 };
 use std::rc::Rc;
 
@@ -93,9 +94,9 @@ impl RenderOnce for Select {
             .items_center()
             .w_full()
             .min_h(theme::CONTROL)
-            .py(px(4.))
-            .pl(px(12.))
-            .pr(px(34.))
+            .py(sp(4.))
+            .pl(sp(12.))
+            .pr(sp(34.))
             .border_1()
             .border_color(if focused || open {
                 theme::ACCENT
@@ -114,14 +115,14 @@ impl RenderOnce for Select {
             .child(
                 div()
                     .absolute()
-                    .right(px(12.))
+                    .right(sp(12.))
                     .top_0()
                     .bottom_0()
                     .flex()
                     .items_center()
                     .child(
                         Icon::new("select_chevron")
-                            .size(px(12.))
+                            .size(sp(12.))
                             .color(theme::TEXT_3),
                     ),
             )
@@ -199,11 +200,11 @@ impl RenderOnce for Select {
                 field,
                 move |_, cx| dismiss.update(cx, |s, _| s.open = false),
             )
-            .gap(px(4.))
+            .gap(sp(4.))
             .block()
             .content(
                 popover_surface()
-                    .min_w(px(160.))
+                    .min_w(sp(160.))
                     .child(menu_list().children(rows)),
             ),
         )

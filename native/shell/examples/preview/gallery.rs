@@ -55,7 +55,7 @@ impl Gallery {
                     .label("Large")
             }),
             field(cx, |f| {
-                f.multiline(px(120.))
+                f.multiline(invid_shell::theme::sp(120.))
                     .placeholder("Multi-line: Shift+Enter for a new line")
                     .label("Notes")
             }),

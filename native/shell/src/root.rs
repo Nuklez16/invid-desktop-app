@@ -11,7 +11,7 @@ use gpui::{
     AnyView, App, Bounds, Context, CursorStyle, Decorations, Entity, FontWeight, HitboxBehavior,
     IntoElement, KeyDownEvent, MouseButton, Pixels, Point, Render, ResizeEdge, Size,
     TitlebarOptions, Window, WindowBounds, WindowDecorations, WindowOptions, canvas, div, point,
-    prelude::*, px, relative, size,
+    prelude::*, relative, size,
 };
 
 pub struct Root {
@@ -19,6 +19,7 @@ pub struct Root {
     titlebar: Entity<TitleBar>,
     messages: AnyView,
     voice: Option<AnyView>,
+    focus_messages: Option<ui::Handler>,
     _tracker: Option<Entity<Tracker>>,
 }
 
@@ -32,7 +33,10 @@ pub fn window_options(bounds: WindowBounds, app_id: Option<String>) -> WindowOpt
             appears_transparent: true,
             traffic_light_position: None,
         }),
-        window_min_size: Some(size(px(theme::WINDOW_MIN.0), px(theme::WINDOW_MIN.1))),
+        window_min_size: Some(size(
+            gpui::px(theme::WINDOW_MIN.0),
+            gpui::px(theme::WINDOW_MIN.1),
+        )),
         window_decorations: Some(WindowDecorations::Client),
         app_id,
         ..Default::default()
@@ -55,6 +59,7 @@ impl Root {
             titlebar,
             messages,
             voice: None,
+            focus_messages: None,
             _tracker: tracker,
         }
     }
@@ -67,6 +72,10 @@ impl Root {
     pub fn set_messages(&mut self, view: AnyView, cx: &mut Context<Self>) {
         self.messages = view;
         cx.notify();
+    }
+
+    pub fn voice_view(&self) -> Option<AnyView> {
+        self.voice.clone()
     }
 
     pub fn messages(&self) -> &AnyView {
@@ -89,9 +98,52 @@ impl Root {
         }
     }
 
+    /// Called after Ctrl+1 shows messages mode, to put the keyboard there.
+    pub fn on_messages_shortcut(&mut self, run: impl Fn(&mut Window, &mut App) + 'static) {
+        self.focus_messages = Some(std::rc::Rc::new(run));
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
         if key.key == "escape" && !key.modifiers.modified() && ui::layers::escape(window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        // Ctrl+1 and Ctrl+2 switch modes, as in 1.0.0 (Ctrl+2 only where
+        // this build can do voice). Unlike 1.0.0, Ctrl+2 also works signed
+        // out: the native voice panel never needed an Invid.au account.
+        let m = key.modifiers;
+        if (m.control || m.platform) && !m.alt && !m.shift && !event.is_held {
+            let state = self.state.read(cx);
+            let mode = match key.key.as_str() {
+                "1" => Mode::Messages,
+                "2" if state.voice.is_some() => Mode::Voice,
+                _ => return,
+            };
+            cx.stop_propagation();
+            self.state.update(cx, |s, cx| s.set_mode(mode, cx));
+            if mode == Mode::Messages
+                && let Some(run) = self.focus_messages.clone()
+            {
+                window.defer(cx, move |window, cx| run(window, cx));
+            }
+            return;
+        }
+        // Tab and Shift+Tab move among controls, as a browser did for 1.0.0.
+        // Dialogs keep the keyboard inside themselves before this; the
+        // legacy voice panel has its own traversal.
+        if key.key == "tab"
+            && !m.control
+            && !m.alt
+            && !m.platform
+            && self.state.read(cx).mode == Mode::Messages
+        {
+            if m.shift {
+                window.focus_prev(cx);
+            } else {
+                window.focus_next(cx);
+            }
+            window.prevent_default();
             cx.stop_propagation();
         }
     }
@@ -144,14 +196,20 @@ fn resize_band(window: &Window) -> Option<impl IntoElement + use<>> {
                 let band = theme::RESIZE_EDGE;
                 let size = bounds.size;
                 [
-                    Bounds::new(point(px(0.), px(0.)), gpui::size(size.width, band)),
                     Bounds::new(
-                        point(px(0.), size.height - band),
+                        point(gpui::px(0.), gpui::px(0.)),
                         gpui::size(size.width, band),
                     ),
-                    Bounds::new(point(px(0.), px(0.)), gpui::size(band, size.height)),
                     Bounds::new(
-                        point(size.width - band, px(0.)),
+                        point(gpui::px(0.), size.height - band),
+                        gpui::size(size.width, band),
+                    ),
+                    Bounds::new(
+                        point(gpui::px(0.), gpui::px(0.)),
+                        gpui::size(band, size.height),
+                    ),
+                    Bounds::new(
+                        point(size.width - band, gpui::px(0.)),
                         gpui::size(band, size.height),
                     ),
                 ]
@@ -186,6 +244,7 @@ fn resize_band(window: &Window) -> Option<impl IntoElement + use<>> {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(gpui::px(theme::REM * crate::state::UiScale::get(cx)));
         ui::layers::sweep(window, cx);
         let content = self.content(cx);
         let menu = ui::context_menu::render_host(window, cx);
@@ -203,6 +262,10 @@ impl Render for Root {
             .text_size(theme::TEXT_BODY)
             .line_height(relative(theme::LINE_HEIGHT))
             .on_key_down(cx.listener(Self::key_down))
+            // Presence counts keyboard and mouse use anywhere in the window.
+            .capture_key_down(|_, _, cx| crate::screens::messages::model::input(cx))
+            .capture_any_mouse_down(|_, _, cx| crate::screens::messages::model::input(cx))
+            .on_mouse_move(|_, _, cx| crate::screens::messages::model::input(cx))
             .child(self.titlebar.clone())
             .child(div().flex().flex_1().min_h_0().child(content))
             .child(toasts)
@@ -217,9 +280,9 @@ mod tests {
 
     #[test]
     fn corners_win_over_edges_and_the_middle_is_not_an_edge() {
-        let window = size(px(1280.), px(800.));
-        let band = px(6.);
-        let at = |x: f32, y: f32| resize_edge(point(px(x), px(y)), band, window);
+        let window = size(gpui::px(1280.), gpui::px(800.));
+        let band = gpui::px(6.);
+        let at = |x: f32, y: f32| resize_edge(point(gpui::px(x), gpui::px(y)), band, window);
         assert_eq!(at(2., 2.), Some(ResizeEdge::TopLeft));
         assert_eq!(at(1278., 798.), Some(ResizeEdge::BottomRight));
         assert_eq!(at(640., 1.), Some(ResizeEdge::Top));

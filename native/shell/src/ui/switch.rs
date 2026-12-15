@@ -1,8 +1,9 @@
 //! `Switch` from ui.tsx (`.switch`): a labelled on/off track with an optional
 //! hint under the label.
 use crate::theme;
+use crate::theme::sp;
 use crate::ui::focus;
-use gpui::{App, ElementId, IntoElement, RenderOnce, SharedString, Window, div, prelude::*, px};
+use gpui::{App, ElementId, IntoElement, RenderOnce, SharedString, Window, div, prelude::*};
 use std::rc::Rc;
 
 type Change = Rc<dyn Fn(bool, &mut Window, &mut App)>;
@@ -50,8 +51,8 @@ pub fn track(checked: bool) -> gpui::Div {
     div()
         .relative()
         .flex_none()
-        .w(px(36.))
-        .h(px(20.))
+        .w(sp(36.))
+        .h(sp(20.))
         .rounded(theme::RADIUS_PILL)
         .bg(if checked {
             theme::ACCENT
@@ -61,9 +62,9 @@ pub fn track(checked: bool) -> gpui::Div {
         .child(
             div()
                 .absolute()
-                .top(px(2.))
-                .left(if checked { px(18.) } else { px(2.) })
-                .size(px(16.))
+                .top(sp(2.))
+                .left(if checked { sp(18.) } else { sp(2.) })
+                .size(sp(16.))
                 .rounded(theme::RADIUS_PILL)
                 .bg(theme::WHITE),
         )
@@ -87,7 +88,7 @@ impl RenderOnce for Switch {
             })
             .flex()
             .items_center()
-            .gap(px(12.))
+            .gap(sp(12.))
             .when(!self.disabled, |d| d.cursor_pointer())
             .when(self.disabled, |d| d.opacity(0.5))
             .child(track(checked).when(ring, |t| t.child(focus::ring(theme::RADIUS_PILL))))
@@ -95,7 +96,9 @@ impl RenderOnce for Switch {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
+                    .flex_1()
+                    .min_w_0()
+                    .gap(sp(2.))
                     .child(self.label)
                     .when_some(self.hint, |d, hint| {
                         d.child(

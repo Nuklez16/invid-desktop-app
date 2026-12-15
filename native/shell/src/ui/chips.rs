@@ -1,10 +1,10 @@
 //! `.chips` and `.chip` (messages.css): the recipient box of New message,
 //! holding chosen people as chips beside a bare text field.
 use crate::theme;
+use crate::theme::sp;
 use crate::ui::icon::Icon;
 use gpui::{
-    App, Div, ElementId, FontWeight, IntoElement, RenderOnce, SharedString, Window, div,
-    prelude::*, px,
+    App, Div, ElementId, FontWeight, IntoElement, RenderOnce, SharedString, Window, div, prelude::*,
 };
 use std::rc::Rc;
 
@@ -15,10 +15,10 @@ pub fn chips_box(focused: bool) -> Div {
         .flex()
         .flex_wrap()
         .items_center()
-        .gap(px(6.))
+        .gap(sp(6.))
         .min_h(theme::CONTROL_LG)
-        .py(px(6.))
-        .px(px(10.))
+        .py(sp(6.))
+        .px(sp(10.))
         .border_1()
         .border_color(if focused {
             theme::ACCENT
@@ -60,10 +60,10 @@ impl RenderOnce for Chip {
             .id(self.id)
             .flex()
             .items_center()
-            .gap(px(4.))
+            .gap(sp(4.))
             .h(theme::CONTROL_SM)
-            .pl(px(10.))
-            .pr(px(4.))
+            .pl(sp(10.))
+            .pr(sp(4.))
             .rounded(theme::RADIUS_CONTROL)
             .bg(theme::MUTED_FILL)
             .text_size(theme::TEXT_CONTROL)
@@ -77,12 +77,12 @@ impl RenderOnce for Chip {
                         .aria_label(SharedString::from(format!("Remove {label}")))
                         .tab_index(0)
                         .flex()
-                        .p(px(2.))
+                        .p(sp(2.))
                         .cursor_pointer()
                         .group("chip-remove")
                         .child(
                             Icon::new("close")
-                                .size(px(16.))
+                                .size(sp(16.))
                                 .color(theme::TEXT_3)
                                 .hover_color("chip-remove", theme::TEXT),
                         )

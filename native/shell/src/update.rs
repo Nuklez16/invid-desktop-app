@@ -2,12 +2,13 @@
 mod install;
 
 use super::{NativeProfile, ServerList, integration, launch, startup};
-use crate::focus::KeyboardButton as _;
 use futures_util::StreamExt;
-use gpui::{
-    AnyWindowHandle, App, Context, FocusHandle, Render, Window, WindowOptions, div, prelude::*, rgb,
-};
+use gpui::{AnyWindowHandle, App, Context, FocusHandle, Render, Window, div, prelude::*};
 use install::{Installation, Restart};
+use invid_shell::{
+    screens::boot::{self, Indicator},
+    ui::Button,
+};
 use invid_update::desktop::{self, Release};
 use std::{
     cell::{Cell, RefCell},
@@ -175,46 +176,45 @@ impl Startup {
         found: Option<Release>,
         cx: &mut App,
     ) {
-        let open = cx.open_window(
-            WindowOptions {
-                app_id: Some(integration::APP_ID.into()),
+        let open = cx.open_window(card_window_options(cx), move |window, app| {
+            if let Some(previous) = previous {
+                app.defer(move |app| {
+                    let _ = previous.update(app, |_, window, _| window.remove_window());
+                });
+            }
+            window.set_window_title("Invid Desktop Update");
+            let focus = app.focus_handle();
+            window.focus(&focus, app);
+            let recovering = gate.recovering;
+            let can_close = Rc::new(Cell::new(recovering));
+            let can_close_window = can_close.clone();
+            window.on_window_should_close(app, move |_, _| can_close_window.get());
+            let state = app.new(|_| invid_shell::state::AppState {
+                may_close: Some(can_close.clone()),
                 ..Default::default()
-            },
-            move |window, app| {
-                if let Some(previous) = previous {
-                    app.defer(move |app| {
-                        let _ = previous.update(app, |_, window, _| window.remove_window());
-                    });
+            });
+            let view = app.new(|cx| {
+                let mut view = Self {
+                    profile: Some(profile),
+                    installation,
+                    gate,
+                    worker,
+                    window: window.window_handle(),
+                    focus,
+                    can_close,
+                    phase: if recovering {
+                        Phase::Failed(Failed::Restart)
+                    } else {
+                        Phase::Checking
+                    },
+                };
+                if !recovering {
+                    view.run(found, cx);
                 }
-                window.set_window_title("Invid Desktop Update");
-                let focus = app.focus_handle();
-                window.focus(&focus, app);
-                let recovering = gate.recovering;
-                let can_close = Rc::new(Cell::new(recovering));
-                let can_close_window = can_close.clone();
-                window.on_window_should_close(app, move |_, _| can_close_window.get());
-                app.new(|cx| {
-                    let mut view = Self {
-                        profile: Some(profile),
-                        installation,
-                        gate,
-                        worker,
-                        window: window.window_handle(),
-                        focus,
-                        can_close,
-                        phase: if recovering {
-                            Phase::Failed(Failed::Restart)
-                        } else {
-                            Phase::Checking
-                        },
-                    };
-                    if !recovering {
-                        view.run(found, cx);
-                    }
-                    view
-                })
-            },
-        );
+                view
+            });
+            app.new(|cx| invid_shell::root::Root::new(state, view.into(), None, cx))
+        });
         cx.spawn(async move |cx| {
             if open.await.is_err() {
                 cx.update(|cx| cx.quit());
@@ -310,24 +310,37 @@ impl Startup {
 impl Render for Startup {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (title, detail) = self.phase.message();
+        let failed = matches!(self.phase, Phase::Failed(_));
+        let indicator = match &self.phase {
+            Phase::Failed(_) => Indicator::Failed("wifi_off"),
+            Phase::Downloading(received, Some(total)) if *total > 0 => {
+                Indicator::Progress(*received as f32 / *total as f32)
+            }
+            _ => Indicator::Spinner,
+        };
+        let actions = if failed {
+            vec![
+                Button::new("retry-update", "Try again")
+                    .primary()
+                    .block()
+                    .icon("refresh")
+                    .on_click(cx.listener(|view, _, _, cx| view.run(None, cx)))
+                    .into_any_element(),
+                Button::new("skip-update", "Continue without updating")
+                    .block()
+                    .on_click(cx.listener(|view, _, _, cx| view.proceed(cx)))
+                    .into_any_element(),
+            ]
+        } else {
+            Vec::new()
+        };
         div()
             .id("update-startup")
-            .role(gpui::Role::Group)
-            .aria_label(title)
             .track_focus(&self.focus)
             .tab_group()
-            .size_full()
             .flex()
-            .flex_col()
-            .justify_center()
-            .gap_4()
-            .p_6()
-            .bg(rgb(0x0b0b0c))
-            .text_color(rgb(0xf4f4f5))
-            .child(div().text_xl().child(title))
-            .when(!detail.is_empty(), |d| {
-                d.child(div().text_color(rgb(0xc3c3cb)).child(detail))
-            })
+            .flex_1()
+            .size_full()
             .on_key_down(cx.listener(|v, e: &gpui::KeyDownEvent, window, cx| {
                 if !matches!(v.phase, Phase::Failed(_))
                     || e.is_held
@@ -343,37 +356,18 @@ impl Render for Startup {
                     _ => {}
                 }
             }))
-            .when(matches!(self.phase, Phase::Failed(_)), |panel| {
-                panel.child(
-                    div()
-                        .flex()
-                        .gap_3()
-                        .child(
-                            div()
-                                .id("retry-update")
-                                .rounded_md()
-                                .bg(rgb(0x334d82))
-                                .p_2()
-                                .cursor_pointer()
-                                .keyboard_button()
-                                .aria_label("Try again")
-                                .child("Try again")
-                                .on_click(cx.listener(|view, _, _, cx| view.run(None, cx))),
-                        )
-                        .child(
-                            div()
-                                .id("skip-update")
-                                .rounded_md()
-                                .p_2()
-                                .cursor_pointer()
-                                .keyboard_button()
-                                .aria_label("Continue without updating")
-                                .child("Continue without updating")
-                                .on_click(cx.listener(|view, _, _, cx| view.proceed(cx))),
-                        ),
-                )
-            })
+            .child(boot::card(title, detail, indicator, actions))
     }
+}
+
+/// The start-up windows: the app's frame at its default size, centred.
+pub(super) fn card_window_options(cx: &App) -> gpui::WindowOptions {
+    let (w, h) = invid_shell::theme::WINDOW_DEFAULT;
+    let bounds = gpui::Bounds::centered(None, gpui::size(gpui::px(w), gpui::px(h)), cx);
+    invid_shell::root::window_options(
+        gpui::WindowBounds::Windowed(bounds),
+        Some(integration::APP_ID.into()),
+    )
 }
 
 #[derive(Default)]

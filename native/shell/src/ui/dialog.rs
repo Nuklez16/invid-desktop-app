@@ -8,11 +8,12 @@
 //!
 //! Render it from the owner's view while it is open; `on_close` should stop
 //! rendering it.
+use crate::theme::sp;
 use crate::theme::{self, Z};
 use crate::ui::{focus, icon_button::IconButton, label::display_title, layers::Layer};
 use gpui::{
-    AnyElement, App, ElementId, FocusHandle, IntoElement, KeyDownEvent, MouseButton, Pixels,
-    RenderOnce, SharedString, Window, anchored, deferred, div, point, prelude::*, px, relative,
+    AnyElement, App, ElementId, FocusHandle, IntoElement, KeyDownEvent, MouseButton, Rems,
+    RenderOnce, SharedString, Window, anchored, deferred, div, point, prelude::*, relative,
 };
 use std::rc::Rc;
 
@@ -28,8 +29,9 @@ struct State {
 pub struct Dialog {
     id: ElementId,
     title: SharedString,
+    framed: Option<Rems>,
     on_close: Close,
-    width: Pixels,
+    width: Rems,
     body: Vec<AnyElement>,
     footer: Vec<AnyElement>,
     autofocus: Option<FocusHandle>,
@@ -46,6 +48,7 @@ impl Dialog {
             title: title.into(),
             on_close: Rc::new(on_close),
             width: theme::DIALOG_WIDTH,
+            framed: None,
             body: Vec::new(),
             footer: Vec::new(),
             autofocus: None,
@@ -53,8 +56,16 @@ impl Dialog {
     }
 
     /// The widest the dialog gets (520px by default); it shrinks to fit the window.
-    pub fn width(mut self, width: Pixels) -> Self {
+    pub fn width(mut self, width: Rems) -> Self {
         self.width = width;
+        self
+    }
+
+    /// The Settings layout (`.dialog:has(.vsettings)`): `height` tall at
+    /// most, rules under the head and over the buttons, and a body without
+    /// padding or scrolling that the content lays out itself.
+    pub fn framed(mut self, height: Rems) -> Self {
+        self.framed = Some(height);
         self
     }
 
@@ -139,6 +150,7 @@ impl RenderOnce for Dialog {
             });
         }
         let viewport = window.viewport_size();
+        let framed = self.framed.is_some();
         let on_close = self.on_close.clone();
         let (press, release) = (state.clone(), state.clone());
         let trap_region = region.clone();
@@ -146,11 +158,11 @@ impl RenderOnce for Dialog {
             .id(self.id.clone())
             .occlude()
             .w(viewport.width)
-            .h(viewport.height - theme::NAV_HEIGHT)
+            .h(viewport.height - theme::NAV_HEIGHT.to_pixels(window.rem_size()))
             .flex()
             .items_center()
             .justify_center()
-            .p(px(24.))
+            .p(sp(24.))
             .bg(theme::SCRIM)
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 press.update(cx, |s, _| s.pressed = true);
@@ -188,15 +200,25 @@ impl RenderOnce for Dialog {
                     .rounded(theme::RADIUS_PANEL)
                     .bg(theme::SURFACE)
                     .shadow(theme::shadow_dialog())
+                    .when_some(self.framed, |d, height| d.h(height))
                     .child(
                         div()
                             .flex()
                             .flex_none()
                             .items_start()
-                            .gap(px(12.))
-                            .pt(px(20.))
-                            .px(px(24.))
-                            .pb(px(16.))
+                            .gap(sp(12.))
+                            .pt(sp(20.))
+                            .px(sp(24.))
+                            .pb(sp(16.))
+                            .when(framed, |d| {
+                                d.items_center()
+                                    .pt(sp(16.))
+                                    .pr(sp(16.))
+                                    .pb(sp(12.))
+                                    .pl(sp(20.))
+                                    .border_b_1()
+                                    .border_color(theme::BORDER)
+                            })
                             .child(div().flex_1().min_w_0().child(display_title(self.title)))
                             .child({
                                 let on_close = self.on_close.clone();
@@ -212,10 +234,10 @@ impl RenderOnce for Dialog {
                             .flex_col()
                             .min_h_0()
                             .flex_shrink(1.)
-                            .pt(px(4.))
-                            .px(px(24.))
-                            .pb(px(20.))
-                            .overflow_y_scroll()
+                            .when(!framed, |d| {
+                                d.pt(sp(4.)).px(sp(24.)).pb(sp(20.)).overflow_y_scroll()
+                            })
+                            .when(framed, |d| d.flex_1().overflow_hidden())
                             .children(self.body),
                     )
                     .when(!self.footer.is_empty(), |d| {
@@ -224,17 +246,27 @@ impl RenderOnce for Dialog {
                                 .flex()
                                 .flex_none()
                                 .justify_end()
-                                .gap(px(10.))
-                                .pt(px(8.))
-                                .px(px(24.))
-                                .pb(px(20.))
+                                .gap(sp(10.))
+                                .pt(sp(8.))
+                                .px(sp(24.))
+                                .pb(sp(20.))
+                                .when(framed, |d| {
+                                    d.items_center()
+                                        .py(sp(12.))
+                                        .px(sp(20.))
+                                        .border_t_1()
+                                        .border_color(theme::BORDER)
+                                })
                                 .children(self.footer),
                         )
                     }),
             );
         deferred(
             anchored()
-                .position(point(px(0.), theme::NAV_HEIGHT))
+                .position(point(
+                    gpui::px(0.),
+                    theme::NAV_HEIGHT.to_pixels(window.rem_size()),
+                ))
                 .child(scrim),
         )
         .priority(Z::Dialog.priority())

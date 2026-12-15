@@ -2,12 +2,13 @@
 //! `.menu__rule`) and `useDismiss` from ui.tsx: a box anchored to the
 //! control that opened it, closed by Escape when it is the newest layer or by
 //! a press anywhere outside it and that control.
+use crate::theme::sp;
 use crate::theme::{self, Z};
 use crate::ui::{focus, icon::Icon, layers::Layer};
 use gpui::{
     Anchor, AnyElement, App, Bounds, ClickEvent, Div, ElementId, FontWeight, IntoElement,
-    MouseDownEvent, Pixels, RenderOnce, Rgba, SharedString, Window, anchored, canvas, deferred,
-    div, point, prelude::*, px, relative,
+    MouseDownEvent, Pixels, Rems, RenderOnce, Rgba, SharedString, Window, anchored, canvas,
+    deferred, div, point, prelude::*, relative,
 };
 use std::rc::Rc;
 
@@ -23,12 +24,12 @@ pub fn popover_surface() -> Div {
 
 /// `.menu`: a column of rows inside a popover.
 pub fn menu_list() -> Div {
-    div().flex().flex_col().gap(px(2.)).p(px(6.))
+    div().flex().flex_col().gap(sp(2.)).p(sp(6.))
 }
 
 /// `.menu__rule`: a divider between groups of rows.
 pub fn menu_rule() -> Div {
-    div().h(px(1.)).my(px(4.)).bg(theme::BORDER)
+    div().h(sp(1.)).my(sp(4.)).bg(theme::BORDER)
 }
 
 /// Where the popover opens relative to its control.
@@ -57,8 +58,8 @@ pub struct Popover {
     trigger: AnyElement,
     content: Option<AnyElement>,
     placement: Placement,
-    gap: Pixels,
-    shift: Pixels,
+    gap: Rems,
+    shift: Rems,
     z: Z,
     block: bool,
     on_dismiss: Dismiss,
@@ -79,8 +80,8 @@ impl Popover {
             trigger: trigger.into_any_element(),
             content: None,
             placement: Placement::BelowStart,
-            gap: px(6.),
-            shift: px(0.),
+            gap: sp(6.),
+            shift: sp(0.),
             z: Z::Popover,
             block: false,
             on_dismiss: Rc::new(on_dismiss),
@@ -105,14 +106,14 @@ impl Popover {
     }
 
     /// Space between the control and the box (`top: calc(100% + gap)`).
-    pub fn gap(mut self, gap: Pixels) -> Self {
+    pub fn gap(mut self, gap: Rems) -> Self {
         self.gap = gap;
         self
     }
 
     /// Moves the box sideways, outwards from its aligned edge (`right: -8px`
     /// is a shift of 8).
-    pub fn shift(mut self, shift: Pixels) -> Self {
+    pub fn shift(mut self, shift: Rems) -> Self {
         self.shift = shift;
         self
     }
@@ -144,23 +145,13 @@ impl RenderOnce for Popover {
         let recorder = state.clone();
         let outside = state.clone();
         let dismiss = self.on_dismiss.clone();
+        let rem = window.rem_size();
+        let (gap, shift) = (self.gap.to_pixels(rem), self.shift.to_pixels(rem));
         let (anchor, corner, offset) = match self.placement {
-            Placement::BelowStart => (
-                Anchor::TopLeft,
-                (false, false),
-                point(-self.shift, self.gap),
-            ),
-            Placement::BelowEnd => (Anchor::TopRight, (false, true), point(self.shift, self.gap)),
-            Placement::AboveStart => (
-                Anchor::BottomLeft,
-                (true, false),
-                point(-self.shift, -self.gap),
-            ),
-            Placement::AboveEnd => (
-                Anchor::BottomRight,
-                (true, true),
-                point(self.shift, -self.gap),
-            ),
+            Placement::BelowStart => (Anchor::TopLeft, (false, false), point(-shift, gap)),
+            Placement::BelowEnd => (Anchor::TopRight, (false, true), point(shift, gap)),
+            Placement::AboveStart => (Anchor::BottomLeft, (true, false), point(-shift, -gap)),
+            Placement::AboveEnd => (Anchor::BottomRight, (true, true), point(shift, -gap)),
         };
         div()
             .id(self.id)
@@ -190,7 +181,7 @@ impl RenderOnce for Popover {
                                 anchored()
                                     .anchor(anchor)
                                     .offset(offset)
-                                    .snap_to_window_with_margin(px(8.))
+                                    .snap_to_window_with_margin(theme::scaled(8., window))
                                     .child(
                                         div()
                                             .occlude()
@@ -323,10 +314,10 @@ impl RenderOnce for MenuRow {
             .aria_label(self.label.clone())
             .flex()
             .items_center()
-            .gap(px(10.))
+            .gap(sp(10.))
             .w_full()
-            .min_h(if self.small { px(32.) } else { theme::CONTROL })
-            .px(px(10.))
+            .min_h(if self.small { sp(32.) } else { theme::CONTROL })
+            .px(sp(10.))
             .rounded(theme::RADIUS_CONTROL)
             .text_size(theme::TEXT_CONTROL)
             .font_weight(FontWeight::MEDIUM)

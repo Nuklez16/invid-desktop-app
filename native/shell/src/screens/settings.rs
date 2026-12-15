@@ -1,0 +1,250 @@
+//! The Settings dialog (`Settings.tsx`, `.vsettings` in voice/settings.css):
+//! a tab list on the left and the chosen tab's panel. Each side registers
+//! its own tabs: Messages here, the six voice tabs in
+//! `screens/voice/settings.rs`, and Advanced (what 1.0.0 did not have) from
+//! the app. A tab nobody registered is not shown.
+use crate::theme::sp;
+use crate::{
+    theme,
+    ui::{Button, Dialog, Icon, focus},
+};
+use gpui::{
+    AnyElement, App, Context, FocusHandle, FontWeight, Global, IntoElement, KeyDownEvent, Render,
+    SharedString, Window, div, prelude::*, relative,
+};
+use std::rc::Rc;
+
+/// 1.0.0's tabs in order, then Advanced.
+pub const ORDER: [(&str, &str, &str); 8] = [
+    ("messages", "Messages", "chat_bubble"),
+    ("audio", "Voice audio", "mic"),
+    ("sounds", "Voice sounds", "music_note"),
+    ("hotkeys", "Hotkeys", "keyboard"),
+    ("away", "Away", "schedule"),
+    ("notifications", "Notifications", "notifications"),
+    ("security", "Security", "lock"),
+    ("advanced", "Advanced", "tune"),
+];
+
+/// Draws a tab's panel under its title.
+pub type Panel = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
+
+/// The registered panels by tab id.
+#[derive(Default, Clone)]
+pub struct Tabs(pub Vec<(&'static str, Panel)>);
+
+impl Global for Tabs {}
+
+/// Add (or replace) the panel for one of the tabs in [`ORDER`].
+pub fn register(id: &'static str, panel: Panel, cx: &mut App) {
+    let tabs = cx.default_global::<Tabs>();
+    tabs.0.retain(|(t, _)| *t != id);
+    tabs.0.push((id, panel));
+}
+
+pub fn unregister(id: &'static str, cx: &mut App) {
+    cx.default_global::<Tabs>().0.retain(|(t, _)| *t != id);
+}
+
+/// The tabs that have a panel, in 1.0.0's order.
+pub fn shown(cx: &App) -> Vec<(&'static str, &'static str, &'static str)> {
+    let tabs = cx.try_global::<Tabs>();
+    ORDER
+        .iter()
+        .filter(|(id, ..)| tabs.is_some_and(|t| t.0.iter().any(|(r, _)| r == id)))
+        .copied()
+        .collect()
+}
+
+/// `.vsettings__group`: a legend, 8px, then its rows 12px apart.
+pub fn group(legend: &'static str, rows: impl IntoIterator<Item = AnyElement>) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .child(
+            div().mb(sp(8.)).child(
+                crate::ui::Spaced::new(legend)
+                    .uppercase()
+                    .tracking(0.06)
+                    .size(sp(12.))
+                    .weight(FontWeight::BOLD)
+                    .color(theme::TEXT_3),
+            ),
+        )
+        .child(div().flex().flex_col().w_full().gap(sp(12.)).children(rows))
+        .into_any_element()
+}
+
+pub struct Settings {
+    tab: &'static str,
+    tabs: Vec<FocusHandle>,
+    on_close: crate::ui::Handler,
+}
+
+impl Settings {
+    /// Opens on `tab`, or Messages where that tab is not shown.
+    pub fn new(
+        tab: &'static str,
+        on_close: impl Fn(&mut Window, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let shown = shown(cx);
+        let tab = if shown.iter().any(|(id, ..)| *id == tab) {
+            tab
+        } else {
+            "messages"
+        };
+        Self {
+            tab,
+            tabs: Vec::new(),
+            on_close: Rc::new(on_close),
+        }
+    }
+
+    pub fn tab(&self) -> &'static str {
+        self.tab
+    }
+}
+
+impl Render for Settings {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let shown = shown(cx);
+        while self.tabs.len() < shown.len() {
+            self.tabs.push(cx.focus_handle().tab_stop(true));
+        }
+        let at = shown
+            .iter()
+            .position(|(id, ..)| *id == self.tab)
+            .unwrap_or(0);
+        let (_, label, _) = shown.get(at).copied().unwrap_or(ORDER[0]);
+        let panel = cx.try_global::<Tabs>().and_then(|t| {
+            t.0.iter()
+                .find(|(id, _)| *id == self.tab)
+                .map(|(_, p)| p.clone())
+        });
+        let body = panel.map(|p| p(window, cx));
+        let tabs = div()
+            .id("settings-tabs")
+            .role(gpui::Role::TabList)
+            .aria_label("Settings sections")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(sp(2.))
+            .w(sp(180.))
+            .min_w_0()
+            .py(sp(12.))
+            .px(sp(8.))
+            .border_r_1()
+            .border_color(theme::BORDER)
+            .on_key_down(cx.listener(move |s, e: &KeyDownEvent, window, cx| {
+                let n = s.tabs.len().min(shown_len(cx));
+                if n == 0 {
+                    return;
+                }
+                let next = match e.keystroke.key.as_str() {
+                    "down" | "right" => (at + 1) % n,
+                    "up" | "left" => (at + n - 1) % n,
+                    "home" => 0,
+                    "end" => n - 1,
+                    _ => return,
+                };
+                cx.stop_propagation();
+                s.tab = shown_ids(cx)[next];
+                window.focus(&s.tabs[next], cx);
+                cx.notify();
+            }))
+            .children(shown.iter().enumerate().map(|(n, (id, label, icon))| {
+                let active = n == at;
+                let handle = self.tabs[n].clone();
+                let ring = focus::visible(&handle, window);
+                let id = *id;
+                div()
+                    .id(SharedString::from(format!("settings-tab-{id}")))
+                    .track_focus(&handle)
+                    .role(gpui::Role::Tab)
+                    .aria_label(*label)
+                    .aria_selected(active)
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .gap(sp(10.))
+                    .min_w_0()
+                    .min_h(theme::CONTROL)
+                    .px(sp(10.))
+                    .rounded(theme::RADIUS_CONTROL)
+                    .text_color(if active { theme::TEXT } else { theme::TEXT_2 })
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(theme::RAISED))
+                    .hover(|s| s.bg(theme::RAISED).text_color(theme::TEXT))
+                    .child(Icon::new(*icon).size(sp(18.)).color(if active {
+                        theme::TEXT
+                    } else {
+                        theme::TEXT_2
+                    }))
+                    .child(div().min_w_0().truncate().child(*label))
+                    .when(ring, |d| d.child(focus::ring(theme::RADIUS_CONTROL)))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.tab = id;
+                        cx.notify();
+                    }))
+            }));
+        let panel = div()
+            .id("settings-panel")
+            .role(gpui::Role::TabPanel)
+            .aria_label(label)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .gap(sp(24.))
+            .min_w_0()
+            .min_h_0()
+            .pt(sp(20.))
+            .pr(sp(14.))
+            .pb(sp(24.))
+            .pl(sp(24.))
+            .overflow_y_scroll()
+            .line_height(relative(theme::LINE_HEIGHT))
+            .child(
+                div()
+                    .text_size(sp(16.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(label),
+            )
+            .children(body);
+        let close = self.on_close.clone();
+        let done = self.on_close.clone();
+        let autofocus = self.tabs.get(at).cloned();
+        let mut dialog = Dialog::new("settings", "Settings", move |w, cx| close(w, cx))
+            .width(sp(820.))
+            .framed(sp(640.))
+            .child(div().flex().size_full().min_h_0().child(tabs).child(panel))
+            .footer(
+                div()
+                    .mr_auto()
+                    .text_size(sp(12.))
+                    .text_color(theme::TEXT_3)
+                    .child("Changes save as you make them."),
+            )
+            .footer(
+                Button::new("settings-done", "Done")
+                    .primary()
+                    .on_click(move |_, w, cx| done(w, cx)),
+            );
+        if let Some(handle) = &autofocus {
+            dialog = dialog.autofocus(handle);
+        }
+        dialog
+    }
+}
+
+fn shown_len(cx: &App) -> usize {
+    shown(cx).len()
+}
+
+fn shown_ids(cx: &App) -> Vec<&'static str> {
+    shown(cx).into_iter().map(|(id, ..)| id).collect()
+}

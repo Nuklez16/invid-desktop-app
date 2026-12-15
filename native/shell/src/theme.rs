@@ -3,8 +3,8 @@
 //! colours and sizes from here, never from literals.
 use crate::assets;
 use gpui::{
-    BoxShadow, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Hsla, Pixels, Rgba, point,
-    px,
+    BoxShadow, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Hsla, Pixels, Rems, Rgba,
+    point, px,
 };
 
 const fn hex(value: u32) -> Rgba {
@@ -67,35 +67,58 @@ pub const BUSY_COVER: Rgba = alpha(0x141415, 0.92);
 /// The drop zone over a conversation, `rgb(11 11 12 / 95%)`.
 pub const DROP_COVER: Rgba = alpha(0x0b0b0c, 0.95);
 
+/// 1rem at 100% scale. Sizes are written as their pixels at 100% through
+/// [`sp`], which turns them into rems; the root sets the window's rem size to
+/// `REM * scale`, so the whole interface follows the scale setting and 100%
+/// is exactly the pixels written.
+pub const REM: f32 = 16.;
+
+/// `n` pixels at 100% scale, as rems that follow the interface scale.
+pub const fn sp(n: f32) -> Rems {
+    Rems(n / REM)
+}
+
+/// The pixels at 100% scale that `r` stands for, for arithmetic before
+/// turning the result back into rems with [`sp`].
+pub const fn design(r: Rems) -> f32 {
+    r.0 * REM
+}
+
+/// `n` pixels at 100% scale in this window's current scale, for the few
+/// places that need `Pixels` (canvas maths, breakpoints, list measurements).
+pub fn scaled(n: f32, window: &gpui::Window) -> Pixels {
+    sp(n).to_pixels(window.rem_size())
+}
+
 // Radii.
-pub const RADIUS_CONTROL: Pixels = px(4.);
-pub const RADIUS_PANEL: Pixels = px(6.);
-pub const RADIUS_PILL: Pixels = px(999.);
+pub const RADIUS_CONTROL: Rems = sp(4.);
+pub const RADIUS_PANEL: Rems = sp(6.);
+pub const RADIUS_PILL: Rems = sp(999.);
 
 // Fixed heights and widths.
-pub const NAV_HEIGHT: Pixels = px(64.);
-pub const PANE_HEAD: Pixels = px(72.);
-pub const CONTROL_SM: Pixels = px(28.);
-pub const CONTROL: Pixels = px(36.);
-pub const CONTROL_LG: Pixels = px(44.);
-pub const SIDEBAR_WIDTH: Pixels = px(300.);
-pub const DETAILS_WIDTH: Pixels = px(300.);
-pub const DIALOG_WIDTH: Pixels = px(520.);
-pub const ICON: Pixels = px(20.);
+pub const NAV_HEIGHT: Rems = sp(64.);
+pub const PANE_HEAD: Rems = sp(72.);
+pub const CONTROL_SM: Rems = sp(28.);
+pub const CONTROL: Rems = sp(36.);
+pub const CONTROL_LG: Rems = sp(44.);
+pub const SIDEBAR_WIDTH: Rems = sp(300.);
+pub const DETAILS_WIDTH: Rems = sp(300.);
+pub const DIALOG_WIDTH: Rems = sp(520.);
+pub const ICON: Rems = sp(20.);
 
 // Window.
 pub const WINDOW_DEFAULT: (f32, f32) = (1280., 800.);
 pub const WINDOW_MIN: (f32, f32) = (940., 600.);
 /// Width of the invisible band at the window's edges that resizes it.
-pub const RESIZE_EDGE: Pixels = px(6.);
+pub const RESIZE_EDGE: Pixels = gpui::px(6.);
 
 // Type sizes from base.css and the design system.
-pub const TEXT_BODY: Pixels = px(14.);
-pub const TEXT_CONTROL: Pixels = px(13.);
-pub const TEXT_META: Pixels = px(12.);
-pub const TEXT_OVERLINE: Pixels = px(11.);
-pub const TEXT_TITLE: Pixels = px(20.);
-pub const TEXT_LOGIN_TITLE: Pixels = px(28.);
+pub const TEXT_BODY: Rems = sp(14.);
+pub const TEXT_CONTROL: Rems = sp(13.);
+pub const TEXT_META: Rems = sp(12.);
+pub const TEXT_OVERLINE: Rems = sp(11.);
+pub const TEXT_TITLE: Rems = sp(20.);
+pub const TEXT_LOGIN_TITLE: Rems = sp(28.);
 /// `body { line-height: 1.5 }`.
 pub const LINE_HEIGHT: f32 = 1.5;
 /// Overlines: 0.1em tracking, 1.4 line height.
@@ -149,6 +172,18 @@ fn font(family: &'static str, weight: FontWeight) -> Font {
 /// Inter at a weight (`--ui-font-ui`), with the emoji face behind it.
 pub fn ui_font(weight: FontWeight) -> Font {
     font(assets::FONT_UI, weight)
+}
+
+/// The system's monospace face (`--ui-font-mono`: ui-monospace, Menlo,
+/// Consolas, monospace), for the version under the start-up card.
+pub fn mono_font() -> Font {
+    #[cfg(target_os = "windows")]
+    const FAMILY: &str = "Consolas";
+    #[cfg(target_os = "macos")]
+    const FAMILY: &str = "Menlo";
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    const FAMILY: &str = "DejaVu Sans Mono";
+    font(FAMILY, FontWeight::NORMAL)
 }
 
 /// Saira Condensed 700 (`--ui-font-display`).

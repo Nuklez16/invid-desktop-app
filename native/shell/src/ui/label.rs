@@ -6,14 +6,14 @@
 use crate::theme;
 use gpui::{
     App, Bounds, Element, ElementId, Font, FontWeight, GlobalElementId, Hsla, LayoutId, Pixels,
-    ShapedLine, SharedString, Style, TextRun, Window, point, px,
+    Rems, ShapedLine, SharedString, Style, TextRun, Window, point,
 };
 
 pub struct Spaced {
     text: SharedString,
     font: Font,
-    size: Pixels,
-    line_height: Pixels,
+    size: Rems,
+    line_height: Rems,
     colour: Hsla,
     /// Extra space after each character, in em.
     tracking: f32,
@@ -25,7 +25,7 @@ impl Spaced {
             text: text.into(),
             font: theme::ui_font(FontWeight::NORMAL),
             size: theme::TEXT_BODY,
-            line_height: theme::TEXT_BODY * theme::LINE_HEIGHT,
+            line_height: Rems(theme::TEXT_BODY.0 * theme::LINE_HEIGHT),
             colour: theme::colour(theme::TEXT),
             tracking: 0.,
         }
@@ -48,13 +48,13 @@ impl Spaced {
     }
 
     /// Font size; the line height keeps its ratio to it.
-    pub fn size(mut self, size: Pixels) -> Self {
-        self.line_height = self.line_height / self.size.as_f32() * size.as_f32();
+    pub fn size(mut self, size: Rems) -> Self {
+        self.line_height = Rems(self.line_height.0 / self.size.0 * size.0);
         self.size = size;
         self
     }
 
-    pub fn line_height(mut self, height: Pixels) -> Self {
+    pub fn line_height(mut self, height: Rems) -> Self {
         self.line_height = height;
         self
     }
@@ -69,17 +69,17 @@ impl Spaced {
         self
     }
 
-    fn spacing(&self) -> Pixels {
-        self.size * self.tracking
+    fn spacing(&self, rem: Pixels) -> Pixels {
+        self.size.to_pixels(rem) * self.tracking
     }
 
     /// Each glyph's x offset, and the width of the whole line.
-    fn layout(&self, line: &ShapedLine) -> (Vec<Pixels>, Pixels) {
+    fn layout(&self, line: &ShapedLine, rem: Pixels) -> (Vec<Pixels>, Pixels) {
         let glyphs: Vec<_> = line.runs.iter().flat_map(|run| run.glyphs.iter()).collect();
         let whole = theme::whole_pixel_advances(&self.font);
-        let spacing = self.spacing();
+        let spacing = self.spacing(rem);
         let mut offsets = Vec::with_capacity(glyphs.len());
-        let mut pen = px(0.);
+        let mut pen = gpui::px(0.);
         for (i, glyph) in glyphs.iter().enumerate() {
             let before = self.text[..glyph.index.min(self.text.len())]
                 .chars()
@@ -104,7 +104,7 @@ pub fn overline(text: impl Into<SharedString>) -> Spaced {
         .uppercase()
         .weight(FontWeight::SEMIBOLD)
         .size(theme::TEXT_OVERLINE)
-        .line_height(theme::TEXT_OVERLINE * theme::OVERLINE_LINE_HEIGHT)
+        .line_height(Rems(theme::TEXT_OVERLINE.0 * theme::OVERLINE_LINE_HEIGHT))
         .tracking(theme::OVERLINE_TRACKING)
         .color(theme::TEXT_3)
 }
@@ -115,7 +115,7 @@ pub fn display_title(text: impl Into<SharedString>) -> Spaced {
         .uppercase()
         .font(theme::display_font())
         .size(theme::TEXT_TITLE)
-        .line_height(theme::TEXT_TITLE * theme::DISPLAY_LINE_HEIGHT)
+        .line_height(Rems(theme::TEXT_TITLE.0 * theme::DISPLAY_LINE_HEIGHT))
         .tracking(theme::DISPLAY_TRACKING)
 }
 
@@ -146,11 +146,14 @@ impl Element for Spaced {
             underline: None,
             strikethrough: None,
         };
-        let line = window
-            .text_system()
-            .shape_line(self.text.clone(), self.size, &[run], None);
+        let line = window.text_system().shape_line(
+            self.text.clone(),
+            self.size.to_pixels(window.rem_size()),
+            &[run],
+            None,
+        );
         let mut style = Style::default();
-        style.size.width = self.layout(&line).1.into();
+        style.size.width = self.layout(&line, window.rem_size()).1.into();
         style.size.height = self.line_height.into();
         style.flex_shrink = 0.;
         (window.request_layout(style, [], cx), line)
@@ -177,17 +180,19 @@ impl Element for Spaced {
         window: &mut Window,
         _: &mut App,
     ) {
-        let padding = (self.line_height - line.ascent - line.descent) / 2.;
+        let rem = window.rem_size();
+        let size = self.size.to_pixels(rem);
+        let padding = (self.line_height.to_pixels(rem) - line.ascent - line.descent) / 2.;
         let baseline = bounds.origin.y + padding + line.ascent;
-        let mut offsets = self.layout(line).0.into_iter();
+        let mut offsets = self.layout(line, rem).0.into_iter();
         for run in &line.runs {
             for glyph in run.glyphs.iter() {
                 let x = offsets.next().unwrap_or_default();
                 let origin = point(bounds.origin.x + x, baseline + glyph.position.y);
                 let _ = if glyph.is_emoji {
-                    window.paint_emoji(origin, run.font_id, glyph.id, self.size)
+                    window.paint_emoji(origin, run.font_id, glyph.id, size)
                 } else {
-                    window.paint_glyph(origin, run.font_id, glyph.id, self.size, self.colour)
+                    window.paint_glyph(origin, run.font_id, glyph.id, size, self.colour)
                 };
             }
         }

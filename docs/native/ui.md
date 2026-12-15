@@ -34,6 +34,30 @@ per-element measurements in JSON, are in `native/target/reference-100/`.
   also exports every Material Symbol named in `src/`. Font families are
   "Invid Inter", "Invid Saira Condensed", "Invid Causten" and "Invid Emoji".
 
+## Sizes and the interface scale
+
+The interface scale (80% to 150%, Settings > Advanced > Interface size)
+changes every size at run time, so **never size the interface with
+`gpui::px`**:
+
+- Write sizes as their pixels at 100% through `theme::sp(n)`, which returns
+  `Rems` (`n / 16`). Theme size constants (`theme::CONTROL`, `TEXT_BODY`,
+  `NAV_HEIGHT`, radii) are already `Rems`. Every style method (`w`, `h`,
+  `p*`, `gap`, `text_size`, `rounded`, `line_height`, `top`…) accepts them.
+- `Root` sets each window's rem size to `theme::REM * UiScale` (the global
+  `state::UiScale`, 1.0 at 100%) on every frame, so 100% is exactly the
+  pixels written, and other scales follow without a restart.
+- Where an API needs `Pixels` (canvas or hitbox maths, `anchored` offsets
+  and margins, list and scroll positions, viewport breakpoints), convert at
+  the point of use: `theme::scaled(n, window)`, or
+  `theme::SOME_CONSTANT.to_pixels(window.rem_size())`. For arithmetic on
+  `Rems`, use `theme::design(r)` (its 100% pixels) and wrap the result in
+  `sp` again.
+- Components that take a size take `Rems` or `impl Into<AbsoluteLength>`
+  (`Icon::size`, `Avatar::size`, `IconButton::icon_size`, `Dialog::width`,
+  `TextField::multiline`), so callers pass `sp(n)`.
+- Window sizes, the resize band and box shadows stay in `gpui::px`.
+
 ## Components (`invid_shell::ui`)
 
 Call `ui::init(cx)` once, after `Application::with_assets(Assets)`.
@@ -78,6 +102,29 @@ Rules that are easy to miss:
 - Inline styled runs (mentions, links) need `StyledText` highlights; the
   proof screen draws its mention as a separate box, which only works for a
   leading mention.
+
+### Selectable text (`ui::selectable`)
+
+Message text can be selected with the pointer, within one text or across
+several, and copied, as in 1.0.0. A region (a conversation, a channel's
+chat) keeps one `ui::Selection` and wraps each text:
+
+    let styled = StyledText::new(shown.clone()).with_highlights(highlights);
+    let layout = styled.layout().clone();
+    let content = styled.into_any_element(); // or InteractiveText for links
+    selectable(key, layout, content, shown, hidden, &self.selection)
+
+- `key` orders the texts for selections that span several (an entry index
+  in reading order); `hidden` lists byte ranges of `shown` that copies
+  leave out (the thin spaces that pad mentions).
+- The region's own left mouse-down calls `selection.press_elsewhere()`:
+  `None` means the press started a selection on a text (focus the region so
+  Ctrl+C reaches it), `Some(true)` means a selection was cleared.
+- On Ctrl+C with the region focused, `selection.copy(cx)`. The right-click
+  menu offers "Copy" (Ctrl+C) instead of "Copy text" while
+  `!selection.is_empty()`.
+- The selection is painted in `theme::SELECTION` (1.0.0's `--ui-selection`)
+  behind the glyphs. Dragging past the visible rows does not scroll.
 
 ## Layers
 

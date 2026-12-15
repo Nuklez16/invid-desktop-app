@@ -4,7 +4,7 @@
 use crate::theme;
 use crate::ui::{focus, icon::Icon, tooltip::tooltip};
 use gpui::{
-    AnyElement, App, ClickEvent, ElementId, FocusHandle, Hsla, IntoElement, Pixels, RenderOnce,
+    AnyElement, App, ClickEvent, ElementId, FocusHandle, Hsla, IntoElement, RenderOnce,
     SharedString, Window, div, prelude::*,
 };
 use std::rc::Rc;
@@ -26,7 +26,7 @@ pub struct IconButton {
     icon: SharedString,
     label: SharedString,
     size: IconButtonSize,
-    icon_size: Option<Pixels>,
+    icon_size: Option<gpui::AbsoluteLength>,
     fill: bool,
     active: bool,
     outlined: bool,
@@ -73,8 +73,8 @@ impl IconButton {
         self.size(IconButtonSize::Medium)
     }
 
-    pub fn icon_size(mut self, size: Pixels) -> Self {
-        self.icon_size = Some(size);
+    pub fn icon_size(mut self, size: impl Into<gpui::AbsoluteLength>) -> Self {
+        self.icon_size = Some(size.into());
         self
     }
 
@@ -188,12 +188,16 @@ impl RenderOnce for IconButton {
             .child(
                 Icon::new(self.icon)
                     .fill(self.fill)
-                    .size(self.icon_size.unwrap_or(theme::ICON))
+                    .size(self.icon_size.unwrap_or(theme::ICON.into()))
                     .color(if self.active { lit } else { rest })
                     .hover_color(group, lit),
             )
             .children(self.children)
-            .when(self.tooltip, |d| d.tooltip(tooltip(label)))
+            // A browser hides a `title` once the button is pressed; at least
+            // keep it off the menu or popover the button opened.
+            .when(self.tooltip && self.expanded != Some(true), |d| {
+                d.tooltip(tooltip(label))
+            })
             .when(ring, |d| d.child(focus::ring(theme::RADIUS_CONTROL)))
             .when_some(on_click, |d, handler| {
                 d.on_click(move |event, window, cx| handler(event, window, cx))
