@@ -442,6 +442,19 @@ pub(crate) fn draft(
     body: &str,
     sent_at: u64,
 ) -> Result<Draft> {
+    write_draft(keys, channel, epoch, author, body, sent_at, None)
+}
+
+/// An edit keeps the original UID and the sealed attachment descriptors.
+pub(crate) fn write_draft(
+    keys: &dyn DeviceKeys,
+    channel: &str,
+    epoch: u64,
+    author: u64,
+    body: &str,
+    sent_at: u64,
+    previous: Option<&Opened>,
+) -> Result<Draft> {
     if !(1..=SAFE).contains(&epoch) || sent_at > SAFE {
         return Err(Invalid);
     }
@@ -454,13 +467,18 @@ pub(crate) fn draft(
         .map(serde_json::value::to_raw_value)
         .transpose()
         .map_err(|_| Invalid)?;
-    let uid = B64.encode(random::<UID_BYTES>()?);
-    let none = RawValue::from_string("[]".into()).map_err(|_| Invalid)?;
+    let uid = match previous {
+        Some(old) if old.signed => old.uid.clone(),
+        Some(_) => return Err(Invalid),
+        None => B64.encode(random::<UID_BYTES>()?),
+    };
+    let descriptors = previous.map_or("[]", |old| old.descriptors.as_str());
+    let files: &RawValue = serde_json::from_str(descriptors).map_err(|_| Invalid)?;
     let sig = keys.sign(&message_input(
         (channel, epoch, author),
         &uid,
         body,
-        &none,
+        files,
         sent_at,
         tags.as_deref(),
     ))?;
@@ -470,7 +488,7 @@ pub(crate) fn draft(
         uid: &uid,
         body,
         sent_at,
-        attachments: &none,
+        attachments: files,
         sig: &sig,
     }));
     Ok(Draft {
@@ -516,6 +534,7 @@ pub(crate) struct Opened {
     pub(crate) uid: String,
     pub(crate) sent_at: u64,
     pub(crate) attachments: usize,
+    descriptors: Zeroizing<String>,
     /// The plaintext's signature verifies against `sender`.
     pub(crate) signed: bool,
     /// SHA-384 of the plaintext, for comparing with the live record.
@@ -585,6 +604,7 @@ pub(crate) fn open(
         uid: m.uid,
         sent_at: m.sent_at,
         attachments: count,
+        descriptors: Zeroizing::new(attachments.get().to_owned()),
         signed,
         digest,
     })

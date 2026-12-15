@@ -11,7 +11,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use invid_core::{
     migration::NativeProfile,
     session::{Error, Feed, Update, View},
-    text::Content,
+    text::{Action, Content, Write},
     voice::Command,
 };
 use invid_engine::{handoff, identity};
@@ -205,12 +205,39 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
     })
     .await?;
     assert_eq!(a.view.text.notice, None);
-    b.feed.voice(Command::SendText {
-        channel: channel.clone(),
-        body: "reply from b ✓ <@11>".into(),
-    });
+    let original = a.view.text.messages[0].id;
+    b.feed.voice(Command::WriteText(
+        channel.clone(),
+        "reply from b ✓ <@11>".into(),
+        Write::Reply(original),
+    ));
     a.until("b's reply", 60, |v| {
         shows(v, second, "reply from b ✓ <@11>")
+    })
+    .await?;
+    assert_eq!(a.view.text.messages[1].reply_to, Some(original));
+    a.feed.voice(Command::WriteText(
+        channel.clone(),
+        "edited by a".into(),
+        Write::Edit(original),
+    ));
+    b.until("verified edit", 30, |v| {
+        shows(v, first, "edited by a") && v.text.messages[0].edited
+    })
+    .await?;
+    b.feed.voice(Command::ActText(
+        channel.clone(),
+        original,
+        Action::Reaction {
+            emoji: "👍".into(),
+            add: true,
+        },
+    ));
+    a.until("reaction", 20, |v| {
+        v.text.messages[0]
+            .reactions
+            .iter()
+            .any(|(e, n, _)| e == "👍" && *n == 1)
     })
     .await?;
     println!("Exchanged");
@@ -219,7 +246,13 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
     let mut c = connect(&fixture, 2).await?;
     c.feed.voice(Command::OpenText(channel.clone()));
     c.until("the history, shared", 90, |v| {
-        shows(v, first, "hello from a") && shows(v, second, "reply from b ✓ <@11>")
+        shows(v, first, "edited by a") && shows(v, second, "reply from b ✓ <@11>")
+    })
+    .await?;
+    a.feed
+        .voice(Command::ActText(channel.clone(), original, Action::Delete));
+    b.until("deleted", 20, |v| {
+        v.text.messages[0].content == Content::Deleted
     })
     .await?;
     println!("Shared");

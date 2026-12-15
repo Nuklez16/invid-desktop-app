@@ -147,3 +147,7 @@ Page Up or Load older messages requests the previous 50 records. Live records ta
 ### Channel mentions
 
 The native sender uses the existing signed v2 plaintext only for tagged bodies. User and role tokens, @everyone and @here follow the old client's ordering and boundaries. The receiver checks the signed targets against server metadata. Typing @ at a word boundary offers up to five matching online members. The protected fixture sends a tagged message, verifies it live and from the archive, and checks that SQLite holds an empty body and the intended user ID in mention metadata.
+
+### Channel message actions
+
+Click a message to choose Reply, react, or, for your own messages, confirm deletion or edit verified single-line text with an empty composer. Channel managers can pin and unpin. Reply references currently show the original ID. The composer keeps the draft until the server accepts the write. Edits use fresh MLS content with the original signed UID and attachment descriptors. The protected three-client test checks a reply, a verified edit, a reaction, a newcomer reading the edited archive and deletion reaching the other client.

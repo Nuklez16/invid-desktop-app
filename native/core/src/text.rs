@@ -54,6 +54,9 @@ pub struct TextView {
     pub last_read: u64,
     /// A message is on its way.
     pub sending: bool,
+    pub completed: u64,
+    pub can_manage: bool,
+    pub can_react: bool,
     /// The last thing that went wrong, in words for the person.
     pub notice: Option<String>,
     /// The server keeps a history device: its operator can read text history.
@@ -68,6 +71,10 @@ pub struct Message {
     /// When the server took it, in ms since the epoch.
     pub created_at: u64,
     pub edited: bool,
+    pub mine: bool,
+    pub reply_to: Option<u64>,
+    pub pinned: bool,
+    pub reactions: Vec<(String, usize, bool)>,
     pub content: Content,
 }
 
@@ -89,11 +96,30 @@ pub enum Content {
     Deleted,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Write {
+    New,
+    Reply(u64),
+    Edit(u64),
+}
+
+#[derive(Clone, Debug)]
+pub enum Action {
+    Delete,
+    Pin(bool),
+    Reaction { emoji: String, add: bool },
+}
+
 pub enum Request {
+    Act(String, u64, Action),
     Open(String),
     Older(String),
     Mark(String, u64),
-    Send { channel: String, body: String },
+    Send {
+        channel: String,
+        body: String,
+        mode: Write,
+    },
 }
 
 #[derive(Debug)]
@@ -235,6 +261,7 @@ struct Open {
     notice: Option<String>,
     loading: bool,
     sending: bool,
+    completed: u64,
 }
 
 #[derive(Default)]
@@ -539,12 +566,60 @@ impl Text {
                         notice: None,
                         loading: true,
                         sending: false,
+                        completed: 0,
                     });
                 }
                 shared.publish();
                 self.spawn(async move { shared.load_history(channel, None, owner).await });
             }
-            Request::Send { channel, body } => {
+            Request::Act(channel, id, action) => {
+                let record = {
+                    let state = shared.lock();
+                    let Some(m) = state
+                        .open
+                        .as_ref()
+                        .filter(|o| o.channel == channel)
+                        .and_then(|o| o.raw.get(&id))
+                        .filter(|m| m["deleted"] != true)
+                    else {
+                        return;
+                    };
+                    match action {
+                        Action::Delete if m["author"]["id"] == shared.me => {
+                            json!({"op":"text.delete","messageId":id})
+                        }
+                        Action::Delete => return,
+                        Action::Pin(on) => {
+                            json!({"op":if on{"message.pin"}else{"message.unpin"},"messageId":id})
+                        }
+                        Action::Reaction { emoji, add } => {
+                            json!({"op":if add{"reaction.add"}else{"reaction.remove"},"messageId":id,"emoji":emoji})
+                        }
+                    }
+                };
+                self.spawn(async move {
+                    let error = match shared.ask(record).await {
+                        Ok(r) if r["ok"] == true => None,
+                        Ok(r) => Some(
+                            r["message"]
+                                .as_str()
+                                .unwrap_or("Message action refused.")
+                                .to_owned(),
+                        ),
+                        Err(Fail(text)) => Some(text),
+                    };
+                    if let Some(open) = shared.lock().open.as_mut().filter(|o| o.channel == channel)
+                    {
+                        open.notice = error;
+                    }
+                    shared.publish();
+                });
+            }
+            Request::Send {
+                channel,
+                body,
+                mode,
+            } => {
                 let body = body.trim().to_owned();
                 if body.is_empty() {
                     return;
@@ -565,11 +640,12 @@ impl Text {
                     let result = if body.chars().count() > MAX_BODY {
                         fail("The message is too long.")
                     } else {
-                        shared.send(&channel, &body).await
+                        shared.send(&channel, &body, mode).await
                     };
                     let mut state = shared.lock();
                     if let Some(open) = state.open.as_mut().filter(|o| o.channel == channel) {
                         open.sending = false;
+                        open.completed = open.completed.wrapping_add(1);
                         open.notice = result.err().map(|Fail(text)| text);
                     }
                     drop(state);
@@ -660,6 +736,9 @@ impl Shared {
             has_before: open.before.is_some(),
             last_read: state.reads.get(&channel).copied().unwrap_or_default(),
             sending: open.sending,
+            completed: open.completed,
+            can_manage: false,
+            can_react: false,
             notice: open.notice.clone(),
             operator_reads: state.history.is_some(),
         };
@@ -691,6 +770,22 @@ impl Shared {
             author_id,
             created_at: message["createdAt"].as_u64().unwrap_or(0),
             edited: !message["editedAt"].is_null(),
+            mine: author_id == self.me,
+            reply_to: message["replyTo"]["id"].as_u64(),
+            pinned: !message["pinnedAt"].is_null(),
+            reactions: message["reactions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| {
+                    let ids = r["userIds"].as_array()?;
+                    Some((
+                        r["emoji"].as_str()?.to_owned(),
+                        ids.len(),
+                        ids.iter().any(|id| *id == self.me),
+                    ))
+                })
+                .collect(),
             content: Content::Unreadable,
         };
         if message["deleted"] == true {
@@ -1076,7 +1171,54 @@ impl Shared {
         Ok(wanted.1)
     }
 
-    async fn send(self: &Arc<Self>, channel: &str, body: &str) -> Result<()> {
+    fn original(&self, channel: &str, mode: Write) -> Result<Option<e2ee::Opened>> {
+        let id = match mode {
+            Write::New => return Ok(None),
+            Write::Reply(id) | Write::Edit(id) => id,
+        };
+        let state = self.lock();
+        let m = state
+            .open
+            .as_ref()
+            .filter(|o| o.channel == channel)
+            .and_then(|o| o.raw.get(&id))
+            .filter(|m| m["deleted"] != true)
+            .ok_or_else(|| Fail("The original message is unavailable.".into()))?;
+        if matches!(mode, Write::Reply(_)) {
+            return Ok(None);
+        }
+        if m["author"]["id"] != self.me {
+            return fail("You can only edit your own messages.");
+        }
+        let sealed = Sealed::deserialize(&m["sealed"])
+            .map_err(|_| Fail("Cannot verify this message.".into()))?;
+        let secret = state
+            .secrets
+            .get(&(channel.to_owned(), sealed.epoch))
+            .ok_or_else(|| Fail("Missing the original encryption key.".into()))?;
+        let key = e2ee::derive_key(secret, "text", channel, sealed.epoch);
+        let original = e2ee::open(
+            &key,
+            channel,
+            self.me,
+            &sealed,
+            state.trust.pinned.get(&sealed.device),
+        )?;
+        if !original.signed
+            || state.uids.get(&original.uid) != Some(&id)
+            || state
+                .open
+                .as_ref()
+                .and_then(|o| o.live.get(&id))
+                .is_some_and(|d| *d != original.digest)
+        {
+            return fail("Cannot verify this message.");
+        }
+        Ok(Some(original))
+    }
+
+    async fn send(self: &Arc<Self>, channel: &str, body: &str, mode: Write) -> Result<()> {
+        let original = self.original(channel, mode)?;
         let epoch = self.sending_epoch(channel).await?;
         let generation = self.live_group(channel).await?;
         let key = {
@@ -1091,8 +1233,11 @@ impl Shared {
             body.to_owned(),
             self.me,
         );
-        let draft =
-            blocking(move || e2ee::draft(&*keys, &owned, epoch, me, &text, now_ms())).await??;
+        let draft = blocking(move || match original {
+            Some(old) => e2ee::write_draft(&*keys, &owned, epoch, me, &text, now_ms(), Some(&old)),
+            None => e2ee::draft(&*keys, &owned, epoch, me, &text, now_ms()),
+        })
+        .await??;
         let digest = e2ee::sha384(&draft.plaintext);
         let payload = Zeroizing::new(B64.encode(&*draft.plaintext));
         let sealed = (self.groups.lock().unwrap_or_else(|p| p.into_inner())).handle(json!({
@@ -1127,6 +1272,15 @@ impl Shared {
             &draft.plaintext,
         )?;
         let mut request = json!({"op":"text.send","channelId":channel,"sealed":sealed});
+        match mode {
+            Write::New => {}
+            Write::Reply(id) => request["replyTo"] = json!(id),
+            Write::Edit(id) => {
+                request["op"] = json!("text.edit");
+                request["messageId"] = json!(id);
+                request.as_object_mut().unwrap().remove("channelId");
+            }
+        }
         if let Some(tags) = draft.mentions {
             request["mentions"] = json!(tags);
         }

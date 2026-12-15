@@ -6,7 +6,7 @@ use gpui::{
     Context, IntoElement, ParentElement, Styled, Window, div, prelude::*, rgb, uniform_list,
 };
 use invid_core::{
-    text::{Content, Message},
+    text::{Action, Content, Message, Write},
     voice::Command,
 };
 
@@ -14,6 +14,10 @@ pub struct Panel {
     pub channel: String,
     pub name: String,
     pub draft: Prompt,
+    selected: Option<u64>,
+    mode: Write,
+    confirm: Option<u64>,
+    pending: Option<(u64, zeroize::Zeroizing<String>)>,
     /// While finding in loaded history the editor holds only the local query.
     saved: Option<Prompt>,
     found: Option<u64>,
@@ -48,7 +52,17 @@ pub fn line(m: &Message) -> String {
         Content::Deleted => "Message deleted".into(),
     };
     let edited = if m.edited { " · edited" } else { "" };
-    format!("{}: {body}{edited}", m.author)
+    let mut text = format!("{}: {body}{edited}", m.author);
+    if let Some(id) = m.reply_to {
+        text = format!("↪ #{id} · {text}");
+    }
+    if m.pinned {
+        text.insert_str(0, "Pinned · ");
+    }
+    for (emoji, count, _) in &m.reactions {
+        text.push_str(&format!(" · {emoji} {count}"));
+    }
+    text
 }
 
 fn find_next(messages: &[Message], query: &str, after: Option<u64>) -> Option<usize> {
@@ -67,7 +81,92 @@ fn find_next(messages: &[Message], query: &str, after: Option<u64>) -> Option<us
     })
 }
 
+#[derive(Clone)]
+enum Choice {
+    Reply,
+    Edit,
+    Confirm,
+    Act(Action),
+}
+fn actions(m: &Message, manage: bool, react: bool, confirm: bool) -> Vec<(String, Choice)> {
+    if matches!(m.content, Content::Deleted) {
+        return vec![];
+    }
+    if confirm && m.mine {
+        return vec![("Confirm delete".into(), Choice::Act(Action::Delete))];
+    }
+    let mut actions = vec![("Reply".into(), Choice::Reply)];
+    if m.mine {
+        if matches!(m.content, Content::Text { verified: true, .. }) {
+            actions.push(("Edit".into(), Choice::Edit));
+        }
+        actions.push(("Delete…".into(), Choice::Confirm));
+    }
+    if manage {
+        actions.push((
+            (if m.pinned { "Unpin" } else { "Pin" }).into(),
+            Choice::Act(Action::Pin(!m.pinned)),
+        ));
+    }
+    for emoji in ["👍", "❤️", "😂"] {
+        let mine = m.reactions.iter().any(|(e, _, mine)| *mine && e == emoji);
+        if mine || react {
+            actions.push((
+                format!("{}{emoji}", if mine { "−" } else { "+" }),
+                Choice::Act(Action::Reaction {
+                    emoji: emoji.into(),
+                    add: !mine,
+                }),
+            ));
+        }
+    }
+    actions
+}
+
 impl ServerList {
+    fn message_action(&mut self, id: u64, choice: Choice, cx: &mut Context<Self>) {
+        let Some(p) = &mut self.text else { return };
+        if p.selected != Some(id)
+            || p.pending.is_some()
+            || p.saved.is_some()
+            || self.text_view.channel.as_ref() != Some(&p.channel)
+        {
+            return;
+        }
+        let Some(m) = self.text_view.messages.iter().find(|m| m.id == id) else {
+            return;
+        };
+        let channel = p.channel.clone();
+        match choice {
+            Choice::Confirm => p.confirm = Some(id),
+            Choice::Reply => {
+                p.mode = Write::Reply(id);
+                p.selected = None;
+            }
+            Choice::Edit => {
+                if let Content::Text {
+                    body,
+                    verified: true,
+                    ..
+                } = &m.content
+                    && m.mine
+                    && p.draft.value.is_empty()
+                    && !body.chars().any(char::is_control)
+                {
+                    p.mode = Write::Edit(id);
+                    p.draft.edit(None, body, false, None);
+                    p.selected = None;
+                }
+            }
+            Choice::Act(action) => {
+                p.selected = None;
+                p.confirm = None;
+                self.say(Command::ActText(channel, id, action), cx);
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn open_text(&mut self, channel: String, name: String, cx: &mut Context<Self>) {
         if self.text.as_ref().is_some_and(|t| t.channel == channel) {
             return;
@@ -76,6 +175,10 @@ impl ServerList {
             channel: channel.clone(),
             name,
             draft: Prompt::new(Step::Message),
+            selected: None,
+            mode: Write::New,
+            confirm: None,
+            pending: None,
             scroll: gpui::UniformListScrollHandle::new(),
             saved: None,
             found: None,
@@ -105,8 +208,16 @@ impl ServerList {
         }
         let body = panel.draft.value.to_string();
         let channel = panel.channel.clone();
-        panel.draft = Prompt::new(Step::Message);
-        self.say(Command::SendText { channel, body }, cx);
+        if panel.pending.is_none()
+            && self.text_view.channel.as_ref() == Some(&channel)
+            && self
+                .remote
+                .as_ref()
+                .is_some_and(|r| r.try_voice(Command::WriteText(channel, body, panel.mode)))
+        {
+            panel.pending = Some((self.text_view.completed, panel.draft.value.clone()));
+            cx.notify();
+        }
     }
 
     /// Keys for the message box. Returns whether the key was taken.
@@ -119,7 +230,19 @@ impl ServerList {
         }
         let key = &event.keystroke;
         match key.key.as_str() {
-            "f" if key.modifiers.control && !event.is_held => {
+            "escape" if panel.selected.is_some() => {
+                panel.selected = None;
+                panel.confirm = None;
+            }
+            "escape"
+                if panel.mode != Write::New && panel.saved.is_none() && panel.pending.is_none() =>
+            {
+                if matches!(panel.mode, Write::Edit(_)) {
+                    panel.draft = Prompt::new(Step::Message);
+                }
+                panel.mode = Write::New;
+            }
+            "f" if key.modifiers.control && !event.is_held && panel.pending.is_none() => {
                 if panel.saved.is_none() {
                     panel.saved = Some(std::mem::replace(
                         &mut panel.draft,
@@ -164,6 +287,17 @@ impl ServerList {
         let panel = self.text.as_mut()?;
         let view = &self.text_view;
         let current = view.channel.as_deref() == Some(panel.channel.as_str());
+        if let Some((serial, body)) = &panel.pending
+            && (!current || *serial != view.completed)
+        {
+            if current && view.notice.is_none() {
+                if panel.draft.value == *body {
+                    panel.draft = Prompt::new(Step::Message);
+                }
+                panel.mode = Write::New;
+            }
+            panel.pending = None;
+        }
         let count = if current { view.messages.len() } else { 0 };
         let first = view.messages.first().filter(|_| current).map(|m| m.id);
         if count > 0 && count != panel.shown {
@@ -198,6 +332,48 @@ impl ServerList {
             .filter(|m| current && m.id > view.last_read)
             .map(|m| m.id);
         panel.shown = count;
+        let selected = panel.selected;
+        let mut buttons = Vec::new();
+        if let Some(m) = view.messages.iter().find(|m| Some(m.id) == selected)
+            && current
+            && panel.pending.is_none()
+            && panel.saved.is_none()
+        {
+            let id = m.id;
+            for (i, (label, choice)) in actions(
+                m,
+                view.can_manage,
+                view.can_react,
+                panel.confirm == Some(id),
+            )
+            .into_iter()
+            .enumerate()
+            {
+                if matches!(choice, Choice::Edit)
+                    && (!panel.draft.value.is_empty()
+                        || matches!(&m.content,Content::Text{body,..} if body.chars().any(char::is_control)))
+                {
+                    continue;
+                }
+                buttons.push(
+                    div()
+                        .id(("text-action", i))
+                        .cursor_pointer()
+                        .text_sm()
+                        .child(label)
+                        .on_click(
+                            cx.listener(move |v, _, _, cx| {
+                                v.message_action(id, choice.clone(), cx)
+                            }),
+                        ),
+                );
+            }
+        }
+        let mode = match panel.mode {
+            Write::New => None,
+            Write::Reply(id) => Some(format!("Reply to #{id} · Esc cancels")),
+            Write::Edit(id) => Some(format!("Editing #{id} · Esc cancels")),
+        };
         let found = panel.found;
         let searching = panel.saved.is_some();
         let mut choices = Vec::new();
@@ -294,12 +470,25 @@ impl ServerList {
                     uniform_list(
                         "text-messages",
                         count,
-                        cx.processor(move |view, range: std::ops::Range<usize>, _, _| {
+                        cx.processor(move |view, range: std::ops::Range<usize>, _, cx| {
                             let messages = view.text_view.messages.clone();
                             range
                                 .filter_map(|i| messages.get(i))
                                 .map(|m| {
+                                    let id = m.id;
                                     div()
+                                        .id(("channel-message", id))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            if let Some(p) = &mut v.text
+                                                && p.saved.is_none()
+                                                && p.mode == Write::New
+                                            {
+                                                p.confirm = None;
+                                                p.selected = (p.selected != Some(id)).then_some(id);
+                                                cx.notify();
+                                            }
+                                        }))
                                         .h_8()
                                         .px_3()
                                         .flex()
@@ -310,7 +499,9 @@ impl ServerList {
                                             Content::Text { .. } => 0xf4f4f5,
                                             _ => 0xc3c3cb,
                                         }))
-                                        .when(found == Some(m.id), |d| d.bg(rgb(0x454563)))
+                                        .when(found == Some(m.id) || selected == Some(m.id), |d| {
+                                            d.bg(rgb(0x454563))
+                                        })
                                         .child(line(m))
                                 })
                                 .collect()
@@ -319,6 +510,10 @@ impl ServerList {
                     .track_scroll(&panel.scroll)
                     .flex_1(),
                 )
+                .when(!buttons.is_empty(), |d| {
+                    d.child(div().flex().gap_2().flex_wrap().children(buttons))
+                })
+                .when_some(mode, |d, label| d.child(div().text_sm().child(label)))
                 .when(!choices.is_empty(), |d| {
                     d.child(div().flex().flex_wrap().gap_2().children(choices))
                 })
@@ -385,6 +580,10 @@ mod tests {
                 author: "sam".into(),
                 created_at: 1,
                 edited: false,
+                mine: false,
+                reply_to: None,
+                pinned: false,
+                reactions: vec![],
                 content: if id == 2 {
                     Content::Deleted
                 } else {
@@ -409,6 +608,10 @@ mod tests {
             author_id: 2,
             created_at: 0,
             edited: false,
+            mine: false,
+            reply_to: None,
+            pinned: false,
+            reactions: vec![],
             content: Content::Text {
                 body: "hi\nthere".into(),
                 verified: true,

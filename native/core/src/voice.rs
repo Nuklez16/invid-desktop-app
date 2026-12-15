@@ -36,6 +36,8 @@ pub enum Command {
     Devices(Vec<AudioDevice>),
     /// Show a text channel: its history, then its new messages.
     OpenText(String),
+    WriteText(String, String, crate::text::Write),
+    ActText(String, u64, crate::text::Action),
     OlderText(String),
     MarkRead(String, u64),
     /// Encrypt and send a message to the open text channel.
@@ -129,6 +131,12 @@ struct Session<'a> {
 
 impl Session<'_> {
     fn publish(&mut self) -> Result<(), Error> {
+        if let Some(channel) = &self.view.text.channel {
+            let grants = self.hello["channelPermissions"][channel].as_array();
+            let has = |permission: &str| grants.is_some_and(|p| p.iter().any(|v| v == permission));
+            self.view.text.can_manage = has("text.manage");
+            self.view.text.can_react = has("text.react");
+        }
         self.refresh_share();
         let update = if self.settling.is_some() {
             Update::Synchronising
@@ -388,6 +396,22 @@ impl Session<'_> {
                     text.request(crate::text::Request::Mark(channel, id))
                 }
             }
+            Command::WriteText(channel, body, mode) => {
+                if let Some(text) = self.text.as_mut() {
+                    text.request(crate::text::Request::Send {
+                        channel,
+                        body,
+                        mode,
+                    });
+                }
+                return Ok(());
+            }
+            Command::ActText(channel, id, action) => {
+                if let Some(text) = self.text.as_mut() {
+                    text.request(crate::text::Request::Act(channel, id, action));
+                }
+                return Ok(());
+            }
             Command::OpenText(channel) => {
                 let readable = self.view.channels.iter().any(|row| match row {
                     Row::Text { id, .. } | Row::Voice { id, .. } => *id == channel,
@@ -406,7 +430,11 @@ impl Session<'_> {
             }
             Command::SendText { channel, body } => {
                 if let Some(text) = self.text.as_mut() {
-                    text.request(crate::text::Request::Send { channel, body });
+                    text.request(crate::text::Request::Send {
+                        channel,
+                        body,
+                        mode: crate::text::Write::New,
+                    });
                 }
                 return Ok(());
             }
