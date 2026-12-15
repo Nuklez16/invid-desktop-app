@@ -68,6 +68,9 @@ pub enum Command {
     Search(String),
     StopSearch,
     ClearSearch,
+    /// This server's notification settings changed: save them and follow
+    /// them for unread highlights and notifications from now on.
+    Notify(crate::voice_settings::ServerNotify),
     /// See `Command::picture`.
     Picture(
         crate::text::ServerPicture,
@@ -646,6 +649,19 @@ impl Session<'_> {
                 }
                 return Ok(());
             }
+            Command::Notify(settings) => {
+                let id = self.view.community.server.id.clone();
+                if let Some(profile) = self.profile
+                    && profile.save_server_notify(&id, &settings).is_err()
+                {
+                    self.view.voice.notice =
+                        Some("The notification settings could not be saved.".into());
+                    return self.publish();
+                }
+                if let Some(text) = self.text.as_mut() {
+                    text.notify(settings);
+                }
+            }
             Command::Search(input) => {
                 let channels = self
                     .view
@@ -774,6 +790,14 @@ impl Session<'_> {
             Command::Community(request) => {
                 let developer = matches!(request, crate::community::Request::DeveloperStats(_));
                 let away = matches!(request, crate::community::Request::AwayMessage(_));
+                if let (crate::community::Request::AwayMessage(text), Some(profile)) =
+                    (&request, self.profile)
+                {
+                    let mut saved = profile.voice_settings();
+                    saved.away_message =
+                        crate::inbox::display_text(text.trim(), crate::community::AWAY_MAX);
+                    let _ = profile.save_voice_settings(&saved);
+                }
                 if let Some((record, pending)) =
                     self.community.prepare(&mut self.view.community, request)
                 {
@@ -1630,6 +1654,9 @@ impl Connected {
         session
             .community
             .hello(&mut session.view.community, session.hello);
+        if let Some(profile) = session.profile {
+            session.view.community.away_message = profile.voice_settings().away_message;
+        }
         session.view.channels = snapshot(session.hello, &[])?.into();
         if let Some(list) = session.hello.get("members") {
             session.view.members = members(list)?;

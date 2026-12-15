@@ -24,6 +24,7 @@ pub mod sounds;
 pub mod text;
 mod video_codec;
 pub mod voice;
+pub mod voice_settings;
 #[path = "../../../src-tauri/src/voice_tls.rs"]
 mod voice_tls;
 

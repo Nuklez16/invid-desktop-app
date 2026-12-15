@@ -1,5 +1,9 @@
-//! Only signed live messages may raise a notification. Never put their
-//! bodies or sender names in the notification queue.
+//! Unread counts and notifications for text channels. Only a signed live
+//! message, from a device pinned and listed now, whose live record matches
+//! the archive and whose mentions agree with the server's, may raise one.
+//! As in 1.0.0 (the owner's decision), a notification carries the sender's
+//! name and the opened text (`Alert`), held in memory only and never
+//! logged; what the desktop shows is cut to 140 characters.
 use super::{NativeProfile, Sealed, Shared, State, e2ee};
 use crate::mentions::Mentions;
 use serde::Deserialize;
@@ -17,8 +21,40 @@ pub struct Badge {
     pub alert: Option<u64>,
 }
 
+/// The latest message allowed to notify, for the desktop notification.
+#[derive(Clone, PartialEq)]
+pub struct Alert {
+    /// Grows with each alert: show one notification per new value.
+    pub seq: u64,
+    pub channel: String,
+    pub message_id: u64,
+    pub author_id: u64,
+    /// Cleaned for display.
+    pub author: String,
+    /// The opened text, on one line, mentions still as `<@id>` tokens
+    /// (`session::View::notification` writes them as names).
+    pub text: String,
+    pub attachments: usize,
+    /// It mentions this person (after suppression): play the mention sound.
+    pub mentioned: bool,
+}
+
+impl std::fmt::Debug for Alert {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never the text.
+        f.debug_struct("Alert")
+            .field("seq", &self.seq)
+            .field("channel", &self.channel)
+            .field("message_id", &self.message_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The longest text an alert keeps, in characters.
+const ALERT_TEXT: usize = 600;
+
 pub(super) struct Policy {
-    settings: Value,
+    settings: std::sync::Mutex<crate::voice_settings::ServerNotify>,
 }
 
 fn imported(profile: Option<&NativeProfile>, key: &str) -> Value {
@@ -48,8 +84,14 @@ impl NativeProfile {
 impl Policy {
     pub(super) fn for_server(profile: Option<&NativeProfile>, server: &str) -> Self {
         Self {
-            settings: imported(profile, &format!("invid.voice.notify.{server}")),
+            settings: std::sync::Mutex::new(
+                profile.map(|p| p.server_notify(server)).unwrap_or_default(),
+            ),
         }
+    }
+    /// Follow changed settings from now on.
+    pub(super) fn set(&self, settings: crate::voice_settings::ServerNotify) {
+        *self.settings.lock().unwrap_or_else(|p| p.into_inner()) = settings;
     }
     fn classify(
         &self,
@@ -58,26 +100,23 @@ impl Policy {
         roles: &[String],
         mentions: Option<&Mentions>,
     ) -> Option<Signal> {
-        let local = &self.settings["channels"][channel];
-        if self.settings["muted"] == true || local["muted"] == true {
+        use crate::voice_settings::NotifyLevel;
+        let settings = self.settings.lock().unwrap_or_else(|p| p.into_inner());
+        if settings.muted_in(channel) {
             return None;
         }
         let mention = mentions.is_some_and(|m| {
             m.includes(
                 me,
                 roles,
-                self.settings["suppressEveryone"] == true,
-                self.settings["suppressRoles"] == true,
+                settings.suppress_everyone,
+                settings.suppress_roles,
             )
         });
-        let level = local["level"]
-            .as_str()
-            .filter(|s| *s != "default")
-            .or_else(|| self.settings["level"].as_str());
-        let notify = match level {
-            Some("nothing") => false,
-            Some("all") => true,
-            _ => mention,
+        let notify = match settings.level_in(channel) {
+            NotifyLevel::Nothing => false,
+            NotifyLevel::All => true,
+            NotifyLevel::Mentions => mention,
         };
         Some(Signal { mention, notify })
     }
@@ -98,6 +137,7 @@ pub(super) struct Activity {
     unseen: HashMap<String, BTreeMap<u64, Signal>>,
     markers: HashMap<String, usize>,
     pub(super) badges: Arc<HashMap<String, Badge>>,
+    pub(super) alert: Option<Arc<Alert>>,
 }
 
 impl Activity {
@@ -223,6 +263,19 @@ impl Shared {
                 .classify(channel, self.me, roles, opened.mentions.as_ref())
         {
             state.activity.add(channel, id, signal);
+            if signal.notify {
+                let seq = state.activity.alert.as_ref().map_or(0, |a| a.seq) + 1;
+                state.activity.alert = Some(Arc::new(Alert {
+                    seq,
+                    channel: channel.to_owned(),
+                    message_id: id,
+                    author_id: author,
+                    author: crate::community::display(&message["author"]["username"], 64),
+                    text: crate::inbox::display_text(opened.body.trim(), ALERT_TEXT),
+                    attachments: opened.attachments,
+                    mentioned: signal.mention,
+                }));
+            }
         }
     }
     pub(super) fn retry_incoming(&self, state: &mut State, channel: &str, epoch: u64) {
@@ -244,8 +297,10 @@ mod tests {
     use serde_json::json;
     #[test]
     fn notifications_respect_levels_suppression_and_mutes() {
-        let mut p = Policy {
-            settings: json!({"suppressEveryone":true,"channels":{"all":{"level":"all"},"silent":{"muted":true}}}),
+        let p = Policy {
+            settings: std::sync::Mutex::new(crate::voice_settings::ServerNotify::from_json(
+                &json!({"suppressEveryone":true,"channels":{"all":{"level":"all"},"silent":{"muted":true}}}),
+            )),
         };
         let roles = vec!["admin".to_owned()];
         let check = |c, s| p.classify(c, 11, &roles, Mentions::extract(s).as_ref());
@@ -254,7 +309,15 @@ mod tests {
         assert!(!check("default", "<@12>").unwrap().notify);
         assert!(check("all", "hello").unwrap().notify);
         assert_eq!(check("silent", "<@11>"), None);
-        p.settings["channels"]["all"]["level"] = json!("nothing");
+        let mut changed = p.settings.lock().unwrap().clone();
+        changed.set_channel(
+            "all",
+            crate::voice_settings::ChannelNotify {
+                level: Some(crate::voice_settings::NotifyLevel::Nothing),
+                muted: false,
+            },
+        );
+        p.set(changed);
         assert!(!p.classify("all", 11, &roles, None).unwrap().notify);
     }
     #[test]

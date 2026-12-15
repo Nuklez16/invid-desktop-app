@@ -13,7 +13,7 @@ use crate::{
     migration::NativeProfile,
     pins::{Trust, Verdict},
 };
-pub use activity::Badge;
+pub use activity::{Alert, Badge};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -79,6 +79,8 @@ pub struct TextView {
     pub notice: Option<String>,
     /// The server keeps a history device: its operator can read text history.
     pub operator_reads: bool,
+    /// The latest message that may raise a desktop notification.
+    pub alert: Option<Arc<Alert>>,
     /// The server-wide search (`voice::Command::Search`).
     pub search: Arc<search::Status>,
 }
@@ -682,6 +684,11 @@ impl Text {
             let _ = waiting.send(record.clone());
         }
         true
+    }
+
+    /// Notification settings changed for this server.
+    pub(crate) fn notify(&mut self, settings: crate::voice_settings::ServerNotify) {
+        self.shared.policy.set(settings);
     }
 
     pub(crate) fn trust(&mut self, trust: Trust) {
@@ -1305,10 +1312,12 @@ impl Shared {
         let Some(open) = &state.open else {
             let badges = state.activity.badges.clone();
             let search = state.search.clone();
+            let alert = state.activity.alert.clone();
             drop(state);
             self.view.send_replace(TextView {
                 badges,
                 search,
+                alert,
                 ..Default::default()
             });
             return;
@@ -1393,6 +1402,7 @@ impl Shared {
             notice: open.notice.clone(),
             operator_reads: state.history.is_some(),
             search: state.search.clone(),
+            alert: state.activity.alert.clone(),
         };
         let due = refetch && (state.fetched.get(&channel)).is_none_or(|at| at.elapsed() >= REFETCH);
         if due {

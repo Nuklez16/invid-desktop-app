@@ -372,6 +372,14 @@ pub fn snippet(text: &str, words: &[String], width: usize) -> (String, Vec<(usiz
 }
 
 /// Mentions read as names, as the chat shows them.
+pub(crate) fn names(
+    body: &str,
+    users: &HashMap<u64, String>,
+    roles: &HashMap<String, String>,
+) -> String {
+    named(body, users, roles)
+}
+
 fn named(body: &str, users: &HashMap<u64, String>, roles: &HashMap<String, String>) -> String {
     let mut out = String::with_capacity(body.len());
     let mut rest = body;

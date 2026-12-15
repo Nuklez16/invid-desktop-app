@@ -155,6 +155,7 @@ try {
   assert.equal(last.body, "");
   console.log(`A member answered e2ee.rekey: epochs ${epochs.join(", ")}; the last message is sealed with epoch 2`);
   console.log("Reactions named who gave them, an attachment opened and decoded in memory, and searches matched words, from:, has: and in: across channels and threads");
+  console.log("Notifications named the sender and text, and followed the levels nothing, muted channel and all messages");
   console.log("Native text checks passed");
 } finally {
   for (const process of children) if (process.exitCode === null && process.signalCode === null) process.kill();

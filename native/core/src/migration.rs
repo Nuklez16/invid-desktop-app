@@ -374,20 +374,26 @@ impl NativeProfile {
             .and_then(|p| p.preferences.get("invid.voice.prefs"))
             .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
             .unwrap_or_default();
-        let kept = prefs["rememberMute"] != false;
-        let deafened = kept && prefs["deafened"] == true;
+        // Saved here since, else as 1.0.0 left them.
+        let saved = self.voice_settings();
+        let kept = saved.remember_mute;
+        let deafened = kept && saved.deafened;
         let open = prefs["transmit"]
             .as_str()
             .is_none_or(|mode| mode == "voice");
-        (
-            deafened || !open || (kept && prefs["muted"] == true),
-            deafened,
-        )
+        (deafened || !open || (kept && saved.muted), deafened)
     }
 
     /// Carry mute and deafen across servers and reconnects in this run.
+    /// When the person keeps them (`VoiceSettings::remember_mute`), they
+    /// are saved for the next launch too.
     pub(crate) fn remember_mute(&self, muted: bool, deafened: bool) {
         *self.mute.lock().unwrap_or_else(|p| p.into_inner()) = Some((muted, deafened));
+        let mut saved = self.voice_settings();
+        if saved.remember_mute && (saved.muted, saved.deafened) != (muted, deafened) {
+            (saved.muted, saved.deafened) = (muted, deafened);
+            let _ = self.save_voice_settings(&saved);
+        }
     }
 
     /// Delete this computer's device and text keys for an account on a

@@ -539,6 +539,69 @@ impl Community {
     }
 }
 
+/// The longest notification body, in characters (1.0.0's NOTIFY_BODY_MAX).
+pub const NOTIFY_BODY_MAX: usize = 140;
+
+impl crate::session::View {
+    /// A message notification as 1.0.0 showed it: "Server · #channel" and
+    /// "author: text" on one line, mentions as names, cut to 140 characters.
+    pub fn notification(&self, alert: &crate::text::Alert) -> (String, String) {
+        let channel = self
+            .channels
+            .iter()
+            .find_map(|row| match row {
+                crate::sidebar::Row::Voice { id, name, .. }
+                | crate::sidebar::Row::Text { id, name, .. }
+                    if *id == alert.channel =>
+                {
+                    Some(name.clone())
+                }
+                _ => None,
+            })
+            .or_else(|| {
+                self.text
+                    .thread
+                    .as_ref()
+                    .filter(|t| t.id == alert.channel)
+                    .map(|t| t.name.clone())
+            })
+            .unwrap_or_else(|| "thread".into());
+        let title = format!("{} · #{channel}", self.community.server.name);
+        let mut users: HashMap<u64, String> = self
+            .community
+            .known
+            .iter()
+            .flatten()
+            .map(|m| (m.user_id, m.name.clone()))
+            .collect();
+        users.extend(self.members.iter().map(|m| (m.id, m.username.clone())));
+        let roles: HashMap<String, String> = self
+            .community
+            .roles
+            .iter()
+            .map(|r| (r.id.clone(), r.name.clone()))
+            .collect();
+        let text = crate::text::search::names(&alert.text, &users, &roles);
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let line = format!(
+            "{}: {}",
+            alert.author,
+            if text.is_empty() {
+                "Sent an attachment"
+            } else {
+                &text
+            }
+        );
+        let body = if line.chars().count() > NOTIFY_BODY_MAX {
+            let cut: String = line.chars().take(NOTIFY_BODY_MAX - 1).collect();
+            format!("{}…", cut.trim_end())
+        } else {
+            line
+        };
+        (title, body)
+    }
+}
+
 /// What the session does after a reply.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Follow {
@@ -1019,6 +1082,60 @@ impl Tracker {
 #[cfg(test)]
 mod picture_tests {
     use super::*;
+
+    #[test]
+    fn notifications_read_as_1_0_0_wrote_them() {
+        let mut view = crate::session::View {
+            channels: vec![crate::sidebar::Row::Text {
+                id: "c1".into(),
+                name: "general".into(),
+                details: Default::default(),
+                can_send: true,
+            }]
+            .into(),
+            members: vec![crate::session::Member {
+                id: 5,
+                username: "Sam".into(),
+                ..Default::default()
+            }]
+            .into(),
+            voice: Default::default(),
+            text: Default::default(),
+            board: Default::default(),
+            community: Default::default(),
+        };
+        view.community.server.name = "Home".into();
+        let alert = crate::text::Alert {
+            seq: 1,
+            channel: "c1".into(),
+            message_id: 9,
+            author_id: 6,
+            author: "Ana".into(),
+            text: "hi   <@5> there".into(),
+            attachments: 0,
+            mentioned: true,
+        };
+        assert_eq!(
+            view.notification(&alert),
+            ("Home · #general".into(), "Ana: hi @Sam there".into())
+        );
+        let long = crate::text::Alert {
+            channel: "gone".into(),
+            text: "x".repeat(500),
+            ..alert.clone()
+        };
+        let (title, body) = view.notification(&long);
+        assert_eq!(title, "Home · #thread");
+        assert_eq!(body.chars().count(), NOTIFY_BODY_MAX);
+        assert!(body.ends_with('…'));
+        let empty = crate::text::Alert {
+            text: String::new(),
+            attachments: 1,
+            ..alert.clone()
+        };
+        assert_eq!(view.notification(&empty).1, "Ana: Sent an attachment");
+        assert!(!format!("{alert:?}").contains("there"));
+    }
 
     #[test]
     fn category_pictures_stay_on_their_path() {

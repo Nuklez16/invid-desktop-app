@@ -471,6 +471,71 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
             .is_some_and(|b| b.mentions == 1 && b.alert.is_some())
     })
     .await?;
+    // The notification says who wrote what, as 1.0.0's did.
+    let alert = b.view.text.alert.clone().expect("an alert");
+    assert_eq!(
+        (
+            alert.channel.as_str(),
+            alert.author.as_str(),
+            alert.text.as_str(),
+            alert.mentioned
+        ),
+        (
+            child.as_str(),
+            format!("probe{first}").as_str(),
+            "background <@12>",
+            true
+        )
+    );
+    // Notification levels: nothing still counts unread, a muted channel
+    // counts nothing, and all messages notifies without a mention.
+    use invid_core::voice_settings::{ChannelNotify, NotifyLevel, ServerNotify};
+    let unread = |v: &View| v.text.badges.get(&child).map_or(0, |b| b.unread);
+    let before = unread(&b.view);
+    b.feed.voice(Command::Notify(ServerNotify {
+        level: NotifyLevel::Nothing,
+        ..Default::default()
+    }));
+    a.feed.voice(Command::SendText {
+        channel: child.clone(),
+        body: "quiet <@12>".into(),
+    });
+    b.until("unread without an alert", 30, |v| unread(v) == before + 1)
+        .await?;
+    assert_eq!(b.view.text.alert.as_ref().map(|a| a.seq), Some(alert.seq));
+    let mut muted = ServerNotify::default();
+    muted.set_channel(
+        &child,
+        ChannelNotify {
+            level: None,
+            muted: true,
+        },
+    );
+    b.feed.voice(Command::Notify(muted));
+    a.feed.voice(Command::SendText {
+        channel: child.clone(),
+        body: "muted <@12>".into(),
+    });
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    b.feed.voice(Command::Notify(ServerNotify {
+        level: NotifyLevel::All,
+        ..Default::default()
+    }));
+    a.feed.voice(Command::SendText {
+        channel: child.clone(),
+        body: "plain words".into(),
+    });
+    b.until("an alert at all messages", 30, |v| {
+        v.text
+            .alert
+            .as_ref()
+            .is_some_and(|a| a.text == "plain words")
+    })
+    .await?;
+    let last = b.view.text.alert.clone().unwrap();
+    assert!(!last.mentioned && last.seq == alert.seq + 1);
+    // The muted message was never counted.
+    assert_eq!(unread(&b.view), before + 2);
     // Searching every channel: words, filters, and a stop.
     b.feed.voice(Command::Search("rekey".into()));
     b.until("a word search", 60, |v| {
