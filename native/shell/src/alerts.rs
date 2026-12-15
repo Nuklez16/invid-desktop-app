@@ -27,7 +27,7 @@ pub(super) struct Alerts {
 
 const PREF: &str = "native-mute-notifications-v1";
 
-fn load_quiet(root: &std::path::Path) -> Option<bool> {
+pub(super) fn load_quiet(root: &std::path::Path) -> Option<bool> {
     use std::io::Read;
     let mut data = Vec::new();
     std::fs::File::open(root.join(PREF))
@@ -42,7 +42,7 @@ fn load_quiet(root: &std::path::Path) -> Option<bool> {
     }
 }
 
-fn save_quiet(root: &std::path::Path, quiet: bool) -> std::io::Result<()> {
+pub(super) fn save_quiet(root: &std::path::Path, quiet: bool) -> std::io::Result<()> {
     use std::io::Write;
     let mut tmp = tempfile::NamedTempFile::new_in(root)?;
     tmp.write_all(if quiet { b"1" } else { b"0" })?;
@@ -198,6 +198,7 @@ impl ServerList {
     }
     pub(super) fn toggle_alerts(&mut self, cx: &mut Context<Self>) {
         self.alerts.quiet = !self.alerts.quiet;
+        crate::tray::set_notifications_muted(cx, self.alerts.quiet);
         if self.alerts.quiet {
             for tag in [INBOX, CHANNEL] {
                 cx.dismiss_system_notification(tag).detach();

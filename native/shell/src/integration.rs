@@ -1,5 +1,6 @@
 //! The profile lock owns the running instance. A second launch can ask it to
 //! show its window by creating an empty file beside the lock.
+use crate::tray::{Action, Tray};
 use gpui::{App, Render, Task, WindowHandle};
 use std::{
     fs::{self, File, Metadata},
@@ -113,9 +114,12 @@ pub fn open_on_launch<V: Render>(
     cx: &mut App,
     root: PathBuf,
     hidden: bool,
+    initially_muted: bool,
     open: impl FnOnce(&mut App) -> Task<gpui::Result<WindowHandle<V>>> + 'static,
+    mut toggle_notifications: impl FnMut(Option<WindowHandle<V>>, &mut App) + 'static,
 ) {
     let executor = cx.background_executor().clone();
+    let mut tray = Tray::start(cx, initially_muted);
     let mut open = Some(open);
     let initial = (!hidden).then(|| open.take().unwrap()(cx));
     cx.spawn(async move |cx| {
@@ -124,7 +128,22 @@ pub fn open_on_launch<V: Render>(
         loop {
             if let Some(task) = opening.take() {
                 match task.await {
-                    Ok(handle) => window = Some(handle),
+                    Ok(handle) => {
+                        let available = tray.availability();
+                        let _ = cx.update(|app| {
+                            handle.update(app, |_, win, cx| {
+                                win.on_window_should_close(cx, move |win, _| {
+                                    if available.get() {
+                                        win.minimize_window();
+                                        false
+                                    } else {
+                                        true
+                                    }
+                                });
+                            })
+                        });
+                        window = Some(handle);
+                    }
                     Err(err) => {
                         eprintln!("Cannot open the Invid window: {err}");
                         cx.update(|app| app.quit());
@@ -132,10 +151,25 @@ pub fn open_on_launch<V: Render>(
                     }
                 }
             }
-            let requested = {
+            let mut requested = {
                 let root = root.clone();
                 executor.spawn(async move { take_activation(&root) }).await
             };
+            tray.refresh(&executor);
+            for _ in 0..16 {
+                match tray.next_action() {
+                    Some(Action::Open) => requested = true,
+                    Some(Action::ToggleNotifications) => {
+                        cx.update(|app| toggle_notifications(window, app));
+                    }
+                    Some(Action::Quit) => {
+                        drop(tray);
+                        cx.update(|app| app.quit());
+                        return;
+                    }
+                    None => break,
+                }
+            }
             if requested {
                 if let Some(handle) = window {
                     if cx

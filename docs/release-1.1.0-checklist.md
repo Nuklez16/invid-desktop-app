@@ -1,6 +1,6 @@
 # Invid 1.1.0 — development and release checklist
 
-Moves Invid Desktop (Tauri + Preact → native Rust/GPUI, `native/`) and Invid Voice Server (Node.js → native Rust, `/srv/invid-voice-server/native/`) to 1.1.0. Status as of 15 December 2026: 55 of 73 work items implemented (75%), including 30 tested on Linux. Counts exclude standing rules and give each item equal weight. Both repositories' `develop` branches hold all finished work; nothing is on `master`.
+Moves Invid Desktop (Tauri + Preact → native Rust/GPUI, `native/`) and Invid Voice Server (Node.js → native Rust, `/srv/invid-voice-server/native/`) to 1.1.0. Status as of 15 December 2026: 56 of 74 work items implemented (76%), including 30 tested on Linux. Counts exclude standing rules and give each item equal weight. Both repositories' `develop` branches hold all finished work; nothing is on `master`.
 
 Evidence for each item lives in `docs/native/README.md` (desktop, including the feature parity matrix) and `docs/native-migration.md` in the server repository.
 
@@ -52,7 +52,8 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 
 - [~] Server list, channels and members, voice bar, Settings (audio profile and audio controls), text panel, member action menu, stage, inbox. Compiled and unit-tested. Xvfb covered welcome and Audio. Check all screens on the target desktops.
 - [~] Window position and size remembered; UI refresh paused while hidden.
-- [ ] Title bar, account menu, presence and idle status, tray.
+- [ ] Title bar, account menu, presence and idle status.
+- [~] Tray controls. Xvfb verified Open, Mute and Quit with early and late Linux tray hosts. Check Windows and desktop minimize behavior.
 - [~] Single instance and autostart. Linux activation tested under Xvfb. Check desktop login and Windows.
 - [ ] Settings tabs beyond Audio: shortcuts, away, security, diagnostics; tab order, scaling, reduced motion.
 - [ ] Channel tree context menus and drag; server log.

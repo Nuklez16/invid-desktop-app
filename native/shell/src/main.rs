@@ -10,6 +10,7 @@ mod settings;
 mod spelling;
 mod stage;
 mod text;
+mod tray;
 use gpui::{App, Context, Window, WindowOptions, div, prelude::*, rgb, uniform_list};
 use invid_core::{
     discovery::{Discovery, Failure},
@@ -1466,20 +1467,32 @@ fn main() -> ExitCode {
                 })
             },
         );
-        cx.set_app_identity(integration::APP_ID, "Invid");
         cx.activate(true);
         window
     };
     gpui_platform::application().run(move |cx: &mut App| {
+        cx.set_app_identity(integration::APP_ID, "Invid");
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
         })
         .detach();
-        integration::open_on_launch(cx, root, hidden, open);
+        let muted = alerts::load_quiet(&root).unwrap_or_else(|| profile.mute_notifications());
+        integration::open_on_launch(cx, root.clone(), hidden, muted, open, move |window, app| {
+            if let Some(handle) = window {
+                let _ = handle.update(app, |view, _, cx| view.toggle_alerts(cx));
+            } else {
+                let muted = !tray::notifications_muted(app);
+                if alerts::save_quiet(&root, muted).is_ok() {
+                    tray::set_notifications_muted(app, muted);
+                } else {
+                    eprintln!("Could not save the notification preference.");
+                }
+            }
+        });
     });
     worker.shutdown();
-    drop(profile);
+
     ExitCode::SUCCESS
 }

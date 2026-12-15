@@ -22,7 +22,9 @@ tempfile = "3"
 # The window's handle, for the engine's share window (src/stage.rs).
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
+tray-icon = { version = "=0.27.0", default-features = false }
 windows-registry = "=0.6.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "=0.14.3", default-features = false, features = ["async-io", "global_shortcuts"] }
+ksni = { version = "=0.3.6", default-features = false, features = ["async-io"] }
