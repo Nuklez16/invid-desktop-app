@@ -117,7 +117,7 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 ## M8 — Screen sharing and video
 
 - [x] Share and watch through the engine's encrypted share pipeline; refused before capture where not allowed (tested with a synthetic source through real H.264 and SFrame).
-- [~] Real capture through the PipeWire portal on Linux and Windows Graphics Capture; the stage on screen; first codec download from Cisco.
+- [~] Linux ScreenCast portal and PipeWire delivered changing frames from private Sway. Check interactive consent, Windows Graphics Capture, the visible stage and first codec download from Cisco.
 - [~] Windows GNU desktop executable linked with capture, stage and 16 verified GPUI shaders. Check MSVC and run on Windows.
 
 ## Packaging, migration and release
