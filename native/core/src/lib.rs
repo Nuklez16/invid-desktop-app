@@ -6,6 +6,7 @@ pub mod bookmarks_sync;
 mod device;
 pub mod discovery;
 mod e2ee;
+pub mod inbox;
 pub mod migration;
 pub mod moderation;
 mod pins;

@@ -36,3 +36,6 @@ test-source = ["invid-capture/test-source"]
 [[example]]
 name = "share_probe"
 required-features = ["test-source"]
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
