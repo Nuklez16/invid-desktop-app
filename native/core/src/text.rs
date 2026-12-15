@@ -53,6 +53,8 @@ pub struct TextView {
     pub has_before: bool,
     pub pins: Option<Arc<Vec<Message>>>,
     pub parent: Option<String>,
+    pub thread: Option<Thread>,
+    pub started_thread: bool,
     pub threads: Option<Arc<Vec<Thread>>>,
     pub archived: bool,
     pub can_create: bool,
@@ -125,6 +127,7 @@ pub struct Thread {
     pub name: String,
     pub parent_id: String,
     pub origin_id: Option<u64>,
+    pub creator_id: Option<u64>,
     pub count: u64,
     pub locked: bool,
     pub archived: bool,
@@ -148,6 +151,8 @@ impl Thread {
 pub enum Threads {
     List(bool),
     Create(String, Option<u64>),
+    Archive(bool),
+    Lock(bool),
     Hide,
 }
 
@@ -297,6 +302,7 @@ impl Access {
 /// The open channel's messages as the server sent them, re-read whenever a
 /// key arrives.
 struct Open {
+    thread: Option<Thread>,
     parent: Option<String>,
     threads: Option<Arc<Vec<Thread>>>,
     archived: bool,
@@ -570,6 +576,15 @@ impl Text {
                     drop(state);
                     self.request(Request::Threads(parent.into(), Threads::List(archived)));
                 } else if o.parent.as_deref() == Some(parent)
+                    && event["event"] == "thread"
+                    && let Ok(thread) = Thread::deserialize(&event["thread"])
+                    && thread.id == o.channel
+                    && thread.valid(parent, thread.archived)
+                {
+                    o.thread = Some(thread);
+                    drop(state);
+                    shared.publish();
+                } else if o.parent.as_deref() == Some(parent)
                     && event["threadId"] == o.channel
                     && event["event"] == "thread.deleted"
                 {
@@ -601,6 +616,40 @@ impl Text {
     pub(crate) fn request(&mut self, request: Request) {
         let shared = self.shared.clone();
         match request {
+            Request::Threads(channel, action @ (Threads::Lock(_) | Threads::Archive(_))) => {
+                let owner = {
+                    let state = shared.lock();
+                    let Some(open) = state
+                        .open
+                        .as_ref()
+                        .filter(|o| o.channel == channel && o.thread.is_some())
+                    else {
+                        return;
+                    };
+                    open.owner.clone()
+                };
+                let mut request = json!({"op":"thread.update","threadId":channel});
+                match action {
+                    Threads::Lock(value) => request["locked"] = json!(value),
+                    Threads::Archive(value) => request["archived"] = json!(value),
+                    _ => unreachable!(),
+                }
+                self.spawn(async move {
+                    let success = shared
+                        .ask(request)
+                        .await
+                        .is_ok_and(|reply| reply["ok"] == true);
+                    if let Some(open) = shared
+                        .lock()
+                        .open
+                        .as_mut()
+                        .filter(|o| Arc::ptr_eq(&o.owner, &owner))
+                    {
+                        open.notice = (!success).then(|| "Could not change this thread.".into());
+                    }
+                    shared.publish();
+                });
+            }
             Request::Threads(channel, action) => {
                 let token = Arc::new(());
                 let archived = matches!(action, Threads::List(true));
@@ -742,16 +791,20 @@ impl Text {
                     if state.open.as_ref().is_some_and(|o| o.channel == channel) {
                         return;
                     }
-                    if let Some(id) = &parent
-                        && !state.open.as_ref().is_some_and(|o| {
-                            o.channel == *id
-                                && o.threads
-                                    .as_ref()
-                                    .is_some_and(|list| list.iter().any(|t| t.id == channel))
-                        })
-                    {
-                        return;
-                    }
+                    let thread = if let Some(id) = &parent {
+                        let Some(thread) = state
+                            .open
+                            .as_ref()
+                            .filter(|o| o.channel == *id)
+                            .and_then(|o| o.threads.as_ref())
+                            .and_then(|list| list.iter().find(|t| t.id == channel))
+                        else {
+                            return;
+                        };
+                        Some(thread.clone())
+                    } else {
+                        None
+                    };
                     // Keep this binding for in-flight writes even after navigation.
                     if let Some(id) = &parent {
                         let bound = state
@@ -764,6 +817,7 @@ impl Text {
                         }
                     }
                     state.open = Some(Open {
+                        thread,
                         parent,
                         threads: None,
                         archived: false,
@@ -1019,6 +1073,11 @@ impl Shared {
             messages: Arc::new(messages),
             pins,
             parent: open.parent.clone(),
+            thread: open.thread.clone(),
+            started_thread: open
+                .thread
+                .as_ref()
+                .is_some_and(|t| t.creator_id == Some(self.me)),
             threads: open.threads.clone(),
             archived: open.archived,
             can_create: false,

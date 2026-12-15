@@ -81,7 +81,9 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 - [~] GPUI message actions, including pin and unpin.
 - [x] Thread creation, listing and encrypted exchange with separate epochs and inherited permissions. Registration restores read markers and channel overrides.
 - [~] Thread creation, opening and listing open and archived threads in GPUI.
-- [ ] Text channel extras: attachment transfers and thread archive and lock controls.
+- [x] Live thread lock, unlock, archive and reopen events through the Rust server.
+- [~] GPUI thread management and parent navigation.
+- [ ] Text channel attachment transfers.
 - [~] Invid.au messaging: inbox, threads, send/edit/delete/react, pin/mute/archive, friends and requests, block, compose from friends; polling with backoff.
 - [~] Inbox replies, group participants, unblock and multiline composition.
 - [~] New message recipient picker, including username search and group composition.

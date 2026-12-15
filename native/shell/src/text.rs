@@ -210,7 +210,14 @@ impl ServerList {
             }
             return;
         }
-        if panel.draft.composing() || panel.draft.value.trim().is_empty() || self.text_view.sending
+        if self
+            .text_view
+            .thread
+            .as_ref()
+            .is_some_and(|t| t.locked && !self.text_view.can_manage)
+            || panel.draft.composing()
+            || panel.draft.value.trim().is_empty()
+            || self.text_view.sending
         {
             return;
         }
@@ -526,6 +533,71 @@ impl ServerList {
                                 p.origin = origin;
                                 p.selected = None;
                                 cx.notify();
+                            }
+                        })),
+                );
+            }
+        }
+        if let Some(thread) = view.thread.as_ref().filter(|_| current) {
+            if thread.locked {
+                state.push(if view.can_manage {
+                    "Locked"
+                } else {
+                    "Locked · only moderators may post"
+                });
+            }
+            if thread.archived {
+                state.push("Archived · posting reopens this thread");
+            }
+            let mut changes = Vec::new();
+            if view.can_manage || (view.started_thread && !thread.locked) {
+                changes.push((
+                    if thread.archived {
+                        "Unarchive"
+                    } else {
+                        "Archive"
+                    },
+                    Threads::Archive(!thread.archived),
+                ));
+            }
+            if view.can_manage {
+                changes.push((
+                    if thread.locked { "Unlock" } else { "Lock" },
+                    Threads::Lock(!thread.locked),
+                ));
+            }
+            for (i, (label, action)) in changes.into_iter().enumerate() {
+                let id = channel.clone();
+                thread_bar = thread_bar.child(
+                    div()
+                        .id(("thread-action", i))
+                        .cursor_pointer()
+                        .child(label)
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.say(Command::Threads(id.clone(), action.clone()), cx);
+                        })),
+                );
+            }
+            if navigate
+                && let Some((parent, title)) = self.channels.iter().find_map(|row| match row {
+                    super::Row::Text { id, name, .. } | super::Row::Voice { id, name, .. }
+                        if *id == thread.parent_id =>
+                    {
+                        Some((id.clone(), name.clone()))
+                    }
+                    _ => None,
+                })
+            {
+                thread_bar = thread_bar.child(
+                    div()
+                        .id("back-channel")
+                        .cursor_pointer()
+                        .child(format!("Back to {title}"))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if v.text.as_ref().is_some_and(|p| {
+                                p.draft.value.is_empty() && p.saved.is_none() && p.pending.is_none()
+                            }) {
+                                v.open_text(parent.clone(), title.clone(), cx);
                             }
                         })),
                 );

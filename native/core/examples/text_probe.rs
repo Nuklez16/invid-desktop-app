@@ -347,6 +347,23 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
     assert!(a.view.text.write_ok, "{:?}", a.view.text.notice);
     b.until("thread message", 20, |v| shows(v, first, "child message"))
         .await?;
+    assert!(a.view.text.can_manage && a.view.text.started_thread);
+    assert!(!b.view.text.can_manage && !b.view.text.started_thread);
+    for (lock, archive) in [(true, false), (true, true), (false, true), (false, false)] {
+        let action = if b.view.text.thread.as_ref().unwrap().locked != lock {
+            Threads::Lock(lock)
+        } else {
+            Threads::Archive(archive)
+        };
+        a.feed.voice(Command::Threads(child.clone(), action));
+        b.until("live thread status", 20, |v| {
+            v.text
+                .thread
+                .as_ref()
+                .is_some_and(|t| t.locked == lock && t.archived == archive)
+        })
+        .await?;
+    }
     for peer in [a, b] {
         peer.feed.disconnect().await?;
     }

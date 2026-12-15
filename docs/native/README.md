@@ -167,3 +167,5 @@ Type @ and part of a name to pick a recipient or participant. Emoji opens the sa
 Threads and Archived threads list the current channel’s conversations. New thread takes a server-visible name in an empty composer. Select a message first to attach a thread to it. The desktop resolves channel grants against the parent while using the thread ID for encryption.
 
 The protected fixture loads a saved read marker at 17 and advances it to 53. It then creates a thread on a message after the parent reaches epoch 2. Another client opens the thread and verifies a live message. SQLite shows an empty body, a separate thread epoch 1, and key wraps for the two readers only. A third registered device denied access to the parent sees no override for it and gets no wrap. The desktop consumes roles, overrides, presence, history and read markers received during registration.
+
+The creator can archive or reopen an unlocked thread. Channel managers can also lock and unlock it. The fixture checks that a second reader sees all four changes. The GPUI controls and Back to channel still need a display check.
