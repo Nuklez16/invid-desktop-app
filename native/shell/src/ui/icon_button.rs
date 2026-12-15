@@ -193,7 +193,11 @@ impl RenderOnce for IconButton {
                     .hover_color(group, lit),
             )
             .children(self.children)
-            .when(self.tooltip, |d| d.tooltip(tooltip(label)))
+            // A browser hides a `title` once the button is pressed; at least
+            // keep it off the menu or popover the button opened.
+            .when(self.tooltip && self.expanded != Some(true), |d| {
+                d.tooltip(tooltip(label))
+            })
             .when(ring, |d| d.child(focus::ring(theme::RADIUS_CONTROL)))
             .when_some(on_click, |d, handler| {
                 d.on_click(move |event, window, cx| handler(event, window, cx))

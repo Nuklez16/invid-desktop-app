@@ -140,7 +140,8 @@ type KeyHook = Box<dyn Fn(FieldKey, &mut Window, &mut Context<TextField>) -> boo
 type PasteHook = Box<dyn Fn(&ClipboardItem, &mut Window, &mut Context<TextField>) -> bool>;
 /// Extra right-click items for a byte offset into the value, such as spelling
 /// suggestions for the word under the pointer.
-type MenuHook = Box<dyn Fn(usize, &mut Window, &mut Context<TextField>) -> Vec<context_menu::Item>>;
+type MenuHook =
+    Box<dyn Fn(&TextField, usize, &mut Window, &mut Context<TextField>) -> Vec<context_menu::Item>>;
 
 pub struct TextField {
     focus: FocusHandle,
@@ -150,6 +151,9 @@ pub struct TextField {
     leading_icon: Option<&'static str>,
     /// Room kept on the right for a button the owner lays over the field.
     trailing_space: bool,
+    /// Top and bottom padding of a bare field, inside it (clicks there
+    /// reach the field, as in a padded textarea).
+    bare_padding: gpui::Rems,
     disabled: bool,
     /// Multi-line fields grow with their text up to this many pixels.
     max_height: Option<gpui::Rems>,
@@ -240,6 +244,7 @@ impl TextField {
             chrome: FieldChrome::Default,
             leading_icon: None,
             trailing_space: false,
+            bare_padding: sp(0.),
             disabled: false,
             max_height: None,
             text_size: None,
@@ -283,6 +288,13 @@ impl TextField {
         self
     }
 
+    /// Top and bottom padding for a `FieldChrome::Bare` field, part of the
+    /// field so that pointer presses there place the caret or open its menu.
+    pub fn bare_padding(mut self, padding: gpui::Rems) -> Self {
+        self.bare_padding = padding;
+        self
+    }
+
     pub fn chrome(mut self, chrome: FieldChrome) -> Self {
         self.chrome = chrome;
         self
@@ -319,7 +331,13 @@ impl TextField {
     /// Adds items above Cut, Copy and Paste in the right-click menu.
     pub fn on_context_menu(
         mut self,
-        hook: impl Fn(usize, &mut Window, &mut Context<TextField>) -> Vec<context_menu::Item> + 'static,
+        hook: impl Fn(
+            &TextField,
+            usize,
+            &mut Window,
+            &mut Context<TextField>,
+        ) -> Vec<context_menu::Item>
+        + 'static,
     ) -> Self {
         self.on_menu = Some(Box::new(hook));
         self
@@ -353,7 +371,13 @@ impl TextField {
     /// `on_context_menu` for a field already made.
     pub fn set_menu_hook(
         &mut self,
-        hook: impl Fn(usize, &mut Window, &mut Context<TextField>) -> Vec<context_menu::Item> + 'static,
+        hook: impl Fn(
+            &TextField,
+            usize,
+            &mut Window,
+            &mut Context<TextField>,
+        ) -> Vec<context_menu::Item>
+        + 'static,
     ) {
         self.on_menu = Some(Box::new(hook));
     }
@@ -674,7 +698,9 @@ impl TextField {
         let mut items = Vec::new();
         if let (Some(hook), Some(index)) = (self.on_menu.take(), self.index_at(event.position)) {
             let at = crate::prompt::byte(&self.buffer.value, index).unwrap_or(0);
-            items = hook(at, window, cx);
+            // The hook gets the field itself: it is being updated, so the
+            // hook cannot read it through its entity.
+            items = hook(self, at, window, cx);
             self.on_menu = Some(hook);
             if !items.is_empty() {
                 items.push(context_menu::Item::Separator);
@@ -932,6 +958,7 @@ impl Render for TextField {
                     .bg(self.background)
                     .when(focused, |d| d.shadow(theme::focus_ring()))
             })
+            .when(!boxed, |d| d.py(self.bare_padding))
             .when(self.disabled, |d| d.opacity(0.5).cursor(CursorStyle::Arrow))
             .when_some(self.leading_icon, |d, name| {
                 d.child(
