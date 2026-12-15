@@ -108,8 +108,15 @@ impl ServerList {
         self.alerts.clear_inbox(cx);
         cx.notify();
     }
+    fn set_account_menu(&mut self, open: bool, cx: &mut Context<Self>) {
+        if !open || (self.prompt.is_none() && !self.account_busy && self.settings.is_none()) {
+            self.identity.menu = open;
+            cx.notify();
+        }
+    }
+
     pub fn account_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        div()
+        let mut button = div()
             .id("account-menu")
             .cursor_pointer()
             .text_sm()
@@ -122,12 +129,21 @@ impl ServerList {
             .aria_label("Account")
             .aria_expanded(self.identity.menu)
             .on_click(cx.listener(|view, _, _, cx| {
-                if view.prompt.is_none() && !view.account_busy && view.settings.is_none() {
-                    view.identity.menu = !view.identity.menu;
-                    cx.notify();
-                }
-            }))
+                view.set_account_menu(!view.identity.menu, cx);
+            }));
+        // UI Automation exposes ExpandCollapse instead of Invoke for this control.
+        for (action, open) in [
+            (gpui::AccessibleAction::Expand, true),
+            (gpui::AccessibleAction::Collapse, false),
+        ] {
+            let view = cx.weak_entity();
+            button = button.on_a11y_action(action, move |_, _, app| {
+                let _ = view.update(app, |view, cx| view.set_account_menu(open, cx));
+            });
+        }
+        button
     }
+
     pub fn account_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let user = self.identity.user.as_ref();
         div()

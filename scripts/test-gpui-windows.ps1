@@ -8,7 +8,7 @@ $seed = (Resolve-Path "target/debug/examples/seed_profile.exe").Path
 # Exercise the explicit Quit action through the same UI Automation provider
 # a screen reader uses. Restrict all searches to the synthetic profile window.
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-function Invoke-InvidButton([IntPtr]$Handle, [string]$Name) {
+function Invoke-InvidButton([IntPtr]$Handle, [string]$Name, [string]$Action = 'Invoke') {
     $window = [System.Windows.Automation.AutomationElement]::FromHandle($Handle)
     $match = [System.Windows.Automation.PropertyCondition]::new(
         [System.Windows.Automation.AutomationElement]::NameProperty, $Name)
@@ -16,8 +16,17 @@ function Invoke-InvidButton([IntPtr]$Handle, [string]$Name) {
     do {
         $element = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $match)
         if ($element) {
-            $pattern = $element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-            $pattern.Invoke()
+            if ($Action -eq 'Invoke') {
+                $element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+            } else {
+                $pattern = $element.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+                if ($Action -eq 'Expand') { $pattern.Expand() } else { $pattern.Collapse() }
+                $expected = if ($Action -eq 'Expand') { 'Expanded' } else { 'Collapsed' }
+                while ($pattern.Current.ExpandCollapseState.ToString() -ne $expected) {
+                    if ([DateTime]::UtcNow -gt $deadline) { throw "$Name did not become $expected" }
+                    Start-Sleep -Milliseconds 100
+                }
+            }
             return
         }
         Start-Sleep -Milliseconds 200
@@ -46,7 +55,9 @@ try {
         if ((Get-FileHash (Join-Path $root 'native-profile-v1.sealed')).Hash -ne $original) {
             throw 'Profile changed during import or restart.'
         }
-        Invoke-InvidButton $proc.MainWindowHandle 'Account'
+        Invoke-InvidButton $proc.MainWindowHandle 'Account' 'Expand'
+        Invoke-InvidButton $proc.MainWindowHandle 'Account' 'Collapse'
+        Invoke-InvidButton $proc.MainWindowHandle 'Account' 'Expand'
         Invoke-InvidButton $proc.MainWindowHandle 'Quit Invid'
         if (!$proc.WaitForExit(10000) -or $proc.ExitCode -ne 0) {
             throw "GPUI did not exit cleanly after $phase."
