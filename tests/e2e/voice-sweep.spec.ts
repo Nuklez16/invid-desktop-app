@@ -171,7 +171,7 @@ test("cancelling a slow connect stops it: the app does not connect anyway once t
   await expect(page.getByRole("region", { name: "Sweep Server" })).toBeHidden();
   await expect(page.getByText(/Connecting to|Awaiting connect retry|Reconnecting… attempt/)).toBeHidden();
   // The cancelled connect saved nothing, and a new connect works as usual.
-  expect(JSON.parse(await page.evaluate(() => localStorage.getItem("invid.voice.servers") || "[]"))).toEqual([]);
+  expect(await page.evaluate(id => JSON.parse(localStorage.getItem(`invid.voice.servers.${id}`) ?? "[]"), ana.id)).toEqual([]);
   await page.unroute("**/api/info");
   await page.getByRole("region", { name: address }).getByRole("button", { name: "Connect", exact: true }).click();
   await expect(page.getByRole("region", { name: "Sweep Server" })).toBeVisible();
