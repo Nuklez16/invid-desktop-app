@@ -21,6 +21,9 @@ pub enum Input {
     Meter(std::sync::Weak<std::sync::atomic::AtomicU32>),
     #[cfg(devices)]
     Surface(u64, Option<invid_devices::video::Surface>),
+    /// An endpoint appeared or disappeared. Permit another open if the
+    /// previous default had exhausted the retry budget.
+    DevicesChanged,
     Local(String),
     Server(Value),
     Failed(bool, u64),
@@ -888,6 +891,10 @@ impl State {
                     audio.shares.display(user, rect)
                 }
                 return Ok(());
+            }
+            Input::DevicesChanged => {
+                self.retries = [0; 2];
+                self.retry_at = [None; 2];
             }
             Input::Meter(slot) => {
                 self.meter = slot;

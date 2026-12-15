@@ -131,3 +131,7 @@ The shortcut state travels separately from the bounded command queue. Linux test
 ### Audio meter
 
 On 15 December 2026, Xvfb with software Vulkan showed the GPUI welcome and Audio screens. Recording F8 persisted the shortcut and reported a system-wide X11 binding. In an isolated PipeWire session, a generated tone routed to a virtual microphone raised the local loopback meter from 0% to 66%. The in-call meter reads the active gate through a local atomic slot. Closing Settings drops the subscription and stops any local test. Check physical devices, the call meter, Windows and Wayland separately.
+
+### Device changes
+
+While Settings is open or voice is joining or joined, a background worker checks endpoints every two seconds. A failed enumeration preserves the last good list. A list change reapplies the saved choices and allows the engine to retry a failed default. In Xvfb, adding a PipeWire sink called HotPlug, selecting it, unloading it and adding it again showed HotPlug, System default (chosen device not found), then HotPlug without reopening Settings. Repeat during a real call with both a microphone and speakers on Windows and Linux.

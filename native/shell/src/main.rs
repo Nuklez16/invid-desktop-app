@@ -1371,6 +1371,7 @@ fn main() -> ExitCode {
                         }
                     })
                     .detach();
+                    ServerList::watch_devices(cx);
                     let entity = cx.entity();
                     cx.defer(move |cx| {
                         entity.update(cx, |v: &mut ServerList, cx| {

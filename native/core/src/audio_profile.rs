@@ -23,6 +23,11 @@ pub struct AudioDevice {
 /// The endpoints now present, inputs and outputs. Empty where this build has
 /// no native audio or the system's audio service cannot be asked.
 pub fn list_devices() -> Vec<AudioDevice> {
+    scan_devices().unwrap_or_default()
+}
+
+/// A failed scan must not displace the last good device list.
+pub fn scan_devices() -> Option<Vec<AudioDevice>> {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
         invid_devices::endpoints()
@@ -36,10 +41,10 @@ pub fn list_devices() -> Vec<AudioDevice> {
                     })
                     .collect()
             })
-            .unwrap_or_default()
+            .ok()
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    Vec::new()
+    None
 }
 
 /// When the microphone sends.

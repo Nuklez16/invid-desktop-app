@@ -459,32 +459,13 @@ impl Session<'_> {
                 if self.view.voice.devices.as_ref() == Some(&list) {
                     return Ok(());
                 }
-                let voice = &self.view.voice;
-                let was = (
-                    voice
-                        .audio
-                        .resolve_opt(voice.devices.as_deref(), true)
-                        .to_owned(),
-                    voice
-                        .audio
-                        .resolve_opt(voice.devices.as_deref(), false)
-                        .to_owned(),
-                );
                 self.view.voice.devices = Some(list);
-                let voice = &self.view.voice;
-                let now = (
-                    voice
-                        .audio
-                        .resolve_opt(voice.devices.as_deref(), true)
-                        .to_owned(),
-                    voice
-                        .audio
-                        .resolve_opt(voice.devices.as_deref(), false)
-                        .to_owned(),
-                );
-                if was != now {
-                    self.reconfigure()?;
-                }
+                // Reapply even if both IDs still resolve to the system default.
+                // A previously absent default may now be available.
+                self.reconfigure()?;
+                self.local
+                    .try_send(Input::DevicesChanged)
+                    .map_err(|_| Error::Transport)?;
             }
             Command::Profile(profile) => {
                 if self.view.voice.profile == profile {

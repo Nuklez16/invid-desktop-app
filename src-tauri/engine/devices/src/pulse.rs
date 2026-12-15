@@ -138,7 +138,8 @@ pub fn endpoints() -> Result<Vec<Endpoint>> {
                         });
                     }
                 }
-                ListResult::End | ListResult::Error => done.set(done.get() + 1),
+                ListResult::End => done.set(done.get() + 1),
+                ListResult::Error => done.set(3),
             });
         }
         {
@@ -153,7 +154,8 @@ pub fn endpoints() -> Result<Vec<Endpoint>> {
                         });
                     }
                 }
-                ListResult::End | ListResult::Error => done.set(done.get() + 1),
+                ListResult::End => done.set(done.get() + 1),
+                ListResult::Error => done.set(3),
             });
         }
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -165,6 +167,9 @@ pub fn endpoints() -> Result<Vec<Endpoint>> {
                 return Err("the sound server did not list its devices".into());
             }
             std::thread::sleep(Duration::from_millis(2));
+        }
+        if done.get() != 2 {
+            return Err("the sound server returned an incomplete device list".into());
         }
         let mut items = items.take();
         items.append(&mut outputs.take());

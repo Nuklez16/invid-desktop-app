@@ -64,7 +64,7 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 - [~] Input and output device choice with fallback, output volume, per-person volume and local mute, noise suppression, echo cancellation, auto gain, voice activation and release.
 - [~] Push-to-talk global hotkeys (Wayland portal, X11 and Windows). Check consent, press, release, focus loss and conflicts on a desktop.
 - [~] Input level meter and local mic test (virtual PipeWire input checked on Xvfb, physical calls pending).
-- [ ] Device hot-plug during a call (the engine has no device-change event).
+- [~] Device hot-plug during a call. Xvfb with PipeWire verified fallback and restoration in Settings. Physical in-call unplug and replug pending.
 - [ ] Settings rows for sensitivity and quiet shares.
 - [ ] Studio stereo (voice is mono; 20 ms frames are not possible with the server's fixed frame sizes).
 

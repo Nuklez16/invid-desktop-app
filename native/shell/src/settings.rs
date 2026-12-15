@@ -204,13 +204,54 @@ pub fn control_label(row: Row, a: &AudioPrefs, devices: &[AudioDevice]) -> Strin
 }
 
 impl ServerList {
-    /// A panel for the current choices, with the endpoints present now (the
-    /// list is read each time Settings opens) handed to a live session too.
+    /// Only one scan is in flight. A failed scan leaves the last list
+    /// intact and a full command queue is retried on the next scan.
+    pub(super) fn watch_devices(cx: &mut Context<Self>) {
+        let timer = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(active) = this.read_with(cx, |v, _| {
+                    v.settings.is_some() || v.voice.channel.is_some() || v.voice.joining
+                }) else {
+                    return;
+                };
+                if active {
+                    let devices = timer
+                        .spawn(async { invid_core::audio_profile::scan_devices() })
+                        .await;
+                    if let Some(devices) = devices
+                        && this
+                            .update(cx, |v, cx| v.devices_changed(devices, cx))
+                            .is_err()
+                    {
+                        return;
+                    }
+                }
+                timer
+                    .timer(std::time::Duration::from_secs(if active { 2 } else { 1 }))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    fn devices_changed(&mut self, devices: Vec<AudioDevice>, cx: &mut Context<Self>) {
+        if let Some(s) = &mut self.settings
+            && s.devices != devices
+        {
+            s.devices = devices.clone();
+            cx.notify();
+        }
+        if self.voice.devices.as_ref() != Some(&devices)
+            && (self.voice.channel.is_some() || self.voice.joining || self.settings.is_some())
+        {
+            self.say(invid_core::voice::Command::Devices(devices), cx);
+        }
+    }
+
     pub(super) fn settings_panel(&mut self, cx: &mut Context<Self>) -> Settings {
-        let devices = invid_core::audio_profile::list_devices();
-        let live = self.remote.is_some() && self.connected;
-        let audio = if live {
-            self.say(invid_core::voice::Command::Devices(devices.clone()), cx);
+        let devices = self.voice.devices.clone().unwrap_or_default();
+        let audio = if self.remote.is_some() && self.connected {
             (*self.voice.audio).clone()
         } else {
             self.profile.audio_prefs()
