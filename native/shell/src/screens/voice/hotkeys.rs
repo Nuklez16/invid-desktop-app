@@ -2,7 +2,7 @@
 //! Invid has the focus and, when allowed, system-wide. Push to talk keeps
 //! `AudioPrefs::ptt_key` and the hotkey list in step. System-wide keys use
 //! the global-hotkey crate, or on Wayland the desktop's GlobalShortcuts
-//! portal (push to talk only, as before).
+//! portal (`portal.rs`), every bound key as 1.0.0 did.
 use super::session::VoiceSession;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
 use gpui::{Context, Keystroke, Task};
@@ -75,6 +75,14 @@ pub struct Hotkeys {
     /// Shown under the setting: "System-wide", or why not.
     pub status: String,
     down: Vec<HotkeyAction>,
+    /// The portal's binding; dropping it lets go of the keys.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    portal: Option<futures_channel::oneshot::Sender<()>>,
+    /// The combinations the portal bound, which the window then leaves to it.
+    portal_keys: Vec<String>,
+    /// Counts bindings, so a late answer for an old one is ignored.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    generation: u64,
 }
 
 impl Hotkeys {
@@ -116,12 +124,20 @@ impl Hotkeys {
         self.bound = bound;
         self.global = settings.global_hotkeys;
         self.grab = None;
+        self.portal = None;
+        self.portal_keys.clear();
+        self.generation += 1;
         if !self.global || self.bound.is_empty() {
             self.status = if self.global {
                 String::new()
             } else {
                 "While Invid has the focus".into()
             };
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if super::portal::wayland() {
+            self.bind_portal(cx);
             return;
         }
         let Ok(manager) = GlobalHotKeyManager::new() else {
@@ -170,6 +186,99 @@ impl Hotkeys {
         self.status = "System-wide".into();
     }
 
+    /// Binds every combination through the desktop's portal (`bindPortal`).
+    #[cfg(target_os = "linux")]
+    fn bind_portal(&mut self, cx: &mut Context<VoiceSession>) {
+        let mut shortcuts: Vec<(String, String)> = Vec::new();
+        for (keys, action) in &self.bound {
+            match shortcuts.iter_mut().find(|(k, _)| k == keys) {
+                Some((_, label)) => {
+                    label.push_str(", ");
+                    label.push_str(action.label());
+                }
+                None => shortcuts.push((keys.clone(), action.label().to_owned())),
+            }
+        }
+        let (stop, stopped) = futures_channel::oneshot::channel();
+        self.portal = Some(stop);
+        self.status = "Waiting for desktop permission…".into();
+        let generation = self.generation;
+        let (answer, answered) = futures_channel::oneshot::channel();
+        let (send, mut events) = futures_channel::mpsc::unbounded();
+        cx.background_executor()
+            .spawn(super::portal::run(
+                shortcuts,
+                stopped,
+                move |bound| {
+                    let _ = answer.send(bound);
+                },
+                move |keys, pressed| send.unbounded_send((keys, pressed)).is_ok(),
+            ))
+            .detach();
+        cx.spawn(async move |this, cx| {
+            use futures_util::StreamExt;
+            let Ok(bound) = answered.await else {
+                return;
+            };
+            let current = this
+                .update(cx, |s, cx| {
+                    let h = &mut s.hotkeys;
+                    if h.generation != generation {
+                        return false;
+                    }
+                    match bound {
+                        super::portal::Bound::Keys(keys) => {
+                            let triggers: Vec<String> = keys
+                                .iter()
+                                .filter(|(_, t)| !t.is_empty())
+                                .map(|(_, t)| t.clone())
+                                .collect();
+                            h.portal_keys = keys.into_iter().map(|(k, _)| k).collect();
+                            h.status = if h.portal_keys.is_empty() {
+                                "The desktop bound none of these · Invid must have focus".into()
+                            } else if triggers.is_empty() {
+                                "System-wide".into()
+                            } else {
+                                format!("System-wide · {}", triggers.join(", "))
+                            };
+                        }
+                        super::portal::Bound::Unavailable => {
+                            h.portal = None;
+                            h.status = "Your desktop doesn't offer system-wide hotkeys to apps, so these work while Invid has the focus. KDE Plasma and GNOME 48 or later offer them.".into();
+                        }
+                    }
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !current {
+                return;
+            }
+            while let Some((keys, pressed)) = events.next().await {
+                let alive = this.update(cx, |s, cx| {
+                    if s.hotkeys.generation != generation || !s.hotkeys.portal_keys.contains(&keys)
+                    {
+                        return;
+                    }
+                    let actions: Vec<HotkeyAction> = s
+                        .hotkeys
+                        .bound
+                        .iter()
+                        .filter(|(k, a)| *k == keys && (pressed || a.held()))
+                        .map(|(_, a)| *a)
+                        .collect();
+                    for action in actions {
+                        s.hotkey(action, pressed, cx);
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// The held keys let go of (bindings changed, focus lost): the caller
     /// runs each one's release.
     pub fn release(&mut self) -> Vec<HotkeyAction> {
@@ -181,7 +290,7 @@ impl Hotkeys {
 
     /// Whether keys are grabbed system-wide, so focus does not matter.
     pub fn system_wide(&self) -> bool {
-        self.grab.is_some()
+        self.grab.is_some() || !self.portal_keys.is_empty()
     }
 
     /// A key pressed in the window: the action it is bound to, when the
@@ -191,6 +300,9 @@ impl Hotkeys {
             return None;
         }
         let s = shortcut(k)?;
+        if self.portal_keys.contains(&s) {
+            return None;
+        }
         self.bound
             .iter()
             .find(|(keys, _)| *keys == s)
