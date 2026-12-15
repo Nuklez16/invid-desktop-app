@@ -1551,6 +1551,63 @@ pub fn roles_held<'a>(roles: &'a [Role], held: &[String], admin: bool) -> Vec<&'
     out
 }
 
+/// "1,240" as en-US writes it.
+pub fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The search panel's line: "3 results · Searched 1,240 messages in 3
+/// channels · Stopped" (`SearchPanel`).
+pub fn search_summary(status: &invid_core::text::search::Status) -> String {
+    let plural = |n: usize, one: &str, many: &str| format!("{} {}", thousands(n), if n == 1 { one } else { many });
+    let mut out = String::new();
+    if !status.running {
+        out.push_str(&format!(
+            "{}{} {} · ",
+            thousands(status.results.len()),
+            if status.capped { "+" } else { "" },
+            if status.results.len() == 1 { "result" } else { "results" }
+        ));
+    }
+    out.push_str(&format!(
+        "Searched {} in {}",
+        plural(status.searched, "message", "messages"),
+        plural(status.channels, "channel", "channels")
+    ));
+    if status.stopped {
+        out.push_str(" · Stopped");
+    }
+    out
+}
+
+#[cfg(test)]
+mod search_summary_tests {
+    use super::*;
+
+    #[test]
+    fn reads_like_1_0_0() {
+        assert_eq!(thousands(1240), "1,240");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1_000_000), "1,000,000");
+        let mut s = invid_core::text::search::Status::default();
+        s.running = true;
+        s.searched = 1;
+        s.channels = 3;
+        assert_eq!(search_summary(&s), "Searched 1 message in 3 channels");
+        s.running = false;
+        s.stopped = true;
+        assert_eq!(search_summary(&s), "0 results · Searched 1 message in 3 channels · Stopped");
+    }
+}
+
 #[cfg(test)]
 mod members_panel_tests {
     use super::*;

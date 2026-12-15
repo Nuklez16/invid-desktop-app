@@ -186,24 +186,7 @@ fn search(view: &View, cx: &mut Context<Chat>) -> AnyElement {
         );
     }
     let mut out = div().flex().flex_col().gap(theme::sp(8.));
-    let summary = if status.running {
-        format!(
-            "Searching… {} messages in {} channels",
-            status.searched, status.channels
-        )
-    } else if status.results.is_empty() {
-        "No messages found".into()
-    } else {
-        format!(
-            "{} {}",
-            status.results.len(),
-            if status.results.len() == 1 {
-                "result"
-            } else {
-                "results"
-            }
-        )
-    };
+    let summary = model::search_summary(status);
     out = out.child(
         div()
             .flex()
@@ -216,13 +199,22 @@ fn search(view: &View, cx: &mut Context<Chat>) -> AnyElement {
                 d.child(
                     crate::ui::Button::new("vsearch-stop", "Stop")
                         .small()
+                        .icon("stop")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            let _ = this;
+                            this.session.read(cx).send(Command::StopSearch);
                             cx.notify();
                         })),
                 )
             }),
     );
+    if !status.running && status.error.is_none() && status.results.is_empty() {
+        out = out.child(
+            div()
+                .text_size(theme::TEXT_CONTROL)
+                .text_color(theme::TEXT_3)
+                .child("No messages match."),
+        );
+    }
     if let Some(e) = &status.error {
         out = out.child(
             div()
