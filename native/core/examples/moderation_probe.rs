@@ -10,7 +10,7 @@ use invid_core::{
     migration::NativeProfile,
     moderation::{Action, LogKind, Outcome},
     session::{Error, Feed, Update, View},
-    sidebar::{Change, ChannelEdit, Kind, Row, TextField},
+    sidebar::{Change, ChannelEdit, FileTransfer, Kind, NumberField, Override, Row, TextField},
     voice::Command,
 };
 use invid_engine::{handoff, identity};
@@ -26,6 +26,8 @@ use zeroize::Zeroizing;
 #[derive(Deserialize)]
 struct Fixture {
     port: u16,
+    #[serde(rename = "fileChannel")]
+    file_channel: String,
     pin: String,
     server: String,
     clients: Vec<Client>,
@@ -80,24 +82,49 @@ impl Peer {
         ticket: u64,
         change: Change,
     ) -> Result<Option<&'static str>, Error> {
-        self.feed.voice(Command::ManageChannels {
-            snapshot,
-            ticket,
-            change,
-        });
-        self.until("channel change answer", 12, |view| {
-            view.voice
+        for attempt in 0..3 {
+            let ticket = ticket + attempt * 100;
+            self.feed.voice(Command::ManageChannels {
+                snapshot: snapshot.clone(),
+                ticket,
+                change: change.clone(),
+            });
+            self.until("channel change answer", 12, |view| {
+                view.voice
+                    .channel_change
+                    .as_ref()
+                    .is_some_and(|reply| reply.ticket == ticket)
+            })
+            .await?;
+            let error = self
+                .view
+                .voice
                 .channel_change
                 .as_ref()
-                .is_some_and(|reply| reply.ticket == ticket)
-        })
-        .await?;
-        Ok(self
-            .view
-            .voice
-            .channel_change
-            .as_ref()
-            .and_then(|reply| reply.error))
+                .and_then(|reply| reply.error);
+            if error != Some("The server is busy. Try again shortly.") || attempt == 2 {
+                return Ok(error);
+            }
+            // The server restores one channel-change token per second.
+            tokio::time::sleep(Duration::from_millis(1_100)).await;
+        }
+        unreachable!()
+    }
+
+    async fn transfer_result(&self, transfer: FileTransfer) -> Result<Result<(), String>, Error> {
+        let (command, answer) = Command::transfer_file(transfer);
+        self.feed.voice(command);
+        match tokio::time::timeout(Duration::from_secs(85), answer).await {
+            Ok(Ok(result)) => Ok(result),
+            _ => Err(Error::Timeout),
+        }
+    }
+
+    async fn transfer(&self, transfer: FileTransfer) -> Result<(), Error> {
+        self.transfer_result(transfer)
+            .await?
+            .expect("channel file transfer failed");
+        Ok(())
     }
 
     /// Do something to someone and wait for the answer to it.
@@ -392,6 +419,270 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
         ))
     }).await?;
     println!("Managed");
+    let everyone = Change::Permissions {
+        id: channel_id.clone(),
+        entry: Override {
+            target: "everyone".into(),
+            deny: vec!["text.send".into()],
+            allow: vec![],
+        },
+    };
+    assert_eq!(a.change(a.view.channels.clone(), 9, everyone).await?, None);
+    b.until("the channel's text restriction", 12, |view| {
+        view.channels.iter().any(|row| matches!(row,
+            Row::Text { id, can_send: false, details, .. } if id == &channel_id
+                && details.overrides.iter().any(|entry| entry.target == "everyone" && entry.deny == ["text.send"])))
+    }).await?;
+    a.until("the saved override", 12, |view| {
+        view.channels.iter().any(|row| {
+            matches!(row,
+        Row::Text { id, details, .. } if id == &channel_id && !details.overrides.is_empty())
+        })
+    })
+    .await?;
+
+    let voice_id = a
+        .view
+        .channels
+        .iter()
+        .find_map(|row| match row {
+            Row::Voice { id, details, .. }
+                if id != &fixture.file_channel && !details.is_default =>
+            {
+                Some(id.clone())
+            }
+            _ => None,
+        })
+        .or_else(|| {
+            a.view.channels.iter().find_map(|row| match row {
+                Row::Voice { id, details, .. } if !details.is_default => Some(id.clone()),
+                _ => None,
+            })
+        })
+        .unwrap();
+    let edit_voice = |edit| Change::EditChannel {
+        id: voice_id.clone(),
+        edit,
+    };
+    assert_eq!(
+        a.change(
+            a.view.channels.clone(),
+            10,
+            edit_voice(ChannelEdit::Number(NumberField::UserLimit, 3))
+        )
+        .await?,
+        None
+    );
+    let has_limit = |view: &View, limit| {
+        view.channels.iter().any(|row| {
+            matches!(row,
+        Row::Voice { id, details, .. } if id == &voice_id && details.user_limit == limit)
+        })
+    };
+    b.until("the voice limit", 12, |view| has_limit(view, 3))
+        .await?;
+    a.until("the saved voice limit", 12, |view| has_limit(view, 3))
+        .await?;
+    assert_eq!(
+        a.change(
+            a.view.channels.clone(),
+            11,
+            edit_voice(ChannelEdit::Default)
+        )
+        .await?,
+        Some("Choose a voice channel with no user limit.")
+    );
+    assert_eq!(
+        a.change(
+            a.view.channels.clone(),
+            12,
+            edit_voice(ChannelEdit::Number(NumberField::UserLimit, 0))
+        )
+        .await?,
+        None
+    );
+    a.until("the removed voice limit", 12, |view| has_limit(view, 0))
+        .await?;
+    assert_eq!(
+        a.change(
+            a.view.channels.clone(),
+            13,
+            edit_voice(ChannelEdit::Default)
+        )
+        .await?,
+        None
+    );
+    let is_default = |view: &View| {
+        view.channels.iter().any(|row| {
+            matches!(row,
+        Row::Voice { id, details, .. } if id == &voice_id && details.is_default)
+        })
+    };
+    a.until("the saved default", 12, is_default).await?;
+    b.until("the changed default", 12, is_default).await?;
+    assert_eq!(
+        a.change(
+            a.view.channels.clone(),
+            14,
+            Change::DeleteChannel { id: voice_id }
+        )
+        .await?,
+        Some("Make another voice channel the default before deleting this one.")
+    );
+
+    let files = Change::ListFiles {
+        channel: fixture.file_channel.clone(),
+    };
+    assert_eq!(
+        b.change(b.view.channels.clone(), 15, files.clone()).await?,
+        None
+    );
+    let listed = b
+        .view
+        .voice
+        .channel_change
+        .as_ref()
+        .unwrap()
+        .files
+        .as_ref()
+        .unwrap();
+    assert_eq!(listed.files.len(), 1);
+    assert_eq!(listed.files[0].name, "fixture.txt");
+    assert_eq!(listed.files[0].uploader.id, victim);
+    let plaintext_path = b._root.path().join("refused-plaintext-file");
+    assert_eq!(
+        b.transfer_result(FileTransfer::Download {
+            file: listed.files[0].clone(),
+            path: plaintext_path.clone(),
+        })
+        .await?,
+        Err("This file has no verifiable encryption record.".into())
+    );
+    assert!(!plaintext_path.exists());
+
+    assert_eq!(
+        a.change(
+            a.view.channels.clone(),
+            16,
+            Change::DeleteFile {
+                channel: fixture.file_channel.clone(),
+                file: listed.files[0].id.clone(),
+            }
+        )
+        .await?,
+        None
+    );
+    assert_eq!(b.change(b.view.channels.clone(), 17, files).await?, None);
+    assert!(
+        b.view
+            .voice
+            .channel_change
+            .as_ref()
+            .unwrap()
+            .files
+            .as_ref()
+            .unwrap()
+            .files
+            .is_empty()
+    );
+
+    let content = b"shared channel file from the native desktop";
+    let source = a._root.path().join("fixture-source.txt");
+    std::fs::write(&source, content).unwrap();
+    a.transfer(FileTransfer::Upload {
+        channel: fixture.file_channel.clone(),
+        path: source,
+        max_bytes: 1_000_000,
+    })
+    .await?;
+    assert_eq!(
+        b.change(
+            b.view.channels.clone(),
+            20,
+            Change::ListFiles {
+                channel: fixture.file_channel.clone(),
+            }
+        )
+        .await?,
+        None
+    );
+    let listed = b
+        .view
+        .voice
+        .channel_change
+        .as_ref()
+        .unwrap()
+        .files
+        .as_ref()
+        .unwrap();
+    assert_eq!(listed.files.len(), 1);
+    let encrypted = listed.files[0].clone();
+    assert_eq!(encrypted.name, "file");
+    assert!(!encrypted.meta.is_null());
+    assert_eq!(encrypted.size, content.len() as u64 + 16);
+    let mut wrong_uploader = encrypted.clone();
+    wrong_uploader.uploader.id = third;
+    let refused = b._root.path().join("refused-file-identity");
+    assert_eq!(
+        b.transfer_result(FileTransfer::Download {
+            file: wrong_uploader,
+            path: refused.clone(),
+        })
+        .await?,
+        Err("Could not verify this file's encryption record.".into())
+    );
+    assert!(!refused.exists());
+    let saved = b._root.path().join("downloaded-channel-file.txt");
+    b.transfer(FileTransfer::Download {
+        file: encrypted,
+        path: saved.clone(),
+    })
+    .await?;
+    assert_eq!(std::fs::read(saved).unwrap(), content);
+    assert_eq!(
+        a.change(
+            a.view.channels.clone(),
+            18,
+            Change::DeleteCategory {
+                id: group_id.clone()
+            }
+        )
+        .await?,
+        None
+    );
+    let ungrouped = |view: &View| {
+        !view
+            .channels
+            .iter()
+            .any(|row| matches!(row, Row::Category { id, .. } if id == &group_id))
+            && view.channels.iter().any(|row| {
+                matches!(row, Row::Text { id, details, .. }
+                if id == &channel_id && details.category.is_none())
+            })
+    };
+    b.until("category removed and channel preserved", 12, ungrouped)
+        .await?;
+    a.until("the saved category deletion", 12, ungrouped)
+        .await?;
+    assert_eq!(
+        a.change(
+            a.view.channels.clone(),
+            19,
+            Change::DeleteChannel {
+                id: channel_id.clone()
+            }
+        )
+        .await?,
+        None
+    );
+    b.until("the deleted channel", 12, |view| {
+        !view
+            .channels
+            .iter()
+            .any(|row| matches!(row, Row::Text { id, .. } if id == &channel_id))
+    })
+    .await?;
+    println!("Administered");
     // What each may do, from the roles the server sent.
     let rank = |peer: &Peer, user: u64| {
         let member = peer.view.members.iter().find(|m| m.id == user).unwrap();

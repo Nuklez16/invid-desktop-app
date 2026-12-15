@@ -4,6 +4,7 @@
 //! holds the MLS groups; this module holds epoch secrets, decides whom to
 //! trust, and opens and seals messages. Nothing is ever sent in plain text.
 mod activity;
+mod channel_files;
 pub(crate) mod files;
 use crate::{
     device::Bundle,

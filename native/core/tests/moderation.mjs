@@ -38,6 +38,9 @@ try {
   // The first client is an Admin; the others have only what everyone has.
   for (const id of [11, 12, 13]) store.touchMember(id, `probe${id}`, null);
   store.grantRole(11, "admin", "fixture");
+  const fileChannel = store.channels().find(channel => channel.kind === "voice").id;
+  store.addFile({ id: "fixture-file", channelId: fileChannel, name: "fixture.txt", size: 12,
+    uploader: { id: 12, username: "probe12" }, createdAt: Date.now() });
   store.close();
   const pair = await makeSelfSigned(["127.0.0.1"]);
   mkdirSync(join(dir, "tls"));
@@ -47,7 +50,7 @@ try {
     { stdio: ["ignore", "pipe", "inherit"] });
   const [line] = await once(child.stdout, "data", { signal: AbortSignal.timeout(10000) });
   const port = Number(String(line).split(":")[1]);
-  const fixture = { port, server: serverId, pin: new X509Certificate(pair.cert).fingerprint256,
+  const fixture = { port, fileChannel, server: serverId, pin: new X509Certificate(pair.cert).fingerprint256,
     clients: [11, 12, 13].map(id => ({ account: id, passes: [issuer.pass(serverId, { id, name: `probe${id}` })] })) };
   const run = spawn(probe, [], { stdio: ["pipe", "pipe", "inherit"] });
   children.push(run);
@@ -61,6 +64,7 @@ try {
   for (const [step, note] of [
     ["Reordered", "Away and mute restored, the Admin reordered channels, and stale and unauthorized moves were refused"],
     ["Managed", "The Admin created and edited a category and text channel, a second member saw the updates, and unauthorized and stale writes were refused"],
+    ["Administered", "Channel overrides, limits, defaults, encrypted file transfer and deletion, and channel and category deletion took effect"],
     ["Allowed", "The Admin may kick, ban and poke; a plain member only pokes"],
     ["Poked", "A sealed poke note reached its recipient with the sender's name, and a plain poke came back"],
     ["Refused", "A member without the key was refused"],

@@ -1,7 +1,10 @@
 //! Protocol 2 sidebar. A displayed permission is never a media grant.
 mod manage;
 pub(crate) use manage::refusal;
-pub use manage::{CATEGORY_ICONS, Change, ChangeResult, ChannelEdit, Kind, TextField};
+pub use manage::{
+    CATEGORY_ICONS, CHANNEL_PERMISSIONS, Change, ChangeResult, ChannelEdit, ChannelFile,
+    ChannelFiles, FileTransfer, Kind, NumberField, Override, TextField,
+};
 
 use crate::session::{Connected, Error};
 use serde::Deserialize;
@@ -17,6 +20,16 @@ struct Channel {
     category_id: Option<String>,
     topic: Option<String>,
     description: Option<String>,
+    #[serde(default)]
+    is_default: bool,
+    #[serde(default)]
+    user_limit: u32,
+    #[serde(default)]
+    slowmode: u32,
+    #[serde(default)]
+    bitrate: u32,
+    #[serde(default)]
+    screenshare: bool,
 }
 #[derive(Deserialize)]
 struct Category {
@@ -30,6 +43,14 @@ pub struct Details {
     pub topic: String,
     pub description: String,
     pub category: Option<String>,
+    pub is_default: bool,
+    pub user_limit: u32,
+    pub slowmode: u32,
+    pub bitrate: u32,
+    pub screenshare: bool,
+    pub can_manage_files: bool,
+    pub can_upload_files: bool,
+    pub overrides: Vec<Override>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -66,11 +87,27 @@ pub(crate) fn snapshot(hello: &Value, events: &[Value]) -> Result<Vec<Row>, Erro
     let mut channels = &hello["channels"];
     let mut categories = &hello["categories"];
     let mut grants = &hello["channelPermissions"];
+    let mut overrides: HashMap<String, Vec<Override>> = HashMap::new();
+    for entry in hello["overrides"].as_array().into_iter().flatten() {
+        if let (Some(channel), Ok(entry)) =
+            (entry["channelId"].as_str(), Override::deserialize(entry))
+        {
+            overrides.entry(channel.to_owned()).or_default().push(entry);
+        }
+    }
     for record in events {
         match record["event"].as_str() {
             Some("channels") => channels = &record["channels"],
             Some("categories") => categories = &record["categories"],
             Some("permissions") => grants = &record["permissions"],
+            Some("overrides") => {
+                if let (Some(channel), Ok(entries)) = (
+                    record["channelId"].as_str(),
+                    Vec::<Override>::deserialize(&record["overrides"]),
+                ) {
+                    overrides.insert(channel.to_owned(), entries);
+                }
+            }
             _ => {}
         }
     }
@@ -97,6 +134,14 @@ pub(crate) fn snapshot(hello: &Value, events: &[Value]) -> Result<Vec<Row>, Erro
             topic: ch.topic.unwrap_or_default(),
             description: ch.description.unwrap_or_default(),
             category: ch.category_id.clone(),
+            is_default: ch.is_default,
+            user_limit: ch.user_limit,
+            slowmode: ch.slowmode,
+            bitrate: ch.bitrate,
+            screenshare: ch.screenshare,
+            can_manage_files: keys.contains("text.manage"),
+            can_upload_files: keys.contains("text.attach"),
+            overrides: overrides.remove(&ch.id).unwrap_or_default(),
         };
         let row = match ch.kind {
             Kind::Text => Row::Text {

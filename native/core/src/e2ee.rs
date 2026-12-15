@@ -73,7 +73,7 @@ pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
     Ok(out)
 }
 
-fn sha256(data: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     digest::digest(&digest::SHA256, data)
         .as_ref()
         .try_into()
@@ -137,7 +137,7 @@ pub(crate) fn decrypt(
     Ok(buffer)
 }
 
-fn verify(bundle: &Bundle, input: &[u8], sig: &str) -> bool {
+pub(crate) fn verify(bundle: &Bundle, input: &[u8], sig: &str) -> bool {
     let (Ok(key), Ok(sig)) = (unb64(&bundle.ed25519, Some(32)), unb64(sig, Some(64))) else {
         return false;
     };

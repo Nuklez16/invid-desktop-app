@@ -273,3 +273,9 @@ F6 and Shift+F6 enter control navigation. Tab and Shift+Tab then follow the rend
 The isolated Xvfb profile test confirmed visible forward and reverse focus, scrolling to Autostart, keyboard activation and typing into the next sign-in field. Audio rows have dedicated focus handles. Virtualized lists register only their rendered rows. Check offscreen reachability, screen readers and keyboard input under Wayland and Windows.
 
 An empty IME preedit now clears the composition state so Enter and Escape work after cancellation. Prompt tests replace a Japanese preedit beside an emoji using UTF-16 ranges. Backspace removes a whole grapheme, including combining accents, flags, skin-tone and joiner sequences, Indic conjuncts and Hangul. Physical IME candidate positioning and assistive technology remain unverified.
+
+### Channel administration and files
+
+Right-click a channel or use Shift+F10 or Menu on a focused row. The native client manages role overrides, the default channel, user and bitrate limits, slow mode and screen sharing. Destructive actions request confirmation. Channel files use the existing encrypted history epoch and a signature from the uploader’s pinned device. Downloads require verified metadata and a valid authentication tag. Saving uses a new destination and refuses overwrites. The client caps encrypted transfers at 64 MiB and respects lower server limits.
+
+The protected three-client moderation probe verified defaults, permissions, limits, file upload and download, and removal of files, channels and categories. It rejected a record without encrypted metadata and a mismatched uploader without writing a file. Exercise the native dialogs and confirmation controls on the target desktops.

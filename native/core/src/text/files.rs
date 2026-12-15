@@ -12,7 +12,7 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-const LIMIT: usize = 64 * 1024 * 1024;
+pub(super) const LIMIT: usize = 64 * 1024 * 1024;
 #[derive(Clone)]
 pub(crate) struct Endpoint {
     host: String,
@@ -39,7 +39,7 @@ impl Drop for File {
     }
 }
 
-fn valid_id(s: &str) -> bool {
+pub(super) fn valid_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && s.bytes()
@@ -116,10 +116,14 @@ fn save(file: File, bytes: Bytes, path: PathBuf) -> Result<()> {
     if plain.len() != file.size || !media(&path, &plain)?.starts_with(&format!("{}/", file.kind)) {
         return fail("The attachment does not match its description.");
     }
+    save_new(&plain, path)
+}
+
+pub(super) fn save_new(plain: &[u8], path: PathBuf) -> Result<()> {
     let write = || Fail("Cannot save here. Choose a new file name.".into());
     let dir = path.parent().ok_or_else(write)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|_| write())?;
-    tmp.write_all(&plain)
+    tmp.write_all(plain)
         .and_then(|_| tmp.as_file().sync_all())
         .map_err(|_| write())?;
     tmp.persist_noclobber(path).map_err(|_| write())?;
@@ -135,7 +139,7 @@ impl Endpoint {
             token,
         }
     }
-    async fn request(
+    pub(super) async fn request(
         &self,
         builder: hyper::http::request::Builder,
         data: Bytes,
@@ -146,7 +150,7 @@ impl Endpoint {
             crate::discovery::http(&self.host, self.port, Some(self.pin), builder, data, limit);
         match tokio::time::timeout(Duration::from_secs(120), job).await {
             Ok(Ok((status, bytes, ..))) if status.is_success() => Ok(bytes),
-            _ => fail("The encrypted attachment transfer failed."),
+            _ => fail("The file transfer failed."),
         }
     }
     pub(super) async fn upload(&self, channel: &str, paths: Vec<PathBuf>) -> Result<Vec<File>> {

@@ -25,6 +25,15 @@ pub enum Command {
         ticket: u64,
         change: crate::sidebar::Change,
     },
+    ChannelFileNames {
+        channel: String,
+        files: Vec<crate::sidebar::ChannelFile>,
+        reply: tokio::sync::oneshot::Sender<std::collections::HashMap<String, String>>,
+    },
+    ChannelFileTransfer {
+        transfer: crate::sidebar::FileTransfer,
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+    },
     Reorder(
         std::sync::Arc<Vec<Row>>,
         String,
@@ -83,6 +92,33 @@ pub enum Command {
     },
 }
 
+impl Command {
+    pub fn file_names(
+        channel: String,
+        files: Vec<crate::sidebar::ChannelFile>,
+    ) -> (
+        Self,
+        tokio::sync::oneshot::Receiver<std::collections::HashMap<String, String>>,
+    ) {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        (
+            Self::ChannelFileNames {
+                channel,
+                files,
+                reply,
+            },
+            result,
+        )
+    }
+
+    pub fn transfer_file(
+        transfer: crate::sidebar::FileTransfer,
+    ) -> (Self, tokio::sync::oneshot::Receiver<Result<(), String>>) {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        (Self::ChannelFileTransfer { transfer, reply }, result)
+    }
+}
+
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Voice {
     /// The latest channel-management answer and its local form ticket.
@@ -103,8 +139,8 @@ pub struct Voice {
     pub speaking: Vec<u64>,
     /// The last thing that went wrong, in words for the person.
     pub notice: Option<String>,
-    /// The chosen voice profile. It lowers the bitrate the channel grants
-    /// and sets the playout delay; it never raises either beyond the grant.
+    /// The chosen voice profile sets the bitrate under the channel's cap,
+    /// the capture channel count, and the playout delay.
     pub profile: Profile,
     /// The audio choices in effect.
     pub audio: Box<AudioPrefs>,
@@ -120,7 +156,7 @@ const PINS: Duration = Duration::from_secs(5);
 
 struct Session<'a> {
     reorder: Option<u64>,
-    change: Option<(u64, u64, &'static str)>,
+    change: Option<(u64, u64, &'static str, crate::sidebar::Change)>,
     away: &'a mut crate::away::Away,
     hold: Option<bool>,
     hello: &'a mut Value,
@@ -404,7 +440,9 @@ impl Session<'_> {
                 ticket,
                 change,
             } => {
-                let request = if !self.view.board.standing.can_manage_channels() {
+                let request = if change.requires_channel_manager()
+                    && !self.view.board.standing.can_manage_channels()
+                {
                     Err("You do not have permission to manage channels.")
                 } else if self.settling.is_some()
                     || !std::sync::Arc::ptr_eq(&snapshot, &self.view.channels)
@@ -417,14 +455,52 @@ impl Session<'_> {
                 };
                 match request {
                     Ok((request, success)) => {
-                        self.change = Some((self.request(request)?, ticket, success));
+                        self.change = Some((self.request(request)?, ticket, success, change));
                     }
                     Err(error) => {
                         self.view.voice.channel_change = Some(crate::sidebar::ChangeResult {
                             ticket,
                             error: Some(error),
+                            files: None,
                         });
                     }
+                }
+            }
+            Command::ChannelFileNames {
+                channel,
+                files,
+                reply,
+            } => {
+                let visible = self.view.channels.iter().any(|row| {
+                    matches!(row,
+                    Row::Voice { id, .. } | Row::Text { id, .. } if id == &channel)
+                });
+                if let Some(text) = &mut self.text
+                    && visible
+                    && self.settling.is_none()
+                    && files.iter().all(|file| file.channel_id == channel)
+                {
+                    text.file_names(channel, files, reply);
+                }
+            }
+            Command::ChannelFileTransfer { transfer, reply } => {
+                let channel = transfer.channel();
+                let permitted = (self.view.channels.iter()).any(|row| match row {
+                    Row::Voice { id, details, .. } | Row::Text { id, details, .. }
+                        if id == channel =>
+                    {
+                        !matches!(transfer, crate::sidebar::FileTransfer::Upload { .. })
+                            || details.can_upload_files
+                    }
+                    _ => false,
+                });
+                if let Some(text) = &mut self.text
+                    && permitted
+                    && self.settling.is_none()
+                {
+                    text.channel_file(transfer, reply);
+                } else {
+                    let _ = reply.send(Err("Channel file transfer is unavailable.".into()));
                 }
             }
             Command::Reorder(snapshot, source, to) => {
@@ -725,9 +801,37 @@ impl Session<'_> {
     }
 
     fn answered(&mut self, reply: &Value) -> Result<(), Error> {
-        if let Some((_, ticket, success)) = self.change.take_if(|(id, _, _)| reply["re"] == *id) {
-            let error = (reply["ok"] != true).then(|| crate::sidebar::refusal(reply));
-            self.view.voice.channel_change = Some(crate::sidebar::ChangeResult { ticket, error });
+        if let Some((_, ticket, success, change)) =
+            self.change.take_if(|(id, _, _, _)| reply["re"] == *id)
+        {
+            let mut error =
+                (reply["ok"] != true).then(|| match (&change, reply["error"].as_str()) {
+                    (crate::sidebar::Change::DeleteFile { .. }, Some("forbidden")) => {
+                        "You do not have permission to delete this file."
+                    }
+                    (crate::sidebar::Change::DeleteFile { .. }, Some("not_found")) => {
+                        "This file is no longer available."
+                    }
+                    _ => crate::sidebar::refusal(reply),
+                });
+            let files = if error.is_none()
+                && let crate::sidebar::Change::ListFiles { channel } = &change
+            {
+                let listed = serde_json::from_value::<crate::sidebar::ChannelFiles>(reply.clone())
+                    .ok()
+                    .filter(|files| files.files.iter().all(|file| &file.channel_id == channel));
+                if listed.is_none() {
+                    error = Some("The server returned an invalid file list.");
+                }
+                listed
+            } else {
+                None
+            };
+            self.view.voice.channel_change = Some(crate::sidebar::ChangeResult {
+                ticket,
+                error,
+                files,
+            });
             self.view.voice.notice = Some(error.unwrap_or(success).into());
             return self.publish();
         }

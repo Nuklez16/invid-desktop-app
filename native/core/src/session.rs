@@ -499,6 +499,23 @@ pub(crate) fn apply_event(
         Some("channels") => ("channels", "channels"),
         Some("categories") => ("categories", "categories"),
         Some("permissions") => ("permissions", "channelPermissions"),
+        Some("overrides") => {
+            let id = event["channelId"].as_str().ok_or(Error::Invalid)?;
+            let entries = event["overrides"].as_array().ok_or(Error::Invalid)?;
+            let mut merged = hello["overrides"]
+                .as_array_mut()
+                .map(std::mem::take)
+                .unwrap_or_default();
+            merged.retain(|item| item["channelId"] != id);
+            merged.extend(entries.iter().cloned().map(|mut item| {
+                if item.is_object() {
+                    item["channelId"] = id.into();
+                }
+                item
+            }));
+            hello["overrides"] = merged.into();
+            return Ok(true);
+        }
         Some("hello" | "kick" | "disconnect") => return Err(Error::Identity),
         Some(name) if !name.is_empty() && !name.starts_with("native.") => return Ok(false),
         _ => return Err(Error::Invalid),

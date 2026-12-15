@@ -152,6 +152,7 @@ pub struct Standing {
     pub roles: Vec<String>,
     /// Every role's id and position; higher is higher.
     pub positions: Vec<(String, i64)>,
+    pub role_names: HashMap<String, String>,
     pub timeout_until: Option<u64>,
 }
 
@@ -177,6 +178,11 @@ impl Standing {
             permissions: strings(&mine["permissions"]),
             roles: strings(&mine["roles"]),
             positions,
+            role_names: (hello["roles"].as_array().into_iter().flatten())
+                .filter_map(|role| {
+                    Some((role["id"].as_str()?.into(), role["name"].as_str()?.into()))
+                })
+                .collect(),
             timeout_until: mine["timeoutUntil"].as_u64(),
         }
     }

@@ -71,6 +71,120 @@ impl TextField {
 pub enum ChannelEdit {
     Text(TextField, String),
     Category(Option<String>),
+    Number(NumberField, u32),
+    Screenshare(bool),
+    Default,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NumberField {
+    SlowMode,
+    UserLimit,
+    Bitrate,
+}
+
+impl NumberField {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SlowMode => "Slow mode in seconds (0–21,600, 0 disables)",
+            Self::UserLimit => "Voice user limit (0–99, 0 means unlimited)",
+            Self::Bitrate => "Voice bitrate in kbps (16–128)",
+        }
+    }
+
+    fn setting(
+        self,
+        value: u32,
+        voice: bool,
+        default: bool,
+    ) -> Result<(&'static str, u32), &'static str> {
+        match self {
+            Self::SlowMode if value <= 21_600 => Ok(("slowmode", value)),
+            Self::UserLimit if voice && !default && value <= 99 => Ok(("userLimit", value)),
+            Self::Bitrate if voice && (16..=128).contains(&value) => Ok(("bitrate", value * 1_000)),
+            Self::UserLimit if default => Err("The default channel must have room for everyone."),
+            Self::SlowMode => Err("Enter a whole number from 0 to 21,600."),
+            Self::UserLimit => Err("Enter a whole number from 0 to 99 for a voice channel."),
+            Self::Bitrate => Err("Enter a whole number from 16 to 128 for a voice channel."),
+        }
+    }
+}
+
+pub const CHANNEL_PERMISSIONS: [(&str, &str, bool); 11] = [
+    ("channel.view", "View channel", false),
+    ("voice.connect", "Connect to voice", true),
+    ("voice.speak", "Speak", true),
+    ("voice.screenshare", "Share screen", true),
+    ("text.send", "Send messages", false),
+    ("text.attach", "Attach and upload files", false),
+    ("text.react", "Add reactions", false),
+    (
+        "text.mentionEveryone",
+        "Mention everyone and all roles",
+        false,
+    ),
+    ("thread.create", "Start threads", false),
+    ("text.manage", "Manage messages and files", false),
+    ("text.bypassSlowmode", "Ignore slow mode", false),
+];
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct Override {
+    pub target: String,
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelFile {
+    pub id: String,
+    pub channel_id: String,
+    pub name: String,
+    pub size: u64,
+    pub uploader: FileUploader,
+    #[serde(default)]
+    pub meta: Value,
+}
+
+pub enum FileTransfer {
+    Upload {
+        channel: String,
+        path: std::path::PathBuf,
+        max_bytes: usize,
+    },
+    Download {
+        file: ChannelFile,
+        path: std::path::PathBuf,
+    },
+}
+
+impl FileTransfer {
+    pub(crate) fn channel(&self) -> &str {
+        match self {
+            Self::Upload { channel, .. } => channel,
+            Self::Download { file, .. } => &file.channel_id,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct FileUploader {
+    pub id: u64,
+    pub username: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct ChannelFiles {
+    pub files: Vec<ChannelFile>,
+    pub limit: FileLimit,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FileLimit {
+    pub max_bytes: Option<f64>,
+    pub enabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,6 +197,23 @@ pub enum Change {
     EditChannel {
         id: String,
         edit: ChannelEdit,
+    },
+    Permissions {
+        id: String,
+        entry: Override,
+    },
+    DeleteChannel {
+        id: String,
+    },
+    DeleteCategory {
+        id: String,
+    },
+    ListFiles {
+        channel: String,
+    },
+    DeleteFile {
+        channel: String,
+        file: String,
     },
     CreateCategory {
         name: String,
@@ -97,13 +228,18 @@ pub enum Change {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ChangeResult {
     pub ticket: u64,
     pub error: Option<&'static str>,
+    pub files: Option<ChannelFiles>,
 }
 
 impl Change {
+    pub fn requires_channel_manager(&self) -> bool {
+        !matches!(self, Self::ListFiles { .. } | Self::DeleteFile { .. })
+    }
+
     pub(crate) fn record(&self, rows: &[Row]) -> Result<(Value, &'static str), &'static str> {
         let category = |id: &str| {
             rows.iter()
@@ -113,11 +249,15 @@ impl Change {
         };
         let channel = |id: &str| {
             rows.iter()
-                .any(|row| {
-                    matches!(row,
-            Row::Voice { id: found, .. } | Row::Text { id: found, .. } if found == id)
+                .find_map(|row| match row {
+                    Row::Voice {
+                        id: found, details, ..
+                    } if found == id => Some((true, details)),
+                    Row::Text {
+                        id: found, details, ..
+                    } if found == id => Some((false, details)),
+                    _ => None,
                 })
-                .then_some(())
                 .ok_or("The channel is no longer available.")
         };
         Ok(match self {
@@ -136,7 +276,7 @@ impl Change {
                 )
             }
             Self::EditChannel { id, edit } => {
-                channel(id)?;
+                let (voice, details) = channel(id)?;
                 let mut request = json!({"op":"channel.update","channelId":id});
                 match edit {
                     ChannelEdit::Text(field, text) => {
@@ -148,8 +288,74 @@ impl Change {
                         }
                         request["categoryId"] = json!(group);
                     }
+                    ChannelEdit::Number(field, value) => {
+                        let (key, number) = field.setting(*value, voice, details.is_default)?;
+                        request[key] = json!(number);
+                    }
+                    ChannelEdit::Screenshare(enabled) if voice => {
+                        request["screenshare"] = json!(enabled)
+                    }
+                    ChannelEdit::Screenshare(_) => {
+                        return Err("Only voice channels can share screens.");
+                    }
+                    ChannelEdit::Default if voice && details.user_limit == 0 => {
+                        request["isDefault"] = json!(true)
+                    }
+                    ChannelEdit::Default => {
+                        return Err("Choose a voice channel with no user limit.");
+                    }
                 }
                 (request, "Channel updated.")
+            }
+            Self::Permissions { id, entry } => {
+                channel(id)?;
+                if entry.target.is_empty()
+                    || entry.target == "admin"
+                    || entry.allow.iter().chain(&entry.deny).any(|key| {
+                        !CHANNEL_PERMISSIONS
+                            .iter()
+                            .any(|&(known, _, _)| known == key)
+                    })
+                    || entry.allow.iter().any(|key| entry.deny.contains(key))
+                {
+                    return Err("Choose a role and valid channel permissions.");
+                }
+                (
+                    json!({"op":"channel.permissions","channelId":id,"target":entry.target,
+                    "allow":entry.allow,"deny":entry.deny}),
+                    "Channel permissions updated.",
+                )
+            }
+            Self::DeleteChannel { id } => {
+                let (_, details) = channel(id)?;
+                if details.is_default {
+                    return Err("Make another voice channel the default before deleting this one.");
+                }
+                (
+                    json!({"op":"channel.delete","channelId":id}),
+                    "Channel deleted.",
+                )
+            }
+            Self::DeleteCategory { id } => {
+                category(id)?;
+                (
+                    json!({"op":"category.delete","categoryId":id}),
+                    "Category deleted.",
+                )
+            }
+            Self::ListFiles { channel: id } => {
+                channel(id)?;
+                (
+                    json!({"op":"files.list","channelId":id}),
+                    "Channel files loaded.",
+                )
+            }
+            Self::DeleteFile { channel: id, file } => {
+                channel(id)?;
+                (
+                    json!({"op":"file.delete","fileId":file}),
+                    "Channel file deleted.",
+                )
             }
             Self::CreateCategory { name } => (
                 json!({"op":"category.create","name":TextField::Name.clean(name)?,"icon":"folder"}),
