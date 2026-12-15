@@ -15,6 +15,17 @@ fn word(b: u8) -> bool {
 }
 
 impl Mentions {
+    pub(crate) fn includes(
+        &self,
+        me: u64,
+        roles: &[String],
+        suppress_everyone: bool,
+        suppress_roles: bool,
+    ) -> bool {
+        self.users.contains(&me)
+            || (!suppress_everyone && (self.everyone || self.here))
+            || (!suppress_roles && self.roles.iter().any(|id| roles.contains(id)))
+    }
     pub(crate) fn extract(text: &str) -> Option<Self> {
         let mut out = Self::default();
         for (i, _) in text.match_indices('@') {

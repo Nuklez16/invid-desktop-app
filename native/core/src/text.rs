@@ -3,6 +3,7 @@
 //! for on every new message (docs/native-communications.md). The engine
 //! holds the MLS groups; this module holds epoch secrets, decides whom to
 //! trust, and opens and seals messages. Nothing is ever sent in plain text.
+mod activity;
 pub(crate) mod files;
 use crate::{
     device::Bundle,
@@ -10,6 +11,7 @@ use crate::{
     migration::NativeProfile,
     pins::{Trust, Verdict},
 };
+pub use activity::Badge;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -47,6 +49,7 @@ pub const MAX_BODY: usize = 4000;
 /// What the selected text channel shows.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TextView {
+    pub badges: Arc<HashMap<String, Badge>>,
     pub channel: Option<String>,
     /// Oldest first.
     pub messages: Arc<Vec<Message>>,
@@ -332,6 +335,7 @@ struct Open {
 
 #[derive(Default)]
 struct State {
+    activity: activity::Activity,
     reads: HashMap<String, u64>,
     trust: Arc<Trust>,
     history: Option<Bundle>,
@@ -362,7 +366,11 @@ impl State {
                 (entry["channelId"].as_str(), entry["lastReadId"].as_u64())
             {
                 let marker = self.reads.entry(id.to_owned()).or_default();
-                *marker = last.max(*marker);
+                if last >= *marker {
+                    *marker = last;
+                    self.activity
+                        .read(id, last, entry["mentions"].as_u64().unwrap_or(0) as usize);
+                }
             }
         }
     }
@@ -390,6 +398,7 @@ impl State {
 }
 
 struct Shared {
+    policy: activity::Policy,
     media: files::Endpoint,
     publishing: Mutex<()>,
     keys: Arc<Protected>,
@@ -459,6 +468,7 @@ impl Text {
     pub(crate) fn start(setup: Setup) -> (Self, watch::Receiver<TextView>) {
         let (view, view_rx) = watch::channel(TextView::default());
         let shared = Arc::new(Shared {
+            policy: activity::Policy::for_server(setup.profile.as_deref(), &setup.server),
             media: setup.media,
             publishing: Mutex::new(()),
             keys: Arc::new(Protected {
@@ -564,8 +574,13 @@ impl Text {
                 {
                     let mut state = shared.lock();
                     let value = state.reads.entry(id.to_owned()).or_default();
-                    *value = last.max(*value);
-                    if state.open.as_ref().is_some_and(|o| o.channel == id) {
+                    if last >= *value {
+                        *value = last;
+                        state.activity.read(
+                            id,
+                            last,
+                            event["mentions"].as_u64().unwrap_or(0) as usize,
+                        );
                         drop(state);
                         shared.publish();
                     }
@@ -1058,8 +1073,12 @@ impl Shared {
         let _publishing = self.publishing.lock().unwrap_or_else(|e| e.into_inner());
         let state = self.lock();
         let Some(open) = &state.open else {
+            let badges = state.activity.badges.clone();
             drop(state);
-            self.view.send_replace(TextView::default());
+            self.view.send_replace(TextView {
+                badges,
+                ..Default::default()
+            });
             return;
         };
         let channel = open.channel.clone();
@@ -1116,6 +1135,7 @@ impl Shared {
             return;
         };
         let view = TextView {
+            badges: state.activity.badges.clone(),
             channel: Some(channel.clone()),
             messages: Arc::new(messages),
             pins,
@@ -1368,6 +1388,7 @@ impl Shared {
             state.secrets.insert((channel.to_owned(), epoch), secret);
             state.note(channel, epoch, None);
             state.wanted.remove(&(channel.to_owned(), epoch));
+            self.retry_incoming(&mut state, channel, epoch);
         }
         self.changed();
         self.publish();
@@ -1909,14 +1930,6 @@ impl Shared {
         else {
             return;
         };
-        if !self
-            .lock()
-            .open
-            .as_ref()
-            .is_some_and(|o| o.channel == channel)
-        {
-            return;
-        }
         let fresh = event["event"] == "message" || event["edited"] == true;
         let mut digest = None;
         let mut forged = false;
@@ -1957,7 +1970,22 @@ impl Shared {
         }
         {
             let mut state = self.lock();
+            if record["deleted"] == true {
+                state.activity.deleted(channel, id);
+            } else if !forged && event["event"] == "message" {
+                self.incoming(&mut state, channel, &record, digest);
+            }
             let Some(open) = state.open.as_mut().filter(|o| o.channel == channel) else {
+                drop(state);
+                let _publishing = self.publishing.lock().unwrap_or_else(|e| e.into_inner());
+                let badges = self.lock().activity.badges.clone();
+                self.view.send_if_modified(|v| {
+                    if v.badges == badges {
+                        return false;
+                    }
+                    v.badges = badges;
+                    true
+                });
                 return;
             };
             match digest {

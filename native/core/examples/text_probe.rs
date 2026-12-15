@@ -215,6 +215,9 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
     .await?;
     assert_eq!(a.view.text.notice, None);
     assert!(a.view.text.write_ok);
+    assert!(!a.view.text.badges.contains_key(&channel));
+    assert_eq!(b.view.text.badges[&channel].unread, 1);
+    assert!(b.view.text.badges[&channel].alert.is_none());
     let original = a.view.text.messages[0].id;
     b.feed.voice(Command::WriteText(
         channel.clone(),
@@ -226,6 +229,14 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
     })
     .await?;
     assert_eq!(a.view.text.messages[1].reply_to, Some(original));
+    let tagged = a.view.text.messages[1].id;
+    assert_eq!(a.view.text.badges[&channel].mentions, 1);
+    assert_eq!(a.view.text.badges[&channel].alert, Some(tagged));
+    a.feed.voice(Command::MarkRead(channel.clone(), tagged));
+    a.until("read clears badge", 20, |v| {
+        v.text.last_read == tagged && !v.text.badges.contains_key(&channel)
+    })
+    .await?;
     a.feed.voice(Command::WriteText(
         channel.clone(),
         "edited by a".into(),
@@ -412,6 +423,20 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
     .await?;
     assert_eq!(b.view.text.notice.as_deref(), Some("Attachment saved."));
     assert_eq!(std::fs::read(output).unwrap(), sample);
+    b.feed.voice(Command::OpenText(channel.clone()));
+    b.until("back to parent", 20, |v| opened(v, &channel))
+        .await?;
+    a.feed.voice(Command::SendText {
+        channel: child.clone(),
+        body: "background <@12>".into(),
+    });
+    b.until("mention in background thread", 30, |v| {
+        v.text
+            .badges
+            .get(&child)
+            .is_some_and(|b| b.mentions == 1 && b.alert.is_some())
+    })
+    .await?;
     for peer in [a, b] {
         peer.feed.disconnect().await?;
     }

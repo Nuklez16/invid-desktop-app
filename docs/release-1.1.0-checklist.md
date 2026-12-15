@@ -91,7 +91,8 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 - [~] Inbox mention suggestions and emoji picker in new and existing conversations.
 - [ ] Messaging extras: spelling, photos and GIFs (upload, fetch, gallery), drag and drop, downloads.
 - [x] Closed or inaccessible conversation ends polling and shows a dedicated error (fixture tested).
-- [ ] Notifications, unread badges, sounds, taskbar.
+- [x] Verified channel unread and mention counts, including a background thread and read clearance.
+- [ ] Notifications, unread badges in the shell, sounds, taskbar.
 
 ## M7 — Networking and security
 
