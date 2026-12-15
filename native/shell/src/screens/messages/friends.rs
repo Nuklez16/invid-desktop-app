@@ -246,8 +246,8 @@ impl Friends {
                     )
                     .child(
                         div()
-                            .text_size(px(14. * 0.83))
-                            .text_color(theme::TEXT_2)
+                            .text_size(theme::TEXT_META)
+                            .text_color(theme::TEXT_3)
                             .truncate()
                             .child(logic::presence_label(friend)),
                     ),
@@ -336,8 +336,8 @@ impl Friends {
                     )
                     .child(
                         div()
-                            .text_size(px(14. * 0.83))
-                            .text_color(theme::TEXT_2)
+                            .text_size(theme::TEXT_META)
+                            .text_color(theme::TEXT_3)
                             .truncate()
                             .child(format!("Wants to be friends · {}", request.sent)),
                     ),

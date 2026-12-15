@@ -270,7 +270,7 @@ impl Render for TrayMenu {
                     )
                     .child(
                         div()
-                            .text_size(px(14. * 0.83))
+                            .text_size(theme::TEXT_META)
                             .text_color(theme::TEXT_3)
                             .child(SharedString::from(concat!("v", env!("CARGO_PKG_VERSION")))),
                     ),

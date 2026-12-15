@@ -196,8 +196,8 @@ impl AccountFooter {
                             )
                             .child(
                                 div()
-                                    .text_size(px(14. * 0.83))
-                                    .text_color(theme::TEXT_2)
+                                    .text_size(theme::TEXT_META)
+                                    .text_color(theme::TEXT_3)
                                     .child("View profile"),
                             ),
                     )
@@ -275,8 +275,8 @@ impl Render for AccountFooter {
                     )
                     .child(
                         div()
-                            .text_size(px(14. * 0.83))
-                            .text_color(theme::TEXT_2)
+                            .text_size(theme::TEXT_META)
+                            .text_color(theme::TEXT_3)
                             .child("Online"),
                     ),
             )

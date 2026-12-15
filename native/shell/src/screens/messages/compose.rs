@@ -322,8 +322,8 @@ impl Render for Compose {
                     )
                     .child(
                         div()
-                            .text_size(px(14. * 0.83))
-                            .text_color(theme::TEXT_2)
+                            .text_size(theme::TEXT_META)
+                            .text_color(theme::TEXT_3)
                             .child(if friend_ids.contains(&p.id) {
                                 "Friend"
                             } else {
@@ -501,8 +501,8 @@ impl Render for Compose {
                             .child(crate::ui::display_title(title))
                             .child(
                                 div()
-                                    .text_size(px(14. * 0.83))
-                                    .text_color(theme::TEXT_2)
+                                    .text_size(theme::TEXT_META)
+                                    .text_color(theme::TEXT_3)
                                     .truncate()
                                     .child(sub),
                             ),

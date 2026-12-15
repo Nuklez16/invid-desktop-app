@@ -1828,8 +1828,8 @@ impl ThreadView {
                 )
                 .child(
                     div()
-                        .text_size(px(14. * 0.83))
-                        .text_color(theme::TEXT_2)
+                        .text_size(theme::TEXT_META)
+                        .text_color(theme::TEXT_3)
                         .child(if entry.sending {
                             "Sending…".to_owned()
                         } else {
@@ -2363,8 +2363,8 @@ impl ThreadView {
                     )
                     .child(
                         div()
-                            .text_size(px(14. * 0.83))
-                            .text_color(theme::TEXT_2)
+                            .text_size(theme::TEXT_META)
+                            .text_color(theme::TEXT_3)
                             .truncate()
                             .child(sub),
                     ),
@@ -3058,8 +3058,8 @@ impl Render for ThreadView {
                         )
                         .child(
                             div()
-                                .text_size(px(14. * 0.83))
-                                .text_color(theme::TEXT_2)
+                                .text_size(theme::TEXT_META)
+                                .text_color(theme::TEXT_3)
                                 .child(format!(
                                     "Up to {MAX_PHOTOS} JPG, PNG, WebP or GIF, 10 MB each"
                                 )),

@@ -38,8 +38,8 @@ fn label(text: &'static str, count: Option<String>) -> impl IntoElement {
         .child(overline(text))
         .children(count.map(|c| {
             div()
-                .text_size(px(14. * 0.83))
-                .text_color(theme::TEXT_2)
+                .text_size(theme::TEXT_META)
+                .text_color(theme::TEXT_3)
                 .child(c)
         }))
 }
@@ -92,9 +92,9 @@ pub fn panel(
                         )
                         .child(
                             div()
-                                .text_size(px(14. * 0.83))
+                                .text_size(theme::TEXT_META)
                                 .line_height(px(18.))
-                                .text_color(theme::TEXT_2)
+                                .text_color(theme::TEXT_3)
                                 .child(if you {
                                     "You"
                                 } else if p.owner {

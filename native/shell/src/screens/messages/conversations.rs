@@ -672,7 +672,8 @@ impl Render for Sidebar {
                 .child(
                     div()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_size(px(14. * 0.83))
+                        .text_size(theme::TEXT_META)
+                        .text_color(theme::TEXT_3)
                         .child(format!("{online} online")),
                 )
                 .when(ring, |d| d.child(focus::ring(theme::RADIUS_CONTROL)))
