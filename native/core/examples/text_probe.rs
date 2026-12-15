@@ -193,6 +193,14 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
             .await?;
         assert!(peer.view.text.messages.is_empty());
     }
+    a.feed.voice(Command::SendText {
+        channel: channel.clone(),
+        body: "x".repeat(4001),
+    });
+    a.until("oversized write refused", 20, |v| {
+        v.text.completed == 1 && !v.text.write_ok && v.text.notice.is_some()
+    })
+    .await?;
     // The first message makes epoch 1 and the channel's live group.
     a.feed.voice(Command::SendText {
         channel: channel.clone(),
@@ -205,6 +213,7 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
     })
     .await?;
     assert_eq!(a.view.text.notice, None);
+    assert!(a.view.text.write_ok);
     let original = a.view.text.messages[0].id;
     b.feed.voice(Command::WriteText(
         channel.clone(),

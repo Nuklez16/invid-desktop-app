@@ -293,7 +293,7 @@ impl ServerList {
         if let Some((serial, body)) = &panel.pending
             && (!current || *serial != view.completed)
         {
-            if current && view.notice.is_none() {
+            if current && view.write_ok {
                 if panel.draft.value == *body {
                     panel.draft = Prompt::new(Step::Message);
                 }

@@ -56,6 +56,8 @@ pub struct TextView {
     /// A message is on its way.
     pub sending: bool,
     pub completed: u64,
+    /// Success of the last completed write, independent of unrelated notices.
+    pub write_ok: bool,
     pub can_manage: bool,
     pub can_react: bool,
     /// The last thing that went wrong, in words for the person.
@@ -267,6 +269,7 @@ struct Open {
     loading: bool,
     sending: bool,
     completed: u64,
+    write_ok: bool,
 }
 
 #[derive(Default)]
@@ -318,6 +321,7 @@ impl State {
 }
 
 struct Shared {
+    publishing: Mutex<()>,
     keys: Arc<Protected>,
     me: u64,
     server: String,
@@ -384,6 +388,7 @@ impl Text {
     pub(crate) fn start(setup: Setup) -> (Self, watch::Receiver<TextView>) {
         let (view, view_rx) = watch::channel(TextView::default());
         let shared = Arc::new(Shared {
+            publishing: Mutex::new(()),
             keys: Arc::new(Protected {
                 device: setup.device,
                 credential: setup.credential,
@@ -631,6 +636,7 @@ impl Text {
                         loading: true,
                         sending: false,
                         completed: 0,
+                        write_ok: false,
                     });
                 }
                 shared.publish();
@@ -688,7 +694,7 @@ impl Text {
                 if body.is_empty() {
                     return;
                 }
-                {
+                let owner = {
                     let mut state = shared.lock();
                     let Some(open) = state.open.as_mut().filter(|o| o.channel == channel) else {
                         return;
@@ -698,7 +704,8 @@ impl Text {
                     }
                     open.sending = true;
                     open.notice = None;
-                }
+                    open.owner.clone()
+                };
                 shared.publish();
                 self.spawn(async move {
                     let result = if body.chars().count() > MAX_BODY {
@@ -707,7 +714,12 @@ impl Text {
                         shared.send(&channel, &body, mode).await
                     };
                     let mut state = shared.lock();
-                    if let Some(open) = state.open.as_mut().filter(|o| o.channel == channel) {
+                    if let Some(open) = state
+                        .open
+                        .as_mut()
+                        .filter(|o| Arc::ptr_eq(&o.owner, &owner))
+                    {
+                        open.write_ok = result.is_ok();
                         open.sending = false;
                         open.completed = open.completed.wrapping_add(1);
                         open.notice = result.err().map(|Fail(text)| text);
@@ -773,6 +785,8 @@ impl Shared {
     }
 
     fn publish(self: &Arc<Self>) {
+        // Do not let a slow history render replace a newer live snapshot.
+        let _publishing = self.publishing.lock().unwrap_or_else(|e| e.into_inner());
         let state = self.lock();
         let Some(open) = &state.open else {
             drop(state);
@@ -841,6 +855,7 @@ impl Shared {
             last_read: state.reads.get(&channel).copied().unwrap_or_default(),
             sending: open.sending,
             completed: open.completed,
+            write_ok: open.write_ok,
             can_manage: false,
             can_react: false,
             notice: open.notice.clone(),
