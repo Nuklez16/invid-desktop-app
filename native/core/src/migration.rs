@@ -153,6 +153,23 @@ impl NativeProfile {
         Ok(())
     }
 
+    /// Save a server typed by a person, unpinned and without an identity, and
+    /// return its position. Account sync uploads it once its first connection
+    /// has been trusted and it has an identity, as for any other new server.
+    pub fn add_server(&self, address: &str, name: &str) -> Result<usize, crate::AddError> {
+        use crate::{AddError, ImportError};
+        let (host, port) = crate::parse_address(address).ok_or(AddError::Invalid)?;
+        let servers = self.servers();
+        let next = servers.added(&host, port, name).map_err(|e| match e {
+            ImportError::TooLarge => AddError::Full,
+            ImportError::Ambiguous => AddError::Duplicate,
+            ImportError::InvalidRecord => AddError::Invalid,
+        })?;
+        let index = next.bookmarks().len() - 1;
+        self.replace_servers(next).map_err(|_| AddError::Storage)?;
+        Ok(index)
+    }
+
     /// Device pins and confirmed security codes whose slot starts with
     /// `prefix`: those written here, else the ones the import carried.
     pub(crate) fn pin_slots(&self, prefix: &str) -> io::Result<HashMap<String, serde_json::Value>> {
@@ -527,6 +544,30 @@ mod tests {
         assert!(NativeProfile::open(&root).unwrap().device(0, 7).is_err());
         let names: Vec<_> = fs::read_dir(&root).unwrap().count().to_string().into();
         assert!(!names.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires disposable OS keyring"]
+    fn added_servers_persist_and_report_why_they_fail() {
+        use crate::AddError;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("native");
+        let profile = initialise(std::slice::from_ref(&root)).unwrap();
+        assert_eq!(profile.add_server("Home.example:9000", " Home "), Ok(0));
+        assert_eq!(profile.add_server("[::1]", ""), Ok(1));
+        assert_eq!(
+            profile.add_server("home.example:9000", "Again"),
+            Err(AddError::Duplicate)
+        );
+        assert_eq!(
+            profile.add_server("not an address", ""),
+            Err(AddError::Invalid)
+        );
+        assert_eq!(profile.server_names(), ["Home", "::1"]);
+        drop(profile);
+        let reopened = NativeProfile::open(&root).unwrap();
+        assert_eq!(reopened.server_names(), ["Home", "::1"]);
+        assert!(!reopened.is_unconfigured() || reopened.servers().bookmarks().len() == 2);
     }
 
     #[test]

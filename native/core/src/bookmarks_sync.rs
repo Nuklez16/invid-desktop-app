@@ -585,11 +585,27 @@ mod tests {
         assert_eq!(site.log.lock().unwrap()[1], "DELETE home-server-id-0001");
         assert!(site.rows.lock().unwrap().is_empty());
         assert_eq!(profile.server_names(), ["No identity yet"]);
+        // A server added here has no identity, so it waits; once its first
+        // connection is trusted it is uploaded like any other new server.
+        profile.add_server("new.example:9000", "New").unwrap();
+        assert_eq!(profile.sync_servers(&site).await, Ok(false));
+        assert_eq!(site.log.lock().unwrap().len(), 2);
+        let index = profile.server_names().len() - 1;
+        profile
+            .replace_servers(
+                profile
+                    .servers()
+                    .trusted(index, [7; 32], "new-server-id-00001", "New")
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(profile.sync_servers(&site).await, Ok(false));
+        assert_eq!(site.log.lock().unwrap()[2], "PUT new-server-id-00001");
         drop(profile);
         // The choice and the last synced list survive a restart.
         let profile = Arc::new(NativeProfile::open(root).unwrap());
         assert_eq!(profile.sync_choice().await, Ok(Some(true)));
         assert_eq!(profile.sync_servers(&site).await, Ok(false));
-        assert_eq!(site.log.lock().unwrap().len(), 2);
+        assert_eq!(site.log.lock().unwrap().len(), 3);
     }
 }

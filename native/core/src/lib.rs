@@ -110,6 +110,77 @@ pub enum ImportError {
     Ambiguous,
 }
 
+/// Most saved servers a list holds.
+const MAX_SERVERS: usize = 20;
+/// The port 1.0.0 assumes when an address has none.
+pub const DEFAULT_PORT: u16 = 9987;
+
+fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b".-:".contains(&c))
+}
+
+/// Read `host`, `host:port` or `[ipv6]:port`, optionally with a scheme or path
+/// as pasted from a browser. The host comes back lowercase.
+pub fn parse_address(text: &str) -> Option<(String, u16)> {
+    let text = text.trim();
+    let text = text.split_once("://").map_or(text, |(scheme, rest)| {
+        if scheme.bytes().all(|c| c.is_ascii_alphabetic()) && !scheme.is_empty() {
+            rest
+        } else {
+            text
+        }
+    });
+    let text = text.split('/').next().unwrap_or_default();
+    let (host, port) = match text.strip_prefix('[') {
+        Some(rest) => {
+            let (host, tail) = rest.split_once(']')?;
+            host.parse::<std::net::Ipv6Addr>().ok()?;
+            (
+                host,
+                if tail.is_empty() {
+                    ""
+                } else {
+                    tail.strip_prefix(':')?
+                },
+            )
+        }
+        None => text.split_once(':').unwrap_or((text, "")),
+    };
+    let port = if port.is_empty() && !text.ends_with(':') {
+        DEFAULT_PORT
+    } else if (1..=5).contains(&port.len()) && port.bytes().all(|c| c.is_ascii_digit()) {
+        port.parse().ok().filter(|p| *p != 0)?
+    } else {
+        return None;
+    };
+    valid_endpoint(host)?;
+    Some((host.to_ascii_lowercase(), port))
+}
+
+/// A name or IP address; a colon is only valid in an IPv6 address.
+fn valid_endpoint(host: &str) -> Option<()> {
+    let plain = !host.contains(':') || host.parse::<std::net::Ipv6Addr>().is_ok();
+    (valid_host(host) && plain).then_some(())
+}
+
+/// Why a typed address could not be saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddError {
+    /// Not a host name or IP address, with an optional port, or a bad name.
+    Invalid,
+    /// Already saved.
+    Duplicate,
+    /// The list holds as many servers as it can.
+    Full,
+    /// A session or another change is in progress.
+    Busy,
+    Storage,
+}
+
 impl Servers {
     /// Decode localStorage values without writing or replacing existing trust.
     /// Never salvage a partial list by discarding an invalid pin.
@@ -127,18 +198,11 @@ impl Servers {
     }
 
     fn checked(saved: Vec<Bookmark>, resume: Option<Resume>) -> Result<Self, ImportError> {
-        if saved.len() > 20 || saved.iter().filter(|b| b.startup).count() > 1 {
+        if saved.len() > MAX_SERVERS || saved.iter().filter(|b| b.startup).count() > 1 {
             return Err(ImportError::Ambiguous);
         }
         for (i, b) in saved.iter().enumerate() {
-            if b.host.is_empty()
-                || b.host.len() > 253
-                || !b
-                    .host
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b".-:".contains(&c))
-                || b.server_id.as_ref().is_some_and(|s| s.trim().is_empty())
-            {
+            if !valid_host(&b.host) || b.server_id.as_ref().is_some_and(|s| s.trim().is_empty()) {
                 return Err(ImportError::InvalidRecord);
             }
             if saved[..i]
@@ -211,6 +275,41 @@ impl Servers {
                 startup: false,
             });
         }
+        Self::checked(saved, self.resume.clone())
+    }
+
+    /// The list with a server added after the others, with no trust yet: the
+    /// first connection asks the person to confirm its certificate. The
+    /// address is read as `parse_address` does; a blank name shows the address.
+    /// A full list is `TooLarge`, a saved address `Ambiguous`.
+    pub fn added(&self, host: &str, port: u16, name: &str) -> Result<Self, ImportError> {
+        let host = host.trim().to_ascii_lowercase();
+        valid_endpoint(&host).ok_or(ImportError::InvalidRecord)?;
+        let name = name.trim();
+        let name = if name.is_empty() {
+            if port == DEFAULT_PORT {
+                host.clone()
+            } else {
+                format!("{host}:{port}")
+            }
+        } else {
+            name.to_owned()
+        };
+        if name.chars().count() > 128 || name.chars().any(char::is_control) {
+            return Err(ImportError::InvalidRecord);
+        }
+        if self.saved.len() >= MAX_SERVERS {
+            return Err(ImportError::TooLarge);
+        }
+        let mut saved = self.saved.clone();
+        saved.push(Bookmark {
+            host,
+            port: NonZeroU16::new(port).ok_or(ImportError::InvalidRecord)?,
+            name,
+            pin: None,
+            server_id: None,
+            startup: false,
+        });
         Self::checked(saved, self.resume.clone())
     }
 
@@ -304,6 +403,100 @@ mod tests {
         assert_eq!(t.server.pin, Some([0xab; 32]));
         assert_eq!(t.server.server_id.as_deref(), Some("srv"));
         assert_eq!(t.channel_id, Some("c"));
+    }
+    #[test]
+    fn addresses_are_read_like_1_0_0() {
+        let ok = |t: &str| parse_address(t);
+        assert_eq!(ok("example.com"), Some(("example.com".into(), 9987)));
+        assert_eq!(ok(" Example.COM:9000 "), Some(("example.com".into(), 9000)));
+        assert_eq!(ok("[::1]:9987"), Some(("::1".into(), 9987)));
+        assert_eq!(ok("[2001:DB8::1]"), Some(("2001:db8::1".into(), 9987)));
+        assert_eq!(ok("203.0.113.5"), Some(("203.0.113.5".into(), 9987)));
+        assert_eq!(
+            ok("https://host.example:1/path"),
+            Some(("host.example".into(), 1))
+        );
+        for bad in [
+            "",
+            " ",
+            "::1",
+            "[::1",
+            "[::1]:",
+            "[::1]x",
+            "[host]:9",
+            "a:",
+            "a:0",
+            "a:65536",
+            "a:12x",
+            "a:1:2",
+            "a b",
+            "ex_ample",
+            "[::1]:99999",
+            &"a".repeat(254),
+        ] {
+            assert_eq!(parse_address(bad), None, "{bad}");
+        }
+    }
+    #[test]
+    fn added_servers_are_validated_like_saved_ones() {
+        let servers = Servers::read(SAVED, None).unwrap();
+        let next = servers.added(" New.Example ", 9987, "  ").unwrap();
+        let b = &next.bookmarks()[2];
+        assert_eq!(
+            (b.host.as_str(), b.port.get(), b.name.as_str()),
+            ("new.example", 9987, "new.example")
+        );
+        assert!(b.pin.is_none() && b.server_id.is_none() && !b.startup);
+        // The result is a list `read` accepts as it is.
+        assert!(Servers::read(&next.to_json(), None).is_ok());
+        assert_eq!(
+            servers.added("::1", 9000, "Me").unwrap().bookmarks()[2].name,
+            "Me"
+        );
+        assert_eq!(
+            servers.added("h", 9000, "").unwrap().bookmarks()[2].name,
+            "h:9000"
+        );
+        assert_eq!(
+            servers.added("h", 0, "x").err(),
+            Some(ImportError::InvalidRecord)
+        );
+        assert_eq!(
+            servers.added("bad host", 1, "x").err(),
+            Some(ImportError::InvalidRecord)
+        );
+        assert_eq!(
+            servers.added("a:b", 1, "x").err(),
+            Some(ImportError::InvalidRecord)
+        );
+        assert_eq!(
+            servers.added("h", 1, "a\nb").err(),
+            Some(ImportError::InvalidRecord)
+        );
+        assert_eq!(
+            servers.added("h", 1, &"n".repeat(129)).err(),
+            Some(ImportError::InvalidRecord)
+        );
+        // Same host and port, whatever the case; another port is another server.
+        assert_eq!(
+            servers.added("HOME", 9987, "x").err(),
+            Some(ImportError::Ambiguous)
+        );
+        assert!(servers.added("home", 9988, "x").is_ok());
+        // The original is untouched.
+        assert_eq!(servers.bookmarks().len(), 2);
+    }
+    #[test]
+    fn added_servers_stop_at_the_limit() {
+        let mut servers = Servers::read(b"[]", None).unwrap();
+        for i in 0..20 {
+            servers = servers.added(&format!("h{i}"), 9987, "").unwrap();
+        }
+        assert_eq!(
+            servers.added("extra", 9987, "").err(),
+            Some(ImportError::TooLarge)
+        );
+        assert_eq!(servers.bookmarks().len(), 20);
     }
     #[test]
     fn cannot_hide_pins_or_claim_another_bookmark() {
