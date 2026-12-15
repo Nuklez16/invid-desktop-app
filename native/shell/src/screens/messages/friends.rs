@@ -6,6 +6,7 @@ use super::{
     model::{Messenger, fail, open_site, profile_path},
     presence,
 };
+use crate::theme::sp;
 use crate::{
     theme,
     ui::{
@@ -15,7 +16,7 @@ use crate::{
 };
 use gpui::{
     AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, KeyDownEvent, MouseButton,
-    Render, SharedString, Window, div, prelude::*, px, relative,
+    Render, SharedString, Window, div, prelude::*, relative,
 };
 use invid_core::inbox::{Person, Request};
 
@@ -33,17 +34,17 @@ pub fn pane_head(icon: &'static str, title: &'static str) -> gpui::Div {
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(16.))
+        .gap(sp(16.))
         .h(theme::PANE_HEAD)
-        .pl(px(20.))
-        .pr(px(16.))
+        .pl(sp(20.))
+        .pr(sp(16.))
         .border_b_1()
         .border_color(theme::BORDER)
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(12.))
+                .gap(sp(12.))
                 .child(Icon::new(icon).color(theme::TEXT_3))
                 .child(crate::ui::display_title(title)),
         )
@@ -55,18 +56,18 @@ pub fn large_empty(icon: &'static str, title: &'static str, sub: &'static str) -
         .flex()
         .flex_col()
         .items_center()
-        .gap(px(8.))
-        .px(px(24.))
-        .py(px(48.))
+        .gap(sp(8.))
+        .px(sp(24.))
+        .py(sp(48.))
         .text_center()
         .text_color(theme::TEXT_3)
-        .child(Icon::new(icon).size(px(40.)).color(theme::TEXT_3))
+        .child(Icon::new(icon).size(sp(40.)).color(theme::TEXT_3))
         .child(
             Spaced::new(title)
                 .uppercase()
                 .font(theme::display_font())
-                .size(px(18.))
-                .line_height(px(18. * theme::DISPLAY_LINE_HEIGHT))
+                .size(sp(18.))
+                .line_height(sp(18. * theme::DISPLAY_LINE_HEIGHT))
                 .tracking(theme::DISPLAY_TRACKING)
                 .color(theme::TEXT),
         )
@@ -167,7 +168,7 @@ impl Friends {
         let surface = if on { theme::RAISED } else { theme::CANVAS };
         let pictures = self.messenger.read(cx).pictures.clone();
         let mut avatar = Avatar::new(friend.username.clone())
-            .size(px(40.))
+            .size(sp(40.))
             .presence(Some(presence(friend.presence)))
             .surface(surface);
         if let Some(p) = super::model::picture(&pictures, friend.avatar.as_deref(), cx) {
@@ -192,7 +193,7 @@ impl Friends {
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .size(px(18.))
+                .size(sp(18.))
                 .border_1()
                 .border_color(if on {
                     theme::ACCENT
@@ -207,7 +208,7 @@ impl Friends {
                     if on { "Deselect" } else { "Select" }
                 )))
                 .when(on, |d| {
-                    d.child(Icon::new("check").size(px(14.)).color(theme::WHITE))
+                    d.child(Icon::new("check").size(sp(14.)).color(theme::WHITE))
                 })
                 .when(ring, |d| d.child(focus::ring(theme::RADIUS_CONTROL)))
                 .on_click(cx.listener(move |f, _, _, cx| f.toggle(id, cx)))
@@ -220,9 +221,9 @@ impl Friends {
             .aria_label(SharedString::from(friend.username.clone()))
             .flex()
             .items_center()
-            .gap(px(12.))
-            .py(px(10.))
-            .px(px(12.))
+            .gap(sp(12.))
+            .py(sp(10.))
+            .px(sp(12.))
             .border_t_1()
             .border_color(theme::BORDER)
             .rounded(theme::RADIUS_CONTROL)
@@ -235,7 +236,7 @@ impl Friends {
                     .flex()
                     .flex_1()
                     .flex_col()
-                    .gap(px(2.))
+                    .gap(sp(2.))
                     .min_w_0()
                     .child(
                         div()
@@ -261,7 +262,7 @@ impl Friends {
             )
             .child(
                 IconButton::new(("friend-profile", n), "person", "View profile")
-                    .icon_size(px(18.))
+                    .icon_size(sp(18.))
                     .on_click(move |_, _, cx| open_site(&profile_path(id), cx)),
             )
             .on_mouse_down(
@@ -300,7 +301,7 @@ impl Friends {
         let pictures = self.messenger.read(cx).pictures.clone();
         let p = &request.person;
         let mut avatar = Avatar::new(p.username.clone())
-            .size(px(40.))
+            .size(sp(40.))
             .presence(Some(presence(p.presence)));
         if let Some(pic) = super::model::picture(&pictures, p.avatar.as_deref(), cx) {
             avatar = avatar.picture(pic);
@@ -313,9 +314,9 @@ impl Friends {
             .aria_label(SharedString::from(p.username.clone()))
             .flex()
             .items_center()
-            .gap(px(12.))
-            .py(px(10.))
-            .px(px(12.))
+            .gap(sp(12.))
+            .py(sp(10.))
+            .px(sp(12.))
             .border_t_1()
             .border_color(theme::BORDER)
             .rounded(theme::RADIUS_CONTROL)
@@ -326,7 +327,7 @@ impl Friends {
                     .flex()
                     .flex_1()
                     .flex_col()
-                    .gap(px(2.))
+                    .gap(sp(2.))
                     .min_w_0()
                     .child(
                         div()
@@ -403,8 +404,8 @@ impl Render for Friends {
             .role(gpui::Role::TabList)
             .aria_label("Filter friends")
             .flex()
-            .gap(px(2.))
-            .p(px(3.))
+            .gap(sp(2.))
+            .p(sp(3.))
             .border_1()
             .border_color(theme::BORDER)
             .rounded(theme::RADIUS_CONTROL)
@@ -439,9 +440,9 @@ impl Render for Friends {
                     .relative()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(sp(6.))
                     .h(theme::CONTROL_SM)
-                    .px(px(12.))
+                    .px(sp(12.))
                     .rounded(theme::RADIUS_CONTROL)
                     .text_size(theme::TEXT_CONTROL)
                     .font_weight(if active {
@@ -464,21 +465,21 @@ impl Render for Friends {
                     }))
             }));
         let head = pane_head("group", "Friends")
-            .child(div().w(px(1.)).h(px(20.)).bg(theme::CONTROL_BORDER))
+            .child(div().w(sp(1.)).h(sp(20.)).bg(theme::CONTROL_BORDER))
             .child(tabs)
             .child(div().flex_1())
             .child(
                 div()
                     .flex_shrink(1.)
-                    .w(px(260.))
+                    .w(sp(260.))
                     .min_w_0()
                     .child(self.search.clone()),
             );
         let mut body: Vec<AnyElement> = Vec::new();
         let label = |text: String| {
             div()
-                .pt(px(16.))
-                .pb(px(8.))
+                .pt(sp(16.))
+                .pb(sp(8.))
                 .child(overline(text))
                 .into_any_element()
         };
@@ -521,9 +522,9 @@ impl Render for Friends {
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(8.))
-                .py(px(12.))
-                .px(px(20.))
+                .gap(sp(8.))
+                .py(sp(12.))
+                .px(sp(20.))
                 .border_t_1()
                 .border_color(theme::BORDER)
                 .bg(theme::SURFACE)
@@ -567,9 +568,9 @@ impl Render for Friends {
                     .id("friends-scroll")
                     .flex_1()
                     .min_h_0()
-                    .pt(px(8.))
-                    .px(px(20.))
-                    .pb(px(20.))
+                    .pt(sp(8.))
+                    .px(sp(20.))
+                    .pb(sp(20.))
                     .overflow_y_scroll()
                     .children(body),
             )

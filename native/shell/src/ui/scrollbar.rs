@@ -4,13 +4,14 @@
 //! `ScrollHandle` (a div with `track_scroll`) or a `ListState`, and its
 //! thumb can be dragged.
 use crate::theme;
+use crate::theme::sp;
 use gpui::{
     App, Bounds, DispatchPhase, IntoElement, ListState, MouseButton, MouseMoveEvent, MouseUpEvent,
-    Pixels, RenderOnce, ScrollHandle, SharedString, Window, canvas, div, point, prelude::*, px,
+    Pixels, RenderOnce, ScrollHandle, SharedString, Window, canvas, div, point, prelude::*,
 };
 
-const WIDTH: Pixels = px(8.);
-const MIN_THUMB: Pixels = px(24.);
+const WIDTH: Pixels = gpui::px(8.);
+const MIN_THUMB: Pixels = gpui::px(24.);
 
 #[derive(Clone)]
 pub enum Source {
@@ -38,7 +39,7 @@ impl Source {
     fn set(&self, scrolled: Pixels) {
         match self {
             Source::Scroll(handle) => handle.set_offset(point(handle.offset().x, -scrolled)),
-            Source::List(list) => list.set_offset_from_scrollbar(point(px(0.), -scrolled)),
+            Source::List(list) => list.set_offset_from_scrollbar(point(gpui::px(0.), -scrolled)),
         }
     }
 }
@@ -77,7 +78,7 @@ pub fn thumb(
     viewport: Pixels,
     track: Pixels,
 ) -> Option<(Pixels, Pixels)> {
-    if max <= px(0.) || viewport <= px(0.) || track <= px(0.) {
+    if max <= gpui::px(0.) || viewport <= gpui::px(0.) || track <= gpui::px(0.) {
         return None;
     }
     let height = (track * (viewport / (viewport + max)))
@@ -134,12 +135,12 @@ impl RenderOnce for Scrollbar {
                             let (_, max, viewport) = source.metrics();
                             let track = d.track;
                             if let Some((_, height)) =
-                                thumb(px(0.), max, viewport, track.size.height)
+                                thumb(gpui::px(0.), max, viewport, track.size.height)
                             {
                                 let room = track.size.height - height;
-                                let at =
-                                    (event.position.y - track.top() - grab).clamp(px(0.), room);
-                                let share = if room > px(0.) { at / room } else { 0. };
+                                let at = (event.position.y - track.top() - grab)
+                                    .clamp(gpui::px(0.), room);
+                                let share = if room > gpui::px(0.) { at / room } else { 0. };
                                 source.set(max * share);
                                 window.refresh();
                             }
@@ -156,8 +157,8 @@ impl RenderOnce for Scrollbar {
                     .id("thumb")
                     .absolute()
                     .top(top)
-                    .right(px(1.))
-                    .w(px(6.))
+                    .right(sp(1.))
+                    .w(sp(6.))
                     .h(height)
                     .rounded(theme::RADIUS_PILL)
                     .bg(theme::CONTROL_HOVER)
@@ -180,16 +181,30 @@ mod tests {
 
     #[test]
     fn thumb_shrinks_with_content_and_tracks_the_offset() {
-        assert_eq!(thumb(px(0.), px(0.), px(100.), px(100.)), None);
         assert_eq!(
-            thumb(px(0.), px(100.), px(100.), px(100.)),
-            Some((px(0.), px(50.)))
+            thumb(gpui::px(0.), gpui::px(0.), gpui::px(100.), gpui::px(100.)),
+            None
         );
         assert_eq!(
-            thumb(px(100.), px(100.), px(100.), px(100.)),
-            Some((px(50.), px(50.)))
+            thumb(gpui::px(0.), gpui::px(100.), gpui::px(100.), gpui::px(100.)),
+            Some((gpui::px(0.), gpui::px(50.)))
         );
-        let (_, height) = thumb(px(0.), px(100_000.), px(100.), px(100.)).unwrap();
+        assert_eq!(
+            thumb(
+                gpui::px(100.),
+                gpui::px(100.),
+                gpui::px(100.),
+                gpui::px(100.)
+            ),
+            Some((gpui::px(50.), gpui::px(50.)))
+        );
+        let (_, height) = thumb(
+            gpui::px(0.),
+            gpui::px(100_000.),
+            gpui::px(100.),
+            gpui::px(100.),
+        )
+        .unwrap();
         assert_eq!(height, MIN_THUMB);
     }
 }

@@ -31,11 +31,11 @@ export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json
 xvfb-run -a dbus-run-session -- bash -eu -o pipefail <<'TEST'
 head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --unlock --components=secrets >/dev/null
 profile="$HOME/profile"
-app=${INVID_TEST_SHELL:-target/debug/invid-shell}
+app=${INVID_TEST_SHELL:-${CARGO_TARGET_DIR:-target}/debug/invid-shell}
 mkdir -m 700 "$HOME/empty"
 if timeout 10 "$app" "$HOME/empty" 2>"$HOME/missing"; then exit 1; fi
 grep -q 'Cannot open the protected profile' "$HOME/missing"
-target/debug/examples/seed_profile "$profile"
+"${CARGO_TARGET_DIR:-target}/debug/examples/seed_profile" "$profile"
 start() {
   local label="$1"
   shift

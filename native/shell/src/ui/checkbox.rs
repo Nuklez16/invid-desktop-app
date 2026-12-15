@@ -1,7 +1,8 @@
 //! `.check` from base.css: an 18px box, accent and ticked when checked.
 use crate::theme;
+use crate::theme::sp;
 use crate::ui::{focus, icon::Icon};
-use gpui::{App, ElementId, IntoElement, RenderOnce, SharedString, Window, div, prelude::*, px};
+use gpui::{App, ElementId, IntoElement, RenderOnce, SharedString, Window, div, prelude::*};
 use std::rc::Rc;
 
 type Change = Rc<dyn Fn(bool, &mut Window, &mut App)>;
@@ -55,7 +56,7 @@ impl RenderOnce for Checkbox {
             })
             .flex()
             .items_center()
-            .gap(px(12.))
+            .gap(sp(12.))
             .when(!self.disabled, |d| d.cursor_pointer())
             .when(self.disabled, |d| d.opacity(0.5))
             .child(
@@ -65,7 +66,7 @@ impl RenderOnce for Checkbox {
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .size(px(18.))
+                    .size(sp(18.))
                     .border_1()
                     .border_color(if checked {
                         theme::ACCENT
@@ -79,7 +80,7 @@ impl RenderOnce for Checkbox {
                         theme::SUNKEN
                     })
                     .when(checked, |d| {
-                        d.child(Icon::new("check").size(px(16.)).color(theme::WHITE))
+                        d.child(Icon::new("check").size(sp(16.)).color(theme::WHITE))
                     })
                     .when(ring, |d| d.child(focus::ring(theme::RADIUS_CONTROL))),
             )

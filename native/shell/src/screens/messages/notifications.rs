@@ -2,13 +2,14 @@
 //! `.notifications` in shell.css): website notifications, newest first,
 //! loaded each time the panel opens or the unread count changes.
 use super::model::{Messenger, fail, open_site};
+use crate::theme::sp;
 use crate::{
     assets, theme,
     ui::{Icon, Link, focus, popover_surface},
 };
 use gpui::{
     Context, Entity, FocusHandle, FontWeight, IntoElement, KeyDownEvent, Render, SharedString,
-    Task, Window, div, prelude::*, px, relative,
+    Task, Window, div, prelude::*, relative,
 };
 use invid_core::inbox::{Notification, site_path};
 
@@ -126,8 +127,8 @@ impl Notifications {
 
     fn note(text: &'static str) -> impl IntoElement {
         div()
-            .py(px(24.))
-            .px(px(10.))
+            .py(sp(24.))
+            .px(sp(10.))
             .text_color(theme::TEXT_3)
             .text_size(theme::TEXT_CONTROL)
             .text_center()
@@ -171,9 +172,9 @@ impl Render for Notifications {
                     .aria_label(SharedString::from(text.clone()))
                     .flex()
                     .items_start()
-                    .gap(px(12.))
+                    .gap(sp(12.))
                     .w_full()
-                    .p(px(10.))
+                    .p(sp(10.))
                     .rounded(theme::RADIUS_CONTROL)
                     .cursor_pointer()
                     .hover(|s| s.bg(theme::RAISED))
@@ -184,12 +185,12 @@ impl Render for Notifications {
                             .flex_none()
                             .items_center()
                             .justify_center()
-                            .size(px(32.))
+                            .size(sp(32.))
                             .rounded(theme::RADIUS_CONTROL)
                             .bg(theme::ACCENT_TINT)
                             .child(
                                 Icon::new(icon)
-                                    .size(px(18.))
+                                    .size(sp(18.))
                                     .fill(true)
                                     .color(theme::ACCENT),
                             ),
@@ -201,9 +202,9 @@ impl Render for Notifications {
                             // The panel is laid out at its content's size, so
                             // the text gets its width here to wrap: 380 less
                             // the list and row padding, the icon and the gaps.
-                            .w(px(if item.unread { 282. } else { 302. }))
+                            .w(sp(if item.unread { 282. } else { 302. }))
                             .flex_col()
-                            .gap(px(2.))
+                            .gap(sp(2.))
                             .min_w_0()
                             .text_color(theme::TEXT_2)
                             .line_height(relative(1.45))
@@ -226,8 +227,8 @@ impl Render for Notifications {
                         d.child(
                             div()
                                 .flex_none()
-                                .size(px(8.))
-                                .mt(px(6.))
+                                .size(sp(8.))
+                                .mt(sp(6.))
                                 .rounded(theme::RADIUS_PILL)
                                 .bg(theme::ACCENT),
                         )
@@ -251,7 +252,7 @@ impl Render for Notifications {
             .aria_label("Notifications")
             .flex()
             .flex_col()
-            .w(px(380.))
+            .w(sp(380.))
             .overflow_hidden()
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                 let step: isize = match e.keystroke.key.as_str() {
@@ -276,12 +277,12 @@ impl Render for Notifications {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(12.))
-                    .py(px(12.))
-                    .px(px(16.))
+                    .gap(sp(12.))
+                    .py(sp(12.))
+                    .px(sp(16.))
                     .border_b_1()
                     .border_color(theme::BORDER)
-                    .text_size(px(16.))
+                    .text_size(sp(16.))
                     .font_weight(FontWeight::BOLD)
                     .line_height(relative(1.3))
                     .child("Notifications")
@@ -296,10 +297,10 @@ impl Render for Notifications {
                 div()
                     .id("notifications-list")
                     .w_full()
-                    .max_h(px(380.))
-                    .pt(px(4.))
-                    .px(px(6.))
-                    .pb(px(6.))
+                    .max_h(sp(380.))
+                    .pt(sp(4.))
+                    .px(sp(6.))
+                    .pb(sp(6.))
                     .overflow_y_scroll()
                     .child(body),
             )

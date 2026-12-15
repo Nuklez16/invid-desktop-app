@@ -2,8 +2,12 @@
 # Inspect a real AccessKit tree, including controls that have no visible text nodes.
 set -euo pipefail
 cd "$(dirname "$0")/../native"
-export LD_LIBRARY_PATH="$PWD/target/local-lib" RUSTFLAGS="-L $PWD/target/local-lib"
+# Keep RUSTFLAGS and LD_LIBRARY_PATH when already set (a worktree building
+# into a shared target folder), so the build is not redone with other flags.
+export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-$PWD/target/local-lib}"
+export RUSTFLAGS="${RUSTFLAGS:--L $PWD/target/local-lib}"
 cargo build --locked -p invid-shell --bin invid-shell
+export INVID_TEST_APP="${CARGO_TARGET_DIR:-$PWD/target}/debug/invid-shell"
 scratch=$(mktemp -d)
 cleanup() {
   # Allow the private document portal to finish unmounting its FUSE filesystem.
@@ -35,7 +39,7 @@ gdbus wait --session --timeout 10 org.a11y.Bus
 gdbus wait --session --timeout 10 org.a11y.atspi.Registry
 # Exercise XKB compose in the real display-name field.
 xmodmap -e 'keycode 135 = Multi_key'
-target/debug/invid-shell &
+"$INVID_TEST_APP" &
 app=$!
 window() {
   timeout 30 xdotool search --all --sync --onlyvisible --pid "$app" --name "$1" | head -1

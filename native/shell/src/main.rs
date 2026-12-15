@@ -794,7 +794,6 @@ impl ServerList {
 
 impl Render for ServerList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.display.apply_scale(window);
         let page = if self.settings.is_some() {
             FocusPage::Settings
         } else if let Some(prompt) = &self.prompt {
@@ -1610,6 +1609,7 @@ fn launch(
     let unconfigured = profile.is_unconfigured();
     let display = settings::DisplayPreferences::load(profile.folder());
     cx.set_reduce_motion(display.reduce_motion());
+    display.apply_scale(cx);
     let profile_for_view = profile.clone();
     let profile_for_messages = profile.clone();
     let discovery_for_messages = worker.clone();

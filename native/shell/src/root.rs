@@ -11,7 +11,7 @@ use gpui::{
     AnyView, App, Bounds, Context, CursorStyle, Decorations, Entity, FontWeight, HitboxBehavior,
     IntoElement, KeyDownEvent, MouseButton, Pixels, Point, Render, ResizeEdge, Size,
     TitlebarOptions, Window, WindowBounds, WindowDecorations, WindowOptions, canvas, div, point,
-    prelude::*, px, relative, size,
+    prelude::*, relative, size,
 };
 
 pub struct Root {
@@ -33,7 +33,10 @@ pub fn window_options(bounds: WindowBounds, app_id: Option<String>) -> WindowOpt
             appears_transparent: true,
             traffic_light_position: None,
         }),
-        window_min_size: Some(size(px(theme::WINDOW_MIN.0), px(theme::WINDOW_MIN.1))),
+        window_min_size: Some(size(
+            gpui::px(theme::WINDOW_MIN.0),
+            gpui::px(theme::WINDOW_MIN.1),
+        )),
         window_decorations: Some(WindowDecorations::Client),
         app_id,
         ..Default::default()
@@ -193,14 +196,20 @@ fn resize_band(window: &Window) -> Option<impl IntoElement + use<>> {
                 let band = theme::RESIZE_EDGE;
                 let size = bounds.size;
                 [
-                    Bounds::new(point(px(0.), px(0.)), gpui::size(size.width, band)),
                     Bounds::new(
-                        point(px(0.), size.height - band),
+                        point(gpui::px(0.), gpui::px(0.)),
                         gpui::size(size.width, band),
                     ),
-                    Bounds::new(point(px(0.), px(0.)), gpui::size(band, size.height)),
                     Bounds::new(
-                        point(size.width - band, px(0.)),
+                        point(gpui::px(0.), size.height - band),
+                        gpui::size(size.width, band),
+                    ),
+                    Bounds::new(
+                        point(gpui::px(0.), gpui::px(0.)),
+                        gpui::size(band, size.height),
+                    ),
+                    Bounds::new(
+                        point(size.width - band, gpui::px(0.)),
                         gpui::size(band, size.height),
                     ),
                 ]
@@ -235,6 +244,7 @@ fn resize_band(window: &Window) -> Option<impl IntoElement + use<>> {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(gpui::px(theme::REM * crate::state::UiScale::get(cx)));
         ui::layers::sweep(window, cx);
         let content = self.content(cx);
         let menu = ui::context_menu::render_host(window, cx);
@@ -270,9 +280,9 @@ mod tests {
 
     #[test]
     fn corners_win_over_edges_and_the_middle_is_not_an_edge() {
-        let window = size(px(1280.), px(800.));
-        let band = px(6.);
-        let at = |x: f32, y: f32| resize_edge(point(px(x), px(y)), band, window);
+        let window = size(gpui::px(1280.), gpui::px(800.));
+        let band = gpui::px(6.);
+        let at = |x: f32, y: f32| resize_edge(point(gpui::px(x), gpui::px(y)), band, window);
         assert_eq!(at(2., 2.), Some(ResizeEdge::TopLeft));
         assert_eq!(at(1278., 798.), Some(ResizeEdge::BottomRight));
         assert_eq!(at(640., 1.), Some(ResizeEdge::Top));

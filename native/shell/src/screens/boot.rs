@@ -2,13 +2,12 @@
 //! spinner, progress bar or warning, the step in an overline with a line
 //! under it, any buttons, and the version. The update window and the
 //! profile window both draw it; their logic stays in the app.
+use crate::theme::sp;
 use crate::{
     assets, theme,
     ui::{Icon, Spinner, overline},
 };
-use gpui::{
-    AnyElement, IntoElement, ParentElement, SharedString, Styled, div, img, prelude::*, px,
-};
+use gpui::{AnyElement, IntoElement, ParentElement, SharedString, Styled, div, img, prelude::*};
 
 pub enum Indicator {
     Spinner,
@@ -34,7 +33,7 @@ pub fn card(
             .role(gpui::Role::ProgressIndicator)
             .aria_label(title.clone())
             .w_full()
-            .h(px(8.))
+            .h(sp(8.))
             .rounded(theme::RADIUS_PILL)
             .bg(theme::OVERLAY)
             .overflow_hidden()
@@ -47,7 +46,7 @@ pub fn card(
             )
             .into_any_element(),
         Indicator::Failed(icon) => Icon::new(icon)
-            .size(px(36.))
+            .size(sp(36.))
             .color(theme::DANGER_TEXT)
             .into_any_element(),
         Indicator::None => div().into_any_element(),
@@ -58,7 +57,7 @@ pub fn card(
         .flex_1()
         .size_full()
         .min_h_0()
-        .p(px(32.))
+        .p(sp(32.))
         .overflow_y_scroll()
         .child(
             div()
@@ -69,25 +68,25 @@ pub fn card(
                 .flex_col()
                 .flex_none()
                 .items_center()
-                .gap(px(20.))
-                .w(px(320.))
+                .gap(sp(20.))
+                .w(sp(320.))
                 .m_auto()
-                .pt(px(36.))
-                .px(px(28.))
-                .pb(px(24.))
+                .pt(sp(36.))
+                .px(sp(28.))
+                .pb(sp(24.))
                 .border_1()
                 .border_color(theme::CONTROL_BORDER)
                 .rounded(theme::RADIUS_PANEL)
                 .bg(theme::SURFACE)
                 .shadow(theme::shadow_dialog())
-                .child(img(assets::LOGO).h(px(64.)).w(px(64. * 900. / 903.)))
+                .child(img(assets::LOGO).h(sp(64.)).w(sp(64. * 900. / 903.)))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_center()
                         .w_full()
-                        .min_h(px(40.))
+                        .min_h(sp(40.))
                         .child(indicator),
                 )
                 .child(
@@ -95,16 +94,16 @@ pub fn card(
                         .flex()
                         .flex_col()
                         .items_center()
-                        .gap(px(4.))
+                        .gap(sp(4.))
                         .w_full()
                         .text_center()
                         .child(overline(title).color(theme::TEXT))
                         .child(
                             div()
                                 .w_full()
-                                .min_h(px(18.))
-                                .text_size(px(12.))
-                                .line_height(px(18.))
+                                .min_h(sp(18.))
+                                .text_size(sp(12.))
+                                .line_height(sp(18.))
                                 .text_color(theme::TEXT_3)
                                 .child(sub.into()),
                         ),
@@ -114,14 +113,14 @@ pub fn card(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(8.))
+                            .gap(sp(8.))
                             .w_full()
                             .children(actions),
                     )
                 })
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(sp(11.))
                         .text_color(theme::DISABLED)
                         .child(concat!("v", env!("CARGO_PKG_VERSION"))),
                 ),

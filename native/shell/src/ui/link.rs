@@ -1,10 +1,11 @@
 //! `.link` from base.css: an underlined text button, 13px semibold, turning
 //! the accent's text colour on hover; `.link--quiet` is 12px, regular, grey.
 use crate::theme;
+use crate::theme::sp;
 use crate::ui::focus;
 use gpui::{
     App, ClickEvent, ElementId, FontWeight, IntoElement, RenderOnce, SharedString, Window, div,
-    prelude::*, px,
+    prelude::*,
 };
 use std::rc::Rc;
 
@@ -63,7 +64,7 @@ impl RenderOnce for Link {
             .text_size(size)
             .font_weight(weight)
             .text_color(colour)
-            .line_height(px(f32::from(size) * 1.5))
+            .line_height(gpui::relative(1.5))
             .text_decoration_1()
             .text_decoration_color(theme::CONTROL_HOVER)
             .hover(|s| {
@@ -72,7 +73,7 @@ impl RenderOnce for Link {
             })
             .child(self.label)
             .when(ring, |d| {
-                d.child(focus::outline(theme::RADIUS_CONTROL, px(2.)))
+                d.child(focus::outline(theme::RADIUS_CONTROL, sp(2.)))
             })
             .when_some(click, |d, click| {
                 d.on_click(move |event, window, cx| click(event, window, cx))

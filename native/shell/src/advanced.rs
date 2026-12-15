@@ -2,8 +2,9 @@
 //! profiles, reduced motion, saved-server sync, the keyboard shortcuts and
 //! diagnostics). Each control calls the same code as the voice panel.
 use super::ServerList;
-use gpui::{App, ClipboardItem, Entity, FontWeight, IntoElement, ParentElement, Styled, div, px};
+use gpui::{App, ClipboardItem, Entity, FontWeight, IntoElement, ParentElement, Styled, div};
 use invid_core::audio_profile::Profile;
+use invid_shell::theme::sp;
 use invid_shell::{
     screens::settings::{self, group},
     theme,
@@ -39,11 +40,17 @@ pub fn register(list: Entity<ServerList>, cx: &mut App) {
         let update_note = v.manual_update.label();
         let note = |text: String| {
             div()
-                .text_size(px(12.))
+                .text_size(sp(12.))
                 .text_color(theme::TEXT_3)
                 .child(text)
                 .into_any_element()
         };
+        let scale_list = list.clone();
+        let scales = crate::settings::SCALES;
+        let scale_at = scales
+            .iter()
+            .position(|s| *s == display.scale())
+            .unwrap_or(2);
         let (profile_list, motion_list, sync_list, update_list, copy_list) = (
             list.clone(),
             list.clone(),
@@ -72,6 +79,29 @@ pub fn register(list: Entity<ServerList>, cx: &mut App) {
             group(
                 "Display",
                 [
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(sp(6.))
+                        .child(
+                            div()
+                                .text_size(theme::TEXT_CONTROL)
+                                .text_color(theme::TEXT_2)
+                                .child("Interface size"),
+                        )
+                        .child(
+                            Segmented::new(
+                                "advanced-scale",
+                                scales.map(|s| format!("{s}%")),
+                                scale_at,
+                            )
+                            .on_change(move |i, _, cx| {
+                                if let Some(s) = scales.get(i).copied() {
+                                    scale_list.update(cx, |v, cx| v.set_scale(s, cx));
+                                }
+                            }),
+                        )
+                        .into_any_element(),
                     Switch::new("advanced-motion", display.reduce_motion(), "Reduce motion")
                         .hint("Pause animated images and reduce interface animations")
                         .on_change(move |on, _, cx| {
@@ -98,11 +128,11 @@ pub fn register(list: Entity<ServerList>, cx: &mut App) {
                 SHORTCUTS.iter().map(|(keys, what)| {
                     div()
                         .flex()
-                        .gap(px(12.))
+                        .gap(sp(12.))
                         .min_w_0()
                         .child(
                             div()
-                                .w(px(120.))
+                                .w(sp(120.))
                                 .flex_none()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(*keys),
@@ -144,7 +174,7 @@ pub fn register(list: Entity<ServerList>, cx: &mut App) {
             .flex()
             .flex_col()
             .w_full()
-            .gap(px(24.))
+            .gap(sp(24.))
             .children(groups)
             .into_any_element()
     });
@@ -152,6 +182,23 @@ pub fn register(list: Entity<ServerList>, cx: &mut App) {
 }
 
 impl ServerList {
+    fn set_scale(&mut self, scale: u16, cx: &mut gpui::Context<Self>) {
+        let next = self.display.with_scale(scale);
+        if next.save(self.profile.folder()).is_err() {
+            toast::show(
+                Toast::danger(
+                    "Couldn't save the setting",
+                    "Something went wrong. Try again.",
+                ),
+                cx,
+            );
+            return;
+        }
+        self.display = next;
+        next.apply_scale(cx);
+        cx.notify();
+    }
+
     fn set_reduce_motion(&mut self, on: bool, cx: &mut gpui::Context<Self>) {
         let next = self.display.with_reduce_motion(on);
         if next.save(self.profile.folder()).is_err() {

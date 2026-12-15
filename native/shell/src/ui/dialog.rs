@@ -8,11 +8,12 @@
 //!
 //! Render it from the owner's view while it is open; `on_close` should stop
 //! rendering it.
+use crate::theme::sp;
 use crate::theme::{self, Z};
 use crate::ui::{focus, icon_button::IconButton, label::display_title, layers::Layer};
 use gpui::{
-    AnyElement, App, ElementId, FocusHandle, IntoElement, KeyDownEvent, MouseButton, Pixels,
-    RenderOnce, SharedString, Window, anchored, deferred, div, point, prelude::*, px, relative,
+    AnyElement, App, ElementId, FocusHandle, IntoElement, KeyDownEvent, MouseButton, Rems,
+    RenderOnce, SharedString, Window, anchored, deferred, div, point, prelude::*, relative,
 };
 use std::rc::Rc;
 
@@ -28,9 +29,9 @@ struct State {
 pub struct Dialog {
     id: ElementId,
     title: SharedString,
-    framed: Option<Pixels>,
+    framed: Option<Rems>,
     on_close: Close,
-    width: Pixels,
+    width: Rems,
     body: Vec<AnyElement>,
     footer: Vec<AnyElement>,
     autofocus: Option<FocusHandle>,
@@ -55,7 +56,7 @@ impl Dialog {
     }
 
     /// The widest the dialog gets (520px by default); it shrinks to fit the window.
-    pub fn width(mut self, width: Pixels) -> Self {
+    pub fn width(mut self, width: Rems) -> Self {
         self.width = width;
         self
     }
@@ -63,7 +64,7 @@ impl Dialog {
     /// The Settings layout (`.dialog:has(.vsettings)`): `height` tall at
     /// most, rules under the head and over the buttons, and a body without
     /// padding or scrolling that the content lays out itself.
-    pub fn framed(mut self, height: Pixels) -> Self {
+    pub fn framed(mut self, height: Rems) -> Self {
         self.framed = Some(height);
         self
     }
@@ -157,11 +158,11 @@ impl RenderOnce for Dialog {
             .id(self.id.clone())
             .occlude()
             .w(viewport.width)
-            .h(viewport.height - theme::NAV_HEIGHT)
+            .h(viewport.height - theme::NAV_HEIGHT.to_pixels(window.rem_size()))
             .flex()
             .items_center()
             .justify_center()
-            .p(px(24.))
+            .p(sp(24.))
             .bg(theme::SCRIM)
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 press.update(cx, |s, _| s.pressed = true);
@@ -205,16 +206,16 @@ impl RenderOnce for Dialog {
                             .flex()
                             .flex_none()
                             .items_start()
-                            .gap(px(12.))
-                            .pt(px(20.))
-                            .px(px(24.))
-                            .pb(px(16.))
+                            .gap(sp(12.))
+                            .pt(sp(20.))
+                            .px(sp(24.))
+                            .pb(sp(16.))
                             .when(framed, |d| {
                                 d.items_center()
-                                    .pt(px(16.))
-                                    .pr(px(16.))
-                                    .pb(px(12.))
-                                    .pl(px(20.))
+                                    .pt(sp(16.))
+                                    .pr(sp(16.))
+                                    .pb(sp(12.))
+                                    .pl(sp(20.))
                                     .border_b_1()
                                     .border_color(theme::BORDER)
                             })
@@ -234,7 +235,7 @@ impl RenderOnce for Dialog {
                             .min_h_0()
                             .flex_shrink(1.)
                             .when(!framed, |d| {
-                                d.pt(px(4.)).px(px(24.)).pb(px(20.)).overflow_y_scroll()
+                                d.pt(sp(4.)).px(sp(24.)).pb(sp(20.)).overflow_y_scroll()
                             })
                             .when(framed, |d| d.flex_1().overflow_hidden())
                             .children(self.body),
@@ -245,14 +246,14 @@ impl RenderOnce for Dialog {
                                 .flex()
                                 .flex_none()
                                 .justify_end()
-                                .gap(px(10.))
-                                .pt(px(8.))
-                                .px(px(24.))
-                                .pb(px(20.))
+                                .gap(sp(10.))
+                                .pt(sp(8.))
+                                .px(sp(24.))
+                                .pb(sp(20.))
                                 .when(framed, |d| {
                                     d.items_center()
-                                        .py(px(12.))
-                                        .px(px(20.))
+                                        .py(sp(12.))
+                                        .px(sp(20.))
                                         .border_t_1()
                                         .border_color(theme::BORDER)
                                 })
@@ -262,7 +263,10 @@ impl RenderOnce for Dialog {
             );
         deferred(
             anchored()
-                .position(point(px(0.), theme::NAV_HEIGHT))
+                .position(point(
+                    gpui::px(0.),
+                    theme::NAV_HEIGHT.to_pixels(window.rem_size()),
+                ))
                 .child(scrim),
         )
         .priority(Z::Dialog.priority())

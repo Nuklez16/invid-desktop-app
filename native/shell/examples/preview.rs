@@ -153,6 +153,13 @@ fn main() {
         .with_assets(Assets)
         .run(move |cx: &mut App| {
             ui::init(cx);
+            // INVID_PREVIEW_SCALE=150 shows the state at the 150% interface size.
+            if let Some(scale) = std::env::var("INVID_PREVIEW_SCALE")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+            {
+                invid_shell::state::UiScale::set(scale / 100., cx);
+            }
             // Captures must not depend on where a caret blink or a spinner was.
             cx.set_reduce_motion(true);
             let bounds = Bounds::new(point(px(0.), px(0.)), size(px(width), px(height)));

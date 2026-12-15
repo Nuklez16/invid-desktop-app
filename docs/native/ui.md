@@ -34,6 +34,30 @@ per-element measurements in JSON, are in `native/target/reference-100/`.
   also exports every Material Symbol named in `src/`. Font families are
   "Invid Inter", "Invid Saira Condensed", "Invid Causten" and "Invid Emoji".
 
+## Sizes and the interface scale
+
+The interface scale (80% to 150%, Settings > Advanced > Interface size)
+changes every size at run time, so **never size the interface with
+`gpui::px`**:
+
+- Write sizes as their pixels at 100% through `theme::sp(n)`, which returns
+  `Rems` (`n / 16`). Theme size constants (`theme::CONTROL`, `TEXT_BODY`,
+  `NAV_HEIGHT`, radii) are already `Rems`. Every style method (`w`, `h`,
+  `p*`, `gap`, `text_size`, `rounded`, `line_height`, `top`…) accepts them.
+- `Root` sets each window's rem size to `theme::REM * UiScale` (the global
+  `state::UiScale`, 1.0 at 100%) on every frame, so 100% is exactly the
+  pixels written, and other scales follow without a restart.
+- Where an API needs `Pixels` (canvas or hitbox maths, `anchored` offsets
+  and margins, list and scroll positions, viewport breakpoints), convert at
+  the point of use: `theme::scaled(n, window)`, or
+  `theme::SOME_CONSTANT.to_pixels(window.rem_size())`. For arithmetic on
+  `Rems`, use `theme::design(r)` (its 100% pixels) and wrap the result in
+  `sp` again.
+- Components that take a size take `Rems` or `impl Into<AbsoluteLength>`
+  (`Icon::size`, `Avatar::size`, `IconButton::icon_size`, `Dialog::width`,
+  `TextField::multiline`), so callers pass `sp(n)`.
+- Window sizes, the resize band and box shadows stay in `gpui::px`.
+
 ## Components (`invid_shell::ui`)
 
 Call `ui::init(cx)` once, after `Application::with_assets(Assets)`.

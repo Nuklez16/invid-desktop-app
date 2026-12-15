@@ -1,9 +1,9 @@
 //! `.vsegmented` (voice CSS): a row of choices, one pressed, in a sunken box.
 use crate::theme;
+use crate::theme::sp;
 use crate::ui::focus;
 use gpui::{
-    App, ElementId, FontWeight, IntoElement, Pixels, RenderOnce, SharedString, Window, div,
-    prelude::*, px,
+    App, ElementId, FontWeight, IntoElement, RenderOnce, SharedString, Window, div, prelude::*,
 };
 use std::rc::Rc;
 
@@ -14,8 +14,8 @@ pub struct Segmented {
     id: ElementId,
     options: Vec<SharedString>,
     selected: usize,
-    height: Pixels,
-    text_size: Pixels,
+    height: gpui::Rems,
+    text_size: gpui::Rems,
     on_change: Option<Change>,
 }
 
@@ -29,7 +29,7 @@ impl Segmented {
             id: id.into(),
             options: options.into_iter().map(Into::into).collect(),
             selected,
-            height: px(28.),
+            height: sp(28.),
             text_size: theme::TEXT_CONTROL,
             on_change: None,
         }
@@ -37,7 +37,7 @@ impl Segmented {
 
     /// The share popover's smaller version: 24px buttons, 12px text.
     pub fn compact(mut self) -> Self {
-        self.height = px(24.);
+        self.height = sp(24.);
         self.text_size = theme::TEXT_META;
         self
     }
@@ -95,8 +95,8 @@ impl RenderOnce for Segmented {
             .id(self.id)
             .role(gpui::Role::RadioGroup)
             .flex()
-            .gap(px(2.))
-            .p(px(3.))
+            .gap(sp(2.))
+            .p(sp(3.))
             .border_1()
             .border_color(theme::BORDER)
             .rounded(theme::RADIUS_CONTROL)

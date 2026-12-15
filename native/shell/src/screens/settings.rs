@@ -3,13 +3,14 @@
 //! its own tabs: Messages here, the six voice tabs in
 //! `screens/voice/settings.rs`, and Advanced (what 1.0.0 did not have) from
 //! the app. A tab nobody registered is not shown.
+use crate::theme::sp;
 use crate::{
     theme,
     ui::{Button, Dialog, Icon, focus},
 };
 use gpui::{
     AnyElement, App, Context, FocusHandle, FontWeight, Global, IntoElement, KeyDownEvent, Render,
-    SharedString, Window, div, prelude::*, px, relative,
+    SharedString, Window, div, prelude::*, relative,
 };
 use std::rc::Rc;
 
@@ -63,16 +64,16 @@ pub fn group(legend: &'static str, rows: impl IntoIterator<Item = AnyElement>) -
         .w_full()
         .min_w_0()
         .child(
-            div().mb(px(8.)).child(
+            div().mb(sp(8.)).child(
                 crate::ui::Spaced::new(legend)
                     .uppercase()
                     .tracking(0.06)
-                    .size(px(12.))
+                    .size(sp(12.))
                     .weight(FontWeight::BOLD)
                     .color(theme::TEXT_3),
             ),
         )
-        .child(div().flex().flex_col().w_full().gap(px(12.)).children(rows))
+        .child(div().flex().flex_col().w_full().gap(sp(12.)).children(rows))
         .into_any_element()
 }
 
@@ -131,11 +132,11 @@ impl Render for Settings {
             .flex()
             .flex_col()
             .flex_none()
-            .gap(px(2.))
-            .w(px(180.))
+            .gap(sp(2.))
+            .w(sp(180.))
             .min_w_0()
-            .py(px(12.))
-            .px(px(8.))
+            .py(sp(12.))
+            .px(sp(8.))
             .border_r_1()
             .border_color(theme::BORDER)
             .on_key_down(cx.listener(move |s, e: &KeyDownEvent, window, cx| {
@@ -169,17 +170,17 @@ impl Render for Settings {
                     .relative()
                     .flex()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(sp(10.))
                     .min_w_0()
                     .min_h(theme::CONTROL)
-                    .px(px(10.))
+                    .px(sp(10.))
                     .rounded(theme::RADIUS_CONTROL)
                     .text_color(if active { theme::TEXT } else { theme::TEXT_2 })
                     .font_weight(FontWeight::SEMIBOLD)
                     .cursor_pointer()
                     .when(active, |d| d.bg(theme::RAISED))
                     .hover(|s| s.bg(theme::RAISED).text_color(theme::TEXT))
-                    .child(Icon::new(*icon).size(px(18.)).color(if active {
+                    .child(Icon::new(*icon).size(sp(18.)).color(if active {
                         theme::TEXT
                     } else {
                         theme::TEXT_2
@@ -198,18 +199,18 @@ impl Render for Settings {
             .flex()
             .flex_col()
             .flex_1()
-            .gap(px(24.))
+            .gap(sp(24.))
             .min_w_0()
             .min_h_0()
-            .pt(px(20.))
-            .pr(px(14.))
-            .pb(px(24.))
-            .pl(px(24.))
+            .pt(sp(20.))
+            .pr(sp(14.))
+            .pb(sp(24.))
+            .pl(sp(24.))
             .overflow_y_scroll()
             .line_height(relative(theme::LINE_HEIGHT))
             .child(
                 div()
-                    .text_size(px(16.))
+                    .text_size(sp(16.))
                     .font_weight(FontWeight::BOLD)
                     .child(label),
             )
@@ -218,13 +219,13 @@ impl Render for Settings {
         let done = self.on_close.clone();
         let autofocus = self.tabs.get(at).cloned();
         let mut dialog = Dialog::new("settings", "Settings", move |w, cx| close(w, cx))
-            .width(px(820.))
-            .framed(px(640.))
+            .width(sp(820.))
+            .framed(sp(640.))
             .child(div().flex().size_full().min_h_0().child(tabs).child(panel))
             .footer(
                 div()
                     .mr_auto()
-                    .text_size(px(12.))
+                    .text_size(sp(12.))
                     .text_color(theme::TEXT_3)
                     .child("Changes save as you make them."),
             )

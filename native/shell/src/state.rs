@@ -74,3 +74,24 @@ impl Global for CloseToTray {}
 pub fn close_to_tray(cx: &App) -> bool {
     cx.try_global::<CloseToTray>().is_some_and(|c| c.0.get())
 }
+
+/// The interface scale (1.0 is 100%). The root sets each window's rem size to
+/// `theme::REM * scale`; everything sized with `theme::sp` follows it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UiScale(pub f32);
+
+impl gpui::Global for UiScale {}
+
+impl UiScale {
+    pub fn get(cx: &gpui::App) -> f32 {
+        cx.try_global::<Self>().map_or(1., |s| s.0)
+    }
+
+    /// Changes the scale and redraws every window.
+    pub fn set(scale: f32, cx: &mut gpui::App) {
+        if Self::get(cx) != scale {
+            cx.set_global(Self(scale));
+            cx.refresh_windows();
+        }
+    }
+}

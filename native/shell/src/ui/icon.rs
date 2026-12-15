@@ -1,12 +1,14 @@
 //! `Icon` from ui.tsx: a Material Symbols outline (or filled) drawing, or one
 //! of glyphs.tsx's own, tinted by its colour. Default 20px, like `.icon`.
 use crate::{assets, theme};
-use gpui::{App, Hsla, IntoElement, Pixels, RenderOnce, SharedString, Window, prelude::*, svg};
+use gpui::{
+    AbsoluteLength, App, Hsla, IntoElement, RenderOnce, SharedString, Window, prelude::*, svg,
+};
 
 #[derive(IntoElement)]
 pub struct Icon {
     name: SharedString,
-    size: Pixels,
+    size: AbsoluteLength,
     fill: bool,
     colour: Hsla,
     hover: Option<(SharedString, Hsla)>,
@@ -18,15 +20,15 @@ impl Icon {
         debug_assert!(assets::has_icon(&name), "no icon named {name}");
         Self {
             name,
-            size: theme::ICON,
+            size: theme::ICON.into(),
             fill: false,
             colour: theme::colour(theme::TEXT),
             hover: None,
         }
     }
 
-    pub fn size(mut self, size: Pixels) -> Self {
-        self.size = size;
+    pub fn size(mut self, size: impl Into<AbsoluteLength>) -> Self {
+        self.size = size.into();
         self
     }
 

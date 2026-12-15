@@ -9,6 +9,7 @@ use super::{
     photo, presence,
     spelling::Speller,
 };
+use crate::theme::sp;
 use crate::{
     theme,
     ui::{
@@ -22,7 +23,7 @@ use gpui::{
     ExternalPaths, FocusHandle, Focusable, FontStyle, FontWeight, HighlightStyle, ImageSource,
     InteractiveText, IntoElement, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton,
     Pixels, Point, Render, RenderImage, SharedString, StyledText, Task, UnderlineStyle, Window,
-    div, img, list, point, prelude::*, px, relative,
+    div, img, list, point, prelude::*, relative,
 };
 use invid_core::{
     inbox::{
@@ -182,7 +183,7 @@ impl ThreadView {
         let composer = cx.new(|cx| {
             let mut field = TextField::new(cx)
                 .chrome(FieldChrome::Bare)
-                .multiline(px(160.))
+                .multiline(sp(160.))
                 .placeholder(placeholder)
                 .label("Message");
             field.set_value(&draft, cx);
@@ -250,7 +251,7 @@ impl ThreadView {
             pending: Vec::new(),
             dragging: false,
             viewer: None,
-            list: ListState::new(0, ListAlignment::Top, px(800.)),
+            list: ListState::new(0, ListAlignment::Top, gpui::px(800.)),
             lines: Vec::new(),
             keys: Vec::new(),
             composer,
@@ -1567,7 +1568,7 @@ impl ThreadView {
         if let Some(i) = self.keys.iter().position(|(k, _)| *k == key) {
             self.list.scroll_to(ListOffset {
                 item_ix: i,
-                offset_in_item: px(0.),
+                offset_in_item: gpui::px(0.),
             });
         }
     }
@@ -1589,9 +1590,9 @@ impl ThreadView {
                 div()
                     .flex()
                     .justify_center()
-                    .pt(px(4.))
-                    .px(px(20.))
-                    .pb(px(12.))
+                    .pt(sp(4.))
+                    .px(sp(20.))
+                    .pb(sp(12.))
                     .child(
                         Button::new(
                             "older",
@@ -1611,8 +1612,8 @@ impl ThreadView {
                 .flex()
                 .flex_col()
                 .items_center()
-                .py(px(64.))
-                .px(px(24.))
+                .py(sp(64.))
+                .px(sp(24.))
                 .text_color(theme::TEXT_3)
                 .text_center()
                 .child(format!("No messages match \"{}\".", self.needle.trim()))
@@ -1629,12 +1630,12 @@ impl ThreadView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .gap(px(6.))
-                    .my(px(4.))
-                    .px(px(20.))
+                    .gap(sp(6.))
+                    .my(sp(4.))
+                    .px(sp(20.))
                     .text_size(theme::TEXT_META)
                     .text_color(theme::TEXT_3)
-                    .child(Icon::new("info").size(px(15.)).color(theme::TEXT_3))
+                    .child(Icon::new("info").size(sp(15.)).color(theme::TEXT_3))
                     .child(text)
                     .on_mouse_down(
                         MouseButton::Right,
@@ -1652,13 +1653,13 @@ impl ThreadView {
                     .flex()
                     .items_center()
                     .justify_end()
-                    .gap(px(4.))
-                    .pt(px(2.))
-                    .pr(px(20.))
-                    .pl(px(68.))
+                    .gap(sp(4.))
+                    .pt(sp(2.))
+                    .pr(sp(20.))
+                    .pl(sp(68.))
                     .text_size(theme::TEXT_META)
                     .text_color(theme::TEXT_3)
-                    .child(Icon::new("done_all").size(px(14.)).color(theme::ONLINE))
+                    .child(Icon::new("done_all").size(sp(14.)).color(theme::ONLINE))
                     .child(text)
                     .into_any_element()
             }
@@ -1684,18 +1685,18 @@ impl ThreadView {
         div()
             .flex()
             .flex_col()
-            .gap(px(6.))
-            .pt(px(8.))
-            .px(px(20.))
-            .pb(px(16.))
+            .gap(sp(6.))
+            .pt(sp(8.))
+            .px(sp(20.))
+            .pb(sp(16.))
             .child(
                 Avatar::new(title.clone())
                     .icon(if group { "group" } else { "person" })
-                    .size(px(48.)),
+                    .size(sp(48.)),
             )
             .child(
                 div()
-                    .text_size(px(18.))
+                    .text_size(sp(18.))
                     .font_weight(FontWeight::BOLD)
                     .line_height(relative(1.5))
                     .child(title.clone()),
@@ -1762,10 +1763,10 @@ impl ThreadView {
                 .flex()
                 .flex_none()
                 .justify_end()
-                .w(px(36.))
+                .w(sp(36.))
                 .min_w_0()
-                .pt(px(4.))
-                .text_size(px(10.))
+                .pt(sp(4.))
+                .text_size(sp(10.))
                 .text_color(theme::TEXT_3)
                 .whitespace_nowrap()
                 .when(!hovered, |d| d.opacity(0.))
@@ -1778,10 +1779,10 @@ impl ThreadView {
                 .id(("reply", i))
                 .flex()
                 .items_center()
-                .gap(px(4.))
+                .gap(sp(4.))
                 .max_w_full()
-                .py(px(8.))
-                .px(px(12.))
+                .py(sp(8.))
+                .px(sp(12.))
                 .border_l_2()
                 .border_color(theme::CONTROL_HOVER)
                 .rounded_r(theme::RADIUS_CONTROL)
@@ -1789,7 +1790,7 @@ impl ThreadView {
                 .text_size(theme::TEXT_META)
                 .text_color(theme::TEXT_3)
                 .cursor_pointer()
-                .child(Icon::new("reply").size(px(15.)).color(theme::TEXT_3))
+                .child(Icon::new("reply").size(sp(15.)).color(theme::TEXT_3))
                 .child(
                     div()
                         .flex_none()
@@ -1818,8 +1819,8 @@ impl ThreadView {
                 .flex()
                 .flex_wrap()
                 .items_baseline()
-                .gap_x(px(8.))
-                .gap_y(px(4.))
+                .gap_x(sp(8.))
+                .gap_y(sp(4.))
                 .child(
                     div()
                         .font_weight(FontWeight::BOLD)
@@ -1864,7 +1865,7 @@ impl ThreadView {
             div()
                 .flex()
                 .flex_wrap()
-                .gap(px(4.))
+                .gap(sp(4.))
                 .children(m.reactions.iter().enumerate().map(|(r, reaction)| {
                     let reacted = reaction.users.contains(&me);
                     let emoji = reaction.emoji.clone();
@@ -1889,9 +1890,9 @@ impl ThreadView {
                         })
                         .flex()
                         .items_center()
-                        .gap(px(4.))
-                        .h(px(24.))
-                        .px(px(6.))
+                        .gap(sp(4.))
+                        .h(sp(24.))
+                        .px(sp(6.))
                         .border_1()
                         .border_color(if reacted {
                             theme::ACCENT_LINE
@@ -1923,10 +1924,10 @@ impl ThreadView {
             .relative()
             .flex()
             .items_start()
-            .gap(px(12.))
-            .pt(px(if head { 6. } else { 2. }))
-            .pb(px(2.))
-            .px(px(20.))
+            .gap(sp(12.))
+            .pt(sp(if head { 6. } else { 2. }))
+            .pb(sp(2.))
+            .px(sp(20.))
             .when(mention, |d| {
                 d.bg(theme::WARN_TINT)
                     .shadow(theme::inset_left(theme::WARN))
@@ -1954,12 +1955,12 @@ impl ThreadView {
             .on_key_down(cx.listener(move |t, e: &KeyDownEvent, window, cx| {
                 if menu_key(&e.keystroke) {
                     cx.stop_propagation();
-                    let at = t
-                        .list
-                        .bounds_for_item(ix_of(&t.keys, &key))
-                        .map_or(window.mouse_position(), |b| {
-                            b.origin + point(px(68.), px(20.))
-                        });
+                    let at = t.list.bounds_for_item(ix_of(&t.keys, &key)).map_or(
+                        window.mouse_position(),
+                        |b| {
+                            b.origin + point(theme::scaled(68., window), theme::scaled(20., window))
+                        },
+                    );
                     t.message_menu(i, at, None, true, window, cx);
                 }
             }))
@@ -1970,7 +1971,7 @@ impl ThreadView {
                     .flex_1()
                     .flex_col()
                     .items_start()
-                    .gap(px(6.))
+                    .gap(sp(6.))
                     .min_w_0()
                     .children(reply)
                     .children(meta)
@@ -2009,12 +2010,12 @@ impl ThreadView {
             .role(gpui::Role::Toolbar)
             .aria_label("Message actions")
             .absolute()
-            .top(px(-14.))
-            .right(px(20.))
+            .top(sp(-14.))
+            .right(sp(20.))
             .flex()
             .items_center()
-            .gap(px(2.))
-            .p(px(2.))
+            .gap(sp(2.))
+            .p(sp(2.))
             .border_1()
             .border_color(theme::CONTROL_BORDER)
             .rounded(theme::RADIUS_CONTROL)
@@ -2030,9 +2031,9 @@ impl ThreadView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(28.))
+                    .size(sp(28.))
                     .rounded(theme::RADIUS_CONTROL)
-                    .text_size(px(16.))
+                    .text_size(sp(16.))
                     .cursor_pointer()
                     .hover(|s| s.bg(theme::OVERLAY))
                     .child(emoji)
@@ -2040,15 +2041,15 @@ impl ThreadView {
             }))
             .child(
                 div()
-                    .w(px(1.))
-                    .h(px(18.))
-                    .mx(px(2.))
+                    .w(sp(1.))
+                    .h(sp(18.))
+                    .mx(sp(2.))
                     .bg(theme::CONTROL_BORDER),
             )
             .child(
                 IconButton::new(("tb-reply", i), "reply", "Reply")
                     .size(IconButtonSize::Small)
-                    .icon_size(px(18.))
+                    .icon_size(sp(18.))
                     .on_click(cx.listener(move |t, _, window, cx| {
                         t.start_reply(reply.clone(), window, cx)
                     })),
@@ -2057,7 +2058,7 @@ impl ThreadView {
                 d.child(
                     IconButton::new(("tb-edit", i), "edit", "Edit")
                         .size(IconButtonSize::Small)
-                        .icon_size(px(18.))
+                        .icon_size(sp(18.))
                         .on_click(cx.listener(move |t, _, window, cx| {
                             t.start_edit(edit.clone(), window, cx)
                         })),
@@ -2077,7 +2078,7 @@ impl ThreadView {
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::OVERLAY))
                         .tooltip(tooltip("Delete (hold Shift to skip the question)"))
-                        .child(Icon::new("delete").size(px(18.)).color(theme::TEXT_2))
+                        .child(Icon::new("delete").size(sp(18.)).color(theme::TEXT_2))
                         .on_click(cx.listener(move |t, e: &ClickEvent, _, cx| {
                             t.delete(id, e.modifiers().shift, cx)
                         })),
@@ -2086,7 +2087,7 @@ impl ThreadView {
             .child(
                 IconButton::new(("tb-more", i), "more_horiz", "More")
                     .size(IconButtonSize::Small)
-                    .icon_size(px(18.))
+                    .icon_size(sp(18.))
                     .on_click(cx.listener(move |t, e: &ClickEvent, window, cx| {
                         let at = e.position();
                         t.message_menu(i, at, None, e.mouse_position().is_none(), window, cx)
@@ -2117,8 +2118,8 @@ impl ThreadView {
             children.push(
                 img(ImageSource::Render(image))
                     .id(("sending-photo", i * 16 + n))
-                    .w(px(w))
-                    .h(px(h))
+                    .w(sp(w))
+                    .h(sp(h))
                     .border_1()
                     .border_color(theme::BORDER)
                     .rounded(theme::RADIUS_CONTROL)
@@ -2137,8 +2138,8 @@ impl ThreadView {
                         children.push(
                             img(ImageSource::Render(image))
                                 .id(("photo", id))
-                                .w(px(w))
-                                .h(px(h))
+                                .w(sp(w))
+                                .h(sp(h))
                                 .border_1()
                                 .border_color(theme::BORDER)
                                 .rounded(theme::RADIUS_CONTROL)
@@ -2170,8 +2171,8 @@ impl ThreadView {
                             .id(("photo-loading", id))
                             .role(gpui::Role::Image)
                             .aria_label("Loading photo")
-                            .w(px(200.))
-                            .h(px(140.))
+                            .w(sp(200.))
+                            .h(sp(140.))
                             .border_1()
                             .border_color(theme::BORDER)
                             .rounded(theme::RADIUS_CONTROL)
@@ -2203,7 +2204,7 @@ impl ThreadView {
             div()
                 .flex()
                 .flex_wrap()
-                .gap(px(6.))
+                .gap(sp(6.))
                 .children(children)
                 .into_any_element(),
         )
@@ -2233,7 +2234,7 @@ impl ThreadView {
                 .flatten()
         });
         let mut avatar =
-            Avatar::new(other.as_ref().map_or(title.clone(), |o| o.username.clone())).size(px(32.));
+            Avatar::new(other.as_ref().map_or(title.clone(), |o| o.username.clone())).size(sp(32.));
         if group {
             avatar = avatar.icon("group");
         } else {
@@ -2247,7 +2248,7 @@ impl ThreadView {
                 avatar = avatar.picture(p);
             }
         }
-        let narrow = window.viewport_size().width < px(1100.);
+        let narrow = window.viewport_size().width < theme::scaled(1100., window);
         let find_focused = self.find.read(cx).is_focused(window);
         let count = if self.searching() {
             let n = logic::shown(&self.entries, &self.needle).len();
@@ -2259,11 +2260,11 @@ impl ThreadView {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(6.))
-            .w(px(if narrow { 160. } else { 220. }))
+            .gap(sp(6.))
+            .w(sp(if narrow { 160. } else { 220. }))
             .h(theme::CONTROL_SM)
-            .mr(px(4.))
-            .px(px(8.))
+            .mr(sp(4.))
+            .px(sp(8.))
             .border_1()
             .border_color(if find_focused {
                 theme::ACCENT
@@ -2274,7 +2275,7 @@ impl ThreadView {
             .bg(theme::SUNKEN)
             .text_color(theme::TEXT_3)
             .text_size(theme::TEXT_META)
-            .child(Icon::new("search").size(px(17.)).color(theme::TEXT_3))
+            .child(Icon::new("search").size(sp(17.)).color(theme::TEXT_3))
             .child(
                 div()
                     .flex_1()
@@ -2290,11 +2291,11 @@ impl ThreadView {
         let menu = popover_surface()
             .id("thread-menu")
             .role(gpui::Role::Menu)
-            .w(px(220.))
-            .p(px(6.))
+            .w(sp(220.))
+            .p(sp(6.))
             .flex()
             .flex_col()
-            .gap(px(2.))
+            .gap(sp(2.))
             .children(entries.into_iter().enumerate().map(|(n, e)| {
                 match e {
                     logic::MenuEntry::Item {
@@ -2335,16 +2336,16 @@ impl ThreadView {
             },
         )
         .placement(Placement::BelowEnd)
-        .gap(px(6.))
+        .gap(sp(6.))
         .content(menu);
         div()
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(12.))
+            .gap(sp(12.))
             .h(theme::PANE_HEAD)
-            .pl(px(16.))
-            .pr(px(8.))
+            .pl(sp(16.))
+            .pr(sp(8.))
             .border_b_1()
             .border_color(theme::BORDER)
             .child(avatar)
@@ -2374,7 +2375,7 @@ impl ThreadView {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(px(2.))
+                    .gap(sp(2.))
                     .child(find)
                     .child(
                         IconButton::new("details", "info", "Conversation details")
@@ -2397,22 +2398,22 @@ impl ThreadView {
         if thread.blocked_either {
             return div()
                 .flex_none()
-                .px(px(16.))
-                .pb(px(16.))
+                .px(sp(16.))
+                .pb(sp(16.))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.))
-                        .py(px(12.))
-                        .px(px(14.))
+                        .gap(sp(8.))
+                        .py(sp(12.))
+                        .px(sp(14.))
                         .border_1()
                         .border_color(theme::CONTROL_BORDER)
                         .rounded(theme::RADIUS_PANEL)
                         .bg(theme::SUNKEN)
                         .text_color(theme::TEXT_3)
                         .text_size(theme::TEXT_CONTROL)
-                        .child(Icon::new("block").size(px(18.)).color(theme::TEXT_3))
+                        .child(Icon::new("block").size(sp(18.)).color(theme::TEXT_3))
                         .child(logic::blocked_notice(
                             thread.account_deleted,
                             thread.blocked_by_me,
@@ -2426,9 +2427,9 @@ impl ThreadView {
             div()
                 .flex()
                 .items_center()
-                .gap(px(8.))
-                .py(px(8.))
-                .px(px(12.))
+                .gap(sp(8.))
+                .py(sp(8.))
+                .px(sp(12.))
                 .border_b_1()
                 .border_color(theme::BORDER)
                 .bg(theme::RAISED)
@@ -2436,7 +2437,7 @@ impl ThreadView {
                 .text_size(theme::TEXT_META)
                 .child(
                     Icon::new(if b.edit { "edit" } else { "reply" })
-                        .size(px(16.))
+                        .size(sp(16.))
                         .color(theme::TEXT_3),
                 )
                 .child(if b.edit {
@@ -2464,7 +2465,7 @@ impl ThreadView {
                 .child(
                     IconButton::new("banner-cancel", "close", "Cancel")
                         .size(IconButtonSize::Small)
-                        .icon_size(px(16.))
+                        .icon_size(sp(16.))
                         .on_click(cx.listener(|t, _, window, cx| t.cancel_banner(window, cx))),
                 )
         });
@@ -2475,10 +2476,10 @@ impl ThreadView {
                 .aria_label("Photos to send")
                 .flex()
                 .flex_wrap()
-                .gap(px(8.))
-                .pt(px(6.))
-                .px(px(10.))
-                .pb(px(8.))
+                .gap(sp(8.))
+                .pt(sp(6.))
+                .px(sp(10.))
+                .pb(sp(8.))
                 .border_b_1()
                 .border_color(theme::BORDER)
                 .children(self.pending.iter().enumerate().map(|(n, p)| {
@@ -2488,7 +2489,7 @@ impl ThreadView {
                         .role(gpui::Role::ListItem)
                         .aria_label(SharedString::from(p.name.clone()))
                         .relative()
-                        .size(px(88.))
+                        .size(sp(88.))
                         .child(match &p.image {
                             Some(image) => img(ImageSource::Render(image.clone()))
                                 .size_full()
@@ -2511,12 +2512,12 @@ impl ThreadView {
                                 .role(gpui::Role::Button)
                                 .aria_label(SharedString::from(format!("Remove {}", p.name)))
                                 .absolute()
-                                .top(px(-6.))
-                                .right(px(-6.))
+                                .top(sp(-6.))
+                                .right(sp(-6.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .size(px(22.))
+                                .size(sp(22.))
                                 .border_1()
                                 .border_color(theme::CONTROL_BORDER)
                                 .rounded(theme::RADIUS_PILL)
@@ -2524,7 +2525,7 @@ impl ThreadView {
                                 .cursor_pointer()
                                 .tooltip(tooltip("Remove"))
                                 .hover(|s| s.bg(theme::ACCENT).border_color(theme::ACCENT))
-                                .child(Icon::new("close").size(px(14.)).color(theme::TEXT_2))
+                                .child(Icon::new("close").size(sp(14.)).color(theme::TEXT_2))
                                 .on_click(cx.listener(move |t, _, window, cx| {
                                     t.pending.retain(|p| p.key != key);
                                     window.focus(&t.composer.focus_handle(cx), cx);
@@ -2541,7 +2542,7 @@ impl ThreadView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(88.))
+                            .size(sp(88.))
                             .border_1()
                             .border_dashed()
                             .border_color(theme::CONTROL_BORDER)
@@ -2549,7 +2550,7 @@ impl ThreadView {
                             .cursor_pointer()
                             .tooltip(tooltip("Add another photo"))
                             .hover(|s| s.bg(theme::RAISED).border_color(theme::CONTROL_HOVER))
-                            .child(Icon::new("add").size(px(22.)).color(theme::TEXT_3))
+                            .child(Icon::new("add").size(sp(22.)).color(theme::TEXT_3))
                             .on_click(cx.listener(|t, _, window, cx| t.pick_photos(window, cx))),
                     )
                 })
@@ -2570,10 +2571,10 @@ impl ThreadView {
                 .relative()
                 .flex()
                 .flex_wrap()
-                .gap(px(2.))
-                .pt(px(8.))
-                .px(px(12.))
-                .pb(px(4.))
+                .gap(sp(2.))
+                .pt(sp(8.))
+                .px(sp(12.))
+                .pb(sp(4.))
                 .border_t_1()
                 .border_color(theme::BORDER)
                 .children(PICKER.iter().enumerate().map(|(n, emoji)| {
@@ -2585,10 +2586,10 @@ impl ThreadView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .w(px(cell))
-                        .h(px(34.))
+                        .w(sp(cell))
+                        .h(sp(34.))
                         .rounded(theme::RADIUS_CONTROL)
-                        .text_size(px(18.))
+                        .text_size(sp(18.))
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::RAISED))
                         .child(emoji)
@@ -2619,7 +2620,7 @@ impl ThreadView {
                 .iter()
                 .enumerate()
                 .map(|(n, p)| {
-                    let mut a = Avatar::new(p.username.clone()).size(px(24.)).round(true);
+                    let mut a = Avatar::new(p.username.clone()).size(sp(24.)).round(true);
                     if let Some(pic) = super::model::picture(&pictures, p.avatar.as_deref(), cx) {
                         a = a.picture(pic);
                     }
@@ -2631,10 +2632,10 @@ impl ThreadView {
                         .aria_selected(active)
                         .flex()
                         .items_center()
-                        .gap(px(10.))
-                        .min_h(px(36.))
-                        .py(px(4.))
-                        .px(px(8.))
+                        .gap(sp(10.))
+                        .min_h(sp(36.))
+                        .py(sp(4.))
+                        .px(sp(8.))
                         .rounded(theme::RADIUS_CONTROL)
                         .text_color(if active { theme::TEXT } else { theme::TEXT_2 })
                         .when(active, |d| d.bg(theme::RAISED))
@@ -2664,16 +2665,16 @@ impl ThreadView {
             div()
                 .absolute()
                 .bottom(relative(1.))
-                .left(px(16.))
-                .right(px(16.))
-                .mb(px(6.))
+                .left(sp(16.))
+                .right(sp(16.))
+                .mb(sp(6.))
                 .child(
                     div()
                         .id("mention-picker")
                         .role(gpui::Role::ListBox)
                         .aria_label("Mention someone")
-                        .max_h(px(320.))
-                        .p(px(6.))
+                        .max_h(sp(320.))
+                        .p(sp(6.))
                         .overflow_y_scroll()
                         .border_1()
                         .border_color(theme::BORDER)
@@ -2686,8 +2687,8 @@ impl ThreadView {
         div()
             .relative()
             .flex_none()
-            .px(px(16.))
-            .pb(px(16.))
+            .px(sp(16.))
+            .pb(sp(16.))
             .children(mentions)
             .child(
                 div()
@@ -2713,9 +2714,9 @@ impl ThreadView {
                         div()
                             .flex()
                             .items_end()
-                            .gap(px(4.))
-                            .p(px(4.))
-                            .pl(px(12.))
+                            .gap(sp(4.))
+                            .p(sp(4.))
+                            .pl(sp(12.))
                             .when(!editing, |d| {
                                 d.child(
                                     IconButton::new(
@@ -2733,7 +2734,7 @@ impl ThreadView {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .py(px(8.))
+                                    .py(sp(8.))
                                     .child(self.composer.clone()),
                             )
                             .child(
@@ -2765,16 +2766,16 @@ fn attachment(
     let base = div()
         .flex()
         .items_center()
-        .gap(px(8.))
+        .gap(sp(8.))
         .min_h(theme::CONTROL)
-        .px(px(12.))
+        .px(sp(12.))
         .border_1()
         .border_color(theme::CONTROL_BORDER)
         .rounded(theme::RADIUS_CONTROL)
         .bg(theme::SURFACE)
         .text_color(theme::TEXT_2)
         .text_size(theme::TEXT_CONTROL)
-        .child(Icon::new(icon).size(px(18.)).color(theme::TEXT_2))
+        .child(Icon::new(icon).size(sp(18.)).color(theme::TEXT_2))
         .child(label);
     match open {
         Some(id) => base
@@ -2783,7 +2784,7 @@ fn attachment(
             .aria_label(label)
             .cursor_pointer()
             .hover(|s| s.border_color(theme::CONTROL_HOVER).text_color(theme::TEXT))
-            .child(Icon::new("open_in_new").size(px(14.)).color(theme::TEXT_2))
+            .child(Icon::new("open_in_new").size(sp(14.)).color(theme::TEXT_2))
             .on_click(|_, _, cx| open_site("/inbox", cx))
             .into_any_element(),
         None => base.into_any_element(),
@@ -2836,13 +2837,13 @@ fn divider(label: String, new: bool) -> AnyElement {
     } else {
         theme::BORDER
     };
-    let rule = || div().flex_1().h(px(1.)).bg(line);
+    let rule = || div().flex_1().h(sp(1.)).bg(line);
     div()
         .flex()
         .items_center()
-        .gap(px(12.))
-        .py(px(if new { 8. } else { 12. }))
-        .px(px(20.))
+        .gap(sp(12.))
+        .py(sp(if new { 8. } else { 12. }))
+        .px(sp(20.))
         .child(rule())
         .child(
             Spaced::new(label)
@@ -2898,7 +2899,7 @@ fn body(
                     HighlightStyle {
                         color: Some(theme::ACCENT_TEXT.into()),
                         underline: Some(UnderlineStyle {
-                            thickness: px(1.),
+                            thickness: gpui::px(1.),
                             color: Some(theme::ACCENT_TEXT.into()),
                             wavy: false,
                         }),
@@ -2933,7 +2934,7 @@ fn body(
             .into_any_element()
     };
     div()
-        .max_w(px(72. * 7.8))
+        .max_w(sp(72. * 7.8))
         .text_color(if sending {
             theme::TEXT_3
         } else {
@@ -2949,16 +2950,16 @@ impl Render for ThreadView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let m = self.messenger.read(cx);
         let details_open = m.details_open && self.thread.is_some();
-        let narrow = window.viewport_size().width < px(1100.);
+        let narrow = window.viewport_size().width < theme::scaled(1100., window);
         let head = self.head(window, cx);
         let scroll: AnyElement = if let Some(error) = self.error.clone() {
             div()
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap(px(12.))
-                .py(px(64.))
-                .px(px(24.))
+                .gap(sp(12.))
+                .py(sp(64.))
+                .px(sp(24.))
                 .text_color(theme::TEXT_3)
                 .text_center()
                 .child(error)
@@ -2972,8 +2973,8 @@ impl Render for ThreadView {
                 .flex()
                 .flex_col()
                 .items_center()
-                .py(px(64.))
-                .px(px(24.))
+                .py(sp(64.))
+                .px(sp(24.))
                 .child(crate::ui::Busy::new("Loading conversation"))
                 .into_any_element()
         } else {
@@ -3010,8 +3011,8 @@ impl Render for ThreadView {
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .pt(px(16.))
-                    .pb(px(12.))
+                    .pt(sp(16.))
+                    .pb(sp(12.))
                     .child(scroll),
             )
             .child(composer)
@@ -3033,12 +3034,12 @@ impl Render for ThreadView {
                 d.child(
                     div()
                         .absolute()
-                        .inset(px(12.))
+                        .inset(sp(12.))
                         .flex()
                         .flex_col()
                         .items_center()
                         .justify_center()
-                        .gap(px(6.))
+                        .gap(sp(6.))
                         .border_2()
                         .border_dashed()
                         .border_color(theme::ACCENT_LINE)
@@ -3046,14 +3047,14 @@ impl Render for ThreadView {
                         .bg(theme::DROP_COVER)
                         .child(
                             Icon::new("add_photo_alternate")
-                                .size(px(40.))
+                                .size(sp(40.))
                                 .color(theme::ACCENT_TEXT),
                         )
                         .child(
                             Spaced::new("Drop photos to send")
                                 .uppercase()
                                 .font(theme::display_font())
-                                .size(px(20.))
+                                .size(sp(20.))
                                 .tracking(0.02),
                         )
                         .child(
@@ -3117,8 +3118,8 @@ impl Render for ThreadView {
                 "photo-viewer",
                 img(ImageSource::Render(image.clone()))
                     .id("viewer-photo")
-                    .w(px(view.0))
-                    .h(px(view.1))
+                    .w(sp(view.0))
+                    .h(sp(view.1))
                     .rounded(theme::RADIUS_PANEL)
                     .on_mouse_down(MouseButton::Right, move |e, window, cx| {
                         cx.stop_propagation();
@@ -3172,7 +3173,7 @@ impl ViewportFit for Context<'_, ThreadView> {
     fn viewport_fit(&self, image: &RenderImage, window: &Window) -> (f32, f32) {
         let size = window.viewport_size();
         let max_w = f32::from(size.width) - 96.;
-        let max_h = f32::from(size.height - theme::NAV_HEIGHT) - 96.;
+        let max_h = f32::from(size.height - theme::NAV_HEIGHT.to_pixels(window.rem_size())) - 96.;
         let s = image.size(0);
         let (w, h) = (s.width.0 as f32, s.height.0 as f32);
         if w <= 0. || h <= 0. {

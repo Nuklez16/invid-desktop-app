@@ -8,6 +8,7 @@ use super::{
     model::{Messenger, View, open_site, profile_path},
     presence,
 };
+use crate::theme::sp;
 use crate::{
     theme,
     ui::{
@@ -19,7 +20,7 @@ use crate::{
 use gpui::{
     AnyElement, AnyView, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
     IntoElement, KeyDownEvent, ListAlignment, ListState, MouseButton, Render, SharedString, Task,
-    Window, div, list, point, prelude::*, px, relative,
+    Window, div, list, point, prelude::*, relative,
 };
 use invid_core::inbox::{Change, Conversation, Filter};
 use std::{collections::HashMap, rc::Rc, time::Duration};
@@ -100,7 +101,7 @@ impl Sidebar {
             debounce: None,
             filter_open: false,
             filter_active: None,
-            list: ListState::new(0, ListAlignment::Top, px(400.)),
+            list: ListState::new(0, ListAlignment::Top, gpui::px(400.)),
             lines: Vec::new(),
             order: Vec::new(),
             more: false,
@@ -167,7 +168,7 @@ impl Sidebar {
                 .and_then(|_| self.row_index(&id))
                 .and_then(|i| self.list.bounds_for_item(i))
                 .map_or(window.mouse_position(), |b| {
-                    b.origin + point(px(16.), px(32.))
+                    b.origin + point(theme::scaled(16., window), theme::scaled(32., window))
                 });
             self.row_menu(id, at, true, window, cx);
             return;
@@ -276,7 +277,7 @@ impl Sidebar {
             return div()
                 .flex()
                 .justify_center()
-                .p(px(12.))
+                .p(sp(12.))
                 .child(Button::new("show-more", "Show more").on_click(
                     cx.listener(|this, _, _, cx| {
                         this.messenger.update(cx, |m, cx| m.show_more(cx))
@@ -286,9 +287,9 @@ impl Sidebar {
         };
         let heading = |label: &'static str, rest: bool| {
             div()
-                .pt(px(if rest { 18. } else { 8. }))
-                .pb(px(8.))
-                .px(px(12.))
+                .pt(sp(if rest { 18. } else { 8. }))
+                .pb(sp(8.))
+                .px(sp(12.))
                 .child(overline(label))
                 .into_any_element()
         };
@@ -338,7 +339,7 @@ impl Sidebar {
         let avatar: AnyElement = if group {
             let others: Vec<_> = row.participants.iter().filter(|p| p.id != me).collect();
             let small = |name: &str, url: Option<&str>, cx: &mut App| {
-                let mut a = Avatar::new(name.to_owned()).size(px(25.));
+                let mut a = Avatar::new(name.to_owned()).size(sp(25.));
                 if let Some(p) = super::model::picture(&pictures, url, cx) {
                     a = a.picture(p);
                 }
@@ -347,7 +348,7 @@ impl Sidebar {
                     .rounded(theme::RADIUS_CONTROL)
                     .border_2()
                     .border_color(surface)
-                    .m(px(-2.))
+                    .m(sp(-2.))
                     .child(a)
             };
             let first = others.first();
@@ -355,7 +356,7 @@ impl Sidebar {
             div()
                 .relative()
                 .flex_none()
-                .size(px(36.))
+                .size(sp(36.))
                 .child(
                     small(
                         first.map_or(row.name.as_str(), |p| p.username.as_str()),
@@ -420,10 +421,10 @@ impl Sidebar {
             .relative()
             .flex()
             .items_center()
-            .gap(px(10.))
+            .gap(sp(10.))
             .w_full()
-            .py(px(12.))
-            .px(px(16.))
+            .py(sp(12.))
+            .px(sp(16.))
             .border_b_1()
             .border_color(theme::BORDER)
             .cursor_pointer()
@@ -434,9 +435,9 @@ impl Sidebar {
                     div()
                         .absolute()
                         .top_0()
-                        .bottom(px(-1.))
+                        .bottom(sp(-1.))
                         .left_0()
-                        .w(px(4.))
+                        .w(sp(4.))
                         .bg(theme::ACCENT),
                 )
             })
@@ -446,19 +447,19 @@ impl Sidebar {
                     .flex()
                     .flex_1()
                     .flex_col()
-                    .gap(px(2.))
+                    .gap(sp(2.))
                     .min_w_0()
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(sp(6.))
                             .text_color(line_colour)
                             .child(name)
                             .when(row.pinned, |d| {
                                 d.child(
                                     Icon::new("push_pin")
-                                        .size(px(14.))
+                                        .size(sp(14.))
                                         .fill(true)
                                         .color(line_colour),
                                 )
@@ -466,7 +467,7 @@ impl Sidebar {
                             .when(row.muted, |d| {
                                 d.child(
                                     Icon::new("notifications_off")
-                                        .size(px(14.))
+                                        .size(sp(14.))
                                         .color(line_colour),
                                 )
                             })
@@ -482,7 +483,7 @@ impl Sidebar {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(sp(6.))
                             .text_color(line_colour)
                             .child(
                                 div()
@@ -517,14 +518,14 @@ impl Sidebar {
                                     div()
                                         .id("mention")
                                         .flex_none()
-                                        .h(px(20.))
-                                        .px(px(6.))
+                                        .h(sp(20.))
+                                        .px(sp(6.))
                                         .rounded(theme::RADIUS_CONTROL)
                                         .bg(theme::WARN_TINT)
                                         .text_color(theme::WARN)
-                                        .text_size(px(11.))
+                                        .text_size(sp(11.))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .line_height(px(20.))
+                                        .line_height(sp(20.))
                                         .tooltip(tooltip("You were mentioned"))
                                         .child("@"),
                                 )
@@ -534,7 +535,7 @@ impl Sidebar {
                             }),
                     ),
             )
-            .when(ring, |d| d.child(focus::outline(px(0.), px(-2.))))
+            .when(ring, |d| d.child(focus::outline(sp(0.), sp(-2.))))
             .on_click(cx.listener(move |this, _, _, cx| {
                 let id = open_id.clone();
                 this.messenger.update(cx, |m, cx| m.open(id, cx));
@@ -562,11 +563,11 @@ impl Sidebar {
             .id("filters")
             .role(gpui::Role::ListBox)
             .aria_label("Filter conversations")
-            .w(px(200.))
-            .p(px(6.))
+            .w(sp(200.))
+            .p(sp(6.))
             .flex()
             .flex_col()
-            .gap(px(2.))
+            .gap(sp(2.))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 let step = match event.keystroke.key.as_str() {
                     "down" => 1,
@@ -591,7 +592,7 @@ impl Sidebar {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.))
+                                    .gap(sp(6.))
                                     .when(filter == Filter::Unread && unread > 0, |d| {
                                         d.child(
                                             div()
@@ -603,7 +604,7 @@ impl Sidebar {
                                     .when(chosen, |d| {
                                         d.child(
                                             Icon::new("check")
-                                                .size(px(16.))
+                                                .size(sp(16.))
                                                 .color(theme::ACCENT_TEXT),
                                         )
                                     }),
@@ -641,10 +642,10 @@ impl Render for Sidebar {
                 .relative()
                 .flex()
                 .items_center()
-                .gap(px(12.))
+                .gap(sp(12.))
                 .w_full()
-                .h(px(36.))
-                .px(px(10.))
+                .h(sp(36.))
+                .px(sp(10.))
                 .border_1()
                 .border_color(if friends_view {
                     theme::CONTROL_BORDER
@@ -663,7 +664,7 @@ impl Render for Sidebar {
                 .hover(|s| s.bg(theme::RAISED).text_color(theme::TEXT))
                 .child(
                     Icon::new("group")
-                        .size(px(18.))
+                        .size(sp(18.))
                         .fill(true)
                         .color(theme::ACCENT),
                 )
@@ -685,13 +686,13 @@ impl Render for Sidebar {
             .flex()
             .flex_none()
             .flex_col()
-            .gap(px(12.))
-            .p(px(12.))
+            .gap(sp(12.))
+            .p(sp(12.))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(sp(8.))
                     .child(div().flex_1().min_w_0().child(self.search.clone()))
                     .child(
                         Button::new("new-message", "")
@@ -736,10 +737,10 @@ impl Render for Sidebar {
                 .relative()
                 .flex()
                 .items_center()
-                .gap(px(4.))
-                .h(px(28.))
-                .pl(px(10.))
-                .pr(px(6.))
+                .gap(sp(4.))
+                .h(sp(28.))
+                .pl(sp(10.))
+                .pr(sp(6.))
                 .border_1()
                 .border_color(if lit {
                     theme::CONTROL_BORDER
@@ -753,9 +754,9 @@ impl Render for Sidebar {
                 .text_color(if lit { theme::TEXT } else { theme::TEXT_2 })
                 .when(lit, |d| d.bg(theme::RAISED))
                 .hover(|s| s.bg(theme::RAISED).text_color(theme::TEXT))
-                .child(Icon::new("filter_list").size(px(16.)).color(theme::TEXT_2))
+                .child(Icon::new("filter_list").size(sp(16.)).color(theme::TEXT_2))
                 .child(logic::filter_label(filter))
-                .child(Icon::new("expand_more").size(px(18.)).color(theme::TEXT_2))
+                .child(Icon::new("expand_more").size(sp(18.)).color(theme::TEXT_2))
                 .when(ring, |d| d.child(focus::ring(theme::RADIUS_CONTROL)))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.filter_open = !this.filter_open;
@@ -811,16 +812,16 @@ impl Render for Sidebar {
             },
         )
         .placement(Placement::BelowEnd)
-        .gap(px(-2. + 6.))
+        .gap(sp(-2. + 6.))
         .content(menu);
         let bar = div()
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(8.))
-            .h(px(40.))
-            .pl(px(16.))
-            .pr(px(8.))
+            .gap(sp(8.))
+            .h(sp(40.))
+            .pl(sp(16.))
+            .pr(sp(8.))
             .border_t_1()
             .border_color(theme::BORDER)
             .child(div().flex_1().child(overline("Messages")))
@@ -835,7 +836,7 @@ impl Render for Sidebar {
                     if sound { "music_note" } else { "music_off" },
                     label,
                 )
-                .icon_size(px(18.))
+                .icon_size(sp(18.))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.messenger.update(cx, |m, cx| {
                         let mut prefs = m.prefs;
@@ -859,12 +860,12 @@ impl Render for Sidebar {
                         .flex()
                         .flex_col()
                         .items_center()
-                        .gap(px(6.))
-                        .px(px(24.))
-                        .py(px(48.))
+                        .gap(sp(6.))
+                        .px(sp(24.))
+                        .py(sp(48.))
                         .text_center()
                         .text_color(theme::TEXT_3)
-                        .child(Icon::new("error").size(px(32.)).color(theme::TEXT_3))
+                        .child(Icon::new("error").size(sp(32.)).color(theme::TEXT_3))
                         .child(
                             div()
                                 .text_color(theme::TEXT_2)
@@ -872,7 +873,7 @@ impl Render for Sidebar {
                                 .child("Conversations could not be loaded"),
                         )
                         .child(div().text_size(theme::TEXT_CONTROL).child(error))
-                        .child(div().mt(px(6.)).child(
+                        .child(div().mt(sp(6.)).child(
                             Button::new("list-retry", "Try again").on_click(cx.listener(
                                 |this, _, _, cx| this.messenger.update(cx, |m, cx| m.reload(cx)),
                             )),

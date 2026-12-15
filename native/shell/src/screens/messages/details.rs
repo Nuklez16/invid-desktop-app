@@ -7,13 +7,14 @@ use super::{
     presence,
     thread::ThreadView,
 };
+use crate::theme::sp;
 use crate::{
     theme,
     ui::{Avatar, Button, IconButton, IconButtonSize, context_menu, overline},
 };
 use gpui::{
     AnyElement, ClipboardItem, Context, FontWeight, ImageSource, IntoElement, MouseButton,
-    SharedString, Window, div, img, prelude::*, px, relative,
+    SharedString, Window, div, img, prelude::*, relative,
 };
 use invid_core::inbox::Thread;
 
@@ -21,8 +22,8 @@ fn section() -> gpui::Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(4.))
-        .p(px(16.))
+        .gap(sp(4.))
+        .p(sp(16.))
         .border_b_1()
         .border_color(theme::BORDER)
 }
@@ -32,9 +33,9 @@ fn label(text: &'static str, count: Option<String>) -> impl IntoElement {
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(8.))
-        .min_h(px(28.))
-        .mb(px(4.))
+        .gap(sp(8.))
+        .min_h(sp(28.))
+        .mb(sp(4.))
         .child(overline(text))
         .children(count.map(|c| {
             div()
@@ -75,8 +76,8 @@ pub fn panel(
                 .aria_label(SharedString::from(p.username.clone()))
                 .flex()
                 .items_center()
-                .gap(px(10.))
-                .py(px(6.))
+                .gap(sp(10.))
+                .py(sp(6.))
                 .child(a)
                 .child(
                     div()
@@ -93,7 +94,7 @@ pub fn panel(
                         .child(
                             div()
                                 .text_size(theme::TEXT_META)
-                                .line_height(px(18.))
+                                .line_height(sp(18.))
                                 .text_color(theme::TEXT_3)
                                 .child(if you {
                                     "You"
@@ -142,15 +143,15 @@ pub fn panel(
             .into_any_element()
     } else {
         // Three square tiles a row, 4px apart, filling the 268px column.
-        let tile = (f32::from(theme::DETAILS_WIDTH) - 1. - 32. - 8.) / 3.;
+        let tile = (theme::design(theme::DETAILS_WIDTH) - 1. - 32. - 8.) / 3.;
         div()
             .flex()
             .flex_wrap()
-            .gap(px(4.))
+            .gap(sp(4.))
             .children(shown.into_iter().enumerate().map(|(n, key)| {
                 let base = div()
                     .id(("details-photo", n))
-                    .size(px(tile))
+                    .size(sp(tile))
                     .overflow_hidden()
                     .border_1()
                     .border_color(theme::BORDER)
@@ -236,9 +237,9 @@ pub fn panel(
                 .flex_none()
                 .items_center()
                 .justify_between()
-                .h(px(56.))
-                .pl(px(16.))
-                .pr(px(12.))
+                .h(sp(56.))
+                .pl(sp(16.))
+                .pr(sp(12.))
                 .border_b_1()
                 .border_color(theme::BORDER)
                 .child(div().font_weight(FontWeight::BOLD).child("Details"))
@@ -272,8 +273,8 @@ pub fn panel(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(2.))
-                        .p(px(16.))
+                        .gap(sp(2.))
+                        .p(sp(16.))
                         .children(buttons),
                 ),
         )

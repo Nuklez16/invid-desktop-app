@@ -11,13 +11,14 @@
 //! arrows and Escape with [`TextField::on_key`] before the field acts on them.
 use crate::prompt::{Buffer, Rules};
 use crate::theme;
+use crate::theme::sp;
 use crate::ui::{context_menu, icon::Icon};
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontWeight, GlobalElementId,
     Hsla, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
     Point, ScrollHandle, SharedString, Style, Task, TextRun, UTF16Selection, UnderlineStyle,
-    Window, WrappedLine, actions, div, fill, prelude::*, px, relative, size,
+    Window, WrappedLine, actions, div, fill, prelude::*, relative, size,
 };
 use std::{ops::Range, rc::Rc, time::Duration};
 
@@ -151,8 +152,8 @@ pub struct TextField {
     trailing_space: bool,
     disabled: bool,
     /// Multi-line fields grow with their text up to this many pixels.
-    max_height: Option<Pixels>,
-    text_size: Option<Pixels>,
+    max_height: Option<gpui::Rems>,
+    text_size: Option<gpui::Rems>,
     underlines: Vec<Range<usize>>,
     label: SharedString,
     on_key: Option<KeyHook>,
@@ -183,8 +184,8 @@ impl Layout {
     fn row_top(&self, line: usize) -> Pixels {
         self.lines[..line]
             .iter()
-            .map(|l| px(l.wrap_boundaries().len() as f32 + 1.) * self.line_height.as_f32())
-            .fold(px(0.), |a, b| a + b)
+            .map(|l| gpui::px(l.wrap_boundaries().len() as f32 + 1.) * self.line_height.as_f32())
+            .fold(gpui::px(0.), |a, b| a + b)
     }
 
     /// Position, relative to the text's origin, of a byte index into the drawn text.
@@ -200,12 +201,13 @@ impl Layout {
     /// The byte index into the drawn text nearest a window position.
     fn index(&self, position: Point<Pixels>) -> usize {
         let local = position - self.bounds.origin;
-        let mut top = px(0.);
+        let mut top = gpui::px(0.);
         for (line, wrapped) in self.lines.iter().enumerate() {
             let height =
-                px(wrapped.wrap_boundaries().len() as f32 + 1.) * self.line_height.as_f32();
+                gpui::px(wrapped.wrap_boundaries().len() as f32 + 1.) * self.line_height.as_f32();
             if local.y < top + height || line + 1 == self.lines.len() {
-                let within = gpui::point(local.x + self.scroll_x, (local.y - top).max(px(0.)));
+                let within =
+                    gpui::point(local.x + self.scroll_x, (local.y - top).max(gpui::px(0.)));
                 let index = match wrapped.closest_index_for_position(within, self.line_height) {
                     Ok(i) | Err(i) => i,
                 };
@@ -252,7 +254,7 @@ impl TextField {
             caret_visible: true,
             blink: None,
             scroll: ScrollHandle::new(),
-            scroll_x: px(0.),
+            scroll_x: gpui::px(0.),
             was_focused: false,
         }
     }
@@ -275,7 +277,7 @@ impl TextField {
     }
 
     /// Accepts line breaks and grows with its text up to `max_height`.
-    pub fn multiline(mut self, max_height: Pixels) -> Self {
+    pub fn multiline(mut self, max_height: gpui::Rems) -> Self {
         self.buffer.rules.multiline = true;
         self.max_height = Some(max_height);
         self
@@ -286,7 +288,7 @@ impl TextField {
         self
     }
 
-    pub fn text_size(mut self, size: Pixels) -> Self {
+    pub fn text_size(mut self, size: gpui::Rems) -> Self {
         self.text_size = Some(size);
         self
     }
@@ -527,7 +529,7 @@ impl TextField {
         } else {
             at.y - layout.line_height * 0.5
         };
-        if y < px(0.) || y >= layout.height() {
+        if y < gpui::px(0.) || y >= layout.height() {
             return None;
         }
         let target = layout.bounds.origin + gpui::point(at.x, y);
@@ -713,11 +715,13 @@ impl TextField {
         context_menu::open(event.position, items, window, cx);
     }
 
-    fn font_size(&self) -> Pixels {
-        self.text_size.unwrap_or(match self.chrome {
-            FieldChrome::Default => theme::TEXT_CONTROL,
-            FieldChrome::Large | FieldChrome::Bare => theme::TEXT_BODY,
-        })
+    fn font_size(&self, window: &Window) -> Pixels {
+        self.text_size
+            .unwrap_or(match self.chrome {
+                FieldChrome::Default => theme::TEXT_CONTROL,
+                FieldChrome::Large | FieldChrome::Bare => theme::TEXT_BODY,
+            })
+            .to_pixels(window.rem_size())
     }
 }
 
@@ -807,14 +811,17 @@ impl EntityInputHandler for TextField {
         let start = layout.position(shown.start);
         let end = layout.position(shown.end);
         let end_x = if end.y > start.y {
-            start.x + px(1.)
+            start.x + gpui::px(1.)
         } else {
             end.x
         };
         Some(Bounds::from_corners(
             layout.bounds.origin + start,
             layout.bounds.origin
-                + gpui::point(end_x.max(start.x + px(1.)), start.y + layout.line_height),
+                + gpui::point(
+                    end_x.max(start.x + gpui::px(1.)),
+                    start.y + layout.line_height,
+                ),
         ))
     }
 
@@ -845,11 +852,11 @@ impl Render for TextField {
                 self.selecting = false;
             }
         }
-        let size = self.font_size();
+        let size = self.font_size(window);
         let (min_height, padding_y) = match self.chrome {
-            FieldChrome::Default => (theme::CONTROL, px(4.)),
-            FieldChrome::Large => (theme::CONTROL_LG, px(8.)),
-            FieldChrome::Bare => (px(0.), px(0.)),
+            FieldChrome::Default => (theme::CONTROL, sp(4.)),
+            FieldChrome::Large => (theme::CONTROL_LG, sp(8.)),
+            FieldChrome::Bare => (sp(0.), sp(0.)),
         };
         let boxed = self.chrome != FieldChrome::Bare;
         let text = TextElement {
@@ -906,14 +913,14 @@ impl Render for TextField {
                 d.min_h(min_height)
                     .py(padding_y)
                     .pl(if self.leading_icon.is_some() {
-                        px(40.)
+                        sp(40.)
                     } else {
-                        px(12.)
+                        sp(12.)
                     })
                     .pr(if self.trailing_space {
-                        px(40.)
+                        sp(40.)
                     } else {
-                        px(12.)
+                        sp(12.)
                     })
                     .border_1()
                     .border_color(if focused {
@@ -930,7 +937,7 @@ impl Render for TextField {
                 d.child(
                     div()
                         .absolute()
-                        .left(px(12.))
+                        .left(sp(12.))
                         .top_0()
                         .bottom_0()
                         .flex()
@@ -1076,7 +1083,7 @@ fn runs(text: &str, window: &Window, colour: Hsla, marked: Option<Range<usize>>)
             len: marked.end - marked.start,
             underline: Some(UnderlineStyle {
                 color: Some(colour),
-                thickness: px(1.),
+                thickness: gpui::px(1.),
                 wavy: false,
             }),
             ..run.clone()
@@ -1194,7 +1201,7 @@ impl Element for TextElement {
             starts,
             bounds,
             line_height,
-            scroll_x: px(0.),
+            scroll_x: gpui::px(0.),
             shown: shown.clone(),
         };
         let caret_index = if placeholder {
@@ -1207,15 +1214,15 @@ impl Element for TextElement {
             let caret_x = layout.position(caret_index).x;
             let mut scroll = field.scroll_x;
             let width = bounds.size.width;
-            if caret_x - scroll > width - px(2.) {
-                scroll = caret_x - width + px(2.);
+            if caret_x - scroll > width - gpui::px(2.) {
+                scroll = caret_x - width + gpui::px(2.);
             } else if caret_x < scroll {
                 scroll = caret_x;
             }
-            let content = layout.lines.first().map_or(px(0.), |l| l.width());
+            let content = layout.lines.first().map_or(gpui::px(0.), |l| l.width());
             scroll = scroll
-                .min((content - width + px(2.)).max(px(0.)))
-                .max(px(0.));
+                .min((content - width + gpui::px(2.)).max(gpui::px(0.)))
+                .max(gpui::px(0.));
             layout.scroll_x = scroll;
         }
         let mut selections = Vec::new();
@@ -1223,7 +1230,7 @@ impl Element for TextElement {
             let range = buffer.shown_range(&buffer.selected);
             let start = layout.position(range.start);
             let end = layout.position(range.end);
-            let left = px(0.) - layout.scroll_x;
+            let left = gpui::px(0.) - layout.scroll_x;
             let right = bounds.size.width;
             let mut y = start.y;
             while y <= end.y {
@@ -1242,7 +1249,7 @@ impl Element for TextElement {
             let at = layout.position(caret_index);
             Bounds::new(
                 bounds.origin + gpui::point(at.x, at.y + (line_height - self.size * 1.2) / 2.),
-                size(px(1.), self.size * 1.2),
+                size(gpui::px(1.), self.size * 1.2),
             )
         });
         let mut underlines = Vec::new();
@@ -1255,7 +1262,7 @@ impl Element for TextElement {
                 let end = layout.position(range.end);
                 if end.y == start.y && end.x > start.x {
                     underlines.push((
-                        bounds.origin + gpui::point(start.x, start.y + line_height - px(3.)),
+                        bounds.origin + gpui::point(start.x, start.y + line_height - gpui::px(3.)),
                         end.x - start.x,
                     ));
                 }
@@ -1306,10 +1313,10 @@ impl Element for TextElement {
         window.with_content_mask(
             Some(gpui::ContentMask {
                 bounds: bounds.extend(gpui::Edges {
-                    left: px(2.),
-                    right: px(2.),
-                    top: px(0.),
-                    bottom: px(0.),
+                    left: gpui::px(2.),
+                    right: gpui::px(2.),
+                    top: gpui::px(0.),
+                    bottom: gpui::px(0.),
                 }),
             }),
             |window| {
@@ -1317,7 +1324,7 @@ impl Element for TextElement {
                     window.paint_quad(fill(*selection, theme::colour(theme::SELECTION)));
                 }
                 let layout = &prepared.layout;
-                let mut top = px(0.);
+                let mut top = gpui::px(0.);
                 for line in &layout.lines {
                     let origin = bounds.origin + gpui::point(-layout.scroll_x, top);
                     let _ = line.paint(
@@ -1328,8 +1335,8 @@ impl Element for TextElement {
                         window,
                         cx,
                     );
-                    top +=
-                        px(line.wrap_boundaries().len() as f32 + 1.) * layout.line_height.as_f32();
+                    top += gpui::px(line.wrap_boundaries().len() as f32 + 1.)
+                        * layout.line_height.as_f32();
                 }
                 for (origin, width) in &prepared.underlines {
                     window.paint_underline(
@@ -1337,7 +1344,7 @@ impl Element for TextElement {
                         *width,
                         &UnderlineStyle {
                             color: Some(theme::colour(theme::DANGER_TEXT)),
-                            thickness: px(1.),
+                            thickness: gpui::px(1.),
                             wavy: true,
                         },
                     );

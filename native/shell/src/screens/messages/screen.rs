@@ -14,6 +14,7 @@ use super::{
     spelling::Speller,
     thread::ThreadView,
 };
+use crate::theme::sp;
 use crate::{
     screens::settings::{self, Settings},
     state::{AppState, StateEvent},
@@ -23,7 +24,7 @@ use crate::{
 };
 use gpui::{
     AnyView, App, AppContext, Context, Entity, EventEmitter, Global, IntoElement, Render,
-    Subscription, Window, div, prelude::*, px,
+    Subscription, Window, div, prelude::*,
 };
 use invid_core::{account::User, settings::MessagePrefs};
 use std::{io, rc::Rc};
@@ -505,7 +506,7 @@ fn register_messages_tab(messenger: Entity<Messenger>, cx: &mut App) {
             .flex()
             .flex_col()
             .w_full()
-            .gap(px(24.))
+            .gap(sp(24.))
             .children(groups)
             .into_any_element()
     });
@@ -560,7 +561,7 @@ impl Render for MessagesScreen {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(24.))
+                .gap(sp(24.))
                 .child(Busy::new("Loading messages"))
                 .into_any_element();
         }

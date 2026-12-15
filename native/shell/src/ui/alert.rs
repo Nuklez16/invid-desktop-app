@@ -1,7 +1,8 @@
 //! `.alert` from base.css: a tinted box with an icon, a bold title and text.
 use crate::theme;
+use crate::theme::sp;
 use crate::ui::icon::Icon;
-use gpui::{App, FontWeight, IntoElement, RenderOnce, SharedString, Window, div, prelude::*, px};
+use gpui::{App, FontWeight, IntoElement, RenderOnce, SharedString, Window, div, prelude::*};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AlertKind {
@@ -53,8 +54,8 @@ impl RenderOnce for Alert {
         div()
             .flex()
             .items_start()
-            .gap(px(12.))
-            .p(px(16.))
+            .gap(sp(12.))
+            .p(sp(16.))
             .border_1()
             .border_color(border)
             .rounded(theme::RADIUS_PANEL)
@@ -66,7 +67,7 @@ impl RenderOnce for Alert {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
+                    .gap(sp(2.))
                     .when_some(self.title, |d, title| {
                         d.child(
                             div()

@@ -1,7 +1,8 @@
 //! Counts: `.count` (an unread count in a list) and `.tool__badge` (the
 //! title bar's corner badge, ringed in the tools group's colour).
 use crate::theme;
-use gpui::{App, FontWeight, IntoElement, RenderOnce, SharedString, Window, div, prelude::*, px};
+use crate::theme::sp;
+use gpui::{App, FontWeight, IntoElement, RenderOnce, SharedString, Window, div, prelude::*};
 
 /// Shows "99+" past 99, as 1.0.0 did.
 pub fn count_text(count: usize) -> SharedString {
@@ -39,9 +40,9 @@ impl RenderOnce for Count {
             .flex()
             .flex_none()
             .justify_center()
-            .min_w(px(18.))
-            .h(px(18.))
-            .px(px(5.))
+            .min_w(sp(18.))
+            .h(sp(18.))
+            .px(sp(5.))
             .rounded(theme::RADIUS_PILL)
             .bg(if self.muted {
                 theme::CONTROL_HOVER
@@ -51,7 +52,7 @@ impl RenderOnce for Count {
             .text_color(theme::WHITE)
             .text_size(theme::TEXT_OVERLINE)
             .font_weight(FontWeight::BOLD)
-            .line_height(px(18.))
+            .line_height(sp(18.))
             .child(count_text(self.count))
     }
 }
@@ -74,24 +75,24 @@ impl RenderOnce for ToolBadge {
         // than a border so the red cannot show at the corners.
         div()
             .absolute()
-            .top(px(-5.))
-            .right(px(-5.))
-            .p(px(2.))
+            .top(sp(-5.))
+            .right(sp(-5.))
+            .p(sp(2.))
             .rounded(theme::RADIUS_CONTROL)
             .bg(theme::SUNKEN)
             .child(
                 div()
                     .flex()
                     .justify_center()
-                    .min_w(px(20.))
-                    .h(px(14.))
-                    .px(px(3.))
-                    .rounded(px(2.))
+                    .min_w(sp(20.))
+                    .h(sp(14.))
+                    .px(sp(3.))
+                    .rounded(sp(2.))
                     .bg(theme::ACCENT)
                     .text_color(theme::WHITE)
                     .text_size(theme::TEXT_OVERLINE)
                     .font_weight(FontWeight::BOLD)
-                    .line_height(px(14.))
+                    .line_height(sp(14.))
                     .child(count_text(self.count)),
             )
     }

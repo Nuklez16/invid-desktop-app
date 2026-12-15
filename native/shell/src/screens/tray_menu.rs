@@ -1,6 +1,7 @@
 //! The tray icon's menu as 1.0.0 drew it (`TrayMenu.tsx`, tray.css): its own
 //! small window wearing the app's colours on Windows. Linux shows the same
 //! items in the desktop's own menu (see the app's tray module).
+use crate::theme::sp;
 use crate::{
     assets, theme,
     ui::{Icon, Spaced, focus, menu_rule},
@@ -8,7 +9,7 @@ use crate::{
 use gpui::{
     App, AppContext, Bounds, Context, FocusHandle, FontWeight, IntoElement, KeyDownEvent, Pixels,
     Point, Render, SharedString, Window, WindowBounds, WindowKind, WindowOptions, div, img,
-    prelude::*, px, size,
+    prelude::*, size,
 };
 use std::rc::Rc;
 
@@ -136,9 +137,9 @@ impl TrayMenu {
             })
             .flex()
             .items_center()
-            .gap(px(10.))
-            .min_h(px(32.))
-            .px(px(10.))
+            .gap(sp(10.))
+            .min_h(sp(32.))
+            .px(sp(10.))
             .rounded(theme::RADIUS_CONTROL)
             .text_size(theme::TEXT_CONTROL)
             .font_weight(FontWeight::MEDIUM)
@@ -163,7 +164,7 @@ impl TrayMenu {
                     theme::TEXT
                 })
             })
-            .child(Icon::new(icon).size(px(18.)).color(if danger {
+            .child(Icon::new(icon).size(sp(18.)).color(if danger {
                 theme::DANGER_TEXT
             } else if lit {
                 theme::TEXT
@@ -178,7 +179,7 @@ impl TrayMenu {
                         .flex_none()
                         .items_center()
                         .justify_center()
-                        .size(px(18.))
+                        .size(sp(18.))
                         .border_1()
                         .rounded(theme::RADIUS_CONTROL)
                         .border_color(if on {
@@ -188,7 +189,7 @@ impl TrayMenu {
                         })
                         .bg(if on { theme::ACCENT } else { theme::SUNKEN })
                         .when(on, |d| {
-                            d.child(Icon::new("check").size(px(14.)).color(theme::WHITE))
+                            d.child(Icon::new("check").size(sp(14.)).color(theme::WHITE))
                         }),
                 )
             })
@@ -218,10 +219,10 @@ impl Render for TrayMenu {
             .aria_label("Invid Desktop")
             .flex()
             .flex_col()
-            .gap(px(2.))
-            .w(px(WIDTH))
+            .gap(sp(2.))
+            .w(sp(WIDTH))
             .size_full()
-            .p(px(6.))
+            .p(sp(6.))
             .border_1()
             .border_color(theme::CONTROL_BORDER)
             .bg(theme::SURFACE)
@@ -254,17 +255,17 @@ impl Render for TrayMenu {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .pt(px(6.))
-                    .px(px(10.))
-                    .pb(px(4.))
-                    .child(img(assets::LOGO).size(px(20.)))
+                    .gap(sp(8.))
+                    .pt(sp(6.))
+                    .px(sp(10.))
+                    .pb(sp(4.))
+                    .child(img(assets::LOGO).size(sp(20.)))
                     .child(
                         div().flex_1().child(
                             Spaced::new("Invid Desktop")
                                 .uppercase()
                                 .font(theme::display_font())
-                                .size(px(15.))
+                                .size(sp(15.))
                                 .tracking(0.03),
                         ),
                     )
@@ -287,7 +288,7 @@ pub fn open(
     choose: impl Fn(TrayChoice, &mut Window, &mut App) + 'static,
     cx: &mut App,
 ) -> gpui::Task<Option<gpui::AnyWindowHandle>> {
-    let menu = size(px(WIDTH), px(height(&items)));
+    let menu = size(gpui::px(WIDTH), gpui::px(height(&items)));
     let display = cx
         .displays()
         .into_iter()

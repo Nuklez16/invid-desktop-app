@@ -9,10 +9,11 @@
 use crate::assets;
 use crate::state::{AppState, Mode, StateEvent, VoiceSignal, close_to_tray};
 use crate::theme;
+use crate::theme::sp;
 use crate::ui::{Icon, Popover, Spaced, ToolBadge, focus, popover::Placement, tooltip::tooltip};
 use gpui::{
     AnyView, App, Context, Decorations, Entity, FontWeight, IntoElement, MouseButton, Render, Rgba,
-    SharedString, Window, WindowControlArea, div, img, prelude::*, px,
+    SharedString, Window, WindowControlArea, div, img, prelude::*,
 };
 
 pub struct TitleBar {
@@ -143,9 +144,9 @@ impl TitleBar {
                 _ => d.children(dot.map(|colour| {
                     div()
                         .absolute()
-                        .top(px(5.))
-                        .right(px(5.))
-                        .size(px(12.))
+                        .top(sp(5.))
+                        .right(sp(5.))
+                        .size(sp(12.))
                         .border_2()
                         .border_color(theme::SUNKEN)
                         .rounded(theme::RADIUS_PILL)
@@ -182,16 +183,16 @@ impl TitleBar {
             })
         })
         .placement(Placement::BelowEnd)
-        .gap(px(13.))
-        .shift(px(8.))
+        .gap(sp(13.))
+        .shift(sp(8.))
         .when_some(panel, |p, panel| p.content(panel));
         Some(
             div()
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(2.))
-                .p(px(3.))
+                .gap(sp(2.))
+                .p(sp(3.))
                 .border_1()
                 .border_color(theme::BORDER)
                 .rounded(theme::RADIUS_CONTROL)
@@ -234,7 +235,7 @@ fn window_button(
         })
         .child(
             Icon::new(icon)
-                .size(px(10.))
+                .size(sp(10.))
                 .color(theme::TEXT_2)
                 .hover_color(id, hover_fg),
         )
@@ -246,8 +247,8 @@ fn window_controls(cx: &mut Context<TitleBar>) -> impl IntoElement + use<> {
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(2.))
-        .pr(px(14.))
+        .gap(sp(2.))
+        .pr(sp(14.))
         .child(
             window_button(
                 "minimise",
@@ -305,22 +306,22 @@ pub fn brand() -> impl IntoElement {
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(12.))
-        .child(img(assets::LOGO).h(px(36.)).w(px(36. * 900. / 903.)))
+        .gap(sp(12.))
+        .child(img(assets::LOGO).h(sp(36.)).w(sp(36. * 900. / 903.)))
         .child(
             Spaced::new("Invid.au")
                 .uppercase()
                 .font(theme::brand_font())
-                .size(px(18.))
-                .line_height(px(18.))
+                .size(sp(18.))
+                .line_height(sp(18.))
                 .tracking(0.1),
         )
         .child(
             div()
                 .flex()
                 .items_center()
-                .h(px(20.))
-                .px(px(8.))
+                .h(sp(20.))
+                .px(sp(8.))
                 .border_1()
                 .border_color(theme::CONTROL_BORDER)
                 .rounded(theme::RADIUS_CONTROL)
@@ -386,7 +387,7 @@ impl Render for TitleBar {
                 .child(tools)
                 .child(
                     self.drag_area("titlebar-drag-end", window, cx)
-                        .w(px(32.))
+                        .w(sp(32.))
                         .flex_none(),
                 )
         });
@@ -398,7 +399,7 @@ impl Render for TitleBar {
             .flex_none()
             .items_center()
             .h(theme::NAV_HEIGHT)
-            .pl(px(24.))
+            .pl(sp(24.))
             .border_b_1()
             .border_color(theme::BORDER)
             .bg(theme::CANVAS)
@@ -420,11 +421,11 @@ impl Render for TitleBar {
             .child(
                 self.drag_area("titlebar-drag", window, cx)
                     .flex_1()
-                    .pl(px(32.))
-                    .when(tools.is_some(), |d| d.pr(px(32.))),
+                    .pl(sp(32.))
+                    .when(tools.is_some(), |d| d.pr(sp(32.))),
             )
             .children(tools)
             .when(own_buttons, |d| d.child(window_controls(cx)))
-            .when(!own_buttons, |d| d.pr(px(14.)))
+            .when(!own_buttons, |d| d.pr(sp(14.)))
     }
 }

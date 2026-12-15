@@ -7,6 +7,7 @@ use super::{
     model::{AddTo, Messenger, View, fail},
     presence,
 };
+use crate::theme::sp;
 use crate::{
     theme,
     ui::{
@@ -16,7 +17,7 @@ use crate::{
 };
 use gpui::{
     AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, IntoElement, Render,
-    SharedString, Task, Window, div, prelude::*, px, relative,
+    SharedString, Task, Window, div, prelude::*, relative,
 };
 use invid_core::inbox::Person;
 use std::time::Duration;
@@ -54,7 +55,7 @@ impl Compose {
         let text = cx.new(|cx| {
             TextField::new(cx)
                 .chrome(FieldChrome::Bare)
-                .multiline(px(160.))
+                .multiline(sp(160.))
                 .placeholder("Write the first message")
                 .label("First message")
         });
@@ -278,7 +279,7 @@ impl Render for Compose {
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(120.))
+                    .min_w(sp(120.))
                     .h(theme::CONTROL_SM)
                     .flex()
                     .items_center()
@@ -290,7 +291,7 @@ impl Render for Compose {
             .map(|(n, p)| {
                 let picked = self.chosen.iter().any(|c| c.id == p.id);
                 let mut a = Avatar::new(p.username.clone())
-                    .size(px(24.))
+                    .size(sp(24.))
                     .presence(Some(presence(p.presence)))
                     .surface(theme::SURFACE);
                 if let Some(pic) = super::model::picture(&pictures, p.avatar.as_deref(), cx) {
@@ -304,10 +305,10 @@ impl Render for Compose {
                     .aria_selected(picked)
                     .flex()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(sp(10.))
                     .w_full()
                     .h(theme::CONTROL)
-                    .px(px(8.))
+                    .px(sp(8.))
                     .rounded(theme::RADIUS_CONTROL)
                     .cursor_pointer()
                     .hover(|s| s.bg(theme::MUTED_FILL))
@@ -332,7 +333,7 @@ impl Render for Compose {
                     )
                     .child(
                         Icon::new(if picked { "check_circle" } else { "add_circle" })
-                            .size(px(18.))
+                            .size(sp(18.))
                             .color(if picked { theme::ACCENT } else { theme::TEXT_3 }),
                     )
                     .on_click(
@@ -342,14 +343,14 @@ impl Render for Compose {
             .collect();
         let suggestions = div()
             .id("suggestions")
-            .max_h(px(280.))
-            .p(px(4.))
+            .max_h(sp(280.))
+            .p(sp(4.))
             .overflow_y_scroll()
             .border_1()
             .border_color(theme::CONTROL_BORDER)
             .rounded(theme::RADIUS_PANEL)
             .bg(theme::SURFACE)
-            .child(div().py(px(6.)).px(px(8.)).child(overline(if searching {
+            .child(div().py(sp(6.)).px(sp(8.)).child(overline(if searching {
                 "Players"
             } else {
                 "Friends"
@@ -357,7 +358,7 @@ impl Render for Compose {
             .when(rows.is_empty(), |d| {
                 d.child(
                     div()
-                        .p(px(8.))
+                        .p(sp(8.))
                         .text_color(theme::TEXT_3)
                         .text_size(theme::TEXT_CONTROL)
                         .child(logic::compose_note(
@@ -382,13 +383,13 @@ impl Render for Compose {
         let form = div()
             .flex()
             .flex_col()
-            .gap(px(16.))
-            .max_w(px(640.))
+            .gap(sp(16.))
+            .max_w(sp(640.))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
+                    .gap(sp(6.))
                     .child(
                         div()
                             .text_color(theme::TEXT_2)
@@ -404,7 +405,7 @@ impl Render for Compose {
             div()
                 .flex()
                 .justify_end()
-                .gap(px(8.))
+                .gap(sp(8.))
                 .child(
                     Button::new("compose-cancel", "Cancel")
                         .ghost()
@@ -435,15 +436,15 @@ impl Render for Compose {
                     div()
                         .flex()
                         .items_end()
-                        .gap(px(4.))
-                        .p(px(4.))
-                        .pl(px(12.))
+                        .gap(sp(4.))
+                        .p(sp(4.))
+                        .pl(sp(12.))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .min_h(px(36.))
-                                .py(px(8.))
+                                .min_h(sp(36.))
+                                .py(sp(8.))
                                 .child(self.text.clone()),
                         )
                         .child(
@@ -485,10 +486,10 @@ impl Render for Compose {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(px(16.))
+                    .gap(sp(16.))
                     .h(theme::PANE_HEAD)
-                    .pl(px(20.))
-                    .pr(px(16.))
+                    .pl(sp(20.))
+                    .pr(sp(16.))
                     .border_b_1()
                     .border_color(theme::BORDER)
                     .child(Icon::new(icon).color(theme::TEXT_3))
@@ -518,11 +519,11 @@ impl Render for Compose {
                     .id("compose-scroll")
                     .flex_1()
                     .min_h_0()
-                    .py(px(24.))
-                    .px(px(20.))
+                    .py(sp(24.))
+                    .px(sp(20.))
                     .overflow_y_scroll()
                     .child(form),
             )
-            .child(div().flex_none().px(px(16.)).pb(px(16.)).child(footer))
+            .child(div().flex_none().px(sp(16.)).pb(sp(16.)).child(footer))
     }
 }

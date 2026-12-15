@@ -5,13 +5,14 @@ use super::{
     conversations::SidebarEvent,
     model::{Messenger, open_site, profile_path},
 };
+use crate::theme::sp;
 use crate::{
     theme,
     ui::{Avatar, Icon, Popover, Presence, focus, menu_rule, popover::Placement, popover_surface},
 };
 use gpui::{
     Context, Entity, EventEmitter, FocusHandle, FontWeight, IntoElement, KeyDownEvent, Render,
-    SharedString, Window, div, prelude::*, px, relative,
+    SharedString, Window, div, prelude::*, relative,
 };
 use invid_core::inbox::my_avatar;
 
@@ -76,10 +77,10 @@ impl AccountFooter {
             .relative()
             .flex()
             .items_center()
-            .gap(px(12.))
+            .gap(sp(12.))
             .w_full()
             .min_h(theme::CONTROL)
-            .px(px(10.))
+            .px(sp(10.))
             .rounded(theme::RADIUS_CONTROL)
             .text_color(theme::TEXT)
             .font_weight(FontWeight::MEDIUM)
@@ -88,7 +89,7 @@ impl AccountFooter {
             .when(ring, |d| d.bg(theme::RAISED))
             .child(
                 Icon::new(icon)
-                    .size(px(18.))
+                    .size(sp(18.))
                     .fill(fill)
                     .color(theme::TEXT_3),
             )
@@ -107,7 +108,7 @@ impl AccountFooter {
         let picture = super::model::picture(&pictures, avatar.as_deref(), cx);
         let profile = self.handle(0, cx);
         let ring = focus::visible(&profile, window);
-        let mut big = Avatar::new(name.clone()).size(px(40.)).round(true);
+        let mut big = Avatar::new(name.clone()).size(sp(40.)).round(true);
         if let Some(p) = picture {
             big = big.picture(p);
         }
@@ -142,7 +143,7 @@ impl AccountFooter {
             .id("account-menu")
             .role(gpui::Role::Menu)
             .aria_label("Account menu")
-            .w(px(260.))
+            .w(sp(260.))
             .overflow_hidden()
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                 let step: isize = match e.keystroke.key.as_str() {
@@ -171,10 +172,10 @@ impl AccountFooter {
                     .aria_label(SharedString::from(format!("{name}, View profile")))
                     .flex()
                     .items_center()
-                    .gap(px(12.))
+                    .gap(sp(12.))
                     .w_full()
-                    .py(px(14.))
-                    .px(px(16.))
+                    .py(sp(14.))
+                    .px(sp(16.))
                     .border_b_1()
                     .border_color(theme::BORDER)
                     .cursor_pointer()
@@ -189,7 +190,7 @@ impl AccountFooter {
                             .line_height(relative(1.3))
                             .child(
                                 div()
-                                    .text_size(px(16.))
+                                    .text_size(sp(16.))
                                     .font_weight(FontWeight::BOLD)
                                     .truncate()
                                     .child(name),
@@ -210,8 +211,8 @@ impl AccountFooter {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
-                    .p(px(6.))
+                    .gap(sp(2.))
+                    .p(sp(6.))
                     .child(settings)
                     .child(menu_rule())
                     .child(sign_out)
@@ -234,7 +235,7 @@ impl Render for AccountFooter {
             .clone();
         let ring = focus::visible(&button, window);
         let mut small = Avatar::new(name.clone())
-            .size(px(32.))
+            .size(sp(32.))
             .round(true)
             .presence(Some(Presence::Online))
             .surface(theme::CANVAS);
@@ -251,10 +252,10 @@ impl Render for AccountFooter {
             .flex()
             .flex_1()
             .items_center()
-            .gap(px(10.))
+            .gap(sp(10.))
             .min_w_0()
-            .h(px(44.))
-            .px(px(6.))
+            .h(sp(44.))
+            .px(sp(6.))
             .rounded(theme::RADIUS_CONTROL)
             .cursor_pointer()
             .when(open, |d| d.bg(theme::RAISED))
@@ -282,7 +283,7 @@ impl Render for AccountFooter {
             )
             .child(
                 Icon::new(if open { "expand_more" } else { "expand_less" })
-                    .size(px(18.))
+                    .size(sp(18.))
                     .color(theme::TEXT_3),
             )
             .when(ring, |d| d.child(focus::ring(theme::RADIUS_CONTROL)))
@@ -300,7 +301,7 @@ impl Render for AccountFooter {
             let _ = me.update(cx, |this, cx| this.close(window, cx));
         })
         .placement(Placement::AboveStart)
-        .gap(px(8. + 6.))
+        .gap(sp(8. + 6.))
         .block();
         let popover = match menu {
             Some(menu) => popover.content(menu),
@@ -310,8 +311,8 @@ impl Render for AccountFooter {
             .flex()
             .flex_none()
             .items_center()
-            .h(px(56.))
-            .px(px(8.))
+            .h(sp(56.))
+            .px(sp(8.))
             .border_t_1()
             .border_color(theme::BORDER)
             .bg(theme::CANVAS)
