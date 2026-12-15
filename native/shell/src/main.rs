@@ -1,6 +1,7 @@
 //! 1.1.0 development shell. Fresh setup must be requested explicitly.
 #![forbid(unsafe_code)]
 mod alerts;
+mod identity;
 mod inbox;
 mod integration;
 mod members;
@@ -23,6 +24,7 @@ use prompt::{Prompt, Step};
 use std::{env, io, path::Path, process::ExitCode};
 
 struct ServerList {
+    identity: identity::Identity,
     spelling: spelling::Spelling,
     alerts: alerts::Alerts,
     ptt: ptt::Binding,
@@ -193,6 +195,14 @@ impl ServerList {
     fn key_down(&mut self, event: &gpui::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.account_busy {
             return;
+        }
+        self.identity.input();
+        if self.identity.menu {
+            self.identity.menu = false;
+            cx.notify();
+            if event.keystroke.key == "escape" {
+                return;
+            }
         }
         if self.ptt_key(event, cx) {
             return;
@@ -411,8 +421,15 @@ impl ServerList {
                         view.prompt = Some(Prompt::new(Step::Code(c)));
                         "Verification required".into()
                     }
-                    Ok(Some(Login::SignedIn(u))) => format!("Signed in as {}", u.username),
-                    Ok(None) => "Signed out".into(),
+                    Ok(Some(Login::SignedIn(u))) => {
+                        let msg = format!("Signed in as {}", u.username);
+                        view.signed_in(u, cx);
+                        msg
+                    }
+                    Ok(None) => {
+                        view.signed_out(cx);
+                        "Signed out".into()
+                    }
                     Err(Error::AlreadySignedIn) => {
                         "Already signed in · sign out to switch accounts".into()
                     }
@@ -792,9 +809,16 @@ impl Render for ServerList {
         if window.window_title() != title {
             window.set_window_title(&title);
         }
-        self.check_inbox_alerts(cx);
+        self.inbox
+            .reading(self.alerts.focused && self.settings.is_none() && self.prompt.is_none());
         let base = div()
             .track_focus(&self.focus)
+            .on_mouse_move(cx.listener(|v, _, _, _| v.identity.input()))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|v, _, _, _| v.identity.input()),
+            )
+            .on_scroll(cx.listener(|v, _, _, _| v.identity.input()))
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(|v, _, _, _| v.key_released()))
             .size_full()
@@ -809,9 +833,11 @@ impl Render for ServerList {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .flex_wrap()
                     .child(div().text_xl().child("Invid"))
                     .child(self.inbox_button(cx))
                     .child(self.alerts_button(cx))
+                    .child(self.account_button(cx))
                     .child(
                         div()
                             .id("settings")
@@ -821,6 +847,7 @@ impl Render for ServerList {
                             .child("Settings"),
                     ),
             );
+        let base = base.when(self.identity.menu, |b| b.child(self.account_menu(cx)));
         if self.account_busy {
             return base.child("Contacting Invid.au…");
         }
@@ -1253,16 +1280,10 @@ impl Render for ServerList {
                     .flex()
                     .gap_3()
                     .text_sm()
-                    .child(
-                        div()
-                            .id("login")
-                            .cursor_pointer()
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.prompt = Some(Prompt::new(Step::Username));
-                                cx.notify();
-                            }))
-                            .child("Sign in · Ctrl+L"),
-                    )
+                    .flex_wrap()
+                    .when(!self.identity.menu, |row| {
+                        row.child(self.identity.auth_button(cx))
+                    })
                     .child(
                         div()
                             .id("add-server")
@@ -1272,16 +1293,6 @@ impl Render for ServerList {
                                 cx.notify();
                             }))
                             .child("Add server · Ctrl+N"),
-                    )
-                    .child(
-                        div()
-                            .id("logout")
-                            .cursor_pointer()
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.prompt = Some(Prompt::new(Step::Logout));
-                                cx.notify();
-                            }))
-                            .child("Sign out · Ctrl+O"),
                     )
                     .child(
                         div()
@@ -1405,6 +1416,9 @@ fn main() -> ExitCode {
                     .detach();
                     cx.observe_window_activation(window, |v: &mut ServerList, w, _| {
                         v.alerts.focused = w.is_window_active();
+                        v.inbox.reading(
+                            v.alerts.focused && v.settings.is_none() && v.prompt.is_none(),
+                        );
                         if !w.is_window_active() {
                             v.focus_lost();
                         }
@@ -1414,10 +1428,12 @@ fn main() -> ExitCode {
                     let entity = cx.entity();
                     cx.defer(move |cx| {
                         entity.update(cx, |v: &mut ServerList, cx| {
+                            v.restore_identity(cx);
                             v.bind(&v.profile.audio_prefs(), cx)
                         })
                     });
                     ServerList {
+                        identity: Default::default(),
                         spelling: spelling::Spelling::new(profile_for_view.folder().to_path_buf()),
                         alerts: alerts::Alerts::new(window, &profile_for_view),
                         ptt: Default::default(),
@@ -1479,6 +1495,7 @@ fn main() -> ExitCode {
             }
         });
     });
+    worker.offline();
     worker.shutdown();
 
     ExitCode::SUCCESS

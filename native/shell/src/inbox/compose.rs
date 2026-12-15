@@ -94,7 +94,7 @@ impl ServerList {
                     }
                     Err(e) => {
                         c.searched.clear();
-                        v.inbox_failed(e);
+                        v.inbox_failed(e, cx);
                     }
                 }
                 cx.notify();

@@ -74,6 +74,10 @@ impl Alerts {
             inbox: None,
         }
     }
+    pub fn clear_inbox(&mut self, cx: &mut App) {
+        self.inbox = None;
+        cx.dismiss_system_notification(INBOX).detach();
+    }
     pub fn reset(&mut self, cx: &mut App) {
         self.sent.clear();
         cx.dismiss_system_notification(CHANNEL).detach();
@@ -152,26 +156,28 @@ impl ServerList {
             .iter()
             .filter_map(|r| Some((r.id.clone(), r.last_message_id?)))
             .collect();
+        if self.inbox.unread() == 0 {
+            cx.dismiss_system_notification(INBOX).detach();
+        }
         if self.alerts.inbox.as_ref() == Some(&current) {
             return;
         }
         let Some(previous) = self.alerts.inbox.replace(current) else {
             return;
         };
+        let newest = previous.values().max().copied().unwrap_or_default();
         if self.inbox.rows.iter().any(|r| {
             !r.muted
                 && !r.archived
                 && !r.last_system
                 && r.unread > 0
                 && r.last_message_id
-                    .is_some_and(|id| previous.get(&r.id).is_some_and(|last| id > *last))
+                    .is_some_and(|id| id > previous.get(&r.id).copied().unwrap_or(newest))
                 && !(self.alerts.focused
                     && self.inbox.open
                     && self.inbox.thread.as_ref().is_some_and(|t| t.id == r.id))
         }) {
             self.alerts.announce(INBOX, "New inbox message.", cx);
-        } else if self.inbox.unread() == 0 {
-            cx.dismiss_system_notification(INBOX).detach();
         }
     }
     pub(super) fn badge_label(&self, id: &str, label: &str) -> String {

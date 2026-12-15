@@ -189,3 +189,11 @@ Xvfb covered a second launch activating the existing instance and changing the s
 The authenticated photo gallery and existing conversation composer support JPEG, PNG, WebP and GIF. Select or drop up to four images of 10 MiB each. Saving refuses overwrite. Thirty targeted inbox tests passed. Check signed-in uploads, animation, file dialogs and downloads on both desktops.
 
 Spelling uses the legacy Australian dictionary offline with Spellbook. Right-click for suggestions. Only explicitly added words and the enabled preference persist locally. Legacy personal words are not imported yet. Four spelling tests passed. Verify underline placement and corrections on a display.
+
+### Account, tray and Settings
+
+The header shows the inbox unread count and an Account menu. Opening the app with a remembered account starts list polling. The active thread stops marking reads when the window loses focus. The website receives a boolean heartbeat roughly once a minute and an early update on returning from idle. Activity currently uses window input on both platforms. System-wide Windows idle, activity before opening a hidden startup window, and real website presence remain to verify or complete.
+
+A private Linux StatusNotifier watcher exercised Open, Mute, Unmute and Quit, including late watcher registration and a hidden launch with no window yet. Check tray minimize and restore on real desktops. Tab and Shift+Tab move among Audio, Shortcuts, Security and Diagnostics. Clipboard diagnostics use an explicit list of fields without addresses, account names, device IDs or message contents.
+
+Alt+L opens a 200-entry local event log per connection. The protected three-client moderation fixture covered connections, signed pokes, mute and disconnect. Check filters, unread count, clear and mute controls on a display.

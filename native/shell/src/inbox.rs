@@ -146,6 +146,10 @@ impl State {
                 .map(|t| &mut t.draft),
         }
     }
+    pub fn reading(&self, active: bool) {
+        self.reading.store(active, Ordering::Relaxed);
+    }
+
     /// Unread messages across the conversations shown.
     pub fn unread(&self) -> u64 {
         self.rows.iter().map(|c| u64::from(c.unread)).sum()
@@ -326,6 +330,16 @@ fn person_label(p: &Person) -> String {
 }
 
 impl ServerList {
+    pub fn start_inbox(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.inbox.me = Some(id);
+        self.inbox
+            .core
+            .get_or_insert_with(|| self.discovery.inbox());
+        if self.inbox.list_poll.is_none() {
+            self.watch_list(cx);
+        }
+    }
+
     /// Open or close the inbox. Closing stops every refresh but the list's.
     pub(super) fn toggle_inbox(&mut self, cx: &mut Context<Self>) {
         if self.inbox.open {
@@ -333,6 +347,11 @@ impl ServerList {
                 return;
             }
             self.inbox.close();
+            if self.inbox.filter != Filter::All {
+                self.inbox.filter = Filter::All;
+                self.inbox.rows.clear();
+                self.watch_list(cx);
+            }
             cx.notify();
             return;
         }
@@ -378,6 +397,9 @@ impl ServerList {
                                 .and_then(|i| view.inbox.rows.get(i))
                                 .map(|c| c.id.clone());
                             view.inbox.rows = page.items;
+                            if view.inbox.filter == Filter::All {
+                                view.check_inbox_alerts(cx);
+                            }
                             view.inbox.has_more = page.has_more;
                             // The choice follows its conversation as rows move.
                             view.inbox.row = chosen
@@ -389,7 +411,7 @@ impl ServerList {
                                 String::new()
                             };
                         }
-                        Err(e) => view.inbox_failed(e),
+                        Err(e) => view.inbox_failed(e, cx),
                     }
                     cx.notify();
                 });
@@ -412,7 +434,7 @@ impl ServerList {
                             view.inbox.people = people;
                             view.inbox.person = view.inbox.person.filter(|i| *i < len);
                         }
-                        Err(e) => view.inbox_failed(e),
+                        Err(e) => view.inbox_failed(e, cx),
                     }
                     cx.notify();
                 });
@@ -423,7 +445,7 @@ impl ServerList {
         }));
     }
 
-    fn inbox_failed(&mut self, error: Error) {
+    fn inbox_failed(&mut self, error: Error, cx: &mut Context<Self>) {
         if error == Error::Gone {
             self.inbox.thread = None;
             self.inbox.confirm = None;
@@ -437,6 +459,8 @@ impl ServerList {
         if error == Error::SignedOut {
             // Nothing of the account stays on screen after it signs out.
             let open = self.inbox.open;
+            self.identity.clear();
+            self.alerts.clear_inbox(cx);
             self.inbox.stop();
             self.inbox.open = open;
         }
@@ -447,14 +471,14 @@ impl ServerList {
         self.inbox.sending = None;
         self.inbox.send_job = None;
         self.inbox.gone = false;
-        self.inbox.reading.store(true, Ordering::Relaxed);
+        self.inbox.reading(self.alerts.focused);
         let mut poll = core.watch_thread(id.clone(), self.inbox.reading.clone());
         let task = cx.spawn(async move |this, cx| {
             while let Some(result) = poll.next().await {
                 let open = this.update(cx, |view, cx| {
                     match result {
                         Ok(thread) => view.thread_arrived(thread),
-                        Err(e) => view.inbox_failed(e),
+                        Err(e) => view.inbox_failed(e, cx),
                     }
                     cx.notify();
                 });
@@ -547,7 +571,7 @@ impl ServerList {
                         open.shown = open.messages.len();
                         open.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
                     }
-                    Err(e) => view.inbox_failed(e),
+                    Err(e) => view.inbox_failed(e, cx),
                 }
                 cx.notify();
             });
@@ -608,7 +632,7 @@ impl ServerList {
                                 _ => say(error),
                             };
                         }
-                        view.inbox_failed(error);
+                        view.inbox_failed(error, cx);
                     }
                     Ok(saved) => {
                         view.inbox.status.clear();

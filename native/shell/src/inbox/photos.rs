@@ -456,7 +456,7 @@ impl ServerList {
                             preview: image_entity(image, cx),
                         })
                     }
-                    Err(Error::SignedOut) => view.inbox_failed(Error::SignedOut),
+                    Err(Error::SignedOut) => view.inbox_failed(Error::SignedOut, cx),
                     Err(_) => gallery.error = "Photo unavailable. Reopen it to try again.",
                 }
                 cx.notify();
