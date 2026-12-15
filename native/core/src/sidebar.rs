@@ -1,4 +1,8 @@
 //! Protocol 2 sidebar. A displayed permission is never a media grant.
+mod manage;
+pub(crate) use manage::refusal;
+pub use manage::{CATEGORY_ICONS, Change, ChangeResult, ChannelEdit, Kind, TextField};
+
 use crate::session::{Connected, Error};
 use serde::Deserialize;
 use serde_json::Value;
@@ -11,31 +15,41 @@ struct Channel {
     name: String,
     kind: Kind,
     category_id: Option<String>,
+    topic: Option<String>,
+    description: Option<String>,
 }
 #[derive(Deserialize)]
 struct Category {
     id: String,
     name: String,
+    icon: Option<String>,
 }
-#[derive(Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-enum Kind {
-    Text,
-    Voice,
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Details {
+    pub topic: String,
+    pub description: String,
+    pub category: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
 pub enum Row {
-    Category(String),
+    Category {
+        id: String,
+        name: String,
+        icon: String,
+    },
     Voice {
         id: String,
         name: String,
+        details: Details,
         can_connect: bool,
         can_speak: bool,
     },
     Text {
         id: String,
         name: String,
+        details: Details,
         can_send: bool,
     },
 }
@@ -79,15 +93,22 @@ pub(crate) fn snapshot(hello: &Value, events: &[Value]) -> Result<Vec<Row>, Erro
         if !keys.contains("channel.view") {
             return Err(Error::Invalid);
         }
+        let details = Details {
+            topic: ch.topic.unwrap_or_default(),
+            description: ch.description.unwrap_or_default(),
+            category: ch.category_id.clone(),
+        };
         let row = match ch.kind {
             Kind::Text => Row::Text {
                 id: ch.id,
                 name: ch.name,
+                details,
                 can_send: keys.contains("text.send"),
             },
             Kind::Voice => Row::Voice {
                 id: ch.id,
                 name: ch.name,
+                details,
                 can_connect: keys.contains("voice.connect"),
                 can_speak: keys.contains("voice.speak"),
             },
@@ -102,7 +123,11 @@ pub(crate) fn snapshot(hello: &Value, events: &[Value]) -> Result<Vec<Row>, Erro
         return Err(Error::Invalid);
     }
     for category in &categories {
-        rows.push(Row::Category(category.name.clone()));
+        rows.push(Row::Category {
+            id: category.id.clone(),
+            name: category.name.clone(),
+            icon: category.icon.clone().unwrap_or_else(|| "folder".into()),
+        });
         rows.extend(groups.remove(category.id.as_str()).ok_or(Error::Invalid)?);
     }
     Ok(rows)
@@ -131,10 +156,18 @@ mod tests {
         assert_eq!(
             snapshot(&hello, &[update]).unwrap(),
             vec![
-                Row::Category("Team".into()),
+                Row::Category {
+                    id: "cat".into(),
+                    name: "Team".into(),
+                    icon: "folder".into(),
+                },
                 Row::Voice {
                     id: "v".into(),
                     name: "Chat".into(),
+                    details: Details {
+                        category: Some("cat".into()),
+                        ..Default::default()
+                    },
                     can_connect: false,
                     can_speak: false
                 }

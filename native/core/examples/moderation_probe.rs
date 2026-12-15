@@ -10,6 +10,7 @@ use invid_core::{
     migration::NativeProfile,
     moderation::{Action, LogKind, Outcome},
     session::{Error, Feed, Update, View},
+    sidebar::{Change, ChannelEdit, Kind, Row, TextField},
     voice::Command,
 };
 use invid_engine::{handoff, identity};
@@ -71,6 +72,32 @@ impl Peer {
 
     fn seq(&self) -> u64 {
         self.view.board.result.as_ref().map_or(0, |r| r.0)
+    }
+
+    async fn change(
+        &mut self,
+        snapshot: Arc<Vec<Row>>,
+        ticket: u64,
+        change: Change,
+    ) -> Result<Option<&'static str>, Error> {
+        self.feed.voice(Command::ManageChannels {
+            snapshot,
+            ticket,
+            change,
+        });
+        self.until("channel change answer", 12, |view| {
+            view.voice
+                .channel_change
+                .as_ref()
+                .is_some_and(|reply| reply.ticket == ticket)
+        })
+        .await?;
+        Ok(self
+            .view
+            .voice
+            .channel_change
+            .as_ref()
+            .and_then(|reply| reply.error))
     }
 
     /// Do something to someone and wait for the answer to it.
@@ -183,7 +210,7 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
             .any(|m| m.id == admin && !m.away && (m.muted, m.deafened) == before)
     })
     .await?;
-    use invid_core::sidebar::{Destination, Row};
+    use invid_core::sidebar::Destination;
     let voices = |v: &View| {
         v.channels
             .iter()
@@ -227,6 +254,144 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     })
     .await?;
     println!("Reordered");
+    let initial = a.view.channels.clone();
+    let create_group = Change::CreateCategory {
+        name: "Fixture category".into(),
+    };
+    assert_eq!(
+        b.change(b.view.channels.clone(), 1, create_group.clone())
+            .await?,
+        Some("You do not have permission to manage channels."),
+    );
+    assert_eq!(a.change(initial.clone(), 2, create_group).await?, None);
+    let group = |view: &View| {
+        view.channels.iter().find_map(|row| match row {
+            Row::Category { id, name, .. } if name == "Fixture category" => Some(id.clone()),
+            _ => None,
+        })
+    };
+    a.until("the category ID", 12, |view| group(view).is_some())
+        .await?;
+    let group_id = group(&a.view).unwrap();
+    assert_eq!(
+        a.change(
+            initial,
+            3,
+            Change::RenameCategory {
+                id: group_id.clone(),
+                name: "Stale category edit".into(),
+            }
+        )
+        .await?,
+        Some("The channel list changed. Reopen the editor.")
+    );
+    assert_eq!(
+        a.change(
+            a.view.channels.clone(),
+            4,
+            Change::CreateChannel {
+                name: "Fixture channel".into(),
+                category: Some(group_id.clone()),
+                kind: Kind::Text,
+            }
+        )
+        .await?,
+        None
+    );
+    let channel = |view: &View| {
+        view.channels.iter().find_map(|row| match row {
+            Row::Text {
+                id, name, details, ..
+            } if name == "Fixture channel" && details.category.as_ref() == Some(&group_id) => {
+                Some(id.clone())
+            }
+            _ => None,
+        })
+    };
+    a.until("the new text channel in its category", 12, |view| {
+        channel(view).is_some()
+    })
+    .await?;
+    let channel_id = channel(&a.view).unwrap();
+    assert_eq!(
+        a.change(
+            a.view.channels.clone(),
+            5,
+            Change::EditChannel {
+                id: channel_id.clone(),
+                edit: ChannelEdit::Text(TextField::Topic, "Fixture topic".into()),
+            }
+        )
+        .await?,
+        None
+    );
+    a.until("the updated topic", 12, |view| {
+        view.channels.iter().any(|row| matches!(
+        row, Row::Text { id, details, .. } if id == &channel_id && details.topic == "Fixture topic"
+    ))
+    })
+    .await?;
+    assert_eq!(
+        a.change(
+            a.view.channels.clone(),
+            6,
+            Change::EditChannel {
+                id: channel_id.clone(),
+                edit: ChannelEdit::Text(TextField::Name, "Renamed channel".into()),
+            }
+        )
+        .await?,
+        None
+    );
+    a.until("the renamed channel", 12, |view| {
+        view.channels.iter().any(|row| {
+            matches!(
+                row, Row::Text { id, name, .. } if id == &channel_id && name == "Renamed channel"
+            )
+        })
+    })
+    .await?;
+    assert_eq!(
+        a.change(
+            a.view.channels.clone(),
+            7,
+            Change::RenameCategory {
+                id: group_id.clone(),
+                name: "Renamed category".into(),
+            }
+        )
+        .await?,
+        None
+    );
+    a.until("the renamed category", 12, |view| {
+        view.channels.iter().any(|row| {
+            matches!(
+                row, Row::Category { id, name, .. } if id == &group_id && name == "Renamed category"
+            )
+        })
+    })
+    .await?;
+    assert_eq!(
+        a.change(
+            a.view.channels.clone(),
+            8,
+            Change::CategoryIcon {
+                id: group_id.clone(),
+                icon: "star".into(),
+            }
+        )
+        .await?,
+        None
+    );
+    b.until("another member sees the edited category and channel", 12, |view| {
+        view.channels.iter().any(|row| matches!(
+            row, Row::Category { id, name, icon } if id == &group_id && name == "Renamed category" && icon == "star"
+        )) && view.channels.iter().any(|row| matches!(
+            row, Row::Text { id, name, details, .. } if id == &channel_id && name == "Renamed channel"
+                && details.topic == "Fixture topic" && details.category.as_ref() == Some(&group_id)
+        ))
+    }).await?;
+    println!("Managed");
     // What each may do, from the roles the server sent.
     let rank = |peer: &Peer, user: u64| {
         let member = peer.view.members.iter().find(|m| m.id == user).unwrap();

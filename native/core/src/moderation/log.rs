@@ -344,6 +344,7 @@ mod tests {
             channels: vec![Row::Voice {
                 id: "lobby".into(),
                 name: "Lobby".into(),
+                details: Default::default(),
                 can_connect: true,
                 can_speak: true,
             }]

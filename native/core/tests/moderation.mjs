@@ -60,6 +60,7 @@ try {
   run.stdin.write(JSON.stringify(fixture) + "\n");
   for (const [step, note] of [
     ["Reordered", "Away and mute restored, the Admin reordered channels, and stale and unauthorized moves were refused"],
+    ["Managed", "The Admin created and edited a category and text channel, a second member saw the updates, and unauthorized and stale writes were refused"],
     ["Allowed", "The Admin may kick, ban and poke; a plain member only pokes"],
     ["Poked", "A sealed poke note reached its recipient with the sender's name, and a plain poke came back"],
     ["Refused", "A member without the key was refused"],

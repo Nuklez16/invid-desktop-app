@@ -20,6 +20,11 @@ use tokio::{
 const AWAY_LOCKED: &str = "Come back from Away before changing mute or deafen.";
 
 pub enum Command {
+    ManageChannels {
+        snapshot: std::sync::Arc<Vec<Row>>,
+        ticket: u64,
+        change: crate::sidebar::Change,
+    },
     Reorder(
         std::sync::Arc<Vec<Row>>,
         String,
@@ -80,6 +85,8 @@ pub enum Command {
 
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Voice {
+    /// The latest channel-management answer and its local form ticket.
+    pub channel_change: Option<crate::sidebar::ChangeResult>,
     pub away: crate::away::Status,
     /// The channel this device is in, once the server has admitted it.
     pub channel: Option<String>,
@@ -113,6 +120,7 @@ const PINS: Duration = Duration::from_secs(5);
 
 struct Session<'a> {
     reorder: Option<u64>,
+    change: Option<(u64, u64, &'static str)>,
     away: &'a mut crate::away::Away,
     hold: Option<bool>,
     hello: &'a mut Value,
@@ -391,12 +399,41 @@ impl Session<'_> {
                 self.request(json!({"op":"channel.leave"}))?;
                 self.silence(None)?;
             }
+            Command::ManageChannels {
+                snapshot,
+                ticket,
+                change,
+            } => {
+                let request = if !self.view.board.standing.can_manage_channels() {
+                    Err("You do not have permission to manage channels.")
+                } else if self.settling.is_some()
+                    || !std::sync::Arc::ptr_eq(&snapshot, &self.view.channels)
+                {
+                    Err("The channel list changed. Reopen the editor.")
+                } else if self.change.is_some() || self.reorder.is_some() {
+                    Err("Wait for the current channel change to finish.")
+                } else {
+                    change.record(&self.view.channels)
+                };
+                match request {
+                    Ok((request, success)) => {
+                        self.change = Some((self.request(request)?, ticket, success));
+                    }
+                    Err(error) => {
+                        self.view.voice.channel_change = Some(crate::sidebar::ChangeResult {
+                            ticket,
+                            error: Some(error),
+                        });
+                    }
+                }
+            }
             Command::Reorder(snapshot, source, to) => {
                 if !self.view.board.standing.can_manage_channels() {
                     self.view.voice.notice = Some("You cannot reorder channels.".into());
                 } else if self.settling.is_some()
                     || !std::sync::Arc::ptr_eq(&snapshot, &self.view.channels)
                     || self.reorder.is_some()
+                    || self.change.is_some()
                 {
                     self.view.voice.notice =
                         Some("The channel list changed or is updating. Try again.".into());
@@ -511,7 +548,7 @@ impl Session<'_> {
                 let required = parent.as_ref().unwrap_or(&channel);
                 let readable = self.view.channels.iter().any(|row| match row {
                     Row::Text { id, .. } | Row::Voice { id, .. } => id == required,
-                    Row::Category(_) => false,
+                    Row::Category { .. } => false,
                 });
                 match self.text.as_mut() {
                     Some(text) if readable => {
@@ -688,6 +725,12 @@ impl Session<'_> {
     }
 
     fn answered(&mut self, reply: &Value) -> Result<(), Error> {
+        if let Some((_, ticket, success)) = self.change.take_if(|(id, _, _)| reply["re"] == *id) {
+            let error = (reply["ok"] != true).then(|| crate::sidebar::refusal(reply));
+            self.view.voice.channel_change = Some(crate::sidebar::ChangeResult { ticket, error });
+            self.view.voice.notice = Some(error.unwrap_or(success).into());
+            return self.publish();
+        }
         if self.reorder.take_if(|id| reply["re"] == *id).is_some() {
             self.view.voice.notice = Some(
                 if reply["ok"] == true {
@@ -1067,6 +1110,7 @@ impl Connected {
         };
         let mut session = Session {
             reorder: None,
+            change: None,
             away,
             hold: None,
             hello: &mut self.hello,
