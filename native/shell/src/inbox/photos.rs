@@ -1,4 +1,5 @@
 use super::{Open, ServerList, can_reply};
+use crate::focus::KeyboardButton as _;
 use gpui::{
     App, AppContext, Context, Entity, IntoElement, ObjectFit, ParentElement, RenderImage, Styled,
     StyledImage, Task, div, img, prelude::*, px, rgb,
@@ -344,6 +345,7 @@ impl ServerList {
                                         .id(("remove-inbox-photo", index))
                                         .cursor_pointer()
                                         .child("Remove")
+                                        .keyboard_button()
                                         .on_click(cx.listener(move |v, _, _, cx| {
                                             if editable(v)
                                                 && let Some(open) = &mut v.inbox.thread
@@ -365,6 +367,7 @@ impl ServerList {
                         .id("attach-inbox-photos")
                         .cursor_pointer()
                         .child("Attach photos or drop them here")
+                        .keyboard_button()
                         .on_click(cx.listener(|v, _, _, cx| v.choose_inbox_photos(cx))),
                 )
             })
@@ -392,6 +395,7 @@ impl ServerList {
                     } else {
                         "Photo gallery · Alt+G"
                     })
+                    .keyboard_button()
                     .on_click(cx.listener(move |v, _, _, cx| v.show_inbox_photo(key, cx))),
             )
         })
@@ -599,6 +603,7 @@ impl ServerList {
                             .id("close-inbox-gallery")
                             .cursor_pointer()
                             .child("Close · Esc")
+                            .keyboard_button()
                             .on_click(cx.listener(|v, _, _, cx| v.close_inbox_gallery(cx))),
                     )
                     .when(before, |d| {
@@ -607,6 +612,7 @@ impl ServerList {
                                 .id("previous-inbox-photo")
                                 .cursor_pointer()
                                 .child("Previous")
+                                .keyboard_button()
                                 .on_click(
                                     cx.listener(|v, _, _, cx| v.move_inbox_gallery(false, cx)),
                                 ),
@@ -618,6 +624,7 @@ impl ServerList {
                                 .id("next-inbox-photo")
                                 .cursor_pointer()
                                 .child("Next")
+                                .keyboard_button()
                                 .on_click(
                                     cx.listener(|v, _, _, cx| v.move_inbox_gallery(true, cx)),
                                 ),
@@ -629,6 +636,7 @@ impl ServerList {
                                 .id("save-inbox-photo")
                                 .cursor_pointer()
                                 .child("Save photo…")
+                                .keyboard_button()
                                 .on_click(cx.listener(|v, _, _, cx| v.save_inbox_photo(cx))),
                         )
                     }),

@@ -1,5 +1,6 @@
 //! An import error never selects a replacement profile.
 use super::{Discovery, NativeProfile, integration, launch};
+use crate::focus::KeyboardButton as _;
 use gpui::{
     AnyWindowHandle, App, Context, FocusHandle, IntoElement, Render, Window, WindowOptions, div,
     prelude::*, rgb,
@@ -31,13 +32,19 @@ pub fn show(worker: Worker, fresh: bool, cx: &mut App) {
             });
             let focus = cx.focus_handle();
             win.focus(&focus, cx);
-            cx.new(|_| Startup {
-                window: win.window_handle(),
-                focus,
-                worker,
-                fresh,
-                busy: false,
-                failed: false,
+            cx.new(|cx| {
+                cx.on_focus_lost(win, |view: &mut Startup, window, cx| {
+                    window.focus(&view.focus, cx);
+                })
+                .detach();
+                Startup {
+                    window: win.window_handle(),
+                    focus,
+                    worker,
+                    fresh,
+                    busy: false,
+                    failed: false,
+                }
             })
         },
     );
@@ -113,6 +120,7 @@ impl Render for Startup {
         };
         div()
             .track_focus(&self.focus)
+            .tab_group()
             .size_full()
             .flex()
             .flex_col()
@@ -121,13 +129,31 @@ impl Render for Startup {
             .p_6()
             .bg(rgb(0x0b0b0c))
             .text_color(rgb(0xf4f4f5))
-            .on_key_down(cx.listener(|v, e: &gpui::KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|v, e: &gpui::KeyDownEvent, window, cx| {
                 if v.busy || e.is_held {
                     return;
                 }
+                if crate::focus::key_down(e, &v.focus, false, window, cx) {
+                    return;
+                }
                 match e.keystroke.key.as_str() {
+                    "tab" if v.focus.is_focused(window) && !e.keystroke.modifiers.modified() => {
+                        window.focus_next(cx);
+                    }
+                    "tab"
+                        if v.focus.is_focused(window)
+                            && e.keystroke.modifiers.shift
+                            && e.keystroke.modifiers.number_of_modifiers() == 1 =>
+                    {
+                        window.focus_prev(cx);
+                    }
                     "escape" => cx.quit(),
-                    "enter" if !v.fresh || e.keystroke.modifiers.control => v.proceed(cx),
+                    "enter"
+                        if e.keystroke.modifiers.control
+                            || (!v.fresh && v.focus.is_focused(window)) =>
+                    {
+                        v.proceed(cx)
+                    }
                     _ => {}
                 }
             }))
@@ -154,6 +180,7 @@ impl Render for Startup {
                                 .p_2()
                                 .cursor_pointer()
                                 .child(action)
+                                .keyboard_button()
                                 .on_click(cx.listener(|v, _, _, cx| v.proceed(cx))),
                         )
                         .child(
@@ -163,6 +190,7 @@ impl Render for Startup {
                                 .p_2()
                                 .cursor_pointer()
                                 .child("Quit · Esc")
+                                .keyboard_button()
                                 .on_click(cx.listener(|_, _, _, cx| cx.quit())),
                         ),
                 )

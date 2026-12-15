@@ -122,6 +122,58 @@ done
 xdotool key shift+Tab m
 sleep 0.3
 grep -q '"awayMutes":false' "$fresh/native-away-v1.json"
+# Move among controls in both directions and activate the focused section.
+xdotool key F6
+sleep 0.3
+import -window "$id" target/profile-control-back.png
+xdotool key Tab
+sleep 0.3
+import -window "$id" target/profile-control-audio.png
+if compare -metric AE target/profile-control-back.png target/profile-control-audio.png null:; then exit 1; fi
+xdotool key shift+Tab
+sleep 0.3
+import -window "$id" target/profile-control-back-again.png
+compare -metric AE target/profile-control-back.png target/profile-control-back-again.png null:
+xdotool key Tab
+sleep 0.3
+xdotool key space
+sleep 0.3
+# Escape returns to the panel. Reverse traversal from it reaches the final
+# audio row and must scroll it into view, even if it began below the fold.
+xdotool key Escape
+sleep 0.3
+xdotool key shift+F6
+sleep 0.3
+xdotool key Return
+for _ in {1..20}; do
+  [[ ! -f "$entry" ]] || break
+  sleep 0.1
+done
+grep -q '^Exec=.* --hidden$' "$entry"
+xdotool key space
+for _ in {1..20}; do
+  [[ -f "$entry" ]] || break
+  sleep 0.1
+done
+test ! -e "$entry"
+# Advancing the sign-in prompt through its focused button must give the
+# keyboard to the next field. The final control cancels without signing in.
+xdotool key Escape Escape ctrl+l
+sleep 0.3
+xdotool type fixture
+xdotool key F6
+sleep 0.3
+xdotool key Return
+sleep 0.3
+import -window "$id" target/profile-focus-password-empty.png
+xdotool type example-password
+sleep 0.3
+import -window "$id" target/profile-focus-password-typed.png
+if compare -metric AE target/profile-focus-password-empty.png target/profile-focus-password-typed.png null:; then exit 1; fi
+xdotool key shift+F6
+sleep 0.3
+xdotool key Return
+sleep 0.3
 stop_shell
 unset pid
 "$app" --hidden &
@@ -222,5 +274,5 @@ if [[ -n ${INVID_TEST_LOOPBACK_PIN:-} ]]; then
   xdotool key Escape
   test ! -e "$profile/native-session-v1.sealed"
 fi
-echo "Explicit setup, protected recovery, native import, activation, hidden launch, autostart setting and restart after process termination passed."
+echo "Explicit setup, protected recovery, native import, activation, hidden launch, keyboard traversal, autostart setting and restart after process termination passed."
 TEST

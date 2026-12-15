@@ -265,3 +265,9 @@ On 15 December the private dpkg root restored the installed 1.0.0 binary byte fo
 Studio requests two-channel capture and preserves left and right through processing, Opus, SFrame and playout. Other profiles still send mono. Changing the channel count reopens the input and discards queued samples while retaining the SFrame sender. The server grant still controls bitrate and the 5 or 10 ms frame size.
 
 On Linux, `cargo test --manifest-path src-tauri/engine/Cargo.toml --locked --lib --test communications` exercised DSP, rates of 16, 64 and 128 kbps, and an encrypted mono to stereo to mono transition at both frame sizes. The receiver rejected tampered media. A private PipeWire monitor captured a right-channel tone with silence on the left. The WASAPI adapter passed a Windows GNU cross-check. Test physical microphones, speaker separation, echo cancellation and switching profiles on a two-machine call.
+
+### Keyboard traversal and text entry
+
+F6 and Shift+F6 enter control navigation. Tab and Shift+Tab then follow the rendered controls. Enter or Space activates a button and Escape returns to the panel or editor. Outside traversal, existing Tab shortcuts still work. The focus handler defers to active input-method composition.
+
+The isolated Xvfb profile test confirmed visible forward and reverse focus, scrolling to Autostart, keyboard activation and typing into the next sign-in field. Audio rows have dedicated focus handles. Virtualized lists register only their rendered rows. Check offscreen reachability, screen readers and keyboard input under Wayland and Windows.

@@ -1,4 +1,5 @@
 use super::ServerList;
+use crate::focus::KeyboardButton as _;
 use gpui::{
     Context, IntoElement, ParentElement, Styled, UniformListScrollHandle, div, prelude::*, px, rgb,
     uniform_list,
@@ -125,6 +126,7 @@ impl ServerList {
                 .id("toggle-server-log")
                 .text_sm()
                 .cursor_pointer()
+                .keyboard_button()
                 .on_click(cx.listener(|v, _, _, cx| v.toggle_server_log(cx)))
                 .child(if !open && unread > 0 {
                     format!("Server log ({unread} new) · Alt+L")
@@ -166,6 +168,7 @@ impl ServerList {
                                 if prefs.shows(kind) { "☑" } else { "☐" },
                                 kind.label()
                             ))
+                            .keyboard_button()
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 v.change_log_preferences(Some(kind), cx)
                             }))
@@ -179,6 +182,7 @@ impl ServerList {
                             } else {
                                 "Mute feed"
                             })
+                            .keyboard_button()
                             .on_click(
                                 cx.listener(|v, _, _, cx| v.change_log_preferences(None, cx)),
                             ),
@@ -188,6 +192,7 @@ impl ServerList {
                             .id("clear-server-log")
                             .cursor_pointer()
                             .child("Clear log")
+                            .keyboard_button()
                             .on_click(cx.listener(|v, _, _, cx| {
                                 v.people.log.clear();
                                 cx.notify();
@@ -198,6 +203,7 @@ impl ServerList {
                             .id("close-server-log")
                             .cursor_pointer()
                             .child("Close · Esc")
+                            .keyboard_button()
                             .on_click(cx.listener(|v, _, _, cx| v.toggle_server_log(cx))),
                     ),
             )

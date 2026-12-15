@@ -10,6 +10,7 @@
 mod compose;
 mod photos;
 use super::ServerList;
+use crate::focus::KeyboardButton as _;
 use crate::prompt::{Prompt, Step};
 use compose::Compose;
 use gpui::{
@@ -1216,6 +1217,7 @@ impl ServerList {
             .id("inbox")
             .text_sm()
             .cursor_pointer()
+            .keyboard_button()
             .on_click(cx.listener(|v, _, _, cx| v.toggle_inbox(cx)))
             .child(match (self.inbox.open, unread) {
                 (true, _) => "Servers · Ctrl+I".to_owned(),
@@ -1316,6 +1318,7 @@ impl ServerList {
                     .id("inbox-conversations")
                     .cursor_pointer()
                     .when(self.inbox.pane == Pane::Conversations, |d| d.underline())
+                    .keyboard_button()
                     .on_click(cx.listener(|v, _, _, cx| {
                         v.inbox.pane = Pane::Conversations;
                         cx.notify();
@@ -1327,6 +1330,7 @@ impl ServerList {
                     .id("inbox-people")
                     .cursor_pointer()
                     .when(self.inbox.pane == Pane::People, |d| d.underline())
+                    .keyboard_button()
                     .on_click(cx.listener(|v, _, _, cx| {
                         v.inbox.pane = Pane::People;
                         cx.notify();
@@ -1342,6 +1346,7 @@ impl ServerList {
                     .id("compose")
                     .cursor_pointer()
                     .child("New message · Alt+N")
+                    .keyboard_button()
                     .on_click(cx.listener(|v, _, _, cx| {
                         v.inbox.compose = Some(Compose::new(None));
                         cx.notify();
@@ -1361,7 +1366,7 @@ impl ServerList {
                                 .map(|(i, c)| {
                                     let (id, name) = (c.id.clone(), c.name.clone());
                                     div()
-                                        .id(("conversation", i))
+                                        .id((gpui::ElementId::from("conversation"), id.clone()))
                                         .h_10()
                                         .px_3()
                                         .flex()
@@ -1381,6 +1386,7 @@ impl ServerList {
                                         } else {
                                             0xc3c3cb
                                         }))
+                                        .keyboard_button()
                                         .on_click(cx.listener(move |v, _, _, cx| {
                                             v.inbox.row = Some(i);
                                             v.open_conversation(id.clone(), name.clone(), cx)
@@ -1441,6 +1447,7 @@ impl ServerList {
                                             } else {
                                                 0x0b0b0c
                                             }))
+                                            .keyboard_button()
                                             .on_click(cx.listener(move |v, _, _, cx| {
                                                 v.inbox.person = Some(i);
                                                 cx.notify();
@@ -1563,7 +1570,7 @@ impl ServerList {
                     .child(about.join(" · ")),
             )
             .when_some(participants,|p,names|p.child(div().id("participants").max_h(gpui::px(72.)).overflow_y_scroll().text_sm().child(format!("Participants · {names}"))))
-            .when_some(unblock,|p,(id,name)|p.child(div().id("unblock").cursor_pointer().child(format!("Unblock {name}")).on_click(cx.listener(move|v,_,_,cx|{
+            .when_some(unblock,|p,(id,name)|p.child(div().id("unblock").cursor_pointer().child(format!("Unblock {name}")).keyboard_button().on_click(cx.listener(move|v,_,_,cx|{
                 if let Some(core)=v.inbox.core.clone(){v.inbox_do(core.block(id,false),|v,_,_|v.inbox.status="Unblocked".into(),cx);}
             }))))
             .child(
@@ -1578,7 +1585,7 @@ impl ServerList {
                             .filter_map(|i| Some((i, open.messages.get(i)?)))
                             .map(|(i, m)| {
                                 div()
-                                    .id(("message", i))
+                                    .id(("message", m.id))
                                     .h_8()
                                     .px_3()
                                     .flex()
@@ -1597,6 +1604,7 @@ impl ServerList {
                                     } else {
                                         0xf4f4f5
                                     }))
+                                    .keyboard_button()
                                     .on_click(cx.listener(move |v, _, _, cx| {
                                         if let Some(open) = &mut v.inbox.thread {
                                             open.chosen = Some(i);
@@ -1619,7 +1627,7 @@ impl ServerList {
                     }))
                     .child(self.inbox_photo_draft(cx))
                 })
-                .when(can_choose,|p|p.child(div().id("inbox-reply").cursor_pointer().child("Reply · Alt+R").on_click(cx.listener(|v,_,_,cx|{v.reply_chosen();cx.notify();}))))
+                .when(can_choose,|p|p.child(div().id("inbox-reply").cursor_pointer().child("Reply · Alt+R").keyboard_button().on_click(cx.listener(|v,_,_,cx|{v.reply_chosen();cx.notify();}))))
                 .child(div().text_sm().child(label))
                     .child(self.input_box(draft, cx)).child(self.picker(cx))
             })

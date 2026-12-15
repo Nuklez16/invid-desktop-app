@@ -1,5 +1,6 @@
 //! Account status and Invid.au presence. The service chooses the idle timeout.
 use super::{Prompt, ServerList, Step};
+use crate::focus::KeyboardButton as _;
 use gpui::{Context, IntoElement, Task, div, prelude::*, rgb};
 use invid_core::account::User;
 use std::time::{Duration, Instant};
@@ -47,6 +48,7 @@ impl Identity {
             } else {
                 "Sign in · Ctrl+L"
             })
+            .keyboard_button()
             .on_click(cx.listener(|v, _, _, cx| {
                 v.identity.menu = false;
                 v.prompt = Some(Prompt::new(if v.identity.user.is_some() {
@@ -111,6 +113,7 @@ impl ServerList {
             } else {
                 "Account ▾"
             })
+            .keyboard_button()
             .on_click(cx.listener(|view, _, _, cx| {
                 if view.prompt.is_none() && !view.account_busy && view.settings.is_none() {
                     view.identity.menu = !view.identity.menu;
@@ -142,6 +145,7 @@ impl ServerList {
                     .id("account-minimize")
                     .cursor_pointer()
                     .child("Minimize")
+                    .keyboard_button()
                     .on_click(cx.listener(|v, _, w, cx| {
                         v.identity.menu = false;
                         w.minimize_window();
@@ -153,6 +157,7 @@ impl ServerList {
                     .id("account-quit")
                     .cursor_pointer()
                     .child("Quit Invid")
+                    .keyboard_button()
                     .on_click(cx.listener(|_, _, _, cx| cx.quit())),
             )
     }

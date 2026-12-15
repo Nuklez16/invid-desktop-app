@@ -4,6 +4,7 @@
 //! checks again and the server decides. Results show in the status line and
 //! incoming pokes as a notice.
 mod log;
+use crate::focus::KeyboardButton as _;
 
 use super::ServerList;
 use crate::prompt::{Prompt, Step};
@@ -161,6 +162,9 @@ pub struct State {
 impl State {
     pub fn can_manage_channels(&self) -> bool {
         self.board.standing.can_manage_channels()
+    }
+    pub(super) fn standing(&self) -> &invid_core::moderation::Standing {
+        &self.board.standing
     }
     /// Take in a new view of the session. Returns whether anything shown changed.
     pub fn sync(&mut self, board: Box<Board>) {
@@ -468,6 +472,7 @@ impl ServerList {
                             .cursor_pointer()
                             .p_2()
                             .bg(rgb(0x3a3320))
+                            .keyboard_button()
                             .on_click(cx.listener(|v, _, _, cx| {
                                 v.people.poke = None;
                                 cx.notify();
@@ -490,6 +495,7 @@ impl ServerList {
                             .items_center()
                             .cursor_pointer()
                             .bg(rgb(if i == row { 0x303036 } else { 0x1a1a1e }))
+                            .keyboard_button()
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 v.run_item(item, cx);
                                 cx.notify();

@@ -1,5 +1,6 @@
 //! Local appearance preferences for the main GPUI window.
 use super::{ServerList, Settings, details, on_off};
+use crate::focus::KeyboardButton as _;
 use gpui::{Context, Div, Window, div, prelude::*, px, rgb};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -134,6 +135,7 @@ pub(super) fn view(owner: &ServerList, settings: &Settings, cx: &mut Context<Ser
                             button
                                 .cursor_pointer()
                                 .text_color(rgb(0x9bbafa))
+                                .keyboard_button()
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     view.apply_display(AppearanceRow::Scale, next, cx)
                                 }))
@@ -153,6 +155,7 @@ pub(super) fn view(owner: &ServerList, settings: &Settings, cx: &mut Context<Ser
                     "Reduced motion · {}",
                     on_off(display.reduce_motion)
                 ))
+                .keyboard_button()
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.apply_display(
                         AppearanceRow::Motion,

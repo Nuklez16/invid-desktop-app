@@ -1,4 +1,5 @@
 use super::*;
+use crate::focus::KeyboardButton as _;
 
 pub(super) struct Compose {
     pub recipients: Vec<String>,
@@ -148,6 +149,7 @@ impl ServerList {
                         .id(("recipient", i))
                         .cursor_pointer()
                         .child(format!("{name} ×"))
+                        .keyboard_button()
                         .on_click(cx.listener(move |v, _, _, cx| {
                             if v.inbox.sending.is_none()
                                 && let Some(c) = &mut v.inbox.compose
@@ -170,6 +172,7 @@ impl ServerList {
                         } else {
                             "Add people · Tab"
                         })
+                        .keyboard_button()
                         .on_click(cx.listener(|v, _, _, cx| {
                             if let Some(c) = &mut v.inbox.compose {
                                 c.toggle();
@@ -199,6 +202,7 @@ impl ServerList {
                                         .cursor_pointer()
                                         .p_1()
                                         .child(person_label(person))
+                                        .keyboard_button()
                                         .on_click(cx.listener(move |v, _, _, cx| {
                                             if let Some(c) = &mut v.inbox.compose {
                                                 c.add(name.clone());
@@ -264,6 +268,7 @@ impl ServerList {
                         } else {
                             "Emoji"
                         })
+                        .keyboard_button()
                         .on_click(cx.listener(|v, _, _, cx| {
                             v.inbox.emoji = !v.inbox.emoji;
                             cx.notify();
@@ -276,6 +281,7 @@ impl ServerList {
                         .id(("emoji", i))
                         .cursor_pointer()
                         .child(s)
+                        .keyboard_button()
                         .on_click(cx.listener(move |v, _, _, cx| {
                             if let Some(p) = v.inbox.editor_mut()
                                 && !p.composing()
@@ -300,6 +306,7 @@ impl ServerList {
                                 .cursor_pointer()
                                 .text_color(rgb(0x9bbafa))
                                 .child(format!("@{name}"))
+                                .keyboard_button()
                                 .on_click(cx.listener(move |v, _, _, cx| {
                                     if let Some(p) = v.inbox.editor_mut() {
                                         insert_name(p, &name);

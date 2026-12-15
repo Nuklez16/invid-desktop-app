@@ -1,6 +1,7 @@
 //! Only local counts cross into the window. System alerts contain no
 //! account, server, sender, conversation or message text.
 use super::ServerList;
+use crate::focus::KeyboardButton as _;
 use gpui::{
     AnyWindowHandle, App, Context, IntoElement, SystemNotification, Window, div, prelude::*,
 };
@@ -207,6 +208,7 @@ impl ServerList {
             } else {
                 "Mute alerts"
             })
+            .keyboard_button()
             .on_click(cx.listener(|v, _, _, cx| v.toggle_alerts(cx)))
     }
     pub(super) fn toggle_alerts(&mut self, cx: &mut Context<Self>) {

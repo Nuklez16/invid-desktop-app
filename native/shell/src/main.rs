@@ -3,6 +3,7 @@
 mod alerts;
 mod away;
 mod channels;
+mod focus;
 mod identity;
 mod inbox;
 mod integration;
@@ -16,6 +17,7 @@ mod stage;
 mod startup;
 mod text;
 mod tray;
+use crate::focus::KeyboardButton as _;
 use gpui::{App, Context, Window, WindowOptions, div, prelude::*, rgb, uniform_list};
 use invid_core::{
     discovery::{Discovery, Failure},
@@ -41,6 +43,7 @@ struct ServerList {
     account_busy: bool,
     remember: bool,
     focus: gpui::FocusHandle,
+    focus_page: FocusPage,
     scroll: gpui::UniformListScrollHandle,
     selected: Option<usize>,
     names: Vec<String>,
@@ -72,6 +75,18 @@ struct ServerList {
     stage: stage::Stage,
     /// Direct messages and friends from Invid.au, shown instead of the list.
     inbox: inbox::State,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum FocusPage {
+    #[default]
+    Servers,
+    ServerEditor,
+    Inbox,
+    InboxEditor,
+    Settings,
+    Prompt(std::mem::Discriminant<Step>, bool),
+    Busy,
 }
 
 enum Line {
@@ -206,12 +221,33 @@ impl ServerList {
         cx.notify();
     }
 
-    fn key_down(&mut self, event: &gpui::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn key_down(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.account_busy {
             return;
         }
         self.identity.input();
         self.away.input();
+        let key = &event.keystroke;
+        let composing = self.settings.is_none() && self.editor().is_some_and(Prompt::composing);
+        if focus::key_down(event, &self.focus, composing, window, cx) {
+            if let Some(settings) = &self.settings {
+                settings.reveal_focused_row(window);
+            }
+            return;
+        }
+        if !self.focus.is_focused(window)
+            && ((!key.modifiers.control && !key.modifiers.alt && !key.modifiers.platform)
+                || (key.modifiers.control && matches!(key.key.as_str(), "a" | "v")))
+        {
+            // GPUI delivers Enter and Space to the focused control. The
+            // panel's typing and list shortcuts resume when it regains focus.
+            return;
+        }
         if self.channel_menu.take().is_some() {
             cx.notify();
             if event.keystroke.key == "escape" {
@@ -225,10 +261,6 @@ impl ServerList {
                 return;
             }
         }
-        if self.ptt_key(event, cx) {
-            return;
-        }
-        let key = &event.keystroke;
         if self.settings_key(event, cx) {
             return;
         }
@@ -862,17 +894,48 @@ impl Render for ServerList {
         }
         self.inbox
             .reading(self.alerts.focused && self.settings.is_none() && self.prompt.is_none());
+        let page = if self.account_busy {
+            FocusPage::Busy
+        } else if self.settings.is_some() {
+            FocusPage::Settings
+        } else if let Some(prompt) = &self.prompt {
+            FocusPage::Prompt(std::mem::discriminant(&prompt.step), prompt.error.is_some())
+        } else if self.inbox.open {
+            if self.inbox.editor().is_some() {
+                FocusPage::InboxEditor
+            } else {
+                FocusPage::Inbox
+            }
+        } else if self.editor().is_some() {
+            FocusPage::ServerEditor
+        } else {
+            FocusPage::Servers
+        };
+        if self.focus_page != page {
+            self.focus_page = page;
+            window.focus(&self.focus, cx);
+        }
         let base = div()
             .track_focus(&self.focus)
+            .tab_group()
             .on_mouse_move(cx.listener(|v, _, _, _| v.identity.input()))
             .on_mouse_down(
                 gpui::MouseButton::Left,
-                cx.listener(|v, _, _, _| {
+                cx.listener(|v, _, window, cx| {
                     v.identity.input();
                     v.away.input();
+                    window.focus(&v.focus, cx);
                 }),
             )
             .on_scroll(cx.listener(|v, _, _, _| v.identity.input()))
+            .capture_key_down(cx.listener(|v, event, window, cx| {
+                if !v.account_busy && v.ptt_key(event, cx) {
+                    v.identity.input();
+                    v.away.input();
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(|v, _, _, _| v.key_released()))
             .size_full()
@@ -890,21 +953,34 @@ impl Render for ServerList {
                     .gap_2()
                     .flex_wrap()
                     .child(div().text_xl().child("Invid"))
-                    .child(self.inbox_button(cx))
-                    .child(self.alerts_button(cx))
-                    .child(self.account_button(cx))
-                    .child(
-                        div()
-                            .id("settings")
-                            .text_sm()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|v, _, _, cx| v.open_settings(cx)))
-                            .child("Settings"),
+                    .when(
+                        !matches!(
+                            page,
+                            FocusPage::Busy | FocusPage::Prompt(..) | FocusPage::Settings
+                        ),
+                        |header| {
+                            header
+                                .child(self.inbox_button(cx))
+                                .child(self.alerts_button(cx))
+                                .child(self.account_button(cx))
+                                .child(
+                                    div()
+                                        .id("settings")
+                                        .text_sm()
+                                        .cursor_pointer()
+                                        .keyboard_button()
+                                        .on_click(cx.listener(|v, _, _, cx| v.open_settings(cx)))
+                                        .child("Settings"),
+                                )
+                        },
                     ),
             );
         let base = base.when(self.identity.menu, |b| b.child(self.account_menu(cx)));
         if self.account_busy {
             return base.child("Contacting Invid.au…");
+        }
+        if let Some(s) = &mut self.settings {
+            s.prepare_row_focus(cx);
         }
         if let Some(s) = &self.settings {
             return base.child(settings::view(self, s, cx));
@@ -999,6 +1075,7 @@ impl Render for ServerList {
                     div()
                         .id("remember")
                         .cursor_pointer()
+                        .keyboard_button()
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.remember = !view.remember;
                             cx.notify();
@@ -1017,6 +1094,7 @@ impl Render for ServerList {
                         .cursor_pointer()
                         .p_2()
                         .bg(rgb(0x303036))
+                        .keyboard_button()
                         .on_click(cx.listener(|view, _, _, cx| view.submit(cx)))
                         .child(go),
                 )
@@ -1026,6 +1104,7 @@ impl Render for ServerList {
                             .id("remove-untrusted")
                             .cursor_pointer()
                             .p_2()
+                            .keyboard_button()
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.prompt = Some(Prompt::new(Step::Remove(index)));
                                 cx.notify();
@@ -1038,6 +1117,7 @@ impl Render for ServerList {
                         .id("cancel")
                         .cursor_pointer()
                         .p_2()
+                        .keyboard_button()
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.prompt = None;
                             view.remember = false;
@@ -1102,6 +1182,7 @@ impl Render for ServerList {
                                     0x1a1a1e
                                 }))
                                 .hover(|style| style.bg(rgb(0x303036)))
+                                .keyboard_button()
                                 .on_click(cx.listener(move |view, _, _, cx| view.check(index, cx)))
                                 .px_3()
                                 .h_10()
@@ -1131,8 +1212,21 @@ impl Render for ServerList {
                         cx.processor(|view, range: std::ops::Range<usize>, _, cx| {
                             range
                                 .map(|index| {
+                                    let id = match &view.lines[index] {
+                                        Line::Heading(id, _) => gpui::ElementId::from((
+                                            gpui::ElementId::from("category"),
+                                            id.clone(),
+                                        )),
+                                        Line::Text(id, ..) | Line::Voice(id, ..) => {
+                                            gpui::ElementId::from((
+                                                gpui::ElementId::from("channel"),
+                                                id.clone(),
+                                            ))
+                                        }
+                                        Line::Person(_) => ("channel-member", index).into(),
+                                    };
                                     let row = div()
-                                        .id(("channel", index))
+                                        .id(id)
                                         .h_8()
                                         .px_3()
                                         .flex()
@@ -1149,6 +1243,7 @@ impl Render for ServerList {
                                             let label = view.badge_label(id, label);
                                             let (id, name) = (id.clone(), name.clone());
                                             row.cursor_pointer()
+                                                .keyboard_button()
                                                 .on_click(cx.listener(move |view, _, _, cx| {
                                                     view.open_text(id.clone(), name.clone(), cx)
                                                 }))
@@ -1163,11 +1258,11 @@ impl Render for ServerList {
                                             let label = view.badge_label(id, label);
                                             let id = id.clone();
                                             row.when(*joinable, |row| {
-                                                row.cursor_pointer().on_click(cx.listener(
-                                                    move |view, _, _, cx| {
+                                                row.cursor_pointer().keyboard_button().on_click(
+                                                    cx.listener(move |view, _, _, cx| {
                                                         view.say(Command::Join(id.clone()), cx)
-                                                    },
-                                                ))
+                                                    }),
+                                                )
                                             })
                                             .child(label)
                                         }
@@ -1193,6 +1288,7 @@ impl Render for ServerList {
                             div()
                                 .id("mute")
                                 .cursor_pointer()
+                                .keyboard_button()
                                 .on_click(cx.listener(move |v, _, _, cx| {
                                     v.say(
                                         Command::State {
@@ -1212,6 +1308,7 @@ impl Render for ServerList {
                             div()
                                 .id("deafen")
                                 .cursor_pointer()
+                                .keyboard_button()
                                 .on_click(cx.listener(move |v, _, _, cx| {
                                     v.say(
                                         Command::State {
@@ -1232,6 +1329,7 @@ impl Render for ServerList {
                             div()
                                 .id("audio-profile")
                                 .cursor_pointer()
+                                .keyboard_button()
                                 .on_click(cx.listener(|v, _, _, cx| v.open_settings(cx)))
                                 .child(format!("Audio: {} ▸", profile.label())),
                         )
@@ -1239,6 +1337,7 @@ impl Render for ServerList {
                             div()
                                 .id("leave")
                                 .cursor_pointer()
+                                .keyboard_button()
                                 .on_click(cx.listener(|v, _, _, cx| v.say(Command::Leave, cx)))
                                 .child("Leave voice · Ctrl+H"),
                         ),
@@ -1280,7 +1379,7 @@ impl Render for ServerList {
                                     parts.push("Deafened");
                                 }
                                 div()
-                                    .id(("member", index))
+                                    .id(("member", id))
                                     .h_8()
                                     .px_3()
                                     .flex()
@@ -1290,6 +1389,7 @@ impl Render for ServerList {
                                     .cursor_pointer()
                                     .border_2()
                                     .border_color(rgb(if chosen { 0xf4f4f5 } else { 0x0b0b0c }))
+                                    .keyboard_button()
                                     .on_click(
                                         cx.listener(move |view, _, _, cx| view.pick_member(id, cx)),
                                     )
@@ -1313,6 +1413,7 @@ impl Render for ServerList {
                     .bg(rgb(0x303036))
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(0x44444c)))
+                    .keyboard_button()
                     .on_click(cx.listener(|view, _, _, cx| view.register(cx)))
                     .child(if self.connected {
                         "Disconnect · Esc"
@@ -1328,6 +1429,7 @@ impl Render for ServerList {
                     .id("remove")
                     .text_sm()
                     .cursor_pointer()
+                    .keyboard_button()
                     .on_click(cx.listener(|v, _, _, cx| {
                         if let Some(index) = v.selected {
                             v.prompt = Some(Prompt::new(Step::Remove(index)));
@@ -1351,6 +1453,7 @@ impl Render for ServerList {
                         div()
                             .id("add-server")
                             .cursor_pointer()
+                            .keyboard_button()
                             .on_click(cx.listener(|v, _, _, cx| {
                                 v.prompt = Some(Prompt::new(Step::Address));
                                 cx.notify();
@@ -1361,6 +1464,7 @@ impl Render for ServerList {
                         div()
                             .id("sync")
                             .cursor_pointer()
+                            .keyboard_button()
                             .on_click(cx.listener(|v, _, _, cx| {
                                 v.sync_servers(Some(v.sync != Some(true)), cx);
                             }))
@@ -1530,6 +1634,10 @@ fn launch(
                         }
                     })
                     .detach();
+                    cx.on_focus_lost(window, |view: &mut ServerList, window, cx| {
+                        window.focus(&view.focus, cx);
+                    })
+                    .detach();
                     cx.observe_window_activation(window, |v: &mut ServerList, w, _| {
                         v.alerts.focused = w.is_window_active();
                         v.inbox.reading(
@@ -1562,6 +1670,7 @@ fn launch(
                         account_busy: false,
                         remember: false,
                         focus,
+                        focus_page: FocusPage::default(),
                         scroll: gpui::UniformListScrollHandle::new(),
                         selected: None,
                         names,

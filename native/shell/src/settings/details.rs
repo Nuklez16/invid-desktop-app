@@ -1,4 +1,5 @@
 use super::{Section, ServerList, Settings, on_off};
+use crate::focus::KeyboardButton as _;
 use gpui::{ClipboardItem, Context, Div, div, prelude::*, rgb};
 use invid_core::voice::Voice;
 
@@ -50,6 +51,7 @@ fn shortcuts(owner: &ServerList, settings: &Settings, cx: &mut Context<ServerLis
                 .id("record-ptt-shortcut")
                 .cursor_pointer()
                 .text_color(rgb(0x9bbafa))
+                .keyboard_button()
                 .on_click(cx.listener(|view, _, _, cx| view.record(cx)))
                 .child(label),
         )
@@ -63,6 +65,13 @@ fn shortcuts(owner: &ServerList, settings: &Settings, cx: &mut Context<ServerLis
             settings.audio.activation != invid_core::audio_profile::Activation::Ptt,
             |body| body.child("Choose Push to talk in Audio to use this shortcut."),
         )
+        .child(heading("Keyboard navigation"))
+        .children([
+            "F6 or Shift+F6 · Move focus to the next or previous control",
+            "Tab or Shift+Tab · Continue through focused controls",
+            "Enter or Space · Activate the focused control",
+            "Esc · Return to the panel shortcuts and typing",
+        ])
         .child(heading("Servers and voice"))
         .children([
             "Ctrl+Enter · Connect to the selected server",
@@ -163,6 +172,7 @@ fn diagnostics(owner: &ServerList, settings: &Settings, cx: &mut Context<ServerL
                 .id("copy-diagnostics")
                 .cursor_pointer()
                 .text_color(rgb(0x9bbafa))
+                .keyboard_button()
                 .on_click(cx.listener(|view, _, _, cx| view.copy_diagnostics(cx)))
                 .child("Copy diagnostics · Enter"),
         )

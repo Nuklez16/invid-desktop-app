@@ -1,4 +1,5 @@
 use super::ServerList;
+use crate::focus::KeyboardButton as _;
 use gpui::{Context, Div, div, prelude::*, rgb};
 use invid_core::{
     migration::NativeProfile,
@@ -275,6 +276,7 @@ impl ServerList {
                 .cursor_pointer()
                 .text_color(rgb(0x9bbafa))
                 .child(label)
+                .keyboard_button()
                 .on_click(cx.listener(move |v, _, _, cx| v.sound_key(key, cx)))
         };
         div().child(div().id("sound-settings").overflow_y_scroll().size_full().flex().flex_col().gap_3().text_sm()

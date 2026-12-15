@@ -1,6 +1,6 @@
 # Invid 1.1.0 — development and release checklist
 
-Moves Invid Desktop (Tauri + Preact → native Rust/GPUI, `native/`) and Invid Voice Server (Node.js → native Rust, `/srv/invid-voice-server/native/`) to 1.1.0. Status as of 15 December 2026: 72 of 86 work items implemented (84%), including 30 tested on Linux. Counts exclude standing rules and give each item equal weight. Both repositories' `develop` branches hold all finished work; nothing is on `master`.
+Moves Invid Desktop (Tauri + Preact → native Rust/GPUI, `native/`) and Invid Voice Server (Node.js → native Rust, `/srv/invid-voice-server/native/`) to 1.1.0. Status as of 15 December 2026: 73 of 86 work items implemented (85%), including 30 tested on Linux. Counts exclude standing rules and give each item equal weight. Both repositories' `develop` branches hold all finished work; nothing is on `master`.
 
 Evidence for each item lives in `docs/native/README.md` (desktop, including the feature parity matrix) and `docs/native-migration.md` in the server repository.
 
@@ -58,7 +58,7 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 - [~] Shortcuts, Security and Diagnostics tabs, keyboard navigation and redacted clipboard diagnostics.
 - [~] Manual and automatic Away, idle timeout, temporary mute and deafen. Check on real calls.
 - [~] Appearance settings for 80–150% scaling and reduced motion. Xvfb verified persistence. Check Windows and Wayland.
-- [ ] App-wide tab order and focus review.
+- [~] App-wide keyboard traversal and focus. Xvfb verified Tab, Shift+Tab, F6, Enter and Space. Review virtual lists and assistive technology on target desktops.
 - [~] Local server log and filters. Protected fixture passed, desktop review pending.
 - [~] Channel context actions and drag within the same category and channel type. Reordering tested through the Rust server. Check pointer behavior.
 - [~] Create and edit channels and categories, including icons, descriptions and category moves. Protected multi-client fixture passed. Check GPUI dialogs.

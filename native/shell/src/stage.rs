@@ -5,6 +5,7 @@
 //! newest for the stage to draw as a GPUI image. On Windows the engine draws
 //! into a child of this window placed over the stage.
 use super::ServerList;
+use crate::focus::KeyboardButton as _;
 use gpui::{
     Context, IntoElement, ObjectFit, ParentElement, RenderImage, Styled, Task, Window, div, img,
     prelude::*, px, rgb,
@@ -233,6 +234,7 @@ impl ServerList {
         } else {
             button
                 .cursor_pointer()
+                .keyboard_button()
                 .on_click(cx.listener(move |v, _, _, cx| {
                     if !idle {
                         v.stage.picker = false;
@@ -269,6 +271,7 @@ impl ServerList {
                             .pl_4()
                             .cursor_pointer()
                             .hover(|style| style.bg(rgb(0x303036)))
+                            .keyboard_button()
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 v.stage.picker = false;
                                 v.say(Command::StartShare(choice.clone()), cx)
@@ -285,6 +288,7 @@ impl ServerList {
                 div()
                     .id(("watch", user))
                     .cursor_pointer()
+                    .keyboard_button()
                     .on_click(cx.listener(move |v, _, _, cx| v.watch((!shown).then_some(user), cx)))
                     .child(if shown {
                         format!("■ Stop watching {name}")
@@ -365,6 +369,7 @@ impl ServerList {
                             div()
                                 .id("close-stage")
                                 .cursor_pointer()
+                                .keyboard_button()
                                 .on_click(cx.listener(|v, _, _, cx| v.watch(None, cx)))
                                 .child("✕ Close"),
                         ),

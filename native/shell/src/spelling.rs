@@ -1,5 +1,6 @@
 //! Offline spelling for message drafts. Only explicitly added words are saved.
 mod dictionary;
+use crate::focus::KeyboardButton as _;
 
 use super::{ServerList, prompt::Prompt};
 use gpui::{
@@ -352,6 +353,7 @@ fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<
         .cursor_pointer()
         .text_color(rgb(0x9bbafa))
         .hover(|style| style.underline())
+        .keyboard_button()
         .child(label.into())
 }
 

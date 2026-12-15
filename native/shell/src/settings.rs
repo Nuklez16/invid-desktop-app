@@ -7,6 +7,7 @@ use appearance::AppearanceRow;
 pub(super) use appearance::DisplayPreferences;
 
 use super::{ServerList, integration};
+use crate::focus::KeyboardButton as _;
 use gpui::{Context, KeyDownEvent, div, prelude::*, px, rgb};
 use invid_core::audio_profile::{
     Activation, AudioDevice, AudioPrefs, Profile, RELEASE_MAX, RELEASE_MIN, cycle_device,
@@ -121,6 +122,7 @@ pub struct Settings {
     /// Index into the rows of the highlighted row.
     pub row: usize,
     pub scroll: gpui::ScrollHandle,
+    row_focus: Vec<gpui::FocusHandle>,
     /// The profile in effect, marked in the list.
     pub current: Profile,
     pub audio: AudioPrefs,
@@ -138,6 +140,25 @@ pub struct Settings {
 }
 
 impl Settings {
+    pub(super) fn prepare_row_focus(&mut self, cx: &mut Context<ServerList>) {
+        if self.section != Section::Audio {
+            return;
+        }
+        let count = self.rows().len();
+        self.row_focus
+            .resize_with(count, || cx.focus_handle().tab_stop(true));
+    }
+
+    pub(super) fn reveal_focused_row(&self, window: &gpui::Window) {
+        if let Some(index) = self
+            .row_focus
+            .iter()
+            .position(|focus| focus.is_focused(window))
+        {
+            self.scroll.scroll_to_item(index);
+        }
+    }
+
     /// Open with the current profile highlighted.
     pub fn new(current: Profile, audio: AudioPrefs, devices: Vec<AudioDevice>) -> Self {
         let row = Profile::ALL.iter().position(|p| *p == current).unwrap_or(0);
@@ -150,6 +171,7 @@ impl Settings {
             copied: false,
             row,
             scroll: Default::default(),
+            row_focus: Vec::new(),
             current,
             audio,
             devices,
@@ -581,6 +603,7 @@ pub(super) fn view(
             .cursor_pointer()
             .when(section == settings.section, |tab| tab.bg(rgb(0x303036)))
             .hover(|tab| tab.bg(rgb(0x44444c)))
+            .keyboard_button()
             .on_click(cx.listener(move |view, _, _, cx| view.show_settings_section(section, cx)))
             .child(section.label())
     });
@@ -599,6 +622,7 @@ pub(super) fn view(
                 .id("settings-back")
                 .text_sm()
                 .cursor_pointer()
+                .keyboard_button()
                 .on_click(cx.listener(|view, _, _, cx| view.close_settings(cx)))
                 .child("◂ Back · Esc"),
         )
@@ -615,7 +639,13 @@ pub(super) fn view(
 }
 
 fn audio_view(owner: &ServerList, settings: &Settings, cx: &mut Context<ServerList>) -> gpui::Div {
-    let line = |index: usize| {
+    let line = |index: usize, row: Row, cx: &mut Context<ServerList>| {
+        let slider = matches!(row, Row::Volume | Row::Sensitivity | Row::Release);
+        let enabled = match row {
+            Row::Release => settings.audio.activation != Activation::Continuous,
+            Row::Sensitivity => !settings.audio.auto_sensitivity,
+            _ => true,
+        };
         div()
             .id(("setting", index))
             .h_8()
@@ -626,12 +656,28 @@ fn audio_view(owner: &ServerList, settings: &Settings, cx: &mut Context<ServerLi
             .cursor_pointer()
             .when(index == settings.row, |row| row.bg(rgb(0x303036)))
             .hover(|style| style.bg(rgb(0x44444c)))
+            .when(enabled, |row| {
+                row.track_focus(&settings.row_focus[index])
+                    .keyboard_button()
+                    .when(slider, |control| control.role(gpui::Role::Slider))
+                    .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+                        let key = &event.keystroke;
+                        if matches!(key.key.as_str(), "left" | "right")
+                            && !key.modifiers.modified()
+                            && let Some(settings) = &mut view.settings
+                        {
+                            settings.row = index;
+                            view.settings_key(event, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+            })
     };
     let mut items = Vec::new();
     for (index, row) in settings.rows().into_iter().enumerate() {
         match row {
             Row::Profile(profile) => items.push(
-                line(index)
+                line(index, row, cx)
                     .on_click(cx.listener(move |view, _, _, cx| {
                         if let Some(s) = &mut view.settings {
                             s.row = index;
@@ -647,7 +693,7 @@ fn audio_view(owner: &ServerList, settings: &Settings, cx: &mut Context<ServerLi
                     (None, None) => unreachable!(),
                 };
                 items.push(
-                    line(index)
+                    line(index, row, cx)
                         .on_click(cx.listener(move |view, _, _, cx| {
                             if let Some(s) = &mut view.settings {
                                 s.row = index;
@@ -670,7 +716,7 @@ fn audio_view(owner: &ServerList, settings: &Settings, cx: &mut Context<ServerLi
                     label = format!("{name} · {label}");
                 }
                 items.push(
-                    line(index)
+                    line(index, row, cx)
                         .on_click(cx.listener(move |view, _, _, cx| {
                             if let Some(s) = &mut view.settings {
                                 s.row = index;
@@ -710,6 +756,7 @@ fn audio_view(owner: &ServerList, settings: &Settings, cx: &mut Context<ServerLi
                     .id("test-mic")
                     .cursor_pointer()
                     .text_sm()
+                    .keyboard_button()
                     .on_click(cx.listener(|v, _, _, cx| v.toggle_test(cx)))
                     .child(if settings.failed {
                         "Mic test failed · retry"
