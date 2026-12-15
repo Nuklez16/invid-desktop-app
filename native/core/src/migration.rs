@@ -60,6 +60,7 @@ pub struct NativeProfile {
     epochs: std::sync::Mutex<()>,
     mute: std::sync::Mutex<Option<(bool, bool)>>,
     pub(crate) quiet: std::sync::Mutex<crate::audio_profile::QuietShares>,
+    pub(crate) settings: std::sync::Mutex<crate::settings::Cached>,
     _lock: File,
 }
 
@@ -83,6 +84,7 @@ impl NativeProfile {
                 epochs: Default::default(),
                 mute: Default::default(),
                 quiet: Default::default(),
+                settings: Default::default(),
                 _lock: lock,
             });
         }
@@ -99,6 +101,7 @@ impl NativeProfile {
             epochs: Default::default(),
             mute: Default::default(),
             quiet: Default::default(),
+            settings: Default::default(),
             _lock: lock,
         })
     }

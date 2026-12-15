@@ -27,6 +27,8 @@ libcrux-ml-kem = "0.0.13"
 x25519-dalek = "3"
 # Profile pictures, decoded with size limits (src/avatars.rs).
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# Local time for message times (src/local_time.rs).
+jiff = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "=0.62.2", features = ["Media_Core", "Media_SpeechSynthesis", "Storage_Streams"] }
