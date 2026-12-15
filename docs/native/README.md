@@ -253,3 +253,9 @@ python3 scripts/test-linux-packages.py --native-dir "$out"
 The extracted binaries matched byte for byte. Debian and RPM guard fixtures accepted a fresh install, the bridge and a reinstall, and rejected older builds and downgrades. The RPM check also passed with 1.0.0 metadata in a private RPM database. The AppImage builder rejected a bad runtime checksum. The extracted AppRun passed `scripts/test-native-profile.sh` using the absolute `INVID_TEST_SHELL` override. Temporary signatures passed verification under the disposable key and failed under the production public key.
 
 These are unsigned development artifacts. The local debug binary requires glibc 2.39 and host graphics and audio libraries. Test a compatible build on the oldest target systems, mounted AppImage startup, package-manager upgrades and recovery on disposable installations before release. The package guards check versions only. The app still authenticates the handoff.
+
+### Debian upgrade and rollback
+
+On Linux with chroot privileges, run `native/packaging/linux/test-upgrade.sh BRIDGE.deb NATIVE.deb` with trusted local 1.0.0 and development packages. To exercise GPUI too, export `INVID_TEST_SHELL_RUNNER="$PWD/scripts/test-native-profile.sh"` and the native link environment first.
+
+On 15 December the private dpkg root restored the installed 1.0.0 binary byte for byte after unpacking a truncated upgrade. A retry resumed from unpacked state with a separate configure call. Reinstall succeeded, downgrade was refused, and uninstall preserved the fixture handoff. The installed binary passed protected import, recovery and restart under Xvfb. The test uses the host libraries to launch GPUI and ignores missing package dependencies inside the disposable root. Clean-distribution dependency resolution, power loss and the other installers need separate checks.
