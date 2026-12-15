@@ -205,3 +205,7 @@ A normal launch with missing data checks every legacy root before offering expli
 ### Away
 
 The Account menu sets or clears Away. Settings imports the original timeout and mute preference. Enter cycles the timeout and M toggles temporary mute and deafen. Xvfb covered tab navigation and both saved preferences. A protected second client observed Away, mute, deafen and restoration. Unit tests cover manual status, idle thresholds and keeping temporary mute through reconnects without losing the previous mute choice. Verify a real reconnect during speech. Activity follows key presses, clicks and local speech in Invid. Custom away messages and Windows system-wide idle remain outstanding.
+
+### Channel actions
+
+Right-click a channel to open its chat, join or leave voice, or copy its ID. Members with channel management permission can move a channel up or down or drag it onto another row of the same kind and category. The core preserves other groups’ positions in the supplied list, rejects stale snapshots and waits for server updates. Unit tests exercised both directions and rejected moves across groups. The protected moderation test verified an admin move on a second client, a stale request and refusal for an ordinary member. Check drag targets and menu placement on each desktop. Category editing, per-channel settings, files and permission editing still need parity work.

@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 mod alerts;
 mod away;
+mod channels;
 mod identity;
 mod inbox;
 mod integration;
@@ -42,6 +43,7 @@ struct ServerList {
     selected: Option<usize>,
     names: Vec<String>,
     channels: std::sync::Arc<Vec<Row>>,
+    channel_menu: Option<channels::Channel>,
     members: std::sync::Arc<Vec<Member>>,
     /// Channels with the people in each voice channel beneath it.
     lines: Vec<Line>,
@@ -206,6 +208,12 @@ impl ServerList {
         }
         self.identity.input();
         self.away.input();
+        if self.channel_menu.take().is_some() {
+            cx.notify();
+            if event.keystroke.key == "escape" {
+                return;
+            }
+        }
         if self.identity.menu {
             self.identity.menu = false;
             cx.notify();
@@ -341,6 +349,7 @@ impl ServerList {
         };
         if self.selected != Some(index) {
             self.generation += 1;
+            self.channel_menu = None;
             self.channels = Default::default();
             self.members = Default::default();
             self.connected = false;
@@ -359,6 +368,7 @@ impl ServerList {
         self.alerts.reset(cx);
         self.text_view = Default::default();
         self.generation += 1;
+        self.channel_menu = None;
         self.channels = Default::default();
         self.members = Default::default();
         self.lines.clear();
@@ -553,6 +563,7 @@ impl ServerList {
     fn remove(&mut self, index: usize, cx: &mut Context<Self>) {
         self.pending.take();
         self.generation += 1;
+        self.channel_menu = None;
         self.channels = Default::default();
         self.members = Default::default();
         self.connected = false;
@@ -729,6 +740,9 @@ impl ServerList {
                         view.alerts.reset(cx);
                     }
                     view.text_view = text;
+                    if !std::sync::Arc::ptr_eq(&view.channels, &channels) {
+                        view.channel_menu = None;
+                    }
                     view.channels = channels;
                     view.members = members;
                     if voice.talking {
@@ -753,6 +767,7 @@ impl ServerList {
         self.selected = Some(index);
         self.pending.take();
         self.generation += 1;
+        self.channel_menu = None;
         self.channels = Default::default();
         self.members = Default::default();
         self.connected = false;
@@ -1079,6 +1094,9 @@ impl Render for ServerList {
         )
         .when(!self.channels.is_empty(), |view| {
             view.child(div().text_sm().text_color(rgb(0xc3c3cb)).child("Channels"))
+                .when(self.channel_menu.is_some(), |p| {
+                    p.child(self.channel_actions(cx))
+                })
                 .child(
                     uniform_list(
                         "channel-snapshot",
@@ -1099,6 +1117,7 @@ impl Render for ServerList {
                                             row.bg(rgb(0x24242a)).child(name.clone())
                                         }
                                         Line::Text(id, name, label) => {
+                                            let row = view.channel_row(row, id, cx);
                                             let label = view.badge_label(id, label);
                                             let (id, name) = (id.clone(), name.clone());
                                             row.cursor_pointer()
@@ -1112,6 +1131,7 @@ impl Render for ServerList {
                                             .text_color(rgb(0xc3c3cb))
                                             .child(label.clone()),
                                         Line::Voice(id, label, joinable) => {
+                                            let row = view.channel_row(row, id, cx);
                                             let label = view.badge_label(id, label);
                                             let id = id.clone();
                                             row.when(*joinable, |row| {
@@ -1515,6 +1535,7 @@ fn launch(
                         selected: None,
                         names,
                         channels: Default::default(),
+                        channel_menu: None,
                         members: Default::default(),
                         lines: Vec::new(),
                         voice: Voice::default(),

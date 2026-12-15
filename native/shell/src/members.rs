@@ -158,6 +158,9 @@ pub struct State {
 }
 
 impl State {
+    pub fn can_manage_channels(&self) -> bool {
+        self.board.standing.can_manage_channels()
+    }
     /// Take in a new view of the session. Returns whether anything shown changed.
     pub fn sync(&mut self, board: Box<Board>) {
         if let Some((seq, outcome)) = &board.result
