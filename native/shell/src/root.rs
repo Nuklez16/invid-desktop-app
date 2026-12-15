@@ -124,6 +124,24 @@ impl Root {
             {
                 window.defer(cx, move |window, cx| run(window, cx));
             }
+            return;
+        }
+        // Tab and Shift+Tab move among controls, as a browser did for 1.0.0.
+        // Dialogs keep the keyboard inside themselves before this; the
+        // legacy voice panel has its own traversal.
+        if key.key == "tab"
+            && !m.control
+            && !m.alt
+            && !m.platform
+            && self.state.read(cx).mode == Mode::Messages
+        {
+            if m.shift {
+                window.focus_prev(cx);
+            } else {
+                window.focus_next(cx);
+            }
+            window.prevent_default();
+            cx.stop_propagation();
         }
     }
 }

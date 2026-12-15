@@ -101,6 +101,8 @@ pub struct ThreadView {
     needle: String,
     menu_open: bool,
     picker_open: bool,
+    /// Escape closes the open emoji picker (1.0.0's `useDismiss`).
+    picker_layer: Option<crate::ui::layers::Layer>,
     unread_from: Option<u64>,
     unread_at_open: u32,
     pending: Vec<Pending>,
@@ -242,6 +244,7 @@ impl ThreadView {
             needle: String::new(),
             menu_open: false,
             picker_open: false,
+            picker_layer: None,
             unread_from: None,
             unread_at_open,
             pending: Vec::new(),
@@ -307,6 +310,29 @@ impl ThreadView {
     /// Opens the emoji picker (the preview's extra-emoji-picker).
     pub fn show_picker(&mut self, cx: &mut Context<Self>) {
         self.picker_open = true;
+        cx.notify();
+    }
+
+    /// Opens or closes the emoji picker, as a layer Escape closes.
+    fn set_picker(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if open == self.picker_open {
+            return;
+        }
+        self.picker_open = open;
+        if open {
+            let view = cx.weak_entity();
+            self.picker_layer = Some(crate::ui::layers::Layer::open(
+                theme::Z::Popover,
+                None,
+                window,
+                cx,
+                move |window, cx| {
+                    let _ = view.update(cx, |t, cx| t.set_picker(false, window, cx));
+                },
+            ));
+        } else if let Some(layer) = self.picker_layer.take() {
+            layer.close(window, cx);
+        }
         cx.notify();
     }
 
@@ -2675,6 +2701,12 @@ impl ThreadView {
                     .when(focused, |d| d.shadow(theme::focus_ring()))
                     .rounded(theme::RADIUS_PANEL)
                     .bg(theme::SUNKEN)
+                    // A click elsewhere closes the emoji picker.
+                    .when(self.picker_open, |d| {
+                        d.on_mouse_down_out(cx.listener(|t, _, window, cx| {
+                            t.set_picker(false, window, cx);
+                        }))
+                    })
                     .children(banner)
                     .children(files)
                     .child(
@@ -2708,9 +2740,8 @@ impl ThreadView {
                                 IconButton::new("emoji", "mood", "Emoji")
                                     .size(IconButtonSize::Medium)
                                     .active(self.picker_open)
-                                    .on_click(cx.listener(|t, _, _, cx| {
-                                        t.picker_open = !t.picker_open;
-                                        cx.notify();
+                                    .on_click(cx.listener(|t, _, window, cx| {
+                                        t.set_picker(!t.picker_open, window, cx);
                                     })),
                             )
                             .child(
