@@ -75,6 +75,34 @@ if timeout 10 "$app" --first-install 2>"$HOME/refused"; then exit 1; fi
 grep -q 'Existing data detected' "$HOME/refused"
 start returning
 compare -metric AE target/profile-fresh.png target/profile-returning.png null:
+width=$(xdotool getwindowgeometry --shell "$id" | sed -n 's/^WIDTH=//p')
+xdotool windowfocus "$id" mousemove --window "$id" "$((width - 42))" 28 click 1
+sleep 0.4
+xdotool key End Return
+entry="$XDG_CONFIG_HOME/autostart/Invid Desktop.desktop"
+for _ in {1..20}; do
+  [[ ! -f "$entry" ]] || break
+  sleep 0.1
+done
+grep -q '^Exec=.* --hidden$' "$entry"
+xdotool key Return
+for _ in {1..20}; do
+  [[ -f "$entry" ]] || break
+  sleep 0.1
+done
+test ! -e "$entry"
+stop_shell
+unset pid
+"$app" --hidden &
+pid=$!
+sleep 1
+kill -0 "$pid"
+timeout 10 "$app" --hidden
+if xdotool search --onlyvisible --pid "$pid" --name '^Invid$'; then exit 1; fi
+timeout 10 "$app"
+timeout 30 xdotool search --sync --onlyvisible --pid "$pid" --name '^Invid$' >/dev/null
+kill -0 "$pid"
+test ! -e "$fresh/native-activate-v1.request"
 stop_shell
 unset pid
 # Emulate another OS account with a legacy profile in the standard location.
@@ -87,8 +115,10 @@ mv "$profile" "$XDG_DATA_HOME/au.invid.desktop"
 profile="$XDG_DATA_HOME/au.invid.desktop"
 start first
 cmp "$profile/handoff-v1.sealed" "$profile/native-profile-v1.sealed"
-if timeout 10 "$app" "$profile" 2>"$HOME/duplicate"; then exit 1; fi
-grep -q 'Another instance' "$HOME/duplicate"
+timeout 10 "$app" "$profile"
+kill -0 "$pid"
+test ! -e "$profile/native-activate-v1.request"
+test "$(xdotool search --onlyvisible --pid "$pid" --name '^Invid$')" = "$id"
 kill -KILL "$pid"
 wait "$pid" 2>/dev/null || [[ $? == 137 ]]
 unset pid
@@ -148,5 +178,5 @@ if [[ -n ${INVID_TEST_LOOPBACK_PIN:-} ]]; then
   xdotool key Escape
   test ! -e "$profile/native-session-v1.sealed"
 fi
-echo "Native import, single-instance exclusion and restart after process termination passed."
+echo "Native import, activation, hidden launch, autostart setting and restart after process termination passed."
 TEST

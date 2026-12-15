@@ -1,6 +1,7 @@
 //! 1.1.0 development shell. Fresh setup must be requested explicitly.
 #![forbid(unsafe_code)]
 mod inbox;
+mod integration;
 mod members;
 mod prompt;
 mod ptt;
@@ -46,6 +47,7 @@ struct ServerList {
     sync: Option<bool>,
     /// The open settings panel, which replaces the main list.
     settings: Option<settings::Settings>,
+    installed: bool,
     profile: std::sync::Arc<NativeProfile>,
     /// The open text channel and what the core shows of it.
     text: Option<text::Panel>,
@@ -199,6 +201,7 @@ impl ServerList {
                 }
                 Some(settings::Action::Choose(p)) => self.choose_profile(p, cx),
                 Some(settings::Action::Audio(a)) => self.set_audio(a, cx),
+                Some(settings::Action::Autostart) => self.toggle_autostart(cx),
                 Some(settings::Action::Record) => self.record(cx),
                 Some(settings::Action::Back) => self.settings = None,
                 None => return,
@@ -1281,18 +1284,34 @@ fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     // Resolve and unlock the profile before opening a window. Never use an
     // import error as a signal to create a replacement account.
-    let result = match args.as_slice() {
-        [] => NativeProfile::open_installed(),
-        [flag] if flag == "--first-install" => NativeProfile::first_install(),
-        [dir] if Path::new(dir).is_absolute() => NativeProfile::open(Path::new(dir)),
+    let hidden = args.len() == 1 && args[0] == integration::HIDDEN;
+    let (result, custom_root) = match args.as_slice() {
+        [] => (NativeProfile::open_installed(), None),
+        [_] if hidden => (NativeProfile::open_installed(), None),
+        [flag] if flag == "--first-install" => (NativeProfile::first_install(), None),
+        [dir] if Path::new(dir).is_absolute() => {
+            let dir = Path::new(dir);
+            (NativeProfile::open(dir), Some(dir))
+        }
         _ => {
-            eprintln!("Usage: invid-shell [--first-install | <absolute profile directory>]");
+            eprintln!(
+                "Usage: invid-shell [--hidden | --first-install | <absolute profile directory>]"
+            );
             return ExitCode::from(2);
         }
     };
     let profile = match result {
         Ok(profile) => profile,
         Err(e) => {
+            if e.kind() == io::ErrorKind::WouldBlock
+                && (hidden
+                    || custom_root
+                        .map(Path::to_path_buf)
+                        .or_else(integration::installed_root)
+                        .is_some_and(|root| integration::activate_running(&root).is_ok()))
+            {
+                return ExitCode::SUCCESS;
+            }
             eprintln!(
                 "{}",
                 if e.kind() == io::ErrorKind::WouldBlock {
@@ -1315,6 +1334,8 @@ fn main() -> ExitCode {
     let discovery = worker.clone();
     let unconfigured = profile.is_unconfigured();
     let profile_for_view = profile.clone();
+    let installed = custom_root.is_none();
+    let root = profile.folder().to_path_buf();
     // Window placement is kept beside the profile.
     let state_dir = Some(profile.folder().to_path_buf()).filter(|dir| dir.is_dir());
     let names = profile.server_names();
@@ -1323,17 +1344,12 @@ fn main() -> ExitCode {
     } else {
         "Select a server to check its status".into()
     };
-    gpui_platform::application().run(move |cx: &mut App| {
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
+    let open = move |cx: &mut App| {
         let window_bounds = invid_shell::window_state::initial_bounds(state_dir.as_deref(), cx);
-        cx.open_window(
+        let window = cx.open_window(
             WindowOptions {
                 window_bounds: Some(window_bounds),
+                app_id: Some(integration::APP_ID.into()),
                 ..Default::default()
             },
             move |window, cx| {
@@ -1402,6 +1418,7 @@ fn main() -> ExitCode {
                         status: initial_status,
                         sync: None,
                         settings: None,
+                        installed,
                         profile: profile_for_view,
                         text: None,
                         text_view: Default::default(),
@@ -1411,9 +1428,18 @@ fn main() -> ExitCode {
                     }
                 })
             },
-        )
-        .detach_and_log_err(cx);
+        );
         cx.activate(true);
+        window
+    };
+    gpui_platform::application().run(move |cx: &mut App| {
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        integration::open_on_launch(cx, root, hidden, open);
     });
     worker.shutdown();
     drop(profile);

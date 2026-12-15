@@ -1,7 +1,7 @@
 //! The settings panel: the audio profile and audio controls. The pure parts
 //! (row movement, key mapping, edits, label text) are separate so they can
 //! be tested without a window.
-use super::ServerList;
+use super::{ServerList, integration};
 use gpui::{Context, div, prelude::*, rgb};
 use invid_core::audio_profile::{
     Activation, AudioDevice, AudioPrefs, Profile, RELEASE_MAX, RELEASE_MIN, cycle_device,
@@ -24,6 +24,7 @@ pub enum Row {
     Sensitivity,
     QuietAll,
     Quiet(u64),
+    Autostart,
 }
 
 const CONTROLS: [Row; 12] = [
@@ -59,6 +60,7 @@ pub enum Action {
     /// New audio choices to save and apply.
     Audio(AudioPrefs),
     Record,
+    Autostart,
     Back,
 }
 
@@ -78,6 +80,8 @@ pub struct Settings {
     subscribed: bool,
     level: u8,
     refresh: Option<gpui::Task<()>>,
+    autostart: Option<bool>,
+    autostart_error: Option<&'static str>,
 }
 
 impl Settings {
@@ -97,18 +101,26 @@ impl Settings {
             subscribed: false,
             level: 0,
             refresh: None,
+            autostart: None,
+            autostart_error: None,
         }
     }
 
     fn rows(&self) -> Vec<Row> {
         let mut all = rows();
         all.extend(self.sharers.iter().copied().map(Row::Quiet));
+        if self.autostart.is_some() || self.autostart_error.is_some() {
+            all.push(Row::Autostart);
+        }
         all
     }
     /// Map a key to an action. Held Enter does not re-choose; Left and Right
     /// adjust a control and may repeat.
     pub fn key(&self, key: &str, held: bool) -> Option<Action> {
-        let last = row_count() + self.sharers.len() - 1;
+        let last = row_count()
+            + self.sharers.len()
+            + usize::from(self.autostart.is_some() || self.autostart_error.is_some())
+            - 1;
         match key {
             "up" => Some(Action::Move(self.row.saturating_sub(1))),
             "down" => Some(Action::Move((self.row + 1).min(last))),
@@ -136,6 +148,7 @@ impl Settings {
             | Row::Echo
             | Row::Gain => self.adjust(index, 1),
             Row::Shortcut => Some(Action::Record),
+            Row::Autostart => Some(Action::Autostart),
             Row::Sensitivity | Row::Volume | Row::Release => None,
         }
     }
@@ -145,6 +158,9 @@ impl Settings {
         let mut a = self.audio.clone();
         match self.rows().get(index)? {
             Row::Shortcut | Row::Profile(_) => return None,
+            Row::Autostart => {
+                return Some(Action::Autostart).filter(|_| self.autostart != Some(delta > 0));
+            }
             Row::Input => a.input_id = cycle_device(&a.input_id, &self.devices, true, delta),
             Row::Output => a.output_id = cycle_device(&a.output_id, &self.devices, false, delta),
             Row::Volume => {
@@ -209,6 +225,7 @@ fn on_off(on: bool) -> &'static str {
 pub fn control_label(row: Row, a: &AudioPrefs, devices: &[AudioDevice]) -> String {
     match row {
         Row::Profile(_) => String::new(),
+        Row::Autostart => String::new(),
         Row::Input => format!("Microphone: {}", device_name(&a.input_id, devices, true)),
         Row::Output => format!("Speakers: {}", device_name(&a.output_id, devices, false)),
         Row::Volume => format!("Output volume: {}%", (a.output_volume * 100.0).round()),
@@ -291,6 +308,12 @@ impl ServerList {
             self.profile.audio_prefs()
         };
         let mut panel = Settings::new(self.profile.voice_profile(), audio, devices);
+        if self.installed && integration::autostart_available() {
+            match integration::autostart_enabled() {
+                Ok(enabled) => panel.autostart = Some(enabled),
+                Err(_) => panel.autostart_error = Some("Cannot read startup settings"),
+            }
+        }
         let timer = cx.background_executor().clone();
         panel.refresh = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -301,6 +324,24 @@ impl ServerList {
             }
         }));
         panel
+    }
+
+    pub(super) fn toggle_autostart(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = &mut self.settings else { return };
+        let changed = s.autostart.map(|on| integration::set_autostart(!on));
+        match integration::autostart_enabled() {
+            Ok(enabled) => {
+                s.autostart = Some(enabled);
+                s.autostart_error = changed
+                    .is_some_and(|result| result.is_err())
+                    .then_some("Cannot change startup settings");
+            }
+            Err(_) => {
+                s.autostart = None;
+                s.autostart_error = Some("Cannot read startup settings");
+            }
+        }
+        cx.notify();
     }
 
     fn refresh_meter(&mut self, cx: &mut Context<Self>) {
@@ -409,6 +450,23 @@ pub(super) fn view(
                     }))
                     .child(row_label(profile, profile == settings.current)),
             ),
+            Row::Autostart => {
+                let label = match (settings.autostart, settings.autostart_error) {
+                    (Some(on), None) => format!("Open Invid at sign-in: {}", on_off(on)),
+                    (_, Some(error)) => format!("Open Invid at sign-in · {error} · retry"),
+                    (None, None) => unreachable!(),
+                };
+                items.push(
+                    line(index)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if let Some(s) = &mut view.settings {
+                                s.row = index;
+                            }
+                            view.toggle_autostart(cx);
+                        }))
+                        .child(label),
+                );
+            }
             _ => {
                 let next = settings.activate(index);
                 let mut label = control_label(row, &settings.audio, &settings.devices);

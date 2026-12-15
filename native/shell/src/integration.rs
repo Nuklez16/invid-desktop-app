@@ -1,0 +1,186 @@
+//! The profile lock owns the running instance. A second launch can ask it to
+//! show its window by creating an empty file beside the lock.
+use gpui::{App, Render, Task, WindowHandle};
+use std::{
+    fs::{self, File, Metadata},
+    io::{self, ErrorKind},
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
+};
+
+#[cfg_attr(target_os = "linux", path = "integration/linux.rs")]
+#[cfg_attr(windows, path = "integration/windows.rs")]
+#[cfg(any(target_os = "linux", windows))]
+mod startup;
+
+pub const HIDDEN: &str = "--hidden";
+pub const APP_ID: &str = "au.invid.desktop";
+#[cfg(any(target_os = "linux", windows))]
+const PRODUCT_NAME: &str = "Invid Desktop";
+const POLL: Duration = Duration::from_millis(250);
+
+pub fn installed_root() -> Option<PathBuf> {
+    dirs::data_dir()
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(APP_ID))
+}
+
+pub fn autostart_available() -> bool {
+    cfg!(any(target_os = "linux", windows))
+}
+
+pub fn autostart_enabled() -> io::Result<bool> {
+    #[cfg(any(target_os = "linux", windows))]
+    return startup::enabled();
+    #[cfg(not(any(target_os = "linux", windows)))]
+    Err(ErrorKind::Unsupported.into())
+}
+
+pub fn set_autostart(enabled: bool) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", windows))]
+    return startup::set(enabled);
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = enabled;
+        Err(ErrorKind::Unsupported.into())
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn startup_exe() -> io::Result<PathBuf> {
+    // An AppImage mounts its inner executable at a temporary location.
+    #[cfg(target_os = "linux")]
+    if let Some(path) = std::env::var_os("APPIMAGE").map(PathBuf::from)
+        && path.is_absolute()
+        && path.is_file()
+    {
+        return Ok(path);
+    }
+    std::env::current_exe()
+}
+
+fn activation_path(root: &Path) -> PathBuf {
+    root.join("native-activate-v1.request")
+}
+
+fn is_request(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return false;
+        }
+    }
+    meta.is_file() && meta.len() == 0
+}
+
+/// Call only after the core has verified the profile directory and returned
+/// WouldBlock. Require acknowledgment so a lock holder without a UI does
+/// not make the second launch report success.
+pub fn activate_running(root: &Path) -> io::Result<()> {
+    let path = activation_path(root);
+    match File::create_new(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            match path.symlink_metadata() {
+                Ok(meta) if is_request(&meta) => {}
+                Ok(_) => return Err(ErrorKind::InvalidData.into()),
+                // Another launch made the same request and the owner took it.
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match path.symlink_metadata() {
+            Ok(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            Ok(_) => return Err(ErrorKind::TimedOut.into()),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn take_activation(root: &Path) -> bool {
+    let path = activation_path(root);
+    path.symlink_metadata().is_ok_and(|meta| is_request(&meta)) && fs::remove_file(path).is_ok()
+}
+
+pub fn open_on_launch<V: Render>(
+    cx: &mut App,
+    root: PathBuf,
+    hidden: bool,
+    open: impl FnOnce(&mut App) -> Task<gpui::Result<WindowHandle<V>>> + 'static,
+) {
+    let executor = cx.background_executor().clone();
+    let mut open = Some(open);
+    let initial = (!hidden).then(|| open.take().unwrap()(cx));
+    cx.spawn(async move |cx| {
+        let mut window = None;
+        let mut opening = initial;
+        loop {
+            if let Some(task) = opening.take() {
+                match task.await {
+                    Ok(handle) => window = Some(handle),
+                    Err(err) => {
+                        eprintln!("Cannot open the Invid window: {err}");
+                        cx.update(|app| app.quit());
+                        return;
+                    }
+                }
+            }
+            let requested = {
+                let root = root.clone();
+                executor.spawn(async move { take_activation(&root) }).await
+            };
+            if requested {
+                if let Some(handle) = window {
+                    if cx
+                        .update(|app| handle.update(app, |_, w, _| w.activate_window()))
+                        .is_err()
+                    {
+                        return;
+                    }
+                } else if let Some(open) = open.take() {
+                    opening = Some(cx.update(open));
+                    continue;
+                }
+            }
+            executor.timer(POLL).await;
+        }
+    })
+    .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn activation_is_acknowledged_and_consumed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        thread::scope(|scope| {
+            let request = scope.spawn(|| activate_running(dir.path()));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !take_activation(dir.path()) {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(request.join().unwrap().is_ok());
+        });
+        assert!(!take_activation(dir.path()));
+    }
+
+    #[test]
+    fn activation_preserves_unrelated_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = activation_path(dir.path());
+        fs::write(&path, b"keep").unwrap();
+        assert!(activate_running(dir.path()).is_err());
+        assert!(!take_activation(dir.path()));
+        assert_eq!(fs::read(path).unwrap(), b"keep");
+    }
+}
