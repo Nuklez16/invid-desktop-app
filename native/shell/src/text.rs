@@ -1054,6 +1054,7 @@ mod tests {
             .map(|id| Message {
                 id,
                 author_id: 4,
+                author_avatar: None,
                 author: "sam".into(),
                 created_at: 1,
                 edited: false,
@@ -1063,6 +1064,8 @@ mod tests {
                 filenames: vec![],
                 pinned: false,
                 reactions: vec![],
+                reactors: vec![],
+                attachments: vec![],
                 content: if id == 2 {
                     Content::Deleted
                 } else {
@@ -1085,6 +1088,7 @@ mod tests {
             id: 1,
             author: "sam".into(),
             author_id: 2,
+            author_avatar: None,
             created_at: 0,
             edited: false,
             mine: false,
@@ -1093,6 +1097,8 @@ mod tests {
             filenames: vec![],
             pinned: false,
             reactions: vec![],
+            reactors: vec![],
+            attachments: vec![],
             content: Content::Text {
                 body: "hi\nthere".into(),
                 verified: true,

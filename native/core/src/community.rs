@@ -177,11 +177,70 @@ pub struct Quality {
     pub loss: Option<f32>,
 }
 
+/// How far this computer trusts someone's devices.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeyTrust {
+    /// Their security code was compared and still matches.
+    Verified,
+    /// Their devices changed since they were pinned or confirmed; their
+    /// devices are not trusted until the new code is compared.
+    Changed,
+    #[default]
+    Unverified,
+}
+
+/// One of this person's own devices on the server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnDevice {
+    pub device_id: String,
+    /// When it was made, in ms since the epoch.
+    pub created_at: u64,
+    /// The device of this computer.
+    pub current: bool,
+}
+
+/// Security details for the open server (`Request::SecurityCode`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Security {
+    /// This person's own code, over all their devices.
+    pub own_code: Option<String>,
+    pub own_devices: Vec<OwnDevice>,
+    /// The last code asked for: whose, the code (None when they have no
+    /// listed devices), and how far they are trusted.
+    pub code: Option<(u64, Option<String>, KeyTrust)>,
+}
+
 /// A server's own emoji, typed as `:name:`; its picture is `/api/emojis/{id}`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Emoji {
     pub id: String,
     pub name: String,
+}
+
+/// A category picture's path on the server: `/api/category-icons/<id>`
+/// with an optional `?v=<n>`, nothing else, so a hostile server cannot
+/// point the session elsewhere (as 1.0.0's `categoryImageUrl`).
+pub(crate) fn category_image(value: &Value) -> Option<String> {
+    let path = value.as_str()?;
+    let rest = path.strip_prefix("/api/category-icons/")?;
+    let (id, version) = rest.split_once("?v=").unwrap_or((rest, "0"));
+    let id_ok = (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    let version_ok =
+        (1..=15).contains(&version.len()) && version.bytes().all(|b| b.is_ascii_digit());
+    (id_ok && version_ok).then(|| path.to_owned())
+}
+
+fn category_images(value: &Value) -> HashMap<String, String> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| Some((plain_id(&c["id"], 128)?, category_image(&c["image"])?)))
+        .take(MAX_KNOWN)
+        .collect()
 }
 
 fn emojis(value: &Value) -> Vec<Emoji> {
@@ -336,6 +395,12 @@ pub enum Request {
     AwayMessage(String),
     /// Show the engine's developer figures in `developer`.
     DeveloperStats(bool),
+    /// Someone's security code and trust, into `security.code`; also
+    /// refreshes this person's own code and devices.
+    SecurityCode(u64),
+    /// This person compared someone's code and it matched: trust their
+    /// devices as they are now. Refused if they changed meanwhile.
+    ConfirmCode(u64, String),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -374,6 +439,7 @@ pub enum Kind {
     Leave,
     RemoveDevice,
     Info,
+    ConfirmCode,
 }
 
 /// The answer to one request, in words for the person.
@@ -406,6 +472,11 @@ pub struct Community {
     /// People whose devices changed since their code was last confirmed.
     pub keys_changed: Vec<u64>,
     pub emojis: Vec<Emoji>,
+    /// Own code and devices, and the last code asked for.
+    pub security: Security,
+    /// Categories with a picture of their own: category id to its
+    /// `/api/category-icons/...` path (fetch with `voice::Command::picture`).
+    pub category_images: HashMap<String, String>,
     /// Who is typing where: (channel, user, until).
     pub typing: Vec<(String, u64, Instant)>,
     /// The away message last set here.
@@ -448,6 +519,16 @@ impl Community {
             .or_else(|| self.server.name_colour.clone())
     }
 
+    /// The colour of a message author's name: from the roles of the member
+    /// online (`members`), else as the full member list knows them.
+    pub fn author_colour(&self, user: u64, members: &[crate::session::Member]) -> Option<String> {
+        if let Some(m) = members.iter().find(|m| m.id == user) {
+            return self.name_colour(&m.roles, m.admin);
+        }
+        let known = self.known.as_ref()?.iter().find(|m| m.user_id == user)?;
+        self.name_colour(&known.role_ids, false)
+    }
+
     /// The highest hoisted role someone holds, for grouping the member list.
     pub fn hoisted(&self, role_ids: &[String], admin: bool) -> Option<&Role> {
         self.roles
@@ -455,6 +536,69 @@ impl Community {
             .rev()
             .filter(|r| r.hoist && r.id != "everyone")
             .find(|r| role_ids.contains(&r.id) || (admin && r.id == "admin"))
+    }
+}
+
+/// The longest notification body, in characters (1.0.0's NOTIFY_BODY_MAX).
+pub const NOTIFY_BODY_MAX: usize = 140;
+
+impl crate::session::View {
+    /// A message notification as 1.0.0 showed it: "Server · #channel" and
+    /// "author: text" on one line, mentions as names, cut to 140 characters.
+    pub fn notification(&self, alert: &crate::text::Alert) -> (String, String) {
+        let channel = self
+            .channels
+            .iter()
+            .find_map(|row| match row {
+                crate::sidebar::Row::Voice { id, name, .. }
+                | crate::sidebar::Row::Text { id, name, .. }
+                    if *id == alert.channel =>
+                {
+                    Some(name.clone())
+                }
+                _ => None,
+            })
+            .or_else(|| {
+                self.text
+                    .thread
+                    .as_ref()
+                    .filter(|t| t.id == alert.channel)
+                    .map(|t| t.name.clone())
+            })
+            .unwrap_or_else(|| "thread".into());
+        let title = format!("{} · #{channel}", self.community.server.name);
+        let mut users: HashMap<u64, String> = self
+            .community
+            .known
+            .iter()
+            .flatten()
+            .map(|m| (m.user_id, m.name.clone()))
+            .collect();
+        users.extend(self.members.iter().map(|m| (m.id, m.username.clone())));
+        let roles: HashMap<String, String> = self
+            .community
+            .roles
+            .iter()
+            .map(|r| (r.id.clone(), r.name.clone()))
+            .collect();
+        let text = crate::text::search::names(&alert.text, &users, &roles);
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let line = format!(
+            "{}: {}",
+            alert.author,
+            if text.is_empty() {
+                "Sent an attachment"
+            } else {
+                &text
+            }
+        );
+        let body = if line.chars().count() > NOTIFY_BODY_MAX {
+            let cut: String = line.chars().take(NOTIFY_BODY_MAX - 1).collect();
+            format!("{}…", cut.trim_end())
+        } else {
+            line
+        };
+        (title, body)
     }
 }
 
@@ -530,6 +674,7 @@ fn done(kind: Kind) -> &'static str {
         Kind::RedeemKey => "Key redeemed: you are an Admin.",
         Kind::Leave => "You left the server.",
         Kind::RemoveDevice => "Device removed.",
+        Kind::ConfirmCode => "Security code confirmed.",
     }
 }
 
@@ -570,6 +715,11 @@ fn keys(list: &[String]) -> Result<Vec<String>, &'static str> {
 }
 
 impl Tracker {
+    /// The outcome of a request answered here, not by the server.
+    pub(crate) fn local(&mut self, view: &mut Community, kind: Kind, ok: bool, message: &str) {
+        self.finish(view, kind, ok, message.into(), None);
+    }
+
     fn finish(
         &mut self,
         view: &mut Community,
@@ -690,6 +840,8 @@ impl Tracker {
                 }
                 return None;
             }
+            // Answered by the session from its pins.
+            Request::SecurityCode(_) | Request::ConfirmCode(..) => return None,
         };
         match built {
             Ok(done) => Some(done),
@@ -799,8 +951,13 @@ impl Tracker {
             "roles" => view.roles = roles(&event["roles"]),
             "bans" => view.bans = Some(bans(&event["bans"])),
             "emojis" => view.emojis = emojis(&event["emojis"]),
+            // The sidebar reads the rest of this event too.
+            "categories" => {
+                view.category_images = category_images(&event["categories"]);
+                return false;
+            }
             "quality" => {
-                view.quality = event["members"]
+                let next: HashMap<u64, Quality> = event["members"]
                     .as_array()
                     .into_iter()
                     .flatten()
@@ -817,7 +974,12 @@ impl Tracker {
                         ))
                     })
                     .take(MAX_KNOWN)
-                    .collect()
+                    .collect();
+                // Only a change is shown.
+                if next == view.quality {
+                    return false;
+                }
+                view.quality = next;
             }
             "voice" => {
                 view.service = match event["voice"].as_str() {
@@ -895,6 +1057,7 @@ impl Tracker {
         view.server.features = strings(&hello["features"], 64, 64);
         view.roles = roles(&hello["roles"]);
         view.emojis = emojis(&hello["emojis"]);
+        view.category_images = category_images(&hello["categories"]);
     }
 
     /// People who left since the last presence were last seen now; their
@@ -918,6 +1081,87 @@ impl Tracker {
                 entry.timeout_until = gone.timeout_until;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+
+    #[test]
+    fn notifications_read_as_1_0_0_wrote_them() {
+        let mut view = crate::session::View {
+            channels: vec![crate::sidebar::Row::Text {
+                id: "c1".into(),
+                name: "general".into(),
+                details: Default::default(),
+                can_send: true,
+            }]
+            .into(),
+            members: vec![crate::session::Member {
+                id: 5,
+                username: "Sam".into(),
+                ..Default::default()
+            }]
+            .into(),
+            voice: Default::default(),
+            text: Default::default(),
+            board: Default::default(),
+            community: Default::default(),
+        };
+        view.community.server.name = "Home".into();
+        let alert = crate::text::Alert {
+            seq: 1,
+            channel: "c1".into(),
+            message_id: 9,
+            author_id: 6,
+            author: "Ana".into(),
+            text: "hi   <@5> there".into(),
+            attachments: 0,
+            mentioned: true,
+        };
+        assert_eq!(
+            view.notification(&alert),
+            ("Home · #general".into(), "Ana: hi @Sam there".into())
+        );
+        let long = crate::text::Alert {
+            channel: "gone".into(),
+            text: "x".repeat(500),
+            ..alert.clone()
+        };
+        let (title, body) = view.notification(&long);
+        assert_eq!(title, "Home · #thread");
+        assert_eq!(body.chars().count(), NOTIFY_BODY_MAX);
+        assert!(body.ends_with('…'));
+        let empty = crate::text::Alert {
+            text: String::new(),
+            attachments: 1,
+            ..alert.clone()
+        };
+        assert_eq!(view.notification(&empty).1, "Ana: Sent an attachment");
+        assert!(!format!("{alert:?}").contains("there"));
+    }
+
+    #[test]
+    fn category_pictures_stay_on_their_path() {
+        for good in ["/api/category-icons/abc", "/api/category-icons/a_b-1?v=3"] {
+            assert_eq!(category_image(&json!(good)).as_deref(), Some(good));
+        }
+        for bad in [
+            json!("https://evil.example/api/category-icons/a"),
+            json!("/api/category-icons/../attachments/x"),
+            json!("/api/category-icons/a?v=1&token=x"),
+            json!("/api/category-icons/a?v="),
+            json!("/api/category-icons/"),
+            json!("/api/emojis/a"),
+            json!(7),
+        ] {
+            assert_eq!(category_image(&bad), None, "{bad}");
+        }
+        let images = category_images(&json!([{"id":"c1","image":"/api/category-icons/c1?v=2"},
+            {"id":"c2","image":null},{"id":"c3","image":"//evil"},{"image":"/api/category-icons/x"}]));
+        assert_eq!(images.len(), 1);
+        assert_eq!(images["c1"], "/api/category-icons/c1?v=2");
     }
 }
 

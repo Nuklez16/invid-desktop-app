@@ -62,6 +62,27 @@ pub enum Command {
     WriteText(String, String, crate::text::Write),
     Attach(String, String, crate::text::Write, Vec<std::path::PathBuf>),
     SaveAttachment(String, u64, usize, std::path::PathBuf),
+    /// Search the text of every channel this person can view (1.0.0's
+    /// search box, with from:, in:, has:, mentions:, before:, after: and
+    /// pinned:). Progress and results arrive in `TextView::search`.
+    Search(String),
+    StopSearch,
+    ClearSearch,
+    /// This server's notification settings changed: save them and follow
+    /// them for unread highlights and notifications from now on.
+    Notify(crate::voice_settings::ServerNotify),
+    /// See `Command::picture`.
+    Picture(
+        crate::text::ServerPicture,
+        tokio::sync::oneshot::Sender<Result<std::sync::Arc<crate::avatars::Avatar>, String>>,
+    ),
+    /// See `Command::media`.
+    Media(
+        String,
+        u64,
+        usize,
+        tokio::sync::oneshot::Sender<Result<crate::text::Media, String>>,
+    ),
     ActText(String, u64, crate::text::Action),
     OlderText(String),
     TextPins(String, bool),
@@ -90,6 +111,12 @@ pub enum Command {
         user: Option<u64>,
         area: Option<Area>,
     },
+    /// Show one more person's share at once in its own area (Some), move
+    /// it, or stop showing it (None). Up to `share::MAX_TILES`.
+    Tile {
+        user: u64,
+        area: Option<Area>,
+    },
     /// Roles, members, bans, keys, leaving, typing, away message, developer
     /// figures: see `community::Request`. Answers arrive in `View::community`.
     Community(crate::community::Request),
@@ -112,6 +139,31 @@ impl Command {
             },
             result,
         )
+    }
+
+    /// Fetch and decrypt an attachment of a message in the open text
+    /// channel, in memory, for showing a picture or playing a sound or video.
+    pub fn media(
+        channel: String,
+        id: u64,
+        index: usize,
+    ) -> (
+        Self,
+        tokio::sync::oneshot::Receiver<Result<crate::text::Media, String>>,
+    ) {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        (Self::Media(channel, id, index, reply), result)
+    }
+
+    /// Fetch a custom emoji or category picture over the session.
+    pub fn picture(
+        picture: crate::text::ServerPicture,
+    ) -> (
+        Self,
+        tokio::sync::oneshot::Receiver<Result<std::sync::Arc<crate::avatars::Avatar>, String>>,
+    ) {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        (Self::Picture(picture, reply), result)
     }
 
     pub fn transfer_file(
@@ -190,6 +242,8 @@ struct Session<'a> {
     grant: Option<bool>,
     /// Where shares are shown, as the window last said.
     area: Option<Area>,
+    /// Where each further share is shown (`Command::Tile`).
+    tiles: std::collections::HashMap<u64, Area>,
     community: crate::community::Tracker,
     /// The last media counters from the engine, for `stats.report`.
     counters: Option<(std::time::Instant, Value)>,
@@ -338,7 +392,10 @@ impl Session<'_> {
     fn surface(&self, user: u64, shown: bool) -> Result<(), Error> {
         #[cfg(any(windows, target_os = "linux"))]
         {
-            let area = self.area.unwrap_or(Area {
+            let tile = (self.view.voice.share.watching != Some(user))
+                .then(|| self.tiles.get(&user).copied())
+                .flatten();
+            let area = tile.or(self.area).unwrap_or(Area {
                 width: 1280,
                 height: 720,
                 ..Default::default()
@@ -371,14 +428,20 @@ impl Session<'_> {
 
     /// Shows the share being watched, once the codec is ready.
     fn show(&mut self) -> Result<(), Error> {
-        let Some(user) = self.view.voice.share.watching else {
-            return Ok(());
-        };
-        if self.view.voice.channel.is_none() {
+        let share = &self.view.voice.share;
+        let shown: Vec<u64> = share
+            .watching
+            .into_iter()
+            .chain(share.tiles.iter().copied())
+            .collect();
+        if shown.is_empty() || self.view.voice.channel.is_none() {
             return Ok(());
         }
         if self.sharing.codec() {
-            self.surface(user, true)
+            for user in shown {
+                self.surface(user, true)?;
+            }
+            Ok(())
         } else {
             self.view.voice.share.notice = Some("Getting the video codec…".into());
             Ok(())
@@ -603,6 +666,77 @@ impl Session<'_> {
                 }
                 return Ok(());
             }
+            Command::Notify(settings) => {
+                let id = self.view.community.server.id.clone();
+                if let Some(profile) = self.profile
+                    && profile.save_server_notify(&id, &settings).is_err()
+                {
+                    self.view.voice.notice =
+                        Some("The notification settings could not be saved.".into());
+                    return self.publish();
+                }
+                if let Some(text) = self.text.as_mut() {
+                    text.notify(settings);
+                }
+            }
+            Command::Search(input) => {
+                let channels = self
+                    .view
+                    .channels
+                    .iter()
+                    .filter_map(|row| match row {
+                        Row::Voice { id, name, .. } | Row::Text { id, name, .. } => {
+                            Some((id.clone(), name.clone()))
+                        }
+                        Row::Category { .. } => None,
+                    })
+                    .collect();
+                let community = &self.view.community;
+                let mut users: std::collections::HashMap<u64, String> = community
+                    .known
+                    .iter()
+                    .flatten()
+                    .map(|m| (m.user_id, m.name.clone()))
+                    .collect();
+                users.extend(self.view.members.iter().map(|m| (m.id, m.username.clone())));
+                let roles = community
+                    .roles
+                    .iter()
+                    .map(|r| (r.id.clone(), r.name.clone()))
+                    .collect();
+                if let Some(text) = self.text.as_mut() {
+                    text.request(crate::text::Request::Search(
+                        input,
+                        crate::text::search::Scope {
+                            channels,
+                            users,
+                            roles,
+                        },
+                    ));
+                }
+            }
+            Command::StopSearch => {
+                if let Some(text) = self.text.as_mut() {
+                    text.request(crate::text::Request::StopSearch);
+                }
+            }
+            Command::ClearSearch => {
+                if let Some(text) = self.text.as_mut() {
+                    text.request(crate::text::Request::ClearSearch);
+                }
+            }
+            Command::Picture(picture, answer) => match self.text.as_mut() {
+                Some(text) => text.request(crate::text::Request::Picture(picture, answer)),
+                None => {
+                    let _ = answer.send(Err("The connection was lost.".into()));
+                }
+            },
+            Command::Media(channel, id, index, answer) => match self.text.as_mut() {
+                Some(text) => text.request(crate::text::Request::Media(channel, id, index, answer)),
+                None => {
+                    let _ = answer.send(Err("The connection was lost.".into()));
+                }
+            },
             Command::SaveAttachment(channel, id, index, path) => {
                 if let Some(text) = self.text.as_mut() {
                     text.request(crate::text::Request::Save(channel, id, index, path));
@@ -664,9 +798,23 @@ impl Session<'_> {
                 return Ok(());
             }
             Command::Moderate { user, action } => return self.moderate(user, action),
+            Command::Community(crate::community::Request::SecurityCode(user)) => {
+                self.security(Some(user));
+            }
+            Command::Community(crate::community::Request::ConfirmCode(user, code)) => {
+                self.confirm_code(user, &code)?;
+            }
             Command::Community(request) => {
                 let developer = matches!(request, crate::community::Request::DeveloperStats(_));
                 let away = matches!(request, crate::community::Request::AwayMessage(_));
+                if let (crate::community::Request::AwayMessage(text), Some(profile)) =
+                    (&request, self.profile)
+                {
+                    let mut saved = profile.voice_settings();
+                    saved.away_message =
+                        crate::inbox::display_text(text.trim(), crate::community::AWAY_MAX);
+                    let _ = profile.save_voice_settings(&saved);
+                }
                 if let Some((record, pending)) =
                     self.community.prepare(&mut self.view.community, request)
                 {
@@ -714,10 +862,36 @@ impl Session<'_> {
                 if area.is_some() {
                     self.area = area;
                 }
-                if let Some(old) = previous {
+                if let Some(old) = previous.filter(|old| !share.tiles.contains(old)) {
                     self.surface(old, false)?;
                 }
                 self.show()?;
+            }
+            Command::Tile { user, area } => {
+                let share = &mut self.view.voice.share;
+                match area {
+                    Some(area) => {
+                        if !share.tiles.contains(&user) {
+                            if share.tiles.len() >= crate::share::MAX_TILES {
+                                share.notice = Some(format!(
+                                    "Up to {} screen shares can be shown at once.",
+                                    crate::share::MAX_TILES
+                                ));
+                                return self.publish();
+                            }
+                            share.tiles.push(user);
+                        }
+                        self.tiles.insert(user, area);
+                        self.show()?;
+                    }
+                    None => {
+                        share.tiles.retain(|id| *id != user);
+                        self.tiles.remove(&user);
+                        if share.watching != Some(user) {
+                            self.surface(user, false)?;
+                        }
+                    }
+                }
             }
             Command::Audio(audio) => {
                 let audio = audio.sanitised();
@@ -826,6 +1000,56 @@ impl Session<'_> {
             open_poke(sealed, &keys, me, sender).ok()
         };
         self.moderation.poked(&mut self.view, event, open);
+    }
+
+    /// Own code and devices, and `user`'s code and trust when asked.
+    fn security(&mut self, user: Option<u64>) {
+        let Some(pins) = self.pins.as_deref() else {
+            return;
+        };
+        let security = &mut self.view.community.security;
+        security.own_code = pins.code(self.me);
+        security.own_devices = pins.own_devices();
+        if let Some(user) = user.or(security.code.as_ref().map(|c| c.0)) {
+            security.code = Some((user, pins.code(user), pins.standing(user)));
+        }
+    }
+
+    fn confirm_code(&mut self, user: u64, code: &str) -> Result<(), Error> {
+        use crate::community::Kind;
+        let Some(pins) = self.pins.as_deref_mut() else {
+            return Ok(());
+        };
+        let stale = "The devices changed. Compare the new security code.";
+        let change = match pins.confirm(user, code) {
+            Ok(change) => change,
+            Err(_) => {
+                self.community
+                    .local(&mut self.view.community, Kind::ConfirmCode, false, stale);
+                self.security(Some(user));
+                return self.publish();
+            }
+        };
+        let trust = pins.trust();
+        if let Some(profile) = self.profile
+            && profile.save_pins(change.writes).is_err()
+        {
+            // Not saved: the confirmation would be lost on restart.
+            return Err(Error::Credential);
+        }
+        if let Some(text) = self.text.as_mut() {
+            text.trust(trust);
+        }
+        self.view.community.keys_changed.retain(|id| *id != user);
+        self.community.local(
+            &mut self.view.community,
+            Kind::ConfirmCode,
+            true,
+            "Security code confirmed.",
+        );
+        self.security(Some(user));
+        self.publish()?;
+        self.approve()
     }
 
     /// After `member.leave`: delete this computer's device and text keys
@@ -984,6 +1208,7 @@ impl Session<'_> {
         };
         let change = pins.set(list)?;
         let trust = pins.trust();
+        self.security(None);
         if let Some(profile) = self.profile {
             // An unsaved pin would be trusted again as new after a restart.
             profile
@@ -1285,7 +1510,7 @@ impl Session<'_> {
                     share.sharers.push(user);
                     // The engine opens a viewer only when asked, and a new
                     // group starts without one.
-                    if share.watching == Some(user) {
+                    if share.watching == Some(user) || share.tiles.contains(&user) {
                         self.show()?;
                     }
                 }
@@ -1440,6 +1665,7 @@ impl Connected {
             generation: None,
             grant: None,
             area: None,
+            tiles: Default::default(),
             community: Default::default(),
             counters: None,
         };
@@ -1472,6 +1698,9 @@ impl Connected {
         session
             .community
             .hello(&mut session.view.community, session.hello);
+        if let Some(profile) = session.profile {
+            session.view.community.away_message = profile.voice_settings().away_message;
+        }
         session.view.channels = snapshot(session.hello, &[])?.into();
         if let Some(list) = session.hello.get("members") {
             session.view.members = members(list)?;

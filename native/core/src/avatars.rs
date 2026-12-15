@@ -13,7 +13,7 @@ use std::{
 };
 
 /// The largest picture file accepted.
-const MAX_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_BYTES: usize = 2 * 1024 * 1024;
 /// The largest source width or height decoded.
 const MAX_SIDE: u32 = 4096;
 /// Pictures are reduced to fit this many pixels a side.
@@ -87,8 +87,21 @@ pub fn avatar_path(url: &str) -> Option<String> {
 /// Decode a picture's bytes into a bounded RGBA image. Only PNG, JPEG, WebP
 /// and GIF (first frame) are read, with the decoder's size limits set.
 pub fn decode(data: &[u8]) -> Result<Avatar, Error> {
+    bounded(data, MAX_BYTES, MAX_SIDE, SIZE)
+}
+
+/// The largest side of a decoded attachment picture.
+pub const PICTURE: u32 = 2048;
+
+/// Decode an image attachment as `decode` does, for larger pictures: up to
+/// 8192 pixels a side in, scaled to at most `PICTURE` a side.
+pub fn picture(data: &[u8]) -> Result<Avatar, Error> {
+    bounded(data, 64 * 1024 * 1024, 8192, PICTURE)
+}
+
+fn bounded(data: &[u8], max_bytes: usize, max_side: u32, out: u32) -> Result<Avatar, Error> {
     use image::{ImageFormat, ImageReader, Limits};
-    if data.len() > MAX_BYTES {
+    if data.len() > max_bytes {
         return Err(Error::Invalid);
     }
     let format = if data.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -104,16 +117,16 @@ pub fn decode(data: &[u8]) -> Result<Avatar, Error> {
     };
     let mut reader = ImageReader::with_format(std::io::Cursor::new(data), format);
     let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_SIDE);
-    limits.max_image_height = Some(MAX_SIDE);
-    limits.max_alloc = Some(128 * 1024 * 1024);
+    limits.max_image_width = Some(max_side);
+    limits.max_image_height = Some(max_side);
+    limits.max_alloc = Some(320 * 1024 * 1024);
     reader.limits(limits);
     let image = reader.decode().map_err(|_| Error::Invalid)?;
     if image.width() == 0 || image.height() == 0 {
         return Err(Error::Invalid);
     }
-    let image = if image.width() > SIZE || image.height() > SIZE {
-        image.thumbnail(SIZE, SIZE)
+    let image = if image.width() > out || image.height() > out {
+        image.thumbnail(out, out)
     } else {
         image
     };

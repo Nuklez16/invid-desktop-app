@@ -13,7 +13,7 @@ use std::{
     path::Path,
 };
 
-const FILE: &str = "native-settings-v1.sealed";
+pub(crate) const FILE: &str = "native-settings-v1.sealed";
 const DOMAIN: &[u8] = b"au.invid.desktop:native-settings:v1";
 /// The largest settings file read.
 const MAX_BYTES: usize = 1024 * 1024;

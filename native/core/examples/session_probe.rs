@@ -135,27 +135,36 @@ async fn run(mut fixture: Fixture) -> Result<(), Error> {
             );
             if fixture.observe && index == last {
                 println!("Watching");
+                // Other changes (connection quality) may come between.
                 for count in [2, 1] {
-                    let Some(Update::Ready(view)) =
-                        tokio::time::timeout(Duration::from_secs(10), feed.next())
-                            .await
-                            .map_err(|_| Error::Timeout)?
-                    else {
-                        return Err(Error::Invalid);
-                    };
-                    assert_eq!(view.members.len(), 1);
-                    assert_eq!(view.members[0].id, 7);
-                    assert_eq!(view.members[0].devices, count);
+                    loop {
+                        let Some(Update::Ready(view)) =
+                            tokio::time::timeout(Duration::from_secs(10), feed.next())
+                                .await
+                                .map_err(|_| Error::Timeout)?
+                        else {
+                            return Err(Error::Invalid);
+                        };
+                        assert_eq!(view.members.len(), 1);
+                        assert_eq!(view.members[0].id, 7);
+                        if view.members[0].devices == count {
+                            break;
+                        }
+                    }
                 }
                 println!("Detached");
-                let end = tokio::time::timeout(Duration::from_secs(10), feed.next())
-                    .await
-                    .map_err(|_| Error::Timeout)?;
-                match end {
-                    Some(Update::Ended(Error::Transport)) => {}
-                    Some(Update::Ended(error)) => panic!("ended with {error:?}"),
-                    Some(Update::Ready(view)) => panic!("still open: {:?}", view.voice),
-                    _ => panic!("no end"),
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                loop {
+                    let end = tokio::time::timeout_at(deadline, feed.next())
+                        .await
+                        .map_err(|_| Error::Timeout)?;
+                    match end {
+                        Some(Update::Ended(Error::Transport)) => break,
+                        Some(Update::Ended(error)) => panic!("ended with {error:?}"),
+                        Some(Update::Ready(view)) if view.members.len() == 1 => {}
+                        Some(Update::Ready(view)) => panic!("still open: {:?}", view.voice),
+                        _ => panic!("no end"),
+                    }
                 }
             }
             feed.disconnect().await?;

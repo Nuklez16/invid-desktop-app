@@ -6,7 +6,7 @@
 //! The fixture is the first line of stdin. Never print a ticket or pass.
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use invid_core::{
-    community::{Kind, Outcome, Request, RoleChange, RoleDraft},
+    community::{KeyTrust, Kind, Outcome, Request, RoleChange, RoleDraft},
     migration::NativeProfile,
     moderation::Action,
     session::{Error, Feed, Update, View},
@@ -292,6 +292,43 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     })
     .await?;
     println!("Away");
+
+    // Security codes: the one a sees for b is b's own; confirming it
+    // trusts b's devices as they are, and a stale code is refused.
+    b.feed
+        .voice(Command::Community(Request::SecurityCode(member)));
+    b.until("own code", 20, |v| v.community.security.own_code.is_some())
+        .await?;
+    let theirs = b.view.community.security.own_code.clone().unwrap();
+    assert_eq!(b.view.community.security.own_devices.len(), 1);
+    assert!(b.view.community.security.own_devices[0].current);
+    a.feed
+        .voice(Command::Community(Request::SecurityCode(member)));
+    a.until("their code", 20, |v| {
+        v.community
+            .security
+            .code
+            .as_ref()
+            .is_some_and(|c| c.0 == member)
+    })
+    .await?;
+    let (_, seen, trust) = a.view.community.security.code.clone().unwrap();
+    assert_eq!(seen.as_deref(), Some(theirs.as_str()));
+    assert_eq!(trust, KeyTrust::Unverified);
+    let wrong = a
+        .ask(Request::ConfirmCode(
+            member,
+            "00000 ".repeat(12).trim().into(),
+        ))
+        .await?;
+    assert!(!wrong.ok && wrong.kind == Kind::ConfirmCode);
+    let confirmed = a.ask(Request::ConfirmCode(member, theirs)).await?;
+    assert!(confirmed.ok, "{}", confirmed.message);
+    assert_eq!(
+        a.view.community.security.code.as_ref().map(|c| c.2),
+        Some(KeyTrust::Verified)
+    );
+    println!("Security");
 
     let before = a.view.board.result.as_ref().map_or(0, |r| r.0);
     a.feed.voice(Command::Moderate {
