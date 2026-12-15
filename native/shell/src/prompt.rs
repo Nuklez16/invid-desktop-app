@@ -221,6 +221,9 @@ impl ServerList {
         if self.prompt.is_none() && self.inbox.open {
             return self.inbox.editor();
         }
+        if self.prompt.is_none() && self.people.channel_form.is_some() {
+            return self.people.editor();
+        }
         self.prompt
             .as_ref()
             .or(self.people.editor())
@@ -230,7 +233,9 @@ impl ServerList {
         match &mut self.prompt {
             Some(p) => Some(p),
             None if self.inbox.open => self.inbox.editor_mut(),
-            None if self.people.ask.is_some() => self.people.editor_mut(),
+            None if self.people.channel_form.is_some() || self.people.ask.is_some() => {
+                self.people.editor_mut()
+            }
             None => self.text.as_mut().map(|t| &mut t.draft),
         }
     }

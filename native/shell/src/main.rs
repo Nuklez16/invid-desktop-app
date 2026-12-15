@@ -73,7 +73,7 @@ struct ServerList {
 }
 
 enum Line {
-    Heading(String),
+    Heading(String, String),
     /// A voice channel: its ID, label and whether a click may join it.
     Voice(String, String, bool),
     /// A text channel: its ID, name and label.
@@ -116,8 +116,10 @@ fn lines(channels: &[Row], members: &[Member], voice: &Voice) -> Vec<Line> {
     let mut lines = Vec::new();
     for row in channels {
         match row {
-            Row::Category(name) => lines.push(Line::Heading(name.clone())),
-            Row::Text { id, name, can_send } => lines.push(Line::Text(
+            Row::Category { id, name, .. } => lines.push(Line::Heading(id.clone(), name.clone())),
+            Row::Text {
+                id, name, can_send, ..
+            } => lines.push(Line::Text(
                 id.clone(),
                 name.clone(),
                 format!("# {name}{}", if *can_send { "" } else { " · read only" }),
@@ -1029,6 +1031,7 @@ impl Render for ServerList {
         let people = self.connected.then(|| self.member_panel(cx)).flatten();
         let share = self.connected.then(|| self.share_bar(cx));
         let stage = self.stage_view(window, cx);
+        let management = self.connected.then(|| self.channel_management(cx));
         base.child(
             div()
                 .text_sm()
@@ -1093,6 +1096,7 @@ impl Render for ServerList {
             .track_scroll(&self.scroll)
             .flex_1(),
         )
+        .when_some(management, |p, m| p.child(m))
         .when(!self.channels.is_empty(), |view| {
             view.child(div().text_sm().text_color(rgb(0xc3c3cb)).child("Channels"))
                 .when(self.channel_menu.is_some(), |p| {
@@ -1114,9 +1118,10 @@ impl Render for ServerList {
                                         .overflow_hidden()
                                         .whitespace_nowrap();
                                     match &view.lines[index] {
-                                        Line::Heading(name) => {
-                                            row.bg(rgb(0x24242a)).child(name.clone())
-                                        }
+                                        Line::Heading(id, name) => view
+                                            .category_row(row, id, cx)
+                                            .bg(rgb(0x24242a))
+                                            .child(name.clone()),
                                         Line::Text(id, name, label) => {
                                             let row = view.channel_row(row, id, cx);
                                             let label = view.badge_label(id, label);

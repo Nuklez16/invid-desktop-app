@@ -1,26 +1,33 @@
 //! Channel actions follow the current server snapshot, never row indices.
+mod manage;
+pub(super) use manage::Form;
+use manage::{Mode, TextAction};
+
 use super::{Command, Row, ServerList};
 use gpui::{
     App, ClipboardItem, Context, Div, MouseButton, Render, Stateful, Window, div, prelude::*, rgb,
 };
-use invid_core::sidebar::Destination;
+use invid_core::sidebar::{Destination, Kind, TextField};
 use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct Channel {
     id: String,
+    category: bool,
     rows: Arc<Vec<Row>>,
 }
 impl Channel {
     fn row(&self) -> Option<&Row> {
         self.rows.iter().find(|r| match r {
-            Row::Voice { id, .. } | Row::Text { id, .. } => id == &self.id,
-            _ => false,
+            Row::Voice { id, .. } | Row::Text { id, .. } => !self.category && id == &self.id,
+            Row::Category { id, .. } => self.category && id == &self.id,
         })
     }
     fn name(&self) -> String {
         match self.row() {
-            Some(Row::Voice { name, .. } | Row::Text { name, .. }) => name.clone(),
+            Some(Row::Voice { name, .. } | Row::Text { name, .. } | Row::Category { name, .. }) => {
+                name.clone()
+            }
             _ => String::new(),
         }
     }
@@ -52,6 +59,7 @@ impl ServerList {
     ) -> Stateful<Div> {
         let channel = Channel {
             id: id.to_owned(),
+            category: false,
             rows: self.channels.clone(),
         };
         let target = id.to_owned();
@@ -73,6 +81,28 @@ impl ServerList {
                 }))
         })
     }
+    pub fn category_row(
+        &self,
+        row: Stateful<Div>,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let target = Channel {
+            id: id.to_owned(),
+            category: true,
+            rows: self.channels.clone(),
+        };
+        row.when(self.people.can_manage_channels(), |row| {
+            row.cursor_pointer().on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |v, _, _, cx| {
+                    v.channel_menu = Some(target.clone());
+                    cx.notify();
+                }),
+            )
+        })
+    }
+
     pub fn channel_actions(&self, cx: &mut Context<Self>) -> Div {
         let Some(channel) = &self.channel_menu else {
             return div();
@@ -127,7 +157,106 @@ impl ServerList {
                     })),
             );
         }
-        if self.people.can_manage_channels() {
+        if self.people.can_manage_channels() && Arc::ptr_eq(&self.channels, &channel.rows) {
+            match channel.row() {
+                Some(
+                    Row::Voice {
+                        id, name, details, ..
+                    }
+                    | Row::Text {
+                        id, name, details, ..
+                    },
+                ) => {
+                    for (label, field, initial) in [
+                        ("Rename", TextField::Name, name),
+                        ("Edit topic", TextField::Topic, &details.topic),
+                        (
+                            "Edit description",
+                            TextField::Description,
+                            &details.description,
+                        ),
+                    ] {
+                        let target = channel.clone();
+                        let action = TextAction::EditChannel(id.clone(), field);
+                        let initial = initial.clone();
+                        menu = menu.child(div().id(label).cursor_pointer().child(label).on_click(
+                            cx.listener(move |v, _, _, cx| {
+                                if Arc::ptr_eq(&target.rows, &v.channels) {
+                                    v.channel_text_form(action.clone(), &initial, cx);
+                                }
+                            }),
+                        ));
+                    }
+                    let target = channel.clone();
+                    let (channel_id, current) = (id.clone(), details.category.clone());
+                    menu = menu.child(
+                        div()
+                            .id("move-category")
+                            .cursor_pointer()
+                            .child("Change category")
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.channel_mode(
+                                    &target,
+                                    Mode::Category {
+                                        channel: channel_id.clone(),
+                                        current: current.clone(),
+                                    },
+                                    cx,
+                                );
+                            })),
+                    );
+                }
+                Some(Row::Category { id, name, icon }) => {
+                    for (label, action, initial) in [
+                        (
+                            "Rename category",
+                            TextAction::RenameCategory(id.clone()),
+                            name.clone(),
+                        ),
+                        (
+                            "New voice channel here",
+                            TextAction::NewChannel(Kind::Voice, Some(id.clone())),
+                            String::new(),
+                        ),
+                        (
+                            "New text channel here",
+                            TextAction::NewChannel(Kind::Text, Some(id.clone())),
+                            String::new(),
+                        ),
+                    ] {
+                        let target = channel.clone();
+                        menu = menu.child(div().id(label).cursor_pointer().child(label).on_click(
+                            cx.listener(move |v, _, _, cx| {
+                                if Arc::ptr_eq(&target.rows, &v.channels) {
+                                    v.channel_text_form(action.clone(), &initial, cx);
+                                }
+                            }),
+                        ));
+                    }
+                    let target = channel.clone();
+                    let (category, current) = (id.clone(), icon.clone());
+                    menu = menu.child(
+                        div()
+                            .id("category-icon")
+                            .cursor_pointer()
+                            .child("Change icon")
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.channel_mode(
+                                    &target,
+                                    Mode::Icon {
+                                        category: category.clone(),
+                                        current: current.clone(),
+                                    },
+                                    cx,
+                                );
+                            })),
+                    );
+                }
+                None => {}
+            }
+        }
+        if self.people.can_manage_channels() && !matches!(channel.row(), Some(Row::Category { .. }))
+        {
             for (label, up) in [("Move up", true), ("Move down", false)] {
                 let ch = channel.clone();
                 menu = menu.child(div().id(label).cursor_pointer().child(label).on_click(

@@ -208,7 +208,7 @@ The Account menu sets or clears Away. Settings imports the original timeout and 
 
 ### Channel actions
 
-Right-click a channel to open its chat, join or leave voice, or copy its ID. Members with channel management permission can move a channel up or down or drag it onto another row of the same kind and category. The core preserves other groups’ positions in the supplied list, rejects stale snapshots and waits for server updates. Unit tests exercised both directions and rejected moves across groups. The protected moderation test verified an admin move on a second client, a stale request and refusal for an ordinary member. Check drag targets and menu placement on each desktop. Category editing, per-channel settings, files and permission editing still need parity work.
+Right-click a channel to open its chat, join or leave voice, or copy its ID. Members with channel management permission can move a channel up or down or drag it onto another row of the same kind and category. The core preserves other groups’ positions in the supplied list, rejects stale snapshots and waits for server updates. Unit tests exercised both directions and rejected moves across groups. The protected moderation test verified an admin move on a second client, a stale request and refusal for an ordinary member. Check drag targets and menu placement on each desktop. The context menu also opens the editing controls below.
 
 ### Repeatable Linux checks
 
@@ -219,3 +219,7 @@ On 15 December the locked workspace passed formatting, strict Clippy and 161 tes
 ### Tray and launcher counts
 
 The tray reflects unread conversations even when a minimized window stops repainting. A private StatusNotifier host observed count 7 in the tooltip, a changed icon and restoration at zero. The same D-Bus sender advertised count and visibility to compatible Linux launchers. The native desktop file must match the URI `application://au.invid.desktop.desktop`. Verify an installed dock, Windows tray and login behavior. The Windows taskbar overlay is still pending.
+
+### Channel and category management
+
+A member with channel management permission can create a voice channel, text channel or category. Right-click to rename, change a channel topic or description, move it between categories or change a category icon. The protected three-client test exercised creation, rename, topic and icon changes, observation from another client and refusal for a stale snapshot or an ordinary member. Verify dialogs, keyboard input and focus on a display. Permission overrides, file management, defaults, limits and confirmed deletion remain open.

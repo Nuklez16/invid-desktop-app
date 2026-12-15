@@ -147,6 +147,7 @@ pub struct State {
     pub who: Option<u64>,
     menu: Option<Menu>,
     pub ask: Option<Ask>,
+    pub(super) channel_form: Option<super::channels::Form>,
     board: Board,
     log: log::LogView,
     /// The newest result, shown in the status line until the next action.
@@ -188,11 +189,22 @@ impl State {
     }
 
     pub fn editor(&self) -> Option<&Prompt> {
+        if let Some(form) = &self.channel_form {
+            return form.editor();
+        }
         self.ask.as_ref().map(|a| &a.prompt)
     }
 
     pub fn editor_mut(&mut self) -> Option<&mut Prompt> {
+        if let Some(form) = &mut self.channel_form {
+            return form.editor_mut();
+        }
         self.ask.as_mut().map(|a| &mut a.prompt)
+    }
+
+    pub(super) fn close_member_action(&mut self) {
+        self.menu = None;
+        self.ask = None;
     }
 
     /// Back to nothing chosen, when the session ends.
@@ -344,6 +356,9 @@ impl ServerList {
         event: &gpui::KeyDownEvent,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.channel_form_key(event, cx) {
+            return true;
+        }
         let key = &event.keystroke;
         if let Some(ask) = &mut self.people.ask {
             if ask.prompt.composing() {
