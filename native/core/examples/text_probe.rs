@@ -207,17 +207,19 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
     assert_eq!(a.view.text.notice, None);
     b.feed.voice(Command::SendText {
         channel: channel.clone(),
-        body: "reply from b ✓".into(),
+        body: "reply from b ✓ <@11>".into(),
     });
-    a.until("b's reply", 60, |v| shows(v, second, "reply from b ✓"))
-        .await?;
+    a.until("b's reply", 60, |v| {
+        shows(v, second, "reply from b ✓ <@11>")
+    })
+    .await?;
     println!("Exchanged");
 
     // A newcomer has no wrap for epoch 1: a member shares it on request.
     let mut c = connect(&fixture, 2).await?;
     c.feed.voice(Command::OpenText(channel.clone()));
     c.until("the history, shared", 90, |v| {
-        shows(v, first, "hello from a") && shows(v, second, "reply from b ✓")
+        shows(v, first, "hello from a") && shows(v, second, "reply from b ✓ <@11>")
     })
     .await?;
     println!("Shared");

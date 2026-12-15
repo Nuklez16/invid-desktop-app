@@ -410,6 +410,8 @@ struct Plain<'a> {
     #[serde(rename = "sentAt")]
     sent_at: u64,
     attachments: &'a RawValue,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mentions: Option<&'a RawValue>,
     sig: &'a str,
 }
 
@@ -427,10 +429,11 @@ struct Received {
 
 /// A message's signed plaintext, ready to seal for the live group and archive.
 pub(crate) struct Draft {
+    pub(crate) mentions: Option<crate::mentions::Mentions>,
     pub(crate) plaintext: Zeroizing<Vec<u8>>,
 }
 
-/// Sign a plain v1 message (no attachments or mentions) as `author`.
+/// Use v2 only for messages with mentions.
 pub(crate) fn draft(
     keys: &dyn DeviceKeys,
     channel: &str,
@@ -442,6 +445,15 @@ pub(crate) fn draft(
     if !(1..=SAFE).contains(&epoch) || sent_at > SAFE {
         return Err(Invalid);
     }
+    let mentions = crate::mentions::Mentions::extract(body);
+    if mentions.as_ref().is_some_and(|m| !m.within_limits()) {
+        return Err(Invalid);
+    }
+    let tags = mentions
+        .as_ref()
+        .map(serde_json::value::to_raw_value)
+        .transpose()
+        .map_err(|_| Invalid)?;
     let uid = B64.encode(random::<UID_BYTES>()?);
     let none = RawValue::from_string("[]".into()).map_err(|_| Invalid)?;
     let sig = keys.sign(&message_input(
@@ -450,17 +462,21 @@ pub(crate) fn draft(
         body,
         &none,
         sent_at,
-        None,
+        tags.as_deref(),
     ))?;
     let plaintext = Zeroizing::new(json(&Plain {
-        v: 1,
+        v: if tags.is_some() { 2 } else { 1 },
+        mentions: tags.as_deref(),
         uid: &uid,
         body,
         sent_at,
         attachments: &none,
         sig: &sig,
     }));
-    Ok(Draft { plaintext })
+    Ok(Draft {
+        plaintext,
+        mentions,
+    })
 }
 
 /// Encrypt a draft for the archive, bound to the live record that carries it.
@@ -495,6 +511,7 @@ pub(crate) fn seal(
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct Opened {
+    pub(crate) mentions: Option<crate::mentions::Mentions>,
     pub(crate) body: String,
     pub(crate) uid: String,
     pub(crate) sent_at: u64,
@@ -558,7 +575,12 @@ pub(crate) fn open(
         }
         _ => false,
     };
+    let mentions = mentions
+        .map(|m| serde_json::from_str(m.get()))
+        .transpose()
+        .map_err(|_| Invalid)?;
     Ok(Opened {
+        mentions,
         body: m.body,
         uid: m.uid,
         sent_at: m.sent_at,
@@ -972,6 +994,10 @@ pub(crate) mod tests {
         assert_eq!((opened.body.as_str(), opened.signed), (body, true));
         assert_eq!(opened.uid, plain["uid"].as_str().unwrap());
         assert_eq!(opened.digest, sha384(&d.plaintext));
+        let tagged = draft(&alice, "ch_1", 1, 1, "hi <@5>", 1).unwrap();
+        let sealed = seal(&key, "ch_1", 1, 1, &alice.device, None, &tagged.plaintext).unwrap();
+        let opened = open(&key, "ch_1", 1, &sealed, Some(&alice_bundle)).unwrap();
+        assert!(opened.signed && opened.mentions.is_some() && opened.mentions == tagged.mentions);
         // Forged by another member who holds the same key: the signature fails.
         let forged = draft(&bob, "ch_1", 1, 1, "not alice", 1).unwrap();
         let sealed = seal(&key, "ch_1", 1, 1, &alice.device, None, &forged.plaintext).unwrap();

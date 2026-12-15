@@ -74,7 +74,9 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 - [x] Optional server history device (server side) and its use by the desktop.
 - [x] Text history beyond 50 and explicit read markers (53-message Rust server fixture).
 - [~] Local search across loaded messages, including older pages (Ctrl+F).
-- [ ] Text channel extras: attachments, mentions, edits, deletes, replies, threads, pins.
+- [x] Signed channel mentions and verification against server metadata, including a newcomer reading the archive.
+- [~] Channel mention suggestions for online members.
+- [ ] Text channel extras: attachments, edits, deletes, replies, threads, pins.
 - [~] Invid.au messaging: inbox, threads, send/edit/delete/react, pin/mute/archive, friends and requests, block, compose from friends; polling with backoff.
 - [ ] Messaging extras: reply control, group participants, "To:" people picker, unblock control, multi-line composer, mention and emoji pickers, spelling, photos and GIFs (upload, fetch, gallery), drag and drop, downloads.
 - [ ] Clear error for a conversation that no longer exists (currently shown as a network error).

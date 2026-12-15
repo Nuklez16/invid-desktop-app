@@ -128,6 +128,9 @@ try {
   const check = new DatabaseSync(db, { readOnly: true });
   const epochs = check.prepare("SELECT epoch FROM text_epochs WHERE channel_id = ? ORDER BY epoch").all(notes.id).map(r => r.epoch);
   const last = check.prepare("SELECT * FROM messages WHERE channel_id = ? ORDER BY id DESC LIMIT 1").get(notes.id);
+  const tagged = check.prepare("SELECT body,mentions FROM messages WHERE channel_id=? AND author_id=12 LIMIT 1").get(notes.id);
+  assert.equal(tagged.body, "");
+  assert.deepEqual(JSON.parse(tagged.mentions), { users: [11], roles: [], everyone: false, here: false });
   const marker = check.prepare("SELECT last_read_id FROM read_markers WHERE channel_id=? AND member_id=11").get(archive.id);
   assert.equal(marker.last_read_id, 53);
   check.close();

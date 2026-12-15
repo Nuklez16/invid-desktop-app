@@ -143,6 +143,23 @@ impl Prompt {
             .filter(|s| self.valid(s))
             .unwrap_or(finish..finish);
     }
+    /// A partial @name immediately before the caret. GPUI offsets are UTF-16.
+    pub fn mention(&self) -> Option<(Range<usize>, String)> {
+        if self.composing() || !self.selected.is_empty() {
+            return None;
+        }
+        let left = &self.value[..byte(&self.value, self.selected.start)?];
+        let (prefix, query) = left.rsplit_once('@')?;
+        if !prefix.chars().next_back().is_none_or(char::is_whitespace)
+            || query.chars().any(char::is_whitespace)
+        {
+            return None;
+        }
+        Some((
+            prefix.encode_utf16().count()..self.selected.start,
+            query.to_lowercase(),
+        ))
+    }
     pub fn composing(&self) -> bool {
         self.marked.is_some()
     }

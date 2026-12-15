@@ -728,6 +728,14 @@ impl Shared {
         {
             return (line, false);
         }
+        if opened
+            .mentions
+            .as_ref()
+            .is_some_and(|m| !m.agrees(&message["mentions"]))
+            || (opened.mentions.is_none() && !message["mentions"].is_null())
+        {
+            return (line, false);
+        }
         // The same text shown again under another message is a replay.
         let first = *state.uids.entry(opened.uid.clone()).or_insert(id);
         if first != id {
@@ -1118,9 +1126,11 @@ impl Shared {
             Some((generation, mls)),
             &draft.plaintext,
         )?;
-        let reply = self
-            .ask(json!({"op":"text.send","channelId":channel,"sealed":sealed}))
-            .await?;
+        let mut request = json!({"op":"text.send","channelId":channel,"sealed":sealed});
+        if let Some(tags) = draft.mentions {
+            request["mentions"] = json!(tags);
+        }
+        let reply = self.ask(request).await?;
         if reply["ok"] != true {
             return fail(
                 reply["message"]

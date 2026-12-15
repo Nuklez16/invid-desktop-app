@@ -200,6 +200,42 @@ impl ServerList {
         panel.shown = count;
         let found = panel.found;
         let searching = panel.saved.is_some();
+        let mut choices = Vec::new();
+        if !searching && let Some((range, prefix)) = panel.draft.mention() {
+            for member in self
+                .members
+                .iter()
+                .filter(|m| m.username.to_lowercase().starts_with(&prefix))
+                .take(5)
+            {
+                let target = member.id;
+                let replace = range.clone();
+                let here = channel.clone();
+                choices.push(
+                    div()
+                        .id(("mention", target))
+                        .text_sm()
+                        .cursor_pointer()
+                        .child(format!("@{}", member.username))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if let Some(p) = v
+                                .text
+                                .as_mut()
+                                .filter(|p| p.channel == here && p.saved.is_none())
+                                && p.draft.mention().is_some_and(|(r, _)| r == replace)
+                            {
+                                p.draft.edit(
+                                    Some(replace.clone()),
+                                    &format!("<@{target}> "),
+                                    false,
+                                    None,
+                                );
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+        }
         let mut state = vec!["End-to-end encrypted"];
         state.push(if searching {
             "Find in loaded messages · Esc returns to draft"
@@ -283,6 +319,9 @@ impl ServerList {
                     .track_scroll(&panel.scroll)
                     .flex_1(),
                 )
+                .when(!choices.is_empty(), |d| {
+                    d.child(div().flex().flex_wrap().gap_2().children(choices))
+                })
                 .child(
                     div()
                         .relative()
@@ -326,6 +365,17 @@ impl ServerList {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mention_picker_replaces_only_the_token_after_unicode() {
+        let mut draft = Prompt::new(Step::Message);
+        draft.edit(None, "🎧 hi @Sa", false, None);
+        let (range, query) = draft.mention().unwrap();
+        assert_eq!(query, "sa");
+        draft.edit(Some(range), "<@42> ", false, None);
+        assert_eq!(&**draft.value, "🎧 hi <@42> ");
+        draft.edit(None, "email@site", false, None);
+        assert!(draft.mention().is_none());
+    }
     #[test]
     fn local_find_wraps_and_skips_deleted_messages() {
         let rows: Vec<_> = (1..=3)

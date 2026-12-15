@@ -143,3 +143,7 @@ Settings exposes automatic sensitivity and the manual voice threshold from −70
 ### Channel history and search
 
 Page Up or Load older messages requests the previous 50 records. Live records take precedence over history. Ctrl+F searches the loaded messages and their authors locally. Enter advances through matches and Esc restores the draft. Mark channel as read sends the latest displayed list's last ID and follows read events across devices. The protected text fixture now loads 53 deleted records from a separate test channel across two pages, verifies their order and checks the stored read marker before running the encrypted exchange, newcomer history and rekey checks. Verify keyboard navigation and scroll position on a desktop.
+
+### Channel mentions
+
+The native sender uses the existing signed v2 plaintext only for tagged bodies. User and role tokens, @everyone and @here follow the old client's ordering and boundaries. The receiver checks the signed targets against server metadata. Typing @ at a word boundary offers up to five matching online members. The protected fixture sends a tagged message, verifies it live and from the archive, and checks that SQLite holds an empty body and the intended user ID in mention metadata.
