@@ -100,6 +100,7 @@ pub fn render(
                     .medium()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.panel = None;
+                        this.save_panels(cx);
                         cx.notify();
                     })),
                 ),
@@ -315,6 +316,32 @@ fn pins(view: &View) -> AnyElement {
 }
 
 fn threads(view: &View, cx: &mut Context<Chat>) -> AnyElement {
+    let create = (view.text.can_create)
+        .then(|| view.text.channel.clone())
+        .flatten()
+        .map(|channel| {
+            crate::ui::Button::new("vthread-new", "New thread")
+                .small()
+                .icon("add")
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(super::chat::ChatEvent::CreateThread {
+                        channel: channel.clone(),
+                        message: None,
+                        name: String::new(),
+                    })
+                }))
+        });
+    let list = threads_list(view, cx);
+    div()
+        .flex()
+        .flex_col()
+        .gap(theme::sp(8.))
+        .children(create)
+        .child(list)
+        .into_any_element()
+}
+
+fn threads_list(view: &View, cx: &mut Context<Chat>) -> AnyElement {
     match &view.text.threads {
         None => empty("forum", "Loading threads…", ""),
         Some(t) if t.is_empty() => empty(

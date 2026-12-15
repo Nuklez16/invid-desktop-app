@@ -43,6 +43,8 @@ pub enum TextRun {
     Timeout(u64),
     Away,
     PrivilegeKey,
+    /// `CreateThreadDialog`: in a channel, from a message or not.
+    Thread(String, Option<u64>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +55,10 @@ pub struct TextAsk {
     pub optional: bool,
     pub max: usize,
     pub run: TextRun,
+    /// What the field starts with.
+    pub value: String,
+    /// A line under the field.
+    pub note: Option<String>,
 }
 
 /// The dialog Voice mode has open, if any (`Ask`).
@@ -176,7 +182,34 @@ impl VoiceScreen {
             window,
             |this: &mut Self, _, event: &super::chat::ChatEvent, window, cx| match event {
                 super::chat::ChatEvent::LeaveServer => this.ask_leave(cx),
-                super::chat::ChatEvent::MemberMenu { id, offline, at } => {
+                super::chat::ChatEvent::CreateThread { channel, message, name } => {
+                let note = match message {
+                    Some(_) => "The thread starts from this message, in its own conversation beside the channel.".to_string(),
+                    None => {
+                        let view = this.session.read(cx).connected_view().cloned();
+                        let named = view
+                            .as_ref()
+                            .and_then(|v| model::find_channel(&v.channels, channel).map(|c| c.name.to_owned()))
+                            .unwrap_or_default();
+                        format!("A conversation of its own beside {named}.")
+                    }
+                };
+                this.open_ask(
+                    Ask::Text(TextAsk {
+                        title: "Create thread".into(),
+                        label: "Thread name".into(),
+                        action: "Create".into(),
+                        optional: false,
+                        max: 100,
+                        run: TextRun::Thread(channel.clone(), *message),
+                        value: name.clone(),
+                        note: Some(note),
+                    }),
+                    window,
+                    cx,
+                );
+            }
+            super::chat::ChatEvent::MemberMenu { id, offline, at } => {
                     this.member_menu(*id, *offline, *at, window, cx)
                 }
             },
@@ -307,12 +340,11 @@ impl VoiceScreen {
 
     pub(super) fn open_ask(&mut self, ask: Ask, window: &mut Window, cx: &mut Context<Self>) {
         if let Ask::Text(t) = &ask {
-            let (label, placeholder) = (t.label.clone(), String::new());
+            let value = t.value.clone();
             self.fields.ask.update(cx, |f, cx| {
-                f.clear(cx);
-                f.set_placeholder(placeholder, cx);
+                f.set_value(&value, cx);
+                f.set_placeholder(String::new(), cx);
             });
-            let _ = label;
             window.focus(&self.fields.ask.focus_handle(cx), cx);
         }
         self.ask = Some(ask);
@@ -468,6 +500,14 @@ impl VoiceScreen {
                 self.session.update(cx, |s, _| {
                     s.request(Request::AwayMessage(value));
                     s.send(Command::Away(invid_core::away::Status::Manual, false));
+                });
+            }
+            TextRun::Thread(channel, message) => {
+                self.session.update(cx, |s, _| {
+                    s.send(Command::Threads(
+                        channel,
+                        invid_core::text::Threads::Create(value, message),
+                    ))
                 });
             }
             TextRun::PrivilegeKey => {

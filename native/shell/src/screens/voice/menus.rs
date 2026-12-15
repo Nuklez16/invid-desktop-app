@@ -305,6 +305,8 @@ pub fn member_items(
                         optional: true,
                         max: 200,
                         run,
+                        value: String::new(),
+                        note: None,
                     })
                 };
                 match action {
@@ -336,6 +338,8 @@ pub fn member_items(
                             optional: true,
                             max: invid_core::moderation::NOTE_MAX,
                             run: TextRun::Poke(id, name),
+                            value: String::new(),
+                            note: None,
                         }),
                         window,
                         cx,
@@ -348,6 +352,8 @@ pub fn member_items(
                             optional: true,
                             max: 80,
                             run: TextRun::Away,
+                            value: String::new(),
+                            note: None,
                         }),
                         window,
                         cx,
@@ -412,6 +418,8 @@ fn timeout_items(this: Entity<VoiceScreen>, id: u64, name: &str, out: bool) -> V
                         optional: false,
                         max: 5,
                         run: TextRun::Timeout(id),
+                        value: String::new(),
+                        note: None,
                     }),
                     window,
                     cx,

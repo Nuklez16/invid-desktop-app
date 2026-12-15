@@ -61,7 +61,16 @@ pub fn render(
                         .flex_col()
                         .gap(theme::sp(6.))
                         .child(super::screen::field_label(t.label.clone()))
-                        .child(field),
+                        .child(field)
+                        .when_some(t.note.clone(), |d, note| {
+                            d.child(
+                                div()
+                                    .pt(theme::sp(6.))
+                                    .text_size(theme::TEXT_META)
+                                    .text_color(theme::TEXT_3)
+                                    .child(note),
+                            )
+                        }),
                 )
                 .footer(cancel().on_click(cx.listener(|this, _, _, cx| close(this, cx))))
                 .footer(

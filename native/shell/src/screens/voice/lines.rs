@@ -394,6 +394,56 @@ pub fn token_before(text: &str, caret: usize, mark: char) -> Option<(usize, &str
         .then_some((start, word))
 }
 
+/// A thread's name from the message it starts from: its first words, cut
+/// at a word (`threadNameFrom`).
+pub fn thread_name_from(body: &str, fallback: &str) -> String {
+    let mut flat = String::new();
+    let mut rest = body;
+    // Mentions (`<@12>`, `<@&role>`) are left out.
+    while let Some(at) = rest.find("<@") {
+        flat.push_str(&rest[..at]);
+        let after = &rest[at + 2..];
+        let after = after.strip_prefix('&').unwrap_or(after);
+        let end = after.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'));
+        match end {
+            Some(e) if after[e..].starts_with('>') && e > 0 => rest = &after[e + 1..],
+            _ => {
+                flat.push_str("<@");
+                rest = &rest[at + 2..];
+            }
+        }
+    }
+    flat.push_str(rest);
+    let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        return fallback.into();
+    }
+    let chars: Vec<char> = flat.chars().collect();
+    if chars.len() <= 40 {
+        return flat;
+    }
+    let cut: String = chars[..40].iter().collect();
+    let space = cut.rfind(' ').map(|b| cut[..b].chars().count());
+    let kept = match space {
+        Some(n) if n > 15 => chars[..n].iter().collect::<String>(),
+        _ => cut,
+    };
+    format!("{}…", kept.trim())
+}
+
+#[cfg(test)]
+mod thread_name_tests {
+    use super::thread_name_from;
+
+    #[test]
+    fn names_come_from_the_first_words() {
+        assert_eq!(thread_name_from("  hi <@12>  there ", "New thread"), "hi there");
+        assert_eq!(thread_name_from("<@&mods>", "New thread"), "New thread");
+        let long = "look at this picture with a very long caption that goes on";
+        assert_eq!(thread_name_from(long, "New thread"), "look at this picture with a very long…");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

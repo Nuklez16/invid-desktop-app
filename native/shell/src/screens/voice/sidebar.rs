@@ -453,6 +453,8 @@ impl VoiceScreen {
                                         optional: false,
                                         max: 64,
                                         run: TextRun::PrivilegeKey,
+                                        value: String::new(),
+                                        note: None,
                                     }),
                                     window,
                                     cx,

@@ -169,6 +169,15 @@ impl Chat {
             log_seen: 0,
             _subscriptions: subscriptions,
         };
+        // The grouping and open panel saved last time (`voicePrefs`).
+        if let Some(saved) = this.session.read(cx).profile().map(|p| p.voice_settings()) {
+            this.members_by_role = saved.group_by_role;
+            if saved.show_users {
+                this.panel = Some(Panel::Users);
+            } else if saved.show_log {
+                this.panel = Some(Panel::Log);
+            }
+        }
         this.sync(cx);
         this
     }
@@ -525,15 +534,19 @@ impl Chat {
         }
         if view.text.can_create {
             let thread = this.clone();
+            let body = match &m.content {
+                Content::Text { body, .. } => body.clone(),
+                _ => String::new(),
+            };
             items.push(
                 Item::action("Start thread", move |_, cx| {
                     thread.update(cx, |c, cx| {
                         if let Some(channel) = c.shown.clone() {
-                            let name = "Thread".to_string();
-                            c.session.read(cx).send(Command::Threads(
+                            cx.emit(ChatEvent::CreateThread {
                                 channel,
-                                invid_core::text::Threads::Create(name, Some(id)),
-                            ));
+                                message: Some(id),
+                                name: lines::thread_name_from(&body, "New thread"),
+                            });
                         }
                     })
                 })
@@ -734,6 +747,7 @@ impl Chat {
         let toggle = |p: Panel| {
             move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                 this.panel = if this.panel == Some(p) { None } else { Some(p) };
+                this.save_panels(cx);
                 let _ = p;
                 cx.notify();
             }
@@ -994,6 +1008,18 @@ impl Chat {
             .into_any_element()
     }
 
+    /// Saves the Members grouping and whether Members or the log is open.
+    pub(super) fn save_panels(&self, cx: &App) {
+        if let Some(profile) = self.session.read(cx).profile() {
+            let mut s = profile.voice_settings();
+            s.group_by_role = self.members_by_role;
+            s.show_users = self.panel == Some(Panel::Users);
+            s.show_log = self.panel == Some(Panel::Log);
+            // Not saving a view preference is not worth interrupting for.
+            let _ = profile.save_voice_settings(&s);
+        }
+    }
+
     pub fn open_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
         if let Some(channel) = self.shown.clone() {
@@ -1013,6 +1039,7 @@ impl Chat {
                 .map_or(0, |e| e.seq as usize);
         }
         self.panel = Some(panel);
+        self.save_panels(cx);
         cx.notify();
     }
 
@@ -2173,6 +2200,12 @@ impl Chat {
 
 pub enum ChatEvent {
     LeaveServer,
+    /// `CreateThreadDialog`, from a message or not.
+    CreateThread {
+        channel: String,
+        message: Option<u64>,
+        name: String,
+    },
     /// A person's menu from the Members panel.
     MemberMenu {
         id: u64,
