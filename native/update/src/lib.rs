@@ -88,12 +88,25 @@ mod packages {
         let dir = PathBuf::from(env::var_os("INVID_TEST_BUNDLES").unwrap());
         let key = fs::read_to_string(dir.join("key.pub")).unwrap();
         let version = env::var("INVID_TEST_VERSION").unwrap();
-        for kind in [Package::Deb, Package::Rpm, Package::AppImage] {
+        let packages = if env::var_os("INVID_TEST_WINDOWS_SETUP").is_some() {
+            &[Package::Windows][..]
+        } else {
+            &[Package::Deb, Package::Rpm, Package::AppImage][..]
+        };
+        for &kind in packages {
             let name = format!("fixture{}", kind.suffix());
             let bytes = fs::read(dir.join(&name)).unwrap();
             let sig = fs::read_to_string(dir.join(format!("{name}.sig"))).unwrap();
             assert!(authenticated(&bytes, &sig, &version, kind.suffix(), &key));
             assert!(!verify(&bytes, &sig, &version, kind));
+            assert!(!authenticated(&bytes, &sig, "999.0.0", kind.suffix(), &key));
+            assert!(!authenticated(
+                &bytes[..bytes.len() - 1],
+                &sig,
+                &version,
+                kind.suffix(),
+                &key
+            ));
         }
     }
 }

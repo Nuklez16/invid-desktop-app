@@ -1,6 +1,6 @@
 # Invid 1.1.0 — development and release checklist
 
-Moves Invid Desktop (Tauri + Preact → native Rust/GPUI, `native/`) and Invid Voice Server (Node.js → native Rust, `/srv/invid-voice-server/native/`) to 1.1.0. Status as of 15 December 2026: 75 of 86 work items implemented (87%), including 30 tested on Linux. Counts exclude standing rules and give each item equal weight. Both repositories' `develop` branches hold all finished work; nothing is on `master`.
+Moves Invid Desktop (Tauri + Preact → native Rust/GPUI, `native/`) and Invid Voice Server (Node.js → native Rust, `/srv/invid-voice-server/native/`) to 1.1.0. Status as of 15 December 2026: 76 of 86 work items implemented (88%), including 30 tested on Linux. Counts exclude standing rules and give each item equal weight. Both repositories' `develop` branches hold all finished work; nothing is on `master`.
 
 Evidence for each item lives in `docs/native/README.md` (desktop, including the feature parity matrix) and `docs/native-migration.md` in the server repository.
 
@@ -118,13 +118,13 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 
 - [x] Share and watch through the engine's encrypted share pipeline; refused before capture where not allowed (tested with a synthetic source through real H.264 and SFrame).
 - [~] Real capture through the PipeWire portal on Linux and Windows Graphics Capture; the stage on screen; first codec download from Cisco.
-- [ ] Windows build of the shared capture code and the stage window.
+- [~] Windows GNU desktop executable linked with capture, stage and 16 verified GPUI shaders. Check MSVC and run on Windows.
 
 ## Packaging, migration and release
 
 - [ ] Set version 1.1.0 in both repositories (including `native/control/Cargo.toml`).
 - [~] Native Debian, RPM and AppImage development packages. Extraction, guard fixtures and disposable signatures passed. Test target distributions and installed copies.
-- [~] Windows native installer source compiled against a synthetic executable. Real Windows installation and recovery pending.
+- [~] Windows NSIS installer compiled with the cross-built GPUI executable. Disposable signature tests passed. Real Windows installation and recovery pending.
 - [ ] Build and sign the desktop Linux and Windows release installers with the existing keys.
 - [~] Server development packages built for Linux with the Debian 12 sysroot and Windows zip and Setup.exe. Verify final packages after version approval.
 - [ ] Upgrade tests from 1.0.0 on each platform, with preferences and data intact.

@@ -419,13 +419,13 @@ fn initialise(paths: &[std::path::PathBuf]) -> io::Result<NativeProfile> {
     let mut sealed = protect(&mut EMPTY.to_vec(), &mut FRESH_DOMAIN.to_vec(), true)?;
     validate_first_run(&mut sealed)?;
     std::fs::create_dir_all(root.parent().ok_or(ErrorKind::InvalidInput)?)?;
-    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        std::fs::DirBuilder::new().mode(0o700).create(root)?;
     }
-    builder.create(root)?;
+    #[cfg(not(unix))]
+    std::fs::create_dir(root)?;
     for path in paths {
         if path != root && exists(path)? {
             return Err(ErrorKind::AlreadyExists.into());
