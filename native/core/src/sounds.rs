@@ -1,5 +1,6 @@
 //! Local voice feedback. Event identifiers are shared with the 1.0.0 bridge.
 mod decode;
+mod import;
 use crate::migration::NativeProfile;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use serde::{Deserialize, Serialize};
@@ -218,6 +219,7 @@ impl NativeProfile {
                 )
             }));
         }
+        list.extend(import::local(self.folder()));
         list
     }
     fn clip(&self, pack: &str, event: &str) -> Option<Vec<f32>> {
@@ -252,12 +254,15 @@ impl Player {
         let worker = std::thread::Builder::new()
             .name("invid-sounds".into())
             .spawn(move || {
+                let mut cache = import::Cache::default();
                 while let Ok(r) = rx.recv() {
                     let Some(profile) = profile.upgrade() else {
                         break;
                     };
                     let samples = if r.pack == "spoken" {
                         speak(r.event.phrase)
+                    } else if let Some(key) = r.pack.strip_prefix("local:") {
+                        cache.clip(profile.folder(), key, r.event.id)
                     } else {
                         profile.clip(&r.pack, r.event.id)
                     }
