@@ -759,6 +759,11 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "writes output for the TypeScript cross-check"]
     fn native_output_for_the_typescript_client() {
+        // Only when asked for: the other keyring tests run with --ignored too.
+        let Some(target) = std::env::var_os("INVID_TEXT_CHECK") else {
+            eprintln!("skipped: INVID_TEXT_CHECK names no output file");
+            return;
+        };
         let v = vectors();
         let (sender, _) = Raw::from_fixture(&v["sender"]);
         let recipient: Bundle = serde_json::from_value(v["recipient"]["bundle"].clone()).unwrap();
@@ -787,7 +792,7 @@ pub(crate) mod tests {
         let sealed = seal(&key, "ch_native", 5, 7, &sender.device, live, &d.plaintext).unwrap();
         let legacy = seal(&key, "ch_native", 5, 7, &sender.device, None, &d.plaintext).unwrap();
         let out = serde_json::json!({"secret":B64.encode(secret),"commit":commit,"sealed":sealed,"legacy":legacy});
-        std::fs::write(std::env::var("INVID_TEXT_CHECK").unwrap(), out.to_string()).unwrap();
+        std::fs::write(target, out.to_string()).unwrap();
     }
 
     #[test]
