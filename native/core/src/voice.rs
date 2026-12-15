@@ -33,6 +33,11 @@ pub enum Command {
         channel: String,
         body: String,
     },
+    /// Act on another member: poke, mute, move, kick, ban, time out, info.
+    Moderate {
+        user: u64,
+        action: crate::moderation::Action,
+    },
 }
 
 #[derive(Clone, Default, Debug, PartialEq)]
@@ -81,6 +86,7 @@ struct Session<'a> {
     settling: Option<Instant>,
     /// Encrypted text, when this device has a registered identity.
     text: Option<crate::text::Text>,
+    moderation: crate::moderation::Moderation,
 }
 
 impl Session<'_> {
@@ -214,6 +220,7 @@ impl Session<'_> {
                 }
                 return Ok(());
             }
+            Command::Moderate { user, action } => return self.moderate(user, action),
             Command::Profile(profile) => {
                 if self.view.voice.profile == profile {
                     return Ok(());
@@ -234,6 +241,55 @@ impl Session<'_> {
             }
         }
         self.publish()
+    }
+
+    fn moderate(&mut self, user: u64, action: crate::moderation::Action) -> Result<(), Error> {
+        use crate::e2ee::{Protected, seal_poke};
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let (me, device, pins) = (self.me, self.device, self.pins.as_deref());
+        let seal = |to: u64, text: &str| {
+            let (device, pins) = (device?, pins?);
+            let keys = Protected {
+                device: device.bundle.device_id.clone(),
+                credential: zeroize::Zeroizing::new(device.credential.clone()),
+            };
+            let trust = pins.trust();
+            let recipients: Vec<_> = (trust.devices.values())
+                .filter(|b| b.user_id == to)
+                .collect();
+            seal_poke(&keys, me, to, &recipients, text, now).ok()
+        };
+        if let Some((record, name, action)) =
+            self.moderation
+                .prepare(&mut self.view, user, action, now, seal)
+        {
+            let id = self.request(record)?;
+            self.moderation.sent(id, name, action);
+        }
+        self.publish()
+    }
+
+    /// A `poke` event: open its note, if any, with this device's keys.
+    fn poked(&mut self, event: &Value) {
+        use crate::e2ee::{Protected, open_poke};
+        let (me, device, pins) = (self.me, self.device, self.pins.as_deref());
+        let open = |sealed: &crate::e2ee::SealedPoke| {
+            let (device, pins) = (device?, pins?);
+            let keys = Protected {
+                device: device.bundle.device_id.clone(),
+                credential: zeroize::Zeroizing::new(device.credential.clone()),
+            };
+            let trust = pins.trust();
+            let sender = (trust.pinned.get(&sealed.device)).filter(|b| b.user_id == sealed.from);
+            open_poke(sealed, &keys, me, sender).ok()
+        };
+        self.moderation.poked(&mut self.view, event, open);
+    }
+
+    fn standing(&mut self) {
+        self.view.board.standing = crate::moderation::Standing::read(self.hello, self.me);
     }
 
     fn answered(&mut self, reply: &Value) -> Result<(), Error> {
@@ -327,6 +383,9 @@ impl Session<'_> {
             if self.text.as_mut().is_some_and(|text| text.reply(&event)) {
                 return Ok(());
             }
+            if self.moderation.reply(&mut self.view, &event) {
+                return self.publish();
+            }
             return self.answered(&event);
         }
         if let Some(text) = self.text.as_mut()
@@ -357,6 +416,15 @@ impl Session<'_> {
                 }
             }
             "devices" => return self.devices(&event["devices"]),
+            "poke" => self.poked(&event),
+            "me" => {
+                self.hello["me"] = event["me"].take();
+                self.standing();
+            }
+            "roles" => {
+                self.hello["roles"] = event["roles"].take();
+                self.standing();
+            }
             "voice.roster" => {
                 // Only for the channel this device asked for or is in.
                 let wanted = self.asked.as_ref().map(|(_, channel)| channel.as_str());
@@ -523,6 +591,7 @@ impl Connected {
                 channels: Default::default(),
                 members: Default::default(),
                 text: Default::default(),
+                board: Default::default(),
                 voice: Voice {
                     muted,
                     deafened,
@@ -537,6 +606,7 @@ impl Connected {
             roster: None,
             settling: None,
             text,
+            moderation: Default::default(),
         };
         if let Some(text) = session.text.as_mut() {
             text.hello(session.hello);
@@ -547,10 +617,14 @@ impl Connected {
         for event in initial {
             if event["event"] == "devices" {
                 session.devices(&event["devices"])?;
+            } else if matches!(event["event"].as_str(), Some("me" | "roles")) {
+                let key = event["event"].as_str().unwrap_or_default().to_owned();
+                session.hello[&key] = event[&key].clone();
             } else {
                 apply_event(session.hello, event)?;
             }
         }
+        session.standing();
         session.view.channels = snapshot(session.hello, &[])?.into();
         if let Some(list) = session.hello.get("members") {
             session.view.members = members(list)?;

@@ -212,7 +212,7 @@ impl Pending {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Member {
     pub id: u64,
@@ -226,6 +226,9 @@ pub struct Member {
     /// The voice channel this person is in, if any.
     #[serde(default)]
     pub channel_id: Option<String>,
+    /// Role ids, not counting everyone.
+    #[serde(default)]
+    pub roles: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -235,6 +238,8 @@ pub struct View {
     pub voice: crate::voice::Voice,
     /// The text channel open on this device.
     pub text: crate::text::TextView,
+    /// Moderation: what this member may do to others, results and pokes.
+    pub board: crate::moderation::Board,
 }
 
 pub(crate) fn members(value: &serde_json::Value) -> Result<std::sync::Arc<Vec<Member>>, Error> {

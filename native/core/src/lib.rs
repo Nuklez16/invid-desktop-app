@@ -7,6 +7,7 @@ mod device;
 pub mod discovery;
 mod e2ee;
 pub mod migration;
+pub mod moderation;
 mod pins;
 pub mod reconnect;
 pub mod session;

@@ -568,6 +568,140 @@ pub(crate) fn open(
     })
 }
 
+/// The longest poke note, in characters.
+pub(crate) const POKE_TEXT_MAX: usize = 100;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SealedPoke {
+    pub(crate) v: u8,
+    pub(crate) from: u64,
+    pub(crate) to: u64,
+    pub(crate) device: String,
+    pub(crate) sent_at: u64,
+    pub(crate) wraps: Vec<Wrap>,
+    pub(crate) iv: String,
+    pub(crate) ct: String,
+}
+
+fn poke_outside(from: u64, to: u64, device: &str, sent_at: u64) -> Vec<u8> {
+    let mut aad = b"invid-e2ee-poke-v1\0".to_vec();
+    aad.extend(json(&(from, to, device, sent_at)));
+    aad
+}
+
+fn poke_signed(aad: &[u8], text: &str) -> Vec<u8> {
+    let mut input = aad.to_vec();
+    input.push(0);
+    input.extend(json(&[text]));
+    input
+}
+
+fn poke_key(secret: &[u8; 32]) -> Secret {
+    hkdf384(secret, b"invid-e2ee-poke-v1 note")
+}
+
+/// Seal a poke's note for the devices of one person (docs/e2ee.md, Pokes).
+pub(crate) fn seal_poke(
+    keys: &dyn DeviceKeys,
+    from: u64,
+    to: u64,
+    recipients: &[&Bundle],
+    text: &str,
+    sent_at: u64,
+) -> Result<SealedPoke> {
+    if text.trim().is_empty() || text.chars().count() > POKE_TEXT_MAX || sent_at > SAFE {
+        return Err(Invalid);
+    }
+    let recipients: Vec<_> = recipients.iter().filter(|b| b.user_id == to).collect();
+    if recipients.is_empty() {
+        return Err(Invalid);
+    }
+    let device = keys.device().to_owned();
+    let channel = format!("poke:{to}");
+    let ctx = Context {
+        scope: "poke",
+        channel: &channel,
+        epoch: 1,
+        sender: &device,
+    };
+    let secret = Zeroizing::new(random::<32>()?);
+    let wraps = recipients
+        .iter()
+        .map(|bundle| wrap(&secret, bundle, &ctx))
+        .collect::<Result<Vec<_>>>()?;
+    let aad = poke_outside(from, to, &device, sent_at);
+    let sig = keys.sign(&poke_signed(&aad, text))?;
+    let iv = random::<IV_BYTES>()?;
+    let plain = Zeroizing::new(json(&serde_json::json!({"text": text, "sig": sig})));
+    let ct = encrypt(&poke_key(&secret), iv, &plain, &aad)?;
+    Ok(SealedPoke {
+        v: 1,
+        from,
+        to,
+        device,
+        sent_at,
+        wraps,
+        iv: B64.encode(iv),
+        ct: B64.encode(ct),
+    })
+}
+
+/// The note of a poke sent to this device, if it is intact and signed by a
+/// pinned device of the sender. `sender` is the pinned bundle of `sealed.device`.
+pub(crate) fn open_poke(
+    sealed: &SealedPoke,
+    keys: &dyn DeviceKeys,
+    me: u64,
+    sender: Option<&Bundle>,
+) -> Result<String> {
+    if sealed.v != 1 || sealed.to != me || sealed.sent_at > SAFE {
+        return Err(Invalid);
+    }
+    let wrap = sealed
+        .wraps
+        .iter()
+        .find(|w| w.device == keys.device())
+        .ok_or(Invalid)?;
+    let channel = format!("poke:{}", sealed.to);
+    let secret = unwrap(
+        wrap,
+        keys,
+        &Context {
+            scope: "poke",
+            channel: &channel,
+            epoch: 1,
+            sender: &sealed.device,
+        },
+    )?;
+    let aad = poke_outside(sealed.from, sealed.to, &sealed.device, sealed.sent_at);
+    let plain = decrypt(
+        &poke_key(&secret),
+        &unb64(&sealed.iv, Some(IV_BYTES))?,
+        &unb64(&sealed.ct, None)?,
+        &aad,
+    )?;
+    #[derive(Deserialize)]
+    struct Note {
+        text: String,
+        sig: String,
+    }
+    let note: Note = serde_json::from_slice(&plain).map_err(|_| Invalid)?;
+    if note.text.chars().count() > POKE_TEXT_MAX {
+        return Err(Invalid);
+    }
+    match sender {
+        Some(b)
+            if b.device_id == sealed.device
+                && b.user_id == sealed.from
+                && verify(b, &poke_signed(&aad, &note.text), &note.sig) =>
+        {
+            Ok(note.text)
+        }
+        _ => Err(Invalid),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -846,5 +980,31 @@ pub(crate) mod tests {
                 .unwrap()
                 .signed
         );
+    }
+    #[test]
+    fn a_poke_note_is_readable_only_by_its_recipient_and_its_sender_is_checked() {
+        let (alice, alice_bundle) = Raw::generate(1, 1);
+        let (bob, bob_bundle) = Raw::generate(2, 2);
+        let (carol, carol_bundle) = Raw::generate(3, 3);
+        let sealed = seal_poke(&alice, 1, 2, &[&bob_bundle, &carol_bundle], "hello", 5).unwrap();
+        // Wraps go to the recipient's devices only.
+        assert_eq!(sealed.wraps.len(), 1);
+        assert_eq!(
+            open_poke(&sealed, &bob, 2, Some(&alice_bundle)),
+            Ok("hello".into())
+        );
+        assert_eq!(open_poke(&sealed, &carol, 3, Some(&alice_bundle)), Err(Invalid));
+        // Unknown sender, someone else's bundle, or an altered outside.
+        assert_eq!(open_poke(&sealed, &bob, 2, None), Err(Invalid));
+        assert_eq!(open_poke(&sealed, &bob, 2, Some(&carol_bundle)), Err(Invalid));
+        let mut late = sealed.clone();
+        late.sent_at = 6;
+        assert_eq!(open_poke(&late, &bob, 2, Some(&alice_bundle)), Err(Invalid));
+        let mut forged = sealed.clone();
+        forged.from = 3;
+        assert_eq!(open_poke(&forged, &bob, 2, Some(&alice_bundle)), Err(Invalid));
+        assert!(seal_poke(&alice, 1, 2, &[&bob_bundle], "  ", 5).is_err());
+        assert!(seal_poke(&alice, 1, 2, &[&bob_bundle], &"x".repeat(101), 5).is_err());
+        assert!(seal_poke(&alice, 1, 2, &[&carol_bundle], "hi", 5).is_err());
     }
 }
