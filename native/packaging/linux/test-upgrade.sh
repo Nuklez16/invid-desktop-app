@@ -61,7 +61,7 @@ if package --install "$bridge" >"$scratch/downgrade" 2>&1; then
 fi
 grep -q 'Downgrading Invid Desktop' "$scratch/downgrade"
 sha256sum -c "$scratch/native.sha"
-[[ $(status) == '1.1.0~dev1 installed' ]]
+[[ $(status) == "$version installed" ]]
 if [[ -n ${INVID_TEST_SHELL_RUNNER:-} ]]; then
     INVID_TEST_SHELL="$app" bash "$INVID_TEST_SHELL_RUNNER"
 fi

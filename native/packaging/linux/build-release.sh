@@ -34,8 +34,10 @@ rpm="$root/native/packaging/rpm"
 deb_name="Invid.Desktop_${version}_amd64.deb"
 rpm_name="Invid.Desktop-${version}-1.x86_64.rpm"
 image_name="Invid.Desktop_${version}_amd64.AppImage"
-mv -- "$("$debian/build-deb.sh" "$binary" "$scratch" "$version")" "$out/$deb_name"
-mv -- "$("$rpm/build.sh" "$binary" "$scratch" "$version")" "$out/$rpm_name"
+built_deb=$("$debian/build-deb.sh" "$binary" "$scratch" "$version")
+built_rpm=$("$rpm/build.sh" "$binary" "$scratch" "$version")
+mv -- "$built_deb" "$out/$deb_name"
+mv -- "$built_rpm" "$out/$rpm_name"
 "$root/native/packaging/appimage/build.sh" "$binary" "$out/$image_name"
 (
     cd "$out"
