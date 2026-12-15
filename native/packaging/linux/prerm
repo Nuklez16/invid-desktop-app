@@ -1,0 +1,25 @@
+#!/bin/sh
+# The installed package sees a proposed replacement before its files change.
+set -eu
+
+case "${1-}" in
+    upgrade)
+        previous='@VERSION@'
+        next=${2-}
+        ;;
+    failed-upgrade)
+        # dpkg may consult the incoming package after the old prerm rejects it.
+        previous=${2-}
+        next='@VERSION@'
+        ;;
+    *) exit 0 ;;
+esac
+
+if ! dpkg --validate-version "$previous" || ! dpkg --validate-version "$next"; then
+    echo "Cannot determine the Invid Desktop package versions." >&2
+    exit 1
+fi
+if ! dpkg --compare-versions "$previous" le "$next"; then
+    echo "Downgrading Invid Desktop from $previous to $next is not supported." >&2
+    exit 1
+fi

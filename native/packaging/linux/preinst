@@ -1,0 +1,26 @@
+#!/bin/sh
+# The package version is inserted by build-deb.sh.
+set -eu
+
+case "${1-}" in
+    install)
+        # A clean installation has no old package version.
+        [ -n "${2-}" ] || exit 0
+        ;;
+    upgrade) ;;
+    *) exit 0 ;;
+esac
+
+previous=${2-}
+if ! dpkg --validate-version "$previous"; then
+    echo "Cannot determine the previous Invid Desktop package version." >&2
+    exit 1
+fi
+if ! dpkg --compare-versions "$previous" ge 1.0.0; then
+    echo "Install and run the Invid Desktop 1.0.0 bridge before installing this native package." >&2
+    exit 1
+fi
+if ! dpkg --compare-versions "$previous" le '@VERSION@'; then
+    echo "Downgrading Invid Desktop from $previous to @VERSION@ is not supported." >&2
+    exit 1
+fi

@@ -235,3 +235,21 @@ A private PipeWire sink recorded a signed-out preview with peak amplitude 3539 o
 ### Windows development installer
 
 Run `bash native/packaging/windows/test-compile.sh` on Linux with NSIS. NSIS 3.11 compiled the per-user installer using a synthetic MinGW executable, and rejected an omitted version. No installer was run. The source stages replacements alongside the installed files and retains bridge recovery files. It only checks the handoff file's presence and size. The app must authenticate the contents with DPAPI. Test a fresh interactive installation, bridge upgrade, missing or damaged handoff, locked executable, interrupted replacement, downgrade, reinstall and uninstall in a disposable Windows VM with the real GPUI binary. Confirm profile preservation and recovery before signing.
+
+### Linux development packages
+
+From the repository root, use a trusted, locally built Linux x86-64 shell and an empty output directory. Debian needs dpkg-dev on a matching build host. RPM needs rpmbuild and its ELF dependency generator. The AppImage builder uses the existing bundler plugin and the first 944632 bytes of the 1.0.0 AppImage as its runtime. Set `INVID_APPIMAGE_PLUGIN` and `INVID_BRIDGE_IMAGE` for alternate local paths. Both inputs are checksum checked before use.
+
+```bash
+out=$(mktemp -d)
+shell=native/target/debug/invid-shell
+native/packaging/linux/build-deb.sh "$shell" "$out"
+native/packaging/rpm/build.sh "$shell" "$out"
+native/packaging/appimage/build.sh "$shell" "$out/Invid.Desktop-dev_amd64.AppImage"
+native/packaging/test-linux.sh "$shell" "$out"
+python3 scripts/test-linux-packages.py --native-dir "$out"
+```
+
+The extracted binaries matched byte for byte. Debian and RPM guard fixtures accepted a fresh install, the bridge and a reinstall, and rejected older builds and downgrades. The RPM check also passed with 1.0.0 metadata in a private RPM database. The AppImage builder rejected a bad runtime checksum. The extracted AppRun passed `scripts/test-native-profile.sh` using the absolute `INVID_TEST_SHELL` override. Temporary signatures passed verification under the disposable key and failed under the production public key.
+
+These are unsigned development artifacts. The local debug binary requires glibc 2.39 and host graphics and audio libraries. Test a compatible build on the oldest target systems, mounted AppImage startup, package-manager upgrades and recovery on disposable installations before release. The package guards check versions only. The app still authenticates the handoff.

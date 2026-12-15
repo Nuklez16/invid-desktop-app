@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Inspect local packages without installing them or writing a system RPM database.
+set -euo pipefail
+if [[ $# != 2 ]]; then
+    echo "Usage: $0 PATH_TO_INVID_SHELL PACKAGE_DIRECTORY" >&2
+    exit 2
+fi
+binary=$(realpath -e "$1")
+out=$(realpath -e "$2")
+scratch=$(mktemp -d)
+trap 'find "$scratch" -depth -delete' EXIT
+cd "$scratch"
+dpkg-deb -R "$out"/*_amd64.deb deb
+(cd deb && md5sum -c DEBIAN/md5sums)
+mkdir rpm app
+rpm2cpio "$out"/*.x86_64.rpm | (cd rpm && cpio --quiet -id)
+(cd app && "$out"/*_amd64.AppImage --appimage-extract >/dev/null)
+for exe in deb/usr/bin/invid-desktop-app rpm/usr/bin/invid-desktop-app app/squashfs-root/AppRun; do
+    test -x "$exe"
+    cmp "$binary" "$exe"
+done
+cmp {deb,rpm}/usr/share/applications/au.invid.desktop.desktop
+rpm -qp --qf '%{PREIN}\n' "$out"/*.x86_64.rpm >pre
+# Supply only the installed version from a fixture. Compare using actual rpm.
+export REAL_RPM
+REAL_RPM=$(command -v rpm)
+mkdir bin
+cat > bin/rpm <<'MOCK'
+#!/bin/sh
+if [ "$1" = -q ]; then
+    printf '%s\n' "$PREVIOUS"
+else
+    exec "$REAL_RPM" "$@"
+fi
+MOCK
+chmod +x bin/rpm
+export PATH="$scratch/bin:$PATH"
+reject() {
+    if "$@" 2>/dev/null; then
+        echo "Unexpectedly accepted $*" >&2
+        exit 1
+    fi
+}
+deb/DEBIAN/preinst install
+sh pre 1
+for version in 1.0.0 '1.1.0~dev1'; do
+    deb/DEBIAN/preinst upgrade "$version"
+    PREVIOUS="0:$version-1" sh pre 2
+done
+for version in 0.9.9 '1.0.0~rc1' 1.1.0 2.0.0 ''; do
+    reject deb/DEBIAN/preinst upgrade "$version"
+    reject env PREVIOUS="$version" sh pre 2
+done
+reject deb/DEBIAN/prerm upgrade 1.0.0
+reject deb/DEBIAN/prerm failed-upgrade 2.0.0
+echo 'All three installed payloads match. Package upgrade guard fixtures passed.'
