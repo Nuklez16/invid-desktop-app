@@ -1,4 +1,4 @@
-//! Single-line GPUI text entry. Secret bytes never become GPUI text or
+//! GPUI text entry. Secret bytes never become GPUI text or
 //! surrounding text supplied to the compositor.
 use super::ServerList;
 use gpui::{Bounds, Context, EntityInputHandler, Pixels, Point, UTF16Selection, Window};
@@ -21,6 +21,7 @@ pub enum Step {
     Remove(usize),
     /// A message for the open text channel: shown as typed.
     Message,
+    Inbox,
     /// A new saved server: its address, then an optional display name.
     Address,
     Name(String),
@@ -72,7 +73,7 @@ impl Prompt {
             Step::Trust { changed: true, .. } => "This server’s identity changed".into(),
             Step::Trust { .. } => "Check this server’s identity".into(),
             Step::Remove(_) => "Remove this saved server?".into(),
-            Step::Message => "Message".into(),
+            Step::Message | Step::Inbox => "Message".into(),
             Step::Address => "Server address · example.com, example.com:9000 or [::1]:9987".into(),
             Step::Name(_) => "Display name · optional, Enter to skip".into(),
             Step::Ask(label) => (*label).into(),
@@ -89,7 +90,12 @@ impl Prompt {
     fn plain(&self) -> bool {
         matches!(
             self.step,
-            Step::Username | Step::Message | Step::Address | Step::Name(_) | Step::Ask(_)
+            Step::Username
+                | Step::Inbox
+                | Step::Message
+                | Step::Address
+                | Step::Name(_)
+                | Step::Ask(_)
         )
     }
     pub fn display(&self) -> String {
@@ -119,7 +125,9 @@ impl Prompt {
             .unwrap_or_else(|| self.selected.clone());
         if self.confirms()
             || text.len() > 65536
-            || text.chars().any(char::is_control)
+            || text
+                .chars()
+                .any(|c| c.is_control() && !(matches!(self.step, Step::Inbox) && c == '\n'))
             || !self.valid(&r)
         {
             return;
@@ -182,16 +190,18 @@ impl ServerList {
     /// The prompt when one is open, else the inbox's box while it is open,
     /// else the open text channel's message box.
     fn editor(&self) -> Option<&Prompt> {
+        if self.prompt.is_none() && self.inbox.open {
+            return self.inbox.editor();
+        }
         self.prompt
             .as_ref()
-            .or(self.inbox.editor())
             .or(self.people.editor())
             .or(self.text.as_ref().map(|t| &t.draft))
     }
     fn editor_mut(&mut self) -> Option<&mut Prompt> {
         match &mut self.prompt {
             Some(p) => Some(p),
-            None if self.inbox.editor().is_some() => self.inbox.editor_mut(),
+            None if self.inbox.open => self.inbox.editor_mut(),
             None if self.people.ask.is_some() => self.people.editor_mut(),
             None => self.text.as_mut().map(|t| &mut t.draft),
         }

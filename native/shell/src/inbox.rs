@@ -48,6 +48,7 @@ pub struct Open {
     pub chosen: Option<usize>,
     /// The message being edited in the box.
     pub editing: Option<u64>,
+    reply: Option<u64>,
     scroll: gpui::UniformListScrollHandle,
     shown: usize,
     loading_older: bool,
@@ -57,6 +58,7 @@ pub struct Open {
 pub struct State {
     pub open: bool,
     gone: bool,
+    sending: Option<Arc<()>>,
     core: Option<Inbox>,
     me: Option<u64>,
     pub pane: Pane,
@@ -85,6 +87,7 @@ impl Default for State {
         Self {
             open: false,
             gone: false,
+            sending: None,
             core: None,
             me: None,
             pane: Pane::default(),
@@ -111,7 +114,7 @@ impl Default for State {
 impl State {
     /// The box typed into while the inbox is open.
     pub fn editor(&self) -> Option<&Prompt> {
-        if !self.open {
+        if !self.open || self.sending.is_some() {
             return None;
         }
         match &self.compose {
@@ -120,7 +123,7 @@ impl State {
         }
     }
     pub fn editor_mut(&mut self) -> Option<&mut Prompt> {
-        if !self.open {
+        if !self.open || self.sending.is_some() {
             return None;
         }
         match &mut self.compose {
@@ -137,6 +140,7 @@ impl State {
     fn close(&mut self) {
         self.open = false;
         self.gone = false;
+        self.sending = None;
         self.people_poll = None;
         self.thread = None;
         self.compose = None;
@@ -292,6 +296,10 @@ pub fn message_line(m: &Message, me: Option<u64>) -> String {
     line
 }
 
+fn can_reply(m: &Message) -> bool {
+    !m.deleted && !m.system && m.sender_id.is_some()
+}
+
 fn person_label(p: &Person) -> String {
     let mut line = format!("{}{}", presence(p.presence), p.username);
     if let Some(seen) = &p.last_seen {
@@ -399,6 +407,7 @@ impl ServerList {
         if error == Error::Gone {
             self.inbox.thread = None;
             self.inbox.confirm = None;
+            self.inbox.sending = None;
             self.inbox.gone = true;
             self.inbox.status.clear();
             return;
@@ -414,6 +423,7 @@ impl ServerList {
 
     pub(super) fn open_conversation(&mut self, id: String, name: String, cx: &mut Context<Self>) {
         let Some(core) = &self.inbox.core else { return };
+        self.inbox.sending = None;
         self.inbox.gone = false;
         self.inbox.reading.store(true, Ordering::Relaxed);
         let mut poll = core.watch_thread(id.clone(), self.inbox.reading.clone());
@@ -437,9 +447,10 @@ impl ServerList {
             thread: None,
             messages: Vec::new(),
             has_more: false,
-            draft: Prompt::new(Step::Message),
+            draft: Prompt::new(Step::Inbox),
             chosen: None,
             editing: None,
+            reply: None,
             scroll: Default::default(),
             shown: 0,
             loading_older: false,
@@ -466,6 +477,12 @@ impl ServerList {
         }
         if !thread.name.trim().is_empty() {
             open.name = thread.name.trim().to_owned();
+        }
+        if open
+            .reply
+            .is_some_and(|id| !open.messages.iter().any(|m| m.id == id && can_reply(m)))
+        {
+            open.reply = None;
         }
         open.thread = Some(thread);
         // Read now: the list shows it without waiting for its refresh.
@@ -534,7 +551,63 @@ impl ServerList {
         .detach();
     }
 
+    fn submit_draft<T: 'static>(
+        &mut self,
+        job: impl Future<Output = Result<T, Error>> + 'static,
+        done: impl FnOnce(&mut ServerList, T, &mut Context<ServerList>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let token = Arc::new(());
+        self.inbox.sending = Some(token.clone());
+        self.inbox.status = "Sending…".into();
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |view, cx| {
+                if !view
+                    .inbox
+                    .sending
+                    .as_ref()
+                    .is_some_and(|t| Arc::ptr_eq(t, &token))
+                {
+                    return;
+                }
+                view.inbox.sending = None;
+                match result {
+                    Err(error) => view.inbox_failed(error),
+                    Ok(saved) => {
+                        view.inbox.status.clear();
+                        view.inbox.compose = None;
+                        if let Some(open) = &mut view.inbox.thread {
+                            open.draft = Prompt::new(Step::Inbox);
+                            open.editing = None;
+                            open.reply = None;
+                        }
+                        done(view, saved, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn reply_chosen(&mut self) {
+        if self.inbox.sending.is_none()
+            && let Some(open) = &mut self.inbox.thread
+            && open.editing.is_none()
+            && let Some(m) = open
+                .chosen
+                .and_then(|i| open.messages.get(i))
+                .filter(|m| can_reply(m))
+        {
+            open.reply = Some(m.id);
+        }
+    }
+
     fn send_inbox(&mut self, cx: &mut Context<Self>) {
+        if self.inbox.sending.is_some() {
+            return;
+        }
         let Some(core) = self.inbox.core.clone() else {
             return;
         };
@@ -543,10 +616,10 @@ impl ServerList {
                 return;
             }
             let (to, text) = (to.clone(), p.value.to_string());
-            self.inbox.compose = None;
+
             self.inbox.status = format!("Sending to {to}…");
             let job = core.compose(vec![to.clone()], text);
-            return self.inbox_do(
+            return self.submit_draft(
                 job,
                 move |view, (id, _), cx| {
                     view.inbox.status.clear();
@@ -559,15 +632,21 @@ impl ServerList {
         let Some(open) = &mut self.inbox.thread else {
             return;
         };
-        if open.draft.composing() || open.draft.value.trim().is_empty() {
+        if open
+            .thread
+            .as_ref()
+            .is_none_or(|t| t.blocked_either || t.account_deleted)
+            || open.draft.composing()
+            || open.draft.value.trim().is_empty()
+        {
             return;
         }
         let text = open.draft.value.to_string();
         let id = open.id.clone();
-        open.draft = Prompt::new(Step::Message);
-        if let Some(message) = open.editing.take() {
+
+        if let Some(message) = open.editing {
             let job = core.edit(id.clone(), message, text);
-            return self.inbox_do(
+            return self.submit_draft(
                 job,
                 move |view, (text, at), _cx| {
                     if let Some(m) = view
@@ -585,8 +664,8 @@ impl ServerList {
             );
         }
         self.inbox.status = "Sending…".into();
-        let job = core.send(id.clone(), text, None);
-        self.inbox_do(
+        let job = core.send(id.clone(), text, open.reply);
+        self.submit_draft(
             job,
             move |view, saved, _cx| {
                 view.inbox.status.clear();
@@ -779,7 +858,7 @@ impl ServerList {
         let Some(i) = self.inbox.person else { return };
         let friends = self.inbox.people.friends.len();
         if let Some(friend) = self.inbox.people.friends.get(i) {
-            self.inbox.compose = Some((friend.username.clone(), Prompt::new(Step::Message)));
+            self.inbox.compose = Some((friend.username.clone(), Prompt::new(Step::Inbox)));
         } else if i - friends < self.inbox.people.requests.len() {
             self.answer_request(i - friends, true, cx);
         }
@@ -831,6 +910,9 @@ impl ServerList {
         cx: &mut Context<Self>,
     ) -> bool {
         let fresh = !event.is_held;
+        if self.inbox.sending.is_some() {
+            return !ctrl;
+        }
         if self.inbox.gone {
             if k == "escape" {
                 self.inbox.gone = false;
@@ -848,6 +930,10 @@ impl ServerList {
         // Typing into the message box, the thread's or a new conversation's.
         if let Some(p) = self.inbox.editor_mut() {
             match k {
+                "enter" if event.keystroke.modifiers.shift => {
+                    p.edit(None, "\n", false, None);
+                    return true;
+                }
                 "backspace" => {
                     p.backspace();
                     return true;
@@ -858,7 +944,12 @@ impl ServerList {
                 }
                 "v" if ctrl => {
                     if let Some(value) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                        p.edit(None, &value.replace(['\n', '\r'], " "), false, None);
+                        p.edit(
+                            None,
+                            &value.replace("\r\n", "\n").replace('\r', "\n"),
+                            false,
+                            None,
+                        );
                     }
                     return true;
                 }
@@ -968,8 +1059,8 @@ impl ServerList {
             "enter" if fresh && !ctrl => self.send_inbox(cx),
             "escape" => {
                 if open.editing.take().is_some() {
-                    open.draft = Prompt::new(Step::Message);
-                } else if open.chosen.take().is_none() {
+                    open.draft = Prompt::new(Step::Inbox);
+                } else if open.reply.take().is_none() && open.chosen.take().is_none() {
                     self.inbox.thread = None;
                 }
             }
@@ -980,14 +1071,23 @@ impl ServerList {
                 }
             }
             "pageup" => self.older(cx),
-            "e" if alt && fresh => {
+            "r" if alt && fresh => self.reply_chosen(),
+            "e" if alt && fresh && open.draft.value.is_empty() && open.reply.is_none() => {
                 if let Some(m) = open
                     .chosen
                     .and_then(|i| open.messages.get(i))
                     .filter(|m| m.sender_id.is_some() && m.sender_id == me && !m.deleted)
                 {
-                    let mut draft = Prompt::new(Step::Message);
-                    draft.edit(None, &m.text.replace(['\n', '\r', '\t'], " "), false, None);
+                    let mut draft = Prompt::new(Step::Inbox);
+                    draft.edit(
+                        None,
+                        &m.text
+                            .replace("\r\n", "\n")
+                            .replace('\r', "\n")
+                            .replace('\t', " "),
+                        false,
+                        None,
+                    );
                     open.editing = Some(m.id);
                     open.draft = draft;
                 }
@@ -1030,9 +1130,10 @@ impl ServerList {
         let handle = cx.entity();
         let focus = self.focus.clone();
         div()
+            .id("inbox-message-input")
             .relative()
-            .overflow_hidden()
-            .whitespace_nowrap()
+            .max_h(gpui::px(120.))
+            .overflow_y_scroll()
             .border_2()
             .border_color(rgb(0x9bbafa))
             .p_2()
@@ -1085,7 +1186,9 @@ impl ServerList {
         if let Some((to, p)) = &self.inbox.compose {
             let text = p.display();
             return panel
-                .child(format!("Message to {to} · Enter sends · Esc cancels"))
+                .child(format!(
+                    "Message to {to} · Shift+Enter new line · Enter sends · Esc cancels"
+                ))
                 .child(self.input_box(text, cx))
                 .into_any_element();
         }
@@ -1287,11 +1390,44 @@ impl ServerList {
                     .join(" ")
             })
             .unwrap_or_default();
-        let blocked = open.thread.as_ref().is_some_and(|t| t.blocked_either);
+        let blocked = open
+            .thread
+            .as_ref()
+            .is_none_or(|t| t.blocked_either || t.account_deleted);
+        let participants = open
+            .thread
+            .as_ref()
+            .filter(|t| t.kind == Kind::Group)
+            .map(|t| {
+                t.participants
+                    .iter()
+                    .map(|p| format!("{}{}", p.username, if p.owner { " (owner)" } else { "" }))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            });
+        let unblock = open
+            .thread
+            .as_ref()
+            .filter(|t| t.kind == Kind::Direct && t.blocked_by_me)
+            .and_then(|t| t.participants.iter().find(|p| !p.is_me && Some(p.id) != me))
+            .map(|p| (p.id, p.username.clone()));
+        let replying = open
+            .reply
+            .and_then(|id| open.messages.iter().find(|m| m.id == id));
+        let can_choose = open.editing.is_none()
+            && open
+                .chosen
+                .and_then(|i| open.messages.get(i))
+                .is_some_and(can_reply);
         let label = if open.editing.is_some() {
-            "Editing · Enter saves · Esc cancels"
+            "Editing · Enter saves · Esc cancels".into()
+        } else if let Some(m) = replying {
+            format!(
+                "Reply to {} · Esc cancels",
+                message_line(m, me).chars().take(50).collect::<String>()
+            )
         } else {
-            "Message · Enter sends"
+            "Message · Enter sends · Shift+Enter new line".to_owned()
         };
         let draft = open.draft.display();
         let scroll = open.scroll.clone();
@@ -1308,6 +1444,10 @@ impl ServerList {
                     .whitespace_nowrap()
                     .child(about.join(" · ")),
             )
+            .when_some(participants,|p,names|p.child(div().id("participants").max_h(gpui::px(72.)).overflow_y_scroll().text_sm().child(format!("Participants · {names}"))))
+            .when_some(unblock,|p,(id,name)|p.child(div().id("unblock").cursor_pointer().child(format!("Unblock {name}")).on_click(cx.listener(move|v,_,_,cx|{
+                if let Some(core)=v.inbox.core.clone(){v.inbox_do(core.block(id,false),|v,_,_|v.inbox.status="Unblocked".into(),cx);}
+            }))))
             .child(
                 uniform_list(
                     "thread-messages",
@@ -1354,7 +1494,8 @@ impl ServerList {
                 .flex_1(),
             )
             .when(!blocked, |p| {
-                p.child(div().text_sm().child(label))
+                p.when(can_choose,|p|p.child(div().id("inbox-reply").cursor_pointer().child("Reply · Alt+R").on_click(cx.listener(|v,_,_,cx|{v.reply_chosen();cx.notify();}))))
+                .child(div().text_sm().child(label))
                     .child(self.input_box(draft, cx))
             })
             .child(div().text_sm().text_color(rgb(0xc3c3cb)).child(format!(
@@ -1474,9 +1615,28 @@ mod tests {
     }
 
     #[test]
+    fn inbox_drafts_accept_line_breaks_and_only_people_can_be_quoted() {
+        let mut p = Prompt::new(Step::Inbox);
+        p.edit(None, "one\n🙂", false, None);
+        assert_eq!(p.display(), "one\n🙂");
+        p.edit(None, "\0", false, None);
+        assert_eq!(p.display(), "one\n🙂");
+        let mut other = Prompt::new(Step::Message);
+        other.edit(None, "one\ntwo", false, None);
+        assert!(other.value.is_empty());
+        let mut m = message();
+        assert!(can_reply(&m));
+        m.deleted = true;
+        assert!(!can_reply(&m));
+        m.deleted = false;
+        m.system = true;
+        assert!(!can_reply(&m));
+    }
+
+    #[test]
     fn the_inbox_editor_exists_only_while_open() {
         let mut state = State {
-            compose: Some(("mira".into(), Prompt::new(Step::Message))),
+            compose: Some(("mira".into(), Prompt::new(Step::Inbox))),
             ..Default::default()
         };
         assert!(state.editor().is_none());

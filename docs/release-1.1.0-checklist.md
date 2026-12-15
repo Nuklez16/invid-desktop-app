@@ -81,7 +81,8 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 - [~] GPUI message actions, including pin and unpin.
 - [ ] Text channel extras: attachment transfers and threads.
 - [~] Invid.au messaging: inbox, threads, send/edit/delete/react, pin/mute/archive, friends and requests, block, compose from friends; polling with backoff.
-- [ ] Messaging extras: reply control, group participants, "To:" people picker, unblock control, multi-line composer, mention and emoji pickers, spelling, photos and GIFs (upload, fetch, gallery), drag and drop, downloads.
+- [~] Inbox replies, group participants, unblock and multiline composition.
+- [ ] Messaging extras: "To:" people picker, mention and emoji pickers, spelling, photos and GIFs (upload, fetch, gallery), drag and drop, downloads.
 - [x] Closed or inaccessible conversation ends polling and shows a dedicated error (fixture tested).
 - [ ] Notifications, unread badges, sounds, taskbar.
 

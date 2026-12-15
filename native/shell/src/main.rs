@@ -401,7 +401,7 @@ impl ServerList {
             Step::Password(name) => AccountRequest::Login(name, p.value, self.remember),
             Step::Code(c) => AccountRequest::Verify(c, p.value, self.remember),
             Step::Logout => AccountRequest::Logout,
-            Step::Message | Step::Ask(_) => return,
+            Step::Inbox | Step::Message | Step::Ask(_) => return,
         };
         self.account_busy = true;
         let job = self.discovery.account(request);
