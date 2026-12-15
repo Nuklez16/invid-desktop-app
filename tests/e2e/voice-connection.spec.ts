@@ -511,8 +511,16 @@ test("giving up: fifteen failed attempts end in Couldn't reconnect, and Try agai
   const gaveUp = pane(page, "Couldn't reconnect");
   const started = Date.now();
   let clicks = 0;
-  while (!(await gaveUp.isVisible()) && clicks < 40) {
-    if (await card.getByRole("button", { name: "Retry now" }).click({ timeout: 2_000 }).then(() => true, () => false)) clicks += 1;
+  // A click can finish before the previous attempt leaves the UI. Wait
+  // for each attempt to advance so a slow engine cannot spend the click budget.
+  const status = card.getByRole("status");
+  while (!(await gaveUp.isVisible()) && clicks < 15) {
+    await expect(status.or(gaveUp)).toContainText(/Awaiting connect retry|Couldn't reconnect/, { timeout: 15_000 });
+    if (await gaveUp.isVisible()) break;
+    const current = await status.innerText();
+    await card.getByRole("button", { name: "Retry now" }).click();
+    clicks += 1;
+    await expect(status.or(gaveUp)).not.toHaveText(current, { timeout: 15_000 });
   }
   await expect(gaveUp).toBeVisible();
   console.log(`gave up after ${clicks} Retry now clicks in ${Math.round((Date.now() - started) / 1000)} s`);
@@ -639,6 +647,8 @@ test("banned: the reason shows, Close goes to the Connect card, and removing the
   test.setTimeout(90_000);
   const user = newUser("ana");
   const { page } = await openApp(browser, user);
+  const savedServers = () => page.evaluate(id =>
+    JSON.parse(localStorage.getItem(`invid.voice.servers.${id}`) ?? "[]"), user.id);
   await connect(page);
   const api = await operator();
   try {
@@ -656,7 +666,7 @@ test("banned: the reason shows, Close goes to the Connect card, and removing the
     await expect(card).toHaveCount(0);
     const connectCard = page.getByRole("region", { name: SERVER, exact: true });
     await expect(connectCard.getByRole("button", { name: "Connect", exact: true })).toBeVisible();
-    expect(JSON.parse(await page.evaluate(() => localStorage.getItem("invid.voice.servers") || "[]"))).toHaveLength(1);
+    expect(await savedServers()).toHaveLength(1);
 
     // Trying again is refused in the connect dialog, with the reason.
     await connectCard.getByRole("button", { name: "Connect", exact: true }).click();
@@ -676,12 +686,12 @@ test("banned: the reason shows, Close goes to the Connect card, and removing the
     await expect(confirm).toContainText(`Remove ${SERVER} (${address}) from your saved servers?`);
     await confirm.getByRole("button", { name: "Cancel" }).click();
     await expect(card).toBeVisible();
-    expect(JSON.parse(await page.evaluate(() => localStorage.getItem("invid.voice.servers") || "[]"))).toHaveLength(1);
+    expect(await savedServers()).toHaveLength(1);
     await card.getByRole("button", { name: "Remove from saved servers" }).click();
     await page.getByRole("dialog", { name: "Remove saved server" }).getByRole("button", { name: "Remove" }).click();
     await expect(card).toHaveCount(0);
     await expect(sidebar(page)).toContainText("No saved servers yet");
-    expect(JSON.parse(await page.evaluate(() => localStorage.getItem("invid.voice.servers") || "[]"))).toHaveLength(0);
+    expect(await savedServers()).toHaveLength(0);
   } finally {
     await api.delete(`/api/bans/${user.id}`);
   }
@@ -695,6 +705,8 @@ test("connected elsewhere: a second window of the same device takes the connecti
   // Same browser profile, so the same device: a second window of the app.
   const { page: second } = await openApp(browser, user, first.context());
   await second.getByRole("button", { name: "Voice", exact: true }).click();
+  await second.getByRole("dialog", { name: "Sync your saved servers?" })
+    .getByRole("button", { name: "Cancel" }).click({ timeout: 10_000 });
   await second.getByRole("region", { name: SERVER, exact: true }).getByRole("button", { name: "Connect", exact: true }).click();
   await expect(second.getByRole("region", { name: SERVER, exact: true })).toBeVisible({ timeout: 20_000 });
 
