@@ -85,12 +85,21 @@ pub(super) fn detect() -> Option<Installation> {
 
 fn appimage(executable: &Path) -> Option<Image> {
     let directory = PathBuf::from(env::var_os("APPDIR")?);
-    if !directory.is_absolute()
-        || directory.join("usr/bin/invid-shell").canonicalize().ok()? != executable
-    {
+    if !is_appimage_payload(&directory, executable) {
         return None;
     }
     Image::open(env::var_os("APPIMAGE")?.into()).ok()
+}
+
+fn is_appimage_payload(directory: &Path, executable: &Path) -> bool {
+    directory.is_absolute()
+        && directory
+            .canonicalize()
+            .is_ok_and(|directory| executable.starts_with(directory))
+        && directory
+            .join("AppRun")
+            .canonicalize()
+            .is_ok_and(|target| target == executable)
 }
 
 pub(super) fn acknowledge_restart() -> io::Result<()> {
@@ -350,6 +359,23 @@ impl Drop for Replacement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognizes_the_packaged_apprun_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("usr/bin/invid-desktop-app");
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::write(&executable, b"payload").unwrap();
+        std::os::unix::fs::symlink("usr/bin/invid-desktop-app", dir.path().join("AppRun")).unwrap();
+        assert!(is_appimage_payload(
+            dir.path(),
+            &executable.canonicalize().unwrap()
+        ));
+        assert!(!is_appimage_payload(
+            dir.path(),
+            &env::current_exe().unwrap()
+        ));
+    }
 
     fn image(dir: &Path) -> Image {
         let path = dir.join("Invid.AppImage");
