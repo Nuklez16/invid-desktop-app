@@ -307,3 +307,17 @@ On 15 December 2026 two browser profiles with the protected native engine exchan
 ### Browser reruns on 15 December 2026
 
 The Linux preview ran 230 frontend unit tests and 34 desktop and setup browser cases successfully. The voice suite ran with Chromium, the protected preview engine and private test profiles. Across the initial run and targeted reruns, all 59 voice cases passed, including the optional 1.0.0 to native upgrade fixture. The reruns cover every failed or previously unexecuted case. The browser tests now answer sync consent and voice transfer prompts, check bookmarks under the signed-in account, and wait for the retry counter to advance between manual attempts. They cover the legacy client used for migration. GPUI desktop validation remains separate.
+
+### Release channel verification on 15 December 2026
+
+For Linux, Windows and the voice server, the public `latest.json` and `stable-v1.json` pairs were byte-identical at 1.0.0. Verified the signatures and content hashes of the four archived desktop packages against the live feeds. The server's pinned key verified its feed, and the two archived server packages matched its sizes and hashes. Both GitHub releases also remained at v1.0.0.
+
+The Linux and Windows signing jobs still call Tauri. Their output would contain the old client. The native DEB and RPM are development packages. The `invid-update` crate checks individual artifacts, but the GPUI shell does not yet perform the startup feed check or installation. Before publishing, verify that signed updates install the intended native executable from 1.0.0 and that an installed native client can take a subsequent signed update. Preserve the 1.0.0 legacy feed.
+
+[Server CI](https://github.com/Nuklez16/invid-voice-server/actions/runs/49496958247) passed the native and Node tests and the Ubuntu 22.04 private-root package rehearsal. [Windows server checks](https://github.com/Nuklez16/invid-voice-server/actions/runs/49496282249) covered the native workspace and the earlier bridge packages. The native 1.1.0 service and tray installers still need installed-copy tests.
+
+### MSVC and GPUI on Windows Server 2025
+
+[Hosted run 49500854593](https://github.com/Nuklez16/invid-desktop-app/actions/runs/49500854593) passed all five test jobs on 15 December 2026. Both signing and publication were disabled. The Windows Server 2025 job built the native GPUI shell with MSVC, ran direct discovery checks and started it with a synthetic DPAPI handoff. Windows UI Automation expanded, collapsed and reopened Account, then invoked Quit Invid. The process exited with code zero. After removing the handoff the probe repeated the checks using the imported native profile. Both launches verified a responsive window, unchanged protected bytes and absence of WebView2 and WebKitGTK modules.
+
+This uncovered two test issues and an app issue. A window close can minimize to tray, Windows PowerShell could lose the exit code, and the expandable Account control needed handlers for accessibility actions. The test retains the process handle and checks explicit Quit on each launch. The installed bridge jobs passed on Windows Server 2022 and 2025. Native NSIS installation, Windows 11, interactive input methods and physical capture and call tests remain outstanding.
