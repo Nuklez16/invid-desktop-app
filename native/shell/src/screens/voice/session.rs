@@ -1,0 +1,1193 @@
+//! The state behind Voice mode (1.0.0's `useVoiceUi` and the parts of
+//! `VoiceClient` the screens read): saved servers, the server on screen, the
+//! live connection and its view from the core, why a connection ended, the
+//! connect dialog's steps, drafts, pictures, sounds and notifications.
+//! One per window, so it survives switching to Messages and back. Views
+//! observe it; nothing here blocks the UI thread.
+use super::model::{self, Ended, Phase, Reconnect};
+use super::pictures::Pictures;
+use super::sounds::Sounds;
+use crate::ui::{Toast, toast};
+use gpui::{App, AppContext, Context, EventEmitter, SystemNotification, Task};
+use invid_core::{
+    community::{Request, Service},
+    discovery::{Discovery, Failure},
+    migration::NativeProfile,
+    session::{Error, Remote, Update, View},
+    sidebar::Row,
+    voice::Command,
+};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use zeroize::Zeroizing;
+
+/// The tag of voice message notifications, so a newer one replaces the last.
+pub const NOTIFICATION_TAG: &str = "invid-channel";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Saved {
+    pub name: String,
+    pub address: String,
+    pub startup: bool,
+}
+
+impl Saved {
+    /// A saved server's name, or its address when it has none yet.
+    pub fn label(&self) -> &str {
+        if self.name.is_empty() {
+            &self.address
+        } else {
+            &self.name
+        }
+    }
+}
+
+/// The connection the app has open or is opening.
+pub struct Live {
+    pub index: usize,
+    /// None once connected.
+    pub phase: Option<Phase>,
+    /// The latest view; kept while reconnecting for the server's name.
+    pub view: Option<View>,
+    pub remote: Option<Remote>,
+    /// It was connected at least once: a later failure ends on its page,
+    /// an earlier one goes back to the connect dialog.
+    pub opened: bool,
+    /// Join the default channel once connected (a fresh connect).
+    pub land: bool,
+}
+
+impl Live {
+    pub fn connected(&self) -> bool {
+        self.phase.is_none() && self.view.is_some()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EndedAt {
+    pub index: usize,
+    pub name: String,
+    pub address: String,
+    pub why: Ended,
+}
+
+/// The connect dialog's step (`ConnectDialog`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    Address,
+    Trust {
+        fingerprint: [u8; 32],
+        changed: bool,
+    },
+    ConfirmReset,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Flow {
+    /// The saved server being connected to, once known.
+    pub index: Option<usize>,
+    /// What the address field starts with.
+    pub address: String,
+    pub step: Step,
+    pub needs_password: bool,
+    pub busy: bool,
+    pub error: Option<String>,
+    pub keys_failed: bool,
+}
+
+struct Backend {
+    profile: Arc<NativeProfile>,
+    discovery: Arc<Discovery>,
+}
+
+/// Something the screen should do once (focus a field, show a dialog).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SessionEvent {
+    /// The person was poked: who, and their note.
+    Poked(String, String),
+    /// A channel was created; select it if it is a text channel.
+    Created(String),
+    /// The toggle-share hotkey asks for the share popover.
+    OpenShare,
+}
+
+pub struct VoiceSession {
+    backend: Option<Backend>,
+    pub saved: Vec<Saved>,
+    /// The server on screen, by index; None falls back to the live one,
+    /// else the ended one, else the first saved.
+    viewed: Option<usize>,
+    pub live: Option<Live>,
+    pub ended: Option<EndedAt>,
+    /// The channel whose text is shown.
+    selected: Option<String>,
+    pub flow: Option<Flow>,
+    pub drafts: HashMap<String, String>,
+    pub pictures: gpui::Entity<Pictures>,
+    pub(super) sounds: Option<Sounds>,
+    pub hotkeys: super::hotkeys::Hotkeys,
+    generation: u64,
+    task: Option<Task<()>>,
+    /// The window has the focus, and the channel shown on screen.
+    pub focused: bool,
+    pub visible: Option<String>,
+    /// Notifications and sounds are muted from the tray.
+    pub quiet: bool,
+    last_alert: u64,
+    results: (u64, u64),
+    pokes: u64,
+    /// The person's own user id once known.
+    pub me: Option<u64>,
+    /// A fixed "now" for previews, so captures don't change.
+    pub frozen: Option<Instant>,
+    /// A fixture's next reconnect attempt, after `frozen`.
+    pub fixture_retry: Option<Duration>,
+    /// The old device to remove once a key reset has connected again.
+    pending_removal: Option<String>,
+}
+
+impl EventEmitter<SessionEvent> for VoiceSession {}
+
+impl VoiceSession {
+    pub fn new(
+        profile: Arc<NativeProfile>,
+        discovery: Arc<Discovery>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let pictures = cx.new(|_| Pictures::new(Some(discovery.avatars())));
+        let sounds = Some(Sounds::new(&profile));
+        let mut this = Self::blank(pictures, cx);
+        this.sounds = sounds;
+        this.backend = Some(Backend { profile, discovery });
+        this.refresh_saved();
+        this
+    }
+
+    fn blank(pictures: gpui::Entity<Pictures>, _cx: &mut Context<Self>) -> Self {
+        Self {
+            backend: None,
+            saved: Vec::new(),
+            viewed: None,
+            live: None,
+            ended: None,
+            selected: None,
+            flow: None,
+            drafts: HashMap::new(),
+            pictures,
+            sounds: None,
+            generation: 0,
+            task: None,
+            focused: true,
+            visible: None,
+            quiet: false,
+            last_alert: 0,
+            results: (0, 0),
+            pokes: 0,
+            me: None,
+            frozen: None,
+            fixture_retry: None,
+            pending_removal: None,
+            hotkeys: Default::default(),
+        }
+    }
+
+    /// A session with no core behind it, for previews and tests.
+    pub fn fixture(
+        saved: Vec<Saved>,
+        live: Option<Live>,
+        ended: Option<EndedAt>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let pictures = cx.new(|_| Pictures::new(None));
+        let mut this = Self::blank(pictures, cx);
+        this.saved = saved;
+        this.me = live
+            .as_ref()
+            .and_then(|l| l.view.as_ref())
+            .map(|v| v.board.standing.me);
+        this.live = live;
+        this.ended = ended;
+        this.frozen = Some(Instant::now());
+        this
+    }
+
+    pub fn profile(&self) -> Option<&Arc<NativeProfile>> {
+        self.backend.as_ref().map(|b| &b.profile)
+    }
+
+    pub fn now(&self) -> Instant {
+        self.frozen.unwrap_or_else(Instant::now)
+    }
+
+    fn refresh_saved(&mut self) {
+        let Some(b) = &self.backend else { return };
+        let startup = b.profile.startup_index();
+        self.saved = b
+            .profile
+            .server_names()
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| Saved {
+                name,
+                address: b.discovery.address(i).unwrap_or_default(),
+                startup: startup == Some(i),
+            })
+            .collect();
+    }
+
+    // ---- What is on screen ------------------------------------------------
+
+    /// The server on screen, by index into `saved`.
+    pub fn viewed(&self) -> Option<usize> {
+        self.viewed
+            .filter(|i| *i < self.saved.len())
+            .or(self.live.as_ref().map(|l| l.index))
+            .or(self.ended.as_ref().map(|e| e.index))
+            .or((!self.saved.is_empty()).then_some(0))
+    }
+
+    /// Whether the server on screen is the live one.
+    pub fn here(&self) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|l| Some(l.index) == self.viewed())
+    }
+
+    /// The ended connection, when it is the server on screen.
+    pub fn ended_here(&self) -> Option<&EndedAt> {
+        self.ended
+            .as_ref()
+            .filter(|e| !self.here() && Some(e.index) == self.viewed())
+    }
+
+    /// The live view while connected to the server on screen.
+    pub fn connected_view(&self) -> Option<&View> {
+        self.live
+            .as_ref()
+            .filter(|l| l.connected() && self.here())
+            .and_then(|l| l.view.as_ref())
+    }
+
+    /// The live view, wherever it is (the voice bar shows on every screen).
+    pub fn view(&self) -> Option<&View> {
+        self.live.as_ref().and_then(|l| l.view.as_ref())
+    }
+
+    /// The live server's name as the person knows it: its own name once
+    /// connected, else the saved one (`serverLabel`).
+    pub fn live_name(&self) -> String {
+        let Some(live) = &self.live else {
+            return String::new();
+        };
+        if let Some(v) = &live.view
+            && !v.community.server.name.is_empty()
+        {
+            return v.community.server.name.clone();
+        }
+        self.saved
+            .get(live.index)
+            .map(|s| s.label().to_owned())
+            .unwrap_or_default()
+    }
+
+    /// The name of the server on screen.
+    pub fn viewed_name(&self) -> String {
+        if self.here() {
+            return self.live_name();
+        }
+        if let Some(e) = self.ended_here() {
+            return if e.name.is_empty() {
+                e.address.clone()
+            } else {
+                e.name.clone()
+            };
+        }
+        self.viewed()
+            .and_then(|i| self.saved.get(i))
+            .map(|s| s.label().to_owned())
+            .unwrap_or_default()
+    }
+
+    pub fn viewed_address(&self) -> String {
+        self.viewed()
+            .and_then(|i| self.saved.get(i))
+            .map(|s| s.address.clone())
+            .or_else(|| self.ended.as_ref().map(|e| e.address.clone()))
+            .unwrap_or_default()
+    }
+
+    /// The phase of the connection on screen, with the reconnect details
+    /// filled in from the core.
+    pub fn phase(&self) -> Option<Phase> {
+        let live = self.live.as_ref().filter(|_| self.here())?;
+        match live.phase.clone()? {
+            Phase::Reconnecting(mut r) => {
+                if let Some(remote) = &live.remote {
+                    r.trying = remote.next_retry().is_none();
+                    r.restarting = remote.restarting();
+                }
+                Some(Phase::Reconnecting(r))
+            }
+            p => Some(p),
+        }
+    }
+
+    /// The live connection's phase (for the voice bar on other screens).
+    pub fn live_phase(&self) -> Option<Phase> {
+        let live = self.live.as_ref()?;
+        match live.phase.clone()? {
+            Phase::Reconnecting(mut r) => {
+                if let Some(remote) = &live.remote {
+                    r.trying = remote.next_retry().is_none();
+                    r.restarting = remote.restarting();
+                }
+                Some(Phase::Reconnecting(r))
+            }
+            p => Some(p),
+        }
+    }
+
+    /// When the next reconnect attempt is due.
+    pub fn next_retry(&self) -> Option<Instant> {
+        if let (Some(at), Some(wait)) = (self.frozen, self.fixture_retry) {
+            return Some(at + wait);
+        }
+        self.live.as_ref()?.remote.as_ref()?.next_retry()
+    }
+
+    /// The channel whose text is shown: the chosen one, else the voice
+    /// channel this person is in, else the default, else the first.
+    pub fn shown(&self) -> Option<String> {
+        let view = self.connected_view()?;
+        let ids = || view.channels.iter().filter_map(model::channel);
+        let has = |id: &str| ids().any(|c| c.id == id);
+        self.selected
+            .clone()
+            .filter(|id| has(id))
+            .or_else(|| view.voice.channel.clone().filter(|id| has(id)))
+            .or_else(|| {
+                ids()
+                    .find(|c| c.details.is_default)
+                    .map(|c| c.id.to_owned())
+            })
+            .or_else(|| ids().next().map(|c| c.id.to_owned()))
+    }
+
+    pub fn select(&mut self, channel: String, cx: &mut Context<Self>) {
+        self.selected = Some(channel);
+        cx.notify();
+    }
+
+    /// Puts a saved server on screen.
+    pub fn view_server(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.viewed = Some(index);
+        if self.here()
+            && let Some(channel) = self.view().and_then(|v| v.voice.channel.clone())
+        {
+            self.selected = Some(channel);
+        }
+        cx.notify();
+    }
+
+    /// Shows the connected server and the channel the person is in.
+    pub fn show_connected(&mut self, cx: &mut Context<Self>) {
+        if let Some(live) = &self.live {
+            self.viewed = Some(live.index);
+        }
+        if let Some(channel) = self.view().and_then(|v| v.voice.channel.clone()) {
+            self.selected = Some(channel);
+        }
+        cx.notify();
+    }
+
+    // ---- Talking to the core ------------------------------------------------
+
+    /// Sends a command over the live session; nothing happens without one.
+    pub fn send(&self, command: Command) {
+        if let Some(remote) = self.live.as_ref().and_then(|l| l.remote.as_ref()) {
+            remote.voice(command);
+        }
+    }
+
+    pub fn request(&self, request: Request) {
+        self.send(Command::Community(request));
+    }
+
+    /// Connects to a saved server; a password and a channel to go back to
+    /// are optional. Replaces any other connection.
+    pub fn connect(
+        &mut self,
+        index: usize,
+        password: Option<Zeroizing<String>>,
+        channel: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = &self.backend else { return };
+        self.task = None;
+        self.generation += 1;
+        let generation = self.generation;
+        let land = channel.is_none();
+        let mut feed = backend.discovery.connect_to(index, password, channel);
+        if self.ended.as_ref().is_some_and(|e| e.index == index) {
+            self.ended = None;
+        }
+        if self.live.as_ref().is_some_and(|l| l.index != index)
+            && let Some(sounds) = &mut self.sounds
+        {
+            sounds.end("disconnected", self.quiet);
+        }
+        self.live = Some(Live {
+            index,
+            phase: Some(Phase::Connecting),
+            view: None,
+            remote: Some(feed.remote()),
+            opened: false,
+            land,
+        });
+        self.viewed = Some(index);
+        self.task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let update = feed.next().await;
+                let more = this
+                    .update(cx, |session, cx| {
+                        if session.generation != generation {
+                            return false;
+                        }
+                        session.apply(update, cx)
+                    })
+                    .unwrap_or(false);
+                if !more {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    /// One update from the core. Returns whether to keep following.
+    fn apply(&mut self, update: Option<Update>, cx: &mut Context<Self>) -> bool {
+        let Some(live) = self.live.as_mut() else {
+            return false;
+        };
+        match update {
+            Some(Update::Ready(view)) => {
+                let first = !live.opened;
+                live.opened = true;
+                live.phase = None;
+                let old = live.view.replace(view);
+                let land = std::mem::take(&mut live.land);
+                let index = live.index;
+                self.me = self.view().map(|v| v.board.standing.me);
+                if first {
+                    // The dialog closes once the connection is open.
+                    if self.flow.as_ref().is_some_and(|f| f.index == Some(index)) {
+                        self.flow = None;
+                    }
+                    self.refresh_saved();
+                    if land {
+                        self.land();
+                    }
+                    if let Some(old) = self.pending_removal.take() {
+                        self.request(Request::RemoveDevice(old));
+                    }
+                    self.bind_hotkeys(cx);
+                }
+                self.after_view(old.as_ref(), cx);
+                cx.notify();
+                true
+            }
+            Some(Update::Synchronising) => true,
+            Some(Update::Reconnecting(attempt)) => {
+                let rejoin = live
+                    .view
+                    .as_ref()
+                    .and_then(|v| {
+                        let id = v.voice.channel.as_deref()?;
+                        model::find_channel(&v.channels, id).map(|c| c.name.to_owned())
+                    })
+                    .or_else(|| match &live.phase {
+                        Some(Phase::Reconnecting(r)) => r.rejoin.clone(),
+                        _ => None,
+                    });
+                if live.phase.is_none()
+                    && let Some(s) = &mut self.sounds
+                {
+                    s.end("connection_lost", self.quiet);
+                }
+                live.phase = Some(Phase::Reconnecting(Reconnect {
+                    attempt,
+                    rejoin,
+                    ..Default::default()
+                }));
+                cx.notify();
+                true
+            }
+            Some(Update::Ended(error)) => {
+                self.ended(error, cx);
+                false
+            }
+            None => {
+                self.live = None;
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    /// Lands in the default channel after a fresh connect, unless this
+    /// account is already in voice on another device (joining would take
+    /// voice from it) or voice is offline.
+    fn land(&self) {
+        let Some(view) = self.view() else { return };
+        let me = view.board.standing.me;
+        let elsewhere = view
+            .members
+            .iter()
+            .any(|m| m.id == me && m.channel_id.is_some());
+        if elsewhere || view.community.service != Service::Running {
+            return;
+        }
+        if let Some(c) = view
+            .channels
+            .iter()
+            .filter_map(model::channel)
+            .find(|c| c.voice && c.details.is_default && c.allowed)
+        {
+            self.send(Command::Join(c.id.to_owned()));
+        }
+    }
+
+    /// What follows a new view: sounds, results, pokes, notifications and
+    /// the place to go back to on the next launch.
+    fn after_view(&mut self, old: Option<&View>, cx: &mut Context<Self>) {
+        let Some(view) = self.view().cloned() else {
+            return;
+        };
+        if let Some(s) = &mut self.sounds {
+            s.voice_feedback(
+                &view.voice,
+                &view.members,
+                &view.board,
+                old.map(|o| (&o.voice, o.members.as_slice())),
+                self.quiet,
+            );
+        }
+        // The channel followed: into the one joined.
+        if old.and_then(|o| o.voice.channel.as_ref()) != view.voice.channel.as_ref() {
+            if let Some(channel) = &view.voice.channel {
+                self.selected = Some(channel.clone());
+            }
+            if let (Some(b), Some(live)) = (&self.backend, &self.live) {
+                let name = view
+                    .voice
+                    .channel
+                    .as_deref()
+                    .and_then(|id| model::find_channel(&view.channels, id))
+                    .map(|c| c.name.to_owned());
+                let _ = b.profile.save_resume(Some((
+                    live.index,
+                    view.voice.channel.as_deref(),
+                    name.as_deref(),
+                )));
+            }
+        }
+        // Results of requests: failures as toasts (1.0.0's `act`).
+        if let Some((seq, outcome)) = &view.community.result
+            && *seq > self.results.0
+        {
+            self.results.0 = *seq;
+            if !outcome.ok && !outcome.message.is_empty() {
+                toast::show(
+                    Toast::danger("Couldn't do that", outcome.message.clone()),
+                    cx,
+                );
+            }
+        }
+        if let Some((seq, outcome)) = &view.board.result
+            && *seq > self.results.1
+        {
+            self.results.1 = *seq;
+            if let invid_core::moderation::Outcome::Refused(why) = outcome {
+                toast::show(Toast::danger("Couldn't do that", why.clone()), cx);
+            }
+        }
+        if let Some(poke) = view.board.pokes.last()
+            && poke.id > self.pokes
+        {
+            let first = self.pokes == 0 && old.is_none();
+            self.pokes = poke.id;
+            if !first {
+                let note = if poke.unreadable {
+                    "A note came with it that couldn't be opened.".to_string()
+                } else {
+                    poke.note.clone().unwrap_or_default()
+                };
+                cx.emit(SessionEvent::Poked(poke.name.clone(), note));
+            }
+        }
+        // A message notification with its sender and text.
+        if let Some(alert) = &view.text.alert
+            && alert.seq > self.last_alert
+        {
+            let fresh = self.last_alert != 0 || old.is_some();
+            self.last_alert = alert.seq;
+            let on_screen = self.focused && self.visible.as_deref() == Some(alert.channel.as_str());
+            if fresh && !on_screen && !self.quiet {
+                if let Some(s) = &self.sounds {
+                    s.play(if alert.mentioned {
+                        "mention"
+                    } else {
+                        "message"
+                    });
+                }
+                let desktop = self.profile().is_none_or(|p| p.desktop_notifications());
+                if desktop {
+                    let (title, body) = view.notification(alert);
+                    cx.show_system_notification(SystemNotification {
+                        tag: NOTIFICATION_TAG.into(),
+                        title: title.into(),
+                        body: body.into(),
+                        actions: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn ended(&mut self, error: Error, cx: &mut Context<Self>) {
+        let Some(live) = self.live.take() else { return };
+        let index = live.index;
+        let saved = self.saved.get(index).cloned();
+        let name = live
+            .view
+            .as_ref()
+            .map(|v| v.community.server.name.clone())
+            .filter(|n| !n.is_empty())
+            .or_else(|| saved.as_ref().map(|s| s.name.clone()))
+            .unwrap_or_default();
+        let address = saved.map(|s| s.address).unwrap_or_default();
+        let opened = live.opened;
+        if let Some(s) = &mut self.sounds {
+            s.end(
+                if matches!(error, Error::Kicked(_)) {
+                    "kicked"
+                } else {
+                    "disconnected"
+                },
+                self.quiet,
+            );
+        }
+        if matches!(error, Error::Left) {
+            cx.notify();
+            return;
+        }
+        // Before the connection opened, the connect dialog says what went
+        // wrong when it is open.
+        if let Some(flow) = self
+            .flow
+            .as_mut()
+            .filter(|f| f.index == Some(index) && !opened)
+        {
+            flow.busy = false;
+            match error {
+                Error::Discovery(Failure::Untrusted(f)) => {
+                    flow.step = Step::Trust {
+                        fingerprint: f,
+                        changed: false,
+                    };
+                }
+                Error::Discovery(Failure::Changed(f)) => {
+                    flow.step = Step::Trust {
+                        fingerprint: f,
+                        changed: true,
+                    };
+                }
+                Error::PasswordRequired => {
+                    flow.step = Step::Address;
+                    flow.needs_password = true;
+                    flow.error = None;
+                }
+                Error::WrongPassword => {
+                    flow.step = Step::Address;
+                    flow.needs_password = true;
+                    flow.error = Some("That password is wrong.".into());
+                }
+                other => {
+                    flow.step = Step::Address;
+                    flow.keys_failed = matches!(other, Error::Credential);
+                    flow.error = Some(error_words(&other));
+                }
+            }
+            cx.notify();
+            return;
+        }
+        let why = match error {
+            Error::Kicked(reason) => Ended::Kicked(reason),
+            Error::Banned(reason) => Ended::Banned(reason),
+            Error::Replaced => Ended::Replaced,
+            Error::Discovery(Failure::Changed(f) | Failure::Untrusted(f)) => Ended::Certificate(f),
+            Error::PasswordRequired => Ended::Password { wrong: false },
+            Error::WrongPassword => Ended::Password { wrong: true },
+            Error::Credential => Ended::DeviceKeys(error_words(&Error::Credential)),
+            Error::Closing(_) | Error::Transport | Error::Timeout if opened => {
+                Ended::GaveUp(String::new())
+            }
+            other => Ended::GaveUp(error_words(&other)),
+        };
+        self.ended = Some(EndedAt {
+            index,
+            name,
+            address,
+            why,
+        });
+        cx.notify();
+    }
+
+    /// Leaves the server's voice and text: a deliberate disconnect, which
+    /// also forgets where to go back to on the next launch.
+    pub fn disconnect(&mut self, cx: &mut Context<Self>) {
+        self.generation += 1;
+        self.task = None;
+        if self.live.take().is_some()
+            && let Some(s) = &mut self.sounds
+        {
+            s.end("disconnected", self.quiet);
+        }
+        if let Some(b) = &self.backend {
+            let _ = b.profile.save_resume(None);
+        }
+        // An ended page for the same server closes with it (the voice bar's
+        // Disconnect after reconnecting gave up).
+        if matches!(self.ended.as_ref().map(|e| &e.why), Some(Ended::GaveUp(_))) {
+            self.ended = None;
+        }
+        cx.notify();
+    }
+
+    pub fn dismiss_ended(&mut self, cx: &mut Context<Self>) {
+        self.ended = None;
+        cx.notify();
+    }
+
+    pub fn retry_now(&self) {
+        if let Some(remote) = self.live.as_ref().and_then(|l| l.remote.as_ref()) {
+            remote.retry_now();
+        }
+    }
+
+    /// Connects to the server where reconnecting gave up, again.
+    pub fn try_again(&mut self, cx: &mut Context<Self>) {
+        if let Some(e) = self.ended.take() {
+            self.connect(e.index, None, None, cx);
+        }
+    }
+
+    /// Whether this person's held push-to-talk key is down.
+    pub fn push_to_talk(&self, held: Option<bool>) {
+        if let Some(remote) = self.live.as_ref().and_then(|l| l.remote.as_ref()) {
+            remote.push_to_talk(held);
+        }
+    }
+
+    /// On launch: back to the server and channel the app closed in, else the
+    /// server marked to connect on startup.
+    pub fn connect_on_startup(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.profile().and_then(|p| p.startup_target()) else {
+            return;
+        };
+        if target.index < self.saved.len() {
+            let land = target.channel_id.is_none();
+            self.connect(target.index, None, target.channel_id, cx);
+            if let Some(live) = &mut self.live {
+                live.land = land;
+            }
+        }
+    }
+
+    pub fn set_startup(&mut self, index: usize, on: bool, cx: &mut Context<Self>) {
+        let Some(b) = &self.backend else {
+            if let Some(s) = self.saved.get_mut(index) {
+                s.startup = on;
+            }
+            cx.notify();
+            return;
+        };
+        if b.profile
+            .set_connect_on_startup(on.then_some(index))
+            .is_err()
+        {
+            toast::show(
+                Toast::danger("Couldn't save", "Cannot save to the protected profile."),
+                cx,
+            );
+        }
+        self.refresh_saved();
+        cx.notify();
+    }
+
+    // ---- The connect dialog ---------------------------------------------------
+
+    /// Opens the connect dialog: for a new address, or for a saved server,
+    /// which connects at once.
+    pub fn open_connect(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        let address = index
+            .and_then(|i| self.saved.get(i))
+            .map(|s| s.address.clone())
+            .unwrap_or_default();
+        self.flow = Some(Flow {
+            index,
+            address,
+            step: Step::Address,
+            needs_password: false,
+            busy: index.is_some(),
+            error: None,
+            keys_failed: false,
+        });
+        if let Some(i) = index {
+            self.connect(i, None, None, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn close_connect(&mut self, cx: &mut Context<Self>) {
+        // Closing while it connects for the first time cancels it.
+        if let Some(flow) = self.flow.take()
+            && flow.busy
+            && let Some(live) = &self.live
+            && Some(live.index) == flow.index
+            && !live.opened
+        {
+            self.disconnect(cx);
+        }
+        cx.notify();
+    }
+
+    /// The dialog's Connect: saves the address if new, then connects.
+    pub fn submit_connect(
+        &mut self,
+        address: String,
+        password: Option<Zeroizing<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(flow) = self.flow.as_mut() else {
+            return;
+        };
+        let address = address.trim().to_owned();
+        if address.is_empty() || address.chars().any(char::is_whitespace) {
+            flow.error = Some(
+                "Enter the server's address, such as voice.example.com or 203.0.113.10.".into(),
+            );
+            cx.notify();
+            return;
+        }
+        flow.busy = true;
+        flow.error = None;
+        flow.keys_failed = false;
+        if let Some(i) = self
+            .saved
+            .iter()
+            .position(|s| s.address.eq_ignore_ascii_case(&address))
+        {
+            flow.index = Some(i);
+            self.connect(i, password, None, cx);
+            return;
+        }
+        let Some(b) = &self.backend else { return };
+        let job = b.discovery.add(&address, "");
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |session, cx| {
+                match result {
+                    Ok(index) => {
+                        session.refresh_saved();
+                        if let Some(flow) = session.flow.as_mut() {
+                            flow.index = Some(index);
+                        }
+                        session.connect(index, password, None, cx);
+                    }
+                    Err(e) => {
+                        if let Some(flow) = session.flow.as_mut() {
+                            flow.busy = false;
+                            flow.error = Some(add_words(e));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Trust the certificate shown, save it, then connect.
+    pub fn trust(
+        &mut self,
+        index: usize,
+        fingerprint: [u8; 32],
+        password: Option<Zeroizing<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(b) = &self.backend else { return };
+        if let Some(flow) = self.flow.as_mut() {
+            flow.busy = true;
+            flow.error = None;
+        }
+        // A connection still open to it gives up its place first.
+        if self.live.as_ref().is_some_and(|l| l.index == index) {
+            self.generation += 1;
+            self.task = None;
+            self.live = None;
+        }
+        self.ended = None;
+        let job = b.discovery.trust(index, fingerprint);
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |session, cx| {
+                match result {
+                    Ok(_) => {
+                        session.refresh_saved();
+                        session.connect(index, password, None, cx);
+                    }
+                    Err(failure) => {
+                        let words = match failure {
+                            Failure::Changed(_) | Failure::Untrusted(_) => {
+                                "The server presented another certificate. Nothing was saved."
+                            }
+                            Failure::Identity(_) => {
+                                "Another saved server has this identity. Nothing was saved."
+                            }
+                            Failure::Busy => "Disconnect before changing a saved server.",
+                            Failure::Storage => "Cannot save to the protected profile.",
+                            _ => "Unable to reach this server. Nothing was saved.",
+                        };
+                        match session.flow.as_mut() {
+                            Some(flow) => {
+                                flow.busy = false;
+                                flow.error = Some(words.into());
+                            }
+                            None => toast::show(Toast::danger("Couldn't connect", words), cx),
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Gives this computer a new device on a server: disconnect, forget the
+    /// old keys, connect, then remove the old device.
+    pub fn reset_keys(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(profile) = self.backend.as_ref().map(|b| b.profile.clone()) else {
+            return;
+        };
+        let Some(user) = self.me else {
+            toast::show(
+                Toast::danger(
+                    "Couldn't reset keys",
+                    "Connect once with this account before resetting its keys.",
+                ),
+                cx,
+            );
+            return;
+        };
+        self.disconnect(cx);
+        self.ended = None;
+        match profile.reset_keys(index, user) {
+            Ok(old) => {
+                self.connect(index, None, None, cx);
+                if let Some(old) = old {
+                    // Removed once connected again, by the server's own check.
+                    self.pending_removal = Some(old);
+                }
+            }
+            Err(_) => toast::show(
+                Toast::danger("Couldn't reset keys", "Cannot open the protected profile."),
+                cx,
+            ),
+        }
+    }
+
+    /// Removes a saved server, disconnecting first when it is the live one.
+    pub fn remove(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.live.as_ref().is_some_and(|l| l.index == index) {
+            self.disconnect(cx);
+        }
+        if self.ended.as_ref().is_some_and(|e| e.index == index) {
+            self.ended = None;
+        }
+        let Some(b) = &self.backend else {
+            if index < self.saved.len() {
+                self.saved.remove(index);
+            }
+            self.viewed = None;
+            cx.notify();
+            return;
+        };
+        let discovery = b.discovery.clone();
+        let timer = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            // A session being left gives up its place within moments.
+            let mut result = discovery.remove(index).await;
+            for _ in 0..30 {
+                if result != Err(Failure::Busy) {
+                    break;
+                }
+                timer.timer(Duration::from_millis(100)).await;
+                result = discovery.remove(index).await;
+            }
+            let _ = this.update(cx, |session, cx| {
+                match result {
+                    Ok(()) => {
+                        session.refresh_saved();
+                        session.viewed = None;
+                        // Indexes after it moved down by one.
+                        if let Some(live) = &mut session.live
+                            && live.index > index
+                        {
+                            live.index -= 1;
+                        }
+                    }
+                    Err(failure) => toast::show(
+                        Toast::danger(
+                            "Couldn't remove the server",
+                            match failure {
+                                Failure::Busy => "Disconnect before removing this server.",
+                                Failure::Storage => "Cannot save to the protected profile.",
+                                _ => "Unable to remove this server.",
+                            },
+                        ),
+                        cx,
+                    ),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ---- Settings kept with the profile ----------------------------------------
+
+    pub fn collapsed(&self) -> Vec<String> {
+        match (self.profile(), self.view()) {
+            (Some(p), Some(v)) => p.collapsed(&v.community.server.id),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn save_collapsed(&self, ids: &[String]) {
+        if let (Some(p), Some(v)) = (self.profile(), self.view()) {
+            let _ = p.save_collapsed(&v.community.server.id, ids);
+        }
+    }
+
+    /// Channels and categories in the live view, for menus and dialogs.
+    pub fn rows(&self) -> Arc<Vec<Row>> {
+        self.view().map(|v| v.channels.clone()).unwrap_or_default()
+    }
+}
+
+/// A refusal or failure, in words for the person.
+pub fn error_words(error: &Error) -> String {
+    use invid_core::account::Error as Account;
+    match error {
+        Error::Account(Account::Expired) => "Sign in to Invid to connect to voice servers.",
+        Error::Account(Account::Storage) => "Cannot open the protected account.",
+        Error::Account(_) => "Unable to get a voice pass from Invid. Try again.",
+        Error::Credential => "This computer's encryption keys for this server can't be used. Reset the keys for this server to continue.",
+        Error::PasswordRequired => "This server needs a password.",
+        Error::WrongPassword => "That password is wrong.",
+        Error::Discovery(Failure::Identity(_)) | Error::Identity => {
+            "This server's identity doesn't match the one saved."
+        }
+        Error::Discovery(Failure::Protocol) => "This server runs a version Invid Desktop can't use.",
+        Error::Discovery(_) | Error::Transport => "Unable to reach this server.",
+        Error::Full => "The server is full.",
+        Error::Banned(_) => "You're banned from this server.",
+        Error::SlowDown => "Too many attempts. Try again later.",
+        Error::Timeout => "The connection timed out.",
+        Error::Kicked(_) => "You were removed from the server.",
+        Error::Replaced => "This device connected from another window.",
+        Error::Closing(_) => "The server is restarting.",
+        Error::TooManyDevices(message) if !message.is_empty() => return message.clone(),
+        Error::TooManyDevices(_) => "This account has too many devices on this server.",
+        Error::Unavailable => "The server is unavailable.",
+        Error::Registration | Error::BadPass | Error::Invalid => {
+            "The server refused this device. Try again."
+        }
+        Error::Left => "You left this server.",
+    }
+    .into()
+}
+
+fn add_words(error: invid_core::AddError) -> String {
+    use invid_core::AddError;
+    match error {
+        AddError::Busy => "Disconnect before adding another server.",
+        AddError::Full => {
+            "You have saved as many servers as Invid Desktop keeps. Remove one first."
+        }
+        AddError::Storage => "Cannot save to the protected profile.",
+        _ => "Enter the server's address, such as voice.example.com or 203.0.113.10.",
+    }
+    .into()
+}
+
+/// The voice tool's signal for the title bar.
+pub fn signal(session: &VoiceSession) -> crate::state::VoiceSignal {
+    use crate::state::VoiceSignal;
+    let Some(live) = &session.live else {
+        return if matches!(
+            session.ended.as_ref().map(|e| &e.why),
+            Some(Ended::GaveUp(_))
+        ) {
+            VoiceSignal::Lost
+        } else {
+            VoiceSignal::Idle
+        };
+    };
+    match &live.phase {
+        Some(Phase::Reconnecting(r)) if r.offline => VoiceSignal::Offline,
+        Some(_) => VoiceSignal::Waiting,
+        None => {
+            let mentions: usize = live
+                .view
+                .as_ref()
+                .map(|v| v.text.badges.values().map(|b| b.mentions).sum())
+                .unwrap_or(0);
+            if mentions > 0 {
+                VoiceSignal::Mentions(mentions)
+            } else {
+                VoiceSignal::Connected
+            }
+        }
+    }
+}
+
+/// Saved servers as the preview and tests describe them.
+pub fn saved(name: &str, address: &str) -> Saved {
+    Saved {
+        name: name.into(),
+        address: address.into(),
+        startup: false,
+    }
+}
+
+/// Whether a member is timed out now, by the wall clock.
+pub fn timed_out(until: Option<u64>) -> bool {
+    until.is_some_and(|t| t > now_ms())
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[allow(dead_code)]
+fn _app(_: &App) {}

@@ -1,0 +1,403 @@
+//! Fixture data matching the 1.0.0 reference screenshots (ana and ben on
+//! Friday Night Squad), for the preview and tests. No core runs.
+use super::{
+    model::{Ended, Phase, Reconnect},
+    session::{EndedAt, Live, Saved, VoiceSession, saved},
+};
+use gpui::{App, AppContext, Entity};
+use invid_core::{
+    community::{Community, KnownMember, Quality, Role, ServerInfo, Service},
+    moderation::{Board, LogEntry, LogKind, ServerLog, Standing},
+    session::{Member, View},
+    sidebar::{Details, Row},
+    text::{Attachment, Content, MediaKind, Message, TextView},
+    voice::Voice,
+};
+use std::{collections::VecDeque, sync::Arc};
+
+pub const ANA: u64 = 1;
+pub const BEN: u64 = 2;
+
+pub fn member(id: u64, name: &str, channel: Option<&str>) -> Member {
+    Member {
+        id,
+        username: name.into(),
+        devices: 1,
+        muted: false,
+        deafened: false,
+        server_muted: false,
+        away: false,
+        admin: false,
+        channel_id: channel.map(Into::into),
+        roles: Vec::new(),
+        avatar: None,
+        away_message: String::new(),
+        timeout_until: None,
+    }
+}
+
+pub fn voice_row(id: &str, name: &str, default: bool) -> Row {
+    Row::Voice {
+        id: id.into(),
+        name: name.into(),
+        details: Details {
+            is_default: default,
+            topic: if default {
+                "Everyone lands here.".into()
+            } else {
+                String::new()
+            },
+            screenshare: true,
+            ..Default::default()
+        },
+        can_connect: true,
+        can_speak: true,
+    }
+}
+
+pub fn message(
+    id: u64,
+    author: (u64, &str),
+    body: &str,
+    minutes_ago: u64,
+    edited: bool,
+) -> Message {
+    let now = super::session::now_ms();
+    Message {
+        id,
+        author: author.1.into(),
+        author_id: author.0,
+        author_avatar: None,
+        created_at: now - minutes_ago * 60_000,
+        edited,
+        mine: author.0 == BEN,
+        reply_to: None,
+        quote: None,
+        filenames: Vec::new(),
+        pinned: false,
+        reactions: Vec::new(),
+        reactors: Vec::new(),
+        attachments: Vec::new(),
+        content: Content::Text {
+            body: body.into(),
+            verified: true,
+            attachments: 0,
+        },
+    }
+}
+
+/// 21-voice-server.png: in Lobby with ana, two log entries unseen.
+pub fn server_view() -> View {
+    let channels = vec![
+        voice_row("lobby", "Lobby", true),
+        voice_row("gaming", "Gaming", false),
+    ];
+    let members = vec![
+        member(ANA, "ana", Some("lobby")),
+        member(BEN, "ben", Some("lobby")),
+    ];
+    let mut community = Community {
+        server: ServerInfo {
+            id: "fns".into(),
+            name: "Friday Night Squad".into(),
+            version: "1.0.0".into(),
+            name_colour: None,
+            features: vec![
+                "members.list".into(),
+                "member.leave".into(),
+                "categories".into(),
+            ],
+        },
+        service: Service::Running,
+        roles: vec![Role {
+            id: "everyone".into(),
+            name: "everyone".into(),
+            colour: None,
+            position: 0,
+            permissions: Vec::new(),
+            mentionable: false,
+            hoist: false,
+        }],
+        ..Default::default()
+    };
+    community.quality.insert(
+        ANA,
+        Quality {
+            ping: Some(24),
+            loss: Some(0.),
+        },
+    );
+    let voice = Voice {
+        channel: Some("lobby".into()),
+        secured: true,
+        speaking: vec![ANA, BEN],
+        ..Default::default()
+    };
+    let text = TextView {
+        channel: Some("lobby".into()),
+        messages: Arc::new(vec![
+            message(10, (ANA, "ana"), "anyone up for a scrim at 8?", 3, true),
+            message(11, (BEN, "ben"), "in 5", 2, false),
+        ]),
+        can_attach: true,
+        can_react: true,
+        write_ok: true,
+        ..Default::default()
+    };
+    let mut entries = VecDeque::new();
+    for (seq, text) in [(1, "ana joined Lobby"), (2, "ben joined Lobby")] {
+        entries.push_back(LogEntry {
+            seq,
+            at: super::session::now_ms(),
+            kind: LogKind::People,
+            text: text.into(),
+        });
+    }
+    let board = Board {
+        standing: Standing {
+            me: BEN,
+            ..Default::default()
+        },
+        log: ServerLog {
+            source: 1,
+            entries: Arc::new(entries),
+        },
+        ..Default::default()
+    };
+    View {
+        channels: Arc::new(channels),
+        members: Arc::new(members),
+        voice,
+        text: Box::new(text),
+        board: Box::new(board),
+        community: Box::new(community),
+    }
+}
+
+/// polish-members.png: ana (admin) with eve in Lobby, dana not in a
+/// channel, ben and fay offline; a sound file and two replies to ana.
+pub fn members_view() -> View {
+    const EVE: u64 = 5;
+    const DANA: u64 = 4;
+    const FAY: u64 = 6;
+    let mut view = server_view();
+    let mut text = Row::Text {
+        id: "log-other".into(),
+        name: "log-other".into(),
+        details: Details::default(),
+        can_send: true,
+    };
+    if let Row::Text { details, .. } = &mut text {
+        details.category = None;
+    }
+    view.channels = Arc::new(vec![
+        text,
+        voice_row("lobby", "Lobby", true),
+        voice_row("gaming", "Gaming", false),
+    ]);
+    let mut ana = member(ANA, "ana", Some("lobby"));
+    ana.admin = true;
+    ana.roles = vec!["admin".into()];
+    view.members = Arc::new(vec![
+        ana,
+        member(EVE, "eve", Some("lobby")),
+        member(DANA, "dana", None),
+    ]);
+    view.community.server.name = "Polish Server".into();
+    view.community.roles.push(Role {
+        id: "admin".into(),
+        name: "Admin".into(),
+        colour: None,
+        position: 100,
+        permissions: Vec::new(),
+        mentionable: false,
+        hoist: false,
+    });
+    let known = |user_id, name: &str, roles: &[&str], seen: Option<u64>| KnownMember {
+        user_id,
+        name: name.into(),
+        role_ids: roles.iter().map(|r| r.to_string()).collect(),
+        last_seen: seen,
+        timeout_until: None,
+    };
+    let now = super::session::now_ms();
+    view.community.known = Some(vec![
+        known(ANA, "ana", &["admin"], None),
+        known(BEN, "ben", &[], Some(now - 20_000)),
+        known(DANA, "dana", &[], None),
+        known(EVE, "eve", &[], None),
+        known(FAY, "fay", &[], Some(now - 30_000)),
+    ]);
+    for q in [EVE, DANA] {
+        view.community.quality.insert(
+            q,
+            Quality {
+                ping: Some(30),
+                loss: Some(0.),
+            },
+        );
+    }
+    view.voice.speaking = vec![ANA];
+    view.board.standing.me = ANA;
+    view.board.standing.admin = true;
+    view.board.standing.permissions = vec!["*".into()];
+    let caption = "look at this picture with a very long caption that goes on and on and on so the reply line has to cut it short somewhere before the end of the row, surely, at this width";
+    let mut sound = message(20, (ANA, "ana"), caption, 3, false);
+    sound.mine = true;
+    sound.attachments = vec![Attachment {
+        kind: MediaKind::Audio,
+        mime: "audio/wav".into(),
+        size: 48,
+        name: "beep.wav".into(),
+    }];
+    if let Content::Text { attachments, .. } = &mut sound.content {
+        *attachments = 1;
+    }
+    let mut first = message(21, (BEN, "ben"), "nice one", 2, false);
+    first.mine = false;
+    first.reply_to = Some(20);
+    first.quote = Some(caption.into());
+    let mut second = message(22, (BEN, "ben"), "and the sound", 1, false);
+    second.mine = false;
+    second.reply_to = Some(20);
+    second.quote = Some(String::new());
+    view.text.messages = Arc::new(vec![sound, first, second]);
+    view
+}
+
+fn servers() -> Vec<Saved> {
+    vec![
+        saved("Friday Night Squad", "voice.fns.gg"),
+        saved("Study Hall", "203.0.113.10:4443"),
+    ]
+}
+
+fn live(view: Option<View>, phase: Option<Phase>) -> Live {
+    Live {
+        index: 0,
+        phase,
+        view,
+        remote: None,
+        opened: true,
+        land: false,
+    }
+}
+
+/// The session for a named voice state.
+pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
+    let (saved, live_now, ended) = match state {
+        "voice-empty" => (Vec::new(), None, None),
+        "voice-connect" => (Vec::new(), None, None),
+        "voice-saved" => (servers(), None, None),
+        "voice-server" | "voice-switcher" => {
+            (servers(), Some(live(Some(server_view()), None)), None)
+        }
+        "voice-members" => (servers(), Some(live(Some(members_view()), None)), None),
+        "voice-share" => {
+            let mut view = server_view();
+            view.voice.share.sharers = vec![ANA];
+            view.voice.share.watching = Some(ANA);
+            view.voice.speaking = vec![BEN];
+            (servers(), Some(live(Some(view), None)), None)
+        }
+        "vstate-reconnecting" => (
+            servers(),
+            Some(live(
+                Some(server_view()),
+                Some(Phase::Reconnecting(Reconnect {
+                    attempt: 1,
+                    trying: false,
+                    offline: false,
+                    restarting: None,
+                    rejoin: Some("Lobby".into()),
+                })),
+            )),
+            None,
+        ),
+        "vstate-trying" => (
+            servers(),
+            Some(live(
+                Some(server_view()),
+                Some(Phase::Reconnecting(Reconnect {
+                    attempt: 3,
+                    trying: true,
+                    offline: false,
+                    restarting: None,
+                    rejoin: Some("Lobby".into()),
+                })),
+            )),
+            None,
+        ),
+        "vstate-restarting" => (
+            servers(),
+            Some(live(
+                Some(server_view()),
+                Some(Phase::Reconnecting(Reconnect {
+                    attempt: 1,
+                    trying: false,
+                    offline: false,
+                    restarting: Some("The server is restarting for an update.".into()),
+                    rejoin: Some("Lobby".into()),
+                })),
+            )),
+            None,
+        ),
+        "vstate-gave-up" => (
+            servers(),
+            None,
+            Some(ended(Ended::GaveUp("The connection timed out.".into()))),
+        ),
+        "vstate-kicked" => (
+            servers(),
+            None,
+            Some(ended(Ended::Kicked("Being rude in Lobby.".into()))),
+        ),
+        "vstate-banned" => (servers(), None, Some(ended(Ended::Banned(String::new())))),
+        "vstate-password" => (
+            servers(),
+            None,
+            Some(ended(Ended::Password { wrong: true })),
+        ),
+        "vstate-certificate" => (servers(), None, Some(ended(Ended::Certificate([0xab; 32])))),
+        _ => (servers(), Some(live(None, Some(Phase::Connecting))), None),
+    };
+    let entity = cx.new(|cx| VoiceSession::fixture(saved, live_now, ended, cx));
+    if matches!(state, "vstate-reconnecting" | "vstate-restarting") {
+        entity.update(cx, |s, _| {
+            s.fixture_retry = Some(std::time::Duration::from_millis(1500))
+        });
+    }
+    if state == "voice-connect" {
+        entity.update(cx, |s, cx| s.open_connect(None, cx));
+    }
+    entity
+}
+
+fn ended(why: Ended) -> EndedAt {
+    EndedAt {
+        index: 0,
+        name: "Friday Night Squad".into(),
+        address: "voice.fns.gg".into(),
+        why,
+    }
+}
+
+/// The voice states the preview can show.
+pub const STATES: [&str; 16] = [
+    "voice-empty",
+    "voice-connect",
+    "voice-saved",
+    "voice-server",
+    "voice-switcher",
+    "voice-share",
+    "voice-members",
+    "vstate-connecting",
+    "vstate-reconnecting",
+    "vstate-trying",
+    "vstate-restarting",
+    "vstate-gave-up",
+    "vstate-kicked",
+    "vstate-banned",
+    "vstate-password",
+    "vstate-certificate",
+];

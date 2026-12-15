@@ -1,10 +1,72 @@
-//! Voice mode (`src/features/voice` in 1.0.0).
+//! Voice mode (`src/features/voice` in 1.0.0): the session with one voice
+//! server at a time, its screen, the voice bar shown on every screen, and
+//! the voice tabs of Settings.
+pub mod channels;
 pub mod chat;
-pub mod connect;
 pub mod dialogs;
-pub mod members;
+pub mod fixtures;
+pub mod hotkeys;
+pub mod lines;
+pub mod media;
+pub mod menus;
+pub mod model;
+pub mod panels;
+pub mod pictures;
+pub mod screen;
+pub mod session;
 pub mod settings;
 pub mod share;
 pub mod sidebar;
+pub mod sounds;
 pub mod stage;
+pub mod style;
 pub mod voice_bar;
+
+pub use screen::VoiceScreen;
+pub use session::VoiceSession;
+pub use voice_bar::VoiceBar;
+
+use crate::state::{AppState, Mode};
+use gpui::{App, AppContext, Entity, Window};
+use invid_core::{discovery::Discovery, migration::NativeProfile};
+use std::sync::Arc;
+
+/// Voice mode for the app's window: the session, its screen, the title
+/// bar's voice signal kept in step, the voice bar opening Voice mode, and
+/// connecting on startup (or back to where the app was when it closed).
+pub fn start(
+    profile: Arc<NativeProfile>,
+    discovery: Arc<Discovery>,
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<VoiceScreen> {
+    let session = cx.new(|cx| VoiceSession::new(profile, discovery, cx));
+    let screen = cx.new(|cx| VoiceScreen::new(session.clone(), window, cx));
+    let signal_state = state.clone();
+    cx.observe(&session, move |session, cx| {
+        let signal = session::signal(session.read(cx));
+        signal_state.update(cx, |s, cx| {
+            if s.voice != Some(signal) {
+                s.voice = Some(signal);
+                cx.notify();
+            }
+        });
+    })
+    .detach();
+    let mode_state = state.clone();
+    let bar = screen.read(cx).bar().clone();
+    cx.subscribe(
+        &bar,
+        move |_, event: &voice_bar::BarEvent, cx| match event {
+            voice_bar::BarEvent::Open => mode_state.update(cx, |s, cx| s.set_mode(Mode::Voice, cx)),
+        },
+    )
+    .detach();
+    state.update(cx, |s, cx| {
+        s.voice = Some(crate::state::VoiceSignal::Idle);
+        cx.notify();
+    });
+    session.update(cx, |s, cx| s.connect_on_startup(cx));
+    screen
+}

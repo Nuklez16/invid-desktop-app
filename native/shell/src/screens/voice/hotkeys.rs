@@ -1,0 +1,338 @@
+//! Voice hotkeys (`hotkeys.ts`): the 13 actions, held or pressed, while
+//! Invid has the focus and, when allowed, system-wide. Push to talk keeps
+//! `AudioPrefs::ptt_key` and the hotkey list in step. System-wide keys use
+//! the global-hotkey crate, or on Wayland the desktop's GlobalShortcuts
+//! portal (push to talk only, as before).
+use super::session::VoiceSession;
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
+use gpui::{Context, Keystroke, Task};
+use invid_core::{
+    audio_profile::Activation,
+    voice::Command,
+    voice_settings::{HotkeyAction, VoiceSettings},
+};
+
+/// A keystroke as stored ("Control+Shift+KeyT", "F8"); None for a key that
+/// would take ordinary typing (a letter without Control, Alt or Super).
+pub fn shortcut(k: &Keystroke) -> Option<String> {
+    let key = k.key.as_str();
+    let mut s = String::new();
+    for (on, name) in [
+        (k.modifiers.control, "Control+"),
+        (k.modifiers.alt, "Alt+"),
+        (k.modifiers.shift, "Shift+"),
+        (k.modifiers.platform, "Super+"),
+    ] {
+        if on {
+            s.push_str(name);
+        }
+    }
+    let typed = k.modifiers.control || k.modifiers.alt || k.modifiers.platform;
+    if key
+        .strip_prefix('f')
+        .and_then(|n| n.parse::<u8>().ok())
+        .is_some_and(|n| (1..=24).contains(&n))
+    {
+        s.push_str(&key.to_ascii_uppercase());
+    } else if key.len() == 1 && key.as_bytes()[0].is_ascii_alphabetic() && typed {
+        s.push_str("Key");
+        s.push_str(&key.to_ascii_uppercase());
+    } else if key.len() == 1 && key.as_bytes()[0].is_ascii_digit() && typed {
+        s.push_str("Digit");
+        s.push_str(key);
+    } else {
+        return None;
+    }
+    Some(s)
+}
+
+/// The settings with push to talk bound to `keys` in both places 1.0.0
+/// kept it.
+pub fn bind(settings: &mut VoiceSettings, action: HotkeyAction, keys: &str) {
+    settings.bind(action, keys);
+}
+
+struct Grab {
+    manager: GlobalHotKeyManager,
+    keys: Vec<(HotKey, HotkeyAction)>,
+    _task: Task<()>,
+}
+
+impl Drop for Grab {
+    fn drop(&mut self) {
+        for (k, _) in &self.keys {
+            let _ = self.manager.unregister(*k);
+        }
+    }
+}
+
+/// The bound hotkeys while a server is connected.
+#[derive(Default)]
+pub struct Hotkeys {
+    bound: Vec<(String, HotkeyAction)>,
+    global: bool,
+    grab: Option<Grab>,
+    /// Shown under the setting: "System-wide", or why not.
+    pub status: String,
+    down: Vec<HotkeyAction>,
+}
+
+impl Hotkeys {
+    /// Binds what the settings say, if it changed.
+    pub fn apply(
+        &mut self,
+        settings: &VoiceSettings,
+        ptt_key: &str,
+        activation: Activation,
+        cx: &mut Context<VoiceSession>,
+    ) {
+        let mut bound: Vec<(String, HotkeyAction)> = settings
+            .hotkeys
+            .iter()
+            .filter(|h| !h.keys.is_empty())
+            .map(|h| (h.keys.clone(), h.action))
+            .collect();
+        if activation == Activation::Ptt
+            && !ptt_key.is_empty()
+            && !bound.iter().any(|(_, a)| *a == HotkeyAction::PushToTalk)
+        {
+            bound.push((ptt_key.to_owned(), HotkeyAction::PushToTalk));
+        }
+        if bound == self.bound && settings.global_hotkeys == self.global {
+            return;
+        }
+        self.release(cx);
+        self.bound = bound;
+        self.global = settings.global_hotkeys;
+        self.grab = None;
+        if !self.global || self.bound.is_empty() {
+            self.status = if self.global {
+                String::new()
+            } else {
+                "While Invid has the focus".into()
+            };
+            return;
+        }
+        let Ok(manager) = GlobalHotKeyManager::new() else {
+            self.status = "Global shortcuts unavailable · Invid must have focus".into();
+            return;
+        };
+        let mut keys = Vec::new();
+        for (k, action) in &self.bound {
+            if let Ok(h) = k.parse::<HotKey>()
+                && manager.register(h).is_ok()
+            {
+                keys.push((h, *action));
+            }
+        }
+        if keys.is_empty() {
+            self.status = "Global shortcuts unavailable · Invid must have focus".into();
+            return;
+        }
+        let events = GlobalHotKeyEvent::receiver();
+        while events.try_recv().is_ok() {}
+        let ids: Vec<(u32, HotkeyAction)> = keys.iter().map(|(h, a)| (h.id(), *a)).collect();
+        let timer = cx.background_executor().clone();
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                timer.timer(std::time::Duration::from_millis(10)).await;
+                while let Ok(e) = events.try_recv() {
+                    let Some((_, action)) = ids.iter().find(|(id, _)| *id == e.id()) else {
+                        continue;
+                    };
+                    let pressed = e.state() == HotKeyState::Pressed;
+                    let action = *action;
+                    if this
+                        .update(cx, |s, cx| s.hotkey(action, pressed, cx))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        });
+        self.grab = Some(Grab {
+            manager,
+            keys,
+            _task: task,
+        });
+        self.status = "System-wide".into();
+    }
+
+    /// Lets go of held keys (focus lost, disconnected).
+    pub fn release(&mut self, cx: &mut Context<VoiceSession>) {
+        for action in std::mem::take(&mut self.down) {
+            if action.held() {
+                let _ = cx;
+            }
+        }
+    }
+
+    /// A key pressed in the window: the action it is bound to, when the
+    /// system-wide grab does not already see it.
+    pub fn key(&self, k: &Keystroke) -> Option<HotkeyAction> {
+        if self.grab.is_some() {
+            return None;
+        }
+        let s = shortcut(k)?;
+        self.bound
+            .iter()
+            .find(|(keys, _)| *keys == s)
+            .map(|(_, a)| *a)
+    }
+
+    pub fn mark(&mut self, action: HotkeyAction, pressed: bool) -> bool {
+        let was = self.down.contains(&action);
+        if pressed {
+            if was {
+                return false;
+            }
+            self.down.push(action);
+        } else {
+            self.down.retain(|a| *a != action);
+        }
+        true
+    }
+}
+
+impl VoiceSession {
+    /// Runs a hotkey's action (`runHotkey`).
+    pub fn hotkey(&mut self, action: HotkeyAction, pressed: bool, cx: &mut Context<Self>) {
+        if !self.hotkeys.mark(action, pressed) {
+            return;
+        }
+        let Some(view) = self.connected_view().cloned() else {
+            return;
+        };
+        let voice = &view.voice;
+        match action {
+            HotkeyAction::PushToTalk => {
+                if voice.audio.activation == Activation::Ptt {
+                    self.push_to_talk(Some(pressed));
+                    if let Some(s) = &self.sounds
+                        && !self.quiet
+                    {
+                        s.play(if pressed { "ptt_on" } else { "ptt_off" });
+                    }
+                }
+            }
+            HotkeyAction::PushToMute => self.send(Command::State {
+                muted: pressed,
+                deafened: voice.deafened,
+            }),
+            _ if !pressed => {}
+            HotkeyAction::ToggleMute => self.send(Command::State {
+                muted: !voice.muted,
+                deafened: voice.deafened,
+            }),
+            HotkeyAction::ToggleDeafen => self.send(Command::State {
+                muted: voice.muted,
+                deafened: !voice.deafened,
+            }),
+            HotkeyAction::NextInput | HotkeyAction::NextOutput => {
+                let capture = action == HotkeyAction::NextInput;
+                let devices: Vec<String> = voice
+                    .devices
+                    .iter()
+                    .flatten()
+                    .filter(|d| d.capture == capture)
+                    .map(|d| d.id.clone())
+                    .collect();
+                if !devices.is_empty() {
+                    let mut audio = (*voice.audio).clone();
+                    let current = if capture {
+                        &audio.input_id
+                    } else {
+                        &audio.output_id
+                    };
+                    let at = devices
+                        .iter()
+                        .position(|d| d == current)
+                        .map_or(0, |i| (i + 1) % devices.len());
+                    if capture {
+                        audio.input_id = devices[at].clone();
+                    } else {
+                        audio.output_id = devices[at].clone();
+                    }
+                    self.send(Command::Audio(audio));
+                }
+            }
+            HotkeyAction::ToggleTransmit => {
+                let mut audio = (*voice.audio).clone();
+                audio.activation = if audio.activation == Activation::Ptt {
+                    Activation::Voice
+                } else {
+                    Activation::Ptt
+                };
+                self.send(Command::Audio(audio));
+            }
+            HotkeyAction::ToggleStreams => {
+                let mut audio = (*voice.audio).clone();
+                audio.quiet.all = !audio.quiet.all;
+                self.send(Command::Audio(audio));
+            }
+            HotkeyAction::VolumeUp | HotkeyAction::VolumeDown => {
+                let mut audio = (*voice.audio).clone();
+                let step = if action == HotkeyAction::VolumeUp {
+                    0.1
+                } else {
+                    -0.1
+                };
+                audio.output_volume = (audio.output_volume + step).clamp(0., 1.);
+                self.send(Command::Audio(audio));
+            }
+            HotkeyAction::ToggleShare => {
+                if matches!(voice.share.local, invid_core::share::Local::Idle) {
+                    cx.emit(super::session::SessionEvent::OpenShare);
+                } else {
+                    self.send(Command::StopShare);
+                }
+            }
+            HotkeyAction::ToggleAway => {
+                let here = voice.away == invid_core::away::Status::Here;
+                self.send(Command::Away(
+                    if here {
+                        invid_core::away::Status::Manual
+                    } else {
+                        invid_core::away::Status::Here
+                    },
+                    false,
+                ));
+            }
+            HotkeyAction::Disconnect => self.disconnect(cx),
+        }
+    }
+
+    /// Binds the hotkeys the saved settings name.
+    pub fn bind_hotkeys(&mut self, cx: &mut Context<Self>) {
+        let Some(profile) = self.profile().cloned() else {
+            return;
+        };
+        let settings = profile.voice_settings();
+        let (ptt, activation) = self
+            .connected_view()
+            .map(|v| (v.voice.audio.ptt_key.clone(), v.voice.audio.activation))
+            .unwrap_or_else(|| {
+                let a = profile.audio_prefs();
+                (a.ptt_key, a.activation)
+            });
+        let mut hotkeys = std::mem::take(&mut self.hotkeys);
+        hotkeys.apply(&settings, &ptt, activation, cx);
+        self.hotkeys = hotkeys;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcuts_round_trip_without_grabbing_plain_letters() {
+        for key in ["f8", "ctrl-shift-t", "alt-x", "ctrl-5"] {
+            let name = shortcut(&Keystroke::parse(key).unwrap()).unwrap();
+            assert!(name.parse::<HotKey>().is_ok(), "{name}");
+            assert!(invid_core::voice_settings::keys_ok(&name));
+        }
+        assert!(shortcut(&Keystroke::parse("x").unwrap()).is_none());
+    }
+}

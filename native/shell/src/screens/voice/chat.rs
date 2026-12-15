@@ -1,1 +1,2338 @@
-//! A voice server's text channels and threads. Not written yet.
+//! A channel's pane (`ChannelPane.tsx`, `ChannelHeader.tsx`,
+//! `ChannelMessages.tsx`, `ChannelComposer.tsx`): the header, the screen
+//! shares, the chat with replies, mentions, emoji, reactions, pictures,
+//! sound and video, who is typing, the composer, and the side panels.
+use super::{
+    lines::{self, Piece},
+    media,
+    model::{self, Mark},
+    screen::Panel,
+    session::{self, VoiceSession},
+    stage::Stage,
+    style,
+};
+use crate::{
+    theme,
+    ui::{
+        Avatar, Button, FieldChrome, FieldEvent, FieldKey, Icon, IconButton, Lightbox, MenuRow,
+        Popover, Scrollbar, TextField, Toast, context_menu::Item, menu_rule, popover::Placement,
+        popover_surface, toast,
+    },
+};
+use gpui::{
+    AnyElement, App, ClickEvent, Context, Entity, Focusable, FontWeight, HighlightStyle,
+    InteractiveText, IntoElement, ListAlignment, ListState, MouseButton, Render, RenderImage,
+    SharedString, StyledText, Subscription, Task, UnderlineStyle, WeakEntity, Window, div, img,
+    list, prelude::*, px,
+};
+use invid_core::{
+    session::View,
+    sounds::Playback,
+    text::{Action, Content, MediaKind, Message, Write},
+    voice::Command,
+};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+/// The most attachments a message takes (`MAX_ATTACHMENTS`).
+pub const MAX_ATTACHMENTS: usize = 4;
+/// How often "is typing" is sent while typing.
+const TYPING_EVERY: Duration = Duration::from_secs(4);
+
+/// A picture attachment, by message and index.
+type Key = (u64, usize);
+
+enum Picture {
+    Loading(#[allow(dead_code)] Task<()>),
+    Ready(Arc<RenderImage>),
+    /// Fetched but not a picture this app can show, or not fetched.
+    Failed,
+}
+
+/// The sound attachment playing, if any.
+struct Audio {
+    key: Key,
+    playback: Option<Playback>,
+    loading: bool,
+    volume: f32,
+    _tick: Task<()>,
+}
+
+pub struct Chat {
+    pub(super) session: Entity<VoiceSession>,
+    composer: Entity<TextField>,
+    search: Entity<TextField>,
+    /// The Members panel's search and grouping (`MembersPanel`).
+    pub(super) members_query: Entity<TextField>,
+    pub(super) members_by_role: bool,
+    list: ListState,
+    /// The channel and messages the list was last told about.
+    shown: Option<String>,
+    messages: Arc<Vec<Message>>,
+    write: Write,
+    files: Vec<PathBuf>,
+    hovered: Option<u64>,
+    pub panel: Option<Panel>,
+    menu: bool,
+    pictures: HashMap<Key, Picture>,
+    lightbox: Option<(Vec<Key>, usize)>,
+    audio: Option<Audio>,
+    /// The `@` or `:` picker's matches and which is chosen.
+    picker: Option<(Vec<(String, String)>, usize)>,
+    typing_sent: Option<Instant>,
+    /// New messages below while scrolled up.
+    unseen: usize,
+    pub stage: Entity<Stage>,
+    log_seen: usize,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Chat {
+    pub fn new(session: Entity<VoiceSession>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let composer = cx.new(|cx| {
+            TextField::new(cx)
+                .multiline(px(200.))
+                .chrome(FieldChrome::Bare)
+                .on_key(|key, _, _| {
+                    matches!(
+                        key,
+                        FieldKey::Up | FieldKey::Down | FieldKey::Enter | FieldKey::Escape
+                    )
+                })
+        });
+        let search = cx.new(|cx| {
+            TextField::new(cx)
+                .placeholder("Search")
+                .chrome(FieldChrome::Bare)
+                .label("Search messages")
+        });
+        let members_query = cx.new(|cx| {
+            TextField::new(cx)
+                .placeholder("Search members")
+                .leading_icon("search")
+                .label("Search members")
+        });
+        let list = ListState::new(1, ListAlignment::Top, px(600.));
+        list.set_follow_mode(gpui::FollowMode::Tail);
+        let weak = cx.entity().downgrade();
+        list.set_scroll_handler(move |event, _, cx| {
+            let top = event.visible_range.start == 0;
+            let bottom = event.is_following_tail;
+            let _ = weak.update(cx, |chat, cx| chat.scrolled(top, bottom, cx));
+        });
+        let stage = cx.new(|cx| Stage::new(session.clone(), cx));
+        let subscriptions = vec![
+            cx.observe(&session, |this: &mut Self, _, cx| this.sync(cx)),
+            cx.subscribe_in(&composer, window, Self::composer_event),
+            cx.subscribe_in(&search, window, |this, _, event: &FieldEvent, _, cx| {
+                if matches!(event, FieldEvent::Submit) {
+                    let query = this.search.read(cx).value().trim().to_owned();
+                    if !query.is_empty() {
+                        this.session.read(cx).send(Command::Search(query));
+                        this.panel = Some(Panel::Search);
+                        cx.notify();
+                    }
+                }
+            }),
+            cx.subscribe(&members_query, |_, _, event: &FieldEvent, cx| {
+                if matches!(event, FieldEvent::Changed) {
+                    cx.notify();
+                }
+            }),
+        ];
+        let mut this = Self {
+            session,
+            composer,
+            search,
+            members_query,
+            members_by_role: false,
+            list,
+            shown: None,
+            messages: Arc::new(Vec::new()),
+            write: Write::New,
+            files: Vec::new(),
+            hovered: None,
+            panel: None,
+            menu: false,
+            pictures: HashMap::new(),
+            lightbox: None,
+            audio: None,
+            picker: None,
+            typing_sent: None,
+            unseen: 0,
+            stage,
+            log_seen: 0,
+            _subscriptions: subscriptions,
+        };
+        this.sync(cx);
+        this
+    }
+
+    /// Keeps the list in step with the core's messages, keeping the place
+    /// when older ones arrive above.
+    fn sync(&mut self, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        let shown = session.shown();
+        let Some(view) = session.connected_view() else {
+            cx.notify();
+            return;
+        };
+        let text = &view.text;
+        let open = text.channel.clone();
+        // Opening the channel on screen, once.
+        if shown.is_some() && open != shown {
+            if let Some(id) = shown.clone() {
+                session.send(Command::OpenText(id));
+            }
+        }
+        let messages = if open == shown {
+            text.messages.clone()
+        } else {
+            Arc::new(Vec::new())
+        };
+        if open != self.shown {
+            self.shown = open.clone();
+            self.write = Write::New;
+            self.files.clear();
+            self.pictures.clear();
+            self.audio = None;
+            self.unseen = 0;
+            self.list.reset(messages.len() + 1);
+            self.list.set_follow_mode(gpui::FollowMode::Tail);
+        } else if !Arc::ptr_eq(&messages, &self.messages) {
+            let old = &self.messages;
+            let first_old = old.first().map(|m| m.id);
+            let added_above = first_old
+                .and_then(|id| messages.iter().position(|m| m.id == id))
+                .unwrap_or(0);
+            if added_above > 0 && old.len() + added_above <= messages.len() {
+                self.list.splice(1..1, added_above);
+                let below = messages.len() - old.len() - added_above;
+                if below > 0 {
+                    self.list
+                        .splice(self.list.item_count()..self.list.item_count(), below);
+                }
+            } else if messages.len() >= old.len()
+                && old.iter().zip(messages.iter()).all(|(a, b)| a.id == b.id)
+            {
+                let below = messages.len() - old.len();
+                let n = old.len();
+                self.list.splice(1..n + 1, n);
+                if below > 0 {
+                    self.list.splice(n + 1..n + 1, below);
+                    if !self.list.is_following_tail() {
+                        self.unseen += below;
+                    }
+                }
+            } else {
+                self.list.reset(messages.len() + 1);
+            }
+        }
+        self.messages = messages;
+        cx.notify();
+    }
+
+    fn scrolled(&mut self, top: bool, bottom: bool, cx: &mut Context<Self>) {
+        if bottom {
+            self.unseen = 0;
+        }
+        if top {
+            let session = self.session.read(cx);
+            if let Some(view) = session.connected_view()
+                && view.text.has_before
+                && !view.text.loading
+                && let Some(channel) = view.text.channel.clone()
+            {
+                session.send(Command::OlderText(channel));
+            }
+        }
+    }
+
+    fn composer_event(
+        &mut self,
+        _: &Entity<TextField>,
+        event: &FieldEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            FieldEvent::Changed => {
+                self.update_picker(cx);
+                let now = Instant::now();
+                let typed = !self.composer.read(cx).value().is_empty();
+                if typed && self.typing_sent.is_none_or(|at| now - at >= TYPING_EVERY) {
+                    self.typing_sent = Some(now);
+                    if let Some(channel) = self.shown.clone() {
+                        self.session.update(cx, |s, _| {
+                            s.request(invid_core::community::Request::Typing(channel))
+                        });
+                    }
+                }
+                cx.notify();
+            }
+            FieldEvent::Submit => self.send(window, cx),
+            _ => {}
+        }
+    }
+
+    /// The `@name` or `:emoji` picker for the word before the caret.
+    fn update_picker(&mut self, cx: &mut Context<Self>) {
+        let field = self.composer.read(cx);
+        let text = field.value().to_owned();
+        let caret = field.buffer().caret();
+        let session = self.session.read(cx);
+        let Some(view) = session.connected_view() else {
+            return;
+        };
+        self.picker = None;
+        if let Some((_, word)) = lines::token_before(&text, caret, '@') {
+            let word = word.to_lowercase();
+            let mut found: Vec<(String, String)> = view
+                .members
+                .iter()
+                .filter(|m| m.username.to_lowercase().starts_with(&word))
+                .map(|m| (m.username.clone(), format!("<@{}> ", m.id)))
+                .take(8)
+                .collect();
+            for r in &view.community.roles {
+                if r.mentionable && r.name.to_lowercase().starts_with(&word) && found.len() < 8 {
+                    found.push((r.name.clone(), format!("<@&{}> ", r.id)));
+                }
+            }
+            for name in ["everyone", "here"] {
+                if name.starts_with(&word) && found.len() < 8 {
+                    found.push((name.into(), format!("@{name} ")));
+                }
+            }
+            if !found.is_empty() {
+                self.picker = Some((found, 0));
+            }
+        } else if let Some((_, word)) = lines::token_before(&text, caret, ':')
+            && word.len() >= 2
+        {
+            let custom: Vec<String> = view
+                .community
+                .emojis
+                .iter()
+                .map(|e| e.name.clone())
+                .collect();
+            let found: Vec<(String, String)> = lines::emoji_matches(word, &custom)
+                .into_iter()
+                .map(|(name, glyph)| {
+                    let label = match glyph {
+                        Some(g) => format!("{g}  :{name}:"),
+                        None => format!(":{name}:"),
+                    };
+                    (label, format!(":{name}: "))
+                })
+                .collect();
+            if !found.is_empty() {
+                self.picker = Some((found, 0));
+            }
+        }
+    }
+
+    fn pick(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some((found, _)) = self.picker.take() else {
+            return;
+        };
+        let Some((_, insert)) = found.get(index).cloned() else {
+            return;
+        };
+        let field = self.composer.read(cx);
+        let text = field.value().to_owned();
+        let caret = field.buffer().caret();
+        let start = lines::token_before(&text, caret, '@')
+            .or_else(|| lines::token_before(&text, caret, ':'))
+            .map(|(s, _)| s)
+            .unwrap_or(caret);
+        let next = format!("{}{}{}", &text[..start], insert, &text[caret..]);
+        self.composer.update(cx, |f, cx| f.set_value(&next, cx));
+        cx.notify();
+    }
+
+    fn send(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, chosen)) = self.picker {
+            self.pick(chosen, cx);
+            return;
+        }
+        let Some(channel) = self.shown.clone() else {
+            return;
+        };
+        let body = self.composer.read(cx).value().trim().to_owned();
+        if body.is_empty() && self.files.is_empty() {
+            return;
+        }
+        let session = self.session.read(cx);
+        let Some(view) = session.connected_view() else {
+            return;
+        };
+        if view.text.sending {
+            return;
+        }
+        if !self.files.is_empty() && !view.text.can_attach {
+            toast::show(
+                Toast::danger("Couldn't send", "You can't attach files in this channel."),
+                cx,
+            );
+            return;
+        }
+        let command = if self.files.is_empty() {
+            Command::WriteText(channel, body, self.write)
+        } else {
+            Command::Attach(channel, body, self.write, std::mem::take(&mut self.files))
+        };
+        session.send(command);
+        self.write = Write::New;
+        self.typing_sent = None;
+        self.composer.update(cx, |f, cx| f.clear(cx));
+        self.list.set_follow_mode(gpui::FollowMode::Tail);
+        cx.notify();
+    }
+
+    fn choose_files(&mut self, cx: &mut Context<Self>) {
+        let dialog = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = dialog.await else {
+                return;
+            };
+            let _ = this.update(cx, |chat, cx| {
+                for p in paths {
+                    if chat.files.len() < MAX_ATTACHMENTS {
+                        chat.files.push(p);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn act(&self, id: u64, action: Action, cx: &mut Context<Self>) {
+        if let Some(channel) = self.shown.clone() {
+            self.session
+                .read(cx)
+                .send(Command::ActText(channel, id, action));
+        }
+    }
+
+    fn react(&self, m: &Message, emoji: &str, cx: &mut Context<Self>) {
+        let mine = m.reactions.iter().any(|(e, _, me)| e == emoji && *me);
+        self.act(
+            m.id,
+            Action::Reaction {
+                emoji: emoji.to_owned(),
+                add: !mine,
+            },
+            cx,
+        );
+    }
+
+    fn edit(&mut self, m: &Message, window: &mut Window, cx: &mut Context<Self>) {
+        if let Content::Text {
+            body,
+            verified: true,
+            ..
+        } = &m.content
+        {
+            self.write = Write::Edit(m.id);
+            self.composer.update(cx, |f, cx| f.set_value(body, cx));
+            window.focus(&self.composer.focus_handle(cx), cx);
+            cx.notify();
+        }
+    }
+
+    fn reply(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.write = Write::Reply(id);
+        window.focus(&self.composer.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn more_menu(
+        &mut self,
+        m: &Message,
+        at: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session = self.session.read(cx);
+        let Some(view) = session.connected_view() else {
+            return;
+        };
+        let manage = view.text.can_manage;
+        let this = cx.entity();
+        let id = m.id;
+        let mut items = Vec::new();
+        if view.text.can_react {
+            let react = this.clone();
+            let message = m.clone();
+            items.push(Item::reactions(
+                lines::QUICK_REACTIONS
+                    .iter()
+                    .map(|e| SharedString::from(*e))
+                    .collect(),
+                move |emoji, _, cx| {
+                    react.update(cx, |c, cx| c.react(&message, &emoji, cx));
+                },
+            ));
+        }
+        let reply = this.clone();
+        items.push(
+            Item::action("Reply", move |w, cx| {
+                reply.update(cx, |c, cx| c.reply(id, w, cx))
+            })
+            .icon("reply"),
+        );
+        if m.mine && matches!(m.content, Content::Text { verified: true, .. }) {
+            let edit = this.clone();
+            let message = m.clone();
+            items.push(
+                Item::action("Edit", move |w, cx| {
+                    edit.update(cx, |c, cx| c.edit(&message, w, cx))
+                })
+                .icon("edit"),
+            );
+        }
+        if let Content::Text { body, .. } = &m.content {
+            let body = body.clone();
+            items.push(
+                Item::action("Copy text", move |_, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(body.clone()))
+                })
+                .icon("content_copy"),
+            );
+        }
+        if manage {
+            let pin = this.clone();
+            let pinned = m.pinned;
+            items.push(
+                Item::action(if pinned { "Unpin" } else { "Pin" }, move |_, cx| {
+                    pin.update(cx, |c, cx| c.act(id, Action::Pin(!pinned), cx))
+                })
+                .icon("push_pin"),
+            );
+        }
+        if view.text.can_create {
+            let thread = this.clone();
+            items.push(
+                Item::action("Start thread", move |_, cx| {
+                    thread.update(cx, |c, cx| {
+                        if let Some(channel) = c.shown.clone() {
+                            let name = "Thread".to_string();
+                            c.session.read(cx).send(Command::Threads(
+                                channel,
+                                invid_core::text::Threads::Create(name, Some(id)),
+                            ));
+                        }
+                    })
+                })
+                .icon("forum"),
+            );
+        }
+        if m.mine || manage {
+            let delete = this.clone();
+            items.push(Item::Separator);
+            items.push(
+                Item::action("Delete message", move |_, cx| {
+                    delete.update(cx, |c, cx| c.act(id, Action::Delete, cx))
+                })
+                .icon("delete")
+                .danger(true),
+            );
+        }
+        crate::ui::context_menu::open(at, items, window, cx);
+    }
+
+    // ---- Attachments -------------------------------------------------------
+
+    fn picture(
+        &mut self,
+        key: Key,
+        mime: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<Arc<RenderImage>> {
+        match self.pictures.get(&key) {
+            Some(Picture::Ready(image)) => return Some(image.clone()),
+            Some(_) => return None,
+            None => {}
+        }
+        let Some(channel) = self.shown.clone() else {
+            return None;
+        };
+        let (command, reply) = Command::media(channel, key.0, key.1);
+        self.session.read(cx).send(command);
+        let still = cx.reduce_motion();
+        let mime = mime.to_owned();
+        let task = cx.spawn(async move |this, cx| {
+            let media = reply.await.ok().and_then(Result::ok);
+            let image = match media {
+                Some(m) => {
+                    cx.background_executor()
+                        .spawn(async move { media::decode(&m.bytes, &mime, still) })
+                        .await
+                }
+                None => None,
+            };
+            let _ = this.update(cx, |chat, cx| {
+                chat.pictures.insert(
+                    key,
+                    match image {
+                        Some(i) => Picture::Ready(i),
+                        None => Picture::Failed,
+                    },
+                );
+                cx.notify();
+            });
+        });
+        self.pictures.insert(key, Picture::Loading(task));
+        None
+    }
+
+    fn save(&mut self, key: Key, name: &str, cx: &mut Context<Self>) {
+        let Some(dir) = dirs::download_dir()
+            .filter(|d| d.is_dir())
+            .or_else(dirs::home_dir)
+        else {
+            return;
+        };
+        let Some(channel) = self.shown.clone() else {
+            return;
+        };
+        let dialog = cx.prompt_for_new_path(&dir, Some(name));
+        let session = self.session.clone();
+        cx.spawn(async move |_, cx| {
+            let Ok(Ok(Some(path))) = dialog.await else {
+                return;
+            };
+            let _ = session.update(cx, |s, _| {
+                s.send(Command::SaveAttachment(channel, key.0, key.1, path))
+            });
+        })
+        .detach();
+    }
+
+    fn play(&mut self, key: Key, cx: &mut Context<Self>) {
+        if let Some(audio) = &self.audio
+            && audio.key == key
+        {
+            if let Some(p) = &audio.playback {
+                p.set_playing(!p.playing());
+            }
+            cx.notify();
+            return;
+        }
+        let Some(channel) = self.shown.clone() else {
+            return;
+        };
+        let session = self.session.read(cx);
+        let output = session
+            .connected_view()
+            .map(|v| v.voice.audio.output_id.clone())
+            .unwrap_or_default();
+        let (command, reply) = Command::media(channel, key.0, key.1);
+        session.send(command);
+        let volume = self.audio.as_ref().map_or(1., |a| a.volume);
+        let tick = cx.spawn(async move |this, cx| {
+            let media = reply.await.ok().and_then(Result::ok);
+            let ok = this.update(cx, |chat, cx| {
+                let Some(audio) = chat.audio.as_mut().filter(|a| a.key == key) else {
+                    return false;
+                };
+                audio.loading = false;
+                match media {
+                    Some(m) => {
+                        audio.playback = Some(Playback::start(m.bytes.to_vec(), output, volume));
+                    }
+                    None => toast::show(
+                        Toast::danger("Couldn't play", "The sound couldn't be fetched."),
+                        cx,
+                    ),
+                }
+                cx.notify();
+                true
+            });
+            if !matches!(ok, Ok(true)) {
+                return;
+            }
+            // Redraws the time while it plays.
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let alive = this.update(cx, |chat, cx| {
+                    let Some(audio) = chat.audio.as_ref().filter(|a| a.key == key) else {
+                        return false;
+                    };
+                    if audio.playback.as_ref().is_some_and(|p| p.failed()) {
+                        chat.audio = None;
+                        toast::show(
+                            Toast::danger(
+                                "Couldn't play",
+                                "This sound can't be played here. Save it to listen.",
+                            ),
+                            cx,
+                        );
+                        cx.notify();
+                        return false;
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
+            }
+        });
+        self.audio = Some(Audio {
+            key,
+            playback: None,
+            loading: true,
+            volume,
+            _tick: tick,
+        });
+        cx.notify();
+    }
+
+    // ---- Drawing -----------------------------------------------------------
+
+    fn header(
+        &mut self,
+        view: &View,
+        channel: &model::Channel,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mine = view.voice.channel.as_deref() == Some(channel.id);
+        let offline = view.community.service != invid_core::community::Service::Running;
+        let locked = channel.voice && !channel.allowed;
+        let slow = channel.details.slowmode;
+        let history = view.text.operator_reads;
+        let id = channel.id.to_owned();
+        let members_list = view.community.server.has("members.list");
+        let leave = view.community.server.has("member.leave");
+        let new_in_log = view
+            .board
+            .log
+            .entries
+            .iter()
+            .filter(|e| e.seq as usize > self.log_seen)
+            .count();
+        let new_count = if new_in_log > 99 {
+            "99+".to_string()
+        } else {
+            new_in_log.to_string()
+        };
+        let panel = self.panel;
+        let toggle = |p: Panel| {
+            move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                this.panel = if this.panel == Some(p) { None } else { Some(p) };
+                let _ = p;
+                cx.notify();
+            }
+        };
+        let menu = self.menu.then(|| {
+            popover_surface()
+                .w(px(220.))
+                .p(px(4.))
+                .id("vrole-7-639")
+                .role(gpui::Role::Menu)
+                .aria_label("Channel actions")
+                .child(
+                    MenuRow::new("vch-threads", "Threads")
+                        .icon("forum")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.menu = false;
+                            this.open_panel(Panel::Threads, cx);
+                        })),
+                )
+                .child(
+                    MenuRow::new("vch-pins", "Pinned messages")
+                        .icon("push_pin")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.menu = false;
+                            this.open_panel(Panel::Pins, cx);
+                        })),
+                )
+                .child(
+                    MenuRow::new("vch-log", "Server log")
+                        .icon("history")
+                        .when(new_in_log > 0, |r| {
+                            r.trailing(style::count(new_count.clone(), false))
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.menu = false;
+                            this.open_panel(Panel::Log, cx);
+                        })),
+                )
+                .when(leave, |d| {
+                    d.child(menu_rule()).child(
+                        MenuRow::new("vch-leave", "Leave server")
+                            .icon("logout")
+                            .danger(true)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.menu = false;
+                                cx.emit(ChatEvent::LeaveServer);
+                            })),
+                    )
+                })
+        });
+        let more = IconButton::new(
+            "vch-more",
+            "more_horiz",
+            if new_in_log > 0 {
+                format!("More channel actions, {new_in_log} new in the server log")
+            } else {
+                "More channel actions".into()
+            },
+        )
+        .outlined()
+        .expanded(self.menu)
+        .when(new_in_log > 0, |b| {
+            b.child(
+                div()
+                    .absolute()
+                    .top(px(-6.))
+                    .right(px(-6.))
+                    .child(style::count(new_count.clone(), true)),
+            )
+        })
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.menu = !this.menu;
+            cx.notify();
+        }));
+        let mut more = Popover::new(
+            "vch-menu",
+            self.menu,
+            more,
+            cx.listener(|this, _: &(), _, cx| {
+                this.menu = false;
+                cx.notify();
+            })
+            .into_dismiss(),
+        )
+        .placement(Placement::BelowEnd)
+        .gap(px(6.));
+        if let Some(menu) = menu {
+            more = more.content(menu);
+        }
+        let slow_label = model::slowmode_label(slow);
+        let bypass = slow > 0
+            && channel.details.overrides.is_empty()
+            && model::has(&view.board.standing, "text.bypassSlowmode");
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(12.))
+            .h(theme::PANE_HEAD)
+            .pl(px(20.))
+            .pr(px(16.))
+            .border_b_1()
+            .border_color(theme::BORDER)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(Icon::new(if channel.voice { "volume_up" } else { "tag" }).size(px(18.)).color(theme::TEXT_3))
+                            .child(div().truncate().child(channel.name.to_owned())),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .min_w_0()
+                            .text_size(theme::TEXT_META)
+                            .text_color(theme::TEXT_3)
+                            .child(
+                                div()
+                                    .id("vseal")
+                                    .role(gpui::Role::Image)
+                                    .aria_label("End-to-end encrypted")
+                                    .tooltip(crate::ui::tooltip("End-to-end encrypted"))
+                                    .child(Icon::new("lock").size(px(13.)).color(theme::TEXT_3)),
+                            )
+                            .when(history, |d| {
+                                d.child(
+                                    div()
+                                        .id("vseal-history")
+                                        .role(gpui::Role::Image)
+                                        .aria_label("History on this server can be read by its operator")
+                                        .tooltip(crate::ui::tooltip("History on this server can be read by its operator. Its operator lets newcomers read text history straight away, so the server holds a key to it."))
+                                        .child(Icon::new("visibility").size(px(13.)).color(theme::WARN)),
+                                )
+                            })
+                            .when(slow > 0, |d| {
+                                d.child(
+                                    div()
+                                        .id("vslowmode")
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(2.))
+                                        .aria_label(SharedString::from(format!("Slow mode: {slow_label}")))
+                                        .tooltip(crate::ui::tooltip(format!(
+                                            "Slow mode: {slow_label}. Each person can send one message every {slow_label}.{}",
+                                            if bypass { " You aren't limited by it." } else { "" }
+                                        )))
+                                        .child(Icon::new("timer").size(px(13.)).color(theme::TEXT_3))
+                                        .child(slow_label.clone()),
+                                )
+                            })
+                            .when(!channel.details.topic.is_empty(), |d| {
+                                d.child("·").child(div().truncate().child(channel.details.topic.clone()))
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .w(px(200.))
+                            .h(px(32.))
+                            .px(px(10.))
+                            .mr(px(2.))
+                            .rounded(theme::RADIUS_CONTROL)
+                            .border_1()
+                            .border_color(theme::CONTROL_BORDER)
+                            .bg(theme::SUNKEN)
+                            .child(Icon::new("search").size(px(16.)).color(theme::TEXT_3))
+                            .child(div().flex_1().min_w_0().child(self.search.clone())),
+                    )
+                    .when(members_list, |d| {
+                        d.child(
+                            IconButton::new("vch-users", "group", "Members")
+                                .active(panel == Some(Panel::Users))
+                                .on_click(cx.listener(toggle(Panel::Users))),
+                        )
+                    })
+                    .child(
+                        IconButton::new("vch-info", "info", "Channel info")
+                            .active(panel == Some(Panel::Info))
+                            .on_click(cx.listener(toggle(Panel::Info))),
+                    )
+                    .child(more),
+            )
+            .when(channel.voice && (mine || !locked), |d| {
+                d.child(div().flex().items_center().pl(px(12.)).border_l_1().border_color(theme::BORDER).child(if mine {
+                    let securing = !view.voice.secured || view.voice.joining;
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .when(securing, |d| {
+                            d.child(
+                                div()
+                                    .text_size(theme::TEXT_META)
+                                    .text_color(theme::WARN)
+                                    .child(model::voice_status_label(&view.voice)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("vch-leave-voice")
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .h(px(28.))
+                                .px(px(11.))
+                                .rounded(theme::RADIUS_CONTROL)
+                                .bg(theme::RAISED)
+                                .hover(|s| s.bg(theme::OVERLAY))
+                                .cursor_pointer()
+                                .role(gpui::Role::Button)
+                                .aria_label("Leave voice")
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.session.read(cx).send(Command::Leave)
+                                }))
+                                .child(Icon::new("call_end").size(px(16.)).color(theme::DANGER_TEXT))
+                                .child("Leave voice"),
+                        )
+                        .into_any_element()
+                } else {
+                    Button::new("vch-join", "Join voice")
+                        .small()
+                        .primary()
+                        .icon("volume_up")
+                        .disabled(offline)
+                        .title(if offline { "Voice is offline on this server" } else { "" })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.session.read(cx).send(Command::Join(id.clone()))
+                        }))
+                        .into_any_element()
+                }))
+            })
+            .into_any_element()
+    }
+
+    pub fn open_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        if let Some(channel) = self.shown.clone() {
+            match panel {
+                Panel::Pins => session.send(Command::TextPins(channel, true)),
+                Panel::Threads => session.send(Command::Threads(
+                    channel,
+                    invid_core::text::Threads::List(false),
+                )),
+                _ => {}
+            }
+        }
+        if panel == Panel::Log {
+            self.log_seen = session
+                .connected_view()
+                .and_then(|v| v.board.log.entries.back())
+                .map_or(0, |e| e.seq as usize);
+        }
+        self.panel = Some(panel);
+        cx.notify();
+    }
+
+    fn line(&mut self, item: usize, cx: &mut Context<Self>) -> AnyElement {
+        let messages = self.messages.clone();
+        if item == 0 {
+            return self.start(cx);
+        }
+        let ix = item - 1;
+        let Some(m) = messages.get(ix) else {
+            return div().into_any_element();
+        };
+        let session = self.session.read(cx);
+        let Some(view) = session.connected_view().cloned() else {
+            return div().into_any_element();
+        };
+        let prev = ix.checked_sub(1).and_then(|i| messages.get(i));
+        let grouped = prev.is_some_and(|p| {
+            p.author_id == m.author_id
+                && m.reply_to.is_none()
+                && m.created_at.saturating_sub(p.created_at) < 7 * 60 * 1000
+                && !matches!(p.content, Content::Deleted)
+        });
+        let me = view.board.standing.me;
+        let colour = view
+            .community
+            .author_colour(m.author_id, &view.members)
+            .as_deref()
+            .and_then(style::hex_colour);
+        let custom: Vec<String> = view
+            .community
+            .emojis
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
+        let is_custom = |n: &str| custom.iter().any(|c| c == n);
+        let (body, sealed) = match &m.content {
+            Content::Text { body, .. } => (body.clone(), false),
+            Content::Unencrypted(body) => (body.clone(), false),
+            Content::Waiting => (lines::WAITING_TEXT.into(), true),
+            Content::Unreadable => (lines::FAILED_TEXT.into(), true),
+            Content::Deleted => ("This message was deleted.".into(), true),
+        };
+        let pieces = if sealed {
+            vec![Piece::Text(body.clone())]
+        } else {
+            lines::pieces(&body, &is_custom)
+        };
+        let mentioned = !m.mine
+            && pieces.iter().any(|p| match p {
+                Piece::User(id) => *id == me,
+                Piece::Everyone | Piece::Here => true,
+                Piece::Role(r) => view
+                    .members
+                    .iter()
+                    .find(|x| x.id == me)
+                    .is_some_and(|x| x.roles.contains(r)),
+                _ => false,
+            });
+        // A reply to you stands out, as a mention does (`is-for-me`).
+        let for_me = !m.mine
+            && !mentioned
+            && m.reply_to.is_some_and(|r| {
+                messages
+                    .iter()
+                    .find(|x| x.id == r)
+                    .is_some_and(|x| x.author_id == me && !matches!(x.content, Content::Deleted))
+            });
+        let unverified = matches!(
+            m.content,
+            Content::Text {
+                verified: false,
+                ..
+            }
+        );
+        let text = self.rich(m, &pieces, sealed, &view);
+        let hovered = self.hovered == Some(m.id);
+        let id = m.id;
+        let picture = if grouped {
+            None
+        } else {
+            self.avatar(m.author_avatar.as_deref(), cx)
+        };
+        let mut avatar = Avatar::new(m.author.clone()).size(px(32.)).round(true);
+        if let Some(p) = picture {
+            avatar = avatar.picture(p);
+        }
+        let time = invid_core::local_time::clock_time((m.created_at / 1000) as i64);
+        let day = invid_core::local_time::day_label((m.created_at / 1000) as i64);
+        let new_day = prev.is_none_or(|p| {
+            !invid_core::local_time::same_day(
+                (p.created_at / 1000) as i64,
+                (m.created_at / 1000) as i64,
+            )
+        });
+        let grouped = grouped && !new_day;
+        let clock = invid_core::local_time::clock_time((m.created_at / 1000) as i64);
+        let reply = m.reply_to.map(|rid| {
+            let original = messages.iter().find(|x| x.id == rid);
+            let (who, words) = match original {
+                Some(o) => (
+                    Some(o.author.clone()),
+                    match &o.content {
+                        Content::Text { body, .. } => body.chars().take(160).collect(),
+                        Content::Deleted => lines::DELETED_REPLY_TEXT.into(),
+                        Content::Waiting => lines::WAITING_TEXT.into(),
+                        Content::Unreadable => lines::FAILED_TEXT.into(),
+                        Content::Unencrypted(b) => b.chars().take(160).collect(),
+                    },
+                ),
+                None => (None, m.quote.clone().unwrap_or_default()),
+            };
+            div()
+                .id(("vreply", id))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .pl(px(18.))
+                .h(px(20.))
+                .text_size(theme::TEXT_META)
+                .text_color(theme::TEXT_3)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, _| {
+                    if let Some(i) = this.messages.iter().position(|x| x.id == rid) {
+                        this.list.scroll_to_reveal_item(i);
+                    }
+                }))
+                .child(Icon::new("reply").size(px(14.)).color(theme::TEXT_3))
+                .when_some(who, |d, who| {
+                    d.child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::TEXT_2)
+                            .child(who),
+                    )
+                })
+                .child(div().truncate().child(words))
+        });
+        let attachments = self.attachments(m, cx);
+        let reactions = self.reactions(m, &view, cx);
+        let tools =
+            (hovered && !matches!(m.content, Content::Deleted)).then(|| self.tools(m, &view, cx));
+        let message = m.clone();
+        let line = div()
+            .id(("vline", id))
+            .relative()
+            .flex()
+            .flex_col()
+            .pl(px(8.))
+            .pr(px(8.))
+            .pt(px(2.))
+            .pb(px(2.))
+            .rounded(theme::RADIUS_CONTROL)
+            .border_l_2()
+            .border_color(gpui::transparent_black())
+            .when(mentioned, |d| {
+                d.bg(style::with_alpha(theme::WARN, 0.08))
+                    .border_l_2()
+                    .border_color(theme::WARN)
+            })
+            .when(for_me, |d| d.bg(theme::ACCENT_TINT).border_l_2().border_color(theme::ACCENT))
+            .when(hovered && !mentioned && !for_me, |d| d.bg(theme::SUNKEN))
+            .on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                if *on {
+                    this.hovered = Some(id);
+                } else if this.hovered == Some(id) {
+                    this.hovered = None;
+                }
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, e: &gpui::MouseDownEvent, window, cx| {
+                    this.more_menu(&message, e.position, window, cx)
+                }),
+            )
+            .children(reply)
+            .child(
+                div()
+                    .flex()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(32.))
+                            .when(!grouped, |d| d.child(avatar))
+                            .when(grouped && hovered, |d| {
+                                d.child(
+                                    div()
+                                        .pt(px(3.))
+                                        .text_size(px(10.))
+                                        .text_color(theme::TEXT_3)
+                                        .child(clock.clone()),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .when(!grouped, |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_baseline()
+                                        .gap(px(8.))
+                                        .h(px(21.))
+                                        .text_size(px(14.))
+                                        .line_height(px(21.))
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(colour.unwrap_or(theme::TEXT))
+                                                .child(m.author.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(theme::TEXT_META)
+                                                .text_color(theme::TEXT_3)
+                                                .child(time.clone()),
+                                        )
+                                        .when(unverified, |d| {
+                                            d.child(
+                                                div()
+                                                    .id(("vunverified", id))
+                                                    .tooltip(crate::ui::tooltip("The sender's device isn't verified on this computer, so who wrote this can't be confirmed."))
+                                                    .child(Icon::new("gpp_maybe").size(px(14.)).color(theme::WARN)),
+                                            )
+                                        })
+                                        .when(m.pinned, |d| d.child(Icon::new("push_pin").size(px(14.)).color(theme::TEXT_3))),
+                                )
+                            })
+                            .child(text)
+                            .children(attachments)
+                            .children(reactions),
+                    ),
+            )
+            .children(tools);
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .px(px(20.))
+            .pt(px(if grouped { 0. } else { 12. }))
+            .when(new_day, |d| {
+                d.child(
+                    div().flex().w_full().justify_center().pt(px(8.)).child(
+                        div()
+                            .flex_none()
+                            .child(crate::ui::overline(day.to_uppercase()).line_height(px(15.4))),
+                    ),
+                )
+                .child(div().h(px(12.)))
+            })
+            .child(line)
+            .into_any_element()
+    }
+
+    /// "This is the start of Lobby.", earlier messages loading, or a
+    /// button to load them (`ChannelMessages`).
+    fn start(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let session = self.session.read(cx);
+        let Some(view) = session.connected_view() else {
+            return div().into_any_element();
+        };
+        let name = view
+            .text
+            .channel
+            .as_deref()
+            .and_then(|id| model::find_channel(&view.channels, id))
+            .map(|c| c.name.to_owned())
+            .unwrap_or_default();
+        let row = div()
+            .w_full()
+            .flex()
+            .justify_center()
+            .pt(px(20.))
+            .px(px(20.))
+            .min_h(px(38.))
+            .text_size(theme::TEXT_META)
+            .line_height(px(18.))
+            .text_color(theme::TEXT_3);
+        if self.messages.is_empty() {
+            return div().into_any_element();
+        }
+        if !view.text.has_before {
+            return row
+                .child(format!("This is the start of {name}."))
+                .into_any_element();
+        }
+        if view.text.loading {
+            return row
+                .id("vpaging")
+                .role(gpui::Role::Status)
+                .child("Loading earlier messages…")
+                .into_any_element();
+        }
+        row.child(
+            Button::new("vearlier", "Load earlier messages")
+                .ghost()
+                .small()
+                .on_click(cx.listener(|this, _, _, cx| this.scrolled(true, false, cx))),
+        )
+        .into_any_element()
+    }
+
+    /// The body with mentions, emoji and links, as plain text only.
+    fn rich(&self, m: &Message, pieces: &[Piece], sealed: bool, view: &View) -> AnyElement {
+        let big = !sealed && lines::only_emoji(pieces);
+        let mut text = String::new();
+        let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
+        let mention = HighlightStyle {
+            color: Some(theme::colour(theme::ACCENT_TEXT)),
+            background_color: Some(style::with_alpha(theme::ACCENT, 0.15).into()),
+            font_weight: Some(FontWeight::SEMIBOLD),
+            ..Default::default()
+        };
+        let mut links: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+        for p in pieces {
+            let start = text.len();
+            match p {
+                Piece::Text(t) => {
+                    for (r, url) in lines::links(t) {
+                        links.push((start + r.start..start + r.end, url));
+                    }
+                    text.push_str(t);
+                    continue;
+                }
+                Piece::User(id) => {
+                    let name = view
+                        .members
+                        .iter()
+                        .find(|x| x.id == *id)
+                        .map(|x| x.username.clone())
+                        .or_else(|| {
+                            view.community
+                                .known
+                                .iter()
+                                .flatten()
+                                .find(|k| k.user_id == *id)
+                                .map(|k| k.name.clone())
+                        })
+                        .unwrap_or_else(|| "unknown".into());
+                    text.push('@');
+                    text.push_str(&name);
+                }
+                Piece::Role(id) => {
+                    let name = view
+                        .community
+                        .roles
+                        .iter()
+                        .find(|r| &r.id == id)
+                        .map_or("unknown".to_string(), |r| r.name.clone());
+                    text.push('@');
+                    text.push_str(&name);
+                }
+                Piece::Everyone => text.push_str("@everyone"),
+                Piece::Here => text.push_str("@here"),
+                Piece::Emoji { name, glyph } => {
+                    match glyph {
+                        Some(g) => text.push_str(g),
+                        None => {
+                            text.push(':');
+                            text.push_str(name);
+                            text.push(':');
+                        }
+                    }
+                    if glyph.is_none() {
+                        highlights.push((
+                            start..text.len(),
+                            HighlightStyle {
+                                color: Some(theme::colour(theme::TEXT_2)),
+                                font_weight: Some(FontWeight::SEMIBOLD),
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                    continue;
+                }
+            }
+            highlights.push((start..text.len(), mention));
+        }
+        for (r, _) in &links {
+            highlights.push((
+                r.clone(),
+                HighlightStyle {
+                    color: Some(theme::colour(theme::ACCENT_TEXT)),
+                    underline: Some(UnderlineStyle {
+                        thickness: px(1.),
+                        color: Some(theme::colour(theme::ACCENT_TEXT)),
+                        wavy: false,
+                    }),
+                    ..Default::default()
+                },
+            ));
+        }
+        highlights.sort_by_key(|(r, _)| r.start);
+        let styled = StyledText::new(text).with_highlights(highlights);
+        let ranges: Vec<_> = links.iter().map(|(r, _)| r.clone()).collect();
+        let urls: Vec<String> = links.into_iter().map(|(_, u)| u).collect();
+        let content = if ranges.is_empty() {
+            styled.into_any_element()
+        } else {
+            InteractiveText::new(("vtext", m.id), styled)
+                .on_click(ranges, move |n, _, cx| cx.open_url(&urls[n]))
+                .into_any_element()
+        };
+        div()
+            .text_size(if big { px(44.) } else { px(14.) })
+            .line_height(if big { px(52.) } else { px(21.) })
+            .text_color(if sealed { theme::TEXT_3 } else { theme::TEXT_2 })
+            .when(sealed, |d| d.italic())
+            .whitespace_normal()
+            .map(|d| {
+                if m.edited && !sealed {
+                    d.flex()
+                        .flex_wrap()
+                        .items_baseline()
+                        .gap(px(4.))
+                        .child(content)
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(11.))
+                                .line_height(px(14.))
+                                .text_color(theme::TEXT_3)
+                                .child("(edited)"),
+                        )
+                } else {
+                    d.child(content)
+                }
+            })
+            .into_any_element()
+    }
+
+    fn avatar(&mut self, url: Option<&str>, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        let pictures = self.session.read(cx).pictures.clone();
+        pictures.update(cx, |p, cx| p.avatar(url, cx))
+    }
+
+    fn attachments(&mut self, m: &Message, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut out = Vec::new();
+        let images: Vec<Key> = m
+            .attachments
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.kind == MediaKind::Image)
+            .map(|(i, _)| (m.id, i))
+            .collect();
+        let mut gallery = div().flex().flex_wrap().gap(px(4.)).max_w(px(520.));
+        let mut any_image = false;
+        for (i, a) in m.attachments.iter().enumerate() {
+            let key = (m.id, i);
+            match a.kind {
+                MediaKind::Image => {
+                    any_image = true;
+                    let picture = self.picture(key, &a.mime, cx);
+                    let failed = matches!(self.pictures.get(&key), Some(Picture::Failed));
+                    let many = images.len() > 1;
+                    let (w, h) = match &picture {
+                        Some(p) => {
+                            let size = p.size(0);
+                            let (mw, mh) = if many { (240., 180.) } else { (400., 300.) };
+                            media::fit(size.width.0 as f32, size.height.0 as f32, mw, mh)
+                        }
+                        None => {
+                            if many {
+                                (240., 180.)
+                            } else {
+                                (320., 180.)
+                            }
+                        }
+                    };
+                    let all = images.clone();
+                    let at = images.iter().position(|k| *k == key).unwrap_or(0);
+                    let name = a.name.clone();
+                    gallery = gallery.child(
+                        div()
+                            .id(("vimg", (m.id as usize).wrapping_mul(8) + i))
+                            .w(px(w))
+                            .h(px(h))
+                            .rounded(theme::RADIUS_PANEL)
+                            .overflow_hidden()
+                            .bg(theme::SURFACE)
+                            .cursor_pointer()
+                            .role(gpui::Role::Button)
+                            .aria_label(SharedString::from(format!("Open {name}")))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.lightbox = Some((all.clone(), at));
+                                cx.notify();
+                            }))
+                            .child(match picture {
+                                Some(p) => img(p)
+                                    .size_full()
+                                    .object_fit(gpui::ObjectFit::Cover)
+                                    .into_any_element(),
+                                None => div()
+                                    .size_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(theme::TEXT_META)
+                                    .text_color(theme::TEXT_3)
+                                    .child(if failed {
+                                        "This picture can't be shown"
+                                    } else {
+                                        ""
+                                    })
+                                    .into_any_element(),
+                            }),
+                    );
+                }
+                MediaKind::Audio => out.push(self.audio_player(m.id, i, &a.name, a.size, cx)),
+                MediaKind::Video => out.push(self.video_card(key, &a.name, a.size, cx)),
+            }
+        }
+        if any_image {
+            out.insert(0, gallery.into_any_element());
+        }
+        out
+    }
+
+    /// The inline sound player (`.vaudio`): play, time, seek, volume, menu.
+    fn audio_player(
+        &mut self,
+        id: u64,
+        index: usize,
+        name: &str,
+        size: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = (id, index);
+        let state = self.audio.as_ref().filter(|a| a.key == key);
+        let playing = state
+            .and_then(|a| a.playback.as_ref())
+            .is_some_and(|p| p.playing());
+        let loading = state.is_some_and(|a| a.loading);
+        let (at, length) = state
+            .and_then(|a| a.playback.as_ref())
+            .map_or((0., 0.), |p| p.times());
+        let volume = state.map_or(1., |a| a.volume);
+        let fraction = if length > 0. {
+            (at / length) as f32
+        } else {
+            0.
+        };
+        let name_owned = name.to_owned();
+        let save_name = name.to_owned();
+        let n = key.0 as usize * 8 + index;
+        // `<audio controls>` as Chromium drew it in 1.0.0: a pill with play,
+        // the times, the track, sound and more; the file's name under it.
+        div()
+            .flex()
+            .flex_col()
+            .w(px(400.))
+            .max_w_full()
+            .p(px(8.))
+            .border_1()
+            .border_color(theme::BORDER)
+            .rounded(theme::RADIUS_PANEL)
+            .bg(theme::SURFACE)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .h(px(54.))
+                    .px(px(12.))
+                    .rounded(px(27.))
+                    .bg(gpui::rgb(0x2e2e31))
+                    .child(
+                        IconButton::new(
+                            ("vaudio-play", n),
+                            if playing { "pause" } else { "play_arrow" },
+                            if playing { "Pause" } else { "Play" },
+                        )
+                        .fill(true)
+                        .disabled_if(loading)
+                        .on_click(cx.listener(move |this, _, _, cx| this.play(key, cx))),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(theme::TEXT_CONTROL)
+                            .text_color(theme::TEXT)
+                            .child(format!("{} / {}", model::clock(at), model::clock(length))),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().px(px(8.)).child(
+                            crate::ui::Slider::new(("vaudio-seek", n), fraction, 0., 1.)
+                                .label("Seek")
+                                .disabled(length <= 0.)
+                                .on_change(style::owned(cx.listener(
+                                    move |this, f: &f32, _, cx| {
+                                        if let Some(a) =
+                                            this.audio.as_ref().filter(|a| a.key == key)
+                                            && let Some(p) = &a.playback
+                                        {
+                                            let (_, len) = p.times();
+                                            p.seek(f64::from(*f) * len);
+                                        }
+                                        cx.notify();
+                                    },
+                                ))),
+                        ),
+                    )
+                    .child(
+                        IconButton::new(
+                            ("vaudio-volume", n),
+                            if volume > 0. {
+                                "volume_up"
+                            } else {
+                                "volume_off"
+                            },
+                            if volume > 0. { "Mute" } else { "Unmute" },
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(a) = this.audio.as_mut().filter(|a| a.key == key) {
+                                a.volume = if a.volume > 0. { 0. } else { 1. };
+                                if let Some(p) = &a.playback {
+                                    p.set_volume(a.volume);
+                                }
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        IconButton::new(("vaudio-more", n), "more_horiz", "More").on_click(
+                            cx.listener(move |_, e: &ClickEvent, window, cx| {
+                                let save = cx.entity();
+                                let name = save_name.clone();
+                                crate::ui::context_menu::open(
+                                    e.position(),
+                                    vec![
+                                        Item::action("Download", move |_, cx| {
+                                            save.update(cx, |c, cx| c.save(key, &name, cx))
+                                        })
+                                        .icon("download"),
+                                    ],
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(30.))
+                    .px(px(10.))
+                    .text_size(theme::TEXT_META)
+                    .child(Icon::new("volume_up").size(px(14.)).color(theme::TEXT_2))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme::TEXT_2)
+                            .child(name_owned),
+                    )
+                    .child(
+                        div()
+                            .text_color(theme::TEXT_3)
+                            .child(model::format_bytes(size as u64)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// A video: its name, size and Save. Playing it in the app is not built
+    /// yet; the card keeps its place.
+    fn video_card(
+        &mut self,
+        key: Key,
+        name: &str,
+        size: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let save_name = name.to_owned();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .w(px(400.))
+            .max_w_full()
+            .p(px(10.))
+            .border_1()
+            .border_color(theme::BORDER)
+            .rounded(theme::RADIUS_PANEL)
+            .bg(theme::SURFACE)
+            .child(Icon::new("movie").size(px(24.)).color(theme::TEXT_3))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(theme::TEXT_CONTROL)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(name.to_owned()),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme::TEXT_META)
+                            .text_color(theme::TEXT_3)
+                            .child(model::format_bytes(size as u64)),
+                    ),
+            )
+            .child(
+                Button::new(("vvideo-save", key.0 as usize * 8 + key.1), "Save")
+                    .small()
+                    .icon("download")
+                    .on_click(cx.listener(move |this, _, _, cx| this.save(key, &save_name, cx))),
+            )
+            .into_any_element()
+    }
+
+    fn reactions(
+        &mut self,
+        m: &Message,
+        view: &View,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if m.reactions.is_empty() {
+            return None;
+        }
+        let me = view.board.standing.me;
+        let can = view.text.can_react;
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(4.))
+            .mt(px(4.))
+            .id("vrole-6-1380")
+            .role(gpui::Role::Group)
+            .aria_label("Reactions");
+        for (i, (emoji, count, mine)) in m.reactions.iter().enumerate() {
+            let who: Vec<String> = m
+                .reactors
+                .get(i)
+                .map(|ids| {
+                    ids.iter()
+                        .map(|id| {
+                            if *id == me {
+                                "You".to_string()
+                            } else {
+                                view.members
+                                    .iter()
+                                    .find(|x| x.id == *id)
+                                    .map_or("Someone".into(), |x| x.username.clone())
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let label = lines::emoji_label(emoji);
+            let title = format!("{} reacted with {label}", lines::reactor_names(&who));
+            let message = m.clone();
+            let e = emoji.clone();
+            let shown = if emoji.starts_with(':') {
+                emoji.clone()
+            } else {
+                emoji.clone()
+            };
+            row = row.child(
+                div()
+                    .id(("vreact", (m.id as usize).wrapping_mul(64) + i))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .h(px(24.))
+                    .px(px(6.))
+                    .rounded(theme::RADIUS_CONTROL)
+                    .border_1()
+                    .border_color(if *mine {
+                        theme::ACCENT_LINE
+                    } else {
+                        theme::BORDER
+                    })
+                    .bg(if *mine {
+                        theme::ACCENT_TINT
+                    } else {
+                        theme::SURFACE
+                    })
+                    .cursor_pointer()
+                    .role(gpui::Role::Button)
+                    .aria_toggled(gpui::Toggled::from(*mine))
+                    .aria_label(SharedString::from(format!(
+                        "{label}, {count} {}",
+                        if *count == 1 { "reaction" } else { "reactions" }
+                    )))
+                    .tooltip(crate::ui::tooltip(title))
+                    .when(can, |d| {
+                        d.on_click(cx.listener(move |this, _, _, cx| this.react(&message, &e, cx)))
+                    })
+                    .child(div().text_size(px(14.)).child(shown))
+                    .child(
+                        div()
+                            .text_size(theme::TEXT_META)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if *mine {
+                                theme::ACCENT_TEXT
+                            } else {
+                                theme::TEXT_2
+                            })
+                            .child(count.to_string()),
+                    ),
+            );
+        }
+        Some(row.into_any_element())
+    }
+
+    /// The tools on a hovered message (`MessageTools`).
+    fn tools(&mut self, m: &Message, view: &View, cx: &mut Context<Self>) -> AnyElement {
+        let mut bar = div()
+            .absolute()
+            .top(px(-14.))
+            .right(px(16.))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(theme::RADIUS_CONTROL)
+            .border_1()
+            .border_color(theme::BORDER)
+            .bg(theme::RAISED)
+            .shadow(theme::shadow_pop())
+            .id("vrole-5-1445")
+            .role(gpui::Role::Toolbar)
+            .aria_label("Message actions");
+        let id = m.id as usize;
+        if view.text.can_react {
+            for (i, emoji) in lines::QUICK_REACTIONS.iter().enumerate() {
+                let message = m.clone();
+                bar = bar.child(
+                    div()
+                        .id(("vtool-emoji", id * 4 + i))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(28.))
+                        .rounded(theme::RADIUS_CONTROL)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::OVERLAY))
+                        .aria_label(SharedString::from(format!(
+                            "React with {}",
+                            lines::emoji_label(emoji)
+                        )))
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.react(&message, emoji, cx)),
+                        )
+                        .child(*emoji),
+                );
+            }
+        }
+        let reply_id = m.id;
+        bar = bar.child(
+            IconButton::new(("vtool-reply", id), "reply", "Reply")
+                .icon_size(px(18.))
+                .on_click(cx.listener(move |this, _, w, cx| this.reply(reply_id, w, cx))),
+        );
+        if m.mine && matches!(m.content, Content::Text { verified: true, .. }) {
+            let message = m.clone();
+            bar = bar.child(
+                IconButton::new(("vtool-edit", id), "edit", "Edit")
+                    .icon_size(px(18.))
+                    .on_click(cx.listener(move |this, _, w, cx| this.edit(&message, w, cx))),
+            );
+        }
+        let message = m.clone();
+        bar.child(
+            IconButton::new(("vtool-more", id), "more_horiz", "More")
+                .icon_size(px(18.))
+                .on_click(cx.listener(move |this, e: &ClickEvent, w, cx| {
+                    this.more_menu(&message, e.position(), w, cx)
+                })),
+        )
+        .into_any_element()
+    }
+
+    /// The emoji picker: the server's own first, then the standard ones.
+    fn emoji_menu(
+        &mut self,
+        at: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.entity();
+        let session = self.session.read(cx);
+        let custom: Vec<String> = session
+            .connected_view()
+            .map(|v| v.community.emojis.iter().map(|e| e.name.clone()).collect())
+            .unwrap_or_default();
+        let insert = move |text: String, this: &Entity<Self>, cx: &mut App| {
+            this.update(cx, |c, cx| {
+                let value = format!("{}{}", c.composer.read(cx).value(), text);
+                c.composer.update(cx, |f, cx| f.set_value(&value, cx));
+            });
+        };
+        let mut items: Vec<Item> = Vec::new();
+        let glyphs: Vec<SharedString> = lines::STANDARD_EMOJI
+            .iter()
+            .map(|(_, g)| SharedString::from(*g))
+            .collect();
+        for chunk in glyphs.chunks(8) {
+            let this = this.clone();
+            let insert = insert.clone();
+            items.push(Item::reactions(chunk.to_vec(), move |g, _, cx| {
+                insert(g.to_string(), &this, cx)
+            }));
+        }
+        for name in custom {
+            let this = this.clone();
+            let insert = insert.clone();
+            let text = format!(":{name}: ");
+            items.push(Item::action(format!(":{name}:"), move |_, cx| {
+                insert(text.clone(), &this, cx)
+            }));
+        }
+        crate::ui::context_menu::open(at, items, window, cx);
+    }
+
+    fn composer_box(&mut self, view: &View, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let focused = self.composer.read(cx).is_focused(window);
+        let can_send = model::find_channel(&view.channels, self.shown.as_deref().unwrap_or(""))
+            .is_some_and(|c| c.allowed);
+        let channel_name = model::find_channel(&view.channels, self.shown.as_deref().unwrap_or(""))
+            .map(|c| c.name.to_owned())
+            .unwrap_or_default();
+        let placeholder = if can_send {
+            format!("Message {channel_name}")
+        } else {
+            "You can't send messages in this channel".into()
+        };
+        self.composer.update(cx, |f, cx| {
+            f.set_placeholder(placeholder, cx);
+            f.set_disabled(!can_send, cx);
+        });
+        let mode = match self.write {
+            Write::New => None,
+            Write::Reply(id) => Some((
+                "reply",
+                format!(
+                    "Replying to {}",
+                    self.messages
+                        .iter()
+                        .find(|m| m.id == id)
+                        .map_or("a message".into(), |m| m.author.clone())
+                ),
+            )),
+            Write::Edit(_) => Some(("edit", "Editing message".to_string())),
+        };
+        let typing: Vec<String> = view
+            .community
+            .typing_in(self.shown.as_deref().unwrap_or(""))
+            .into_iter()
+            .filter(|id| *id != view.board.standing.me)
+            .map(|id| {
+                view.members
+                    .iter()
+                    .find(|m| m.id == id)
+                    .map_or("Someone".into(), |m| m.username.clone())
+            })
+            .collect();
+        let typing = lines::typing_text(&typing);
+        let picker = self.picker.clone().map(|(found, chosen)| {
+            let mut list = popover_surface()
+                .absolute()
+                .bottom(px(52.))
+                .left(px(16.))
+                .w(px(280.))
+                .p(px(4.))
+                .id("vrole-4-1525")
+                .role(gpui::Role::ListBox);
+            for (i, (label, _)) in found.iter().enumerate() {
+                list = list.child(
+                    MenuRow::new(("vpick", i), label.clone())
+                        .active(i == chosen)
+                        .on_click(cx.listener(move |this, _, _, cx| this.pick(i, cx))),
+                );
+            }
+            list
+        });
+        let tray = (!self.files.is_empty()).then(|| {
+            let mut tray = div().flex().flex_wrap().gap(px(6.)).px(px(12.)).pt(px(8.));
+            for (i, path) in self.files.iter().enumerate() {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                tray = tray.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .h(px(32.))
+                        .pl(px(8.))
+                        .pr(px(2.))
+                        .rounded(theme::RADIUS_CONTROL)
+                        .border_1()
+                        .border_color(theme::BORDER)
+                        .bg(theme::SURFACE)
+                        .text_size(theme::TEXT_META)
+                        .child(Icon::new("attach_file").size(px(14.)).color(theme::TEXT_3))
+                        .child(div().max_w(px(180.)).truncate().child(name.clone()))
+                        .child(
+                            div()
+                                .text_color(theme::TEXT_3)
+                                .child(model::format_bytes(size)),
+                        )
+                        .child(
+                            IconButton::new(("vtray-remove", i), "close", format!("Remove {name}"))
+                                .icon_size(px(14.))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if i < this.files.len() {
+                                        this.files.remove(i);
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+            tray
+        });
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .px(px(16.))
+            .pb(px(16.))
+            .children(picker)
+            .when_some(mode, |d, (_, words)| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .h(px(30.))
+                        .px(px(12.))
+                        .rounded_t(theme::RADIUS_PANEL)
+                        .bg(theme::RAISED)
+                        .text_size(theme::TEXT_META)
+                        .text_color(theme::TEXT_2)
+                        .child(words)
+                        .child(
+                            IconButton::new("vwrite-cancel", "close", "Cancel")
+                                .icon_size(px(16.))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if matches!(this.write, Write::Edit(_)) {
+                                        this.composer.update(cx, |f, cx| f.clear(cx));
+                                    }
+                                    this.write = Write::New;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .h(px(24.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(4.))
+                    .text_size(theme::TEXT_META)
+                    .text_color(theme::TEXT_2)
+                    .id("vtyping")
+                    .role(gpui::Role::Status)
+                    .when_some(typing, |d, t| d.child(t))
+                    .when_some(view.text.notice.clone(), |d, n| {
+                        d.child(div().text_color(theme::WARN).child(n))
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .rounded(theme::RADIUS_PANEL)
+                    .bg(theme::SUNKEN)
+                    .border_1()
+                    .border_color(if focused {
+                        theme::ACCENT
+                    } else {
+                        theme::BORDER
+                    })
+                    .children(tray)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .min_h(px(44.))
+                            .pl(px(12.))
+                            .pr(px(4.))
+                            .py(px(4.))
+                            .when(view.text.can_attach && can_send, |d| {
+                                d.child(
+                                    IconButton::new("vattach", "attach_file", "Attach files")
+                                        .medium()
+                                        .icon_size(px(20.))
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.choose_files(cx)),
+                                        ),
+                                )
+                            })
+                            .child(div().flex_1().min_w_0().child(self.composer.clone()))
+                            .child(
+                                IconButton::new("vemoji", "mood", "Emoji")
+                                    .medium()
+                                    .icon_size(px(20.))
+                                    .on_click(cx.listener(|this, e: &ClickEvent, window, cx| {
+                                        this.emoji_menu(e.position(), window, cx)
+                                    })),
+                            )
+                            .child({
+                                let send = IconButton::new("vsend", "send", "Send")
+                                    .medium()
+                                    .icon_size(px(20.))
+                                    .on_click(cx.listener(|this, _, w, cx| this.send(w, cx)));
+                                // `.chat__box:focus-within .send` is raised.
+                                if focused {
+                                    send.background(theme::RAISED)
+                                } else {
+                                    send
+                                }
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+pub enum ChatEvent {
+    LeaveServer,
+    /// A person's menu from the Members panel.
+    MemberMenu {
+        id: u64,
+        offline: bool,
+        at: gpui::Point<gpui::Pixels>,
+    },
+}
+
+impl gpui::EventEmitter<ChatEvent> for Chat {}
+
+trait IntoDismiss {
+    fn into_dismiss(self) -> impl Fn(&mut Window, &mut App) + 'static;
+}
+
+impl<F: Fn(&(), &mut Window, &mut App) + 'static> IntoDismiss for F {
+    fn into_dismiss(self) -> impl Fn(&mut Window, &mut App) + 'static {
+        move |w, cx| self(&(), w, cx)
+    }
+}
+
+trait DisabledIf {
+    fn disabled_if(self, on: bool) -> Self;
+}
+
+impl DisabledIf for IconButton {
+    fn disabled_if(self, on: bool) -> Self {
+        if on {
+            self.color(theme::DISABLED)
+        } else {
+            self
+        }
+    }
+}
+
+impl Render for Chat {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let session = self.session.read(cx);
+        let Some(view) = session.connected_view().cloned() else {
+            return div().into_any_element();
+        };
+        let Some(shown) = session.shown() else {
+            return div().into_any_element();
+        };
+        let Some(channel) = model::find_channel(&view.channels, &shown) else {
+            return div().into_any_element();
+        };
+        let channel_owned = (channel.id.to_owned(), channel.voice);
+        let channel_name = channel.name.to_owned();
+        let empty = self.messages.is_empty()
+            && !view.text.loading
+            && view.text.channel.as_deref() == Some(shown.as_str());
+        let header = self.header(&view, &channel, cx);
+        let weak: WeakEntity<Self> = cx.entity().downgrade();
+        let messages = list(self.list.clone(), move |ix, _, cx| {
+            weak.update(cx, |chat, cx| chat.line(ix, cx))
+                .unwrap_or_else(|_| div().into_any_element())
+        })
+        .size_full();
+        let unseen = self.unseen;
+        let jump = (!self.list.is_following_tail() && !self.messages.is_empty()).then(|| {
+            div()
+                .id("vjump")
+                .absolute()
+                .bottom(px(8.))
+                .left(px(16.))
+                .right(px(16.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .h(px(28.))
+                .px(px(12.))
+                .rounded(theme::RADIUS_PANEL)
+                .bg(if unseen > 0 {
+                    theme::ACCENT
+                } else {
+                    theme::RAISED
+                })
+                .text_size(theme::TEXT_META)
+                .font_weight(FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.list.set_follow_mode(gpui::FollowMode::Tail);
+                    this.list.scroll_to_end();
+                    this.unseen = 0;
+                    cx.notify();
+                }))
+                .child(if unseen > 0 {
+                    format!(
+                        "{unseen} new {}",
+                        if unseen == 1 { "message" } else { "messages" }
+                    )
+                } else {
+                    "You're viewing older messages".into()
+                })
+                .child("Jump to present")
+        });
+        let composer = self.composer_box(&view, window, cx);
+        let panel = self
+            .panel
+            .map(|p| super::panels::render(self, p, &view, window, cx));
+        let lightbox = self.lightbox.clone().and_then(|(keys, at)| {
+            let images: Vec<Arc<RenderImage>> = keys
+                .iter()
+                .filter_map(|k| match self.pictures.get(k) {
+                    Some(Picture::Ready(i)) => Some(i.clone()),
+                    _ => None,
+                })
+                .collect();
+            (!images.is_empty()).then(|| {
+                let shown = images[at.min(images.len() - 1)].clone();
+                let size = shown.size(0);
+                let (w, h) = media::fit(size.width.0 as f32, size.height.0 as f32, 1100., 680.);
+                Lightbox::new(
+                    "vlightbox",
+                    img(shown)
+                        .w(px(w))
+                        .h(px(h))
+                        .rounded(theme::RADIUS_PANEL)
+                        .shadow(theme::shadow_dialog()),
+                    cx.listener(|this, _: &(), _, cx| {
+                        this.lightbox = None;
+                        cx.notify();
+                    })
+                    .into_dismiss(),
+                )
+                .into_any_element()
+            })
+        });
+        let _ = channel_owned;
+        let _ = Mark::None;
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(theme::CANVAS)
+            .child(header)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.stage.clone())
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .child(messages)
+                            .when(empty, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(crate::ui::EmptyState::new(
+                                            "chat_bubble",
+                                            "No messages yet",
+                                            format!("Text in {} stays here for everyone on the server.", channel_name),
+                                        )),
+                                )
+                            })
+                            .child(Scrollbar::list("vmessages-scroll", &self.list))
+                            .children(jump),
+                    )
+                    .child(composer),
+                    )
+                    .children(panel),
+            )
+            .children(lightbox)
+            .into_any_element()
+    }
+}
+
+#[allow(dead_code)]
+fn _unused(_: session::Saved) {}
