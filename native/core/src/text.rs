@@ -51,6 +51,7 @@ pub struct TextView {
     /// History is being fetched.
     pub loading: bool,
     pub has_before: bool,
+    pub pins: Option<Arc<Vec<Message>>>,
     pub last_read: u64,
     /// A message is on its way.
     pub sending: bool,
@@ -73,6 +74,7 @@ pub struct Message {
     pub edited: bool,
     pub mine: bool,
     pub reply_to: Option<u64>,
+    pub quote: Option<String>,
     pub pinned: bool,
     pub reactions: Vec<(String, usize, bool)>,
     pub content: Content,
@@ -111,6 +113,7 @@ pub enum Action {
 }
 
 pub enum Request {
+    Pins(String, bool),
     Act(String, u64, Action),
     Open(String),
     Older(String),
@@ -252,6 +255,8 @@ impl Access {
 /// The open channel's messages as the server sent them, re-read whenever a
 /// key arrives.
 struct Open {
+    pins: Option<Vec<Value>>,
+    pin_request: Option<Arc<()>>,
     owner: Arc<()>,
     before: Option<u64>,
     channel: String,
@@ -494,6 +499,15 @@ impl Text {
                     }
                 }
             }
+            "pins" => {
+                if let Some(channel) = event["channelId"].as_str()
+                    && shared.lock().open.as_ref().is_some_and(|o| {
+                        o.channel == channel && (o.pins.is_some() || o.pin_request.is_some())
+                    })
+                {
+                    self.request(Request::Pins(channel.into(), true));
+                }
+            }
             "history" => self.history(&event["history"]),
             "roles" => self.shared.lock().access.roles(&event["roles"]),
             "presence" => self.shared.lock().access.members(&event["members"]),
@@ -508,6 +522,54 @@ impl Text {
     pub(crate) fn request(&mut self, request: Request) {
         let shared = self.shared.clone();
         match request {
+            Request::Pins(channel, show) => {
+                let token = Arc::new(());
+                {
+                    let mut state = shared.lock();
+                    let Some(o) = state.open.as_mut().filter(|o| o.channel == channel) else {
+                        return;
+                    };
+                    o.pin_request = show.then(|| token.clone());
+                    if !show {
+                        o.pins = None;
+                    }
+                }
+                if !show {
+                    shared.publish();
+                    return;
+                }
+                self.spawn(async move {
+                    let response = shared
+                        .ask(json!({"op":"pins.list","channelId":channel}))
+                        .await;
+                    let mut state = shared.lock();
+                    let Some(o) = state.open.as_mut().filter(|o| {
+                        o.pin_request
+                            .as_ref()
+                            .is_some_and(|pending| Arc::ptr_eq(pending, &token))
+                    }) else {
+                        return;
+                    };
+                    o.pin_request = None;
+                    o.pins = response
+                        .ok()
+                        .filter(|r| r["ok"] == true)
+                        .and_then(|mut r| r["messages"].take().as_array().cloned())
+                        .filter(|rows| {
+                            rows.len() <= 50
+                                && rows.iter().all(|m| {
+                                    m["channelId"] == channel
+                                        && m["id"].as_u64().is_some()
+                                        && !m["pinnedAt"].is_null()
+                                })
+                        });
+                    if o.pins.is_none() {
+                        o.notice = Some("Could not load pins.".into());
+                    }
+                    drop(state);
+                    shared.publish();
+                });
+            }
             Request::Older(channel) => {
                 let (before, owner) = {
                     let mut state = shared.lock();
@@ -558,6 +620,8 @@ impl Text {
                         return;
                     }
                     state.open = Some(Open {
+                        pins: None,
+                        pin_request: None,
                         owner: owner.clone(),
                         before: None,
                         channel: channel.clone(),
@@ -716,22 +780,62 @@ impl Shared {
             return;
         };
         let channel = open.channel.clone();
-        let raw: Vec<Value> = open.raw.values().cloned().collect();
+        let raw = open.raw.clone();
+        let pins = open.pins.clone();
+        let owner = open.owner.clone();
         drop(state);
         let mut refetch = false;
         let mut messages = Vec::with_capacity(raw.len());
-        for message in &raw {
-            let (line, waiting) = self.render(&channel, message);
+        for message in raw.values() {
+            let (mut line, waiting) = self.render(&channel, message, false);
+            if let Some(id) = line.reply_to.filter(|_| message["deleted"] != true) {
+                let original = raw.get(&id).unwrap_or(&message["replyTo"]);
+                let (quoted, waiting) = self.render(&channel, original, true);
+                refetch |= waiting;
+                line.quote = Some(match quoted.content {
+                    Content::Text {
+                        body,
+                        verified: true,
+                        ..
+                    } => format!(
+                        "{} · {}",
+                        quoted.author,
+                        body.chars()
+                            .take(44)
+                            .collect::<String>()
+                            .replace(['\n', '\r'], " ")
+                    ),
+                    Content::Deleted => "Deleted message".into(),
+                    _ => "Original unavailable".into(),
+                });
+            }
             refetch |= waiting;
             messages.push(line);
         }
+        let pins = pins.map(|items| {
+            Arc::new(
+                items
+                    .iter()
+                    .map(|m| {
+                        let (line, waiting) = self.render(&channel, m, false);
+                        refetch |= waiting;
+                        line
+                    })
+                    .collect(),
+            )
+        });
         let mut state = self.lock();
-        let Some(open) = state.open.as_ref().filter(|o| o.channel == channel) else {
+        let Some(open) = state
+            .open
+            .as_ref()
+            .filter(|o| Arc::ptr_eq(&o.owner, &owner))
+        else {
             return;
         };
         let view = TextView {
             channel: Some(channel.clone()),
             messages: Arc::new(messages),
+            pins,
             loading: open.loading,
             has_before: open.before.is_some(),
             last_read: state.reads.get(&channel).copied().unwrap_or_default(),
@@ -758,7 +862,7 @@ impl Shared {
     }
 
     /// One message as the person sees it, and whether its key is missing.
-    fn render(&self, channel: &str, message: &Value) -> (Message, bool) {
+    fn render(&self, channel: &str, message: &Value, quote: bool) -> (Message, bool) {
         let id = message["id"].as_u64().unwrap_or(0);
         let author_id = message["author"]["id"].as_u64().unwrap_or(0);
         let mut line = Message {
@@ -772,6 +876,7 @@ impl Shared {
             edited: !message["editedAt"].is_null(),
             mine: author_id == self.me,
             reply_to: message["replyTo"]["id"].as_u64(),
+            quote: None,
             pinned: !message["pinnedAt"].is_null(),
             reactions: message["reactions"]
                 .as_array()
@@ -823,16 +928,21 @@ impl Shared {
         {
             return (line, false);
         }
-        if opened
-            .mentions
-            .as_ref()
-            .is_some_and(|m| !m.agrees(&message["mentions"]))
-            || (opened.mentions.is_none() && !message["mentions"].is_null())
+        if !quote
+            && (opened
+                .mentions
+                .as_ref()
+                .is_some_and(|m| !m.agrees(&message["mentions"]))
+                || (opened.mentions.is_none() && !message["mentions"].is_null()))
         {
             return (line, false);
         }
         // The same text shown again under another message is a replay.
-        let first = *state.uids.entry(opened.uid.clone()).or_insert(id);
+        let first = if quote {
+            state.uids.get(&opened.uid).copied().unwrap_or(id)
+        } else {
+            *state.uids.entry(opened.uid.clone()).or_insert(id)
+        };
         if first != id {
             return (line, false);
         }
@@ -1494,6 +1604,12 @@ impl Shared {
                     open.live.remove(&id);
                 }
                 None => {}
+            }
+            if let Some(pins) = &mut open.pins
+                && let Some(pin) = pins.iter_mut().find(|p| p["id"] == id)
+            {
+                *pin = record.clone();
+                pins.retain(|m| m["deleted"] != true && !m["pinnedAt"].is_null());
             }
             open.raw.insert(id, record);
         }

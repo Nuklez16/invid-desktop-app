@@ -39,6 +39,7 @@ pub enum Command {
     WriteText(String, String, crate::text::Write),
     ActText(String, u64, crate::text::Action),
     OlderText(String),
+    TextPins(String, bool),
     MarkRead(String, u64),
     /// Encrypt and send a message to the open text channel.
     SendText {
@@ -386,6 +387,11 @@ impl Session<'_> {
                     self.configure(&channel)?;
                 }
             }
+            Command::TextPins(channel, show) => {
+                if let Some(text) = self.text.as_mut() {
+                    text.request(crate::text::Request::Pins(channel, show));
+                }
+            }
             Command::OlderText(channel) => {
                 if let Some(text) = self.text.as_mut() {
                     text.request(crate::text::Request::Older(channel))
@@ -696,6 +702,7 @@ impl Session<'_> {
                     name,
                     "message"
                         | "message.updated"
+                        | "pins"
                         | "read"
                         | "history"
                         | "roles"

@@ -54,7 +54,10 @@ pub fn line(m: &Message) -> String {
     let edited = if m.edited { " · edited" } else { "" };
     let mut text = format!("{}: {body}{edited}", m.author);
     if let Some(id) = m.reply_to {
-        text = format!("↪ #{id} · {text}");
+        text = format!(
+            "↪ {} · {text}",
+            m.quote.clone().unwrap_or_else(|| format!("#{id}"))
+        );
     }
     if m.pinned {
         text.insert_str(0, "Pinned · ");
@@ -326,6 +329,9 @@ impl ServerList {
         panel.first = first;
         let channel = panel.channel.clone();
         let read_channel = channel.clone();
+        let pin_channel = channel.clone();
+        let pins = view.pins.as_ref().filter(|_| current);
+        let show = pins.is_none();
         let unread = view
             .messages
             .last()
@@ -441,6 +447,30 @@ impl ServerList {
                     panel.name,
                     state.join(" · ")
                 )))
+                .when(current, |p| {
+                    p.child(
+                        div()
+                            .id("pins")
+                            .text_sm()
+                            .cursor_pointer()
+                            .child(if show { "Show pins" } else { "Hide pins" })
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.say(Command::TextPins(pin_channel.clone(), show), cx)
+                            })),
+                    )
+                })
+                .when_some(pins, |p, pins| {
+                    p.child(
+                        div()
+                            .id("pinned-list")
+                            .max_h(gpui::px(128.))
+                            .overflow_y_scroll()
+                            .bg(rgb(0x24242a))
+                            .text_sm()
+                            .when(pins.is_empty(), |d| d.child("No pinned messages"))
+                            .children(pins.iter().map(|m| div().p_1().child(line(m)))),
+                    )
+                })
                 .when(current && view.has_before && !view.loading, |p| {
                     p.child(
                         div()
@@ -582,6 +612,7 @@ mod tests {
                 edited: false,
                 mine: false,
                 reply_to: None,
+                quote: None,
                 pinned: false,
                 reactions: vec![],
                 content: if id == 2 {
@@ -610,6 +641,7 @@ mod tests {
             edited: false,
             mine: false,
             reply_to: None,
+            quote: None,
             pinned: false,
             reactions: vec![],
             content: Content::Text {

@@ -77,8 +77,9 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 - [x] Signed channel mentions and verification against server metadata, including a newcomer reading the archive.
 - [~] Channel mention suggestions for online members.
 - [x] Encrypted edits, own-message deletes, reply IDs and reactions through the Rust server.
+- [x] Verified reply previews and channel pin lists with live unpin updates through the Rust server.
 - [~] GPUI message actions, including pin and unpin.
-- [ ] Text channel extras: attachment transfers, quoted reply previews, threads and the pins list.
+- [ ] Text channel extras: attachment transfers and threads.
 - [~] Invid.au messaging: inbox, threads, send/edit/delete/react, pin/mute/archive, friends and requests, block, compose from friends; polling with backoff.
 - [ ] Messaging extras: reply control, group participants, "To:" people picker, unblock control, multi-line composer, mention and emoji pickers, spelling, photos and GIFs (upload, fetch, gallery), drag and drop, downloads.
 - [ ] Clear error for a conversation that no longer exists (currently shown as a network error).

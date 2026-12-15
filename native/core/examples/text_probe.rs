@@ -240,6 +240,35 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
             .any(|(e, n, _)| e == "👍" && *n == 1)
     })
     .await?;
+    assert!(
+        a.view.text.messages[1]
+            .quote
+            .as_deref()
+            .is_some_and(|s| s.ends_with("edited by a"))
+    );
+    a.feed.voice(Command::ActText(
+        channel.clone(),
+        original,
+        Action::Pin(true),
+    ));
+    b.until("pinned", 20, |v| v.text.messages[0].pinned).await?;
+    b.feed.voice(Command::TextPins(channel.clone(), true));
+    b.until("list", 20, |v| {
+        v.text
+            .pins
+            .as_ref()
+            .is_some_and(|p| p.len() == 1 && p[0].id == original)
+    })
+    .await?;
+    a.feed.voice(Command::ActText(
+        channel.clone(),
+        original,
+        Action::Pin(false),
+    ));
+    b.until("unpin", 20, |v| {
+        v.text.pins.as_ref().is_some_and(|p| p.is_empty())
+    })
+    .await?;
     println!("Exchanged");
 
     // A newcomer has no wrap for epoch 1: a member shares it on request.

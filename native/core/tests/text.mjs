@@ -44,6 +44,9 @@ try {
   store.grantRole(20, keepers.id, "fixture");
   store.setOverride(notes.id, keepers.id, [], ["channel.view"]);
   const archive = store.createChannel({ name: "Archive", kind: "text" });
+  store.touchMember(11, "probe11", null);
+  const managers = store.createRole({ name: "Managers", colour: null, permissions: ["text.manage"], mentionable: false, hoist: false });
+  store.grantRole(11, managers.id, "fixture");
   store.close();
   const seed = new DatabaseSync(db);
   const insert = seed.prepare("INSERT INTO messages(channel_id,author_id,body,created_at,deleted_at) VALUES (?,20,'',1,2)");
