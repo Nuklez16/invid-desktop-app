@@ -15,7 +15,7 @@ permissions:
 jobs:
   provenance:
     if: >-
-      github.ref == 'refs/heads/master' && github.actor == github.repository_owner &&
+      (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/develop') && github.actor == github.repository_owner &&
       github.triggering_actor == github.repository_owner
     runs-on: ubuntu-24.04
     steps:
@@ -26,12 +26,15 @@ jobs:
           LINUX: ${{ inputs.linux_run }}
         run: |
           set -euo pipefail
+          master=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/master" --jq .object.sha)
+          [[ $master =~ ^[0-9a-f]{40}$ ]]
+          if [[ $GITHUB_REF_NAME == master ]]; then [[ $master == "$GITHUB_SHA" ]]; fi
           for target in windows linux; do
             var=${target^^}
             id=${!var}
             [[ $id =~ ^[0-9]+$ ]]
             gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id" | jq -e \
-              --arg path ".github/workflows/$target-release.yml" --arg sha "$GITHUB_SHA" \
+              --arg path ".github/workflows/$target-release.yml" --arg sha "$master" \
               '.path==$path and .head_sha==$sha and .head_branch=="master" and
                .event=="workflow_dispatch" and .conclusion=="success"'
           done
@@ -63,7 +66,7 @@ jobs:
         run: ./scripts/release/windows.ps1
       - if: matrix.kind == 'deb' || matrix.kind == 'appimage'
         run: |
-          sudo apt-get update
+          sudo apt-get -o Acquire::Retries=3 -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- update
           sudo apt-get install -y gnome-keyring xvfb xauth xdotool dbus-x11 libpulse0 libpipewire-0.3-0 libxkbcommon-x11-0 mesa-vulkan-drivers libayatana-appindicator3-1 libwebkit2gtk-4.1-0
           sudo --preserve-env=RUNNER_ENVIRONMENT,GITHUB_REF,GITHUB_REPOSITORY bash scripts/release/linux.sh ${{ matrix.kind }}
       - if: matrix.kind == 'rpm'
