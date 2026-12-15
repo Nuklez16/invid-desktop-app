@@ -957,7 +957,7 @@ impl Tracker {
                 return false;
             }
             "quality" => {
-                view.quality = event["members"]
+                let next: HashMap<u64, Quality> = event["members"]
                     .as_array()
                     .into_iter()
                     .flatten()
@@ -974,7 +974,12 @@ impl Tracker {
                         ))
                     })
                     .take(MAX_KNOWN)
-                    .collect()
+                    .collect();
+                // Only a change is shown.
+                if next == view.quality {
+                    return false;
+                }
+                view.quality = next;
             }
             "voice" => {
                 view.service = match event["voice"].as_str() {
