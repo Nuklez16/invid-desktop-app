@@ -309,6 +309,11 @@ impl Discovery {
     pub fn names(&self) -> Vec<String> {
         self.profile.server_names()
     }
+
+    /// Direct messages and friends for the signed-in account, on this runtime.
+    pub fn inbox(&self) -> crate::inbox::Inbox {
+        crate::inbox::Inbox::new(self.runtime.handle().clone(), self.profile.clone())
+    }
 }
 
 pub(crate) async fn exchange(

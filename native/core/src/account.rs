@@ -53,6 +53,9 @@ impl Drop for Remembered {
 pub(crate) struct State {
     active: Option<Active>,
     loaded: bool,
+    /// Counts sign-outs, including a refresh the website refused, so
+    /// background work for the account can stop at once.
+    ended: tokio::sync::watch::Sender<u64>,
 }
 struct Active {
     stored: Remembered,
@@ -95,6 +98,7 @@ pub(crate) trait Api: Sync {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Site;
 impl Api for Site {
     async fn post(
@@ -103,7 +107,7 @@ impl Api for Site {
         body: Value,
         access: Option<&str>,
     ) -> Result<Value, Error> {
-        Self::exchange(hyper::Method::POST, path, Some(body), access).await
+        Self::exchange(hyper::Method::POST, path, Some(body), access, 65536).await
     }
 
     async fn call(
@@ -113,7 +117,8 @@ impl Api for Site {
         body: Option<Value>,
         access: &str,
     ) -> Result<Value, Error> {
-        Self::exchange(method, &path, body, Some(access)).await
+        // Pages of conversations and messages are larger than account replies.
+        Self::exchange(method, &path, body, Some(access), 1 << 20).await
     }
 }
 
@@ -123,6 +128,7 @@ impl Site {
         path: &str,
         body: Option<Value>,
         access: Option<&str>,
+        limit: usize,
     ) -> Result<Value, Error> {
         timeout(Duration::from_secs(15), async {
             let roots =
@@ -179,10 +185,11 @@ impl Site {
             if !status.is_success() {
                 return Err(Error::Network);
             }
-            if status.as_u16() == 204 && path == "/auth/logout" {
+            // Nothing to read: callers that need a reply refuse a null.
+            if status.as_u16() == 204 {
                 return Ok(Value::Null);
             }
-            let bytes = Limited::new(reply.into_body(), 65536)
+            let bytes = Limited::new(reply.into_body(), limit)
                 .collect()
                 .await
                 .map_err(|_| Error::Invalid)?
@@ -284,7 +291,15 @@ impl NativeProfile {
         current.active = None;
         current.loaded = true;
         current.active = result?;
+        if current.active.is_none() {
+            current.ended.send_modify(|n| *n += 1);
+        }
         Ok(())
+    }
+
+    /// Changes whenever the account signs out or its sign-in expires.
+    pub(crate) async fn sign_outs(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.account.lock().await.ended.subscribe()
     }
 
     async fn restore(&self, current: &mut State) -> Result<(), Error> {

@@ -25,3 +25,6 @@ x25519-dalek = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["process", "net", "fs"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
