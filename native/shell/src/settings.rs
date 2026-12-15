@@ -1,8 +1,9 @@
-//! The settings panel: the audio profile and audio controls. The pure parts
-//! (row movement, key mapping, edits, label text) are separate so they can
-//! be tested without a window.
+//! Settings sections and keyboard navigation. Audio choices are saved through
+//! the same profile and live session used by the voice controls.
+mod details;
+
 use super::{ServerList, integration};
-use gpui::{Context, div, prelude::*, rgb};
+use gpui::{Context, KeyDownEvent, div, prelude::*, px, rgb};
 use invid_core::audio_profile::{
     Activation, AudioDevice, AudioPrefs, Profile, RELEASE_MAX, RELEASE_MIN, cycle_device,
 };
@@ -18,7 +19,6 @@ pub enum Row {
     Echo,
     Gain,
     Activation,
-    Shortcut,
     Release,
     AutoSensitivity,
     Sensitivity,
@@ -27,7 +27,7 @@ pub enum Row {
     Autostart,
 }
 
-const CONTROLS: [Row; 12] = [
+const CONTROLS: [Row; 11] = [
     Row::Input,
     Row::Output,
     Row::Volume,
@@ -35,7 +35,6 @@ const CONTROLS: [Row; 12] = [
     Row::Echo,
     Row::Gain,
     Row::Activation,
-    Row::Shortcut,
     Row::Release,
     Row::AutoSensitivity,
     Row::Sensitivity,
@@ -59,12 +58,50 @@ pub enum Action {
     Choose(Profile),
     /// New audio choices to save and apply.
     Audio(AudioPrefs),
-    Record,
     Autostart,
     Back,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Section {
+    #[default]
+    Audio,
+    Shortcuts,
+    Security,
+    Diagnostics,
+}
+
+impl Section {
+    const ALL: [Self; 4] = [
+        Self::Audio,
+        Self::Shortcuts,
+        Self::Security,
+        Self::Diagnostics,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Audio => "Audio",
+            Self::Shortcuts => "Shortcuts",
+            Self::Security => "Security",
+            Self::Diagnostics => "Diagnostics",
+        }
+    }
+
+    fn next(self, backwards: bool) -> Self {
+        let at = Self::ALL
+            .iter()
+            .position(|section| *section == self)
+            .unwrap();
+        let advance = if backwards { Self::ALL.len() - 1 } else { 1 };
+        Self::ALL[(at + advance) % Self::ALL.len()]
+    }
+}
+
 pub struct Settings {
+    section: Section,
+    details_scroll: gpui::ScrollHandle,
+    copied: bool,
     /// Index into the rows of the highlighted row.
     pub row: usize,
     pub scroll: gpui::ScrollHandle,
@@ -89,6 +126,9 @@ impl Settings {
     pub fn new(current: Profile, audio: AudioPrefs, devices: Vec<AudioDevice>) -> Self {
         let row = Profile::ALL.iter().position(|p| *p == current).unwrap_or(0);
         Self {
+            section: Section::Audio,
+            details_scroll: Default::default(),
+            copied: false,
             row,
             scroll: Default::default(),
             current,
@@ -147,7 +187,6 @@ impl Settings {
             | Row::Noise
             | Row::Echo
             | Row::Gain => self.adjust(index, 1),
-            Row::Shortcut => Some(Action::Record),
             Row::Autostart => Some(Action::Autostart),
             Row::Sensitivity | Row::Volume | Row::Release => None,
         }
@@ -157,7 +196,7 @@ impl Settings {
     pub fn adjust(&self, index: usize, delta: i32) -> Option<Action> {
         let mut a = self.audio.clone();
         match self.rows().get(index)? {
-            Row::Shortcut | Row::Profile(_) => return None,
+            Row::Profile(_) => return None,
             Row::Autostart => {
                 return (self.autostart != Some(delta > 0)).then_some(Action::Autostart);
             }
@@ -238,14 +277,6 @@ pub fn control_label(row: Row, a: &AudioPrefs, devices: &[AudioDevice]) -> Strin
         Row::Echo => format!("Echo cancellation: {}", on_off(a.echo_cancellation)),
         Row::Gain => format!("Automatic gain: {}", on_off(a.auto_gain_control)),
         Row::Activation => format!("Microphone: {}", a.activation.label()),
-        Row::Shortcut => format!(
-            "Push-to-talk shortcut: {}",
-            if a.ptt_key.is_empty() {
-                "Choose a key"
-            } else {
-                &a.ptt_key
-            }
-        ),
         Row::Release => match a.activation {
             Activation::Ptt => format!("Push-to-talk release: {} ms", a.ptt_release_ms),
             Activation::Voice => format!("Voice release: {} ms", a.voice_release_ms),
@@ -255,6 +286,91 @@ pub fn control_label(row: Row, a: &AudioPrefs, devices: &[AudioDevice]) -> Strin
 }
 
 impl ServerList {
+    pub(super) fn settings_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let Some(settings) = &mut self.settings else {
+            return false;
+        };
+        let key = &event.keystroke;
+        if key.modifiers.control || key.modifiers.alt || key.modifiers.platform {
+            return true;
+        }
+        let pressed = key.key.as_str();
+        if pressed == "tab" && !event.is_held {
+            let section = settings.section.next(key.modifiers.shift);
+            self.show_settings_section(section, cx);
+        } else if settings.section == Section::Audio {
+            match settings.key(pressed, event.is_held) {
+                Some(Action::Move(row)) => {
+                    settings.row = row;
+                    settings.scroll.scroll_to_item(row);
+                }
+                Some(Action::Choose(profile)) => self.choose_profile(profile, cx),
+                Some(Action::Audio(audio)) => self.set_audio(audio, cx),
+                Some(Action::Autostart) => self.toggle_autostart(cx),
+                Some(Action::Back) => self.close_settings(cx),
+                None => return true,
+            }
+            cx.notify();
+        } else {
+            match pressed {
+                "escape" => self.close_settings(cx),
+                "enter" | "space" if !event.is_held => match settings.section {
+                    Section::Shortcuts => self.record(cx),
+                    Section::Diagnostics => self.copy_diagnostics(cx),
+                    Section::Audio | Section::Security => {}
+                },
+                "up" | "down" | "pageup" | "pagedown" | "home" | "end" => {
+                    let scroll = &settings.details_scroll;
+                    let mut offset = scroll.offset();
+                    let page = scroll.bounds().size.height;
+                    let limit = -scroll.max_offset().y;
+                    offset.y = match pressed {
+                        "up" => offset.y + px(32.),
+                        "down" => offset.y - px(32.),
+                        "pageup" => offset.y + page,
+                        "pagedown" => offset.y - page,
+                        "home" => px(0.),
+                        _ => limit,
+                    }
+                    .clamp(limit, px(0.));
+                    scroll.set_offset(offset);
+                    cx.notify();
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    fn show_settings_section(&mut self, section: Section, cx: &mut Context<Self>) {
+        let Some(settings) = &mut self.settings else {
+            return;
+        };
+        if settings.section == section {
+            return;
+        }
+        settings.section = section;
+        settings.details_scroll = Default::default();
+        settings.copied = false;
+        settings.test = None;
+        if self.recording {
+            let audio = settings.audio.clone();
+            self.recording = false;
+            self.bind(&audio, cx);
+        }
+        cx.notify();
+    }
+
+    fn close_settings(&mut self, cx: &mut Context<Self>) {
+        if let Some(settings) = self.settings.take()
+            && self.recording
+        {
+            self.recording = false;
+            self.bind(&settings.audio, cx);
+        }
+        cx.notify();
+    }
+
     /// Only one scan is in flight. A failed scan leaves the last list
     /// intact and a full command queue is retried on the next scan.
     pub(super) fn watch_devices(cx: &mut Context<Self>) {
@@ -346,6 +462,9 @@ impl ServerList {
 
     fn refresh_meter(&mut self, cx: &mut Context<Self>) {
         let Some(s) = &mut self.settings else { return };
+        if s.section != Section::Audio {
+            return;
+        }
         if self.voice.joining || self.voice.channel.is_some() {
             if s.test.take().is_some() {
                 cx.notify();
@@ -423,8 +542,48 @@ pub(super) fn view(
     settings: &Settings,
     cx: &mut Context<ServerList>,
 ) -> gpui::Div {
-    let recording = owner.recording;
-    let status = &owner.ptt.status;
+    let tabs = Section::ALL.map(|section| {
+        div()
+            .id(section.label())
+            .px_2()
+            .py_1()
+            .cursor_pointer()
+            .when(section == settings.section, |tab| tab.bg(rgb(0x303036)))
+            .hover(|tab| tab.bg(rgb(0x44444c)))
+            .on_click(cx.listener(move |view, _, _, cx| view.show_settings_section(section, cx)))
+            .child(section.label())
+    });
+    let content = match settings.section {
+        Section::Audio => audio_view(owner, settings, cx),
+        section => details::view(section, owner, settings, cx),
+    };
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .gap_2()
+        .child(
+            div()
+                .id("settings-back")
+                .text_sm()
+                .cursor_pointer()
+                .on_click(cx.listener(|view, _, _, cx| view.close_settings(cx)))
+                .child("◂ Back · Esc"),
+        )
+        .child(div().flex().flex_wrap().gap_1().children(tabs))
+        .child(content)
+        .when(!owner.recording, |panel| {
+            panel.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(0xc3c3cb))
+                    .child("Tab and Shift+Tab switch sections"),
+            )
+        })
+}
+
+fn audio_view(owner: &ServerList, settings: &Settings, cx: &mut Context<ServerList>) -> gpui::Div {
     let line = |index: usize| {
         div()
             .id(("setting", index))
@@ -486,9 +645,7 @@ pub(super) fn view(
                                 s.row = index;
                             }
                             cx.notify();
-                            if matches!(next, Some(Action::Record)) {
-                                view.record(cx)
-                            } else if let Some(Action::Audio(a)) = next.clone() {
+                            if let Some(Action::Audio(a)) = next.clone() {
                                 view.set_audio(a, cx)
                             }
                         }))
@@ -503,22 +660,6 @@ pub(super) fn view(
         .flex_1()
         .min_h_0()
         .gap_2()
-        .child(
-            div()
-                .id("settings-back")
-                .text_sm()
-                .cursor_pointer()
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    if view.recording {
-                        view.bind(&view.profile.audio_prefs(), cx);
-                    }
-                    view.recording = false;
-                    view.settings = None;
-                    cx.notify();
-                }))
-                .child("◂ Back · Esc"),
-        )
-        .child(div().text_lg().child("Audio settings"))
         .child(
             div()
                 .text_sm()
@@ -559,11 +700,6 @@ pub(super) fn view(
                 .flex_col()
                 .children(items),
         )
-        .child(if recording {
-            "Press F1–F24 or Ctrl/Alt/Super + letter · Backspace clears · Esc cancels".to_owned()
-        } else {
-            status.clone()
-        })
         .child(
             div()
                 .text_sm()
@@ -575,6 +711,14 @@ pub(super) fn view(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_sections_cycle_in_both_directions() {
+        assert_eq!(Section::Audio.next(true), Section::Diagnostics);
+        assert_eq!(Section::Diagnostics.next(false), Section::Audio);
+        assert_eq!(Section::Shortcuts.next(false), Section::Security);
+        assert_eq!(Section::Security.next(true), Section::Shortcuts);
+    }
 
     #[test]
     fn opens_on_the_current_profile() {
