@@ -167,6 +167,23 @@ fn report(session: bool, voice: &Voice, settings: &Settings) -> Vec<(&'static st
 
 fn diagnostics(owner: &ServerList, settings: &Settings, cx: &mut Context<ServerList>) -> Div {
     let body = scroll(settings)
+        .when(owner.updates.is_some(), |body| {
+            let checking = matches!(owner.manual_update, crate::update::Manual::Checking);
+            body.child(heading("Updates"))
+                .when(!checking, |body| {
+                    body.child(
+                        div()
+                            .id("check-updates")
+                            .cursor_pointer()
+                            .text_color(rgb(0x9bbafa))
+                            .keyboard_button()
+                            .aria_label("Check for updates")
+                            .on_click(cx.listener(|view, _, _, cx| view.check_updates(cx)))
+                            .child("Check for updates"),
+                    )
+                })
+                .children(owner.manual_update.label())
+        })
         .child("Copy this snapshot when reporting a connection or audio problem.")
         .child(
             div()

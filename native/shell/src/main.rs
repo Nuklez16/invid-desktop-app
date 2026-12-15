@@ -17,6 +17,7 @@ mod stage;
 mod startup;
 mod text;
 mod tray;
+mod update;
 use crate::focus::KeyboardButton as _;
 use gpui::{App, Context, Window, WindowOptions, div, prelude::*, rgb, uniform_list};
 use invid_core::{
@@ -65,6 +66,8 @@ struct ServerList {
     /// The open settings panel, which replaces the main list.
     settings: Option<settings::Settings>,
     installed: bool,
+    updates: Option<invid_update::Package>,
+    manual_update: update::Manual,
     profile: std::sync::Arc<NativeProfile>,
     /// The open text channel and what the core shows of it.
     text: Option<text::Panel>,
@@ -1530,13 +1533,18 @@ impl Render for ServerList {
 }
 
 fn main() -> ExitCode {
+    if let Err(error) = update::acknowledge_restart() {
+        eprintln!("Invid could not acknowledge the AppImage restart: {error}");
+        return ExitCode::FAILURE;
+    }
     let args: Vec<_> = env::args_os().skip(1).collect();
     // Resolve and unlock the profile before opening a window. Never use an
     // import error as a signal to create a replacement account.
     let hidden = args.len() == 1 && args[0] == integration::HIDDEN;
+    let recovering = args.len() == 1 && args[0] == update::RECOVER;
     let (result, custom_root) = match args.as_slice() {
         [] => (NativeProfile::open_installed(), None),
-        [_] if hidden => (NativeProfile::open_installed(), None),
+        [_] if hidden || recovering => (NativeProfile::open_installed(), None),
         [flag] if flag == "--first-install" => (NativeProfile::first_install(), None),
         [dir] if Path::new(dir).is_absolute() => {
             let dir = Path::new(dir);
@@ -1578,13 +1586,15 @@ fn main() -> ExitCode {
                     }
                 );
             }
-            if !args.is_empty() {
+            if !args.is_empty() && !recovering {
                 return ExitCode::FAILURE;
             }
             None
         }
     };
     let installed = custom_root.is_none();
+    let updates = update::Gate::new(installed, recovering);
+    let gate = updates.clone();
     let worker = startup::Worker::default();
     let slot = worker.clone();
     gpui_platform::application().run(move |cx: &mut App| {
@@ -1596,15 +1606,23 @@ fn main() -> ExitCode {
         })
         .detach();
         if let Some(profile) = profile {
-            launch(profile, installed, hidden, None, slot, cx);
+            gate.begin(profile, installed, hidden, None, slot, cx);
         } else {
-            startup::show(slot, fresh, cx);
+            startup::show(slot, fresh, gate, cx);
         }
     });
     if let Some(worker) = worker.take() {
         worker.offline();
         worker.shutdown();
         ExitCode::SUCCESS
+    } else if let Some(restart) = updates.finish() {
+        match restart {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("Invid could not restart after updating: {error}");
+                ExitCode::FAILURE
+            }
+        }
     } else {
         ExitCode::FAILURE
     }
@@ -1616,6 +1634,7 @@ fn launch(
     hidden: bool,
     setup: Option<gpui::AnyWindowHandle>,
     slot: startup::Worker,
+    updates: Option<invid_update::Package>,
     cx: &mut App,
 ) {
     let profile = std::sync::Arc::new(profile);
@@ -1739,6 +1758,8 @@ fn launch(
                         sync: None,
                         settings: None,
                         installed,
+                        updates,
+                        manual_update: Default::default(),
                         profile: profile_for_view,
                         text: None,
                         text_view: Default::default(),

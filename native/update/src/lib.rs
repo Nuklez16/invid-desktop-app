@@ -3,7 +3,10 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use minisign_verify::{PublicKey, Signature};
 
-#[derive(Clone, Copy)]
+#[cfg(feature = "desktop")]
+pub mod desktop;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Package {
     Windows,
     Deb,
@@ -24,29 +27,27 @@ impl Package {
 
 /// The same pinned keys as the bridge. Never take the key from the manifest.
 pub fn verify(data: &[u8], signature: &str, version: &str, package: Package) -> bool {
+    pinned_key(package)
+        .is_some_and(|key| authenticated(data, signature, version, package.suffix(), &key))
+}
+
+fn pinned_key(package: Package) -> Option<String> {
     let config = match package {
         Package::Windows => include_str!("../../../src-tauri/tauri.windows.conf.json"),
         _ => include_str!("../../../src-tauri/tauri.linux.conf.json"),
     };
-    let Ok(config) = serde_json::from_str::<serde_json::Value>(config) else {
-        return false;
-    };
-    config["plugins"]["updater"]["pubkey"]
-        .as_str()
-        .is_some_and(|key| authenticated(data, signature, version, package.suffix(), key))
+    let config = serde_json::from_str::<serde_json::Value>(config).ok()?;
+    Some(config["plugins"]["updater"]["pubkey"].as_str()?.into())
 }
 
-fn authenticated(data: &[u8], signature: &str, version: &str, suffix: &str, key: &str) -> bool {
+fn decode(signature: &str, key: &str) -> Option<(PublicKey, Signature)> {
     let decode = |s: &str| String::from_utf8(STANDARD.decode(s.trim()).ok()?).ok();
-    let Some(public) = decode(key).and_then(|v| PublicKey::decode(&v).ok()) else {
-        return false;
-    };
-    let Some(sig) = decode(signature).and_then(|v| Signature::decode(&v).ok()) else {
-        return false;
-    };
-    if data.is_empty() || version.is_empty() || public.verify(data, &sig, true).is_err() {
-        return false;
-    }
+    let public = PublicKey::decode(&decode(key)?).ok()?;
+    let signature = Signature::decode(&decode(signature)?).ok()?;
+    Some((public, signature))
+}
+
+fn is_release(sig: &Signature, version: &str, suffix: &str) -> bool {
     let mut versions = sig
         .trusted_comment()
         .split('\t')
@@ -55,10 +56,19 @@ fn authenticated(data: &[u8], signature: &str, version: &str, suffix: &str, key:
         .trusted_comment()
         .split('\t')
         .filter_map(|v| v.strip_prefix("file:"));
-    versions.next() == Some(version)
+    !version.is_empty()
+        && versions.next() == Some(version)
         && versions.next().is_none()
         && names.next().is_some_and(|name| name.ends_with(suffix))
         && names.next().is_none()
+}
+
+fn authenticated(data: &[u8], signature: &str, version: &str, suffix: &str, key: &str) -> bool {
+    decode(signature, key).is_some_and(|(public, sig)| {
+        !data.is_empty()
+            && is_release(&sig, version, suffix)
+            && public.verify(data, &sig, true).is_ok()
+    })
 }
 
 #[cfg(test)]

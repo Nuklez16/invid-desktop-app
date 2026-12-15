@@ -1,5 +1,5 @@
 //! An import error never selects a replacement profile.
-use super::{Discovery, NativeProfile, integration, launch};
+use super::{Discovery, NativeProfile, integration, update};
 use crate::focus::KeyboardButton as _;
 use gpui::{
     AnyWindowHandle, App, Context, FocusHandle, IntoElement, Render, Window, WindowOptions, div,
@@ -13,12 +13,13 @@ struct Startup {
     window: AnyWindowHandle,
     focus: FocusHandle,
     worker: Worker,
+    updates: update::Gate,
     fresh: bool,
     busy: bool,
     failed: bool,
 }
 
-pub fn show(worker: Worker, fresh: bool, cx: &mut App) {
+pub fn show(worker: Worker, fresh: bool, updates: update::Gate, cx: &mut App) {
     let window = cx.open_window(
         WindowOptions {
             app_id: Some(integration::APP_ID.into()),
@@ -41,6 +42,7 @@ pub fn show(worker: Worker, fresh: bool, cx: &mut App) {
                     window: win.window_handle(),
                     focus,
                     worker,
+                    updates,
                     fresh,
                     busy: false,
                     failed: false,
@@ -76,7 +78,7 @@ impl Startup {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |view, cx| match result {
-                Ok(profile) => launch(
+                Ok(profile) => view.updates.clone().begin(
                     profile,
                     true,
                     false,
