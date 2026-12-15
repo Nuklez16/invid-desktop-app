@@ -25,6 +25,7 @@ export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json
 export INVID_ATSPI_LIBEXEC="${INVID_ATSPI_LIBEXEC:-/usr/libexec}"
 xvfb-run -a dbus-run-session -- bash -eu -o pipefail <<'TEST'
 export AT_SPI_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS
+head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --unlock --components=secrets >/dev/null
 "$INVID_ATSPI_LIBEXEC/at-spi-bus-launcher" --a11y=1 --screen-reader=1 &
 launcher=$!
 "$INVID_ATSPI_LIBEXEC/at-spi2-registryd" &
@@ -34,7 +35,10 @@ gdbus wait --session --timeout 10 org.a11y.Bus
 gdbus wait --session --timeout 10 org.a11y.atspi.Registry
 target/debug/invid-shell &
 app=$!
-timeout 30 xdotool search --sync --onlyvisible --pid "$app" --name '^Set up Invid$' >/dev/null
+window() {
+  timeout 30 xdotool search --all --sync --onlyvisible --pid "$app" --name "$1" | head -1
+}
+setup=$(window '^Set up Invid$')
 for _ in {1..50}; do
   tree=$(gdbus call --session --dest org.a11y.atspi.Registry --object-path /org/a11y/atspi/accessible/root --method org.a11y.atspi.Accessible.GetChildren)
   for dest in $(grep -oE ':[0-9]+\.[0-9]+' <<<"$tree"); do
@@ -44,11 +48,55 @@ for _ in {1..50}; do
     # AT-SPI role 43 is a push button. Require a name on each action.
     if [[ $items == *"'Create profile', 43,"* && $items == *"'Quit', 43,"* && $items != *"'', 43,"* ]]; then
       echo "AT-SPI exposes both named setup buttons."
-      exit 0
+      break 2
     fi
   done
   sleep 0.1
 done
-echo "Could not verify the names of the setup buttons through AT-SPI." >&2
-exit 1
+[[ ${items:-} == *"'Create profile', 43,"* && $items == *"'Quit', 43,"* && $items != *"'', 43,"* ]]
+read_tree() {
+  items=$(gdbus call --session --dest "$dest" --object-path /org/a11y/atspi/cache --method org.a11y.atspi.Cache.GetItems)
+}
+wait_for_name() {
+  for _ in {1..60}; do
+    read_tree
+    if [[ $items == *"'$1',"* ]]; then return 0; fi
+    sleep 0.1
+  done
+  echo "Missing accessible name: $1" >&2
+  return 1
+}
+xdotool windowfocus "$setup" key ctrl+Return
+main=$(window '^Invid$')
+wait_for_name 'Add server'
+xdotool windowfocus "$main" key ctrl+n
+wait_for_name 'Server address · example.com, example.com:9000 or [::1]:9987'
+xdotool type --delay 25 'voice.invalid:9987'
+xdotool key Return
+wait_for_name 'Display name · optional, Enter to skip'
+xdotool type --delay 25 'Test bookmark'
+xdotool key Return
+wait_for_name 'Test bookmark'
+saved="$XDG_DATA_HOME/au.invid.desktop/native-servers-v1.sealed"
+test -s "$saved"
+if grep -aEq 'voice[.]invalid|Test bookmark' "$saved"; then exit 1; fi
+xdotool key Delete
+sleep 0.4
+xdotool key Return
+for _ in {1..60}; do
+  read_tree
+  if [[ $items != *"'Test bookmark',"* && $items == *"'Add server',"* ]]; then break; fi
+  sleep 0.1
+done
+[[ $items != *"'Test bookmark',"* && $items == *"'Add server',"* ]]
+xdotool key ctrl+l
+wait_for_name 'Invid.au username'
+xdotool type fixture
+xdotool key Return
+wait_for_name 'Invid.au password'
+xdotool type --delay 25 'private-fixture-2486'
+sleep 0.4
+read_tree
+[[ $items == *"'Invid.au password',"* && $items != *private-fixture-2486* ]]
+echo "Saved-server actions and protected prompt accessibility passed."
 TEST

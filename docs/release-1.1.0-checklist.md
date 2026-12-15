@@ -21,7 +21,7 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 - [x] A changed certificate can be trusted, and an explicit trust also accepts a changed server ID no other saved server holds.
 - [x] Saved servers can be removed whether connected or not, including the only one.
 - [x] Saved servers sync with the account (three-way merge, 20-server cap, pins never leave the device).
-- [~] Add server (Ctrl+N): address and optional name, unpinned until the first connect's trust prompt. Not seen on screen; trust-time upload not run against the live website.
+- [~] Add server (Ctrl+N): address and optional name, unpinned until the first connect's trust prompt. Added and removed a server under Xvfb with AT-SPI. Trust-time upload still needs live validation.
 
 ## M1 — Native encrypted voice
 
@@ -65,7 +65,7 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 - [~] Channel permissions, encrypted files, defaults, limits and confirmed deletion. Protected multi-client checks passed. Check dialogs on target desktops.
 - [~] Explicit setup and startup retry screens. Xvfb verified fresh creation and a missing handoff restored before retry.
 - [~] Interrupted upgrade and rollback on installed copies. Private dpkg root recovered the 1.0.0 binary and the upgraded app passed Xvfb profile checks. Test remaining installers and target OS images.
-- [ ] Check accessibility and international IME on each platform. Linux AT-SPI verified setup labels. Composition, grapheme deletion and keyboard tests passed. Check screen readers and real input methods.
+- [ ] Check accessibility and international IME on each platform. Linux AT-SPI verified setup labels, saved-server actions and password privacy. Composition, grapheme deletion and keyboard tests passed. Check screen readers and real input methods.
 
 ## M5 — Audio profiles and advanced voice
 
