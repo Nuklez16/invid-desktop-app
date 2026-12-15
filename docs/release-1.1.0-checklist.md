@@ -127,6 +127,8 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 
 ## Checks to run after every change
 
+Run [scripts/test-native-desktop.sh](../scripts/test-native-desktop.sh) on Linux x86-64 for the desktop checks below. It builds the sibling Rust server and isolates the desktop keyring. The server CI checks remain separate.
+
 Desktop, in `native/` (with `RUSTFLAGS="-L $PWD/target/local-lib"` and `LD_LIBRARY_PATH` set to the same folder):
 
 - `cargo fmt -p invid-core -p invid-shell --check` (not `--all`, which reformats `src-tauri/engine`)

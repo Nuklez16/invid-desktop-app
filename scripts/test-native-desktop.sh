@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Linux x86-64 desktop checks against a sibling Rust voice server checkout.
+set -euo pipefail
+desktop=$(cd "$(dirname "$0")/.." && pwd)
+server=$(cd "${INVID_VOICE_SERVER_DIR:-$desktop/../invid-voice-server}" && pwd)
+export INVID_VOICE_SERVER_DIR="$server"
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+export PATH="$CARGO_HOME/bin:$PATH"
+export desktop server
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+
+# Match native/core/src/video_codec.rs. Only run the pinned Cisco library.
+codec="$scratch/libopenh264-2.7.0-linux64.8.so"
+if [[ -n ${INVID_OPENH264:-} ]]; then
+  cp -- "$INVID_OPENH264" "$codec"
+else
+  curl --fail --silent --show-error --max-time 60 --max-filesize 4194304 \
+    https://ciscobinary.openh264.org/libopenh264-2.7.0-linux64.8.so.bz2 -o "$codec.bz2"
+  echo "44ad0dd2c5af2bac84d26f89f2eb4e268708b8739323d15d33837f7221ce4980  $codec.bz2" | sha256sum --check
+  bzip2 -d "$codec.bz2"
+fi
+echo "1522f873a482923c5ec018a4415e1866898197528828c50f90fd300c94620df3  $codec" | sha256sum --check
+export INVID_OPENH264="$codec"
+
+(cd "$server/native" && cargo build --workspace --all-targets --locked)
+cd "$desktop/native"
+export RUSTFLAGS="-L $PWD/target/local-lib" LD_LIBRARY_PATH="$PWD/target/local-lib"
+cargo fmt -p invid-core -p invid-shell --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --locked -p invid-core --examples
+cargo build --locked -p invid-core --example share_probe --features test-source
+
+# Keep secrets and test identities out of the running desktop session.
+umask 077
+unset GNOME_KEYRING_CONTROL DBUS_SESSION_BUS_ADDRESS
+mkdir "$scratch"/{home,run,data,config,cache}
+export HOME="$scratch/home" XDG_RUNTIME_DIR="$scratch/run" XDG_DATA_HOME="$scratch/data"
+export XDG_CONFIG_HOME="$scratch/config" XDG_CACHE_HOME="$scratch/cache" INVID_TEST_PROTECTED=1
+dbus-run-session -- bash -eu -o pipefail <<'TEST'
+head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+cargo test -p invid-core --locked -- --ignored --test-threads=1
+probes="$desktop/native/target/debug/examples"
+control="$server/native/target/debug/invid-control"
+peer="$server/native/target/debug/examples/peer"
+cd "$server"
+node native/control/tests/session.mjs "$probes/session_probe" --native "$control" "$peer"
+node native/control/tests/voice.mjs "$control" "$peer" "$probes/voice_probe"
+cd "$desktop"
+node native/core/tests/text.mjs "$control" "$peer" "$probes/text_probe"
+node native/core/tests/moderation.mjs "$control" "$probes/moderation_probe"
+node native/core/tests/share.mjs "$control" "$probes/share_probe"
+TEST

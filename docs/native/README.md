@@ -10,14 +10,14 @@ All replacements below are pending acceptance. Match the [existing design](../fr
 
 | 0.7 surface | Reference or fixture | Native replacement and verification |
 |---|---|---|
-| Setup, startup, retry, download, reinstall | setup.spec, 01-options through 09-update-install | Signed installer and GPUI startup state. Exercise interrupted upgrades and untouched preferences |
+| Setup, startup, retry, download, reinstall | setup.spec, 01-options through 09-update-install | GPUI first setup and retry exercised on Xvfb. Signed installer and interrupted upgrades pending |
 | Login, two-factor, refresh, logout | 01-login, desktop.spec | GPUI forms and Rust session owner. Replay mock /mobile requests including 401 and cancellation |
 | Title bar, account, mode switch, presence, tray | 16-tray-menu, 20-account-menu | Native window, single instance, idle status, tray commands, badges and autostart |
 | Inbox, thread, people, pin, mute, archive, edit, delete, reactions | 02-thread, 10–12 menus, 17-message-keyboard | Virtualised GPUI lists with keyboard actions, focus restoration and polling |
 | Friends, requests, block, compose, mentions, emoji, spelling | 03-friends, 04-compose, 13-menu-spelling | Native text input and IME, suggestions, personal dictionary and picker |
 | Photos, GIFs, gallery, drag and drop, downloads | 13-attach, 14-drop, 15-menu-photo | Validated media decoding, Rust transfers and OS save/open |
-| Notifications, unread, sound and taskbar | 05-notifications | Core preferences, native notifications, audio routing and badge updates |
-| Settings, shortcuts, away, security, diagnostics | 18-dialog-short-window, 19-settings-messages | GPUI tab order, scaling, focus, reduced motion, measured stats |
+| Notifications, unread, sound and taskbar | 05-notifications | Private system alerts, unread counts and system bell. Sound packs and taskbar badges pending |
+| Settings, shortcuts, away, security, diagnostics | 18-dialog-short-window, 19-settings-messages | Five GPUI tabs and redacted diagnostics tested on Xvfb. App-wide focus order, scaling and reduced motion pending |
 | Saved servers, trust, resume, cancellation | voice-startup-server, voice-connection.spec | Direct pinned TLS, generation ownership, retry policy and explicit identity change refusal |
 | Channel tree, categories, members, context menus, drag, log | voice-modes and voice-polish specs | Virtualised GPUI panes with stable selection and permission checks |
 | Roles, overrides, bans, timeout, poke, multi-device | voice-community.spec | Typed Protocol 2 commands with refusal handling |
@@ -194,7 +194,7 @@ Spelling uses the legacy Australian dictionary offline with Spellbook. Right-cli
 
 The header shows the inbox unread count and an Account menu. Opening the app with a remembered account starts list polling. The active thread stops marking reads when the window loses focus. The website receives a boolean heartbeat roughly once a minute and an early update on returning from idle. Activity currently uses window input on both platforms. System-wide Windows idle, activity before opening a hidden startup window, and real website presence remain to verify or complete.
 
-A private Linux StatusNotifier watcher exercised Open, Mute, Unmute and Quit, including late watcher registration and a hidden launch with no window yet. Check tray minimize and restore on real desktops. Tab and Shift+Tab move among Audio, Shortcuts, Security and Diagnostics. Clipboard diagnostics use an explicit list of fields without addresses, account names, device IDs or message contents.
+A private Linux StatusNotifier watcher exercised Open, Mute, Unmute and Quit, including late watcher registration and a hidden launch with no window yet. Check tray minimize and restore on real desktops. Tab and Shift+Tab move among Audio, Shortcuts, Security, Away and Diagnostics. Clipboard diagnostics use an explicit list of fields without addresses, account names, device IDs or message contents.
 
 Alt+L opens a 200-entry local event log per connection. The protected three-client moderation fixture covered connections, signed pokes, mute and disconnect. Check filters, unread count, clear and mute controls on a display.
 
@@ -209,3 +209,9 @@ The Account menu sets or clears Away. Settings imports the original timeout and 
 ### Channel actions
 
 Right-click a channel to open its chat, join or leave voice, or copy its ID. Members with channel management permission can move a channel up or down or drag it onto another row of the same kind and category. The core preserves other groups’ positions in the supplied list, rejects stale snapshots and waits for server updates. Unit tests exercised both directions and rejected moves across groups. The protected moderation test verified an admin move on a second client, a stale request and refusal for an ordinary member. Check drag targets and menu placement on each desktop. Category editing, per-channel settings, files and permission editing still need parity work.
+
+### Repeatable Linux checks
+
+Run `scripts/test-native-desktop.sh` from the desktop checkout. It expects the sibling voice server or an absolute `INVID_VOICE_SERVER_DIR`, Rust, Node, D-Bus, GNOME Keyring and the desktop build libraries. It verifies the compressed and unpacked Cisco OpenH264 2.7.0 downloads in temporary storage. Set `INVID_OPENH264` to reuse a local copy of the same verified library. The desktop suite uses the shared Cargo target and deletes its disposable profile on exit.
+
+On 15 December the locked workspace passed formatting, strict Clippy and 161 tests. All 12 protected core tests passed in isolation. The Rust server passed the session, voice and reconnect, encrypted text, moderation and synthetic share fixtures. Separately, `scripts/test-native-profile.sh` exercised Xvfb startup and Settings, and `scripts/check-native-runtime.sh` checked both target dependency graphs. The latter does not compile Windows code. `python3 scripts/test-linux-packages.py` passed the detached-signature test on copies of the 1.0.0 Linux packages with a disposable key. Production signing remains outstanding.
