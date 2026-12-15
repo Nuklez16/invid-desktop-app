@@ -337,3 +337,7 @@ The [Windows release build](https://github.com/Nuklez16/invid-desktop-app/action
 The [Linux build](https://github.com/Nuklez16/invid-desktop-app/actions/runs/49524537093) passed extraction, rollback and Fedora checks. A quoting error in the Ubuntu version check stopped that job after installing the bridge. The [repeat installation checks](https://github.com/Nuklez16/invid-desktop-app/actions/runs/49528324729) passed with the same unsigned payloads on Ubuntu 24.04 and Fedora 43. Debian 13 also ran the optimized DEB payload and AppImage and retained the sealed profile. Ubuntu 22.04 remains the build host. Its earlier Xvfb run displayed a blank window, so runtime compatibility on that distribution remains open.
 
 These results cover development builds. Master signing requires new builds and a separate installed upgrade matrix.
+
+### Published 1.1.0 on 16 December 2026
+
+The first signed rehearsal caught a group-writable 1.0.0 profile directory under umask 002. The Linux importer now checks ownership, authenticates the sealed handoff and removes group write access through the directory descriptor before acquiring the normal lock. It rejects unsafe or already migrated directories. The [final signed desktop matrix](https://github.com/Nuklez16/invid-desktop-app/actions/runs/49599569147) verified that the sealed bytes survived the upgrade. See the [release checklist](../release-1.1.0-checklist.md) for signed server tests, published tags and feed checks.
