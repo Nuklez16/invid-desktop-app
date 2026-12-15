@@ -133,6 +133,7 @@ impl ServerList {
                 || "Signed out".to_string(),
                 |u| format!("Signed in as {}", u.username),
             ))
+            .when(self.connected, |row| row.child(self.away_button(cx)))
             .when(self.pending.is_none() && !self.inbox.open, |row| {
                 row.child(self.identity.auth_button(cx))
             })

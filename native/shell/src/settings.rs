@@ -68,14 +68,16 @@ enum Section {
     Audio,
     Shortcuts,
     Security,
+    Away,
     Diagnostics,
 }
 
 impl Section {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Audio,
         Self::Shortcuts,
         Self::Security,
+        Self::Away,
         Self::Diagnostics,
     ];
 
@@ -84,6 +86,7 @@ impl Section {
             Self::Audio => "Audio",
             Self::Shortcuts => "Shortcuts",
             Self::Security => "Security",
+            Self::Away => "Away",
             Self::Diagnostics => "Diagnostics",
         }
     }
@@ -314,8 +317,12 @@ impl ServerList {
         } else {
             match pressed {
                 "escape" => self.close_settings(cx),
+                "m" if !event.is_held && settings.section == Section::Away => {
+                    self.change_away(true, cx)
+                }
                 "enter" | "space" if !event.is_held => match settings.section {
                     Section::Shortcuts => self.record(cx),
+                    Section::Away => self.change_away(false, cx),
                     Section::Diagnostics => self.copy_diagnostics(cx),
                     Section::Audio | Section::Security => {}
                 },

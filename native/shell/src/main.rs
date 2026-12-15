@@ -1,6 +1,7 @@
 //! 1.1.0 development shell. Fresh setup must be requested explicitly.
 #![forbid(unsafe_code)]
 mod alerts;
+mod away;
 mod identity;
 mod inbox;
 mod integration;
@@ -26,6 +27,7 @@ use std::{env, io, path::Path, process::ExitCode};
 
 struct ServerList {
     identity: identity::Identity,
+    away: away::Away,
     spelling: spelling::Spelling,
     alerts: alerts::Alerts,
     ptt: ptt::Binding,
@@ -97,9 +99,14 @@ fn voice_status(voice: &Voice) -> String {
     } else {
         "Voice secured · end-to-end encrypted"
     };
+    let state = if voice.away != invid_core::away::Status::Here {
+        format!("Away · {state}")
+    } else {
+        state.to_owned()
+    };
     match &voice.notice {
         Some(notice) => format!("{state} · {notice}"),
-        None => state.into(),
+        None => state,
     }
 }
 
@@ -198,6 +205,7 @@ impl ServerList {
             return;
         }
         self.identity.input();
+        self.away.input();
         if self.identity.menu {
             self.identity.menu = false;
             cx.notify();
@@ -723,6 +731,9 @@ impl ServerList {
                     view.text_view = text;
                     view.channels = channels;
                     view.members = members;
+                    if voice.talking {
+                        view.away.input();
+                    }
                     view.voice = voice;
                     cx.notify();
                     connected
@@ -817,7 +828,10 @@ impl Render for ServerList {
             .on_mouse_move(cx.listener(|v, _, _, _| v.identity.input()))
             .on_mouse_down(
                 gpui::MouseButton::Left,
-                cx.listener(|v, _, _, _| v.identity.input()),
+                cx.listener(|v, _, _, _| {
+                    v.identity.input();
+                    v.away.input();
+                }),
             )
             .on_scroll(cx.listener(|v, _, _, _| v.identity.input()))
             .on_key_down(cx.listener(Self::key_down))
@@ -1477,6 +1491,7 @@ fn launch(
                     })
                     .detach();
                     ServerList::watch_devices(cx);
+                    ServerList::watch_away(cx);
                     let entity = cx.entity();
                     cx.defer(move |cx| {
                         entity.update(cx, |v: &mut ServerList, cx| {
@@ -1486,6 +1501,7 @@ fn launch(
                     });
                     ServerList {
                         identity: Default::default(),
+                        away: away::Away::new(profile_for_view.away_preferences()),
                         spelling: spelling::Spelling::new(profile_for_view.folder().to_path_buf()),
                         alerts: alerts::Alerts::new(window, &profile_for_view),
                         ptt: Default::default(),

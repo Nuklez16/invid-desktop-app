@@ -103,6 +103,21 @@ for _ in {1..20}; do
   sleep 0.1
 done
 test ! -e "$entry"
+# Exercise every settings section, then verify the two Away controls.
+for section in shortcuts security away diagnostics; do
+  xdotool key Tab
+  sleep 0.35
+  import -window "$id" "target/profile-$section.png"
+  if [[ $section == away ]]; then
+    xdotool key Return m
+    sleep 0.3
+    grep -q '"autoAwayMinutes":15' "$fresh/native-away-v1.json"
+    grep -q '"awayMutes":true' "$fresh/native-away-v1.json"
+  fi
+done
+xdotool key shift+Tab m
+sleep 0.3
+grep -q '"awayMutes":false' "$fresh/native-away-v1.json"
 stop_shell
 unset pid
 "$app" --hidden &

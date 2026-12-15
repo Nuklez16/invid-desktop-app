@@ -10,6 +10,7 @@ pub(super) fn view(
 ) -> Div {
     match section {
         Section::Audio => unreachable!(),
+        Section::Away => owner.away_settings(cx),
         Section::Shortcuts => shortcuts(owner, settings, cx),
         Section::Security => security(owner, settings),
         Section::Diagnostics => diagnostics(owner, settings, cx),
