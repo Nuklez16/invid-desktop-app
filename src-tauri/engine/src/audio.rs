@@ -125,23 +125,30 @@ impl Gate {
         (self.sum.max(0.) / WINDOW as f64).sqrt() as f32
     }
     pub fn process(&mut self, pcm: &mut [f32]) {
+        self.process_channels(pcm, 1);
+    }
+    pub(crate) fn process_channels(&mut self, pcm: &mut [f32], channels: usize) {
         let mode = self.settings.mode;
         let hold = usize::from(self.settings.release_ms.clamp(50, 1500)) * 48;
-        for sample in pcm {
+        for frame in pcm.chunks_exact_mut(channels) {
             if !self.allowed || (mode == Mode::PushToTalk && !self.pressed && self.remaining == 0) {
                 if self.activity.open {
                     self.reset();
                 }
-                *sample = 0.;
+                frame.fill(0.);
                 continue;
             }
             if !self.pressed {
                 self.remaining = self.remaining.saturating_sub(1);
             }
-            if !sample.is_finite() {
-                *sample = 0.;
+            let mut energy = 0.;
+            for sample in &mut *frame {
+                if !sample.is_finite() {
+                    *sample = 0.;
+                }
+                energy += f64::from(*sample).powi(2);
             }
-            let sq = f64::from(*sample).powi(2);
+            let sq = energy / channels as f64;
             self.sum += sq - self.squares[self.cursor];
             self.squares[self.cursor] = sq;
             self.cursor = (self.cursor + 1) % WINDOW;
@@ -171,22 +178,49 @@ impl Gate {
             } else {
                 (self.gain - 1. / 3360.).max(0.)
             };
-            *sample *= self.gain;
+            for sample in frame {
+                *sample *= self.gain;
+            }
         }
     }
 }
 
 /// RNNoise has a 10 ms input block even when encoding two 5 ms packets.
-pub struct Suppression(Box<DenoiseState<'static>>);
+pub struct Suppression {
+    first: Box<DenoiseState<'static>>,
+    second: Option<Box<DenoiseState<'static>>>,
+}
 impl Default for Suppression {
     fn default() -> Self {
-        Self(DenoiseState::new())
+        Self::new(false)
     }
 }
 impl Suppression {
-    pub fn process(&mut self, pcm: &mut [f32; 480]) {
+    pub(crate) fn new(stereo: bool) -> Self {
+        Self {
+            first: DenoiseState::new(),
+            second: stereo.then(DenoiseState::new),
+        }
+    }
+    pub fn process(&mut self, pcm: &mut [f32]) {
+        if let Some(right) = &mut self.second {
+            for (channel, filter) in [self.first.as_mut(), right.as_mut()]
+                .into_iter()
+                .enumerate()
+            {
+                let mut samples = std::array::from_fn(|i| pcm[2 * i + channel]);
+                Self::denoise(filter, &mut samples);
+                for (frame, sample) in pcm.chunks_exact_mut(2).zip(samples) {
+                    frame[channel] = sample;
+                }
+            }
+        } else {
+            Self::denoise(&mut self.first, pcm.try_into().unwrap());
+        }
+    }
+    fn denoise(filter: &mut DenoiseState<'static>, pcm: &mut [f32; 480]) {
         let input = pcm.map(|v| v.clamp(-1., 1.) * 32767.);
-        self.0.process_frame(pcm, &input);
+        filter.process_frame(pcm, &input);
         for v in pcm {
             *v /= 32767.;
         }
@@ -214,10 +248,22 @@ impl FrameSize {
 pub struct VoiceEncoder {
     encoder: Encoder,
     size: FrameSize,
+    stereo: bool,
 }
 impl VoiceEncoder {
     pub fn new(size: FrameSize, bitrate: u32) -> opus::Result<Self> {
-        let mut encoder = Encoder::new(RATE, Channels::Mono, Application::Voip)?;
+        Self::with_channels(size, bitrate, false)
+    }
+    pub fn with_channels(size: FrameSize, bitrate: u32, stereo: bool) -> opus::Result<Self> {
+        let channels = if stereo {
+            Channels::Stereo
+        } else {
+            Channels::Mono
+        };
+        let mut encoder = Encoder::new(RATE, channels, Application::Voip)?;
+        if stereo {
+            encoder.set_force_channels(Some(channels))?;
+        }
         // Best quality at every bitrate; negligible on a desktop CPU.
         encoder.set_complexity(10)?;
         encoder.set_signal(Signal::Voice)?;
@@ -227,12 +273,19 @@ impl VoiceEncoder {
         encoder.set_dtx(matches!(size, FrameSize::Ten))?;
         encoder.set_inband_fec(matches!(size, FrameSize::Ten))?;
         encoder.set_packet_loss_perc(5)?;
-        let mut result = Self { encoder, size };
+        let mut result = Self {
+            encoder,
+            size,
+            stereo,
+        };
         result.bitrate(bitrate)?;
         Ok(result)
     }
     pub fn reset(&mut self) -> opus::Result<()> {
         self.encoder.reset_state()
+    }
+    pub(crate) fn stereo(&self) -> bool {
+        self.stereo
     }
     pub fn loss(&mut self, percent: i32) {
         if matches!(self.size, FrameSize::Ten) {
@@ -244,7 +297,7 @@ impl VoiceEncoder {
             .set_bitrate(Bitrate::Bits(bitrate.clamp(16000, 128000) as i32))
     }
     pub fn encode(&mut self, samples: &[f32], output: &mut [u8; 512]) -> opus::Result<usize> {
-        if samples.len() != self.size.samples() {
+        if samples.len() != self.size.samples() * (1 + usize::from(self.stereo)) {
             return Ok(0);
         }
         self.encoder.encode_float(samples, output)
@@ -378,12 +431,21 @@ impl Playout {
 /// The render reference is the actual downmix after per-user gain.
 pub struct Duplex {
     pipeline: aec3::pipelines::linear::LinearPipeline,
-    first: Option<[f32; 240]>,
+    first: Option<[f32; 480]>,
+    block_samples: usize,
 }
 impl Duplex {
     pub fn new(echo: bool, gain: bool) -> crate::groups::Result<Self> {
+        Self::with_channels(echo, gain, false)
+    }
+    pub(crate) fn with_channels(
+        echo: bool,
+        gain: bool,
+        stereo: bool,
+    ) -> crate::groups::Result<Self> {
         use aec3::{graph::NodeControlState, nodes::audio::AudioFormat, pipelines::linear};
-        let format = AudioFormat::ten_ms(RATE, 1);
+        let channels = 1 + u16::from(stereo);
+        let format = AudioFormat::ten_ms(RATE, channels);
         let mut pipeline = linear::builder(format, format)
             .enable_noise_suppression(false)
             .enable_post_filter(false)
@@ -398,22 +460,34 @@ impl Duplex {
         Ok(Self {
             pipeline,
             first: None,
+            block_samples: 240 * usize::from(channels),
         })
     }
     pub fn render(&mut self, block: [f32; 240]) -> crate::groups::Result<()> {
+        self.render_samples(&block)
+    }
+    pub(crate) fn render_samples(&mut self, block: &[f32]) -> crate::groups::Result<()> {
+        let len = self.block_samples;
+        debug_assert_eq!(block.len(), len);
         let Some(first) = self.first.take() else {
-            self.first = Some(block);
+            let mut first = [0.; 480];
+            first[..len].copy_from_slice(block);
+            self.first = Some(first);
             return Ok(());
         };
-        let mut render = [0.; 480];
-        render[..240].copy_from_slice(&first);
-        render[240..].copy_from_slice(&block);
-        self.pipeline.handle_render_frame(&render)?;
+        let mut render = [0.; 960];
+        render[..len].copy_from_slice(&first[..len]);
+        render[len..2 * len].copy_from_slice(block);
+        self.pipeline.handle_render_frame(&render[..2 * len])?;
         Ok(())
     }
-    pub fn capture(&mut self, samples: &mut [f32; 480]) -> crate::groups::Result<()> {
-        let input = *samples;
-        if !self.pipeline.process_capture_frame(&input, samples)? {
+    pub fn capture(&mut self, samples: &mut [f32]) -> crate::groups::Result<()> {
+        let mut input = [0.; 960];
+        input[..samples.len()].copy_from_slice(samples);
+        if !self
+            .pipeline
+            .process_capture_frame(&input[..samples.len()], samples)?
+        {
             samples.fill(0.)
         }
         Ok(())
@@ -432,6 +506,24 @@ mod playout_tests {
         let tone: Vec<f32> = (0..480).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
         let n = encoder.encode(&tone, &mut out).unwrap();
         out[..n].to_vec()
+    }
+
+    #[test]
+    fn stereo_packets_respect_the_grant_at_the_default_and_minimum_bitrates() -> opus::Result<()> {
+        for size in [FrameSize::Five, FrameSize::Ten] {
+            for bitrate in [16_000, 64_000] {
+                let mut encoder = VoiceEncoder::with_channels(size, bitrate, true)?;
+                let mut packet = [0; 512];
+                let pcm = [0.3, 0.].repeat(size.samples());
+                let len = encoder.encode(&pcm, &mut packet)?;
+                assert_eq!(len, bitrate as usize * size.samples() / 48_000 / 8);
+                assert_eq!(
+                    opus::packet::get_nb_channels(&packet[..len])?,
+                    opus::Channels::Stereo
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -478,7 +570,54 @@ mod playout_tests {
 
 #[cfg(test)]
 mod gate_tests {
-    use super::{Gate, Settings};
+    use super::{Duplex, Gate, Mode, Settings, Suppression};
+
+    #[test]
+    fn stereo_gate_uses_both_channels_and_counts_time_per_frame() {
+        let mut gate = Gate::default();
+        gate.configure(Settings {
+            mode: Mode::PushToTalk,
+            push_release_ms: 5,
+            ..Settings::default()
+        });
+        gate.authorise(true, true);
+        let mut stereo = [0.1, -0.1].repeat(480);
+        gate.process_channels(&mut stereo, 2);
+        assert!(gate.activity.speaking);
+        gate.authorise(true, false);
+        gate.process_channels(&mut stereo[..480], 2);
+        assert!(stereo[478] > 0. && stereo[479] < 0.);
+        gate.process_channels(&mut stereo[480..], 2);
+        assert!(stereo[480..].iter().all(|&sample| sample == 0.));
+        assert!(!gate.eligible());
+    }
+
+    #[test]
+    fn stereo_filters_process_interleaved_channels() -> crate::groups::Result<()> {
+        let mut duplex = Duplex::with_channels(true, true, true)?;
+        let mut noise = Suppression::new(true);
+        let mut peak = [0.0f32; 2];
+        for frame in 0..12 {
+            duplex.render_samples(&[0.; 480])?;
+            duplex.render_samples(&[0.; 480])?;
+            let mut pcm: [f32; 960] = std::array::from_fn(|i| {
+                if i % 2 == 0 {
+                    0.
+                } else {
+                    ((frame * 480 + i / 2) as f32 * 0.08).sin() * 0.3
+                }
+            });
+            duplex.capture(&mut pcm)?;
+            noise.process(&mut pcm);
+            for (i, sample) in pcm.into_iter().enumerate() {
+                assert!(sample.is_finite());
+                peak[i % 2] = peak[i % 2].max(sample.abs());
+            }
+        }
+        assert!(peak[1] > 0.0001, "{peak:?}");
+        assert!(peak[0] < peak[1] * 0.01, "{peak:?}");
+        Ok(())
+    }
 
     /// Gain on a steady quiet signal, `ms` after the gate stopped hearing speech.
     fn gain_after(release_ms: u16, ms: usize) -> f32 {

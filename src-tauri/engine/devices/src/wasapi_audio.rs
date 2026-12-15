@@ -86,7 +86,7 @@ pub fn endpoints() -> Result<Vec<Endpoint>> {
     Ok(items)
 }
 
-pub(crate) fn run(id: &str, capture: bool, audio: &Audio) -> Result<()> {
+pub(crate) fn run(id: &str, capture: bool, stereo: bool, audio: &Audio) -> Result<()> {
     let _priority = AudioPriority::new(true);
     let _com = Apartment::open()?;
     let api = DeviceEnumerator::new()?;
@@ -104,24 +104,38 @@ pub(crate) fn run(id: &str, capture: bool, audio: &Audio) -> Result<()> {
         return Err("wrong device direction".into());
     }
     let selected = device.get_id()?;
-    let mut client = device.get_iaudioclient()?;
-    let format = WaveFormat::new(
-        32,
-        32,
-        SampleType::Float,
-        48000,
-        if capture { 1 } else { 2 },
-        None,
-    );
-    client.initialize_client(
-        &format,
-        direction,
-        StreamMode::EventsShared {
-            autoconvert: true,
-            buffer_duration_hns: 0,
-        },
-        None,
-    )?;
+    let initialise = |mut client: wasapi::AudioClient, channels| {
+        let format = WaveFormat::new(32, 32, SampleType::Float, 48000, channels, None);
+        client.initialize_client(
+            &format,
+            direction,
+            StreamMode::EventsShared {
+                autoconvert: true,
+                buffer_duration_hns: 0,
+            },
+            None,
+        )?;
+        Ok::<_, WasapiError>(client)
+    };
+    let client = device.get_iaudioclient()?;
+    let mut channels = if !capture
+        || (stereo
+            && client
+                .get_mixformat()
+                .is_ok_and(|format| format.get_nchannels() > 1))
+    {
+        2
+    } else {
+        1
+    };
+    let client = match initialise(client, channels) {
+        Err(_) if capture && channels == 2 => {
+            channels = 1;
+            initialise(device.get_iaudioclient()?, channels)?
+        }
+        result => result?,
+    };
+    let sample_bytes = channels * 4;
     let event = client.set_get_eventhandle()?;
     let mut bytes = vec![0; client.get_buffer_size()? as usize * 8];
     let input = if capture {
@@ -163,14 +177,22 @@ pub(crate) fn run(id: &str, capture: bool, audio: &Audio) -> Result<()> {
                 if era & 1 == 0 {
                     continue;
                 }
-                for chunk in bytes[..frames as usize * 4].chunks_exact(4) {
-                    block[index] = if info.flags.silent {
-                        0.
+                for chunk in bytes[..frames as usize * sample_bytes].chunks_exact(sample_bytes) {
+                    let (left, right) = if info.flags.silent {
+                        (0., 0.)
                     } else {
-                        f32::from_le_bytes(chunk.try_into()?)
+                        let left = f32::from_le_bytes(chunk[..4].try_into()?);
+                        let right = if channels == 2 {
+                            f32::from_le_bytes(chunk[4..].try_into()?)
+                        } else {
+                            left
+                        };
+                        (left, right)
                     };
-                    index += 1;
-                    if index == 240 {
+                    block[index] = left;
+                    block[index + 1] = right;
+                    index += 2;
+                    if index == block.len() {
                         audio.enqueue(era, block);
                         index = 0;
                     }

@@ -9,9 +9,7 @@
 //! | Studio      | 10 ms | 128 kbps | Stereo   | 35 ms         |
 //! | Unstable    | 20 ms | 24 kbps  | Mono     | 60 ms         |
 //!
-//! What applies end to end today (see `Profile::bitrate`, `Profile::frame`
-//! and `Profile::stereo`): the bitrate, clamped to the grant, and the jitter
-//! target. The frame always comes from the grant, and voice stays mono.
+//! The bitrate is clamped to the grant, and the frame always comes from it.
 use crate::audio::FrameSize;
 use std::{fmt, str::FromStr, time::Duration};
 
@@ -80,7 +78,7 @@ impl Profile {
         }
     }
 
-    /// Whether this profile would prefer stereo voice.
+    /// Whether the profile prefers two capture channels.
     pub fn prefers_stereo(self) -> bool {
         self == Profile::Studio
     }
@@ -104,12 +102,9 @@ impl Profile {
         granted
     }
 
-    /// Whether voice is sent in stereo: never yet. Capture is mono from the
-    /// device layer through echo cancellation, noise suppression and the
-    /// gate, and receivers decode voice streams in mono, so Studio sends mono
-    /// at its higher bitrate.
+    /// Whether this profile sends stereo voice.
     pub fn stereo(self) -> bool {
-        false
+        self.prefers_stereo()
     }
 
     /// The playout delay a voice stream starts from. Measured jitter adds to
@@ -200,7 +195,7 @@ mod tests {
             (
                 p.preferred_frame_ms(),
                 p.preferred_bitrate(),
-                p.prefers_stereo(),
+                p.stereo(),
                 p.jitter_target().as_millis(),
             )
         });
@@ -237,7 +232,6 @@ mod tests {
         for profile in Profile::ALL {
             assert!(matches!(profile.frame(FrameSize::Five), FrameSize::Five));
             assert!(matches!(profile.frame(FrameSize::Ten), FrameSize::Ten));
-            assert!(!profile.stereo());
         }
     }
 

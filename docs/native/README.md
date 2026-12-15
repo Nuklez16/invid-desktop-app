@@ -259,3 +259,9 @@ These are unsigned development artifacts. The local debug binary requires glibc 
 On Linux with chroot privileges, run `native/packaging/linux/test-upgrade.sh BRIDGE.deb NATIVE.deb` with trusted local 1.0.0 and development packages. To exercise GPUI too, export `INVID_TEST_SHELL_RUNNER="$PWD/scripts/test-native-profile.sh"` and the native link environment first.
 
 On 15 December the private dpkg root restored the installed 1.0.0 binary byte for byte after unpacking a truncated upgrade. A retry resumed from unpacked state with a separate configure call. Reinstall succeeded, downgrade was refused, and uninstall preserved the fixture handoff. The installed binary passed protected import, recovery and restart under Xvfb. The test uses the host libraries to launch GPUI and ignores missing package dependencies inside the disposable root. Clean-distribution dependency resolution, power loss and the other installers need separate checks.
+
+### Studio stereo
+
+Studio requests two-channel capture and preserves left and right through processing, Opus, SFrame and playout. Other profiles still send mono. Changing the channel count reopens the input and discards queued samples while retaining the SFrame sender. The server grant still controls bitrate and the 5 or 10 ms frame size.
+
+On Linux, `cargo test --manifest-path src-tauri/engine/Cargo.toml --locked --lib --test communications` exercised DSP, rates of 16, 64 and 128 kbps, and an encrypted mono to stereo to mono transition at both frame sizes. The receiver rejected tampered media. A private PipeWire monitor captured a right-channel tone with silence on the left. The WASAPI adapter passed a Windows GNU cross-check. Test physical microphones, speaker separation, echo cancellation and switching profiles on a two-machine call.

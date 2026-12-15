@@ -1,6 +1,6 @@
 # Invid 1.1.0 — development and release checklist
 
-Moves Invid Desktop (Tauri + Preact → native Rust/GPUI, `native/`) and Invid Voice Server (Node.js → native Rust, `/srv/invid-voice-server/native/`) to 1.1.0. Status as of 15 December 2026: 71 of 86 work items implemented (83%), including 30 tested on Linux. Counts exclude standing rules and give each item equal weight. Both repositories' `develop` branches hold all finished work; nothing is on `master`.
+Moves Invid Desktop (Tauri + Preact → native Rust/GPUI, `native/`) and Invid Voice Server (Node.js → native Rust, `/srv/invid-voice-server/native/`) to 1.1.0. Status as of 15 December 2026: 72 of 86 work items implemented (84%), including 30 tested on Linux. Counts exclude standing rules and give each item equal weight. Both repositories' `develop` branches hold all finished work; nothing is on `master`.
 
 Evidence for each item lives in `docs/native/README.md` (desktop, including the feature parity matrix) and `docs/native-migration.md` in the server repository.
 
@@ -75,7 +75,7 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 - [~] Input level meter and local mic test (virtual PipeWire input checked on Xvfb, physical calls pending).
 - [~] Device hot-plug during a call. Xvfb with PipeWire verified fallback and restoration in Settings. Physical in-call unplug and replug pending.
 - [~] Settings rows for sensitivity and quiet shares. Check playback with a live share on both platforms.
-- [ ] Studio stereo (voice is mono; 20 ms frames are not possible with the server's fixed frame sizes).
+- [~] Studio stereo passed encrypted mono and stereo transitions and an isolated PipeWire channel test. Check hardware calls on Linux and Windows. The grant still limits frames to 5 or 10 ms.
 
 ## M6 — Messaging and encrypted storage
 

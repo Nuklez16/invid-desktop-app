@@ -2,10 +2,11 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use ed25519_dalek::SigningKey;
 use invid_engine::{
-    audio::{FrameSize, Gate, Mode, Playout, Settings},
+    audio::{FrameSize, Gate, Mode, Settings, VoiceEncoder},
     groups::{Result, Scope},
     media::{Receiver, Sender},
     room::Room,
+    voice::Mixer,
 };
 use std::time::{Duration, Instant};
 
@@ -119,28 +120,75 @@ fn automatic_floor_only_suppresses_steady_noise_when_enabled() {
 }
 
 #[test]
-fn stereo_opus_clock_uses_samples_per_channel() -> Result<()> {
-    let mut encoder = opus::Encoder::new(48000, opus::Channels::Stereo, opus::Application::Audio)?;
-    encoder.set_force_channels(Some(opus::Channels::Stereo))?;
-    let signal: [f32; 960] = std::array::from_fn(|i| {
-        if i % 2 == 0 {
-            (i as f32 * 0.08).sin() * 0.5
-        } else {
-            0.
+fn authenticated_mono_and_stereo_play_through_the_same_voice_stream() -> Result<()> {
+    for size in [FrameSize::Five, FrameSize::Ten] {
+        let (mut a, mut b) = pair(Scope::Voice)?;
+        let (group, device) = a.keys()?;
+        let mut sender = Sender::new(group, device, 1, 1)?;
+        let (group, device) = b.keys()?;
+        let mut mixer = Mixer::new(group, device, &[1], size)?;
+        let start = Instant::now();
+        let mut clock = 0;
+        let mut datagrams = Vec::new();
+        for stereo in [false, true, false] {
+            let mut encoder = VoiceEncoder::with_channels(size, 128_000, stereo)?;
+            let channels = 1 + usize::from(stereo);
+            for _ in 0..5 {
+                let pcm: Vec<f32> = (0..size.samples() * channels)
+                    .map(|i| {
+                        let sample = clock as usize + i / channels;
+                        if stereo && i % channels == 0 {
+                            0.
+                        } else {
+                            (sample as f32 * 0.08).sin() * 0.5
+                        }
+                    })
+                    .collect();
+                let mut packet = [0; 512];
+                let len = encoder.encode(&pcm, &mut packet)?;
+                let frame_ms = size.samples() / 48;
+                assert_eq!(len, 128_000 * frame_ms / 8_000);
+                assert_eq!(
+                    opus::packet::get_nb_channels(&packet[..len])?,
+                    if stereo {
+                        opus::Channels::Stereo
+                    } else {
+                        opus::Channels::Mono
+                    },
+                );
+                let arrival = start + Duration::from_millis(u64::from(clock) / 48);
+                sender.seal(&packet[..len], clock, false, |bytes| {
+                    datagrams.push((arrival, bytes.to_vec()));
+                    Ok(())
+                })?;
+                clock += size.samples() as u32;
+            }
         }
-    });
-    let mut packet = vec![0; 1024];
-    let len = encoder.encode_float(&signal, &mut packet)?;
-    packet.truncate(len);
-    let mut queue = Playout::new(FrameSize::Ten, true)?;
-    let now = Instant::now();
-    queue.push(1, 480, packet, now);
-    let mut out = [0.; 960];
-    assert_eq!(queue.pull(now, &mut out)?, 0);
-    let due = now + Duration::from_millis(30);
-    assert_eq!(queue.pull(due, &mut out)?, 480);
-    assert_eq!(queue.played, Some((480, due)));
-    assert!(out.chunks_exact(2).any(|p| (p[0] - p[1]).abs() > 0.01));
+        let mut tampered = datagrams[0].1.clone();
+        *tampered.last_mut().unwrap() ^= 0x01;
+        assert!(mixer.receive(&tampered, start).is_err());
+        let mut datagrams = datagrams.into_iter().peekable();
+        let due = start + Duration::from_millis(25);
+        let blocks_per_mode = 5 * size.samples() / 240;
+        for (index, stereo) in [false, true, false].into_iter().enumerate() {
+            for block in 0..blocks_per_mode {
+                let offset = (index * blocks_per_mode + block) as u64 * 5;
+                let now = due + Duration::from_millis(offset);
+                while datagrams.peek().is_some_and(|(arrival, _)| *arrival <= now) {
+                    let (arrival, bytes) = datagrams.next().unwrap();
+                    mixer.receive(&bytes, arrival)?;
+                }
+                let out = mixer.render(now, 1., |_, _| {});
+                if block + 2 >= blocks_per_mode {
+                    assert!(out.iter().any(|s| s.abs() > 0.01));
+                    assert_eq!(
+                        out.chunks_exact(2).any(|p| (p[0] - p[1]).abs() > 0.01),
+                        stereo
+                    );
+                }
+            }
+        }
+    }
     Ok(())
 }
 

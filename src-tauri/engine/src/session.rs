@@ -74,6 +74,9 @@ impl Config {
     fn jitter_target(&self) -> Duration {
         self.profile.map_or(Playout::BASE, Profile::jitter_target)
     }
+    fn stereo(&self) -> bool {
+        self.profile.is_some_and(Profile::stereo)
+    }
 }
 struct Audio {
     shares: crate::share::Shares,
@@ -113,7 +116,7 @@ struct State {
     audio: Option<Audio>,
     previous: Option<Previous>,
     config: Option<Config>,
-    serial: u64,
+    serial: [u64; 2],
     retries: [u8; 2],
     retry_at: [Option<Instant>; 2],
     processing_us: u128,
@@ -164,7 +167,7 @@ impl State {
         self.generation.clear();
         self.retries = [0; 2];
         self.retry_at = [None; 2];
-        self.serial = self.serial.wrapping_add(1);
+        self.serial = self.serial.map(|serial| serial.wrapping_add(1));
     }
     /// Drops this generation's group and media after a group-stage error.
     /// The generation is kept, so its later records are ignored, and the
@@ -175,7 +178,7 @@ impl State {
         self.previous = None;
         self.retries = [0; 2];
         self.retry_at = [None; 2];
-        self.serial = self.serial.wrapping_add(1);
+        self.serial = self.serial.map(|serial| serial.wrapping_add(1));
     }
     /// Applies a record. Errors are never fatal to the connection: a voice
     /// group error abandons this generation's group and reports it, and any
@@ -229,12 +232,22 @@ impl State {
                     if old.input_id != config.input_id || old.output_id != config.output_id {
                         self.retries = [0; 2];
                         self.retry_at = [None; 2];
-                        self.serial = self.serial.wrapping_add(1);
+                        self.serial = self.serial.map(|serial| serial.wrapping_add(1));
                         #[cfg(devices)]
                         if let Some((audio, _)) = self.sending() {
                             audio.mic.authorise(Permission::default())?;
                             audio.input = None;
                             audio.output = None;
+                        }
+                    } else if old.stereo() != config.stereo() {
+                        // Close the old input and discard its queued samples.
+                        self.retries[1] = 0;
+                        self.retry_at[1] = None;
+                        self.serial[1] = self.serial[1].wrapping_add(1);
+                        #[cfg(devices)]
+                        if let Some((audio, _)) = self.sending() {
+                            audio.mic.authorise(Permission::default())?;
+                            audio.input = None;
                         }
                     }
                 }
@@ -442,6 +455,7 @@ impl State {
             config.echo_cancellation,
             config.auto_gain_control,
             config.bitrate(audio.bitrate),
+            config.stereo(),
         )?;
         volumes(&mut audio.mixer, room, config);
         audio.mixer.jitter_target(config.jitter_target());
@@ -449,7 +463,7 @@ impl State {
             Ok(capture) => capture,
             Err(_) => {
                 audio.mic.authorise(Permission::default())?;
-                queue.try_send(Input::Failed(true, self.serial))?;
+                queue.try_send(Input::Failed(true, self.serial[1]))?;
                 false
             }
         };
@@ -458,7 +472,6 @@ impl State {
         // virtual devices, say).
         #[cfg(devices)]
         if !cfg!(feature = "testing") || std::env::var_os("INVID_TEST_DEVICES").is_some() {
-            let serial = self.serial;
             for (input, slot, id, enable) in [
                 (true, &mut audio.input, &config.input_id, _capture),
                 (
@@ -476,9 +489,15 @@ impl State {
                 {
                     self.retry_at[index] = None;
                     let notify = queue.clone();
-                    match invid_devices::Stream::start(id.clone(), input, move |_| {
-                        let _ = notify.try_send(Input::Failed(input, serial));
-                    }) {
+                    let serial = self.serial[index];
+                    match invid_devices::Stream::start_with_stereo(
+                        id.clone(),
+                        input,
+                        input && config.stereo(),
+                        move |_| {
+                            let _ = notify.try_send(Input::Failed(input, serial));
+                        },
+                    ) {
                         Ok(stream) => *slot = Some(stream),
                         Err(_) => queue.try_send(Input::Failed(input, serial))?,
                     }
@@ -526,12 +545,12 @@ impl State {
         #[cfg(devices)]
         if let Some(input) = &audio.input {
             for _ in 0..8 {
-                let Some((era, block)) = input.read() else {
+                let Some((era, block)) = input.read_stereo() else {
                     break;
                 };
                 if audio
                     .mic
-                    .capture(block, connection, || input.current(era))
+                    .capture_stereo(block, connection, || input.current(era))
                     .is_err()
                 {
                     input.authorise(false);
@@ -580,13 +599,7 @@ impl State {
             }
             self.test_loud = loud;
         }
-        if audio
-            .mic
-            .render(std::array::from_fn(|i| {
-                (_pcm[2 * i] + _pcm[2 * i + 1]) * 0.5
-            }))
-            .is_err()
-        {
+        if audio.mic.render_stereo(_pcm).is_err() {
             #[cfg(devices)]
             if let Some(input) = &audio.input {
                 input.authorise(false);
@@ -664,6 +677,7 @@ mod profile_tests {
         assert_eq!(legacy.profile, None);
         assert_eq!(legacy.bitrate(96_000), 96_000);
         assert_eq!(legacy.jitter_target(), Playout::BASE);
+        assert!(!legacy.stereo());
     }
 
     #[test]
@@ -672,7 +686,9 @@ mod profile_tests {
         assert_eq!(balanced.bitrate(96_000), 48_000);
         assert_eq!(balanced.bitrate(32_000), 32_000);
         assert_eq!(balanced.jitter_target(), Duration::from_millis(35));
+        assert!(!balanced.stereo());
         let studio = config(Some("studio"));
+        assert!(studio.stereo());
         assert_eq!(studio.bitrate(64_000), 64_000);
         assert_eq!(studio.bitrate(128_000), 128_000);
         assert_eq!(config(Some("competitive")).jitter_target(), Duration::from_millis(20));
@@ -914,7 +930,7 @@ impl State {
             #[cfg(feature = "testing")]
             Input::TestCapture(_) => return Ok(()),
             Input::Failed(input, serial) => {
-                if self.serial != serial {
+                if self.serial[input as usize] != serial {
                     return Ok(());
                 }
                 let target = match (&mut self.audio, &mut self.previous) {
