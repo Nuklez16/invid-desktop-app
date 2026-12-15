@@ -60,19 +60,49 @@ jobs:
             https://github.com/Nuklez16/invid-desktop-app/releases/download/v1.0.0/Invid.Desktop_1.0.0_amd64.deb --output "$bridge"
           printf '69b38983dc243b7938805ffb9ff3f2ffdebbfaa3bf26537ee78b070a53b3d0c6  %s\n' "$bridge" | sha256sum --strict --check
           sudo native/packaging/linux/test-upgrade.sh "$bridge" linux-artifact/*.deb "$(node -p "require('./package.json').version")"
-      - name: Install the DEB and run the package smoke tests
-        run: |
-          sudo apt-get install -y xvfb xauth xdotool imagemagick dbus-x11 gnome-keyring mesa-vulkan-drivers ./linux-artifact/*.deb
-          seed=native/target/x86_64-unknown-linux-gnu/debug/examples/seed_profile
-          native/packaging/linux/test-installed.sh /usr/bin/invid-desktop-app "$seed"
-          chmod +x linux-artifact/*.AppImage
-          native/packaging/linux/test-installed.sh linux-artifact/*.AppImage "$seed"
-          sudo apt-get remove -y invid-desktop
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ${{ inputs.signed_candidate && 'invid-desktop-linux-x64-unsigned' || 'invid-desktop-linux-x64' }}
           path: linux-artifact/
           if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: invid-desktop-linux-x64-profile-fixture
+          path: native/target/x86_64-unknown-linux-gnu/debug/examples/seed_profile
+          if-no-files-found: error
+
+  ubuntu:
+    needs: linux-x64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ${{ inputs.signed_candidate && 'invid-desktop-linux-x64-unsigned' || 'invid-desktop-linux-x64' }}
+          path: linux-artifact
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: invid-desktop-linux-x64-profile-fixture
+          path: profile-fixture
+      - name: Install the DEB over 1.0.0 and launch it and the AppImage
+        run: |
+          (cd linux-artifact && sha256sum --strict --check ./*.deb.sha256 ./*.AppImage.sha256)
+          bridge="$RUNNER_TEMP/Invid.Desktop_1.0.0_amd64.deb"
+          curl --fail --silent --show-error --location --retry 3 --max-time 120 \
+            https://github.com/Nuklez16/invid-desktop-app/releases/download/v1.0.0/Invid.Desktop_1.0.0_amd64.deb --output "$bridge"
+          printf '69b38983dc243b7938805ffb9ff3f2ffdebbfaa3bf26537ee78b070a53b3d0c6  %s\n' "$bridge" | sha256sum --strict --check
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth xdotool imagemagick dbus-x11 libglib2.0-bin gnome-keyring mesa-vulkan-drivers "$bridge"
+          test "$(dpkg-query -W -f='\${Version}' invid-desktop)" = 1.0.0
+          sudo apt-get install -y ./linux-artifact/*.deb
+          test "$(dpkg-query -W -f='\${Version}' invid-desktop)" = "$(dpkg-deb -f linux-artifact/*.deb Version)"
+          chmod +x profile-fixture/seed_profile linux-artifact/*.AppImage
+          native/packaging/linux/test-installed.sh /usr/bin/invid-desktop-app profile-fixture/seed_profile
+          native/packaging/linux/test-installed.sh linux-artifact/*.AppImage profile-fixture/seed_profile
+          sudo apt-get remove -y invid-desktop
 
   fedora:
     needs: linux-x64
@@ -111,7 +141,7 @@ jobs:
     if: >-
       github.ref == 'refs/heads/master' && inputs.signed_candidate &&
       github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
-    needs: [linux-x64, fedora]
+    needs: [linux-x64, ubuntu, fedora]
     environment: production-signing
     runs-on: ubuntu-24.04
     timeout-minutes: 15
