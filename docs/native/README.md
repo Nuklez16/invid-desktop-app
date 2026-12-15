@@ -179,3 +179,7 @@ Select a verified message and use Save. The dialog suggests a generic media file
 ### Message activity
 
 The protected text fixture checks own messages, an ordinary unread message, a verified mention, clearing its badge through read.mark and a mention in a background thread. Only a signed message matching its public mention metadata can trigger an alert. The core applies imported per-server and per-channel levels and mutes, role and group suppression and app-wide Do Not Disturb. It keeps the latest 999 unread live records per channel in memory. Initial read markers can also supply a mention count.
+
+### Desktop activation and alerts
+
+Xvfb covered a second launch activating the existing instance and changing the startup preference. Check XDG login and Windows startup on real desktops. Native alerts use generic text with no sender or message preview, an optional system bell and window attention. Tests cover per-channel deduplication and the persistent mute toggle. Check notification delivery, sound and focus on both platforms.

@@ -159,7 +159,7 @@ impl Settings {
         match self.rows().get(index)? {
             Row::Shortcut | Row::Profile(_) => return None,
             Row::Autostart => {
-                return Some(Action::Autostart).filter(|_| self.autostart != Some(delta > 0));
+                return (self.autostart != Some(delta > 0)).then_some(Action::Autostart);
             }
             Row::Input => a.input_id = cycle_device(&a.input_id, &self.devices, true, delta),
             Row::Output => a.output_id = cycle_device(&a.output_id, &self.devices, false, delta),

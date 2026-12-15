@@ -19,7 +19,6 @@ pub struct Badge {
 
 pub(super) struct Policy {
     settings: Value,
-    quiet: bool,
 }
 
 fn imported(profile: Option<&NativeProfile>, key: &str) -> Value {
@@ -31,6 +30,13 @@ fn imported(profile: Option<&NativeProfile>, key: &str) -> Value {
 }
 
 impl NativeProfile {
+    pub fn message_sound(&self) -> bool {
+        imported(Some(self), "invid.prefs")["sound"] != false
+            && imported(Some(self), "invid.voice.prefs")["mentionSound"] != false
+    }
+    pub fn flash_on_message(&self) -> bool {
+        imported(Some(self), "invid.prefs")["flash"] != false
+    }
     pub fn mute_notifications(&self) -> bool {
         imported(Some(self), "invid.prefs")["muted"] == true
     }
@@ -43,7 +49,6 @@ impl Policy {
     pub(super) fn for_server(profile: Option<&NativeProfile>, server: &str) -> Self {
         Self {
             settings: imported(profile, &format!("invid.voice.notify.{server}")),
-            quiet: profile.is_some_and(NativeProfile::mute_notifications),
         }
     }
     fn classify(
@@ -69,12 +74,11 @@ impl Policy {
             .as_str()
             .filter(|s| *s != "default")
             .or_else(|| self.settings["level"].as_str());
-        let notify = !self.quiet
-            && match level {
-                Some("nothing") => false,
-                Some("all") => true,
-                _ => mention,
-            };
+        let notify = match level {
+            Some("nothing") => false,
+            Some("all") => true,
+            _ => mention,
+        };
         Some(Signal { mention, notify })
     }
 }
@@ -242,7 +246,6 @@ mod tests {
     fn notifications_respect_levels_suppression_and_mutes() {
         let mut p = Policy {
             settings: json!({"suppressEveryone":true,"channels":{"all":{"level":"all"},"silent":{"muted":true}}}),
-            quiet: false,
         };
         let roles = vec!["admin".to_owned()];
         let check = |c, s| p.classify(c, 11, &roles, Mentions::extract(s).as_ref());
@@ -251,7 +254,7 @@ mod tests {
         assert!(!check("default", "<@12>").unwrap().notify);
         assert!(check("all", "hello").unwrap().notify);
         assert_eq!(check("silent", "<@11>"), None);
-        p.quiet = true;
+        p.settings["channels"]["all"]["level"] = json!("nothing");
         assert!(!p.classify("all", 11, &roles, None).unwrap().notify);
     }
     #[test]

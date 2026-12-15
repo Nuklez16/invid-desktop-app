@@ -1,5 +1,6 @@
 //! 1.1.0 development shell. Fresh setup must be requested explicitly.
 #![forbid(unsafe_code)]
+mod alerts;
 mod inbox;
 mod integration;
 mod members;
@@ -20,6 +21,7 @@ use prompt::{Prompt, Step};
 use std::{env, io, path::Path, process::ExitCode};
 
 struct ServerList {
+    alerts: alerts::Alerts,
     ptt: ptt::Binding,
     recording: bool,
     /// Saves where the window is; dropped with the view.
@@ -345,6 +347,8 @@ impl ServerList {
 
     fn stop(&mut self, cx: &mut Context<Self>) {
         self.pending.take();
+        self.alerts.reset(cx);
+        self.text_view = Default::default();
         self.generation += 1;
         self.channels = Default::default();
         self.members = Default::default();
@@ -694,6 +698,20 @@ impl ServerList {
                         view.text = None;
                         view.people.reset();
                     }
+                    let visible = view
+                        .text
+                        .as_ref()
+                        .filter(|_| {
+                            !view.inbox.open && view.settings.is_none() && view.prompt.is_none()
+                        })
+                        .map(|p| p.channel.as_str());
+                    if connected {
+                        if !std::sync::Arc::ptr_eq(&text.badges, &view.text_view.badges) {
+                            view.alerts.channels(&text, visible, cx);
+                        }
+                    } else {
+                        view.alerts.reset(cx);
+                    }
                     view.text_view = text;
                     view.channels = channels;
                     view.members = members;
@@ -775,6 +793,16 @@ impl ServerList {
 
 impl Render for ServerList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let unread = self.inbox.unread();
+        let title = if unread == 0 {
+            "Invid".to_string()
+        } else {
+            format!("({unread}) Invid")
+        };
+        if window.window_title() != title {
+            window.set_window_title(&title);
+        }
+        self.check_inbox_alerts(cx);
         let base = div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
@@ -793,6 +821,7 @@ impl Render for ServerList {
                     .justify_between()
                     .child(div().text_xl().child("Invid"))
                     .child(self.inbox_button(cx))
+                    .child(self.alerts_button(cx))
                     .child(
                         div()
                             .id("settings")
@@ -1038,18 +1067,20 @@ impl Render for ServerList {
                                             row.bg(rgb(0x24242a)).child(name.clone())
                                         }
                                         Line::Text(id, name, label) => {
+                                            let label = view.badge_label(id, label);
                                             let (id, name) = (id.clone(), name.clone());
                                             row.cursor_pointer()
                                                 .on_click(cx.listener(move |view, _, _, cx| {
                                                     view.open_text(id.clone(), name.clone(), cx)
                                                 }))
-                                                .child(label.clone())
+                                                .child(label)
                                         }
                                         Line::Person(label) => row
                                             .pl_8()
                                             .text_color(rgb(0xc3c3cb))
                                             .child(label.clone()),
                                         Line::Voice(id, label, joinable) => {
+                                            let label = view.badge_label(id, label);
                                             let id = id.clone();
                                             row.when(*joinable, |row| {
                                                 row.cursor_pointer().on_click(cx.listener(
@@ -1058,7 +1089,7 @@ impl Render for ServerList {
                                                     },
                                                 ))
                                             })
-                                            .child(label.clone())
+                                            .child(label)
                                         }
                                     }
                                 })
@@ -1354,6 +1385,7 @@ fn main() -> ExitCode {
             },
             move |window, cx| {
                 window.set_window_title("Invid");
+                alerts::listen(window, cx);
                 let tracker = invid_shell::window_state::Tracker::new(window, cx, state_dir);
                 let focus = cx.focus_handle();
                 window.focus(&focus, cx);
@@ -1382,6 +1414,7 @@ fn main() -> ExitCode {
                     })
                     .detach();
                     cx.observe_window_activation(window, |v: &mut ServerList, w, _| {
+                        v.alerts.focused = w.is_window_active();
                         if !w.is_window_active() {
                             v.focus_lost();
                         }
@@ -1395,6 +1428,7 @@ fn main() -> ExitCode {
                         })
                     });
                     ServerList {
+                        alerts: alerts::Alerts::new(window, &profile_for_view),
                         ptt: Default::default(),
                         recording: false,
                         _window_state: Some(tracker),
@@ -1429,6 +1463,7 @@ fn main() -> ExitCode {
                 })
             },
         );
+        cx.set_app_identity(integration::APP_ID, "Invid");
         cx.activate(true);
         window
     };

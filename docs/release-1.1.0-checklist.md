@@ -52,7 +52,8 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 
 - [~] Server list, channels and members, voice bar, Settings (audio profile and audio controls), text panel, member action menu, stage, inbox. Compiled and unit-tested. Xvfb covered welcome and Audio. Check all screens on the target desktops.
 - [~] Window position and size remembered; UI refresh paused while hidden.
-- [ ] Title bar, account menu, presence and idle status, tray, single instance, autostart.
+- [ ] Title bar, account menu, presence and idle status, tray.
+- [~] Single instance and autostart. Linux activation tested under Xvfb. Check desktop login and Windows.
 - [ ] Settings tabs beyond Audio: shortcuts, away, security, diagnostics; tab order, scaling, reduced motion.
 - [ ] Channel tree context menus and drag; server log.
 - [ ] Setup, startup and retry screens; interrupted upgrade handling.
@@ -92,7 +93,8 @@ Legend: `[x]` done and tested on Linux here · `[~]` done, needs validation on r
 - [ ] Messaging extras: spelling, photos and GIFs (upload, fetch, gallery), drag and drop, downloads.
 - [x] Closed or inaccessible conversation ends polling and shows a dedicated error (fixture tested).
 - [x] Verified channel unread and mention counts, including a background thread and read clearance.
-- [ ] Notifications, unread badges in the shell, sounds, taskbar.
+- [~] Private system notifications, unread badges and window attention. Check on both desktops.
+- [ ] Sound packs and taskbar badges.
 
 ## M7 — Networking and security
 
