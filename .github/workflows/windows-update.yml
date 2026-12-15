@@ -1,4 +1,4 @@
-name: Windows x64 update candidate
+name: Windows x64 update
 
 on:
   workflow_dispatch:

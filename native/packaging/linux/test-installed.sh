@@ -6,8 +6,8 @@ seed=$(realpath -e "${2:?Provide the native profile fixture executable}")
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 export HOME="$scratch/home" XDG_DATA_HOME="$scratch/data" XDG_RUNTIME_DIR="$scratch/run"
-export XDG_CACHE_HOME="$scratch/cache" XDG_CONFIG_HOME="$scratch/config"
-mkdir -m 700 "$HOME" "$XDG_DATA_HOME" "$XDG_RUNTIME_DIR"
+export XDG_CACHE_HOME="$scratch/cache" XDG_CONFIG_HOME="$scratch/config" TMPDIR="$scratch/tmp"
+mkdir -m 700 "$HOME" "$XDG_DATA_HOME" "$XDG_RUNTIME_DIR" "$TMPDIR"
 unset WAYLAND_DISPLAY GNOME_KEYRING_CONTROL
 drivers=(/usr/share/vulkan/icd.d/lvp_icd*.json)
 [[ ${#drivers[@]} == 1 && -f ${drivers[0]} ]]
