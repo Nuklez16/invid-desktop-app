@@ -150,7 +150,7 @@ impl ServerList {
 
     fn open_settings(&mut self, cx: &mut Context<Self>) {
         if self.prompt.is_none() && !self.account_busy {
-            self.settings = Some(settings::Settings::new(self.profile.voice_profile()));
+            self.settings = Some(self.settings_panel(cx));
             cx.notify();
         }
     }
@@ -186,6 +186,7 @@ impl ServerList {
             match s.key(key.key.as_str(), event.is_held) {
                 Some(settings::Action::Move(row)) => s.row = row,
                 Some(settings::Action::Choose(p)) => self.choose_profile(p, cx),
+                Some(settings::Action::Audio(a)) => self.set_audio(a, cx),
                 Some(settings::Action::Back) => self.settings = None,
                 None => return,
             }
@@ -792,6 +793,7 @@ impl Render for ServerList {
                     cx.notify();
                 },
                 |v, p, cx| v.choose_profile(p, cx),
+                |v, a, cx| v.set_audio(a, cx),
             ));
         }
         if let Some(p) = &self.prompt {

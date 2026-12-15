@@ -15,13 +15,21 @@ use invid_core::{
 pub enum Item {
     Poke,
     Info,
-    Mute { remove: bool },
+    Mute {
+        remove: bool,
+    },
     MoveHere,
     Remove,
     Timeout,
     LiftTimeout,
     Kick,
     Ban,
+    /// Local only: this device's volume for the member.
+    Volume,
+    /// Local only: silence the member on this device.
+    LocalMute {
+        remove: bool,
+    },
 }
 
 impl Item {
@@ -37,12 +45,16 @@ impl Item {
             Item::LiftTimeout => "Lift time-out",
             Item::Kick => "Kick…",
             Item::Ban => "Ban…",
+            Item::Volume => "Volume…",
+            Item::LocalMute { remove: false } => "Mute for me",
+            Item::LocalMute { remove: true } => "Unmute for me",
         }
     }
 }
 
 /// The actions to offer, in the order the 1.0.0 menu has them.
-pub fn items(allowed: &Allowed, server_muted: bool) -> Vec<Item> {
+/// The two local items (volume, mute for me) are always offered, last.
+pub fn items(allowed: &Allowed, server_muted: bool, muted_for_me: bool) -> Vec<Item> {
     [
         (allowed.poke, Item::Poke),
         (allowed.info, Item::Info),
@@ -58,6 +70,13 @@ pub fn items(allowed: &Allowed, server_muted: bool) -> Vec<Item> {
         (allowed.timeout, Item::LiftTimeout),
         (allowed.kick, Item::Kick),
         (allowed.ban, Item::Ban),
+        (true, Item::Volume),
+        (
+            true,
+            Item::LocalMute {
+                remove: muted_for_me,
+            },
+        ),
     ]
     .into_iter()
     .filter_map(|(offered, item)| offered.then_some(item))
@@ -70,6 +89,17 @@ pub fn minutes(text: &str) -> Option<u32> {
         .parse::<u32>()
         .ok()
         .filter(|m| (1..=TIMEOUT_MAX).contains(m))
+}
+
+/// A volume in whole percent from 0 to 200, as a gain.
+pub fn percent(text: &str) -> Option<f32> {
+    let n = text
+        .trim()
+        .trim_end_matches('%')
+        .trim()
+        .parse::<u32>()
+        .ok()?;
+    (n <= 200).then_some(n as f32 / 100.0)
 }
 
 /// The person `delta` places along the list, wrapping; the first or last
@@ -100,6 +130,7 @@ enum Need {
     Note,
     Reason { ban: bool },
     Minutes,
+    Volume,
 }
 
 pub struct Ask {
@@ -163,7 +194,13 @@ impl State {
     }
 
     /// Only a new session's counters start over, so an old poke never returns.
-    fn open(&mut self, user: u64, members: &[invid_core::session::Member], here: Option<&str>) {
+    fn open(
+        &mut self,
+        user: u64,
+        members: &[invid_core::session::Member],
+        here: Option<&str>,
+        muted_for_me: bool,
+    ) {
         let Some(member) = members.iter().find(|m| m.id == user) else {
             return;
         };
@@ -176,7 +213,7 @@ impl State {
         self.menu = Some(Menu {
             user,
             name: member.username.clone(),
-            items: items(&allowed, member.server_muted),
+            items: items(&allowed, member.server_muted, muted_for_me),
             row: 0,
         });
     }
@@ -190,7 +227,8 @@ impl ServerList {
     pub(super) fn pick_member(&mut self, user: u64, cx: &mut Context<Self>) {
         let here = self.voice.channel.clone();
         let members = self.members.clone();
-        self.people.open(user, &members, here.as_deref());
+        let muted = self.voice.audio.muted_users.contains(&user);
+        self.people.open(user, &members, here.as_deref(), muted);
         cx.notify();
     }
 
@@ -204,6 +242,17 @@ impl ServerList {
             Item::Kick => return self.ask(user, name, Need::Reason { ban: false }, cx),
             Item::Ban => return self.ask(user, name, Need::Reason { ban: true }, cx),
             Item::Timeout => return self.ask(user, name, Need::Minutes, cx),
+            Item::Volume => return self.ask(user, name, Need::Volume, cx),
+            Item::LocalMute { .. } => {
+                let mut audio = (*self.voice.audio).clone();
+                let muted = audio.toggle_user_mute(user);
+                self.set_audio(audio, cx);
+                self.status = format!(
+                    "{name} {} for you.",
+                    if muted { "muted" } else { "unmuted" }
+                );
+                return;
+            }
             Item::Info => Action::Info,
             Item::Mute { remove } => Action::ServerMute(!remove),
             Item::MoveHere => Action::Move(self.voice.channel.clone()),
@@ -218,6 +267,7 @@ impl ServerList {
             Need::Note => "Note · optional, up to 100 characters",
             Need::Reason { .. } => "Reason · optional, up to 200 characters",
             Need::Minutes => "Minutes · 1 to 10080",
+            Need::Volume => "Volume · 0 to 200 percent",
         };
         self.people.ask = Some(Ask {
             user,
@@ -239,9 +289,24 @@ impl ServerList {
         let too_long = match ask.need {
             Need::Note => text.chars().count() > invid_core::moderation::NOTE_MAX,
             Need::Reason { .. } => text.chars().count() > REASON_MAX,
-            Need::Minutes => false,
+            Need::Minutes | Need::Volume => false,
         };
+        if ask.need == Need::Volume {
+            let Some(volume) = percent(&text) else {
+                ask.prompt.error = Some("Enter a whole percent from 0 to 200");
+                cx.notify();
+                return;
+            };
+            let (user, name) = (ask.user, ask.name.clone());
+            self.people.ask = None;
+            let mut audio = (*self.voice.audio).clone();
+            audio.set_user_volume(user, volume);
+            self.set_audio(audio, cx);
+            self.status = format!("{name} at {}% for you.", (volume * 100.0).round());
+            return;
+        }
         let action = match ask.need {
+            Need::Volume => return,
             Need::Note if text.is_empty() => Action::Poke(None),
             Need::Note => Action::Poke(Some(text)),
             Need::Reason { ban: false } => Action::Kick(text),
@@ -448,12 +513,18 @@ mod tests {
 
     #[test]
     fn only_allowed_actions_are_listed() {
-        assert!(items(&Allowed::default(), false).is_empty());
+        assert!(
+            items(&Allowed::default(), false, false)
+                == [Item::Volume, Item::LocalMute { remove: false }]
+        );
         let info = Allowed {
             info: true,
             ..Default::default()
         };
-        assert_eq!(items(&info, false), [Item::Info]);
+        assert_eq!(
+            items(&info, false, true),
+            [Item::Info, Item::Volume, Item::LocalMute { remove: true }]
+        );
         let all = Allowed {
             poke: true,
             info: true,
@@ -464,16 +535,27 @@ mod tests {
             kick: true,
             ban: true,
         };
-        let listed = items(&all, true);
+        let listed = items(&all, true, false);
         assert_eq!(listed.first(), Some(&Item::Poke));
-        assert_eq!(listed.last(), Some(&Item::Ban));
+        assert_eq!(listed.last(), Some(&Item::LocalMute { remove: false }));
+        assert!(listed.contains(&Item::Ban));
         assert!(listed.contains(&Item::Mute { remove: true }));
         assert!(listed.contains(&Item::LiftTimeout));
         let kick_only = Allowed {
             kick: true,
             ..Default::default()
         };
-        assert_eq!(items(&kick_only, false), [Item::Kick]);
+        assert_eq!(items(&kick_only, false, false)[0], Item::Kick);
+    }
+
+    #[test]
+    fn volume_is_a_whole_percent_up_to_two_hundred() {
+        assert_eq!(percent(" 50% "), Some(0.5));
+        assert_eq!(percent("200"), Some(2.0));
+        assert_eq!(percent("0"), Some(0.0));
+        for bad in ["201", "-1", "1.5", "", "loud"] {
+            assert_eq!(percent(bad), None, "{bad}");
+        }
     }
 
     #[test]
