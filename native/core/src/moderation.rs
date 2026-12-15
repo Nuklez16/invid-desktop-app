@@ -181,6 +181,10 @@ impl Standing {
         }
     }
 
+    pub fn can_manage_channels(&self) -> bool {
+        self.has("channel.manage")
+    }
+
     fn has(&self, key: &str) -> bool {
         self.permissions.iter().any(|k| k == "*" || k == key)
     }

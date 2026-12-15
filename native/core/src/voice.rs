@@ -20,6 +20,11 @@ use tokio::{
 const AWAY_LOCKED: &str = "Come back from Away before changing mute or deafen.";
 
 pub enum Command {
+    Reorder(
+        std::sync::Arc<Vec<Row>>,
+        String,
+        crate::sidebar::Destination,
+    ),
     Away(crate::away::Status, bool),
     Activity,
     Meter(std::sync::Weak<std::sync::atomic::AtomicU32>),
@@ -107,6 +112,7 @@ pub struct Voice {
 const PINS: Duration = Duration::from_secs(5);
 
 struct Session<'a> {
+    reorder: Option<u64>,
     away: &'a mut crate::away::Away,
     hold: Option<bool>,
     hello: &'a mut Value,
@@ -384,6 +390,25 @@ impl Session<'_> {
                 }
                 self.request(json!({"op":"channel.leave"}))?;
                 self.silence(None)?;
+            }
+            Command::Reorder(snapshot, source, to) => {
+                if !self.view.board.standing.can_manage_channels() {
+                    self.view.voice.notice = Some("You cannot reorder channels.".into());
+                } else if self.settling.is_some()
+                    || !std::sync::Arc::ptr_eq(&snapshot, &self.view.channels)
+                    || self.reorder.is_some()
+                {
+                    self.view.voice.notice =
+                        Some("The channel list changed or is updating. Try again.".into());
+                } else if let Some(ids) =
+                    crate::sidebar::reordered(&self.hello["channels"], &source, to)
+                {
+                    self.reorder = Some(self.request(json!({"op":"channel.reorder","ids":ids}))?);
+                    self.view.voice.notice = Some("Updating channel order…".into());
+                } else {
+                    self.view.voice.notice =
+                        Some("Move within the same channel type and category.".into());
+                }
             }
             Command::Activity => {
                 if self.view.voice.talking {
@@ -663,6 +688,17 @@ impl Session<'_> {
     }
 
     fn answered(&mut self, reply: &Value) -> Result<(), Error> {
+        if self.reorder.take_if(|id| reply["re"] == *id).is_some() {
+            self.view.voice.notice = Some(
+                if reply["ok"] == true {
+                    "Channel order updated."
+                } else {
+                    "The server refused the channel order."
+                }
+                .into(),
+            );
+            return self.publish();
+        }
         let Some((id, channel)) = self.asked.take_if(|(id, _)| reply["re"] == *id) else {
             return Ok(());
         };
@@ -1030,6 +1066,7 @@ impl Connected {
             _ => (None, None),
         };
         let mut session = Session {
+            reorder: None,
             away,
             hold: None,
             hello: &mut self.hello,

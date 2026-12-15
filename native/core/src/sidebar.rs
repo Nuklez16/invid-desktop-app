@@ -1,4 +1,4 @@
-//! Read-only Protocol 2 sidebar. A displayed permission is never a media grant.
+//! Protocol 2 sidebar. A displayed permission is never a media grant.
 use crate::session::{Connected, Error};
 use serde::Deserialize;
 use serde_json::Value;
@@ -17,7 +17,7 @@ struct Category {
     id: String,
     name: String,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 enum Kind {
     Text,
@@ -150,5 +150,84 @@ mod tests {
         let duplicate = hello["channels"][0].clone();
         hello["channels"].as_array_mut().unwrap().push(duplicate);
         assert!(snapshot(&hello, &[]).is_err());
+    }
+}
+
+/// Moving onto a row takes that row's place within the same kind and category.
+pub enum Destination {
+    Up,
+    Down,
+    Row(String),
+}
+
+/// Keep other categories and kinds in their original server-order slots.
+pub(crate) fn reordered(channels: &Value, source: &str, to: Destination) -> Option<Vec<String>> {
+    let channels = Vec::<Channel>::deserialize(channels).ok()?;
+    let moving = channels.iter().find(|c| c.id == source)?;
+    let group: Vec<usize> = channels
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            (c.kind == moving.kind && c.category_id == moving.category_id).then_some(i)
+        })
+        .collect();
+    let from = group.iter().position(|&i| channels[i].id == source)?;
+    let target = match to {
+        Destination::Up => from.checked_sub(1)?,
+        Destination::Down => from + 1,
+        Destination::Row(id) => group.iter().position(|&i| channels[i].id == id)?,
+    };
+    if target == from || target >= group.len() {
+        return None;
+    }
+    let mut ids: Vec<_> = channels.into_iter().map(|c| c.id).collect();
+    if from < target {
+        for pair in group[from..=target].windows(2) {
+            ids.swap(pair[0], pair[1]);
+        }
+    } else {
+        for pair in group[target..=from].windows(2).rev() {
+            ids.swap(pair[0], pair[1]);
+        }
+    }
+    Some(ids)
+}
+
+#[cfg(test)]
+mod movement {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn only_same_kind_and_category_can_trade_positions() {
+        let rows = json!([
+            {"id":"a","kind":"voice","name":"a"},
+            {"id":"b","kind":"text","name":"b"},
+            {"id":"c","kind":"voice","name":"c"},
+            {"id":"d","kind":"voice","name":"d","categoryId":"team"},
+            {"id":"e","kind":"voice","name":"e"}
+        ]);
+        use Destination::*;
+        assert_eq!(
+            reordered(&rows, "a", Row("e".into())).unwrap(),
+            ["c", "b", "e", "d", "a"]
+        );
+        assert_eq!(
+            reordered(&rows, "e", Up).unwrap(),
+            ["a", "b", "e", "d", "c"]
+        );
+        assert_eq!(
+            reordered(&rows, "a", Down).unwrap(),
+            ["c", "b", "a", "d", "e"]
+        );
+        for to in [
+            Up,
+            Row("b".into()),
+            Row("d".into()),
+            Row("a".into()),
+            Row("gone".into()),
+        ] {
+            assert!(reordered(&rows, "a", to).is_none());
+        }
+        assert!(reordered(&rows, "e", Down).is_none());
     }
 }

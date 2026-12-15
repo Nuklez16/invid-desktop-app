@@ -183,6 +183,50 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
             .any(|m| m.id == admin && !m.away && (m.muted, m.deafened) == before)
     })
     .await?;
+    use invid_core::sidebar::{Destination, Row};
+    let voices = |v: &View| {
+        v.channels
+            .iter()
+            .filter_map(|row| match row {
+                Row::Voice { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let old = voices(&a.view);
+    assert!(old.len() >= 2);
+    b.feed.voice(Command::Reorder(
+        b.view.channels.clone(),
+        old[0].clone(),
+        Destination::Down,
+    ));
+    b.until("denied", 10, |v| {
+        v.voice.notice.as_deref() == Some("You cannot reorder channels.")
+    })
+    .await?;
+    let stale = a.view.channels.clone();
+    a.feed.voice(Command::Reorder(
+        stale.clone(),
+        old[0].clone(),
+        Destination::Down,
+    ));
+    b.until("channel order", 15, |v| voices(v).first() == Some(&old[1]))
+        .await?;
+    a.until("updated order", 15, |v| {
+        voices(v).first() == Some(&old[1])
+            && v.voice.notice.as_deref() == Some("Channel order updated.")
+    })
+    .await?;
+    a.feed
+        .voice(Command::Reorder(stale, old[0].clone(), Destination::Up));
+    a.until("stale order", 10, |v| {
+        v.voice
+            .notice
+            .as_deref()
+            .is_some_and(|n| n.contains("list changed"))
+    })
+    .await?;
+    println!("Reordered");
     // What each may do, from the roles the server sent.
     let rank = |peer: &Peer, user: u64| {
         let member = peer.view.members.iter().find(|m| m.id == user).unwrap();
