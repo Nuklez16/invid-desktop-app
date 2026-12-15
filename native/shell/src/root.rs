@@ -19,7 +19,7 @@ pub struct Root {
     titlebar: Entity<TitleBar>,
     messages: AnyView,
     voice: Option<AnyView>,
-    focus_messages: Option<std::rc::Rc<dyn Fn(&mut Window, &mut App)>>,
+    focus_messages: Option<ui::Handler>,
     _tracker: Option<Entity<Tracker>>,
 }
 
@@ -71,6 +71,10 @@ impl Root {
         cx.notify();
     }
 
+    pub fn voice_view(&self) -> Option<AnyView> {
+        self.voice.clone()
+    }
+
     pub fn messages(&self) -> &AnyView {
         &self.messages
     }
@@ -103,13 +107,14 @@ impl Root {
             return;
         }
         // Ctrl+1 and Ctrl+2 switch modes, as in 1.0.0 (Ctrl+2 only where
-        // this build can do voice).
+        // this build can do voice). Unlike 1.0.0, Ctrl+2 also works signed
+        // out: the native voice panel never needed an Invid.au account.
         let m = key.modifiers;
         if (m.control || m.platform) && !m.alt && !m.shift && !event.is_held {
             let state = self.state.read(cx);
             let mode = match key.key.as_str() {
                 "1" => Mode::Messages,
-                "2" if state.voice.is_some() && state.signed_in => Mode::Voice,
+                "2" if state.voice.is_some() => Mode::Voice,
                 _ => return,
             };
             cx.stop_propagation();

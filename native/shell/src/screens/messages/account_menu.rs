@@ -55,6 +55,7 @@ impl AccountFooter {
             .clone()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn item(
         &mut self,
         i: usize,

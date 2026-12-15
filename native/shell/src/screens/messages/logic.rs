@@ -1403,7 +1403,7 @@ mod tests {
             row_preview(&r, 9, Some("  hi\nthere ")),
             (true, "hi there".into())
         );
-        assert_eq!(row_preview(&r, 9, Some("   ")).0, false);
+        assert!(!row_preview(&r, 9, Some("   ")).0);
         assert_eq!(filter_label(Filter::Archived), "Archived");
         assert_eq!(empty_state(Filter::Unread, true).1, "No matches");
     }

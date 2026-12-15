@@ -201,17 +201,20 @@ impl Render for Notifications {
                             // The panel is laid out at its content's size, so
                             // the text gets its width here to wrap: 380 less
                             // the list and row padding, the icon and the gaps.
-                            .w(px(if item.unread { 284. } else { 304. }))
+                            .w(px(if item.unread { 282. } else { 302. }))
                             .flex_col()
                             .gap(px(2.))
                             .min_w_0()
-                            .text_color(if item.unread {
-                                theme::TEXT
-                            } else {
-                                theme::TEXT_2
-                            })
+                            .text_color(theme::TEXT_2)
                             .line_height(relative(1.45))
-                            .child(div().whitespace_normal().child(text))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .whitespace_normal()
+                                    .text_size(theme::TEXT_BODY)
+                                    .when(item.unread, |d| d.text_color(theme::TEXT))
+                                    .child(text),
+                            )
                             .child(
                                 div()
                                     .text_size(px(14. * 0.83))

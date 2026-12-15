@@ -269,7 +269,7 @@ pub fn notifications() -> Vec<Notification> {
             unread: true,
             created_at: Some(now() - 12 * 60),
             icon: Some("emoji_events".into()),
-            text: Some("Quarterfinal scheduled for Sat 7 PM".into()),
+            text: Some("Quarterfinal scheduled for Saturday 7 PM".into()),
             link: Some("/tournaments".into()),
         },
         Notification {

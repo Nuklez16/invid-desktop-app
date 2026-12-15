@@ -79,7 +79,7 @@ pub fn group(legend: &'static str, rows: impl IntoIterator<Item = AnyElement>) -
 pub struct Settings {
     tab: &'static str,
     tabs: Vec<FocusHandle>,
-    on_close: Rc<dyn Fn(&mut Window, &mut App)>,
+    on_close: crate::ui::Handler,
 }
 
 impl Settings {

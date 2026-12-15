@@ -952,9 +952,11 @@ impl Messenger {
     }
 }
 
+pub type PrefsFn = dyn Fn(MessagePrefs, &mut App);
+
 /// Told when message settings change here, so the tray menu can follow.
 #[derive(Clone)]
-pub struct PrefsHook(pub Rc<dyn Fn(MessagePrefs, &mut App)>);
+pub struct PrefsHook(pub Rc<PrefsFn>);
 impl Global for PrefsHook {}
 
 /// A request failed: a toast with 1.0.0's wording.

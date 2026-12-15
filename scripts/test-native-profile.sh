@@ -92,8 +92,11 @@ grep -q 'Existing data detected' "$HOME/refused"
 start returning
 compare -metric AE target/profile-fresh.png target/profile-returning.png null:
 width=$(xdotool getwindowgeometry --shell "$id" | sed -n 's/^WIDTH=//p')
-# Settings, in the legacy panel under the 64px title bar.
-xdotool windowfocus "$id" mousemove --window "$id" "$((width - 42))" 92 click 1
+# Signed out, the window shows the sign-in card; Ctrl+2 opens the legacy
+# voice panel. Its Settings sit under the 64px title bar.
+xdotool windowfocus "$id" key ctrl+2
+sleep 0.4
+xdotool mousemove --window "$id" "$((width - 42))" 92 click 1
 sleep 0.4
 xdotool key End Return
 entry="$XDG_CONFIG_HOME/autostart/Invid Desktop.desktop"
@@ -157,24 +160,18 @@ for _ in {1..20}; do
   sleep 0.1
 done
 test ! -e "$entry"
-# Advancing the sign-in prompt through its focused button must give the
-# keyboard to the next field. The final control cancels without signing in.
-xdotool key Escape Escape ctrl+l
+# Ctrl+1 returns to the sign-in card with the keyboard in its username.
+# Tab must give the keyboard to the password; nothing is submitted.
+xdotool key Escape Escape ctrl+1
 sleep 0.3
 xdotool type fixture
-xdotool key F6
-sleep 0.3
-xdotool key Return
+xdotool key Tab
 sleep 0.3
 import -window "$id" target/profile-focus-password-empty.png
 xdotool type example-password
 sleep 0.3
 import -window "$id" target/profile-focus-password-typed.png
 if compare -metric AE target/profile-focus-password-empty.png target/profile-focus-password-typed.png null:; then exit 1; fi
-xdotool key shift+F6
-sleep 0.3
-xdotool key Return
-sleep 0.3
 stop_shell
 unset pid
 "$app" --hidden &

@@ -70,6 +70,12 @@ wait_for_name() {
 }
 xdotool windowfocus "$setup" key ctrl+Return
 main=$(window '^Invid$')
+# Signed out: the sign-in card, with named fields and buttons.
+wait_for_name 'Username or email'
+wait_for_name 'Password'
+wait_for_name 'Log in'
+# The legacy voice panel, until the new voice screens replace it.
+xdotool windowfocus "$main" key ctrl+2
 wait_for_name 'Add server'
 xdotool windowfocus "$main" key ctrl+n
 wait_for_name 'Server address · example.com, example.com:9000 or [::1]:9987'
@@ -95,14 +101,13 @@ for _ in {1..60}; do
   sleep 0.1
 done
 [[ $items != *"'Café bookmark',"* && $items == *"'Add server',"* ]]
-xdotool key ctrl+l
-wait_for_name 'Invid.au username'
-xdotool type fixture
-xdotool key Return
-wait_for_name 'Invid.au password'
+xdotool key ctrl+1
+wait_for_name 'Username or email'
+xdotool type --delay 25 'fixture'
+xdotool key Tab
 xdotool type --delay 25 'private-fixture-2486'
 sleep 0.4
 read_tree
-[[ $items == *"'Invid.au password',"* && $items != *private-fixture-2486* ]]
-echo "XKB composition, saved-server actions and protected prompt accessibility passed."
+[[ $items == *"'Password',"* && $items != *private-fixture-2486* ]]
+echo "XKB composition, saved-server actions and protected sign-in accessibility passed."
 TEST
