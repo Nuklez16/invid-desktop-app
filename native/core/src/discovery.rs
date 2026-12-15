@@ -161,8 +161,9 @@ impl Discovery {
             let _ = tokio::time::timeout(Duration::from_secs(3), self.slot.lock()).await;
         });
     }
-    /// Sign in explicitly and follow the authorised channel list on
-    /// the core runtime. This does not subscribe to voice or text.
+    /// Sign in explicitly and run the session on the core runtime. A
+    /// session that is lost is reopened with a fresh sign-in, and returns
+    /// to the voice channel it was in if that is still allowed.
     pub fn connect(
         &self,
         index: usize,
@@ -174,15 +175,19 @@ impl Discovery {
             self.runtime.handle(),
             self.slot.clone(),
             Some(self.stopping.subscribe()),
-            async move {
-                let user = profile
-                    .remembered()
-                    .await
-                    .map_err(Error::Account)?
-                    .ok_or(Error::Account(crate::account::Error::Expired))?;
-                profile
-                    .connect_account(index, user.id, password.as_ref().map(|p| p.as_str()))
-                    .await
+            true,
+            move || {
+                let (profile, password) = (profile.clone(), password.clone());
+                async move {
+                    let user = profile
+                        .remembered()
+                        .await
+                        .map_err(Error::Account)?
+                        .ok_or(Error::Account(crate::account::Error::Expired))?;
+                    profile
+                        .connect_account(index, user.id, password.as_ref().map(|p| p.as_str()))
+                        .await
+                }
             },
         )
     }

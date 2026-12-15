@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{
     io::{self, Read},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use zeroize::Zeroizing;
@@ -24,18 +25,24 @@ struct Fixture {
     server: String,
     channel: String,
     clients: Vec<Client>,
+    /// One client joins, says "Joined", and must be back in the same
+    /// channel with a confirmed group after the server is restarted.
+    #[serde(default)]
+    resume: bool,
 }
 #[derive(Deserialize)]
 struct Client {
     account: u64,
-    pass: String,
+    /// One pass for each sign-in, in order.
+    passes: Vec<String>,
 }
 
 struct Peer {
     feed: Feed,
     view: View,
+    reconnects: u32,
     _root: tempfile::TempDir,
-    _profile: NativeProfile,
+    _profile: Arc<NativeProfile>,
 }
 
 impl Peer {
@@ -46,6 +53,7 @@ impl Peer {
                 match self.feed.next().await {
                     Some(Update::Ready(view)) => self.view = view,
                     Some(Update::Synchronising) => {}
+                    Some(Update::Reconnecting(_)) => self.reconnects += 1,
                     Some(Update::Ended(error)) => return Err(error),
                     None => return Err(Error::Transport),
                 }
@@ -68,7 +76,8 @@ async fn connect(fixture: &Fixture, index: usize) -> Result<Peer, Error> {
         "serverId":fixture.server,"pin":fixture.pin}])
     .to_string();
     let root = tempfile::tempdir().unwrap();
-    let id = B64.encode([index as u8 + 21; 16]);
+    // One device for each account: a device ID belongs to whoever registered it.
+    let id = B64.encode([client.account as u8; 16]);
     let keys =
         identity::handle(json!({"op":"create","device":id})).map_err(|_| Error::Credential)?;
     let mut input = b"invid-e2ee-device-v1\n".to_vec();
@@ -99,24 +108,31 @@ async fn connect(fixture: &Fixture, index: usize) -> Result<Peer, Error> {
     );
     let sealed = handoff::seal(&mut bytes).map_err(|_| Error::Credential)?;
     std::fs::write(root.path().join(handoff::FILE), sealed.as_slice()).unwrap();
-    let profile = NativeProfile::open(root.path()).map_err(|_| Error::Credential)?;
-    let pass = Zeroizing::new(client.pass.clone());
-    let peer = profile
-        .connect_imported(0, client.account, None, |audience| {
-            std::future::ready(if audience == fixture.server {
-                Ok(pass)
-            } else {
-                Err(Error::Identity)
-            })
-        })
-        .await?;
-    let mut feed = peer.follow_channels();
-    let Some(Update::Ready(view)) = feed.next().await else {
-        return Err(Error::Invalid);
+    let profile = Arc::new(NativeProfile::open(root.path()).map_err(|_| Error::Credential)?);
+    let passes = Arc::new(Mutex::new(client.passes.clone().into_iter()));
+    let (account, server) = (client.account, fixture.server.clone());
+    let source = profile.clone();
+    // As the application does: every connection signs in with a fresh pass.
+    let mut feed = Feed::open(move || {
+        let (profile, passes, server) = (source.clone(), passes.clone(), server.clone());
+        async move {
+            profile
+                .connect_imported(0, account, None, |audience| {
+                    let pass = passes.lock().unwrap().next().filter(|_| audience == server);
+                    std::future::ready(pass.map(Zeroizing::new).ok_or(Error::Identity))
+                })
+                .await
+        }
+    });
+    let view = match feed.next().await {
+        Some(Update::Ready(view)) => view,
+        Some(Update::Ended(error)) => return Err(error),
+        _ => return Err(Error::Invalid),
     };
     Ok(Peer {
         feed,
         view,
+        reconnects: 0,
         _root: root,
         _profile: profile,
     })
@@ -129,8 +145,20 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
             .iter()
             .any(|m| m.id == user && m.channel_id.as_deref() == expected)
     };
-    let (first, second) = (fixture.clients[0].account, fixture.clients[1].account);
     let mut a = connect(&fixture, 0).await?;
+    if fixture.resume {
+        let joined = |v: &View| v.voice.secured && v.voice.channel.as_deref() == Some(&channel);
+        a.feed.voice(Command::Join(channel.clone()));
+        a.until("a group of one", joined).await?;
+        println!("Joined");
+        // The server goes away. The next view is a new session's, which
+        // starts outside voice and returns to the channel by itself.
+        a.until("the loss", |v| !joined(v)).await?;
+        a.until("the channel again", joined).await?;
+        assert!(a.reconnects > 0);
+        return a.feed.disconnect().await;
+    }
+    let (first, second) = (fixture.clients[0].account, fixture.clients[1].account);
     // Alone, a device still forms and confirms a group of one.
     a.feed.voice(Command::Join(channel.clone()));
     a.until("a group of one", |v| {

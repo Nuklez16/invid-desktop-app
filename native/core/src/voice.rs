@@ -478,30 +478,41 @@ impl Connected {
                 .map_err(|_| "session stalled".into())
         });
         tokio::pin!(engine);
-        loop {
-            let wake = session.deadline();
-            tokio::select! {
-                biased;
-                record = records.recv() => match record {
-                    Some(record) => session.record(&record)?,
-                    None => return Err(Error::Transport),
-                },
-                // Records already queued are handled first, so a kick or ban
-                // is reported as itself and not as a lost connection.
-                _ = &mut engine => {
-                    while let Ok(record) = records.try_recv() {
-                        session.record(&record)?;
+        if let Some(channel) = self.rejoin.take() {
+            // Back after a lost connection: the server decides again.
+            session.command(Command::Join(channel))?;
+        }
+        let result = async {
+            loop {
+                let wake = session.deadline();
+                tokio::select! {
+                    biased;
+                    record = records.recv() => match record {
+                        Some(record) => session.record(&record)?,
+                        None => break Err(Error::Transport),
+                    },
+                    // Records already queued are handled first, so a kick or ban
+                    // is reported as itself and not as a lost connection.
+                    _ = &mut engine => {
+                        while let Ok(record) = records.try_recv() {
+                            session.record(&record)?;
+                        }
+                        break Err(Error::Transport);
                     }
-                    return Err(Error::Transport);
-                }
-                command = commands.recv() => match command {
-                    Some(command) => session.command(command)?,
-                    None => return Ok(()),
-                },
-                _ = async { tokio::time::sleep_until(wake.unwrap_or_else(Instant::now)).await }, if wake.is_some() => {
-                    session.overdue()?
+                    command = commands.recv() => match command {
+                        Some(command) => session.command(command)?,
+                        None => break Ok(()),
+                    },
+                    _ = async { tokio::time::sleep_until(wake.unwrap_or_else(Instant::now)).await }, if wake.is_some() => {
+                        session.overdue()?
+                    }
                 }
             }
         }
+        .await;
+        // Where to return to if this session is reopened.
+        self.rejoin = (session.view.voice.channel.take())
+            .or(session.asked.take().map(|(_, channel)| channel));
+        result
     }
 }

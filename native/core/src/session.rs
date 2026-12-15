@@ -84,6 +84,9 @@ pub struct Connected {
     pub(crate) pins: Option<crate::pins::Pins>,
     /// Where newly pinned devices and voice preferences are kept.
     pub(crate) profile: Option<std::sync::Arc<crate::migration::NativeProfile>>,
+    /// In: the voice channel to return to. Out: the one this session was in
+    /// when it ended.
+    pub(crate) rejoin: Option<String>,
 }
 
 impl Verified<'_> {
@@ -198,6 +201,7 @@ impl Pending {
                 device: None,
                 pins: None,
                 profile: None,
+                rejoin: None,
             })
         })
         .await
@@ -250,6 +254,8 @@ pub(crate) fn members(value: &serde_json::Value) -> Result<std::sync::Arc<Vec<Me
 pub enum Update {
     Ready(View),
     Synchronising,
+    /// The session was lost and attempt `n` of 15 to reopen it is due.
+    Reconnecting(u8),
     Ended(Error),
 }
 
@@ -292,12 +298,40 @@ impl Feed {
         self.1.await.map_err(|_| Error::Transport)
     }
 
-    pub(crate) fn start(
+    /// Run a session on the current runtime as the application does, with
+    /// reconnection, signing in through `login` each time.
+    pub fn open<L, F>(login: L) -> Self
+    where
+        L: FnMut() -> F + Send + 'static,
+        F: Future<Output = Result<Connected, Error>> + Send + 'static,
+    {
+        Self::start(
+            &tokio::runtime::Handle::current(),
+            Default::default(),
+            None,
+            true,
+            login,
+        )
+    }
+
+    /// `login` is called for the first connection and again for each
+    /// reconnection, so every attempt signs in afresh with a new pass.
+    /// With `retry`, a session that was open and is then lost is reopened
+    /// on the retry schedule; a failure before the first session, and any
+    /// refusal, ends the feed.
+    pub(crate) fn start<L, F>(
         runtime: &tokio::runtime::Handle,
         slot: std::sync::Arc<tokio::sync::Mutex<()>>,
         stopping: Option<tokio::sync::watch::Receiver<bool>>,
-        login: impl Future<Output = Result<Connected, Error>> + Send + 'static,
-    ) -> Self {
+        retry: bool,
+        mut login: L,
+    ) -> Self
+    where
+        L: FnMut() -> F + Send + 'static,
+        F: Future<Output = Result<Connected, Error>> + Send + 'static,
+    {
+        use crate::reconnect::{Outcome, Retries};
+        use std::time::Instant;
         let (tx, rx) = tokio::sync::watch::channel(None);
         let (commands, mut requests) = tokio::sync::mpsc::channel(16);
         let job = runtime.spawn(async move {
@@ -317,28 +351,95 @@ impl Feed {
                 _ = tx.closed()=>return,
                 guard=slot.lock_owned()=>guard,
             };
-            let login = tokio::select! {
-                biased;
-                _ = &mut stop=>return,
-                _ = tx.closed()=>return,
-                login = login=>login,
-            };
-            let error = match login {
-                Err(error) => error,
-                Ok(mut peer) => {
-                    let result = tokio::select! {
-                        biased;
-                        _ = &mut stop=>Ok(()),
-                        _ = tx.closed()=>Ok(()),
-                        result = peer.follow(&tx, &mut requests)=>result,
-                    };
-                    peer.transport.shutdown().await;
-                    result.err().unwrap_or(Error::Transport)
+            let mut opened = false;
+            let mut cycle: Option<Retries> = None;
+            let mut attempt = None;
+            // The voice channel to return to after a reconnection.
+            let mut rejoin = None;
+            let error = loop {
+                let result = tokio::select! {
+                    biased;
+                    _ = &mut stop=>return,
+                    _ = tx.closed()=>return,
+                    result = login()=>result,
+                };
+                let error = match result {
+                    Err(error) => error,
+                    Ok(mut peer) => {
+                        if let Some(token) = attempt.take() {
+                            Retries::finish(&mut cycle, &token, Instant::now(), Outcome::Connected);
+                        }
+                        opened = true;
+                        peer.rejoin = rejoin.take();
+                        let result = tokio::select! {
+                            biased;
+                            _ = &mut stop=>Ok(()),
+                            _ = tx.closed()=>Ok(()),
+                            result = peer.follow(&tx, &mut requests)=>result,
+                        };
+                        peer.transport.shutdown().await;
+                        rejoin = peer.rejoin.take();
+                        match result {
+                            Ok(()) => return,
+                            Err(error) => error,
+                        }
+                    }
+                };
+                let again = retry && opened && error.retryable();
+                match attempt.take() {
+                    Some(token) => {
+                        let outcome = if again {
+                            Outcome::Retryable
+                        } else {
+                            Outcome::Terminal
+                        };
+                        Retries::finish(&mut cycle, &token, Instant::now(), outcome);
+                    }
+                    None if again => cycle = Some(Retries::new(Instant::now(), false)),
+                    None => {}
                 }
+                // None once refused, or after the last allowed attempt.
+                let Some(waiting) = cycle.as_mut() else {
+                    break error;
+                };
+                if tx
+                    .send(Some(Update::Reconnecting(waiting.number())))
+                    .is_err()
+                {
+                    return;
+                }
+                let due = waiting.deadline().unwrap_or_else(Instant::now);
+                tokio::select! {
+                    biased;
+                    _ = &mut stop=>return,
+                    _ = tx.closed()=>return,
+                    _ = tokio::time::sleep_until(due.into())=>{}
+                }
+                attempt = waiting.begin(Instant::now(), true);
             };
             let _ = tx.send(Some(Update::Ended(error)));
         });
         Self(rx, job, commands)
+    }
+}
+
+impl Error {
+    /// Whether a lost session may be reopened without asking the person:
+    /// the network or the server went away. A refusal, a changed identity
+    /// or removal by a moderator never is.
+    fn retryable(&self) -> bool {
+        use crate::account::Error as Account;
+        matches!(
+            self,
+            Self::Transport
+                | Self::Timeout
+                | Self::Closing
+                | Self::Unavailable
+                | Self::SlowDown
+                | Self::Full
+                | Self::Account(Account::Network)
+                | Self::Discovery(Failure::Transport | Failure::Timeout)
+        )
     }
 }
 
@@ -349,7 +450,11 @@ impl Connected {
             &tokio::runtime::Handle::current(),
             Default::default(),
             None,
-            async move { Ok(self) },
+            false,
+            {
+                let mut peer = Some(self);
+                move || std::future::ready(peer.take().ok_or(Error::Transport))
+            },
         )
     }
 }
@@ -384,7 +489,8 @@ mod tests {
             &tokio::runtime::Handle::current(),
             slot.clone(),
             None,
-            async { panic!("cancelled login ran") },
+            true,
+            || async { panic!("cancelled login ran") },
         );
         tokio::task::yield_now().await;
         timeout(Duration::from_secs(1), feed.disconnect())
@@ -402,7 +508,8 @@ mod tests {
             &tokio::runtime::Handle::current(),
             slot.clone(),
             Some(rx),
-            std::future::pending(),
+            true,
+            std::future::pending,
         );
         tokio::task::yield_now().await;
         assert!(slot.try_lock().is_err());
@@ -426,5 +533,40 @@ mod tests {
         assert!(apply_event(&mut hello, json!({"event":"native.fake"})).is_err());
         assert!(apply_event(&mut hello, json!({"event":"presence","members":[member]})).unwrap());
         assert_eq!(members(&hello["members"]).unwrap()[0].id, 5);
+    }
+
+    #[tokio::test]
+    async fn only_a_lost_session_is_reopened() {
+        for (error, again) in [
+            (Error::Transport, true),
+            (Error::Closing, true),
+            (Error::Timeout, true),
+            (Error::Kicked("spam".into()), false),
+            (Error::Banned, false),
+            (Error::Replaced, false),
+            (Error::Identity, false),
+            (Error::WrongPassword, false),
+            (Error::Discovery(Failure::Changed([0; 32])), false),
+        ] {
+            assert_eq!(error.retryable(), again, "{error:?}");
+        }
+        // A first connection that fails is reported at once, never retried.
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let seen = calls.clone();
+        let mut feed = Feed::start(
+            &tokio::runtime::Handle::current(),
+            Default::default(),
+            None,
+            true,
+            move || {
+                seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                std::future::ready(Err(Error::Transport))
+            },
+        );
+        assert!(matches!(
+            feed.next().await,
+            Some(Update::Ended(Error::Transport))
+        ));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 }

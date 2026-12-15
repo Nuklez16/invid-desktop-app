@@ -503,7 +503,16 @@ impl ServerList {
         self.pending = Some(cx.spawn(async move |this, cx| {
             loop {
                 let update = feed.next().await;
-                let connected = matches!(update, Some(Update::Ready(_) | Update::Synchronising));
+                let connected = matches!(
+                    update,
+                    Some(Update::Ready(_) | Update::Synchronising | Update::Reconnecting(_))
+                );
+                let retrying = match update {
+                    Some(Update::Reconnecting(attempt)) => {
+                        format!("Connection lost · reconnecting (attempt {attempt} of 15)")
+                    }
+                    _ => String::new(),
+                };
                 let mut channels = Default::default();
                 let mut members = Default::default();
                 let mut voice = Voice::default();
@@ -528,6 +537,7 @@ impl ServerList {
                         ""
                     }
                     Some(Update::Synchronising) => "Updating channel access…",
+                    Some(Update::Reconnecting(_)) => "",
                     Some(Update::Ended(Error::Account(account::Error::Expired))) => {
                         "Sign in required · no active account"
                     }
@@ -572,7 +582,9 @@ impl ServerList {
                     }
                     view.connected = connected;
                     view.lines = lines(&channels, &members, &voice);
-                    view.status = if status.is_empty() {
+                    view.status = if !retrying.is_empty() {
+                        retrying
+                    } else if status.is_empty() {
                         voice_status(&voice)
                     } else {
                         status.into()
