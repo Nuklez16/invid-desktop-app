@@ -511,6 +511,7 @@ fn refusal(reply: &Value) -> String {
         "invalid_key" => "That key is not valid.",
         "slow_down" => "Wait a moment and try again.",
         "full" => "The limit has been reached.",
+        "unknown_op" => "This server cannot do that.",
         _ => "The server refused that.",
     }
     .into()
@@ -633,16 +634,16 @@ impl Tracker {
                 .map(|ids| (json!({"op":"member.roles","userId":user,"roleIds":ids}), plain(Kind::MemberRoles)))
                 .map_err(|_| (Kind::MemberRoles, "Those roles are not valid.")),
             Request::MemberAdmin(user, admin) => Ok((json!({"op":"member.admin","userId":user,"admin":admin}), plain(Kind::MemberAdmin))),
+            // Not gated on `features`: the native server answers member.list
+            // and member.leave but lists no features. One that cannot is
+            // refused by the server (`unknown_op`).
             Request::ListMembers => {
-                if !view.server.has("members.list") {
-                    Err((Kind::ListMembers, "This server does not list its members."))
-                } else if self.paging.is_some() {
+                if self.paging.is_some() {
                     return None;
-                } else {
-                    self.paging = Some(Vec::new());
-                    view.listing = true;
-                    Ok((json!({"op":"member.list"}), Pending::Page { after: None, page: 0 }))
                 }
+                self.paging = Some(Vec::new());
+                view.listing = true;
+                Ok((json!({"op":"member.list"}), Pending::Page { after: None, page: 0 }))
             }
             Request::ListBans => Ok((json!({"op":"bans.list"}), plain(Kind::ListBans))),
             Request::Unban(user) => Ok((json!({"op":"member.unban","userId":user}), plain(Kind::Unban))),
@@ -654,13 +655,7 @@ impl Tracker {
                     Ok((json!({"op":"key.redeem","key":key}), plain(Kind::RedeemKey)))
                 }
             }
-            Request::Leave => {
-                if view.server.has("member.leave") {
-                    Ok((json!({"op":"member.leave"}), plain(Kind::Leave)))
-                } else {
-                    Err((Kind::Leave, "This server does not let members leave."))
-                }
-            }
+            Request::Leave => Ok((json!({"op":"member.leave"}), plain(Kind::Leave))),
             Request::RemoveDevice(device) => {
                 if (1..=64).contains(&device.len())
                     && device.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -992,10 +987,6 @@ mod tests {
     fn member_list_pages_and_follows_changes() {
         let mut t = Tracker::default();
         let mut view = Community::default();
-        // A server without the feature is never asked.
-        assert!(t.prepare(&mut view, Request::ListMembers).is_none());
-        assert!(!view.result.as_ref().unwrap().1.ok);
-        view.server.features = vec!["members.list".into()];
         let (record, pending) = t.prepare(&mut view, Request::ListMembers).unwrap();
         assert_eq!(record, json!({"op":"member.list"}));
         // One listing at a time.
@@ -1212,9 +1203,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(record, json!({"op":"key.redeem","key":"k"}));
-        // Leaving needs the feature.
-        assert!(t.prepare(&mut view, Request::Leave).is_none());
-        view.server.features.push("member.leave".into());
         let (record, p) = t.prepare(&mut view, Request::Leave).unwrap();
         assert_eq!(record, json!({"op":"member.leave"}));
         t.sent(9, p);
