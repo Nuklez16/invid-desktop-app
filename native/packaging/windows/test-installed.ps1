@@ -97,10 +97,17 @@ function Save-Screen([string]$Name) {
     $picture.Dispose()
 }
 
-# Finds something in a window by the name a screen reader gives it.
-function Find-Named($Process, [string]$Name, [int]$Seconds) {
+# Finds something in a window by the name a screen reader gives it. A step in
+# the progress list can share its button's name.
+function Find-Named($Process, [string]$Name, [int]$Seconds, [switch]$Button) {
     $match = [System.Windows.Automation.PropertyCondition]::new(
         [System.Windows.Automation.AutomationElement]::NameProperty, $Name)
+    if ($Button) {
+        $match = [System.Windows.Automation.AndCondition]::new($match,
+            [System.Windows.Automation.PropertyCondition]::new(
+                [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+                [System.Windows.Automation.ControlType]::Button))
+    }
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
     do {
         Start-Sleep -Milliseconds 250
@@ -128,7 +135,7 @@ function Use-Window([string]$Program, [string]$ProcessName, [string]$Button, [st
         $shown = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue |
             Where-Object { $_.MainWindowTitle -eq 'Invid.au Setup' -and $_.Responding } | Select-Object -First 1
     } until ($shown)
-    $press = Find-Named $shown $Button 30
+    $press = Find-Named $shown $Button 30 -Button
     # The folder is checked just after the options appear.
     Start-Sleep -Seconds 2
     Save-Screen $Button
