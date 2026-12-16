@@ -1,6 +1,4 @@
-use super::{
-    AUTOSTART, Action, BRAND, MUTE, OPEN, QUIT, TITLE, UPDATES, icon_pixels, unread_description,
-};
+use super::{AUTOSTART, Action, Activity, BRAND, MUTE, OPEN, QUIT, Shown, TITLE, UPDATES};
 use gpui::BackgroundExecutor;
 use ksni::{
     Icon, ToolTip, TrayMethods,
@@ -8,7 +6,7 @@ use ksni::{
 };
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, Ordering},
     mpsc::{Receiver, SyncSender, sync_channel},
 };
 
@@ -16,7 +14,7 @@ struct StatusItem {
     actions: SyncSender<Action>,
     online: Arc<AtomicBool>,
     muted: Arc<AtomicBool>,
-    unread: Arc<AtomicU64>,
+    shown: Shown,
     updates: bool,
 }
 
@@ -30,7 +28,7 @@ impl ksni::Tray for StatusItem {
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
-        let mut data = icon_pixels(self.unread.load(Ordering::Relaxed)).to_vec();
+        let mut data = self.shown.activity().pixels().to_vec();
         for pixel in data.as_chunks_mut::<4>().0 {
             pixel.rotate_right(1); // StatusNotifierItem uses network-order ARGB.
         }
@@ -42,9 +40,9 @@ impl ksni::Tray for StatusItem {
     }
 
     fn tool_tip(&self) -> ToolTip {
+        // 1.0.0's one line, "Invid Desktop — Speaking — 2 unread messages".
         ToolTip {
-            title: TITLE.into(),
-            description: unread_description(self.unread.load(Ordering::Relaxed)),
+            title: self.shown.activity().tooltip(),
             ..Default::default()
         }
     }
@@ -127,25 +125,26 @@ pub(super) struct Tray {
     handle: ksni::Handle<StatusItem>,
     actions: Receiver<Action>,
     online: Arc<AtomicBool>,
+    shown: Shown,
     displayed_muted: bool,
-    displayed_unread: u64,
+    displayed: Activity,
 }
 
 impl Tray {
     pub async fn start(
         online: Arc<AtomicBool>,
         muted: Arc<AtomicBool>,
-        unread: Arc<AtomicU64>,
+        shown: Shown,
         updates: bool,
     ) -> Option<Self> {
         let (sender, actions) = sync_channel(16);
         let displayed_muted = muted.load(Ordering::Relaxed);
-        let displayed_unread = unread.load(Ordering::Relaxed);
+        let displayed = shown.activity();
         let item = StatusItem {
             actions: sender,
             online: online.clone(),
             muted,
-            unread,
+            shown: shown.clone(),
             updates,
         };
         // The session watcher can appear after the app's sign-in entry runs.
@@ -156,8 +155,9 @@ impl Tray {
                 handle,
                 actions,
                 online,
+                shown,
                 displayed_muted,
-                displayed_unread,
+                displayed,
             }),
             Err(_) => {
                 online.store(false, Ordering::Relaxed);
@@ -166,12 +166,16 @@ impl Tray {
         }
     }
 
-    pub fn refresh(&mut self, muted: bool, unread: u64, executor: &BackgroundExecutor) {
+    /// From the 250 ms refresh. The update runs off the UI thread; ksni
+    /// reads the item again and signals only what changed, so the picture
+    /// is sent again only when it is a new one.
+    pub fn refresh(&mut self, muted: bool, executor: &BackgroundExecutor) {
+        let next = self.shown.activity();
         if self.handle.is_closed() {
             self.online.store(false, Ordering::Relaxed);
-        } else if self.displayed_muted != muted || self.displayed_unread != unread {
+        } else if self.displayed_muted != muted || self.displayed != next {
             self.displayed_muted = muted;
-            self.displayed_unread = unread;
+            self.displayed = next;
             let handle = self.handle.clone();
             executor
                 .spawn(async move { handle.update(|_| {}).await })

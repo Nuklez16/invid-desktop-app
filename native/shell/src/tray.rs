@@ -1,14 +1,21 @@
 //! Native desktop tray commands and the notification preference shown in its menu.
 use futures_channel::oneshot;
 use gpui::{App, BackgroundExecutor, Global};
+use invid_shell::state::TrayVoice;
 use std::{
     cell::Cell,
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
 };
+
+#[cfg(any(target_os = "linux", windows))]
+#[path = "tray/activity.rs"]
+mod activity;
+#[cfg(any(target_os = "linux", windows))]
+use activity::Activity;
 
 #[cfg(any(target_os = "linux", windows))]
 #[cfg_attr(target_os = "linux", path = "tray/linux.rs")]
@@ -29,13 +36,13 @@ mod platform {
         pub async fn start(
             _: Arc<AtomicBool>,
             _: Arc<AtomicBool>,
-            _: Arc<AtomicU64>,
+            _: Shown,
             _: bool,
         ) -> Option<Self> {
             None
         }
 
-        pub fn refresh(&mut self, _: bool, _: u64, _: &BackgroundExecutor) {}
+        pub fn refresh(&mut self, _: bool, _: &BackgroundExecutor) {}
 
         pub fn next_action(&self) -> Option<Action> {
             None
@@ -43,14 +50,8 @@ mod platform {
     }
 }
 
-// The taskbar's picture, made by scripts/tray-icons.py.
 #[cfg(any(target_os = "linux", windows))]
-const ICON: &[u8; 32 * 32 * 4] = include_bytes!("../../../src-tauri/icons/tray-app.rgba");
-#[cfg(any(target_os = "linux", windows))]
-const UNREAD_ICON: &[u8; 32 * 32 * 4] =
-    include_bytes!("../../../src-tauri/icons/tray-app-unread.rgba");
-#[cfg(any(target_os = "linux", windows))]
-const TITLE: &str = "Invid";
+const TITLE: &str = "Invid Desktop";
 // 1.0.0's tray menu (TrayMenu.tsx); Windows draws it itself
 // (screens::tray_menu), Linux hands the same items to the desktop.
 #[cfg(target_os = "linux")]
@@ -94,18 +95,37 @@ pub fn set_notifications_muted(cx: &App, muted: bool) {
     }
 }
 
-struct Unread(Arc<AtomicU64>);
-impl Global for Unread {}
+/// What the tray shows, set from the UI thread and read by the tray on its
+/// next refresh (and on Linux by the desktop when it asks).
+#[derive(Clone, Default)]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+pub struct Shown {
+    unread: Arc<AtomicU64>,
+    voice: Arc<AtomicU8>,
+}
 
-pub fn set_unread(cx: &App, count: u64) {
-    if let Some(state) = cx.try_global::<Unread>() {
-        state.0.store(count, Ordering::Relaxed);
+impl Shown {
+    #[cfg(any(target_os = "linux", windows))]
+    fn activity(&self) -> Activity {
+        Activity {
+            count: self.unread.load(Ordering::Relaxed),
+            voice: TrayVoice::from_u8(self.voice.load(Ordering::Relaxed)),
+        }
     }
 }
 
-#[cfg(any(target_os = "linux", windows))]
-fn icon_pixels(count: u64) -> &'static [u8; 32 * 32 * 4] {
-    if count == 0 { ICON } else { UNREAD_ICON }
+impl Global for Shown {}
+
+pub fn set_unread(cx: &mut App, count: u64) {
+    let shown = cx.default_global::<Shown>();
+    shown.unread.store(count, Ordering::Relaxed);
+}
+
+/// The voice state for the icon. Only a store: the tray picks it up on its
+/// next refresh, so speaking never waits on the tray.
+pub fn set_voice(cx: &mut App, voice: TrayVoice) {
+    let shown = cx.default_global::<Shown>();
+    shown.voice.store(voice as u8, Ordering::Relaxed);
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -121,7 +141,7 @@ pub struct Tray {
     online: Arc<AtomicBool>,
     available: Rc<Cell<bool>>,
     muted: Arc<AtomicBool>,
-    unread: Arc<AtomicU64>,
+    shown: Shown,
     #[cfg(target_os = "linux")]
     launcher: Option<launcher::LauncherBadge>,
     starting: Option<oneshot::Receiver<Option<platform::Tray>>>,
@@ -132,26 +152,27 @@ impl Tray {
     /// `updates`: the menu offers Check for updates.
     pub fn start(cx: &mut App, initially_muted: bool, installed: bool, updates: bool) -> Self {
         let muted = Arc::new(AtomicBool::new(initially_muted));
-        let unread = Arc::new(AtomicU64::new(0));
+        // Kept if the session set it before the tray started.
+        let shown = cx.default_global::<Shown>().clone();
         let online = Arc::new(AtomicBool::new(false));
         cx.set_global(NotificationsMuted(muted.clone()));
-        cx.set_global(Unread(unread.clone()));
         #[cfg(target_os = "linux")]
-        let launcher = installed
-            .then(|| launcher::LauncherBadge::start(cx.background_executor(), unread.clone()));
+        let launcher = installed.then(|| {
+            launcher::LauncherBadge::start(cx.background_executor(), shown.unread.clone())
+        });
         #[cfg(not(target_os = "linux"))]
         let _ = installed;
         let (sender, receiver) = oneshot::channel();
         let online_for_service = online.clone();
         let muted_for_service = muted.clone();
-        let unread_for_service = unread.clone();
+        let shown_for_service = shown.clone();
         // Windows creates its native window on the UI thread. On Linux the
         // D-Bus initialization yields while the desktop shell responds.
         cx.spawn(async move |_| {
             let tray = platform::Tray::start(
                 online_for_service,
                 muted_for_service,
-                unread_for_service,
+                shown_for_service,
                 updates,
             )
             .await;
@@ -162,7 +183,7 @@ impl Tray {
             online,
             available: Rc::new(Cell::new(false)),
             muted,
-            unread,
+            shown,
             #[cfg(target_os = "linux")]
             launcher,
             starting: Some(receiver),
@@ -172,7 +193,7 @@ impl Tray {
 
     #[cfg(windows)]
     pub fn overlay_description(&self) -> String {
-        unread_description(self.unread.load(Ordering::Relaxed))
+        unread_description(self.shown.unread.load(Ordering::Relaxed))
     }
 
     pub fn availability(&self) -> Rc<Cell<bool>> {
@@ -180,10 +201,9 @@ impl Tray {
     }
 
     pub fn refresh(&mut self, executor: &BackgroundExecutor) {
-        let unread = self.unread.load(Ordering::Relaxed);
         #[cfg(target_os = "linux")]
         if let Some(launcher) = &mut self.launcher {
-            launcher.refresh(unread);
+            launcher.refresh(self.shown.unread.load(Ordering::Relaxed));
         }
         if let Some(starting) = &mut self.starting {
             match starting.try_recv() {
@@ -196,7 +216,7 @@ impl Tray {
             }
         }
         if let Some(tray) = &mut self.platform {
-            tray.refresh(self.muted.load(Ordering::Relaxed), unread, executor);
+            tray.refresh(self.muted.load(Ordering::Relaxed), executor);
         }
         self.available
             .set(self.platform.is_some() && self.online.load(Ordering::Relaxed));

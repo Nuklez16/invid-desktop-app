@@ -1,8 +1,8 @@
-use super::{Action, TITLE, icon_pixels, unread_description};
+use super::{Action, Activity, Shown};
 use gpui::BackgroundExecutor;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, Ordering},
 };
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -11,39 +11,45 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 /// wear the app's colours.
 pub(super) struct Tray {
     icon: TrayIcon,
-    displayed_unread: u64,
+    shown: Shown,
+    displayed: Activity,
 }
 
 impl Tray {
     pub async fn start(
         online: Arc<AtomicBool>,
         _muted: Arc<AtomicBool>,
-        unread: Arc<AtomicU64>,
+        shown: Shown,
         _updates: bool,
     ) -> Option<Self> {
-        let displayed_unread = unread.load(Ordering::Relaxed);
+        let displayed = shown.activity();
         let icon = TrayIconBuilder::new()
-            .with_tooltip(tooltip(displayed_unread))
-            .with_icon(Icon::from_rgba(icon_pixels(displayed_unread).to_vec(), 32, 32).ok()?)
+            .with_tooltip(displayed.tooltip())
+            .with_icon(Icon::from_rgba(displayed.pixels().to_vec(), 32, 32).ok()?)
             .build()
             .ok()?;
         online.store(true, Ordering::Relaxed);
         Some(Self {
             icon,
-            displayed_unread,
+            shown,
+            displayed,
         })
     }
 
-    pub fn refresh(&mut self, _muted: bool, unread: u64, _: &BackgroundExecutor) {
-        if self.displayed_unread != unread {
-            if (self.displayed_unread == 0) != (unread == 0)
-                && let Ok(icon) = Icon::from_rgba(icon_pixels(unread).to_vec(), 32, 32)
-            {
-                let _ = self.icon.set_icon(Some(icon));
-            }
-            let _ = self.icon.set_tooltip(Some(tooltip(unread)));
-            self.displayed_unread = unread;
+    /// On the UI thread, from the 250 ms refresh: nothing while nothing
+    /// changed, and the icon is made again only for a new picture.
+    pub fn refresh(&mut self, _muted: bool, _: &BackgroundExecutor) {
+        let next = self.shown.activity();
+        if next == self.displayed {
+            return;
         }
+        if self.displayed.new_picture(next)
+            && let Ok(icon) = Icon::from_rgba(next.pixels().to_vec(), 32, 32)
+        {
+            let _ = self.icon.set_icon(Some(icon));
+        }
+        let _ = self.icon.set_tooltip(Some(next.tooltip()));
+        self.displayed = next;
     }
 
     pub fn next_action(&self) -> Option<Action> {
@@ -66,13 +72,5 @@ impl Tray {
                 } if id == self.icon.id() => Some(Action::Menu(position.x, position.y)),
                 _ => None,
             })
-    }
-}
-
-fn tooltip(count: u64) -> String {
-    if count == 0 {
-        TITLE.into()
-    } else {
-        format!("{TITLE} — {}", unread_description(count))
     }
 }

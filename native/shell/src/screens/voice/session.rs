@@ -1300,6 +1300,43 @@ pub fn signal(session: &VoiceSession) -> crate::state::VoiceSignal {
     }
 }
 
+/// The tray icon's voice state, chosen as 1.0.0's App.tsx did: only in a
+/// channel with voice working; deafened first, then muted (by oneself, an
+/// admin, the push-to-mute key, or a channel that doesn't let this person
+/// speak), then speaking or not. Anything else, reconnecting included, is
+/// `Off`.
+pub fn tray_voice(session: &VoiceSession) -> crate::state::TrayVoice {
+    use crate::state::TrayVoice;
+    let Some(view) = super::mute::live_view(session) else {
+        return TrayVoice::Off;
+    };
+    let v = &view.voice;
+    let Some(channel) = v.channel.as_deref().filter(|_| v.secured) else {
+        return TrayVoice::Off;
+    };
+    // 1.0.0's `maySpeak`.
+    let me = view.board.standing.me;
+    let listed = view
+        .members
+        .iter()
+        .find(|m| m.id == me)
+        .filter(|m| m.channel_id.as_deref() == Some(channel));
+    let may_speak = !v.server_muted
+        && listed.is_some_and(|m| !m.server_muted)
+        && view.channels.iter().any(
+            |row| matches!(row, Row::Voice { id, can_speak, .. } if id == channel && *can_speak),
+        );
+    if v.deafened {
+        TrayVoice::Deafened
+    } else if v.muted || session.hotkeys.push_muted() || !may_speak {
+        TrayVoice::Muted
+    } else if v.talking {
+        TrayVoice::Speaking
+    } else {
+        TrayVoice::Silent
+    }
+}
+
 /// Saved servers as the preview and tests describe them.
 pub fn saved(name: &str, address: &str) -> Saved {
     Saved {
@@ -1445,6 +1482,67 @@ mod tests {
             assert!(s.live.is_none());
             s.remove(0, cx);
             assert!(s.saved.is_empty() && s.viewed().is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn the_tray_follows_voice_as_1_0_0_chose(cx: &mut gpui::TestAppContext) {
+        use crate::state::TrayVoice;
+        use invid_core::voice_settings::HotkeyAction;
+        let session = cx.update(|cx| super::super::fixtures::session("voice-server", cx));
+        session.update(cx, |s, _| {
+            fn voice(s: &mut VoiceSession) -> &mut invid_core::voice::Voice {
+                &mut s.live.as_mut().unwrap().view.as_mut().unwrap().voice
+            }
+            assert_eq!(tray_voice(s), TrayVoice::Silent);
+            voice(s).talking = true;
+            assert_eq!(tray_voice(s), TrayVoice::Speaking);
+            // Muted outranks speaking, deafened outranks both.
+            voice(s).muted = true;
+            assert_eq!(tray_voice(s), TrayVoice::Muted);
+            voice(s).deafened = true;
+            assert_eq!(tray_voice(s), TrayVoice::Deafened);
+            (voice(s).muted, voice(s).deafened) = (false, false);
+            // An admin's mute, and the push-to-mute key held.
+            voice(s).server_muted = true;
+            assert_eq!(tray_voice(s), TrayVoice::Muted);
+            voice(s).server_muted = false;
+            s.hotkeys.mark(HotkeyAction::PushToMute, true);
+            assert_eq!(tray_voice(s), TrayVoice::Muted);
+            s.hotkeys.mark(HotkeyAction::PushToMute, false);
+            assert_eq!(tray_voice(s), TrayVoice::Speaking);
+            // Another saved server on screen changes nothing.
+            s.viewed = Some(1);
+            assert_eq!(tray_voice(s), TrayVoice::Speaking);
+            // Not secured yet, out of the channel, reconnecting, or ended:
+            // the app's own picture.
+            voice(s).secured = false;
+            assert_eq!(tray_voice(s), TrayVoice::Off);
+            voice(s).secured = true;
+            voice(s).channel = None;
+            assert_eq!(tray_voice(s), TrayVoice::Off);
+            voice(s).channel = Some("lobby".into());
+            s.live.as_mut().unwrap().phase = Some(Phase::Reconnecting(Reconnect::default()));
+            assert_eq!(tray_voice(s), TrayVoice::Off);
+            s.live.as_mut().unwrap().phase = None;
+            assert_eq!(tray_voice(s), TrayVoice::Speaking);
+            s.live = None;
+            assert_eq!(tray_voice(s), TrayVoice::Off);
+        });
+    }
+
+    #[gpui::test]
+    fn a_channel_that_wont_let_this_person_speak_shows_muted(cx: &mut gpui::TestAppContext) {
+        use crate::state::TrayVoice;
+        let session = cx.update(|cx| super::super::fixtures::session("voice-server", cx));
+        session.update(cx, |s, _| {
+            let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+            let mut lobby = super::super::fixtures::voice_row("lobby", "Lobby", true);
+            if let Row::Voice { can_speak, .. } = &mut lobby {
+                *can_speak = false;
+            }
+            view.channels = Arc::new(vec![lobby]);
+            assert_eq!(tray_voice(s), TrayVoice::Muted);
         });
     }
 }
