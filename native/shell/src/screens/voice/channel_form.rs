@@ -409,6 +409,10 @@ pub fn render(
     let server = &view.community.server;
     let groups = categories(rows);
     let editing = form.target != Target::New;
+    let custom_picture = match &form.target {
+        Target::Category(id) => view.community.category_images.contains_key(id),
+        _ => false,
+    };
     let is_category = form.kind == NewKind::Category;
     let voiced = form.kind == NewKind::Voice;
     let name_value = form.name.read(cx).value().to_owned();
@@ -607,7 +611,14 @@ pub fn render(
                 .child(hint(format!(
                     "Everyone on {} sees this category. Add channels to it with its + button.",
                     screen.session.read(cx).live_name()
-                ))),
+                )))
+                // Set only in the server's panel; the icon chosen here shows
+                // wherever the picture can't.
+                .when(custom_picture, |d| {
+                    d.child(hint(
+                        "This category uses a custom icon set in the server's panel.",
+                    ))
+                }),
         );
     } else {
         if !groups.is_empty() {

@@ -744,7 +744,7 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                     if state == "polish-channel-info" {
                         view.voice.speaking = Vec::new();
                     }
-                    if state == "polish-category-image" {
+                    if matches!(state, "polish-category-image" | "polish-category-edit") {
                         view.community
                             .category_images
                             .insert("iconic".into(), ICONIC_PICTURE.into());
@@ -810,13 +810,23 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         || state.starts_with("polish-") && !state.starts_with("polish-badge")
     {
         // ana's picture: one dark red pixel.
-        if let Some(red) = solid(1, 1, [0x14, 0x0c, 0x8b, 0xff]) {
+        if let Some(red) = solid(32, 32, [0x14, 0x0c, 0x8b, 0xff]) {
             let chat = screen.read(cx).chat().clone();
             chat.update(cx, |c, cx| {
                 c.fixture_picture(20, 0, red);
                 cx.notify();
             });
         }
+    }
+    if matches!(state, "polish-category-image" | "polish-category-edit") {
+        // Iconic's own picture: a dark red square.
+        let pictures = screen.read(cx).session.read(cx).pictures.clone();
+        pictures.update(cx, |p, _| {
+            p.insert(
+                format!("category:{ICONIC_PICTURE}"),
+                solid(32, 32, [0x14, 0x0c, 0x8b, 0xff]),
+            )
+        });
     }
     screen.update(cx, |s, cx| match state {
         "voice-member-menu" => s.member_menu(BEN, false, point(px(161.), px(325.)), window, cx),
