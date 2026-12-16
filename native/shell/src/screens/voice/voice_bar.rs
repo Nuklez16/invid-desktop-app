@@ -56,6 +56,12 @@ impl VoiceBar {
     }
 
     /// Opens the share popover (the toggle-share hotkey).
+    /// Opens the options menu (Share your screen, Disconnect).
+    pub fn open_menu(&mut self, cx: &mut Context<Self>) {
+        self.menu = true;
+        cx.notify();
+    }
+
     pub fn open_share(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = false;
         let session = self.session.clone();

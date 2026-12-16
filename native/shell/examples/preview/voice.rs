@@ -9,11 +9,13 @@ use invid_shell::{
     ui::{Avatar, Icon, Presence},
 };
 
-/// The account row ("ben, Online") at the foot of the sidebar.
-struct Account;
+/// The account row ("ben, Online") at the foot of the sidebar, named for
+/// whoever the state is signed in as.
+struct Account(&'static str);
 
 impl Render for Account {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let name = self.0;
         div()
             .flex()
             .flex_none()
@@ -25,7 +27,7 @@ impl Render for Account {
             .border_color(theme::BORDER)
             .bg(theme::CANVAS)
             .child(
-                Avatar::new("ben")
+                Avatar::new(name)
                     .size(theme::sp(32.))
                     .round(true)
                     .presence(Some(Presence::Online)),
@@ -39,7 +41,7 @@ impl Render for Account {
                         div()
                             .text_size(theme::sp(14.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("ben"),
+                            .child(name),
                     )
                     .child(
                         div()
@@ -62,23 +64,43 @@ pub fn build(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<(AnyView, invid_shell::state::VoiceSignal)> {
-    if !fixtures::STATES.contains(&name) {
+    if !fixtures::states().contains(&name) {
         return None;
     }
     let session = fixtures::session(name, cx);
     let signal = invid_shell::screens::voice::session::signal(session.read(cx));
+    let me = session
+        .read(cx)
+        .connected_view()
+        .map(|v| v.board.standing.me);
     let screen = cx.new(|cx| VoiceScreen::new(session, window, cx));
-    let account = cx.new(|_| Account);
+    let account = cx.new(|_| {
+        Account(if me == Some(fixtures::ANA) || name.starts_with("vstate") {
+            "ana"
+        } else {
+            "ben"
+        })
+    });
     screen.update(cx, |s, cx| {
         s.set_account(account.into(), cx);
         if name == "voice-switcher" {
             s.switcher = true;
+        }
+        if name == "voice-server" {
+            // Ben had just sent "in 5": the box keeps the focus.
+            let chat = s.chat().clone();
+            chat.update(cx, |c, cx| c.focus_composer(window, cx));
         }
         if name == "voice-members" {
             s.chat().update(cx, |c, cx| {
                 c.open_panel(invid_shell::screens::voice::screen::Panel::Users, cx)
             });
         }
+    });
+    let arranged = screen.clone();
+    let state = name.to_owned();
+    window.on_next_frame(move |window, cx| {
+        invid_shell::screens::voice::scenes::arrange(&state, &arranged, window, cx)
     });
     Some((screen.into(), signal))
 }

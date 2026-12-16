@@ -136,14 +136,14 @@ const STATES: &[(&str, &str, Build)] = &[
 fn main() {
     let mut args = std::env::args().skip(1);
     let name = args.next().unwrap_or_default();
-    let voice_state = invid_shell::screens::voice::fixtures::STATES.contains(&name.as_str());
+    let voice_state = invid_shell::screens::voice::fixtures::states().contains(&name.as_str());
     let found = STATES.iter().find(|(n, ..)| *n == name).map(|s| s.2);
     let Some(build) = found.or(voice_state.then_some(voice_frame as Build)) else {
         eprintln!("usage: preview <state> [WIDTHxHEIGHT]\n\nstates:");
         for (name, about, _) in STATES {
             eprintln!("  {name:18} {about}");
         }
-        for name in invid_shell::screens::voice::fixtures::STATES {
+        for name in invid_shell::screens::voice::fixtures::states() {
             eprintln!("  {name:10} Voice mode");
         }
         std::process::exit(2);

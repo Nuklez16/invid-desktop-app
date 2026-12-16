@@ -285,6 +285,9 @@ fn live(view: Option<View>, phase: Option<Phase>) -> Live {
 
 /// The session for a named voice state.
 pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
+    if let Some(scene) = super::scenes::session(state, cx) {
+        return scene;
+    }
     let (saved, live_now, ended) = match state {
         "voice-empty" => (Vec::new(), None, None),
         "voice-connect" => (Vec::new(), None, None),
@@ -301,9 +304,9 @@ pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
             (servers(), Some(live(Some(view), None)), None)
         }
         "vstate-reconnecting" => (
-            servers(),
+            outage(),
             Some(live(
-                Some(server_view()),
+                Some(outage_view()),
                 Some(Phase::Reconnecting(Reconnect {
                     attempt: 1,
                     trying: false,
@@ -315,9 +318,9 @@ pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
             None,
         ),
         "vstate-trying" => (
-            servers(),
+            outage(),
             Some(live(
-                Some(server_view()),
+                Some(outage_view()),
                 Some(Phase::Reconnecting(Reconnect {
                     attempt: 3,
                     trying: true,
@@ -329,9 +332,9 @@ pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
             None,
         ),
         "vstate-restarting" => (
-            servers(),
+            outage(),
             Some(live(
-                Some(server_view()),
+                Some(outage_view()),
                 Some(Phase::Reconnecting(Reconnect {
                     attempt: 1,
                     trying: false,
@@ -343,22 +346,22 @@ pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
             None,
         ),
         "vstate-gave-up" => (
-            servers(),
+            outage(),
             None,
             Some(ended(Ended::GaveUp("The connection timed out.".into()))),
         ),
         "vstate-kicked" => (
-            servers(),
+            outage(),
             None,
             Some(ended(Ended::Kicked("Being rude in Lobby.".into()))),
         ),
-        "vstate-banned" => (servers(), None, Some(ended(Ended::Banned(String::new())))),
+        "vstate-banned" => (outage(), None, Some(ended(Ended::Banned(String::new())))),
         "vstate-password" => (
-            servers(),
+            outage(),
             None,
-            Some(ended(Ended::Password { wrong: true })),
+            Some(ended(Ended::Password { wrong: false })),
         ),
-        "vstate-certificate" => (servers(), None, Some(ended(Ended::Certificate([0xab; 32])))),
+        "vstate-certificate" => (outage(), None, Some(ended(Ended::Certificate([0xab; 32])))),
         _ => (servers(), Some(live(None, Some(Phase::Connecting))), None),
     };
     let entity = cx.new(|cx| VoiceSession::fixture(saved, live_now, ended, cx));
@@ -373,13 +376,37 @@ pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
     entity
 }
 
+/// The vstate references are of Outage Server, as ana.
 fn ended(why: Ended) -> EndedAt {
     EndedAt {
         index: 0,
-        name: "Friday Night Squad".into(),
-        address: "voice.fns.gg".into(),
+        name: "Outage Server".into(),
+        address: "127.0.0.1:37589".into(),
         why,
     }
+}
+
+fn outage() -> Vec<Saved> {
+    vec![saved("Outage Server", "127.0.0.1:37589")]
+}
+
+/// Outage Server's view as ana, for the reconnecting states.
+fn outage_view() -> View {
+    let mut view = server_view();
+    view.community.server.name = "Outage Server".into();
+    view.members = Arc::new(vec![member(ANA, "ana", Some("lobby"))]);
+    view.board.standing.me = ANA;
+    view.text.messages = Arc::new(Vec::new());
+    view
+}
+
+/// Every voice state the preview can show.
+pub fn states() -> Vec<&'static str> {
+    STATES
+        .iter()
+        .chain(super::scenes::SCENES)
+        .copied()
+        .collect()
 }
 
 /// The voice states the preview can show.
