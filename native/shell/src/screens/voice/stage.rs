@@ -16,7 +16,7 @@ use gpui::{
 };
 #[cfg(windows)]
 use invid_core::share::Area;
-use invid_core::{share::Local, voice::Command};
+use invid_core::voice::Command;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, OnceLock},
@@ -54,6 +54,18 @@ impl invid_core::share::Presenter for Pictures {
             tiles.remove(&id);
         }
     }
+}
+
+/// The newest picture shown of each person's share, for the share
+/// popover's preview of your own.
+fn latest_frames() -> &'static Mutex<HashMap<u64, Arc<RenderImage>>> {
+    static ONE: OnceLock<Mutex<HashMap<u64, Arc<RenderImage>>>> = OnceLock::new();
+    ONE.get_or_init(Default::default)
+}
+
+/// The newest picture of `user`'s share, if one was shown.
+pub fn latest(user: u64) -> Option<Arc<RenderImage>> {
+    latest_frames().lock().ok()?.get(&user).cloned()
 }
 
 /// The process's one presenter, installed the first time.
@@ -132,9 +144,7 @@ impl Stage {
                     .collect();
                 let alive = this.update(cx, |stage, cx| {
                     for (user, frame) in frames {
-                        if let Some(old) = stage.shown.insert(user, frame) {
-                            stage.retired.push(old);
-                        }
+                        stage.put(user, frame);
                     }
                     cx.notify();
                 });
@@ -143,6 +153,16 @@ impl Stage {
                 }
             }
         }));
+    }
+
+    /// Shows `frame` as `user`'s newest picture (previews put theirs here).
+    pub fn put(&mut self, user: u64, frame: Arc<RenderImage>) {
+        if let Ok(mut latest) = latest_frames().lock() {
+            latest.insert(user, frame.clone());
+        }
+        if let Some(old) = self.shown.insert(user, frame) {
+            self.retired.push(old);
+        }
     }
 
     fn watch(&self, user: u64, on: bool, first: bool, cx: &mut Context<Self>) {
@@ -178,9 +198,14 @@ impl Render for Stage {
                 .copied()
                 .filter(|u| Some(*u) != share.watching),
         );
+        // Your own share is never offered here: 1.0.0's stage listed only
+        // the shares arriving from others.
+        let me = view.board.standing.me;
+        watched.retain(|u| *u != me);
         let sharers: Vec<(u64, String)> = share
             .sharers
             .iter()
+            .filter(|u| **u != me)
             .map(|u| {
                 (
                     *u,
@@ -191,8 +216,7 @@ impl Render for Stage {
                 )
             })
             .collect();
-        let own = matches!(share.local, Local::Sharing { .. });
-        if !in_channel || (sharers.is_empty() && watched.is_empty() && !own) {
+        if !in_channel || (sharers.is_empty() && watched.is_empty()) {
             self.poll = None;
             for (_, image) in self.shown.drain() {
                 self.retired.push(image);

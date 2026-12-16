@@ -62,6 +62,11 @@ impl VoiceBar {
         cx.notify();
     }
 
+    /// The share popover, while open.
+    pub fn share_panel(&self) -> Option<Entity<SharePanel>> {
+        self.share.clone()
+    }
+
     pub fn open_share(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = false;
         let session = self.session.clone();
@@ -179,7 +184,7 @@ impl VoiceBar {
             .flex()
             .flex_1()
             .items_center()
-            .gap(theme::sp(8.))
+            .gap(theme::sp(10.))
             .min_w_0()
             .h(theme::sp(40.))
             .px(theme::sp(6.))
@@ -211,7 +216,8 @@ impl VoiceBar {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(theme::TEXT_CONTROL)
+                    .text_size(theme::TEXT_BODY)
+                    .line_height(theme::sp(21.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::TEXT)
                     .child(where_),
@@ -220,16 +226,21 @@ impl VoiceBar {
                 d.child(
                     div()
                         .id("voicebar-live")
+                        .flex()
                         .flex_none()
-                        .px(theme::sp(6.))
-                        .rounded(theme::sp(3.))
+                        .items_center()
+                        .h(theme::sp(18.))
+                        .px(theme::sp(5.))
+                        .rounded(theme::RADIUS_CONTROL)
                         .bg(theme::ACCENT)
-                        .text_size(theme::sp(10.))
-                        .line_height(theme::sp(16.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(gpui::white())
                         .tooltip(crate::ui::tooltip("You're sharing your screen"))
-                        .child("LIVE"),
+                        .child(
+                            crate::ui::Spaced::new("LIVE")
+                                .size(theme::sp(10.))
+                                .weight(FontWeight::BOLD)
+                                .tracking(0.1)
+                                .color(theme::WHITE),
+                        ),
                 )
             });
         let mic = IconButton::new("voicebar-mic", "mic", mic_label)
@@ -300,9 +311,14 @@ impl VoiceBar {
                 cx.notify();
             }));
         let menu = open.then(|| {
+            // `.voicebar__menu`: the menu's 6px padding and 2px gaps, with
+            // 14px rows, 12px from their icon in the third text colour.
             popover_surface()
                 .w(theme::sp(220.))
-                .p(theme::sp(4.))
+                .p(theme::sp(6.))
+                .flex()
+                .flex_col()
+                .gap(theme::sp(2.))
                 .id("vrole-3-284")
                 .role(gpui::Role::Menu)
                 .aria_label("Voice options")
@@ -317,6 +333,14 @@ impl VoiceBar {
                             },
                         )
                         .icon("cast")
+                        .text_size(theme::TEXT_BODY)
+                        .gap(theme::sp(12.))
+                        .text_colour(theme::TEXT)
+                        .icon_colour(if sharing {
+                            theme::ACCENT_TEXT
+                        } else {
+                            theme::TEXT_3
+                        })
                         .active(sharing)
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
@@ -331,6 +355,8 @@ impl VoiceBar {
                 .child(
                     MenuRow::new("voicebar-disconnect", "Disconnect")
                         .icon("link_off")
+                        .text_size(theme::TEXT_BODY)
+                        .gap(theme::sp(12.))
                         .danger(true)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.menu = false;
@@ -354,8 +380,10 @@ impl VoiceBar {
             })
             .into_dismiss(),
         )
+        // 1.0.0 placed the menu 6px above the bar itself; the button sits
+        // 7.5px below the bar's border.
         .placement(Placement::AboveEnd)
-        .gap(theme::sp(6.));
+        .gap(theme::sp(13.5));
         if let Some(menu) = menu {
             more = more.content(menu);
         }
@@ -372,7 +400,7 @@ impl VoiceBar {
                 .into_dismiss(),
             )
             .placement(Placement::AboveEnd)
-            .gap(theme::sp(6.))
+            .gap(theme::sp(13.5))
             .content(panel)
             .into_any_element(),
             None => more.into_any_element(),
@@ -385,10 +413,10 @@ impl VoiceBar {
             .items_center()
             .gap(theme::sp(2.))
             .h(theme::sp(52.))
-            .px(theme::sp(6.))
+            .px(theme::sp(8.))
             .border_t_1()
             .border_color(theme::BORDER)
-            .bg(theme::SUNKEN)
+            .bg(theme::SURFACE)
             .role(gpui::Role::Group)
             .aria_label("Voice")
             .child(where_button)

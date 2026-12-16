@@ -9,8 +9,8 @@ use crate::{
     ui::{Button, Icon, IconButton, Segmented, Select, Switch, overline},
 };
 use gpui::{
-    App, Context, Entity, FontWeight, IntoElement, Render, RenderImage, SharedString, Subscription,
-    Task, Window, div, img, prelude::*,
+    AnyElement, App, Context, Entity, FontWeight, IntoElement, Render, RenderImage, SharedString,
+    Subscription, Task, Window, div, img, prelude::*,
 };
 use invid_core::{
     session::View,
@@ -44,11 +44,11 @@ pub fn can_share(view: &View) -> bool {
             .is_some_and(|r| r.contains("permission") || r.contains("turned off"))
 }
 
-/// `shareSummary`: "1080p · 30 fps · with sound".
+/// `shareSummary`: "1080p · 30 fps · audio on".
 pub fn summary(height: u32, fps: u32, audio: bool) -> String {
     format!(
-        "{height}p · {fps} fps{}",
-        if audio { " · with sound" } else { "" }
+        "{height}p · {fps} fps · {}",
+        if audio { "audio on" } else { "no audio" }
     )
 }
 
@@ -146,6 +146,13 @@ impl SharePanel {
         }
     }
 
+    /// Sets the resolution, frame rate and sound as saved choices would.
+    pub fn choose(&mut self, height: u32, fps: u32, audio: bool) {
+        self.height = height;
+        self.fps = fps;
+        self.audio = audio;
+    }
+
     fn save_prefs(&self, cx: &App) {
         if let Some(profile) = self.session.read(cx).profile() {
             let mut s = profile.voice_settings();
@@ -209,6 +216,7 @@ impl Render for SharePanel {
             .map(|v| (*v.voice.share).clone())
             .unwrap_or_default();
         let sharing = matches!(share.local, Local::Sharing { .. });
+        let me = session.connected_view().map_or(0, |v| v.board.standing.me);
         let heading = if self.pane == Pane::Live {
             "You're sharing"
         } else if sharing {
@@ -216,17 +224,22 @@ impl Render for SharePanel {
         } else {
             "Share your screen"
         };
+        // `.vshare`: as wide as the bar less its 8px sides, a 44px head,
+        // a 12px body and a foot with a rule above it.
         let head = div()
             .flex()
+            .flex_none()
             .items_center()
             .justify_between()
-            .px(theme::sp(12.))
-            .pt(theme::sp(8.))
-            .pb(theme::sp(4.))
+            .h(theme::sp(44.))
+            .pl(theme::sp(14.))
+            .pr(theme::sp(6.))
+            .border_b_1()
+            .border_color(theme::BORDER)
             .child(
                 div()
                     .text_size(theme::TEXT_BODY)
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::BOLD)
                     .child(heading),
             )
             .child(
@@ -238,19 +251,19 @@ impl Render for SharePanel {
             .flex()
             .flex_col()
             .gap(theme::sp(12.))
-            .px(theme::sp(12.))
-            .py(theme::sp(8.));
+            .p(theme::sp(12.));
         let foot = div()
             .flex()
             .justify_end()
             .gap(theme::sp(8.))
+            .py(theme::sp(10.))
             .px(theme::sp(12.))
-            .pt(theme::sp(4.))
-            .pb(theme::sp(12.));
+            .border_t_1()
+            .border_color(theme::BORDER);
         let panel = div()
             .flex()
             .flex_col()
-            .w(theme::sp(360.))
+            .w(theme::sp(WIDTH))
             .id("vrole-1-244")
             .role(gpui::Role::Dialog)
             .aria_label(heading)
@@ -263,13 +276,15 @@ impl Render for SharePanel {
                 .child(
                     panel
                         .child(
-                            body.child(
+                            body.child(preview(super::stage::latest(me))).child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(theme::sp(2.))
+                                    .min_w_0()
                                     .child(
                                         div()
+                                            .text_size(theme::TEXT_CONTROL)
+                                            .line_height(theme::sp(19.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .truncate()
                                             .child(name.clone()),
@@ -277,7 +292,9 @@ impl Render for SharePanel {
                                     .child(
                                         div()
                                             .text_size(theme::TEXT_META)
+                                            .line_height(theme::sp(18.))
                                             .text_color(theme::TEXT_3)
+                                            .truncate()
                                             .child(summary),
                                     ),
                             ),
@@ -297,6 +314,7 @@ impl Render for SharePanel {
                                     .small()
                                     .danger(true)
                                     .icon("cancel")
+                                    .icon_size(theme::sp(16.))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.session.read(cx).send(Command::StopShare);
                                         (this.close)(window, cx);
@@ -307,6 +325,9 @@ impl Render for SharePanel {
                 .into_any_element();
         }
         let sources = share.sources.clone();
+        // Without the native capture (previews have no core) the system's
+        // picker asks, as in 1.0.0's browser build.
+        let native = self.session.read(cx).profile().is_some();
         let portal = sources.as_ref().is_some_and(|s| s.portal);
         let picking = sources
             .as_ref()
@@ -434,7 +455,7 @@ impl Render for SharePanel {
                 }
             }
         } else {
-            body = body.child(note(if portal || cfg!(target_os = "linux") {
+            body = body.child(note(if portal || (native && cfg!(target_os = "linux")) {
                 "Your desktop will ask what to share."
             } else {
                 "Your system will ask what to share."
@@ -442,44 +463,46 @@ impl Render for SharePanel {
         }
         let height_index = HEIGHTS.iter().position(|h| *h == self.height).unwrap_or(1);
         let fps_index = RATES.iter().position(|f| *f == self.fps).unwrap_or(1);
+        // `.vshare__quality`: two options side by side, each an overline over
+        // a full-width segmented control.
+        let option = |label: &'static str, control: AnyElement| {
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap(theme::sp(4.))
+                .child(overline(label))
+                .child(control)
+        };
         body = body.child(
             div()
                 .flex()
-                .gap(theme::sp(16.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(theme::sp(6.))
-                        .child(overline("Resolution"))
-                        .child(
-                            Segmented::new(
-                                "vshare-height",
-                                HEIGHTS.map(|h| format!("{h}p")),
-                                height_index,
-                            )
-                            .compact()
-                            .on_change(style::owned(cx.listener(|this, i: &usize, _, cx| {
-                                this.height = HEIGHTS[*i];
-                                cx.notify();
-                            }))),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(theme::sp(6.))
-                        .child(overline("Frame rate"))
-                        .child(
-                            Segmented::new("vshare-fps", RATES.map(|f| f.to_string()), fps_index)
-                                .compact()
-                                .on_change(style::owned(cx.listener(|this, i: &usize, _, cx| {
-                                    this.fps = RATES[*i];
-                                    cx.notify();
-                                }))),
-                        ),
-                ),
+                .gap(theme::sp(8.))
+                .child(option(
+                    "Resolution",
+                    Segmented::new(
+                        "vshare-height",
+                        HEIGHTS.map(|h| format!("{h}p")),
+                        height_index,
+                    )
+                    .compact()
+                    .on_change(style::owned(cx.listener(|this, i: &usize, _, cx| {
+                        this.height = HEIGHTS[*i];
+                        cx.notify();
+                    })))
+                    .into_any_element(),
+                ))
+                .child(option(
+                    "Frame rate",
+                    Segmented::new("vshare-fps", RATES.map(|f| f.to_string()), fps_index)
+                        .compact()
+                        .on_change(style::owned(cx.listener(|this, i: &usize, _, cx| {
+                            this.fps = RATES[*i];
+                            cx.notify();
+                        })))
+                        .into_any_element(),
+                )),
         );
         if portal {
             let apps = sources.as_ref().map(|s| s.apps.clone()).unwrap_or_default();
@@ -560,6 +583,7 @@ impl Render for SharePanel {
                 .small()
                 .primary()
                 .icon("cast")
+                .icon_size(theme::sp(16.))
                 .disabled(!can_go)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     let sources = this
@@ -576,11 +600,49 @@ impl Render for SharePanel {
     }
 }
 
+/// The share popover's width: the 300px sidebar's bar less 8px each side.
+pub const WIDTH: f32 = 283.;
+
+/// `.vshare__preview`: what is being sent, 16:9, with the LIVE badge.
+fn preview(frame: Option<Arc<RenderImage>>) -> impl IntoElement {
+    div()
+        .relative()
+        .w_full()
+        .h(theme::sp((WIDTH - 2. - 24.) * 9. / 16.))
+        .overflow_hidden()
+        .border_1()
+        .border_color(theme::CONTROL_BORDER)
+        .rounded(theme::RADIUS_CONTROL)
+        .bg(theme::MUTED_FILL)
+        .when_some(frame, |d, f| {
+            d.child(img(f).size_full().object_fit(gpui::ObjectFit::Contain))
+        })
+        .child(
+            div()
+                .absolute()
+                .top(theme::sp(6.))
+                .left(theme::sp(6.))
+                .flex()
+                .items_center()
+                .h(theme::sp(20.))
+                .px(theme::sp(6.))
+                .rounded(theme::RADIUS_CONTROL)
+                .bg(theme::ACCENT)
+                .child(
+                    crate::ui::Spaced::new("LIVE")
+                        .size(theme::TEXT_OVERLINE)
+                        .weight(FontWeight::BOLD)
+                        .tracking(0.1)
+                        .color(theme::WHITE),
+                ),
+        )
+}
+
 fn note(text: impl Into<SharedString>) -> impl IntoElement {
     div()
         .flex()
         .items_center()
-        .gap(theme::sp(6.))
+        .gap(theme::sp(8.))
         .text_size(theme::TEXT_CONTROL)
         .text_color(theme::TEXT_3)
         .child(Icon::new("info").size(theme::sp(16.)).color(theme::TEXT_3))
@@ -593,7 +655,7 @@ mod tests {
 
     #[test]
     fn summary_reads_like_1_0_0() {
-        assert_eq!(summary(1080, 30, true), "1080p · 30 fps · with sound");
-        assert_eq!(summary(720, 60, false), "720p · 60 fps");
+        assert_eq!(summary(1080, 30, true), "1080p · 30 fps · audio on");
+        assert_eq!(summary(720, 60, false), "720p · 60 fps · no audio");
     }
 }

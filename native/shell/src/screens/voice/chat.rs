@@ -842,11 +842,31 @@ impl Chat {
         .expanded(self.menu)
         .when(new_in_log > 0, |b| {
             b.child(
+                // `.vbadge`: 16px, centred on the button's corner, parted
+                // from the button by a 2px ring in the pane's colour.
                 div()
                     .absolute()
-                    .top(theme::sp(-6.))
-                    .right(theme::sp(-6.))
-                    .child(style::count(new_count.clone(), true)),
+                    .top(theme::sp(-8.))
+                    .right(theme::sp(-8.))
+                    .p(theme::sp(2.))
+                    .rounded(theme::RADIUS_PILL)
+                    .bg(theme::CANVAS)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .min_w(theme::sp(16.))
+                            .h(theme::sp(16.))
+                            .px(theme::sp(4.))
+                            .rounded(theme::RADIUS_PILL)
+                            .bg(theme::ACCENT)
+                            .text_color(theme::WHITE)
+                            .text_size(theme::sp(10.))
+                            .font_weight(FontWeight::BOLD)
+                            .line_height(theme::sp(16.))
+                            .child(new_count.clone()),
+                    ),
             )
         })
         .on_click(cx.listener(|this, _, _, cx| {
@@ -1028,6 +1048,7 @@ impl Chat {
                         .small()
                         .primary()
                         .icon("volume_up")
+                        .icon_size(theme::sp(16.))
                         .disabled(offline)
                         .title(if offline { "Voice is offline on this server" } else { "" })
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1946,14 +1967,16 @@ impl Chat {
                                     },
                                     if volume > 0. { "Mute" } else { "Unmute" },
                                 )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let to = if this.audio_volume > 0. {
-                                        0.
-                                    } else {
-                                        this.audio_unmuted.max(0.05)
-                                    };
-                                    this.set_audio_volume(to, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        let to = if this.audio_volume > 0. {
+                                            0.
+                                        } else {
+                                            this.audio_unmuted.max(0.05)
+                                        };
+                                        this.set_audio_volume(to, cx);
+                                    },
+                                )),
                             )
                             .when(self.volume_open == Some(key), |d| {
                                 d.child(
@@ -2581,12 +2604,59 @@ impl Render for Chat {
         });
         let _ = channel_owned;
         let _ = Mark::None;
+        let voice_off = view.community.service != invid_core::community::Service::Running;
         div()
             .flex()
             .flex_col()
             .size_full()
             .bg(theme::CANVAS)
             .child(header)
+            // `.vvoice-off`: the server's voice service is stopped.
+            .when(voice_off, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(theme::sp(8.))
+                        .mt(theme::sp(12.))
+                        .mx(theme::sp(20.))
+                        .py(theme::sp(8.))
+                        .px(theme::sp(12.))
+                        .border_1()
+                        .border_color(style::with_alpha(theme::WARN, 0.35))
+                        .rounded(theme::RADIUS_PANEL)
+                        .bg(theme::WARN_TINT)
+                        .text_size(theme::TEXT_CONTROL)
+                        .line_height(theme::sp(19.5))
+                        .text_color(theme::TEXT_2)
+                        .child(style::off_icon(
+                            "mic",
+                            18.,
+                            theme::colour(theme::WARN),
+                            theme::CANVAS,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .child(
+                                    gpui::StyledText::new(
+                                        "Voice is offline on this server. Text channels still work. You can join voice again once the server's voice service is back.",
+                                    )
+                                    .with_highlights([(
+                                        0..32,
+                                        gpui::HighlightStyle {
+                                            color: Some(theme::colour(theme::TEXT)),
+                                            font_weight: Some(FontWeight::SEMIBOLD),
+                                            ..Default::default()
+                                        },
+                                    )]),
+                                ),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex()

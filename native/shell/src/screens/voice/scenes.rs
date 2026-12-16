@@ -596,7 +596,6 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                             name: "Your screen".into(),
                             audio: false,
                         };
-                        view.voice.share.sharers = vec![BEN];
                     }
                 }
                 "voice-share-picker" => {
@@ -804,7 +803,9 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
 /// Opens what a scene shows over the screen: a dialog, panel or menu.
 pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, cx: &mut App) {
     use crate::ui::toast::{self, Toast};
-    if state == "voice-members" || state.starts_with("polish-") && !state.starts_with("polish-badge") {
+    if state == "voice-members"
+        || state.starts_with("polish-") && !state.starts_with("polish-badge")
+    {
         // ana's picture: one dark red pixel.
         if let Some(red) = solid(1, 1, [0x14, 0x0c, 0x8b, 0xff]) {
             let chat = screen.read(cx).chat().clone();
@@ -897,7 +898,30 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         "voice-saved-servers" => s.switcher = true,
         "voice-bar-menu" => s.bar().update(cx, |b, cx| b.open_menu(cx)),
         "voice-share-popover" | "voice-sharing" => {
-            s.bar().update(cx, |b, cx| b.open_share(window, cx))
+            // The spec had shared at 720p, 15 fps, without sound before.
+            if state == "voice-sharing" {
+                if let Some(frame) = screen_frame() {
+                    s.chat()
+                        .update(cx, |c, cx| c.stage.update(cx, |st, _| st.put(BEN, frame)));
+                }
+            }
+            s.bar().update(cx, |b, cx| {
+                b.open_share(window, cx);
+                if let Some(panel) = b.share_panel() {
+                    panel.update(cx, |p, _| p.choose(720, 15, false));
+                }
+            })
+        }
+        "voice-share" | "voice-share-from-picker" => {
+            let who = if state == "voice-share" { BEN } else { ANA };
+            if let Some(frame) = screen_frame() {
+                s.chat().update(cx, |c, cx| {
+                    c.stage.update(cx, |st, cx| {
+                        st.put(who, frame);
+                        cx.notify();
+                    })
+                });
+            }
         }
         "voice-share-ended" => toast::show(
             Toast::info(
@@ -935,4 +959,9 @@ fn solid(width: u32, height: u32, bgra: [u8; 4]) -> Option<Arc<gpui::RenderImage
         .take((width * height * 4) as usize)
         .collect();
     crate::video_frame(width, height, bytes)
+}
+
+/// A shared screen as the references' test capture sent it: 16:9, dark grey.
+fn screen_frame() -> Option<Arc<gpui::RenderImage>> {
+    solid(1280, 720, [0x28, 0x28, 0x28, 0xff])
 }

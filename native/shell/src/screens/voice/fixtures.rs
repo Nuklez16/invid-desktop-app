@@ -327,8 +327,8 @@ pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
         }
         "voice-share" => {
             let mut view = server_view();
-            view.voice.share.sharers = vec![ANA];
-            view.voice.share.watching = Some(ANA);
+            view.voice.share.sharers = vec![BEN];
+            view.voice.share.watching = Some(BEN);
             // 22 is ana's own view: nobody talking, four log entries unseen.
             view.voice.speaking = Vec::new();
             view.board.standing.me = ANA;

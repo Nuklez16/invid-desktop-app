@@ -116,6 +116,7 @@ def fonts() -> None:
         font = merged(parts, f"inter-{weight}")
         rename(font, "Invid Inter", style, weight)
         save(font, out / f"InvidInter-{style}.ttf")
+    save(oblique(inter), out / "InvidInter-Italic.ttf")
 
     saira = [FONTS / "saira" / "saira-condensed-latin-700-normal.woff2", FONTS / "saira" / "saira-condensed-latin-ext-700-normal.woff2"]
     font = merged([static(p, {}) for p in saira], "saira")
@@ -135,6 +136,38 @@ def fonts() -> None:
     # Material Symbols (Apache-2.0) ships without a licence file in src/;
     # material-symbols.txt holds the Apache-2.0 text and is kept by hand.
     # Causten has no licence file in src/ either; see docs/native/ui.md.
+
+
+def oblique(inter: list) -> TTFont:
+    """Inter 400 slanted as Chromium slants a font with no italic: Skia's fake
+    italic, a quarter of the height to the right (about 14 degrees). 1.0.0's
+    italic text (sealed messages, deleted replies) was drawn this way."""
+    from fontTools.pens.recordingPen import DecomposingRecordingPen
+    from fontTools.pens.transformPen import TransformPen
+
+    parts = [static(p, {"wght": 400, "opsz": INTER_OPSZ}) for p in inter]
+    font = merged(parts, "inter-italic")
+    glyphs = font.getGlyphSet()
+    slanted = {}
+    for name in font.getGlyphOrder():
+        recording = DecomposingRecordingPen(glyphs)
+        glyphs[name].draw(recording)
+        pen = TTGlyphPen(None)
+        recording.replay(TransformPen(pen, (1, 0, 0.25, 1, 0, 0)))
+        slanted[name] = pen.glyph()
+    for name, glyph in slanted.items():
+        font["glyf"][name] = glyph
+    if "hdmx" in font:
+        del font["hdmx"]
+    rename(font, "Invid Inter", "Italic", 400)
+    font["name"].setName("Italic", 2, 3, 1, 0x409)
+    font["name"].setName("Invid Inter", 1, 3, 1, 0x409)
+    font["OS/2"].fsSelection = (font["OS/2"].fsSelection & ~0b1000000) | 0b1
+    font["head"].macStyle = 0b10
+    font["post"].italicAngle = -14.04
+    font["hhea"].caretSlopeRise = 4
+    font["hhea"].caretSlopeRun = 1
+    return font
 
 
 def emoji() -> TTFont:
