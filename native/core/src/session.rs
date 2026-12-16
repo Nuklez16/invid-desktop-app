@@ -96,6 +96,9 @@ pub struct Connected {
     /// In: the voice channel to return to. Out: the one this session was in
     /// when it ended.
     pub(crate) rejoin: Option<String>,
+    /// In: mute and deafen to keep after a lost connection. Out: as they
+    /// were when this session ended. Nobody comes back talking after a drop.
+    pub(crate) kept: Option<(bool, bool)>,
     /// Text epoch secrets this computer holds for the account.
     pub(crate) epochs: std::collections::HashMap<(String, u64), crate::e2ee::Secret>,
 }
@@ -219,6 +222,7 @@ impl Pending {
                 pins: None,
                 profile: None,
                 rejoin: None,
+                kept: None,
                 epochs: Default::default(),
             })
         })
@@ -445,6 +449,8 @@ impl Feed {
         let retries = std::sync::Arc::new(Retry::default());
         let waits = retries.clone();
         let mut rejoin = rejoin;
+        // Mute and deafen as the last session left them, for the next.
+        let mut kept = None;
         let job = runtime.spawn(async move {
             let stop = async move {
                 let Some(mut stopping) = stopping else {
@@ -484,6 +490,7 @@ impl Feed {
                         waits.offline.store(false, std::sync::atomic::Ordering::Relaxed);
                         *waits.restarting.lock().unwrap_or_else(|p| p.into_inner()) = None;
                         peer.rejoin = rejoin.take();
+                        peer.kept = kept.take();
                         let result = tokio::select! {
                             biased;
                             _ = &mut stop=>Ok(()),
@@ -492,6 +499,7 @@ impl Feed {
                         };
                         peer.transport.shutdown().await;
                         rejoin = peer.rejoin.take();
+                        kept = peer.kept.take();
                         match result {
                             Ok(()) => return,
                             Err(error) => error,
