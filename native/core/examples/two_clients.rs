@@ -359,7 +359,7 @@ async fn run(
     // it stays out, and the first keeps voice.
     let mut other = connect(&fixture, 2, Some(Some(voice.clone()))).await?;
     other
-        .until("the member list to settle", 10, |v| !v.voice.returning)
+        .until("the member list to settle", 10, |v| !v.voice.back.pending)
         .await?;
     if other.view.voice.channel.is_some() || other.view.voice.joining {
         eprintln!("the other device took voice: {:?}", other.view.voice);

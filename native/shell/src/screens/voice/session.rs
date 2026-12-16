@@ -172,6 +172,8 @@ impl VoiceSession {
         let sounds = Some(Sounds::new(&profile));
         let mut this = Self::blank(pictures, cx);
         this.sounds = sounds;
+        // No window yet (a launch into the tray): the screen says when it has the focus.
+        this.focused = false;
         this.backend = Some(Backend { profile, discovery });
         this.refresh_saved();
         this
@@ -619,7 +621,7 @@ impl VoiceSession {
             self.selected = Some(channel.clone());
         }
         self.remember(&view);
-        if let Some((seq, words)) = &view.voice.not_back
+        if let Some((seq, words)) = &view.voice.back.failed
             && *seq > self.not_back
         {
             self.not_back = *seq;
@@ -696,7 +698,7 @@ impl VoiceSession {
         let Some(live) = self.live.as_ref().filter(|l| l.connected()) else {
             return;
         };
-        if view.voice.joining || view.voice.returning {
+        if view.voice.joining || view.voice.back.pending {
             return;
         }
         let place = (live.index, view.voice.channel.clone());
@@ -1403,7 +1405,7 @@ mod tests {
         let session = cx.update(|cx| super::super::fixtures::session("voice-server", cx));
         session.update(cx, |s, cx| {
             let mut view = s.view().cloned().unwrap();
-            view.voice.not_back =
+            view.voice.back.failed =
                 Some((1, "Lobby is full, so you weren't put back in voice.".into()));
             s.apply(Some(Update::Ready(view.clone())), cx);
         });

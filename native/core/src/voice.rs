@@ -174,6 +174,16 @@ impl Command {
     }
 }
 
+/// Going back to the voice channel this device was in, on launch or after
+/// a lost connection.
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct Return {
+    /// Still to be decided or answered.
+    pub pending: bool,
+    /// It didn't work, in words for the person; numbered so each is told once.
+    pub failed: Option<(u64, String)>,
+}
+
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Voice {
     /// The latest channel-management answer and its local form ticket.
@@ -183,9 +193,6 @@ pub struct Voice {
     pub channel: Option<String>,
     /// A join request is waiting for the server's answer.
     pub joining: bool,
-    /// Going back to the voice channel this device was in is still to be
-    /// decided or answered.
-    pub returning: bool,
     /// Every member confirmed the same group and media keys are in use.
     pub secured: bool,
     pub muted: bool,
@@ -197,9 +204,8 @@ pub struct Voice {
     pub speaking: Vec<u64>,
     /// The last thing that went wrong, in words for the person.
     pub notice: Option<String>,
-    /// Going back to the voice channel this device was in didn't work, in
-    /// words for the person; numbered so each is told once.
-    pub not_back: Option<(u64, String)>,
+    /// Going back to the voice channel this device was in.
+    pub back: Box<Return>,
     /// The chosen voice profile sets the bitrate under the channel's cap,
     /// the capture channel count, and the playout delay.
     pub profile: Profile,
@@ -219,7 +225,7 @@ const PINS: Duration = Duration::from_secs(5);
 /// another of this person's devices has voice.
 const SETTLE: Duration = Duration::from_secs(3);
 
-/// Numbers `Voice::not_back`.
+/// Numbers `Return::failed`.
 static NOT_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The voice channel to go back to, on launch or after a lost connection.
@@ -322,7 +328,7 @@ impl Session<'_> {
             self.view.text.can_react = has("text.react");
         }
         self.refresh_share();
-        self.view.voice.returning = self.rejoin.is_some() || self.rejoining.is_some();
+        self.view.voice.back.pending = self.rejoin.is_some() || self.rejoining.is_some();
         let update = if self.settling.is_some() {
             Update::Synchronising
         } else {
@@ -1709,7 +1715,7 @@ impl Session<'_> {
             format!("Couldn't rejoin {name}.")
         };
         let seq = NOT_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        self.view.voice.not_back = Some((seq, words));
+        self.view.voice.back.failed = Some((seq, words));
     }
 }
 
