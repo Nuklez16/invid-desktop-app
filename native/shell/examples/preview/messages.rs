@@ -307,12 +307,23 @@ pub fn messenger_with(
     people: People,
     cx: &mut App,
 ) -> Entity<Messenger> {
+    messenger_as("NuKleZ", state, rows, people, cx)
+}
+
+/// The messenger signed in as `username`.
+pub fn messenger_as(
+    username: &str,
+    state: &Entity<AppState>,
+    rows: Vec<Conversation>,
+    people: People,
+    cx: &mut App,
+) -> Entity<Messenger> {
     let state = state.clone();
     let messenger = cx.new(|cx| {
         Messenger::fixture(
             User {
                 id: 1,
-                username: "NuKleZ".into(),
+                username: username.into(),
             },
             state,
             rows,

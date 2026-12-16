@@ -65,6 +65,9 @@ struct Grant {
 #[derive(Deserialize)]
 struct Refusal {
     error: String,
+    /// The server's sentence; 1.0.0 showed a ban's as its reason.
+    #[serde(default)]
+    message: serde_json::Value,
 }
 
 /// A single-use grant. Dropping this before open discards the ticket.
@@ -93,6 +96,9 @@ pub struct Connected {
     /// In: the voice channel to return to. Out: the one this session was in
     /// when it ended.
     pub(crate) rejoin: Option<String>,
+    /// In: mute and deafen to keep after a lost connection. Out: as they
+    /// were when this session ended. Nobody comes back talking after a drop.
+    pub(crate) kept: Option<(bool, bool)>,
     /// Text epoch secrets this computer holds for the account.
     pub(crate) epochs: std::collections::HashMap<(String, u64), crate::e2ee::Secret>,
 }
@@ -143,7 +149,7 @@ impl Verified<'_> {
                 "password_required" => Error::PasswordRequired,
                 "wrong_password" => Error::WrongPassword,
                 "bad_pass" => Error::BadPass,
-                "banned" => Error::Banned(String::new()),
+                "banned" => Error::Banned(crate::community::display(&refusal.message, 200)),
                 "full" => Error::Full,
                 "slow_down" => Error::SlowDown,
                 "unavailable" => Error::Unavailable,
@@ -216,6 +222,7 @@ impl Pending {
                 pins: None,
                 profile: None,
                 rejoin: None,
+                kept: None,
                 epochs: Default::default(),
             })
         })
@@ -315,6 +322,10 @@ pub enum Update {
 pub(crate) struct Retry {
     next: std::sync::Mutex<Option<std::time::Instant>>,
     now: tokio::sync::Notify,
+    /// The server's message when the session was lost to a restart.
+    restarting: std::sync::Mutex<Option<String>>,
+    /// While reconnecting: the system says there is no network.
+    offline: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone)]
@@ -327,6 +338,22 @@ impl Remote {
     /// When the next attempt to reconnect is due, while reconnecting.
     pub fn next_retry(&self) -> Option<std::time::Instant> {
         *self.2.next.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// While reconnecting: the server's message (may be empty) when the
+    /// session was lost because the server is restarting, else None.
+    pub fn restarting(&self) -> Option<String> {
+        self.2
+            .restarting
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// While reconnecting: the system says this computer has no network, so
+    /// attempts wait for it and are not counted (`crate::network`).
+    pub fn offline(&self) -> bool {
+        self.2.offline.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Try to reconnect now instead of waiting for the next attempt.
@@ -422,6 +449,8 @@ impl Feed {
         let retries = std::sync::Arc::new(Retry::default());
         let waits = retries.clone();
         let mut rejoin = rejoin;
+        // Mute and deafen as the last session left them, for the next.
+        let mut kept = None;
         let job = runtime.spawn(async move {
             let stop = async move {
                 let Some(mut stopping) = stopping else {
@@ -458,7 +487,10 @@ impl Feed {
                             Retries::finish(&mut cycle, &token, Instant::now(), Outcome::Connected);
                         }
                         opened = true;
+                        waits.offline.store(false, std::sync::atomic::Ordering::Relaxed);
+                        *waits.restarting.lock().unwrap_or_else(|p| p.into_inner()) = None;
                         peer.rejoin = rejoin.take();
+                        peer.kept = kept.take();
                         let result = tokio::select! {
                             biased;
                             _ = &mut stop=>Ok(()),
@@ -467,6 +499,7 @@ impl Feed {
                         };
                         peer.transport.shutdown().await;
                         rejoin = peer.rejoin.take();
+                        kept = peer.kept.take();
                         match result {
                             Ok(()) => return,
                             Err(error) => error,
@@ -483,27 +516,51 @@ impl Feed {
                         };
                         Retries::finish(&mut cycle, &token, Instant::now(), outcome);
                     }
-                    None if again => cycle = Some(Retries::new(Instant::now(), false)),
+                    None if again => {
+                        let offline = !network_online().await;
+                        waits.offline.store(offline, std::sync::atomic::Ordering::Relaxed);
+                        cycle = Some(Retries::new(Instant::now(), offline));
+                    }
                     None => {}
                 }
                 // None once refused, or after the last allowed attempt.
                 let Some(waiting) = cycle.as_mut() else {
                     break error;
                 };
+                // Kept through later failed attempts, as 1.0.0 kept saying so.
+                if let Error::Closing(message) = &error {
+                    *waits.restarting.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(message.clone());
+                }
                 if tx
                     .send(Some(Update::Reconnecting(waiting.number())))
                     .is_err()
                 {
                     return;
                 }
-                let due = waiting.deadline().unwrap_or_else(Instant::now);
-                *waits.next.lock().unwrap_or_else(|p| p.into_inner()) = Some(due);
-                tokio::select! {
-                    biased;
-                    _ = &mut stop=>return,
-                    _ = tx.closed()=>return,
-                    _ = waits.now.notified()=>{}
-                    _ = tokio::time::sleep_until(due.into())=>{}
+                // Waits for the next attempt, looking at the system's network
+                // now and then: coming back online tries at once, going
+                // offline waits longer and stops counting attempts.
+                loop {
+                    let due = waiting.deadline().unwrap_or_else(Instant::now);
+                    *waits.next.lock().unwrap_or_else(|p| p.into_inner()) = Some(due);
+                    tokio::select! {
+                        biased;
+                        _ = &mut stop=>return,
+                        _ = tx.closed()=>return,
+                        _ = waits.now.notified()=>break,
+                        _ = tokio::time::sleep_until(due.into())=>break,
+                        _ = tokio::time::sleep(NETWORK_CHECK)=>{
+                            let offline = !network_online().await;
+                            let was = waits.offline.swap(offline, std::sync::atomic::Ordering::Relaxed);
+                            if was != offline {
+                                waiting.set_offline(Instant::now(), offline);
+                                if tx.send(Some(Update::Reconnecting(waiting.number()))).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
                 }
                 *waits.next.lock().unwrap_or_else(|p| p.into_inner()) = None;
                 attempt = waiting.begin(Instant::now(), true);
@@ -512,6 +569,16 @@ impl Feed {
         });
         Self(rx, job, commands, hold, retries)
     }
+}
+
+/// How often a reconnecting session looks at the system's network.
+const NETWORK_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `crate::network::online` off the async threads.
+async fn network_online() -> bool {
+    tokio::task::spawn_blocking(crate::network::online)
+        .await
+        .unwrap_or(true)
 }
 
 impl Error {

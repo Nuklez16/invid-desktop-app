@@ -220,6 +220,10 @@ pub struct MenuRow {
     active: bool,
     small: bool,
     checked: bool,
+    text_size: Option<Rems>,
+    gap: Option<Rems>,
+    text_colour: Option<Rgba>,
+    icon_colour: Option<Rgba>,
     on_click: Option<Click>,
 }
 
@@ -233,6 +237,10 @@ impl MenuRow {
             danger: false,
             active: false,
             small: false,
+            text_size: None,
+            gap: None,
+            text_colour: None,
+            icon_colour: None,
             checked: false,
             on_click: None,
         }
@@ -270,6 +278,30 @@ impl MenuRow {
         self
     }
 
+    /// A menu's own row size, as `.voicebar__menu .menu__item` (14px).
+    pub fn text_size(mut self, size: Rems) -> Self {
+        self.text_size = Some(size);
+        self
+    }
+
+    /// Space between the icon and the label (10px by default).
+    pub fn gap(mut self, gap: Rems) -> Self {
+        self.gap = Some(gap);
+        self
+    }
+
+    /// The label's colour at rest, for menus that set their own.
+    pub fn text_colour(mut self, colour: Rgba) -> Self {
+        self.text_colour = Some(colour);
+        self
+    }
+
+    /// The icon's colour, when it differs from the label's.
+    pub fn icon_colour(mut self, colour: Rgba) -> Self {
+        self.icon_colour = Some(colour);
+        self
+    }
+
     /// The chosen option of a select (accent background, white text).
     pub fn checked(mut self, checked: bool) -> Self {
         self.checked = checked;
@@ -297,7 +329,7 @@ impl RenderOnce for MenuRow {
         } else if lit {
             theme::TEXT
         } else {
-            theme::TEXT_2
+            self.text_colour.unwrap_or(theme::TEXT_2)
         };
         let hover: Rgba = if self.danger || self.checked {
             rest
@@ -314,12 +346,12 @@ impl RenderOnce for MenuRow {
             .aria_label(self.label.clone())
             .flex()
             .items_center()
-            .gap(sp(10.))
+            .gap(self.gap.unwrap_or(sp(10.)))
             .w_full()
             .min_h(if self.small { sp(32.) } else { theme::CONTROL })
             .px(sp(10.))
             .rounded(theme::RADIUS_CONTROL)
-            .text_size(theme::TEXT_CONTROL)
+            .text_size(self.text_size.unwrap_or(theme::TEXT_CONTROL))
             .font_weight(FontWeight::MEDIUM)
             .text_color(rest)
             .cursor_pointer()
@@ -332,8 +364,8 @@ impl RenderOnce for MenuRow {
                 d.child(
                     Icon::new(name)
                         .fill(fill)
-                        .color(rest)
-                        .hover_color(group, hover),
+                        .color(self.icon_colour.unwrap_or(rest))
+                        .when(self.icon_colour.is_none(), |i| i.hover_color(group, hover)),
                 )
             })
             .child(div().flex_1().min_w_0().truncate().child(self.label))

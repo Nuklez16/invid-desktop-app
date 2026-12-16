@@ -177,10 +177,133 @@ fn voice_tabs(cx: &mut App) {
     }
 }
 
+/// Settings on one of voice's own tabs, registered from a voice session
+/// that is not connected, as on a computer that has not joined a server.
+fn settings_voice(
+    tab: &'static str,
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    let (screen, _) = messages::screen(state, None, window, cx);
+    let session = invid_shell::screens::voice::fixtures::session("voice-empty", cx);
+    for t in invid_shell::screens::voice::settings::tabs(session, cx) {
+        settings::register(t.id, t.panel, cx);
+    }
+    screen.update(cx, |s, cx| s.open_settings(tab, window, cx));
+    Built::view(view(&screen))
+}
+
+/// Settings over voice mode (28 and 29): the messages screen holds them.
+fn settings_over_voice(
+    name: &str,
+    tab: &'static str,
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    use invid_shell::screens::voice::settings as voice_settings;
+    let (screen, _) = messages::screen(state, None, window, cx);
+    let session = invid_shell::screens::voice::fixtures::session(name, cx);
+    let prefs = cx.new(|cx| voice_settings::VoicePrefs::new(session, cx));
+    if tab == "audio" {
+        // 28: the test running, and transmitting.
+        prefs.update(cx, |p, _| p.show_test(-70., true));
+    }
+    for t in voice_settings::tabs_of(prefs) {
+        settings::register(t.id, t.panel, cx);
+    }
+    screen.update(cx, |s, cx| s.open_settings(tab, window, cx));
+    let mut built = Built::view(view(&screen));
+    if tab == "audio" {
+        // 28 had scrolled to the test.
+        built.after = Some(Box::new(move |window: &mut Window, cx: &mut App| {
+            if let Some(settings) = screen.read(cx).settings_dialog() {
+                let scroll = settings.read(cx).scroll().clone();
+                scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(-308.)));
+            }
+            window.refresh();
+        }));
+    }
+    built
+}
+
+pub fn voice_settings_capture(
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    settings_over_voice("voice-settings-capture", "audio", state, window, cx)
+}
+
+pub fn voice_settings_hotkeys(
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    settings_over_voice("voice-settings-hotkeys", "hotkeys", state, window, cx)
+}
+
+pub fn settings_audio(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    settings_voice("audio", state, window, cx)
+}
+
+pub fn settings_sounds(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    settings_voice("sounds", state, window, cx)
+}
+
+pub fn settings_hotkeys(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    settings_voice("hotkeys", state, window, cx)
+}
+
+pub fn settings_away(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    settings_voice("away", state, window, cx)
+}
+
+pub fn settings_notifications(
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    settings_voice("notifications", state, window, cx)
+}
+
+pub fn settings_security(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    settings_voice("security", state, window, cx)
+}
+
 pub fn settings_messages(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
     let (screen, _) = messages::screen(state, None, window, cx);
     voice_tabs(cx);
     screen.update(cx, |s, cx| s.open_settings("messages", window, cx));
+    Built::view(view(&screen))
+}
+
+/// 24: messages mode with nothing open, ana in Lobby: the voice bar sits
+/// above the account row.
+pub fn voice_bar_in_messages(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    use invid_shell::screens::voice::{VoiceScreen, fixtures, session};
+    let voice_session = fixtures::session("voice-settings-capture", cx);
+    let signal = session::signal(voice_session.read(cx));
+    state.update(cx, |s, _| {
+        s.messages_unread = 0;
+        s.notifications_unread = 0;
+        s.voice = Some(signal);
+    });
+    // Ana, with nobody on her friends list yet.
+    let messenger = messages::messenger_as("ana", state, Vec::new(), Default::default(), cx);
+    let s = state.clone();
+    let screen = cx.new(|cx| MessagesScreen::fixture(messenger, s, window, cx));
+    let voice = cx.new(|cx| VoiceScreen::new(voice_session, window, cx));
+    let bar = voice.read(cx).bar().clone();
+    if let Some(sidebar) = screen.read(cx).sidebar().cloned() {
+        sidebar.update(cx, |s, cx| {
+            s.voice_bar = Some(bar.into());
+            cx.notify();
+        });
+    }
+    // The preview's window keeps the voice screen for its whole life.
+    std::mem::forget(voice);
     Built::view(view(&screen))
 }
 

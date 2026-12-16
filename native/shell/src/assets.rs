@@ -80,6 +80,7 @@ mod tests {
             "fonts/InvidInter-Medium.ttf",
             "fonts/InvidInter-SemiBold.ttf",
             "fonts/InvidInter-Bold.ttf",
+            "fonts/InvidInter-Italic.ttf",
             "fonts/InvidSairaCondensed-Bold.ttf",
             "fonts/InvidCausten-Bold.ttf",
             "fonts/InvidEmoji.ttf",

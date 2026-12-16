@@ -43,14 +43,13 @@ impl Gate {
     pub(super) fn begin(
         self,
         profile: NativeProfile,
-        installed: bool,
         hidden: bool,
         previous: Option<AnyWindowHandle>,
         worker: startup::Worker,
         cx: &mut App,
     ) {
         let Some(installation) = self.installation.clone() else {
-            launch(profile, installed, hidden, previous, worker, None, cx);
+            launch(profile, hidden, previous, worker, None, cx);
             return;
         };
         if hidden {
@@ -73,15 +72,7 @@ impl Gate {
                         );
                     } else {
                         // Preserve quiet sign-in on an offline desktop.
-                        launch(
-                            profile,
-                            installed,
-                            true,
-                            previous,
-                            worker,
-                            Some(package),
-                            cx,
-                        );
+                        launch(profile, true, previous, worker, Some(package), cx);
                     }
                 });
             })
@@ -296,7 +287,6 @@ impl Startup {
         if let Some(profile) = self.profile.take() {
             launch(
                 profile,
-                true,
                 false,
                 Some(self.window),
                 self.worker.clone(),

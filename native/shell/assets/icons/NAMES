@@ -45,6 +45,7 @@ devices
 done
 done_all
 download
+draft
 edit
 edit_square
 email
@@ -93,6 +94,7 @@ mic
 military_tech
 mood
 more_horiz
+more_vert
 movie
 music_note
 music_off

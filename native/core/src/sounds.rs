@@ -345,6 +345,187 @@ fn speak(phrase: &str) -> Option<Vec<f32>> {
     None
 }
 
+/// Decoded sound held ahead of an attachment playing: about a second.
+const AHEAD: usize = 48_000 * 2;
+
+/// A sound attachment playing (1.0.0's inline audio player, which had no
+/// length limit): decoded on its own thread as it plays, a second ahead at
+/// most, to 48 kHz stereo, and played to an output with pause, seek and
+/// volume. Dropping it stops the sound.
+pub struct Playback(Arc<PlayState>);
+
+#[derive(Default)]
+pub struct PlayState {
+    /// Frames played, at 48 kHz.
+    position: std::sync::atomic::AtomicU64,
+    /// Frames in all; 0 until known (from the file, or once played to the end).
+    length: std::sync::atomic::AtomicU64,
+    playing: std::sync::atomic::AtomicBool,
+    failed: std::sync::atomic::AtomicBool,
+    stop: std::sync::atomic::AtomicBool,
+    /// f32 bits.
+    volume: std::sync::atomic::AtomicU32,
+    /// A frame to move to; u64::MAX for none.
+    seek: std::sync::atomic::AtomicU64,
+}
+
+impl Playback {
+    pub fn start(bytes: Vec<u8>, output: String, volume: f32) -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        let state = Arc::new(PlayState::default());
+        state.volume.store(volume.clamp(0., 1.).to_bits(), Relaxed);
+        state.seek.store(u64::MAX, Relaxed);
+        state.playing.store(true, Relaxed);
+        let shared = state.clone();
+        let spawned = std::thread::Builder::new()
+            .name("invid-audio-attachment".into())
+            .spawn(move || {
+                let Some(source) = decode::Streaming::new(bytes) else {
+                    shared.failed.store(true, Relaxed);
+                    shared.playing.store(false, Relaxed);
+                    return;
+                };
+                shared.length.store(source.length.unwrap_or(0), Relaxed);
+                run(&shared, &output, source);
+            });
+        if spawned.is_err() {
+            state.failed.store(true, Relaxed);
+        }
+        Self(state)
+    }
+    pub fn playing(&self) -> bool {
+        self.0.playing.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn failed(&self) -> bool {
+        self.0.failed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// Seconds played and in all (0 until decoded).
+    pub fn times(&self) -> (f64, f64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.0.position.load(Relaxed) as f64 / 48_000.,
+            self.0.length.load(Relaxed) as f64 / 48_000.,
+        )
+    }
+    pub fn set_playing(&self, on: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        // Playing again after the end starts over.
+        let length = self.0.length.load(Relaxed);
+        if on && length > 0 && self.0.position.load(Relaxed) >= length {
+            self.0.seek.store(0, Relaxed);
+        }
+        self.0.playing.store(on, Relaxed);
+    }
+    pub fn seek(&self, seconds: f64) {
+        let frame = (seconds.max(0.) * 48_000.) as u64;
+        self.0
+            .seek
+            .store(frame, std::sync::atomic::Ordering::Relaxed);
+    }
+    pub fn set_volume(&self, volume: f32) {
+        self.0.volume.store(
+            volume.clamp(0., 1.).to_bits(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
+impl Drop for Playback {
+    fn drop(&mut self) {
+        self.0
+            .stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn run(state: &PlayState, output: &str, mut source: decode::Streaming) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut ahead = std::collections::VecDeque::with_capacity(AHEAD + 12_000);
+    let mut ended = false;
+    let mut stream: Option<invid_devices::Stream> = None;
+    let mut due = Instant::now();
+    while !state.stop.load(Relaxed) {
+        let seek = state.seek.swap(u64::MAX, Relaxed);
+        if seek != u64::MAX {
+            ahead.clear();
+            let length = state.length.load(Relaxed);
+            let target = if length > 0 { seek.min(length) } else { seek };
+            match source.seek(target) {
+                Some(at) => {
+                    state.position.store(at, Relaxed);
+                    ended = false;
+                }
+                // A file that cannot seek starts over and plays on to there.
+                None => {
+                    if let Some(at) = source.seek(0) {
+                        state.position.store(at, Relaxed);
+                        ended = false;
+                        let mut skip = target;
+                        while skip > 0 && source.next(&mut ahead) {
+                            let frames = (ahead.len() / 2) as u64;
+                            let drop = frames.min(skip);
+                            ahead.drain(..(drop * 2) as usize);
+                            skip -= drop;
+                            state.position.fetch_add(drop, Relaxed);
+                        }
+                    }
+                }
+            }
+        }
+        while !ended && ahead.len() < AHEAD {
+            if !source.next(&mut ahead) {
+                ended = true;
+            }
+        }
+        if ended && ahead.is_empty() {
+            // The end: its length is now known.
+            state.length.store(state.position.load(Relaxed), Relaxed);
+        }
+        if !state.playing.load(Relaxed) || (ended && ahead.is_empty()) {
+            if ended && ahead.is_empty() {
+                state.playing.store(false, Relaxed);
+            }
+            // Pausing closes the output, as a paused player holds none.
+            stream = None;
+            std::thread::sleep(Duration::from_millis(20));
+            due = Instant::now();
+            continue;
+        }
+        if stream.is_none() {
+            match invid_devices::Stream::start(output.into(), false, |_| {}) {
+                Ok(s) => {
+                    s.authorise(true);
+                    stream = Some(s);
+                }
+                Err(_) => {
+                    state.failed.store(true, Relaxed);
+                    state.playing.store(false, Relaxed);
+                    return;
+                }
+            }
+        }
+        let Some(s) = stream.as_ref() else { continue };
+        if !s.current(1) {
+            stream = None;
+            continue;
+        }
+        let level = f32::from_bits(state.volume.load(Relaxed));
+        let mut frame = [0.; 480];
+        let n = ahead.len().min(480);
+        for (v, x) in frame.iter_mut().zip(ahead.drain(..n)) {
+            *v = x * level;
+        }
+        s.write(frame);
+        let at = state.position.fetch_add(n as u64 / 2, Relaxed) + n as u64 / 2;
+        // A file that misstated its length grows to what plays.
+        if state.length.load(Relaxed) < at {
+            state.length.store(at, Relaxed);
+        }
+        due += Duration::from_millis(5);
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+    }
+}
+
 fn play(id: &str, samples: &[f32], level: f32) {
     let Ok(stream) = invid_devices::Stream::start(id.into(), false, |_| {}) else {
         return;

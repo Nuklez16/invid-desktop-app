@@ -78,7 +78,6 @@ impl Startup {
             let _ = this.update(cx, |view, cx| match result {
                 Ok(profile) => view.updates.clone().begin(
                     profile,
-                    true,
                     false,
                     Some(view.window),
                     view.worker.clone(),

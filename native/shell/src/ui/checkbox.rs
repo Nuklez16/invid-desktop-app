@@ -2,7 +2,9 @@
 use crate::theme;
 use crate::theme::sp;
 use crate::ui::{focus, icon::Icon};
-use gpui::{App, ElementId, IntoElement, RenderOnce, SharedString, Window, div, prelude::*};
+use gpui::{
+    AnyElement, App, ElementId, IntoElement, RenderOnce, SharedString, Window, div, prelude::*,
+};
 use std::rc::Rc;
 
 type Change = Rc<dyn Fn(bool, &mut Window, &mut App)>;
@@ -12,6 +14,8 @@ pub struct Checkbox {
     id: ElementId,
     checked: bool,
     label: SharedString,
+    /// Drawn between the box and the label, such as a role's colour dot.
+    lead: Option<AnyElement>,
     disabled: bool,
     on_change: Option<Change>,
 }
@@ -22,9 +26,16 @@ impl Checkbox {
             id: id.into(),
             checked,
             label: label.into(),
+            lead: None,
             disabled: false,
             on_change: None,
         }
+    }
+
+    /// Something between the box and the label.
+    pub fn lead(mut self, element: impl IntoElement) -> Self {
+        self.lead = Some(element.into_any_element());
+        self
     }
 
     pub fn disabled(mut self, disabled: bool) -> Self {
@@ -84,6 +95,7 @@ impl RenderOnce for Checkbox {
                     })
                     .when(ring, |d| d.child(focus::ring(theme::RADIUS_CONTROL))),
             )
+            .children(self.lead)
             .child(self.label)
             .when_some(change, |d, change| {
                 d.on_click(move |_, window, cx| change(!checked, window, cx))

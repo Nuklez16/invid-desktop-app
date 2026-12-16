@@ -1,0 +1,2214 @@
+//! Voice mode's rules as plain functions, from 1.0.0's `ConnectionPane.tsx`,
+//! `VoiceSidebar.tsx`, `menus.ts`, `channelList.ts`, `permissions.ts` and
+//! `util.ts`, so they can be tested without a window.
+use invid_core::{
+    community::{Community, Quality, Role},
+    moderation::Standing,
+    session::Member,
+    sidebar::{Details, Row},
+};
+use std::collections::HashMap;
+
+/// 1.0.0's `RETRY_LIMIT`: attempts before reconnecting gives up.
+pub const RETRY_LIMIT: u8 = 15;
+
+/// Two letters to stand for a server: the initials of its name, or the start
+/// of its address (`serverInitials`).
+pub fn server_initials(name: &str) -> String {
+    let words: Vec<&str> = name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let letters: String = if words.len() > 1 && !words[0].starts_with(|c: char| c.is_ascii_digit())
+    {
+        words[0]
+            .chars()
+            .take(1)
+            .chain(words[1].chars().take(1))
+            .collect()
+    } else {
+        words
+            .first()
+            .map_or("?".into(), |w| w.chars().take(2).collect())
+    };
+    letters.to_uppercase()
+}
+
+/// A size in bytes for people: "512 B", "8.3 KB", "120 MB" (`formatBytes`).
+pub fn format_bytes(count: u64) -> String {
+    if count < 1024 {
+        return format!("{count} B");
+    }
+    let units = ["KB", "MB", "GB", "TB"];
+    let mut value = count as f64 / 1024.;
+    let mut unit = 0;
+    while value >= 1024. && unit < units.len() - 1 {
+        value /= 1024.;
+        unit += 1;
+    }
+    if value >= 100. {
+        format!("{} {}", value.round(), units[unit])
+    } else {
+        format!("{value:.1} {}", units[unit])
+    }
+}
+
+/// A length of time: "45s", "3m 05s", "2h 03m 05s" (`duration`).
+pub fn duration(ms: u64) -> String {
+    let total = ms / 1000;
+    let (h, m, s) = (total / 3600, (total % 3600) / 60, total % 60);
+    if h > 0 {
+        format!("{h}h {m:02}m {s:02}s")
+    } else if m > 0 {
+        format!("{m}m {s:02}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
+/// "4.2%" under ten, "12%" from there (`percent`).
+pub fn percent(value: f64) -> String {
+    if value < 10. {
+        format!("{value:.1}%")
+    } else {
+        format!("{}%", value.round())
+    }
+}
+
+/// A media clock: "0:07", "3:25", "1:02:03".
+pub fn clock(seconds: f64) -> String {
+    let total = seconds.max(0.).floor() as u64;
+    let (h, m, s) = (total / 3600, (total % 3600) / 60, total % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Connection states (ConnectionPane.tsx)
+
+/// Amber is in progress or recoverable, red has ended, grey waits on the computer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Warn,
+    Danger,
+    Idle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ring {
+    Spin,
+    Breathe,
+    Drain,
+    Full,
+}
+
+/// Why a connection to the server on screen ended (1.0.0's `Ended`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// Reconnecting gave up, or the server refused with a message.
+    GaveUp(String),
+    Kicked(String),
+    Banned(String),
+    Replaced,
+    /// The server presented another certificate; its fingerprint.
+    Certificate([u8; 32]),
+    /// Its password changed; `wrong` once one typed here was refused.
+    Password {
+        wrong: bool,
+    },
+    /// This computer's keys for the server cannot be used.
+    DeviceKeys(String),
+}
+
+/// A connection being made or won back.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reconnect {
+    pub attempt: u8,
+    /// Dialling now rather than waiting.
+    pub trying: bool,
+    pub offline: bool,
+    /// The server said it is restarting, with its message (may be empty).
+    pub restarting: Option<String>,
+    /// The voice channel to go back to.
+    pub rejoin: Option<String>,
+}
+
+/// The phase of the connection to the server on screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Connecting,
+    Reconnecting(Reconnect),
+}
+
+/// How a connection that isn't simply connected shows, in the pane and in
+/// brief in the sidebar (`ConnectionView`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectionView {
+    pub tone: Tone,
+    pub title: &'static str,
+    pub icon: &'static str,
+    pub badge: &'static str,
+    pub status: String,
+    pub busy: bool,
+    pub ring: Ring,
+    pub label: &'static str,
+    pub text: &'static str,
+    pub sub: String,
+    pub dot: Option<&'static str>,
+}
+
+const BACK: &str = "Channels and people come back once you're reconnected.";
+
+fn attempts(r: &Reconnect) -> String {
+    format!("{} of {RETRY_LIMIT}", r.attempt)
+}
+
+/// What to show for the server on screen (`connectionView`): an ended
+/// connection's reason, or the connection being made or won back. None when
+/// connected, or idle.
+pub fn connection_view(
+    phase: Option<&Phase>,
+    ended: Option<&Ended>,
+    name: &str,
+    address: &str,
+) -> Option<ConnectionView> {
+    let gone =
+        |tone, title, icon, badge, status: String, label, text, sub: &str, dot| ConnectionView {
+            tone,
+            title,
+            icon,
+            badge,
+            status,
+            busy: false,
+            ring: Ring::Full,
+            label,
+            text,
+            sub: sub.into(),
+            dot,
+        };
+    if let Some(ended) = ended {
+        return Some(match ended {
+            Ended::GaveUp(message) | Ended::DeviceKeys(message) => gone(
+                Tone::Danger,
+                "Couldn't reconnect",
+                "error",
+                "error",
+                if message.is_empty() {
+                    format!("Tried {RETRY_LIMIT} times without success")
+                } else {
+                    message.clone()
+                },
+                "Connection lost",
+                BACK,
+                "Connection lost",
+                Some("Connection lost"),
+            ),
+            Ended::Kicked(_) => gone(
+                Tone::Danger,
+                "Kicked",
+                "person_remove",
+                "close",
+                format!("You were kicked from {name}"),
+                "Disconnected",
+                "Connect again to see channels and people.",
+                "Disconnected · kicked",
+                None,
+            ),
+            Ended::Banned(_) => gone(
+                Tone::Danger,
+                "Banned",
+                "block",
+                "block",
+                format!("You were banned from {name}"),
+                "Banned",
+                "You can't see this server's channels.",
+                "Banned",
+                None,
+            ),
+            Ended::Replaced => gone(
+                Tone::Warn,
+                "Connected elsewhere",
+                "devices",
+                "swap_horiz",
+                "This device connected from another window".into(),
+                "Disconnected",
+                "Connect here to see channels and people.",
+                "Disconnected · open in another window",
+                None,
+            ),
+            Ended::Certificate(_) => gone(
+                Tone::Danger,
+                "Identity changed",
+                "gpp_maybe",
+                "warning",
+                "This server's certificate changed".into(),
+                "Disconnected",
+                "Check the server's identity to connect again.",
+                "Disconnected · certificate changed",
+                None,
+            ),
+            Ended::Password { wrong } => gone(
+                Tone::Warn,
+                "Password changed",
+                "password",
+                "password",
+                if *wrong {
+                    format!("{name} didn't accept that password")
+                } else {
+                    format!("{name} needs its new password")
+                },
+                "Disconnected",
+                "Enter the password to connect again.",
+                "Disconnected · password needed",
+                None,
+            ),
+        });
+    }
+    match phase? {
+        Phase::Connecting => Some(ConnectionView {
+            tone: Tone::Warn,
+            title: "Connecting",
+            icon: "sync",
+            badge: "sync",
+            status: format!("Connecting to {name}…"),
+            busy: true,
+            ring: Ring::Spin,
+            label: "Connecting",
+            text: "Channels and people show once you're connected.",
+            sub: format!("Connecting · {address}"),
+            dot: Some("Connecting"),
+        }),
+        Phase::Reconnecting(r) if r.offline => Some(ConnectionView {
+            tone: Tone::Idle,
+            title: "No internet connection",
+            icon: "wifi_off",
+            badge: "wifi_off",
+            status: "Waiting for your internet connection".into(),
+            busy: false,
+            ring: Ring::Breathe,
+            label: "No internet",
+            text: "Channels and people come back once you're online.",
+            sub: "Waiting for internet".into(),
+            dot: Some("Waiting for internet"),
+        }),
+        Phase::Reconnecting(r) if r.restarting.is_some() => Some(ConnectionView {
+            tone: Tone::Warn,
+            title: "Server restarting",
+            icon: "restart_alt",
+            badge: "restart_alt",
+            status: format!("{name} is restarting"),
+            busy: false,
+            ring: Ring::Spin,
+            label: "Server restarting",
+            text: "Channels and people come back once the server is up.",
+            sub: if r.attempt > 1 {
+                format!("Reconnecting · attempt {}", attempts(r))
+            } else {
+                "Restarting · reconnecting automatically".into()
+            },
+            dot: Some("Reconnecting"),
+        }),
+        Phase::Reconnecting(r) => Some(ConnectionView {
+            tone: Tone::Warn,
+            title: "Server disconnected",
+            icon: "wifi_off",
+            badge: "wifi_off",
+            status: if r.trying {
+                format!("Reconnecting… attempt {}", attempts(r))
+            } else {
+                format!("Awaiting connect retry {}", attempts(r))
+            },
+            busy: r.trying,
+            ring: if r.trying { Ring::Spin } else { Ring::Drain },
+            label: "Reconnecting",
+            text: BACK,
+            sub: format!("Reconnecting · attempt {}", attempts(r)),
+            dot: Some("Reconnecting"),
+        }),
+    }
+}
+
+/// The attempt line said after "… is restarting", once an attempt failed.
+pub fn restart_attempt_line(r: &Reconnect) -> Option<String> {
+    (r.restarting.is_some() && r.attempt > 1).then(|| {
+        if r.trying {
+            format!("Reconnecting… attempt {}", attempts(r))
+        } else {
+            format!("Awaiting connect retry {}", attempts(r))
+        }
+    })
+}
+
+/// Whether the countdown shows: not offline, and while restarting only
+/// once an attempt failed.
+pub fn counting(r: &Reconnect) -> bool {
+    !r.offline && (r.restarting.is_none() || r.attempt > 1)
+}
+
+/// "Next try in 12s" or "Trying now" (`Countdown`).
+pub fn countdown_text(trying: bool, seconds: Option<u64>) -> String {
+    match seconds {
+        Some(s) if !trying => format!("Next try in {s}s"),
+        _ => "Trying now".into(),
+    }
+}
+
+/// Whole seconds until a moment, rounded up (`useSecondsUntil`).
+pub fn seconds_until(left: std::time::Duration) -> u64 {
+    left.as_millis().div_ceil(1000) as u64
+}
+
+/// One tick per attempt: used, current or still to come (`Ticks`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tick {
+    Used,
+    Current,
+    Ahead,
+}
+
+pub fn ticks(attempt: u8) -> Vec<Tick> {
+    (1..=RETRY_LIMIT)
+        .map(|n| match n.cmp(&attempt) {
+            std::cmp::Ordering::Less => Tick::Used,
+            std::cmp::Ordering::Equal => Tick::Current,
+            std::cmp::Ordering::Greater => Tick::Ahead,
+        })
+        .collect()
+}
+
+/// The pane's buttons and lines for a state (the body of `ConnectionPane`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PaneText {
+    pub reason: Option<(&'static str, String)>,
+    pub note: String,
+    pub secondary: Option<PaneAction>,
+    pub primary: Option<PaneAction>,
+    /// Draw the attempt ticks, at this attempt (RETRY_LIMIT + 1 when spent).
+    pub ticks: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaneAction {
+    Close,
+    Cancel,
+    Disconnect,
+    TryAgain,
+    ResetKeys,
+    ConnectAgain,
+    RemoveSaved,
+    ConnectHere,
+    Trust,
+    Connect,
+    TryNow,
+    RetryNow,
+}
+
+impl PaneAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Close => "Close",
+            Self::Cancel => "Cancel",
+            Self::Disconnect => "Disconnect",
+            Self::TryAgain => "Try again",
+            Self::ResetKeys => "Reset keys for this server",
+            Self::ConnectAgain => "Connect again",
+            Self::RemoveSaved => "Remove from saved servers",
+            Self::ConnectHere => "Connect here",
+            Self::Trust => "Trust and connect",
+            Self::Connect => "Connect",
+            Self::TryNow => "Try now",
+            Self::RetryNow => "Retry now",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Close | Self::Cancel => "close",
+            Self::Disconnect => "link_off",
+            Self::TryAgain | Self::TryNow | Self::RetryNow => "refresh",
+            Self::ResetKeys => "restart_alt",
+            Self::ConnectAgain | Self::ConnectHere | Self::Connect => "link",
+            Self::RemoveSaved => "bookmark_remove",
+            Self::Trust => "verified_user",
+        }
+    }
+}
+
+pub fn pane_text(phase: Option<&Phase>, ended: Option<&Ended>, name: &str) -> PaneText {
+    let mut t = PaneText::default();
+    if let Some(ended) = ended {
+        t.secondary = Some(PaneAction::Close);
+        match ended {
+            Ended::DeviceKeys(_) => {
+                t.primary = Some(PaneAction::ResetKeys);
+                t.note = "Resetting gives this computer a new device for this server and connects again.".into();
+            }
+            Ended::GaveUp(message) => {
+                if message.is_empty() {
+                    t.primary = Some(PaneAction::TryAgain);
+                    t.note =
+                        format!("{name} may be offline, or your internet connection may be down.");
+                    t.ticks = Some(RETRY_LIMIT + 1);
+                } else {
+                    t.note = "You can close this and connect again later.".into();
+                }
+            }
+            Ended::Kicked(reason) => {
+                t.reason = (!reason.is_empty()).then(|| ("Reason", reason.clone()));
+                t.note = "You can connect again. An admin may kick you again or ban you.".into();
+                t.primary = Some(PaneAction::ConnectAgain);
+            }
+            Ended::Banned(reason) => {
+                t.reason = (!reason.is_empty()).then(|| ("Reason", reason.clone()));
+                t.note = "You can't connect to this server while the ban lasts. Ask its admins if you think this is a mistake.".into();
+                t.primary = Some(PaneAction::RemoveSaved);
+            }
+            Ended::Replaced => {
+                t.note = "Only one window on a device can be connected to a server, so this one was disconnected.".into();
+                t.primary = Some(PaneAction::ConnectHere);
+            }
+            Ended::Certificate(_) => {
+                t.note = "That happens when the server was reinstalled, and also when someone is intercepting the connection. Only trust it if the server's owner confirms this fingerprint.".into();
+                t.primary = Some(PaneAction::Trust);
+            }
+            Ended::Password { wrong } => {
+                t.note = if *wrong {
+                    "Check the password with the server's owner and try again."
+                } else {
+                    "The password was changed while you were connected. Ask the server's owner for the new one."
+                }
+                .into();
+                t.primary = Some(PaneAction::Connect);
+            }
+        }
+        return t;
+    }
+    match phase {
+        Some(Phase::Reconnecting(r)) => {
+            t.secondary = Some(PaneAction::Disconnect);
+            if r.offline {
+                t.note = format!(
+                    "Invid Desktop can't reach the internet, so it only tries {name} every 30 seconds. It reconnects as soon as your connection is back. Your mute and deafen stay as they were."
+                );
+                t.primary = Some(PaneAction::TryNow);
+            } else if let Some(message) = &r.restarting {
+                t.reason =
+                    (!message.is_empty()).then(|| ("Message from the server", message.clone()));
+                t.note = "You'll be reconnected automatically and put back in your channel.".into();
+            } else {
+                t.note = match &r.rejoin {
+                    Some(channel) => {
+                        format!("You'll rejoin {channel} as soon as the connection is back.")
+                    }
+                    None => "Your mute and deafen settings stay as they were.".into(),
+                };
+                t.primary = Some(PaneAction::RetryNow);
+                t.ticks = Some(r.attempt);
+            }
+        }
+        _ => {
+            t.note =
+                "Checking the server's identity and signing in with your Invid account.".into();
+            t.secondary = Some(PaneAction::Cancel);
+        }
+    }
+    t
+}
+
+/// A certificate fingerprint as 1.0.0 printed it: colon-separated hex pairs.
+pub fn fingerprint(bytes: &[u8; 32]) -> String {
+    bytes
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+// ---------------------------------------------------------------------------
+// The channel list (channelList.ts)
+
+/// A channel as the sidebar needs it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Channel<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub voice: bool,
+    pub details: &'a Details,
+    /// Voice: may connect. Text: may send.
+    pub allowed: bool,
+}
+
+pub fn channel(row: &Row) -> Option<Channel<'_>> {
+    match row {
+        Row::Category { .. } => None,
+        Row::Voice {
+            id,
+            name,
+            details,
+            can_connect,
+            ..
+        } => Some(Channel {
+            id,
+            name,
+            voice: true,
+            details,
+            allowed: *can_connect,
+        }),
+        Row::Text {
+            id,
+            name,
+            details,
+            can_send,
+        } => Some(Channel {
+            id,
+            name,
+            voice: false,
+            details,
+            allowed: *can_send,
+        }),
+    }
+}
+
+pub fn find_channel<'a>(rows: &'a [Row], id: &str) -> Option<Channel<'a>> {
+    rows.iter().filter_map(channel).find(|c| c.id == id)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Group<'a> {
+    pub text: Vec<Channel<'a>>,
+    pub voice: Vec<Channel<'a>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CategoryGroup<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub icon: &'a str,
+    pub group: Group<'a>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChannelList<'a> {
+    pub loose: Group<'a>,
+    pub categories: Vec<CategoryGroup<'a>>,
+}
+
+/// Sorts channels into the sidebar's groups, keeping their order within
+/// each (`groupChannels`). The core lists categories in position order.
+pub fn group_channels(rows: &[Row]) -> ChannelList<'_> {
+    let categories: Vec<(&str, &str, &str)> = rows
+        .iter()
+        .filter_map(|r| match r {
+            Row::Category { id, name, icon } => Some((id.as_str(), name.as_str(), icon.as_str())),
+            _ => None,
+        })
+        .collect();
+    let under = |category: Option<&str>| {
+        let inside: Vec<Channel> = rows
+            .iter()
+            .filter_map(channel)
+            .filter(|c| {
+                let own = c
+                    .details
+                    .category
+                    .as_deref()
+                    .filter(|id| categories.iter().any(|k| k.0 == *id));
+                own == category
+            })
+            .collect();
+        Group {
+            text: inside.iter().filter(|c| !c.voice).cloned().collect(),
+            voice: inside.into_iter().filter(|c| c.voice).collect(),
+        }
+    };
+    ChannelList {
+        loose: under(None),
+        categories: categories
+            .iter()
+            .map(|&(id, name, icon)| CategoryGroup {
+                id,
+                name,
+                icon,
+                group: under(Some(id)),
+            })
+            .collect(),
+    }
+}
+
+/// The category icons the server takes (`CATEGORY_ICONS`); others draw as
+/// a folder (`categoryIcon`).
+pub fn category_icon(icon: &str) -> &str {
+    if invid_core::sidebar::CATEGORY_ICONS
+        .iter()
+        .any(|(i, _)| *i == icon)
+    {
+        icon
+    } else {
+        "folder"
+    }
+}
+
+/// The ids of a channel's group (same kind and category), in order.
+pub fn group_of(rows: &[Row], id: &str) -> Vec<String> {
+    let Some(moving) = find_channel(rows, id) else {
+        return Vec::new();
+    };
+    // A category that is gone leaves its channels loose, as the list does.
+    let home = |c: &Channel| -> Option<String> {
+        c.details.category.clone().filter(|cat| {
+            rows.iter()
+                .any(|r| matches!(r, Row::Category { id, .. } if id == cat))
+        })
+    };
+    rows.iter()
+        .filter_map(channel)
+        .filter(|c| c.voice == moving.voice && home(c) == home(&moving))
+        .map(|c| c.id.to_owned())
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    Before,
+    After,
+}
+
+/// A channel's block on screen while dragging: its edges, and the middle
+/// of its own row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DropRow {
+    pub id: String,
+    pub top: f32,
+    pub middle: f32,
+    pub bottom: f32,
+}
+
+/// How far past the first or last row of its group a dragged channel still lands there.
+pub const DROP_REACH: f32 = 18.;
+
+/// Where a channel dragged to height `y` lands among the rows of its group
+/// (`dropSlot`).
+pub fn drop_slot(rows: &[DropRow], y: f32) -> Option<(String, Edge)> {
+    let (first, last) = (rows.first()?, rows.last()?);
+    if y < first.top - DROP_REACH || y > last.bottom + DROP_REACH {
+        return None;
+    }
+    let Some(index) = rows.iter().position(|r| y < r.middle) else {
+        return Some((last.id.clone(), Edge::After));
+    };
+    match index.checked_sub(1).map(|i| &rows[i]) {
+        Some(above) if y <= above.bottom => Some((above.id.clone(), Edge::After)),
+        _ => Some((rows[index].id.clone(), Edge::Before)),
+    }
+}
+
+/// The row whose place a channel takes when dropped before or after
+/// `target` in `group` (the core's `Destination::Row`), or None when nothing
+/// would change.
+pub fn drop_target(group: &[String], moving: &str, target: &str, edge: Edge) -> Option<String> {
+    let from = group.iter().position(|id| id == moving)?;
+    let mut rest: Vec<&String> = group.iter().filter(|id| *id != moving).collect();
+    let at = rest.iter().position(|id| *id == target)? + usize::from(edge == Edge::After);
+    rest.insert(at.min(rest.len()), &group[from]);
+    let to = rest.iter().position(|id| *id == moving)?;
+    (to != from).then(|| group[to].clone())
+}
+
+// ---------------------------------------------------------------------------
+// Badges and people
+
+/// A channel row's count: mentions in red, otherwise unread in grey.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Mark {
+    None,
+    Unread(usize),
+    Mentions(usize),
+}
+
+impl Mark {
+    pub fn text(&self) -> String {
+        let n = |n: usize| {
+            if n > 99 {
+                "99+".to_string()
+            } else {
+                n.to_string()
+            }
+        };
+        match self {
+            Mark::None => String::new(),
+            Mark::Unread(c) => n(*c),
+            Mark::Mentions(c) => format!("@{}", n(*c)),
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Mark::None => String::new(),
+            Mark::Unread(c) => format!("{c} unread"),
+            Mark::Mentions(1) => "1 mention".into(),
+            Mark::Mentions(c) => format!("{c} mentions"),
+        }
+    }
+}
+
+/// Unread and mentions for a channel's row; a muted channel shows mentions
+/// but no unread, and the channel on screen shows no unread (`marks`).
+pub fn mark(unread: usize, mentions: usize, muted: bool, shown: bool) -> Mark {
+    let unread = if shown || muted { 0 } else { unread };
+    if mentions > 0 {
+        Mark::Mentions(mentions)
+    } else if unread > 0 {
+        Mark::Unread(unread)
+    } else {
+        Mark::None
+    }
+}
+
+/// The people not in a voice channel, and those in one this person can't
+/// see, grouped as the sidebar lists them.
+#[derive(Default)]
+pub struct People<'a> {
+    pub unseen: Vec<&'a Member>,
+    /// Hoisted roles, highest first, with their people.
+    pub hoisted: Vec<(&'a Role, Vec<&'a Member>)>,
+    pub rest: Vec<&'a Member>,
+}
+
+pub fn people<'a>(members: &'a [Member], rows: &[Row], community: &'a Community) -> People<'a> {
+    let visible = |id: &str| rows.iter().filter_map(channel).any(|c| c.id == id);
+    let mut out = People::default();
+    for m in members {
+        match m.channel_id.as_deref() {
+            Some(id) if !visible(id) => out.unseen.push(m),
+            Some(_) => {}
+            None => match roles_held(&community.roles, &m.roles, m.admin)
+                .into_iter()
+                .find(|r| r.hoist && r.id != "everyone")
+            {
+                Some(role) => match out.hoisted.iter_mut().find(|(r, _)| r.id == role.id) {
+                    Some((_, list)) => list.push(m),
+                    None => out.hoisted.push((role, vec![m])),
+                },
+                None => out.rest.push(m),
+            },
+        }
+    }
+    out.hoisted.sort_by_key(|h| std::cmp::Reverse(h.0.position));
+    out
+}
+
+/// Three bars, as a phone shows signal (`signalLevel`): None without figures.
+pub fn signal_level(q: Option<&Quality>) -> Option<u8> {
+    let q = q?;
+    if q.ping.is_none() && q.loss.is_none() {
+        return None;
+    }
+    let ping = q.ping.unwrap_or(0);
+    let loss = q.loss.unwrap_or(0.);
+    Some(if loss >= 5. || ping >= 250 {
+        1
+    } else if loss >= 1. || ping >= 120 {
+        2
+    } else {
+        3
+    })
+}
+
+/// "Ping 42 ms · 0.5% packet loss" (`qualityText`).
+pub fn quality_text(q: &Quality) -> String {
+    let mut parts = Vec::new();
+    if let Some(p) = q.ping {
+        parts.push(format!("Ping {p} ms"));
+    }
+    if let Some(l) = q.loss {
+        parts.push(format!("{}% packet loss", trim_float(l)));
+    }
+    parts.join(" · ")
+}
+
+fn trim_float(v: f32) -> String {
+    let s = format!("{v}");
+    s.strip_suffix(".0").map(str::to_owned).unwrap_or(s)
+}
+
+pub fn signal_label(q: &Quality) -> Option<String> {
+    let level = signal_level(Some(q))?;
+    Some(format!(
+        "Connection {}: {}",
+        ["", "poor", "fair", "good"][level as usize],
+        quality_text(q)
+    ))
+}
+
+/// What a person's row says to a screen reader (`MemberRow`'s status).
+pub fn member_status(
+    m: &Member,
+    elsewhere: bool,
+    timed_out: bool,
+    speaking: bool,
+    keys_changed: bool,
+) -> String {
+    let parts: Vec<&str> = [
+        (elsewhere, "in voice on your other device, not this one"),
+        (m.away, "away"),
+        (timed_out, "timed out"),
+        (m.server_muted, "muted by an admin"),
+        (m.deafened, "deafened"),
+        (m.muted && !m.deafened, "muted"),
+        (speaking, "talking"),
+        (keys_changed, "security keys changed"),
+    ]
+    .into_iter()
+    .filter_map(|(on, s)| on.then_some(s))
+    .collect();
+    if parts.is_empty() {
+        m.username.clone()
+    } else {
+        format!("{}, {}", m.username, parts.join(", "))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Permissions (permissions.ts)
+
+pub fn has(standing: &Standing, key: &str) -> bool {
+    standing.permissions.iter().any(|k| k == "*" || k == key)
+}
+
+pub fn is_admin(standing: &Standing) -> bool {
+    standing.admin || has(standing, "*")
+}
+
+fn position(standing: &Standing, roles: &[String], admin: bool) -> i64 {
+    standing
+        .positions
+        .iter()
+        .filter(|(id, _)| id != "everyone" && (roles.contains(id) || (admin && id == "admin")))
+        .map(|(_, p)| *p)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Whether this person ranks above `target` (`outranks`).
+pub fn outranks(standing: &Standing, target: u64, roles: &[String], admin: bool) -> bool {
+    if target == standing.me {
+        return false;
+    }
+    is_admin(standing)
+        || position(standing, roles, admin) < position(standing, &standing.roles, standing.admin)
+}
+
+// ---------------------------------------------------------------------------
+// Menus (menus.ts)
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum MenuEntry<A> {
+    Item {
+        action: A,
+        icon: &'static str,
+        label: String,
+        danger: bool,
+        disabled: bool,
+        hint: Option<String>,
+    },
+    Rule,
+}
+
+fn item<A>(action: A, icon: &'static str, label: impl Into<String>) -> MenuEntry<A> {
+    MenuEntry::Item {
+        action,
+        icon,
+        label: label.into(),
+        danger: false,
+        disabled: false,
+        hint: None,
+    }
+}
+
+fn danger<A>(action: A, icon: &'static str, label: &str) -> MenuEntry<A> {
+    MenuEntry::Item {
+        action,
+        icon,
+        label: label.into(),
+        danger: true,
+        disabled: false,
+        hint: None,
+    }
+}
+
+/// Drops rules at either end and doubled rules, as `openMenu` did with
+/// its `false` entries.
+pub fn tidy<A>(entries: Vec<MenuEntry<A>>) -> Vec<MenuEntry<A>> {
+    let mut out: Vec<MenuEntry<A>> = Vec::with_capacity(entries.len());
+    for e in entries {
+        if matches!(e, MenuEntry::Rule) && matches!(out.last(), None | Some(MenuEntry::Rule)) {
+            continue;
+        }
+        out.push(e);
+    }
+    while matches!(out.last(), Some(MenuEntry::Rule)) {
+        out.pop();
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelAction {
+    Leave,
+    Join,
+    Files,
+    Notifications,
+    Edit,
+    Permissions,
+    MakeDefault,
+    Delete,
+}
+
+pub struct ChannelMenu {
+    pub voice: bool,
+    pub mine: bool,
+    pub may_join: bool,
+    pub service_running: bool,
+    pub manage: bool,
+    pub is_default: bool,
+}
+
+pub fn channel_menu(c: &ChannelMenu) -> Vec<MenuEntry<ChannelAction>> {
+    let mut out = Vec::new();
+    if c.voice {
+        if c.mine {
+            out.push(item(ChannelAction::Leave, "logout", "Leave channel"));
+        } else {
+            out.push(MenuEntry::Item {
+                action: ChannelAction::Join,
+                icon: if c.may_join { "volume_up" } else { "lock" },
+                label: "Join channel".into(),
+                danger: false,
+                disabled: !c.service_running || !c.may_join,
+                hint: None,
+            });
+        }
+    }
+    out.push(item(ChannelAction::Files, "folder", "Files"));
+    out.push(item(
+        ChannelAction::Notifications,
+        "notifications",
+        "Notifications…",
+    ));
+    out.push(MenuEntry::Rule);
+    if c.manage {
+        out.push(item(ChannelAction::Edit, "edit", "Edit channel"));
+        out.push(item(ChannelAction::Permissions, "lock", "Permissions"));
+        if c.voice && !c.is_default {
+            out.push(item(
+                ChannelAction::MakeDefault,
+                "star",
+                "Make default channel",
+            ));
+        }
+        if !c.is_default {
+            out.push(danger(ChannelAction::Delete, "delete", "Delete channel"));
+        }
+    }
+    tidy(out)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CategoryAction {
+    Edit,
+    Delete,
+}
+
+pub fn category_menu() -> Vec<MenuEntry<CategoryAction>> {
+    vec![
+        item(CategoryAction::Edit, "edit", "Edit category"),
+        danger(CategoryAction::Delete, "delete", "Delete category"),
+    ]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemberAction {
+    Info,
+    Profile,
+    MuteForMe,
+    UnmuteForMe,
+    Volume,
+    Poke,
+    SetAway,
+    ComeBack,
+    MoveHere,
+    RemoveFromChannel,
+    ServerMute,
+    Timeout,
+    Roles,
+    Kick,
+    Ban,
+}
+
+/// What the person's menu knows about them and about this person.
+pub struct MemberMenu<'a> {
+    pub standing: &'a Standing,
+    pub target: u64,
+    pub roles: &'a [String],
+    pub admin: bool,
+    pub offline: bool,
+    pub muted_for_me: bool,
+    pub away_now: bool,
+    pub server_muted: bool,
+    pub target_channel: Option<&'a str>,
+    pub my_channel: Option<&'a str>,
+    /// Until when they are timed out, as words, when they are now.
+    pub timed_out_until: Option<String>,
+}
+
+pub fn member_menu(m: &MemberMenu) -> Vec<MenuEntry<MemberAction>> {
+    let s = m.standing;
+    let me = m.target == s.me;
+    let over = outranks(s, m.target, m.roles, m.admin);
+    let role_manager = has(s, "role.manage") && (over || (me && is_admin(s)));
+    let mut out = Vec::new();
+    if !m.offline {
+        out.push(item(MemberAction::Info, "info", "Client info"));
+    }
+    out.push(item(MemberAction::Profile, "person", "View profile"));
+    if !me {
+        out.push(if m.muted_for_me {
+            item(MemberAction::UnmuteForMe, "volume_up", "Unmute for me")
+        } else {
+            item(MemberAction::MuteForMe, "volume_off", "Mute for me")
+        });
+        out.push(item(MemberAction::Volume, "tune", "Volume"));
+        if !m.offline && has(s, "member.poke") {
+            out.push(item(MemberAction::Poke, "notifications_active", "Poke…"));
+        }
+    } else {
+        out.push(if m.away_now {
+            item(MemberAction::ComeBack, "schedule", "Come back")
+        } else {
+            item(MemberAction::SetAway, "schedule", "Set away")
+        });
+    }
+    out.push(MenuEntry::Rule);
+    let can_move = has(s, "member.move");
+    if !me
+        && !m.offline
+        && over
+        && can_move
+        && m.my_channel.is_some()
+        && m.target_channel != m.my_channel
+    {
+        out.push(item(
+            MemberAction::MoveHere,
+            "swap_horiz",
+            "Move to my channel",
+        ));
+    }
+    if !me && over && can_move && m.target_channel.is_some() {
+        out.push(item(
+            MemberAction::RemoveFromChannel,
+            "logout",
+            "Remove from channel",
+        ));
+    }
+    if !m.offline && (over || (me && is_admin(s))) && has(s, "member.mute") {
+        out.push(item(
+            MemberAction::ServerMute,
+            "mic",
+            if m.server_muted {
+                "Remove server mute"
+            } else {
+                "Server mute"
+            },
+        ));
+    }
+    if !me && over && has(s, "member.mute") {
+        out.push(item(
+            MemberAction::Timeout,
+            "timer",
+            match &m.timed_out_until {
+                Some(until) => format!("Time out (until {until})…"),
+                None => "Time out…".into(),
+            },
+        ));
+    }
+    if role_manager {
+        out.push(item(MemberAction::Roles, "shield", "Roles…"));
+    }
+    out.push(MenuEntry::Rule);
+    if !me && !m.offline && over && has(s, "member.kick") {
+        out.push(danger(MemberAction::Kick, "person_remove", "Kick"));
+    }
+    if !me && over && has(s, "member.ban") {
+        out.push(danger(MemberAction::Ban, "block", "Ban"));
+    }
+    tidy(out)
+}
+
+/// Time-out lengths offered on a person's menu, in minutes.
+pub const TIMEOUTS: [(&str, u32); 4] = [
+    ("5 minutes", 5),
+    ("1 hour", 60),
+    ("1 day", 1440),
+    ("1 week", 10080),
+];
+
+/// A custom time-out from its field: whole minutes from 1 to a week.
+pub fn timeout_minutes(value: &str) -> Result<u32, &'static str> {
+    match value.trim().parse::<u32>() {
+        Ok(m) if (1..=10080).contains(&m) => Ok(m),
+        _ => Err("Enter a whole number of minutes from 1 to 10080 (a week)."),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The voice bar (VoiceBar.tsx)
+
+/// What the voice bar's name says.
+#[allow(clippy::too_many_arguments)]
+pub fn voice_bar_where(
+    lost: bool,
+    phase: Option<&Phase>,
+    voice_off: bool,
+    channel: Option<&str>,
+    elsewhere: bool,
+) -> String {
+    if lost {
+        return "Connection lost".into();
+    }
+    match phase {
+        Some(Phase::Reconnecting(r)) => {
+            return if r.offline {
+                "No internet"
+            } else if r.restarting.is_some() && r.attempt == 1 {
+                "Restarting…"
+            } else {
+                "Reconnecting…"
+            }
+            .into();
+        }
+        Some(Phase::Connecting) => return "Connecting…".into(),
+        None => {}
+    }
+    if voice_off {
+        "Voice is offline".into()
+    } else if let Some(c) = channel {
+        c.into()
+    } else if elsewhere {
+        "Voice is on your other device".into()
+    } else {
+        "Not in a channel".into()
+    }
+}
+
+/// How this person's voice is (`voiceStatusLabel`): "Securing voice…"
+/// until the core says the group key is confirmed, then "Voice connected".
+pub fn voice_status_label(v: &invid_core::voice::Voice) -> String {
+    if v.channel.is_none() {
+        "Not connected"
+    } else if v.joining {
+        "Connecting voice"
+    } else if !v.secured {
+        "Securing voice…"
+    } else {
+        "Voice connected"
+    }
+    .into()
+}
+
+/// Slow mode as the header shows it: "30s", "2m", "1h", "1m 30s".
+pub fn slowmode_label(seconds: u32) -> String {
+    const CHOICES: [(u32, &str); 14] = [
+        (0, "Off"),
+        (5, "5s"),
+        (10, "10s"),
+        (15, "15s"),
+        (30, "30s"),
+        (60, "1m"),
+        (120, "2m"),
+        (300, "5m"),
+        (600, "10m"),
+        (900, "15m"),
+        (1800, "30m"),
+        (3600, "1h"),
+        (7200, "2h"),
+        (21600, "6h"),
+    ];
+    if let Some((_, label)) = CHOICES.iter().find(|(s, _)| *s == seconds) {
+        return (*label).into();
+    }
+    let parts = [
+        (seconds / 3600, "h"),
+        ((seconds % 3600) / 60, "m"),
+        (seconds % 60, "s"),
+    ];
+    let text: Vec<String> = parts
+        .iter()
+        .filter(|(v, _)| *v > 0)
+        .map(|(v, u)| format!("{v}{u}"))
+        .collect();
+    if text.is_empty() {
+        "Off".into()
+    } else {
+        text.join(" ")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hotkeys (hotkeys.ts)
+
+/// Which actions share a key combination with another, by index.
+pub fn hotkey_conflicts(keys: &[(usize, &str)]) -> Vec<usize> {
+    let norm = |k: &str| {
+        let mut parts: Vec<String> = k.split('+').map(|p| p.to_ascii_lowercase()).collect();
+        let key = parts.pop().unwrap_or_default();
+        parts.sort();
+        parts.push(key);
+        parts.join("+")
+    };
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut out = Vec::new();
+    for &(i, k) in keys {
+        if k.is_empty() {
+            continue;
+        }
+        if let Some(&first) = seen.get(&norm(k)) {
+            if !out.contains(&first) {
+                out.push(first);
+            }
+            out.push(i);
+        } else {
+            seen.insert(norm(k), i);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// A stored combination for people: "Control+Shift+KeyM" → "Ctrl + Shift + M".
+pub fn hotkey_label(keys: &str) -> String {
+    keys.split('+')
+        .map(|p| match p {
+            "Control" => "Ctrl".to_string(),
+            "Super" | "Meta" => "Super".into(),
+            p if p.starts_with("Key") && p.len() == 4 => p[3..].into(),
+            p if p.starts_with("Digit") && p.len() == 6 => p[5..].into(),
+            p => p.into(),
+        })
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
+/// Who someone is in the Members panel (`userList.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Presence {
+    Online,
+    Away,
+    Offline,
+}
+
+/// One person in the Members panel: connected now, or known only.
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub id: u64,
+    pub name: String,
+    pub presence: Presence,
+    /// Role ids held (Admin's carried by `admin`).
+    pub roles: Vec<String>,
+    pub admin: bool,
+    pub channel: Option<String>,
+    pub away_message: String,
+    pub avatar: Option<String>,
+    pub last_seen: Option<u64>,
+}
+
+/// The highest role position someone holds, Admin above all.
+fn entry_rank(roles: &[Role], held: &[String], admin: bool) -> i64 {
+    if admin {
+        return i64::MAX;
+    }
+    roles
+        .iter()
+        .filter(|r| held.contains(&r.id))
+        .map(|r| r.position)
+        .max()
+        .unwrap_or(i64::MIN)
+}
+
+/// Everyone known and everyone connected, once each: online, away and
+/// offline, each highest role first, then by name ignoring case
+/// (`groupUsers`). The live member's name and roles win.
+pub fn group_users(
+    known: Option<&[invid_core::community::KnownMember]>,
+    live: &[Member],
+    roles: &[Role],
+) -> [Vec<Entry>; 3] {
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let from_live = |m: &Member, last_seen| Entry {
+        id: m.id,
+        name: m.username.clone(),
+        presence: if m.away {
+            Presence::Away
+        } else {
+            Presence::Online
+        },
+        roles: m.roles.clone(),
+        admin: m.admin,
+        channel: m.channel_id.clone(),
+        away_message: m.away_message.clone(),
+        avatar: m.avatar.clone(),
+        last_seen,
+    };
+    for k in known.unwrap_or_default() {
+        if !seen.insert(k.user_id) {
+            continue;
+        }
+        entries.push(match live.iter().find(|m| m.id == k.user_id) {
+            Some(m) => from_live(m, k.last_seen),
+            None => Entry {
+                id: k.user_id,
+                name: k.name.clone(),
+                presence: Presence::Offline,
+                roles: k
+                    .role_ids
+                    .iter()
+                    .filter(|r| *r != "admin")
+                    .cloned()
+                    .collect(),
+                admin: k.role_ids.iter().any(|r| r == "admin"),
+                channel: None,
+                away_message: String::new(),
+                avatar: None,
+                last_seen: k.last_seen,
+            },
+        });
+    }
+    for m in live {
+        if seen.insert(m.id) {
+            entries.push(from_live(m, None));
+        }
+    }
+    entries.sort_by(|a, b| {
+        entry_rank(roles, &b.roles, b.admin)
+            .cmp(&entry_rank(roles, &a.roles, a.admin))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then(a.id.cmp(&b.id))
+    });
+    let mut groups: [Vec<Entry>; 3] = Default::default();
+    for e in entries {
+        let at = match e.presence {
+            Presence::Online => 0,
+            Presence::Away => 1,
+            Presence::Offline => 2,
+        };
+        groups[at].push(e);
+    }
+    groups
+}
+
+/// "Last seen 5 minutes ago" (`lastSeenLabel`); times in ms.
+pub fn last_seen_label(at: u64, now: u64) -> String {
+    let minutes = now.saturating_sub(at) / 60_000;
+    let plural = |n: u64, unit: &str| format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" });
+    if minutes < 1 {
+        return "Last seen just now".into();
+    }
+    if minutes < 60 {
+        return format!("Last seen {}", plural(minutes, "minute"));
+    }
+    let hours = minutes / 60;
+    if hours < 24 {
+        return format!("Last seen {}", plural(hours, "hour"));
+    }
+    let days = hours / 24;
+    if days == 1 {
+        return "Last seen yesterday".into();
+    }
+    if days < 30 {
+        return format!("Last seen {}", plural(days, "day"));
+    }
+    let months = days / 30;
+    if months < 12 {
+        return format!("Last seen {}", plural(months, "month"));
+    }
+    "Last seen over a year ago".into()
+}
+
+/// "3 online · 12 members", or only who is online until the list loads.
+pub fn member_summary(groups: &[Vec<Entry>; 3], loaded: bool) -> String {
+    let online = groups[0].len() + groups[1].len();
+    let total = online + groups[2].len();
+    if loaded {
+        format!(
+            "{online} online · {total} {}",
+            if total == 1 { "member" } else { "members" }
+        )
+    } else {
+        format!("{online} online")
+    }
+}
+
+/// Whether a name has the search in it, ignoring case (`nameMatches`).
+pub fn name_matches(name: &str, query: &str) -> bool {
+    let needle = query.trim().to_lowercase();
+    needle.is_empty() || name.to_lowercase().contains(&needle)
+}
+
+/// A Members panel section: its label, a role's colour, its presence.
+pub struct Section {
+    pub key: String,
+    pub label: String,
+    pub colour: Option<String>,
+    pub presence: Option<Presence>,
+    pub entries: Vec<Entry>,
+}
+
+/// The sections by presence (Online, Idle, Offline) or by highest role,
+/// "No role" last; empty ones left out (`memberSections`).
+pub fn member_sections(
+    groups: &[Vec<Entry>; 3],
+    roles: &[Role],
+    by_role: bool,
+    query: &str,
+) -> Vec<Section> {
+    let keep = |list: &[Entry]| -> Vec<Entry> {
+        list.iter()
+            .filter(|e| name_matches(&e.name, query))
+            .cloned()
+            .collect()
+    };
+    if !by_role {
+        return [
+            (Presence::Online, "Online", 0),
+            (Presence::Away, "Idle", 1),
+            (Presence::Offline, "Offline", 2),
+        ]
+        .into_iter()
+        .map(|(p, label, at)| Section {
+            key: label.to_lowercase(),
+            label: label.into(),
+            colour: None,
+            presence: Some(p),
+            entries: keep(&groups[at]),
+        })
+        .filter(|s| !s.entries.is_empty())
+        .collect();
+    }
+    let mut ranked: Vec<Section> = Vec::new();
+    let mut none = Section {
+        key: "none".into(),
+        label: "No role".into(),
+        colour: None,
+        presence: None,
+        entries: Vec::new(),
+    };
+    let all: Vec<Entry> = groups.iter().flat_map(|g| keep(g)).collect();
+    for e in all {
+        let top = roles_held(roles, &e.roles, e.admin).into_iter().next();
+        match top {
+            None => none.entries.push(e),
+            Some(r) => match ranked.iter_mut().find(|s| s.key == r.id) {
+                Some(s) => s.entries.push(e),
+                None => ranked.push(Section {
+                    key: r.id.clone(),
+                    label: r.name.clone(),
+                    colour: r.colour.clone(),
+                    presence: None,
+                    entries: vec![e],
+                }),
+            },
+        }
+    }
+    let position = |id: &str| roles.iter().find(|r| r.id == id).map_or(0, |r| r.position);
+    ranked.sort_by_key(|s| {
+        std::cmp::Reverse(if s.key == "admin" {
+            i64::MAX
+        } else {
+            position(&s.key)
+        })
+    });
+    ranked.push(none);
+    ranked.retain(|s| !s.entries.is_empty());
+    ranked
+}
+
+/// The roles someone holds, highest first, Admin first of all (`rolesOf`).
+pub fn roles_held<'a>(roles: &'a [Role], held: &[String], admin: bool) -> Vec<&'a Role> {
+    let mut out: Vec<&Role> = roles
+        .iter()
+        .filter(|r| held.contains(&r.id) || (admin && r.id == "admin"))
+        .collect();
+    out.sort_by_key(|r| {
+        std::cmp::Reverse(if r.id == "admin" {
+            i64::MAX
+        } else {
+            r.position
+        })
+    });
+    out
+}
+
+/// "1,240" as en-US writes it.
+pub fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The search panel's line: "3 results · Searched 1,240 messages in 3
+/// channels · Stopped" (`SearchPanel`).
+pub fn search_summary(status: &invid_core::text::search::Status) -> String {
+    let plural = |n: usize, one: &str, many: &str| {
+        format!("{} {}", thousands(n), if n == 1 { one } else { many })
+    };
+    let mut out = String::new();
+    if !status.running {
+        out.push_str(&format!(
+            "{}{} {} · ",
+            thousands(status.results.len()),
+            if status.capped { "+" } else { "" },
+            if status.results.len() == 1 {
+                "result"
+            } else {
+                "results"
+            }
+        ));
+    }
+    out.push_str(&format!(
+        "Searched {} in {}",
+        plural(status.searched, "message", "messages"),
+        plural(status.channels, "channel", "channels")
+    ));
+    if status.stopped {
+        out.push_str(" · Stopped");
+    }
+    out
+}
+
+#[cfg(test)]
+mod search_summary_tests {
+    use super::*;
+
+    #[test]
+    fn reads_like_1_0_0() {
+        assert_eq!(thousands(1240), "1,240");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1_000_000), "1,000,000");
+        let mut s = invid_core::text::search::Status {
+            running: true,
+            searched: 1,
+            channels: 3,
+            ..Default::default()
+        };
+        assert_eq!(search_summary(&s), "Searched 1 message in 3 channels");
+        s.running = false;
+        s.stopped = true;
+        assert_eq!(
+            search_summary(&s),
+            "0 results · Searched 1 message in 3 channels · Stopped"
+        );
+    }
+}
+
+#[cfg(test)]
+mod members_panel_tests {
+    use super::*;
+
+    fn live(id: u64, name: &str, away: bool) -> Member {
+        Member {
+            id,
+            username: name.into(),
+            devices: 1,
+            muted: false,
+            deafened: false,
+            server_muted: false,
+            away,
+            admin: false,
+            channel_id: None,
+            roles: Vec::new(),
+            avatar: None,
+            away_message: String::new(),
+            timeout_until: None,
+        }
+    }
+
+    fn known(user_id: u64, name: &str, roles: &[&str]) -> invid_core::community::KnownMember {
+        invid_core::community::KnownMember {
+            user_id,
+            name: name.into(),
+            role_ids: roles.iter().map(|r| r.to_string()).collect(),
+            last_seen: Some(0),
+            timeout_until: None,
+        }
+    }
+
+    #[test]
+    fn everyone_once_by_presence_then_rank_then_name() {
+        let mut ana = live(1, "ana", false);
+        ana.admin = true;
+        let list = [
+            known(2, "Ben", &[]),
+            known(1, "ana", &["admin"]),
+            known(3, "cara", &[]),
+        ];
+        let members = [ana, live(4, "dana", false), live(3, "cara", true)];
+        let groups = group_users(Some(&list), &members, &[]);
+        let names = |g: &Vec<Entry>| g.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&groups[0]), ["ana", "dana"]);
+        assert_eq!(names(&groups[1]), ["cara"]);
+        assert_eq!(names(&groups[2]), ["Ben"]);
+        assert_eq!(member_summary(&groups, true), "3 online · 4 members");
+        assert_eq!(member_summary(&groups, false), "3 online");
+        let sections = member_sections(&groups, &[], false, "a");
+        assert_eq!(
+            sections
+                .iter()
+                .map(|s| s.label.as_str())
+                .collect::<Vec<_>>(),
+            ["Online", "Idle"]
+        );
+        let by_role = member_sections(&groups, &[], true, "");
+        assert_eq!(by_role.len(), 1);
+        assert_eq!(by_role[0].label, "No role");
+    }
+
+    #[test]
+    fn last_seen_reads_like_1_0_0() {
+        let minute = 60_000;
+        assert_eq!(last_seen_label(0, 30_000), "Last seen just now");
+        assert_eq!(last_seen_label(0, minute), "Last seen 1 minute ago");
+        assert_eq!(last_seen_label(0, 5 * minute), "Last seen 5 minutes ago");
+        assert_eq!(last_seen_label(0, 120 * minute), "Last seen 2 hours ago");
+        assert_eq!(last_seen_label(0, 30 * 60 * minute), "Last seen yesterday");
+        assert_eq!(
+            last_seen_label(0, 24 * 60 * 3 * minute),
+            "Last seen 3 days ago"
+        );
+        assert_eq!(
+            last_seen_label(0, 24 * 60 * 400 * minute),
+            "Last seen over a year ago"
+        );
+    }
+}
+
+#[cfg(test)]
+mod slow_tests {
+    #[test]
+    fn slow_mode_reads_like_1_0_0() {
+        assert_eq!(super::slowmode_label(30), "30s");
+        assert_eq!(super::slowmode_label(90), "1m 30s");
+        assert_eq!(super::slowmode_label(3600), "1h");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initials_follow_util_ts() {
+        assert_eq!(server_initials("Friday Night Squad"), "FN");
+        assert_eq!(server_initials("voice.example.com"), "VE");
+        assert_eq!(server_initials("203.0.113.10"), "20");
+        assert_eq!(server_initials("lan"), "LA");
+        assert_eq!(server_initials("—"), "?");
+    }
+
+    #[test]
+    fn sizes_and_durations_read_as_1_0_0() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(8_500), "8.3 KB");
+        assert_eq!(format_bytes(120 * 1024 * 1024), "120 MB");
+        assert_eq!(duration(45_000), "45s");
+        assert_eq!(duration(185_000), "3m 05s");
+        assert_eq!(duration(7_385_000), "2h 03m 05s");
+        assert_eq!(percent(4.25), "4.2%");
+        assert_eq!(percent(12.4), "12%");
+        assert_eq!(clock(7.9), "0:07");
+        assert_eq!(clock(3725.), "1:02:05");
+    }
+
+    #[test]
+    fn reconnect_states_have_their_words_and_rings() {
+        let r = Reconnect {
+            attempt: 3,
+            ..Default::default()
+        };
+        let v =
+            connection_view(Some(&Phase::Reconnecting(r.clone())), None, "Squad", "a:1").unwrap();
+        assert_eq!(v.status, "Awaiting connect retry 3 of 15");
+        assert_eq!(v.ring, Ring::Drain);
+        assert_eq!(v.sub, "Reconnecting · attempt 3 of 15");
+        let trying = Reconnect { trying: true, ..r };
+        let v = connection_view(Some(&Phase::Reconnecting(trying)), None, "Squad", "a").unwrap();
+        assert_eq!(v.status, "Reconnecting… attempt 3 of 15");
+        assert!(v.busy);
+        let restart = Reconnect {
+            attempt: 1,
+            restarting: Some("Back in 5".into()),
+            ..Default::default()
+        };
+        let v = connection_view(
+            Some(&Phase::Reconnecting(restart.clone())),
+            None,
+            "Squad",
+            "a",
+        )
+        .unwrap();
+        assert_eq!(v.sub, "Restarting · reconnecting automatically");
+        assert!(!counting(&restart));
+        let t = pane_text(Some(&Phase::Reconnecting(restart)), None, "Squad");
+        assert_eq!(
+            t.reason,
+            Some(("Message from the server", "Back in 5".into()))
+        );
+        assert_eq!(t.primary, None);
+        let off = Reconnect {
+            offline: true,
+            ..Default::default()
+        };
+        let v = connection_view(Some(&Phase::Reconnecting(off)), None, "S", "a").unwrap();
+        assert_eq!((v.tone, v.ring), (Tone::Idle, Ring::Breathe));
+        assert!(connection_view(None, None, "S", "a").is_none());
+    }
+
+    #[test]
+    fn ended_states_offer_their_actions() {
+        let t = pane_text(None, Some(&Ended::Kicked("spam".into())), "Squad");
+        assert_eq!(t.reason, Some(("Reason", "spam".into())));
+        assert_eq!(t.primary, Some(PaneAction::ConnectAgain));
+        assert_eq!(t.secondary, Some(PaneAction::Close));
+        let t = pane_text(None, Some(&Ended::GaveUp(String::new())), "Squad");
+        assert_eq!(t.primary, Some(PaneAction::TryAgain));
+        assert_eq!(t.ticks, Some(16));
+        assert_eq!(ticks(16).iter().filter(|t| **t == Tick::Used).count(), 15);
+        let t = pane_text(None, Some(&Ended::GaveUp("Server full".into())), "Squad");
+        assert_eq!(t.primary, None);
+        let v = connection_view(None, Some(&Ended::Banned(String::new())), "Squad", "a").unwrap();
+        assert_eq!(v.status, "You were banned from Squad");
+        let v =
+            connection_view(None, Some(&Ended::Password { wrong: true }), "Squad", "a").unwrap();
+        assert_eq!(v.status, "Squad didn't accept that password");
+    }
+
+    #[test]
+    fn countdown_text_rounds_up() {
+        assert_eq!(countdown_text(false, Some(12)), "Next try in 12s");
+        assert_eq!(countdown_text(true, Some(12)), "Trying now");
+        assert_eq!(countdown_text(false, None), "Trying now");
+        assert_eq!(seconds_until(std::time::Duration::from_millis(11_001)), 12);
+        assert_eq!(seconds_until(std::time::Duration::ZERO), 0);
+    }
+
+    fn rows() -> Vec<Row> {
+        let d = |cat: Option<&str>| Details {
+            category: cat.map(Into::into),
+            ..Default::default()
+        };
+        vec![
+            Row::Text {
+                id: "t1".into(),
+                name: "general".into(),
+                details: d(None),
+                can_send: true,
+            },
+            Row::Voice {
+                id: "v1".into(),
+                name: "Lobby".into(),
+                details: d(None),
+                can_connect: true,
+                can_speak: true,
+            },
+            Row::Voice {
+                id: "v2".into(),
+                name: "Gaming".into(),
+                details: d(None),
+                can_connect: true,
+                can_speak: true,
+            },
+            Row::Category {
+                id: "c".into(),
+                name: "Team".into(),
+                icon: "sports_esports".into(),
+            },
+            Row::Voice {
+                id: "v3".into(),
+                name: "Scrim".into(),
+                details: d(Some("c")),
+                can_connect: true,
+                can_speak: true,
+            },
+            Row::Text {
+                id: "t2".into(),
+                name: "plans".into(),
+                details: d(Some("c")),
+                can_send: true,
+            },
+            Row::Voice {
+                id: "v4".into(),
+                name: "Stray".into(),
+                details: d(Some("gone")),
+                can_connect: true,
+                can_speak: true,
+            },
+        ]
+    }
+
+    #[test]
+    fn channels_group_like_discord() {
+        let rows = rows();
+        let list = group_channels(&rows);
+        fn ids<'a>(g: &[Channel<'a>]) -> Vec<&'a str> {
+            g.iter().map(|c| c.id).collect()
+        }
+        assert_eq!(ids(&list.loose.text), ["t1"]);
+        assert_eq!(ids(&list.loose.voice), ["v1", "v2", "v4"]);
+        assert_eq!(list.categories.len(), 1);
+        assert_eq!(ids(&list.categories[0].group.text), ["t2"]);
+        assert_eq!(ids(&list.categories[0].group.voice), ["v3"]);
+        assert_eq!(category_icon("sports_esports"), "sports_esports");
+        assert_eq!(category_icon("rocket"), "folder");
+    }
+
+    #[test]
+    fn drag_targets() {
+        let r = |id: &str, top: f32| DropRow {
+            id: id.into(),
+            top,
+            middle: top + 18.,
+            bottom: top + 36.,
+        };
+        let slots = [r("a", 0.), r("b", 40.), r("c", 80.)];
+        assert_eq!(drop_slot(&slots, -30.), None);
+        assert_eq!(drop_slot(&slots, -10.), Some(("a".into(), Edge::Before)));
+        assert_eq!(drop_slot(&slots, 30.), Some(("a".into(), Edge::After)));
+        assert_eq!(drop_slot(&slots, 38.), Some(("b".into(), Edge::Before)));
+        assert_eq!(drop_slot(&slots, 130.), Some(("c".into(), Edge::After)));
+        assert_eq!(drop_slot(&slots, 140.), None);
+        let g: Vec<String> = ["a", "b", "c", "d"].map(String::from).to_vec();
+        assert_eq!(drop_target(&g, "a", "c", Edge::After), Some("c".into()));
+        assert_eq!(drop_target(&g, "a", "c", Edge::Before), Some("b".into()));
+        assert_eq!(drop_target(&g, "d", "a", Edge::Before), Some("a".into()));
+        assert_eq!(drop_target(&g, "b", "a", Edge::After), None);
+        assert_eq!(drop_target(&g, "b", "c", Edge::Before), None);
+        assert_eq!(group_of(&rows(), "v2"), ["v1", "v2", "v4"]);
+    }
+
+    #[test]
+    fn badges() {
+        assert_eq!(mark(3, 0, false, false), Mark::Unread(3));
+        assert_eq!(mark(3, 0, true, false), Mark::None);
+        assert_eq!(mark(3, 0, false, true), Mark::None);
+        assert_eq!(mark(3, 2, true, true), Mark::Mentions(2));
+        assert_eq!(Mark::Mentions(120).text(), "@99+");
+        assert_eq!(Mark::Unread(7).text(), "7");
+        assert_eq!(Mark::Mentions(1).label(), "1 mention");
+    }
+
+    fn member(id: u64, name: &str, channel: Option<&str>, roles: &[&str]) -> Member {
+        Member {
+            id,
+            username: name.into(),
+            devices: 1,
+            muted: false,
+            deafened: false,
+            server_muted: false,
+            away: false,
+            admin: false,
+            channel_id: channel.map(Into::into),
+            roles: roles.iter().map(|r| r.to_string()).collect(),
+            avatar: None,
+            away_message: String::new(),
+            timeout_until: None,
+        }
+    }
+
+    #[test]
+    fn people_group_by_hoisted_role() {
+        let role = |id: &str, position, hoist| Role {
+            id: id.into(),
+            name: id.into(),
+            colour: None,
+            position,
+            permissions: vec![],
+            mentionable: false,
+            hoist,
+        };
+        let community = Community {
+            roles: vec![
+                role("everyone", 0, false),
+                role("mods", 2, true),
+                role("vip", 1, true),
+            ],
+            ..Default::default()
+        };
+        let members = vec![
+            member(1, "ana", Some("v1"), &[]),
+            member(2, "ben", None, &["vip"]),
+            member(3, "cat", None, &["mods", "vip"]),
+            member(4, "dan", None, &[]),
+            member(5, "eve", Some("hidden"), &[]),
+        ];
+        let p = people(&members, &rows(), &community);
+        assert_eq!(p.unseen.iter().map(|m| m.id).collect::<Vec<_>>(), [5]);
+        assert_eq!(
+            p.hoisted
+                .iter()
+                .map(|(r, l)| (r.id.as_str(), l.len()))
+                .collect::<Vec<_>>(),
+            [("mods", 1), ("vip", 1)]
+        );
+        assert_eq!(p.rest.iter().map(|m| m.id).collect::<Vec<_>>(), [4]);
+    }
+
+    #[test]
+    fn signal_bars() {
+        let q = |ping, loss| Quality { ping, loss };
+        assert_eq!(signal_level(None), None);
+        assert_eq!(signal_level(Some(&q(None, None))), None);
+        assert_eq!(signal_level(Some(&q(Some(40), Some(0.)))), Some(3));
+        assert_eq!(signal_level(Some(&q(Some(130), None))), Some(2));
+        assert_eq!(signal_level(Some(&q(Some(40), Some(6.)))), Some(1));
+        assert_eq!(
+            signal_label(&q(Some(42), Some(0.5))).unwrap(),
+            "Connection good: Ping 42 ms · 0.5% packet loss"
+        );
+    }
+
+    fn standing(perms: &[&str], admin: bool, roles: &[&str]) -> Standing {
+        Standing {
+            me: 1,
+            admin,
+            permissions: perms.iter().map(|p| p.to_string()).collect(),
+            roles: roles.iter().map(|r| r.to_string()).collect(),
+            positions: vec![
+                ("everyone".into(), 0),
+                ("mods".into(), 5),
+                ("vip".into(), 2),
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn actions<A: Copy>(menu: &[MenuEntry<A>]) -> Vec<A> {
+        menu.iter()
+            .filter_map(|e| match e {
+                MenuEntry::Item { action, .. } => Some(*action),
+                MenuEntry::Rule => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn member_menus_by_permission() {
+        use MemberAction::*;
+        let plain = standing(&[], false, &[]);
+        let base = |s| MemberMenu {
+            standing: s,
+            target: 2,
+            roles: &[],
+            admin: false,
+            offline: false,
+            muted_for_me: false,
+            away_now: false,
+            server_muted: false,
+            target_channel: Some("v1"),
+            my_channel: Some("v2"),
+            timed_out_until: None,
+        };
+        assert_eq!(
+            actions(&member_menu(&base(&plain))),
+            [Info, Profile, MuteForMe, Volume]
+        );
+        let mods = standing(
+            &[
+                "member.move",
+                "member.mute",
+                "member.kick",
+                "member.ban",
+                "member.poke",
+                "role.manage",
+            ],
+            false,
+            &["mods"],
+        );
+        assert_eq!(
+            actions(&member_menu(&base(&mods))),
+            [
+                Info,
+                Profile,
+                MuteForMe,
+                Volume,
+                Poke,
+                MoveHere,
+                RemoveFromChannel,
+                ServerMute,
+                Timeout,
+                Roles,
+                Kick,
+                Ban
+            ]
+        );
+        // Not over someone of the same rank.
+        let peer = ["mods".to_string()];
+        let menu = member_menu(&MemberMenu {
+            roles: &peer,
+            ..base(&mods)
+        });
+        assert_eq!(actions(&menu), [Info, Profile, MuteForMe, Volume, Poke]);
+        // Offline: no info, poke, move here, mute or kick.
+        let menu = member_menu(&MemberMenu {
+            offline: true,
+            target_channel: None,
+            ..base(&mods)
+        });
+        assert_eq!(
+            actions(&menu),
+            [Profile, MuteForMe, Volume, Timeout, Roles, Ban]
+        );
+        // Yourself.
+        let menu = member_menu(&MemberMenu {
+            target: 1,
+            ..base(&plain)
+        });
+        assert_eq!(actions(&menu), [Info, Profile, SetAway]);
+        let menu = member_menu(&MemberMenu {
+            timed_out_until: Some("9:40 PM".into()),
+            ..base(&mods)
+        });
+        assert!(menu.iter().any(
+            |e| matches!(e, MenuEntry::Item { label, .. } if label == "Time out (until 9:40 PM)…")
+        ));
+        assert!(!matches!(menu.last(), Some(MenuEntry::Rule)));
+    }
+
+    #[test]
+    fn channel_menus_by_permission() {
+        use ChannelAction::*;
+        let c = ChannelMenu {
+            voice: true,
+            mine: false,
+            may_join: true,
+            service_running: true,
+            manage: false,
+            is_default: false,
+        };
+        assert_eq!(actions(&channel_menu(&c)), [Join, Files, Notifications]);
+        let m = channel_menu(&ChannelMenu { manage: true, ..c });
+        assert_eq!(
+            actions(&m),
+            [
+                Join,
+                Files,
+                Notifications,
+                Edit,
+                Permissions,
+                MakeDefault,
+                Delete
+            ]
+        );
+        let m = channel_menu(&ChannelMenu {
+            manage: true,
+            is_default: true,
+            mine: true,
+            ..c
+        });
+        assert_eq!(
+            actions(&m),
+            [Leave, Files, Notifications, Edit, Permissions]
+        );
+        let m = channel_menu(&ChannelMenu {
+            may_join: false,
+            ..c
+        });
+        assert!(matches!(
+            &m[0],
+            MenuEntry::Item {
+                disabled: true,
+                icon: "lock",
+                ..
+            }
+        ));
+        let m = channel_menu(&ChannelMenu {
+            voice: false,
+            manage: true,
+            ..c
+        });
+        assert_eq!(
+            actions(&m),
+            [Files, Notifications, Edit, Permissions, Delete]
+        );
+    }
+
+    #[test]
+    fn timeout_field() {
+        assert_eq!(timeout_minutes(" 30 "), Ok(30));
+        assert!(timeout_minutes("0").is_err());
+        assert!(timeout_minutes("10081").is_err());
+        assert!(timeout_minutes("1.5").is_err());
+    }
+
+    #[test]
+    fn voice_bar_words() {
+        let r = Reconnect {
+            attempt: 1,
+            restarting: Some(String::new()),
+            ..Default::default()
+        };
+        assert_eq!(
+            voice_bar_where(false, Some(&Phase::Reconnecting(r)), false, None, false),
+            "Restarting…"
+        );
+        assert_eq!(
+            voice_bar_where(true, None, false, None, false),
+            "Connection lost"
+        );
+        assert_eq!(
+            voice_bar_where(false, None, true, Some("Lobby"), false),
+            "Voice is offline"
+        );
+        assert_eq!(
+            voice_bar_where(false, None, false, Some("Lobby"), false),
+            "Lobby"
+        );
+        assert_eq!(
+            voice_bar_where(false, None, false, None, true),
+            "Voice is on your other device"
+        );
+    }
+
+    #[test]
+    fn hotkey_conflicts_ignore_modifier_order_and_blanks() {
+        let keys = [
+            (0, "Control+Shift+KeyM"),
+            (1, ""),
+            (2, "Shift+Control+KeyM"),
+            (3, "F8"),
+            (4, "F9"),
+            (5, "F8"),
+        ];
+        assert_eq!(hotkey_conflicts(&keys), [0, 2, 3, 5]);
+        assert_eq!(hotkey_label("Control+Shift+KeyM"), "Ctrl + Shift + M");
+        assert_eq!(hotkey_label("F8"), "F8");
+    }
+
+    #[test]
+    fn fingerprints_print_as_hex_pairs() {
+        let mut f = [0u8; 32];
+        f[0] = 0xab;
+        f[31] = 0x01;
+        let s = fingerprint(&f);
+        assert!(s.starts_with("AB:00:"));
+        assert!(s.ends_with(":01"));
+        assert_eq!(s.len(), 32 * 3 - 1);
+    }
+}

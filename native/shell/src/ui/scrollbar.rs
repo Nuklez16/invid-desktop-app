@@ -53,6 +53,7 @@ struct Drag {
 pub struct Scrollbar {
     id: SharedString,
     source: Source,
+    wide: bool,
 }
 
 impl Scrollbar {
@@ -60,13 +61,22 @@ impl Scrollbar {
         Self {
             id: id.into(),
             source: Source::Scroll(handle.clone()),
+            wide: false,
         }
+    }
+
+    /// Settings' scrollbar (`.vsettings__panel`): a 10px track in the
+    /// raised colour with the thumb 2px inside it, for a gutter kept free.
+    pub fn wide(mut self) -> Self {
+        self.wide = true;
+        self
     }
 
     pub fn list(id: impl Into<SharedString>, list: &ListState) -> Self {
         Self {
             id: id.into(),
             source: Source::List(list.clone()),
+            wide: false,
         }
     }
 }
@@ -94,6 +104,8 @@ impl RenderOnce for Scrollbar {
             track: Bounds::default(),
             grab: None,
         });
+        let wide = self.wide;
+        let width: gpui::AbsoluteLength = if wide { sp(10.).into() } else { WIDTH.into() };
         let (scrolled, max, viewport) = self.source.metrics();
         let track = drag.read(cx).track.size.height;
         let Some((top, height)) = thumb(scrolled, max, viewport, track) else {
@@ -102,10 +114,10 @@ impl RenderOnce for Scrollbar {
                 .top_0()
                 .right_0()
                 .bottom_0()
-                .w(WIDTH)
+                .w(width)
                 .child(
                     canvas(
-                        move |bounds, _, cx| drag.update(cx, |d, _| d.track = bounds),
+                        move |bounds, window, cx| record(&drag, bounds, window, cx),
                         |_, _, _, _| {},
                     )
                     .size_full(),
@@ -119,10 +131,11 @@ impl RenderOnce for Scrollbar {
             .top_0()
             .right_0()
             .bottom_0()
-            .w(WIDTH)
+            .w(width)
+            .when(wide, |d| d.rounded(sp(5.)).bg(theme::RAISED))
             .child(
                 canvas(
-                    move |bounds, _, cx| recorder.update(cx, |d, _| d.track = bounds),
+                    move |bounds, window, cx| record(&recorder, bounds, window, cx),
                     move |_, _, window, _| {
                         let (moving, ending) = (mover.clone(), mover.clone());
                         let source = source.clone();
@@ -157,13 +170,17 @@ impl RenderOnce for Scrollbar {
                     .id("thumb")
                     .absolute()
                     .top(top)
-                    .right(sp(1.))
+                    .right(sp(if wide { 2. } else { 1. }))
                     .w(sp(6.))
                     .h(height)
                     .rounded(theme::RADIUS_PILL)
-                    .bg(theme::CONTROL_HOVER)
-                    .when(dragging, |d| d.bg(theme::DISABLED))
-                    .hover(|s| s.bg(theme::DISABLED))
+                    .bg(if wide {
+                        theme::TEXT_3
+                    } else {
+                        theme::CONTROL_HOVER
+                    })
+                    .when(dragging && !wide, |d| d.bg(theme::DISABLED))
+                    .when(!wide, |d| d.hover(|s| s.bg(theme::DISABLED)))
                     .on_mouse_down(MouseButton::Left, move |event, _, cx| {
                         cx.stop_propagation();
                         down.update(cx, |d, _| {
@@ -172,6 +189,20 @@ impl RenderOnce for Scrollbar {
                         });
                     }),
             )
+    }
+}
+
+/// Keeps the track's bounds, drawing again when they change: the thumb is
+/// placed from the last frame's track, so an area that is not otherwise
+/// redrawn (a sidebar at rest) would never show its thumb.
+fn record(drag: &gpui::Entity<Drag>, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+    let changed = drag.update(cx, |d, _| {
+        let changed = d.track != bounds;
+        d.track = bounds;
+        changed
+    });
+    if changed {
+        window.refresh();
     }
 }
 

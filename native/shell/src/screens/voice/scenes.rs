@@ -1,0 +1,1222 @@
+//! More fixture states for the preview, one per 1.0.0 reference picture
+//! (`reference-100/INDEX.md`): Modes Server and Outage Server, dialogs,
+//! panels and menus. Like `fixtures`, no core runs.
+use super::{
+    fixtures::{ANA, BEN, member, message, server_view, voice_row},
+    model::{Ended, Phase, Reconnect},
+    screen::{Ask, NewKind, Panel, VoiceScreen},
+    session::{EndedAt, Live, VoiceSession, saved},
+};
+use gpui::{App, AppContext, Entity, Window, point, px};
+use invid_core::{
+    community::{MediaStats, MemberInfo, Role, Service},
+    session::View,
+    sidebar::{ChangeResult, ChannelFile, ChannelFiles, Details, FileLimit, FileUploader, Row},
+    text::Content,
+};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+pub const CARA: u64 = 3;
+/// The Iconic category's own picture in polish-category-image.
+const ICONIC_PICTURE: &str = "/api/category-icons/iconic/1.png";
+
+/// The states this module adds.
+pub const SCENES: &[&str] = &[
+    "voice-member-menu",
+    "voice-kicked",
+    "voice-files",
+    "voice-client-info",
+    "voice-create-category",
+    "voice-category-member",
+    "voice-category-folded",
+    "voice-channel-info",
+    "voice-channel-description",
+    "voice-channel-full",
+    "voice-log",
+    "voice-files-uploading",
+    "voice-files-failed",
+    "vstate-no-internet",
+    "vstate-elsewhere",
+    "vstate-password-wrong",
+    "vstate-voice-offline",
+    "voice-saved-servers",
+    "voice-bar-menu",
+    "voice-share-popover",
+    "voice-sharing",
+    "voice-share-from-picker",
+    "voice-share-ended",
+    "voice-old-server",
+    "voice-roles",
+    "voice-member-roles",
+    "polish-badge-1",
+    "polish-badge-2-digits",
+    "polish-category-edit",
+    "polish-channel-info",
+    "polish-reply-file",
+    "polish-voice-people",
+    "polish-reply-picture",
+    "polish-category-image",
+    "polish-drag-line-up",
+    "voice-channel-drag",
+    "voice-holding-member",
+    "voice-share-picker",
+    "voice-custom-emoji",
+    "voice-stress",
+    "voice-stress-scroll",
+    "voice-settings-capture",
+    "voice-settings-hotkeys",
+];
+
+fn text_row(id: &str, category: Option<&str>) -> Row {
+    Row::Text {
+        id: id.into(),
+        name: id.into(),
+        details: Details {
+            category: category.map(Into::into),
+            ..Default::default()
+        },
+        can_send: true,
+    }
+}
+
+fn category(id: &str, name: &str, icon: &str) -> Row {
+    Row::Category {
+        id: id.into(),
+        name: name.into(),
+        icon: icon.into(),
+    }
+}
+
+fn admin_role() -> Role {
+    Role {
+        id: "admin".into(),
+        name: "Admin".into(),
+        colour: None,
+        position: 100,
+        permissions: vec!["*".into()],
+        mentionable: false,
+        hoist: false,
+    }
+}
+
+/// Makes `me` an Admin of the view, as the references' privilege key did.
+fn make_admin(view: &mut View, me: u64) {
+    let mut members = (*view.members).clone();
+    for m in members.iter_mut().filter(|m| m.id == me) {
+        m.admin = true;
+        m.roles = vec!["admin".into()];
+    }
+    view.members = Arc::new(members);
+    if !view.community.roles.iter().any(|r| r.id == "admin") {
+        view.community.roles.push(admin_role());
+    }
+    let s = &mut view.board.standing;
+    s.me = me;
+    s.admin = true;
+    s.permissions = vec!["*".into()];
+    s.roles = vec!["admin".into()];
+    s.positions = view
+        .community
+        .roles
+        .iter()
+        .map(|r| (r.id.clone(), r.position))
+        .collect();
+    view.text.can_manage = true;
+    view.text.can_create = true;
+}
+
+/// Modes Server (90 to 107) as its channels stood at reference `stage`:
+/// the spec built them up as it went (90 has only Lobby and Gaming, 94 adds
+/// lore, 96 Duo, 98 files-room). ana and ben in Lobby, ana an admin.
+fn modes_view(me: u64, stage: u32) -> View {
+    let mut view = server_view();
+    let mut duo = voice_row("duo", "Duo", false);
+    if let Row::Voice { details, .. } = &mut duo {
+        details.user_limit = 1;
+    }
+    let mut lore = text_row("lore", None);
+    if let Row::Text { details, .. } = &mut lore {
+        details.description = "House rules: be kind.\nWiki: https://wiki.example.com/raids (read it).\nMap\nhttps://pictures.example.com/map.png\njavascript:alert(1)".into();
+    }
+    // (row, the stage it first appears at)
+    let rows: Vec<(Row, u32)> = vec![
+        (text_row("strats", None), 92),
+        (text_row("old-news", None), 93),
+        (text_row("order-a", None), 93),
+        (text_row("order-b", None), 93),
+        (text_row("order-c", None), 93),
+        (lore, 94),
+        (text_row("files-room", None), 98),
+        (voice_row("lobby", "Lobby", true), 0),
+        (voice_row("gaming", "Gaming", false), 0),
+        (voice_row("order-v", "order-v", false), 93),
+        (duo, 96),
+        (category("raids", "Raids", "emoji_events"), 91),
+        (text_row("raid-chat", Some("raids")), 91),
+        (category("scrims", "Scrim nights", "sports_esports"), 93),
+        (text_row("scrim-chat", Some("scrims")), 93),
+        (category("zone", "Drag zone", "folder"), 93),
+        (text_row("zoned", Some("zone")), 93),
+        (text_row("other-z", Some("zone")), 93),
+    ];
+    view.channels = Arc::new(
+        rows.into_iter()
+            .filter(|(_, at)| *at <= stage)
+            .map(|(r, _)| r)
+            .collect(),
+    );
+    view.members = Arc::new(vec![
+        member(ANA, "ana", Some("lobby")),
+        member(BEN, "ben", Some("lobby")),
+    ]);
+    view.community.server.name = "Modes Server".into();
+    view.community.server.id = "modes".into();
+    view.community
+        .server
+        .features
+        .extend(["channel.limit".into(), "channel.description".into()]);
+    view.text.messages = Arc::new(Vec::new());
+    view.voice.speaking = vec![ANA];
+    view.community.quality.clear();
+    make_admin(&mut view, ANA);
+    as_me(&mut view, me);
+    log_badge(&mut view, 4);
+    view
+}
+
+/// Who is online and where, and who is talking: the reference's sidebar.
+fn people(view: &mut View, list: &[(u64, &str, Option<&str>)], speaking: &[u64]) {
+    let admins: Vec<u64> = view
+        .members
+        .iter()
+        .filter(|m| m.admin)
+        .map(|m| m.id)
+        .collect();
+    view.members = Arc::new(
+        list.iter()
+            .map(|(id, name, channel)| {
+                let mut m = member(*id, name, *channel);
+                if admins.contains(id) {
+                    m.admin = true;
+                    m.roles = vec!["admin".into()];
+                }
+                m
+            })
+            .collect(),
+    );
+    view.voice.speaking = speaking.to_vec();
+}
+
+/// Signs the view in as `me`: their standing, and which messages are theirs.
+/// Only an admin keeps the admin standing `make_admin` gave.
+fn as_me(view: &mut View, me: u64) {
+    view.board.standing.me = me;
+    let admin = view.members.iter().any(|m| m.id == me && m.admin);
+    if !admin {
+        let s = &mut view.board.standing;
+        s.admin = false;
+        s.permissions = Vec::new();
+        s.roles = Vec::new();
+        view.text.can_manage = false;
+        view.text.can_create = false;
+    }
+    let mut messages = (*view.text.messages).clone();
+    for m in &mut messages {
+        m.mine = m.author_id == me;
+    }
+    view.text.messages = Arc::new(messages);
+}
+
+/// Good connections for `who`: their signal bars.
+fn signal_bars(view: &mut View, who: &[u64]) {
+    for id in who {
+        view.community.quality.insert(
+            *id,
+            invid_core::community::Quality {
+                ping: Some(24),
+                loss: Some(0.),
+            },
+        );
+    }
+}
+
+/// `n` server log entries since the log was last open: the badge on the
+/// header's "more" button.
+pub(super) fn log_badge(view: &mut View, n: u64) {
+    let mut entries = std::collections::VecDeque::new();
+    for seq in 1..=n {
+        entries.push_back(invid_core::moderation::LogEntry {
+            seq,
+            at: super::session::now_ms(),
+            kind: invid_core::moderation::LogKind::People,
+            text: "ben joined Lobby".into(),
+        });
+    }
+    view.board.log.entries = Arc::new(entries);
+}
+
+/// Outage Server (the vstate set): one voice channel, ana alone.
+fn outage_view() -> View {
+    let mut view = server_view();
+    view.community.server.name = "Outage Server".into();
+    view.community.server.id = "outage".into();
+    view.members = Arc::new(vec![member(ANA, "ana", Some("lobby"))]);
+    view.board.standing.me = ANA;
+    view.text.messages = Arc::new(Vec::new());
+    view
+}
+
+/// Polish Server: the members fixture with log-other and users-other, and
+/// the Iconic category.
+fn polish_view(me: u64) -> View {
+    let mut view = super::fixtures::members_view();
+    view.channels = Arc::new(vec![
+        text_row("log-other", None),
+        text_row("users-other", None),
+        voice_row("lobby", "Lobby", true),
+        voice_row("gaming", "Gaming", false),
+        category("iconic", "Iconic", "emoji_events"),
+        text_row("iconic-chat", Some("iconic")),
+    ]);
+    view.members = Arc::new(vec![
+        member(ANA, "ana", Some("lobby")),
+        member(BEN, "ben", Some("lobby")),
+    ]);
+    make_admin(&mut view, ANA);
+    as_me(&mut view, me);
+    view.voice.speaking = vec![ANA];
+    log_badge(&mut view, 2);
+    view
+}
+
+fn live(view: View, phase: Option<Phase>) -> Live {
+    Live {
+        index: 0,
+        phase,
+        view: Some(view),
+        remote: None,
+        opened: true,
+        land: false,
+    }
+}
+
+fn outage_ended(why: Ended) -> EndedAt {
+    EndedAt {
+        index: 0,
+        name: "Outage Server".into(),
+        address: "127.0.0.1:37589".into(),
+        why,
+    }
+}
+
+fn file(name: &str, size: u64, by: (u64, &str)) -> ChannelFile {
+    ChannelFile {
+        id: format!("f-{name}"),
+        channel_id: "lobby".into(),
+        name: name.into(),
+        size,
+        uploader: FileUploader {
+            id: by.0,
+            username: by.1.into(),
+        },
+        meta: serde_json::Value::Null,
+        // 7:48 AM today, as the references show.
+        created_at: {
+            let now = super::session::now_ms();
+            now - now % 86_400_000 + (7 * 60 + 48) * 60_000
+        },
+    }
+}
+
+fn files(view: &mut View, list: Vec<ChannelFile>) {
+    view.voice.channel_change = Some(ChangeResult {
+        ticket: 0,
+        error: None,
+        files: Some(ChannelFiles {
+            files: list,
+            limit: FileLimit {
+                max_bytes: Some(1_048_576.),
+                enabled: true,
+            },
+        }),
+    });
+}
+
+/// The session for a scene, or None for a state this module does not add.
+pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
+    let fns = || {
+        vec![
+            saved("Friday Night Squad", "127.0.0.1:44531"),
+            saved("Study Hall", "203.0.113.10:4443"),
+        ]
+    };
+    let modes = || {
+        vec![
+            saved("Modes Server", "127.0.0.1:37153"),
+            saved("Old Haunt", "127.0.0.1:9"),
+        ]
+    };
+    let outage = || vec![saved("Outage Server", "127.0.0.1:37589")];
+    let lobby = Some("lobby");
+    let (saved, live_now, ended) = match state {
+        "voice-member-menu"
+        | "voice-client-info"
+        | "voice-files"
+        | "voice-holding-member"
+        | "voice-settings-capture"
+        | "voice-settings-hotkeys" => {
+            let mut view = server_view();
+            make_admin(&mut view, ANA);
+            as_me(&mut view, ANA);
+            match state {
+                "voice-member-menu"
+                | "voice-holding-member"
+                | "voice-settings-capture"
+                | "voice-settings-hotkeys" => {
+                    // Ana had server-muted ben and asked where he went.
+                    let mut members = (*view.members).clone();
+                    for m in members.iter_mut().filter(|m| m.id == BEN) {
+                        m.server_muted = state == "voice-member-menu";
+                    }
+                    view.members = Arc::new(members);
+                    view.channels = Arc::new(vec![
+                        voice_row("lobby", "Lobby", true),
+                        voice_row("gaming", "Gaming", false),
+                        voice_row("raid-night", "Raid night", false),
+                    ]);
+                    let mut messages = (*view.text.messages).clone();
+                    let mut asked = message(12, (ANA, "ana"), "where did you go", 0, false);
+                    asked.mine = true;
+                    messages.push(asked);
+                    view.text.messages = Arc::new(messages);
+                    if state == "voice-member-menu" {
+                        view.voice.speaking = vec![ANA];
+                        log_badge(&mut view, 11);
+                    } else if state.starts_with("voice-settings") {
+                        // 28 and 29: both talking, the filters off and a
+                        // 300 ms release.
+                        view.voice.speaking = vec![ANA, BEN];
+                        log_badge(&mut view, 10);
+                        let audio = &mut view.voice.audio;
+                        audio.sensitivity = -45;
+                        audio.voice_release_ms = 300;
+                        audio.noise_suppression = false;
+                        audio.echo_cancellation = false;
+                    } else {
+                        view.voice.speaking = vec![BEN];
+                        log_badge(&mut view, 10);
+                    }
+                }
+                "voice-files" => {
+                    // Ana, not an admin: ben's file has no Delete.
+                    let mut members = (*view.members).clone();
+                    for m in members.iter_mut() {
+                        m.admin = false;
+                        m.roles.clear();
+                    }
+                    view.members = Arc::new(members);
+                    as_me(&mut view, ANA);
+                    view.voice.speaking = vec![ANA];
+                    log_badge(&mut view, 5);
+                    files(
+                        &mut view,
+                        vec![file("tuesday demo.txt", 8_500, (BEN, "ben"))],
+                    );
+                }
+                _ => {
+                    log_badge(&mut view, 6);
+                    view.community.info = Some(MemberInfo {
+                        id: BEN,
+                        username: "ben".into(),
+                        admin: false,
+                        channel_id: Some("lobby".into()),
+                        connected_ms: 8_000,
+                        idle_ms: 0,
+                        ping: Some(0),
+                        devices: Some(1),
+                        stats: Some(MediaStats {
+                            bytes_sent: 155_648,
+                            bytes_received: 188_416,
+                            // 17.7 KB/s, in 1.0.0's 1024-byte kilobytes.
+                            rate_sent: 18_125.,
+                            rate_received: 18_125.,
+                            loss_sent: 0.,
+                            loss_received: 0.,
+                            voice_bitrate: 64_000,
+                        }),
+                    });
+                    view.community.security.code = Some((
+                        BEN,
+                        Some(
+                            "28933 39339 86804 17501 63824 87393 85951 02741 48117 66205 31478 90562"
+                                .into(),
+                        ),
+                        invid_core::community::KeyTrust::Unverified,
+                    ));
+                }
+            }
+            (fns(), Some(live(view, None)), None)
+        }
+        "voice-kicked" => (
+            fns(),
+            None,
+            Some(EndedAt {
+                index: 0,
+                name: "Friday Night Squad".into(),
+                address: "127.0.0.1:44531".into(),
+                why: Ended::Kicked("afk".into()),
+            }),
+        ),
+        "voice-roles" | "voice-member-roles" => {
+            // Friday Night Squad, with cara in Lobby too.
+            let mut view = server_view();
+            let mut members = (*view.members).clone();
+            members.push(member(CARA, "cara", Some("lobby")));
+            view.members = Arc::new(members);
+            let role = |id: &str, name: &str, colour: Option<&str>, position, hoist| Role {
+                id: id.into(),
+                name: name.into(),
+                colour: colour.map(Into::into),
+                position,
+                permissions: Vec::new(),
+                mentionable: false,
+                hoist,
+            };
+            view.community.roles = vec![
+                role("everyone", "everyone", None, 0, false),
+                role("moderator", "Moderator", Some("#46a758"), 2, true),
+                admin_role(),
+            ];
+            if state == "voice-roles" {
+                view.community
+                    .roles
+                    .push(role("regular", "Regular", None, 1, false));
+            }
+            make_admin(&mut view, ANA);
+            as_me(&mut view, ANA);
+            let mut members = (*view.members).clone();
+            for m in members.iter_mut().filter(|m| m.id == BEN) {
+                m.roles = vec!["moderator".into()];
+            }
+            view.members = Arc::new(members);
+            (fns(), Some(live(view, None)), None)
+        }
+        "voice-create-category"
+        | "voice-category-member"
+        | "voice-category-folded"
+        | "voice-channel-drag"
+        | "polish-drag-line-up"
+        | "voice-channel-info"
+        | "voice-channel-description"
+        | "voice-channel-full"
+        | "voice-log"
+        | "voice-files-uploading"
+        | "voice-files-failed"
+        | "voice-saved-servers"
+        | "voice-bar-menu"
+        | "voice-share-popover"
+        | "voice-sharing"
+        | "voice-share-picker"
+        | "voice-share-from-picker"
+        | "voice-share-ended"
+        | "voice-old-server" => {
+            let (me, stage) = match state {
+                "voice-create-category" => (ANA, 90),
+                "voice-category-member" => (BEN, 91),
+                "voice-category-folded" => (ANA, 92),
+                "voice-channel-drag" | "polish-drag-line-up" => (ANA, 93),
+                "voice-channel-info" => (ANA, 94),
+                "voice-channel-description" => (BEN, 94),
+                "voice-channel-full" => (CARA, 96),
+                "voice-log" => (ANA, 96),
+                "voice-files-uploading" | "voice-files-failed" | "voice-bar-menu" => (BEN, 98),
+                "voice-share-popover" | "voice-sharing" | "voice-share-from-picker" => (BEN, 98),
+                "voice-saved-servers" => (CARA, 98),
+                _ => (ANA, 98),
+            };
+            let mut view = modes_view(me, stage);
+            match state {
+                "voice-category-member" => {
+                    // The text channels came later; raid-chat is in Raids.
+                    view.channels = Arc::new(vec![
+                        voice_row("lobby", "Lobby", true),
+                        voice_row("gaming", "Gaming", false),
+                        category("raids", "Raids", "emoji_events"),
+                        text_row("raid-chat", Some("raids")),
+                    ]);
+                    log_badge(&mut view, 2);
+                }
+                "voice-category-folded" => view.text.channel = Some("strats".into()),
+                "voice-channel-description" => {
+                    view.text.channel = Some("lore".into());
+                    view.voice.speaking = Vec::new();
+                    log_badge(&mut view, 2);
+                }
+                "voice-channel-full" => {
+                    people(
+                        &mut view,
+                        &[
+                            (ANA, "ana", lobby),
+                            (CARA, "cara", lobby),
+                            (BEN, "ben", Some("duo")),
+                        ],
+                        &[],
+                    );
+                    as_me(&mut view, CARA);
+                    // cara was talking as she tried Duo.
+                    view.voice.talking = true;
+                    view.text.channel = Some("duo".into());
+                    view.voice.channel = Some("lobby".into());
+                    log_badge(&mut view, 3);
+                }
+                "voice-log" => {
+                    people(
+                        &mut view,
+                        &[(ANA, "ana", lobby), (BEN, "ben", None)],
+                        &[ANA],
+                    );
+                    let mut entries = std::collections::VecDeque::new();
+                    let lines = [
+                        (invid_core::moderation::LogKind::People, "ben joined Lobby"),
+                        (
+                            invid_core::moderation::LogKind::Moves,
+                            "ben moved to Gaming",
+                        ),
+                        (invid_core::moderation::LogKind::Status, "ben is away"),
+                        (
+                            invid_core::moderation::LogKind::Files,
+                            "Files changed in files-room",
+                        ),
+                        (invid_core::moderation::LogKind::People, "ben disconnected"),
+                    ];
+                    for (seq, (kind, text)) in lines.into_iter().enumerate() {
+                        entries.push_back(invid_core::moderation::LogEntry {
+                            seq: seq as u64 + 1,
+                            at: super::session::now_ms(),
+                            kind,
+                            text: text.into(),
+                        });
+                    }
+                    view.board.log.entries = Arc::new(entries);
+                }
+                "voice-files-uploading" | "voice-files-failed" => {
+                    people(&mut view, &[(BEN, "ben", lobby)], &[BEN]);
+                    let list = if state == "voice-files-failed" {
+                        vec![file("notes.txt", 1_300, (BEN, "ben"))]
+                    } else {
+                        Vec::new()
+                    };
+                    files(&mut view, list);
+                    log_badge(&mut view, if state == "voice-files-failed" { 3 } else { 2 });
+                }
+                "voice-saved-servers" => {
+                    people(&mut view, &[(CARA, "cara", lobby)], &[CARA]);
+                    as_me(&mut view, CARA);
+                    log_badge(&mut view, 2);
+                }
+                "voice-bar-menu" | "voice-share-popover" | "voice-sharing" => {
+                    let speaking: &[u64] = match state {
+                        "voice-bar-menu" => &[BEN],
+                        "voice-share-popover" => &[CARA],
+                        _ => &[BEN, CARA],
+                    };
+                    people(
+                        &mut view,
+                        &[(BEN, "ben", lobby), (CARA, "cara", lobby)],
+                        speaking,
+                    );
+                    if state == "voice-sharing" {
+                        view.voice.share.local = invid_core::share::Local::Sharing {
+                            name: "Your screen".into(),
+                            audio: false,
+                        };
+                    }
+                }
+                "voice-share-picker" => {
+                    people(
+                        &mut view,
+                        &[(ANA, "ana", lobby), (BEN, "ben", lobby)],
+                        &[BEN],
+                    );
+                    // 104 was taken on Windows: two windows to pick from.
+                    let window = |id: &str, name: &str, detail: &str| invid_core::share::Source {
+                        id: id.into(),
+                        kind: invid_core::share::Kind::Window,
+                        name: name.into(),
+                        detail: detail.into(),
+                    };
+                    let mut sources = invid_core::share::Sources {
+                        screens: vec![
+                            window("raid", "Raid planner", "planner.exe"),
+                            window("notes", "Patch notes", "notepad.exe"),
+                        ],
+                        // That Windows could not send a window's sound.
+                        audio: false,
+                        ..Default::default()
+                    };
+                    for id in ["raid", "notes"] {
+                        sources
+                            .thumbnails
+                            .insert(id.into(), Arc::from(id.as_bytes()));
+                    }
+                    view.voice.share.sources = Some(sources);
+                }
+                "voice-share-from-picker" => {
+                    view.voice.speaking = Vec::new();
+                    view.voice.share.sharers = vec![ANA];
+                    view.voice.share.watching = Some(ANA);
+                    log_badge(&mut view, 2);
+                }
+                "voice-share-ended" => view.voice.speaking = vec![ANA, BEN],
+                "voice-old-server" => {
+                    people(&mut view, &[(ANA, "ana", lobby)], &[ANA]);
+                    log_badge(&mut view, 2);
+                    // A server from before categories, channel descriptions and
+                    // limits: its channels in one list.
+                    view.community.server.features = vec!["members.list".into()];
+                    view.channels = Arc::new(
+                        [
+                            "raid-chat",
+                            "strats",
+                            "scrim-chat",
+                            "old-news",
+                            "order-a",
+                            "order-b",
+                            "order-c",
+                            "zoned",
+                            "other-z",
+                            "lore",
+                            "files-room",
+                        ]
+                        .iter()
+                        .map(|id| text_row(id, None))
+                        .chain([
+                            voice_row("lobby", "Lobby", true),
+                            voice_row("gaming", "Gaming", false),
+                            voice_row("order-v", "order-v", false),
+                            voice_row("duo", "Duo", false),
+                        ])
+                        .collect(),
+                    );
+                }
+                "polish-drag-line-up" => view.voice.speaking = vec![BEN],
+                _ => {}
+            }
+            let saved = if state == "voice-saved-servers" {
+                modes()
+            } else if matches!(
+                state,
+                "voice-create-category"
+                    | "voice-category-folded"
+                    | "voice-channel-info"
+                    | "voice-log"
+                    | "voice-share-ended"
+                    | "voice-old-server"
+                    | "voice-channel-drag"
+                    | "polish-drag-line-up"
+            ) {
+                fns()
+            } else {
+                modes()
+            };
+            (saved, Some(live(view, None)), None)
+        }
+        "vstate-no-internet" => (
+            outage(),
+            Some(live(
+                outage_view(),
+                Some(Phase::Reconnecting(Reconnect {
+                    attempt: 1,
+                    trying: false,
+                    offline: true,
+                    restarting: None,
+                    rejoin: Some("Lobby".into()),
+                })),
+            )),
+            None,
+        ),
+        "vstate-elsewhere" => (outage(), None, Some(outage_ended(Ended::Replaced))),
+        "vstate-password-wrong" => (
+            outage(),
+            None,
+            Some(outage_ended(Ended::Password { wrong: true })),
+        ),
+        "vstate-voice-offline" => {
+            let mut view = outage_view();
+            view.community.service = Service::Stopped;
+            view.members = Arc::new(vec![member(ANA, "ana", None)]);
+            view.voice.channel = None;
+            view.voice.speaking = Vec::new();
+            view.community.quality.clear();
+            log_badge(&mut view, 4);
+            let mut waiting = message(30, (ANA, "ana"), "", 6, false);
+            waiting.content = Content::Waiting;
+            view.text.messages = Arc::new(vec![waiting]);
+            (outage(), Some(live(view, None)), None)
+        }
+        "polish-badge-1"
+        | "polish-badge-2-digits"
+        | "polish-category-edit"
+        | "polish-category-image"
+        | "polish-channel-info"
+        | "polish-voice-people" => {
+            let mut view = polish_view(ANA);
+            match state {
+                "polish-badge-1" | "polish-badge-2-digits" => {
+                    // Before ana was made an admin; only log-other then.
+                    view.channels = Arc::new(vec![
+                        text_row("log-other", None),
+                        voice_row("lobby", "Lobby", true),
+                        voice_row("gaming", "Gaming", false),
+                    ]);
+                    let two = state == "polish-badge-2-digits";
+                    people(
+                        &mut view,
+                        &[
+                            (ANA, "ana", lobby),
+                            (BEN, "ben", Some(if two { "lobby" } else { "gaming" })),
+                        ],
+                        if two { &[ANA, BEN] } else { &[] },
+                    );
+                    let mut members = (*view.members).clone();
+                    for m in &mut members {
+                        m.admin = false;
+                        m.roles.clear();
+                    }
+                    view.members = Arc::new(members);
+                    as_me(&mut view, ANA);
+                    view.text.channel = Some("log-other".into());
+                    view.text.messages = Arc::new(Vec::new());
+                    log_badge(&mut view, if two { 10 } else { 1 });
+                }
+                "polish-voice-people" => {
+                    log_badge(&mut view, 4);
+                }
+                _ => {
+                    people(&mut view, &[(ANA, "ana", lobby)], &[ANA]);
+                    if state == "polish-channel-info" {
+                        view.voice.speaking = Vec::new();
+                    }
+                    if matches!(state, "polish-category-image" | "polish-category-edit") {
+                        view.community
+                            .category_images
+                            .insert("iconic".into(), ICONIC_PICTURE.into());
+                    }
+                }
+            }
+            (modes(), Some(live(view, None)), None)
+        }
+        "voice-stress" | "voice-stress-scroll" => {
+            // No reference: 500 people, 1000 messages, long and
+            // right-to-left names, for overlap and scrolling.
+            let mut view = server_view();
+            let names = [
+                "ana",
+                "a_name_that_is_as_long_as_allowed",
+                "مستخدم_بإسم_طويل_جدا_جدا",
+                "שם_משתמש_ארוך",
+                "Zoë-Ångström",
+            ];
+            let channels = ["lobby", "gaming"];
+            let mut members = Vec::new();
+            for i in 0..500u64 {
+                let name = format!("{}{}", names[(i % 5) as usize], i);
+                let channel = (i % 3 != 0).then(|| channels[(i % 2) as usize]);
+                let mut m = member(i + 1, &name, channel);
+                m.muted = i % 7 == 0;
+                m.away = i % 11 == 0;
+                members.push(m);
+            }
+            view.members = Arc::new(members);
+            let bodies = [
+                "short one",
+                "a longer message that wraps across the line because it keeps going with more words than fit in one row of the chat at this width",
+                "مرحبا بالجميع، هذه رسالة باللغة العربية تمتد على أكثر من سطر لنرى كيف تلتف الكلمات من اليمين إلى اليسار",
+                "שלום לכולם, זו הודעה בעברית",
+                "mixed עברית and English and عربي in one line",
+            ];
+            let mut messages = Vec::new();
+            for i in 0..1000u64 {
+                let author = (i % 500) + 1;
+                let name = format!("{}{}", names[(author - 1) as usize % 5], author - 1);
+                messages.push(message(
+                    1000 + i,
+                    (author, &name),
+                    bodies[(i % 5) as usize],
+                    1000 - i,
+                    i % 13 == 0,
+                ));
+            }
+            view.text.messages = Arc::new(messages);
+            as_me(&mut view, 1);
+            (fns(), Some(live(view, None)), None)
+        }
+        "voice-custom-emoji" => {
+            // No 1.0.0 reference: the server's own emoji in text, alone
+            // (large), in a reaction and in the picker.
+            let mut view = server_view();
+            view.community.emojis = vec![
+                invid_core::community::Emoji {
+                    id: "e1".into(),
+                    name: "party".into(),
+                },
+                invid_core::community::Emoji {
+                    id: "e2".into(),
+                    name: "gg".into(),
+                },
+            ];
+            let mut said = message(40, (ANA, "ana"), "that was :party: :gg: everyone", 3, false);
+            said.reactions = vec![(":party:".into(), 2, false), ("👍".into(), 1, false)];
+            said.reactors = vec![vec![ANA, BEN], vec![BEN]];
+            let alone = message(41, (BEN, "ben"), ":party:", 2, false);
+            let unknown = message(42, (BEN, "ben"), "and :nothere: stays text", 1, false);
+            view.text.messages = Arc::new(vec![said, alone, unknown]);
+            (fns(), Some(live(view, None)), None)
+        }
+        "polish-reply-file" | "polish-reply-picture" => {
+            let mut view = polish_view(BEN);
+            view.channels = Arc::new(vec![
+                voice_row("lobby", "Lobby", true),
+                voice_row("gaming", "Gaming", false),
+            ]);
+            let mut members = (*view.members).clone();
+            for m in &mut members {
+                m.admin = false;
+                m.roles.clear();
+            }
+            view.members = Arc::new(members);
+            as_me(&mut view, BEN);
+            view.text.messages = Arc::new(super::fixtures::reply_messages(
+                state == "polish-reply-file",
+            ));
+            log_badge(&mut view, 2);
+            (modes(), Some(live(view, None)), None)
+        }
+        _ => return None,
+    };
+    let mut live_now = live_now;
+    if let Some(view) = live_now.as_mut().and_then(|l| l.view.as_mut()) {
+        // Whose signal bars the reference shows.
+        let bars: &[u64] = match state {
+            "voice-member-menu"
+            | "voice-files"
+            | "voice-client-info"
+            | "voice-holding-member"
+            | "voice-category-folded"
+            | "voice-channel-drag"
+            | "voice-channel-description"
+            | "voice-share-picker"
+            | "voice-share-from-picker"
+            | "voice-share-ended"
+            | "polish-badge-1"
+            | "polish-badge-2-digits"
+            | "polish-drag-line-up" => &[ANA, BEN],
+            "voice-channel-full" => &[ANA, BEN, CARA],
+            "voice-saved-servers" => &[CARA],
+            "voice-category-member" | "polish-reply-file" | "polish-reply-picture" => &[ANA],
+            _ => &[],
+        };
+        view.community.quality.clear();
+        signal_bars(view, bars);
+    }
+    let entity = cx.new(|cx| VoiceSession::fixture(saved, live_now, ended, cx));
+    Some(entity)
+}
+
+/// Opens what a scene shows over the screen: a dialog, panel or menu.
+pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, cx: &mut App) {
+    use crate::ui::toast::{self, Toast};
+    if state == "voice-members"
+        || state.starts_with("polish-") && !state.starts_with("polish-badge")
+    {
+        // ana's picture: one dark red pixel.
+        if let Some(red) = solid(32, 32, [0x14, 0x0c, 0x8b, 0xff]) {
+            let chat = screen.read(cx).chat().clone();
+            chat.update(cx, |c, cx| {
+                c.fixture_picture(20, 0, red);
+                cx.notify();
+            });
+        }
+    }
+    if matches!(state, "voice-stress" | "voice-stress-scroll") {
+        let chat = screen.read(cx).chat().clone();
+        chat.update(cx, |c, cx| c.open_panel(Panel::Users, cx));
+    }
+    if state == "voice-stress-scroll" {
+        stress_scroll(screen.clone(), window);
+    }
+    if state == "voice-custom-emoji" {
+        let pictures = screen.read(cx).session.read(cx).pictures.clone();
+        pictures.update(cx, |p, _| {
+            p.insert("emoji:e1".into(), solid(32, 32, [0x2b, 0xb3, 0xf4, 0xff]));
+            p.insert("emoji:e2".into(), solid(64, 32, [0x5e, 0xde, 0x4a, 0xff]));
+        });
+        let chat = screen.read(cx).chat().clone();
+        chat.update(cx, |c, cx| {
+            c.emoji_menu(point(px(900.), px(420.)), window, cx)
+        });
+    }
+    if matches!(state, "polish-category-image" | "polish-category-edit") {
+        // Iconic's own picture: a dark red square.
+        let pictures = screen.read(cx).session.read(cx).pictures.clone();
+        pictures.update(cx, |p, _| {
+            p.insert(
+                format!("category:{ICONIC_PICTURE}"),
+                solid(32, 32, [0x14, 0x0c, 0x8b, 0xff]),
+            )
+        });
+    }
+    screen.update(cx, |s, cx| match state {
+        "voice-member-menu" => s.member_menu(BEN, false, point(px(160.), px(324.)), window, cx),
+        "voice-kicked" => toast::show(Toast::info("You were moved", "ana moved you to Lobby."), cx),
+        "voice-files" => {
+            s.open_ask(Ask::Files("lobby".into()), window, cx);
+            toast::show(Toast::done("Downloaded tuesday demo.txt", ""), cx);
+        }
+        "voice-client-info" => {
+            s.open_ask(Ask::Info(BEN), window, cx);
+            toast::show(Toast::done("Downloaded tuesday demo.txt", ""), cx);
+        }
+        "voice-create-category" => {
+            s.open_ask(Ask::NewChannel(NewKind::Category, None), window, cx);
+            if let Some(form) = s.channel_form.as_mut() {
+                form.icon = "emoji_events";
+                form.name.update(cx, |f, cx| f.set_value("Raids", cx));
+            }
+            // The reference's name field had lost the focus by then.
+            window.on_next_frame(|window, cx| {
+                window.on_next_frame(|window, cx| window.blur(cx));
+                cx.refresh_windows();
+            });
+            toast::show(
+                Toast::info("You're an admin", "You can now manage Modes Server."),
+                cx,
+            );
+        }
+        "voice-category-folded" => {
+            s.collapsed = vec!["raids".into()];
+            s.session
+                .read(cx)
+                .send(invid_core::voice::Command::OpenText("strats".into()));
+            toast::show(
+                Toast::info("You're an admin", "You can now manage Modes Server."),
+                cx,
+            );
+        }
+        "voice-channel-info" | "voice-channel-description" | "polish-channel-info" => {
+            s.chat().update(cx, |c, cx| c.open_panel(Panel::Info, cx));
+        }
+        "voice-channel-full" => toast::show(
+            Toast::danger("Couldn't join the channel", "This channel is full."),
+            cx,
+        ),
+        "voice-log" => s.chat().update(cx, |c, cx| {
+            use invid_core::moderation::LogKind;
+            c.open_panel(Panel::Log, cx);
+            c.log_prefs.hidden = vec![LogKind::People, LogKind::Status];
+            c.log_menu = true;
+        }),
+        "voice-files-uploading" | "voice-files-failed" => {
+            s.open_ask(Ask::Files("files-room".into()), window, cx);
+            let upload = |key, name: &str, size, failure: Option<super::files::Failure>| {
+                super::files::Upload {
+                    key,
+                    channel: "files-room".into(),
+                    path: std::path::PathBuf::from(name),
+                    name: name.into(),
+                    size,
+                    done: 0.,
+                    failure,
+                }
+            };
+            if state == "voice-files-uploading" {
+                s.uploads = vec![upload(1, "notes.txt", 1_300, None)];
+            } else {
+                let limit = FileLimit {
+                    max_bytes: Some(1_048_576.),
+                    enabled: true,
+                };
+                s.uploads = vec![
+                    upload(
+                        1,
+                        "replay.bin",
+                        2_097_152,
+                        super::files::refusal(2_097_152, &limit),
+                    ),
+                    upload(2, "blank.txt", 0, super::files::refusal(0, &limit)),
+                ];
+                toast::show(
+                    Toast::done("Uploaded notes.txt", "It's in this channel's files."),
+                    cx,
+                );
+            }
+        }
+        // Drags held still: the row being moved dimmed, where it would land,
+        // and for a person the name GPUI draws under the pointer.
+        "voice-channel-drag" | "polish-drag-line-up" => {
+            let (moving, target, edge) = if state == "voice-channel-drag" {
+                ("order-a", "order-b", super::model::Edge::After)
+            } else {
+                ("order-c", "order-a", super::model::Edge::Before)
+            };
+            s.drag.channel = Some(moving.into());
+            s.drag.slot = Some((target.into(), edge));
+            s.drag.still = Some(None);
+        }
+        "voice-holding-member" => {
+            s.drag.member = Some(BEN);
+            s.drag.over = Some("raid-night".into());
+            s.drag.still = Some(Some(("ben".into(), point(px(62.), px(354.)))));
+        }
+        "voice-saved-servers" => s.switcher = true,
+        "voice-bar-menu" => s.bar().update(cx, |b, cx| b.open_menu(cx)),
+        "voice-share-picker" => {
+            // Patch notes picked, at 1080p and 30 fps.
+            let thumbnails = s
+                .session()
+                .read(cx)
+                .connected_view()
+                .and_then(|v| v.voice.share.sources.clone())
+                .map(|list| list.thumbnails)
+                .unwrap_or_default();
+            let colour = |id: &str| match id {
+                "raid" => [0x2a, 0x8a, 0xdc, 0xff],
+                _ => [0xd6, 0x2a, 0xd6, 0xff],
+            };
+            let pictures: Vec<_> = thumbnails
+                .into_iter()
+                .filter_map(|(id, bytes)| Some((id.clone(), bytes, solid(320, 180, colour(&id))?)))
+                .collect();
+            s.bar().update(cx, |b, cx| {
+                b.open_share(window, cx);
+                if let Some(panel) = b.share_panel() {
+                    panel.update(cx, |p, _| {
+                        p.choose(1080, 30, false);
+                        p.preview_pick("notes", pictures);
+                    });
+                }
+            })
+        }
+        "voice-share-popover" | "voice-sharing" => {
+            // The spec had shared at 720p, 15 fps, without sound before.
+            if state == "voice-sharing"
+                && let Some(frame) = screen_frame()
+            {
+                s.chat()
+                    .update(cx, |c, cx| c.stage.update(cx, |st, _| st.put(BEN, frame)));
+            }
+            s.bar().update(cx, |b, cx| {
+                b.open_share(window, cx);
+                if let Some(panel) = b.share_panel() {
+                    panel.update(cx, |p, _| p.choose(720, 15, false));
+                }
+            })
+        }
+        "voice-share" | "voice-share-from-picker" => {
+            let who = if state == "voice-share" { BEN } else { ANA };
+            if let Some(frame) = screen_frame() {
+                s.chat().update(cx, |c, cx| {
+                    c.stage.update(cx, |st, cx| {
+                        st.put(who, frame);
+                        cx.notify();
+                    })
+                });
+            }
+        }
+        "voice-share-ended" => toast::show(
+            Toast::info(
+                "Screen share ended",
+                "The screen or window is no longer available.",
+            ),
+            cx,
+        ),
+        "voice-old-server" => s.open_ask(Ask::Channel("lobby".into()), window, cx),
+        "voice-roles" => {
+            s.open_ask(Ask::Roles, window, cx);
+            toast::show(
+                Toast::info("You're an admin", "You can now manage Friday Night Squad."),
+                cx,
+            );
+        }
+        "voice-member-roles" => {
+            s.open_ask(Ask::MemberRoles(BEN), window, cx);
+            toast::show(
+                Toast::info("You're an admin", "You can now manage Friday Night Squad."),
+                cx,
+            );
+        }
+        "polish-category-edit" => s.open_ask(Ask::Category("iconic".into()), window, cx),
+        _ => {}
+    });
+}
+
+/// Scrolls the chat, the sidebar and the member list a step each frame for
+/// 240 frames, then prints how long the frames took and quits.
+fn stress_scroll(screen: Entity<VoiceScreen>, window: &mut Window) {
+    struct Run {
+        frame: usize,
+        last: std::time::Instant,
+        took: Vec<f64>,
+    }
+    fn step(screen: Entity<VoiceScreen>, run: Rc<RefCell<Run>>, window: &mut Window, cx: &mut App) {
+        let now = std::time::Instant::now();
+        {
+            let mut r = run.borrow_mut();
+            if r.frame > 10 {
+                let took = now.duration_since(r.last).as_secs_f64() * 1000.;
+                r.took.push(took);
+            }
+            r.last = now;
+            r.frame += 1;
+        }
+        let frame = run.borrow().frame;
+        if frame > 250 {
+            let mut took = run.borrow().took.clone();
+            took.sort_by(f64::total_cmp);
+            let at = |q: f64| took[((took.len() - 1) as f64 * q) as usize];
+            eprintln!(
+                "stress scroll: {} frames, median {:.1} ms, 95th {:.1} ms, worst {:.1} ms",
+                took.len(),
+                at(0.5),
+                at(0.95),
+                at(1.)
+            );
+            cx.quit();
+            return;
+        }
+        // Down for the first half, back up for the second.
+        let delta = if frame < 130 { -60. } else { 60. };
+        screen.update(cx, |s, cx| {
+            let offset = s.channels_scroll.offset();
+            let max = s.channels_scroll.max_offset().y;
+            let y = (offset.y + px(delta / 4.)).clamp(-max, px(0.));
+            s.channels_scroll.set_offset(point(offset.x, y));
+            s.chat()
+                .update(cx, |c, cx| c.scroll_for_test(px(delta), cx));
+            cx.notify();
+        });
+        window.on_next_frame(move |window, cx| step(screen, run, window, cx));
+    }
+    let run = Rc::new(RefCell::new(Run {
+        frame: 0,
+        last: std::time::Instant::now(),
+        took: Vec::new(),
+    }));
+    window.on_next_frame(move |window, cx| step(screen, run, window, cx));
+}
+
+/// A picture of one colour (BGRA), for fixtures.
+fn solid(width: u32, height: u32, bgra: [u8; 4]) -> Option<Arc<gpui::RenderImage>> {
+    let bytes = bgra
+        .iter()
+        .copied()
+        .cycle()
+        .take((width * height * 4) as usize)
+        .collect();
+    crate::video_frame(width, height, bytes)
+}
+
+/// A shared screen as the references' test capture sent it: 16:9, dark grey.
+fn screen_frame() -> Option<Arc<gpui::RenderImage>> {
+    solid(1280, 720, [0x28, 0x28, 0x28, 0xff])
+}

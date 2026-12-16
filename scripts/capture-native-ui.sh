@@ -38,6 +38,11 @@ for state in "$@"; do
   id=$(timeout 60 xdotool search --all --sync --onlyvisible --pid "$pid" --name "^Invid preview: $state\$" | head -1)
   # Keep the pointer off the window so nothing shows its hover state.
   xdotool mousemove --window "$id" 1 1 mousemove $((${size%x*} + 32)) $((${size#*x} + 32))
+  # Unless the state's reference had it over something.
+  pointer=$("$app" --pointer "$state" 2>/dev/null || true)
+  if [[ -n $pointer ]]; then
+    xdotool mousemove --window "$id" $pointer
+  fi
   out="target/preview/$state-$size.png" previous=$(mktemp --suffix=.png) painted=0
   # Wait for two identical, non-blank paints in a row.
   for _ in {1..120}; do

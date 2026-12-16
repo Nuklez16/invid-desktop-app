@@ -1596,8 +1596,11 @@ impl Connected {
         let server = (self.hello["server"]["id"].as_str())
             .ok_or(Error::Invalid)?
             .to_owned();
-        let (muted, deafened) =
-            (self.profile.as_deref()).map_or((false, false), |p| p.starts_muted());
+        // A reconnect keeps mute and deafen as they were (1.0.0's `kept`);
+        // a new connection takes them from last time when that is remembered.
+        let (muted, deafened) = self.kept.take().unwrap_or_else(|| {
+            (self.profile.as_deref()).map_or((false, false), |p| p.starts_muted())
+        });
         let profile =
             (self.profile.as_deref()).map_or_else(Profile::default, |p| p.voice_profile());
         let audio = (self.profile.as_deref()).map_or_else(AudioPrefs::default, |p| p.audio_prefs());
@@ -1789,7 +1792,8 @@ impl Connected {
             }
         }
         .await;
-        // Where to return to if this session is reopened.
+        // How to come back if this session is reopened.
+        self.kept = Some((session.view.voice.muted, session.view.voice.deafened));
         self.rejoin = (session.view.voice.channel.take())
             .or(session.asked.take().map(|(_, channel)| channel));
         result

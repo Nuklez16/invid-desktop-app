@@ -10,7 +10,9 @@
 //! rendering it.
 use crate::theme::sp;
 use crate::theme::{self, Z};
-use crate::ui::{focus, icon_button::IconButton, label::display_title, layers::Layer};
+use crate::ui::{
+    focus, icon_button::IconButton, label::display_title, layers::Layer, scrollbar::Scrollbar,
+};
 use gpui::{
     AnyElement, App, ElementId, FocusHandle, IntoElement, KeyDownEvent, MouseButton, Rems,
     RenderOnce, SharedString, Window, anchored, deferred, div, point, prelude::*, relative,
@@ -21,6 +23,7 @@ type Close = Rc<dyn Fn(&mut Window, &mut App)>;
 
 struct State {
     region: FocusHandle,
+    scroll: gpui::ScrollHandle,
     layer: Option<Layer>,
     pressed: bool,
 }
@@ -30,6 +33,7 @@ pub struct Dialog {
     id: ElementId,
     title: SharedString,
     framed: Option<Rems>,
+    ruled: bool,
     on_close: Close,
     width: Rems,
     body: Vec<AnyElement>,
@@ -49,6 +53,7 @@ impl Dialog {
             on_close: Rc::new(on_close),
             width: theme::DIALOG_WIDTH,
             framed: None,
+            ruled: false,
             body: Vec::new(),
             footer: Vec::new(),
             autofocus: None,
@@ -66,6 +71,13 @@ impl Dialog {
     /// padding or scrolling that the content lays out itself.
     pub fn framed(mut self, height: Rems) -> Self {
         self.framed = Some(height);
+        self
+    }
+
+    /// A rule over the buttons, 16px under the body, as the channel form
+    /// has (`.dialog:has(.vchannel-form) .dialog__foot`).
+    pub fn ruled(mut self) -> Self {
+        self.ruled = true;
         self
     }
 
@@ -127,10 +139,13 @@ impl RenderOnce for Dialog {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let state = window.use_keyed_state(self.id.clone(), cx, |_, cx| State {
             region: cx.focus_handle(),
+            scroll: gpui::ScrollHandle::new(),
             layer: None,
             pressed: false,
         });
         let region = state.read(cx).region.clone();
+        let scroll = state.read(cx).scroll.clone();
+        let bar_id = SharedString::from(format!("{:?}-scrollbar", self.id));
         let close_id = SharedString::from(format!("{:?}-close", self.id));
         let close_focus = focus::handle(close_id.clone(), window, cx);
         if state.read(cx).layer.is_none() {
@@ -227,19 +242,41 @@ impl RenderOnce for Dialog {
                                     .on_click(move |_, window, cx| on_close(window, cx))
                             }),
                     )
-                    .child(
+                    .child(if framed {
                         div()
                             .id("dialog-body")
                             .flex()
                             .flex_col()
                             .min_h_0()
                             .flex_shrink(1.)
-                            .when(!framed, |d| {
-                                d.pt(sp(4.)).px(sp(24.)).pb(sp(20.)).overflow_y_scroll()
-                            })
-                            .when(framed, |d| d.flex_1().overflow_hidden())
-                            .children(self.body),
-                    )
+                            .flex_1()
+                            .overflow_hidden()
+                            .children(self.body)
+                            .into_any_element()
+                    } else {
+                        // `.dialog__body` is a block that scrolls: its content
+                        // keeps its height and the thin scrollbar shows.
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .min_h_0()
+                            .flex_shrink(1.)
+                            .child(
+                                div()
+                                    .id("dialog-body")
+                                    .track_scroll(&scroll)
+                                    .min_h_0()
+                                    .flex_shrink(1.)
+                                    .overflow_y_scroll()
+                                    .pt(sp(4.))
+                                    .px(sp(24.))
+                                    .pb(sp(20.))
+                                    .child(div().flex().flex_col().flex_none().children(self.body)),
+                            )
+                            .child(Scrollbar::new(bar_id, &scroll))
+                            .into_any_element()
+                    })
                     .when(!self.footer.is_empty(), |d| {
                         d.child(
                             div()
@@ -250,6 +287,9 @@ impl RenderOnce for Dialog {
                                 .pt(sp(8.))
                                 .px(sp(24.))
                                 .pb(sp(20.))
+                                .when(self.ruled && !framed, |d| {
+                                    d.pt(sp(16.)).border_t_1().border_color(theme::BORDER)
+                                })
                                 .when(framed, |d| {
                                     d.items_center()
                                         .py(sp(12.))

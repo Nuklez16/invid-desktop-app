@@ -90,7 +90,8 @@ impl RenderOnce for Switch {
             .items_center()
             .gap(sp(12.))
             .when(!self.disabled, |d| d.cursor_pointer())
-            .when(self.disabled, |d| d.opacity(0.5))
+            // 1.0.0's `.switch` drew a disabled switch as any other; its
+            // hint says why it cannot change.
             .child(track(checked).when(ring, |t| t.child(focus::ring(theme::RADIUS_PILL))))
             .child(
                 div()

@@ -84,14 +84,28 @@ impl Text {
         reply: oneshot::Sender<std::result::Result<(), String>>,
     ) {
         let shared = self.shared.clone();
+        let mut reply = reply;
         self.spawn(async move {
-            let result = match transfer {
-                FileTransfer::Upload {
-                    channel,
-                    path,
-                    max_bytes,
-                } => shared.upload_file(&channel, path, max_bytes).await,
-                FileTransfer::Download { file, path } => shared.download_file(file, path).await,
+            let work = async {
+                match transfer {
+                    FileTransfer::Upload {
+                        channel,
+                        path,
+                        max_bytes,
+                        progress,
+                    } => {
+                        shared
+                            .upload_file(&channel, path, max_bytes, progress)
+                            .await
+                    }
+                    FileTransfer::Download { file, path } => shared.download_file(file, path).await,
+                }
+            };
+            // Nobody waiting for the answer cancels the transfer, and
+            // dropping it closes the connection mid-body.
+            let result = tokio::select! {
+                result = work => result,
+                () = reply.closed() => return,
             };
             let _ = reply.send(result.map_err(|Fail(message)| message));
         });
@@ -104,6 +118,7 @@ impl Shared {
         channel: &str,
         path: PathBuf,
         max_bytes: usize,
+        progress: Option<tokio::sync::watch::Sender<(u64, u64)>>,
     ) -> Result<()> {
         if !files::valid_id(channel) {
             return fail("This channel is unavailable.");
@@ -133,10 +148,18 @@ impl Shared {
             .header("Content-Type", "application/octet-stream")
             .header("X-Invid-Meta", B64.encode(metadata.to_string()));
         let size = ciphertext.len();
-        let response = self
-            .media
-            .request(request, ciphertext.into(), 65_536)
-            .await?;
+        let response = match progress {
+            Some(progress) => {
+                self.media
+                    .request_counted(request, ciphertext.into(), 65_536, progress)
+                    .await?
+            }
+            None => {
+                self.media
+                    .request(request, ciphertext.into(), 65_536)
+                    .await?
+            }
+        };
         let response: Value = serde_json::from_slice(&response)
             .map_err(|_| Fail("Invalid upload response.".into()))?;
         let file = &response["file"];

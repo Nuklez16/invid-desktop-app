@@ -16,6 +16,8 @@ mod overlays;
 mod screens;
 #[path = "preview/video.rs"]
 mod video;
+#[path = "preview/voice.rs"]
+mod voice;
 
 use gpui::{AnyView, App, AppContext, Bounds, Entity, WindowBounds, point, px, size};
 use invid_shell::{
@@ -79,6 +81,51 @@ const STATES: &[(&str, &str, Build)] = &[
         "settings-messages",
         "19-settings-messages.png",
         screens::settings_messages,
+    ),
+    (
+        "settings-voice-audio",
+        "extra-settings-voice-audio.png (at 1440x900)",
+        screens::settings_audio,
+    ),
+    (
+        "settings-voice-sounds",
+        "extra-settings-voice-sounds.png (at 1440x900)",
+        screens::settings_sounds,
+    ),
+    (
+        "settings-hotkeys",
+        "extra-settings-hotkeys.png (at 1440x900)",
+        screens::settings_hotkeys,
+    ),
+    (
+        "settings-away",
+        "extra-settings-away.png (at 1440x900)",
+        screens::settings_away,
+    ),
+    (
+        "settings-notifications",
+        "extra-settings-notifications.png (at 1440x900)",
+        screens::settings_notifications,
+    ),
+    (
+        "settings-security",
+        "extra-settings-security.png (at 1440x900)",
+        screens::settings_security,
+    ),
+    (
+        "voice-settings-capture",
+        "28-voice-settings-capture.png",
+        screens::voice_settings_capture,
+    ),
+    (
+        "voice-settings-hotkeys",
+        "29-voice-settings-hotkeys.png",
+        screens::voice_settings_hotkeys,
+    ),
+    (
+        "voice-bar-in-messages",
+        "24-voice-bar-in-messages.png",
+        screens::voice_bar_in_messages,
     ),
     ("empty-inbox", "extra-empty-inbox.png", screens::empty_inbox),
     (
@@ -197,11 +244,24 @@ const STATES: &[(&str, &str, Build)] = &[
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let name = args.next().unwrap_or_default();
-    let Some(&(_, _, build)) = STATES.iter().find(|(n, ..)| *n == name) else {
+    let mut name = args.next().unwrap_or_default();
+    // `preview --pointer <state>`: where the capture leaves the pointer.
+    if name == "--pointer" {
+        name = args.next().unwrap_or_default();
+        if let Some((x, y)) = invid_shell::screens::voice::fixtures::pointer(&name) {
+            println!("{x} {y}");
+        }
+        return;
+    }
+    let voice_state = invid_shell::screens::voice::fixtures::states().contains(&name.as_str());
+    let found = STATES.iter().find(|(n, ..)| *n == name).map(|s| s.2);
+    let Some(build) = found.or(voice_state.then_some(voice_frame as Build)) else {
         eprintln!("usage: preview <state> [WIDTHxHEIGHT]\n\nstates:");
         for (name, about, _) in STATES {
             eprintln!("  {name:18} {about}");
+        }
+        for name in invid_shell::screens::voice::fixtures::states() {
+            eprintln!("  {name:10} Voice mode");
         }
         std::process::exit(2);
     };
@@ -236,7 +296,24 @@ fn main() {
                 if built.bare {
                     return cx.new(|_| Bare(built.view));
                 }
-                let root = cx.new(|cx| Root::new(state, built.view, None, cx));
+                let voice = voice::build(&name, window, cx);
+                if let Some((_, signal)) = &voice {
+                    let signal = *signal;
+                    // The voice references' title bars show no unread counts.
+                    state.update(cx, |s, _| {
+                        s.mode = invid_shell::state::Mode::Voice;
+                        s.voice = Some(signal);
+                        s.messages_unread = 0;
+                        s.notifications_unread = 0;
+                    });
+                }
+                let root = cx.new(|cx| {
+                    let mut root = Root::new(state, built.view, None, cx);
+                    if let Some((voice, _)) = voice {
+                        root.set_voice(voice, cx);
+                    }
+                    root
+                });
                 if let Some(panel) = built.notifications {
                     let bar = root.read(cx).titlebar().clone();
                     bar.update(cx, |b, cx| b.set_notifications(panel, cx));
@@ -255,6 +332,11 @@ fn main() {
             .detach();
             cx.activate(true);
         });
+}
+
+/// Messages mode's place in a voice state, never shown.
+fn voice_frame(_: &Entity<AppState>, _: &mut gpui::Window, cx: &mut App) -> Built {
+    Built::view(cx.new(|_| gpui::EmptyView).into())
 }
 
 /// The window's root: the frame, or a state shown alone.

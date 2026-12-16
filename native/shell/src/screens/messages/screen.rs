@@ -347,6 +347,11 @@ impl MessagesScreen {
         }
     }
 
+    /// Settings, while open (voice mode shows them too).
+    pub fn settings_dialog(&self) -> Option<Entity<Settings>> {
+        self.settings.clone()
+    }
+
     pub fn open_settings(
         &mut self,
         tab: &'static str,

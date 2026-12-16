@@ -397,9 +397,10 @@ impl Render for Login {
             .rounded(theme::RADIUS_PANEL)
             .bg(theme::SURFACE)
             .shadow(theme::shadow_dialog())
-            .child(div().h(sp(3.)).bg(theme::ACCENT))
+            .child(div().h(sp(3.)))
             .child(head)
             .child(body)
+            .child(crate::ui::edge::top_edge(theme::ACCENT))
             .when_some(self.busy, |d, label| {
                 d.child(
                     div()

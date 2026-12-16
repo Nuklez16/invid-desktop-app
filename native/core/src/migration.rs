@@ -498,6 +498,11 @@ impl NativeProfile {
             .map_err(|_| crate::AddError::Storage)
     }
 
+    /// The saved server marked to connect on startup, if any.
+    pub fn startup_index(&self) -> Option<usize> {
+        self.servers().bookmarks().iter().position(|b| b.startup)
+    }
+
     /// Where to connect when the app opens: back to the server and voice
     /// channel it closed in (if that server is still saved), else the saved
     /// server marked to connect on startup, as 1.0.0's `startupTarget`. A

@@ -48,13 +48,22 @@ const PAGE: u64 = 50;
 /// The most channels and threads looked in.
 const MAX_SOURCES: usize = 500;
 
+/// A day in ms, as 1.0.0 counts it (`DAY_MS`): `yesterday` and the end of
+/// an `after:` day are 24 hours from a midnight, even across a clock change.
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
 /// The start of a day given as `2026-12-01`, `today` or `yesterday`, in
-/// the local time zone, in ms; None when it is not one.
+/// the local time zone, in ms; None when it is not one. `yesterday` is 24
+/// hours before today's start (`parseDay`).
 pub fn parse_day(value: &str, now: &jiff::Zoned) -> Option<u64> {
     let today = now.date();
+    let start = |day: jiff::civil::Date| {
+        let zoned = day.to_zoned(now.time_zone().clone()).ok()?;
+        u64::try_from(zoned.timestamp().as_millisecond()).ok()
+    };
     let day = match value.to_ascii_lowercase().as_str() {
         "today" => today,
-        "yesterday" => today.yesterday().ok()?,
+        "yesterday" => return start(today)?.checked_sub(DAY_MS),
         _ => {
             let mut parts = value.split('-');
             let (y, m, d) = (parts.next()?, parts.next()?, parts.next()?);
@@ -71,8 +80,7 @@ pub fn parse_day(value: &str, now: &jiff::Zoned) -> Option<u64> {
             jiff::civil::Date::new(y.parse().ok()?, m.parse().ok()?, d.parse().ok()?).ok()?
         }
     };
-    let start = day.to_zoned(now.time_zone().clone()).ok()?;
-    u64::try_from(start.timestamp().as_millisecond()).ok()
+    start(day)
 }
 
 fn has_kind(value: &str) -> Option<Has> {
@@ -171,16 +179,8 @@ pub fn parse(input: &str, now: &jiff::Zoned) -> Query {
                         "{key}: takes a date like 2026-12-01, not \"{value}\"."
                     )),
                     Some(day) if key == "before" => query.before = Some(day),
-                    Some(day) => {
-                        // From the start of the next day.
-                        let next = jiff::Timestamp::from_millisecond(day as i64)
-                            .ok()
-                            .map(|t| t.to_zoned(now.time_zone().clone()))
-                            .and_then(|z| z.date().tomorrow().ok())
-                            .and_then(|d| d.to_zoned(now.time_zone().clone()).ok())
-                            .and_then(|z| u64::try_from(z.timestamp().as_millisecond()).ok());
-                        query.after = next;
-                    }
+                    // From 24 hours after that day's start (`day + DAY_MS`).
+                    Some(day) => query.after = day.checked_add(DAY_MS),
                 },
                 _ => match bare.as_str() {
                     "true" | "yes" => query.pinned = true,
@@ -735,6 +735,36 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn days_are_24_hours_across_a_clock_change() {
+        // Sydney's clocks went forward at 2am on 2026-10-04: that day was
+        // 23 hours long, and 1.0.0 still counts 24 from a midnight.
+        let now: jiff::Zoned = "2026-10-05T12:00:00+11:00[Australia/Sydney]"
+            .parse()
+            .unwrap();
+        let ms = |s: &str| {
+            u64::try_from(
+                s.parse::<jiff::Zoned>()
+                    .unwrap()
+                    .timestamp()
+                    .as_millisecond(),
+            )
+            .unwrap()
+        };
+        let today = ms("2026-10-05T00:00:00+11:00[Australia/Sydney]");
+        assert_eq!(parse_day("today", &now), Some(today));
+        assert_eq!(parse_day("yesterday", &now), Some(today - DAY_MS));
+        assert_eq!(
+            ms("2026-10-04T00:00:00+10:00[Australia/Sydney]"),
+            today - 23 * 60 * 60 * 1000
+        );
+        let q = parse("after:2026-10-04", &now);
+        assert_eq!(
+            q.after,
+            Some(ms("2026-10-04T00:00:00+10:00[Australia/Sydney]") + DAY_MS)
+        );
+    }
 
     fn now() -> jiff::Zoned {
         "2026-12-16T15:00:00+10:00[Australia/Brisbane]"

@@ -149,6 +149,8 @@ pub struct TextField {
     placeholder: SharedString,
     chrome: FieldChrome,
     leading_icon: Option<&'static str>,
+    /// The leading icon's left edge and size, and where the text starts.
+    leading_room: (f32, f32, f32),
     /// Room kept on the right for a button the owner lays over the field.
     trailing_space: bool,
     /// Top and bottom padding of a bare field, inside it (clicks there
@@ -243,6 +245,7 @@ impl TextField {
             placeholder: SharedString::default(),
             chrome: FieldChrome::Default,
             leading_icon: None,
+            leading_room: (12., 20., 40.),
             trailing_space: false,
             bare_padding: sp(0.),
             disabled: false,
@@ -308,6 +311,13 @@ impl TextField {
     /// An icon inside the left edge, as in `.search`.
     pub fn leading_icon(mut self, name: &'static str) -> Self {
         self.leading_icon = Some(name);
+        self
+    }
+
+    /// Places the leading icon `left` px in at `size` px, the text `text`
+    /// px in (the defaults are 12, 20 and 40).
+    pub fn leading_room(mut self, left: f32, size: f32, text: f32) -> Self {
+        self.leading_room = (left, size, text);
         self
     }
 
@@ -939,7 +949,7 @@ impl Render for TextField {
                 d.min_h(min_height)
                     .py(padding_y)
                     .pl(if self.leading_icon.is_some() {
-                        sp(40.)
+                        sp(self.leading_room.2)
                     } else {
                         sp(12.)
                     })
@@ -964,12 +974,16 @@ impl Render for TextField {
                 d.child(
                     div()
                         .absolute()
-                        .left(sp(12.))
+                        .left(sp(self.leading_room.0))
                         .top_0()
                         .bottom_0()
                         .flex()
                         .items_center()
-                        .child(Icon::new(name).color(theme::TEXT_3)),
+                        .child(
+                            Icon::new(name)
+                                .size(sp(self.leading_room.1))
+                                .color(theme::TEXT_3),
+                        ),
                 )
             })
             .child(body)

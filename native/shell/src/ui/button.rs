@@ -47,6 +47,7 @@ pub struct Button {
     focus: Option<FocusHandle>,
     on_click: Option<Handler>,
     trailing: Option<AnyElement>,
+    icon_colour: Option<Rgba>,
 }
 
 /// The colours of one state: border, background, text.
@@ -74,7 +75,14 @@ impl Button {
             focus: None,
             on_click: None,
             trailing: None,
+            icon_colour: None,
         }
+    }
+
+    /// The icon in its own colour, as `.voice__leave-icon` (1.0.0).
+    pub fn icon_colour(mut self, colour: Rgba) -> Self {
+        self.icon_colour = Some(colour);
+        self
     }
 
     pub fn primary(mut self) -> Self {
@@ -259,6 +267,7 @@ impl RenderOnce for Button {
         };
         let group = SharedString::from(format!("button-{:?}", self.id));
         let disabled = self.disabled;
+        let icon_colour = self.icon_colour;
         let label = self.label.clone();
         let accessible = self.title.clone().unwrap_or_else(|| label.clone());
         let on_click = self.on_click.clone();
@@ -299,8 +308,10 @@ impl RenderOnce for Button {
                     Icon::new(name)
                         .fill(fill)
                         .when_some(self.icon_size, |i, size| i.size(size))
-                        .color(normal.text)
-                        .when(!disabled, |i| i.hover_color(group.clone(), hover.text)),
+                        .color(icon_colour.unwrap_or(normal.text))
+                        .when(!disabled && icon_colour.is_none(), |i| {
+                            i.hover_color(group.clone(), hover.text)
+                        }),
                 )
             })
             .when(!self.square && !self.label.is_empty(), |d| d.child(label))

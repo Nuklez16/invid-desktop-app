@@ -23,6 +23,7 @@ pub struct Select {
     selected: usize,
     label: SharedString,
     disabled: bool,
+    large: bool,
     on_change: Option<Change>,
 }
 
@@ -38,12 +39,19 @@ impl Select {
             selected,
             label: SharedString::default(),
             disabled: false,
+            large: false,
             on_change: None,
         }
     }
 
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
         self.label = label.into();
+        self
+    }
+
+    /// `.input--lg`: 44px, 14px text.
+    pub fn large(mut self) -> Self {
+        self.large = true;
         self
     }
 
@@ -93,8 +101,12 @@ impl RenderOnce for Select {
             .flex()
             .items_center()
             .w_full()
-            .min_h(theme::CONTROL)
-            .py(sp(4.))
+            .min_h(if self.large {
+                theme::CONTROL_LG
+            } else {
+                theme::CONTROL
+            })
+            .py(sp(if self.large { 8. } else { 4. }))
             .pl(sp(12.))
             .pr(sp(34.))
             .border_1()
@@ -106,7 +118,11 @@ impl RenderOnce for Select {
             .when(focused || open, |d| d.shadow(theme::focus_ring()))
             .rounded(theme::RADIUS_CONTROL)
             .bg(theme::SUNKEN)
-            .text_size(theme::TEXT_CONTROL)
+            .text_size(if self.large {
+                theme::TEXT_BODY
+            } else {
+                theme::TEXT_CONTROL
+            })
             .line_height(relative(1.4))
             .text_color(theme::TEXT)
             .when(disabled, |d| d.opacity(0.5))
