@@ -795,15 +795,22 @@ impl Chat {
             }
         };
         let menu = self.menu.then(|| {
+            // `.popover.menu.voice__channel-menu`: rows 2px apart, the
+            // icons 18px and muted (the danger row's too).
             popover_surface()
                 .w(theme::sp(220.))
-                .p(theme::sp(4.))
+                .flex()
+                .flex_col()
+                .gap(theme::sp(2.))
+                .p(theme::sp(6.))
                 .id("vrole-7-639")
                 .role(gpui::Role::Menu)
                 .aria_label("Channel actions")
                 .child(
                     MenuRow::new("vch-threads", "Threads")
                         .icon("forum")
+                        .icon_size(theme::sp(18.))
+                        .icon_colour(theme::TEXT_3)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.menu = false;
                             this.open_panel(Panel::Threads, cx);
@@ -812,6 +819,8 @@ impl Chat {
                 .child(
                     MenuRow::new("vch-pins", "Pinned messages")
                         .icon("push_pin")
+                        .icon_size(theme::sp(18.))
+                        .icon_colour(theme::TEXT_3)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.menu = false;
                             this.open_panel(Panel::Pins, cx);
@@ -820,6 +829,8 @@ impl Chat {
                 .child(
                     MenuRow::new("vch-log", "Server log")
                         .icon("history")
+                        .icon_size(theme::sp(18.))
+                        .icon_colour(theme::TEXT_3)
                         .when(new_in_log > 0, |r| {
                             r.trailing(style::count(new_count.clone(), false))
                         })
@@ -832,6 +843,8 @@ impl Chat {
                     d.child(menu_rule()).child(
                         MenuRow::new("vch-leave", "Leave server")
                             .icon("logout")
+                            .icon_size(theme::sp(18.))
+                            .icon_colour(theme::TEXT_3)
                             .danger(true)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.menu = false;
@@ -878,6 +891,7 @@ impl Chat {
                             .text_size(theme::sp(10.))
                             .font_weight(FontWeight::BOLD)
                             .line_height(theme::sp(16.))
+                            .whitespace_nowrap()
                             .font_features(theme::tabular_nums())
                             .child(new_count.clone()),
                     ),
@@ -898,7 +912,8 @@ impl Chat {
             .into_dismiss(),
         )
         .placement(Placement::BelowEnd)
-        .gap(theme::sp(6.));
+        // `.voice__channel-menu`: 8px under the button.
+        .gap(theme::sp(8.));
         if let Some(menu) = menu {
             more = more.content(menu);
         }
@@ -1481,16 +1496,22 @@ impl Chat {
                     .flex()
                     .gap(theme::sp(12.))
                     .child(
+                        // `.line__gutter`: the time on one line, right
+                        // aligned, running out to the left if wider.
                         div()
+                            .flex()
                             .flex_none()
+                            .justify_end()
                             .w(theme::sp(32.))
                             .when(!grouped, |d| d.child(avatar))
                             .when(grouped && hovered, |d| {
                                 d.child(
                                     div()
+                                        .flex_none()
                                         .pt(theme::sp(3.))
                                         .text_size(theme::sp(10.))
                                         .text_color(theme::TEXT_3)
+                                        .whitespace_nowrap()
                                         .child(clock.clone()),
                                 )
                             }),
@@ -1518,6 +1539,8 @@ impl Chat {
                                         )
                                         .child(
                                             div()
+                                                .flex_none()
+                                                .whitespace_nowrap()
                                                 .text_size(theme::TEXT_META)
                                                 .text_color(theme::TEXT_3)
                                                 .child(time.clone()),

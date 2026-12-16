@@ -34,6 +34,16 @@ fn title(panel: Panel) -> &'static str {
     }
 }
 
+/// The icon before a `.vside__head` title.
+fn side_icon(panel: Panel) -> Option<&'static str> {
+    match panel {
+        Panel::Search => Some("search"),
+        Panel::Pins => Some("push_pin"),
+        Panel::Threads => Some("forum"),
+        Panel::Log | Panel::Users | Panel::Info => None,
+    }
+}
+
 pub fn render(
     chat: &mut Chat,
     panel: Panel,
@@ -68,20 +78,31 @@ pub fn render(
                 .items_center()
                 .justify_between()
                 // Members and Channel info are the DM details panel
-                // (`.details__head`, 14px titles; `.vmembers__head` gap 6).
-                .gap(theme::sp(if panel == Panel::Users { 6. } else { 8. }))
+                // (`.details__head`; `.vmembers__head` gap 6); Search, Pins
+                // and Threads are `.vside__head` (gap 8, the panel's icon
+                // first); the log is `.vlogpanel__head` (gap 6). All have
+                // 14px bold titles.
+                .gap(theme::sp(if matches!(panel, Panel::Users | Panel::Log) {
+                    6.
+                } else {
+                    8.
+                }))
                 .h(theme::sp(if panel == Panel::Info { 56. } else { 48. }))
+                // Centred in an odd height, Chrome drew the 28px buttons
+                // and 18px icons half a pixel down, GPUI half a pixel up;
+                // 1px at the top puts them where Chrome did, and leaves
+                // the title's line where it was.
+                .pt(theme::sp(1.))
                 .pl(theme::sp(16.))
                 .pr(theme::sp(if panel == Panel::Info { 12. } else { 8. }))
                 .border_b_1()
                 .border_color(theme::BORDER)
+                .when_some(side_icon(panel), |d, icon| {
+                    d.child(Icon::new(icon).size(theme::sp(18.)).color(theme::TEXT_2))
+                })
                 .child(
                     div()
-                        .text_size(theme::sp(if matches!(panel, Panel::Info | Panel::Users) {
-                            14.
-                        } else {
-                            15.
-                        }))
+                        .text_size(theme::sp(14.))
                         .font_weight(FontWeight::BOLD)
                         .child(title(panel)),
                 )
@@ -111,7 +132,8 @@ pub fn render(
                         "close",
                         format!("Close {}", title(panel).to_lowercase()),
                     )
-                    .medium()
+                    // 36px in the details panels, 28px in the others.
+                    .when(matches!(panel, Panel::Info | Panel::Users), |b| b.medium())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.panel = None;
                         this.save_panels(cx);
@@ -148,20 +170,16 @@ pub fn render(
                             }
                         )))
                         .child(
-                            div()
-                                .id("vlog-show-all")
-                                .flex_none()
-                                .text_color(theme::ACCENT_TEXT)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .cursor_pointer()
-                                .role(gpui::Role::Button)
-                                .aria_label("Show all")
+                            // `.vlogpanel__filtered .link`: 12px, the
+                            // accent's text colour, underlined.
+                            crate::ui::Link::new("vlog-show-all", "Show all")
+                                .text_size(theme::TEXT_META)
+                                .colour(theme::ACCENT_TEXT)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.log_prefs.hidden.clear();
                                     this.save_log_prefs(cx);
                                     cx.notify();
-                                }))
-                                .child("Show all"),
+                                })),
                         ),
                 )
             },
@@ -485,16 +503,21 @@ fn log_options(chat: &Chat, cx: &mut Context<Chat>) -> Vec<AnyElement> {
         },
         "Server log options",
     )
-    .medium()
+    .icon_size(theme::sp(18.))
     .active(open)
     .on_click(cx.listener(|this, _, _, cx| {
         this.log_menu = !this.log_menu;
         cx.notify();
     }));
+    // `.popover.menu.vlogpanel__menu`: 220px, rows 2px apart; the icons
+    // 18px, muted, and light for a filter that is on.
     let mut menu = popover_surface()
         .id("vlog-menu")
         .w(theme::sp(220.))
-        .p(theme::sp(4.))
+        .flex()
+        .flex_col()
+        .gap(theme::sp(2.))
+        .p(theme::sp(6.))
         .role(gpui::Role::Menu)
         .aria_label("Server log options");
     for (i, kind) in LogKind::ALL.into_iter().enumerate() {
@@ -506,6 +529,8 @@ fn log_options(chat: &Chat, cx: &mut Context<Chat>) -> Vec<AnyElement> {
                 } else {
                     "check_box_outline_blank"
                 })
+                .icon_size(theme::sp(18.))
+                .icon_colour(if on { theme::TEXT } else { theme::TEXT_3 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.log_prefs.shows(kind) {
                         this.log_prefs.hidden.push(kind);
@@ -533,11 +558,15 @@ fn log_options(chat: &Chat, cx: &mut Context<Chat>) -> Vec<AnyElement> {
             } else {
                 "notifications_off"
             })
+            .icon_size(theme::sp(18.))
+            .icon_colour(theme::TEXT_3)
             .on_click(cx.listener(move |this, _, _, cx| this.set_log_muted(!muted, cx))),
         )
         .child(
             MenuRow::new("vlog-clear", "Clear the log")
                 .icon("delete_sweep")
+                .icon_size(theme::sp(18.))
+                .icon_colour(theme::TEXT_3)
                 .on_click(cx.listener(|this, _, _, cx| this.clear_log(cx))),
         );
     out.push(
@@ -562,6 +591,7 @@ fn log_options(chat: &Chat, cx: &mut Context<Chat>) -> Vec<AnyElement> {
 /// The Server log (`ServerLogPanel`): one event a line, time first, the
 /// icon in its kind's colour.
 fn log(chat: &Chat, view: &View) -> AnyElement {
+    let me = view.board.standing.me;
     let entries = &view.board.log.entries;
     let shown: Vec<_> = entries.iter().filter(|e| chat.log_shows(e)).collect();
     if shown.is_empty() {
@@ -585,15 +615,41 @@ fn log(chat: &Chat, view: &View) -> AnyElement {
         .role(gpui::Role::Log)
         .aria_label("Server events")
         .children(shown.into_iter().map(|e| {
-            let (icon, colour) = match e.kind {
-                LogKind::People => ("person", theme::ONLINE),
-                LogKind::Moves => ("swap_horiz", gpui::rgb(0x5b8def)),
-                LogKind::Status => ("info", gpui::rgb(0xf0a73a)),
-                LogKind::Files => ("attach_file", gpui::rgb(0xa77bf3)),
+            let colour = match e.kind {
+                LogKind::People => theme::ONLINE,
+                LogKind::Moves => gpui::rgb(0x5b8def),
+                LogKind::Status => gpui::rgb(0xf0a73a),
+                LogKind::Files => gpui::rgb(0xa77bf3),
             };
+            // `.vlogline__text`: the name bold in the text colour, then
+            // the rest ("You are away" for oneself).
+            let (who, rest) = e.parts(me);
+            let (line, bold) = match who {
+                Some(name) => {
+                    let space = if rest.starts_with('\'') { "" } else { " " };
+                    (format!("{name}{space}{rest}"), Some(0..name.len()))
+                }
+                None => (rest, None),
+            };
+            let highlights: Vec<_> = bold
+                .into_iter()
+                .map(|range| {
+                    (
+                        range,
+                        gpui::HighlightStyle {
+                            color: Some(theme::colour(theme::TEXT)),
+                            font_weight: Some(FontWeight::SEMIBOLD),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect();
+            // `.vlogline`: baseline-aligned in 1.0.0; the 11px time sits
+            // 3px below the 13px text's line box top, the icon centred.
             div()
+                .id(("vlogline", e.seq))
                 .flex()
-                .items_center()
+                .items_start()
                 .gap(theme::sp(8.))
                 .py(theme::sp(4.))
                 .px(theme::sp(8.))
@@ -602,15 +658,32 @@ fn log(chat: &Chat, view: &View) -> AnyElement {
                 .text_size(theme::TEXT_CONTROL)
                 .line_height(theme::sp(18.2))
                 .text_color(theme::TEXT_3)
+                .tooltip(crate::ui::tooltip(invid_core::local_time::date_time(
+                    (e.at / 1000) as i64,
+                )))
                 .child(
                     div()
                         .flex_none()
                         .w(theme::sp(52.))
+                        .mt(theme::sp(3.))
                         .text_size(theme::sp(11.))
+                        .line_height(theme::sp(15.4))
+                        .whitespace_nowrap()
+                        .font_features(theme::tabular_nums())
                         .child(invid_core::local_time::clock_time((e.at / 1000) as i64)),
                 )
-                .child(Icon::new(icon).size(theme::sp(14.)).color(colour))
-                .child(div().flex_1().min_w_0().child(e.text.clone()))
+                .child(
+                    div()
+                        .flex_none()
+                        .self_center()
+                        .child(Icon::new(e.icon).size(theme::sp(14.)).color(colour)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(gpui::StyledText::new(line).with_highlights(highlights)),
+                )
         }))
         .into_any_element()
 }

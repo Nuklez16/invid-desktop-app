@@ -247,12 +247,13 @@ fn signal_bars(view: &mut View, who: &[u64]) {
 pub(super) fn log_badge(view: &mut View, n: u64) {
     let mut entries = std::collections::VecDeque::new();
     for seq in 1..=n {
-        entries.push_back(invid_core::moderation::LogEntry {
+        entries.push_back(super::fixtures::log_entry(
             seq,
-            at: super::session::now_ms(),
-            kind: invid_core::moderation::LogKind::People,
-            text: "ben joined Lobby".into(),
-        });
+            invid_core::moderation::LogKind::Moves,
+            "swap_horiz",
+            Some((BEN, "ben")),
+            "joined Lobby",
+        ));
     }
     view.board.log.entries = Arc::new(entries);
 }
@@ -577,28 +578,39 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                         &[(ANA, "ana", lobby), (BEN, "ben", None)],
                         &[ANA],
                     );
-                    let mut entries = std::collections::VecDeque::new();
+                    // 97-voice-log-filters: People and Status hidden, so
+                    // three moves show.
+                    use invid_core::moderation::LogKind;
                     let lines = [
-                        (invid_core::moderation::LogKind::People, "ben joined Lobby"),
+                        (LogKind::People, "link", None, "Connected to Modes Server"),
                         (
-                            invid_core::moderation::LogKind::Moves,
-                            "ben moved to Gaming",
+                            LogKind::Moves,
+                            "swap_horiz",
+                            Some((ANA, "ana")),
+                            "joined Lobby",
                         ),
-                        (invid_core::moderation::LogKind::Status, "ben is away"),
                         (
-                            invid_core::moderation::LogKind::Files,
-                            "Files changed in files-room",
+                            LogKind::People,
+                            "person_add",
+                            Some((BEN, "ben")),
+                            "connected",
                         ),
-                        (invid_core::moderation::LogKind::People, "ben disconnected"),
+                        (
+                            LogKind::Moves,
+                            "swap_horiz",
+                            Some((BEN, "ben")),
+                            "joined Lobby",
+                        ),
+                        (LogKind::Status, "schedule", Some((BEN, "ben")), "is away"),
+                        (LogKind::Moves, "logout", Some((BEN, "ben")), "left Lobby"),
                     ];
-                    for (seq, (kind, text)) in lines.into_iter().enumerate() {
-                        entries.push_back(invid_core::moderation::LogEntry {
-                            seq: seq as u64 + 1,
-                            at: super::session::now_ms(),
-                            kind,
-                            text: text.into(),
-                        });
-                    }
+                    let entries: std::collections::VecDeque<_> = lines
+                        .into_iter()
+                        .enumerate()
+                        .map(|(seq, (kind, icon, who, text))| {
+                            super::fixtures::log_entry(seq as u64 + 1, kind, icon, who, text)
+                        })
+                        .collect();
                     view.board.log.entries = Arc::new(entries);
                 }
                 "voice-files-uploading" | "voice-files-failed" => {

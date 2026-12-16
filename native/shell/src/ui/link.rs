@@ -16,6 +16,8 @@ pub struct Link {
     id: ElementId,
     label: SharedString,
     quiet: bool,
+    size: Option<gpui::Rems>,
+    colour: Option<gpui::Rgba>,
     on_click: Option<Click>,
 }
 
@@ -25,12 +27,27 @@ impl Link {
             id: id.into(),
             label: label.into(),
             quiet: false,
+            size: None,
+            colour: None,
             on_click: None,
         }
     }
 
     pub fn quiet(mut self) -> Self {
         self.quiet = true;
+        self
+    }
+
+    /// A size of its own, as `.vlogpanel__filtered .link` (12px).
+    pub fn text_size(mut self, size: gpui::Rems) -> Self {
+        self.size = Some(size);
+        self
+    }
+
+    /// A colour of its own at rest, as `.vlogpanel__filtered .link` (the
+    /// accent's text colour).
+    pub fn colour(mut self, colour: gpui::Rgba) -> Self {
+        self.colour = Some(colour);
         self
     }
 
@@ -52,6 +69,8 @@ impl RenderOnce for Link {
         } else {
             (theme::TEXT_CONTROL, FontWeight::SEMIBOLD, theme::TEXT)
         };
+        let size = self.size.unwrap_or(size);
+        let colour = self.colour.unwrap_or(colour);
         let click = self.on_click;
         div()
             .id(self.id)

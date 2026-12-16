@@ -224,6 +224,7 @@ pub struct MenuRow {
     gap: Option<Rems>,
     text_colour: Option<Rgba>,
     icon_colour: Option<Rgba>,
+    icon_size: Option<Rems>,
     on_click: Option<Click>,
 }
 
@@ -241,6 +242,7 @@ impl MenuRow {
             gap: None,
             text_colour: None,
             icon_colour: None,
+            icon_size: None,
             checked: false,
             on_click: None,
         }
@@ -299,6 +301,12 @@ impl MenuRow {
     /// The icon's colour, when it differs from the label's.
     pub fn icon_colour(mut self, colour: Rgba) -> Self {
         self.icon_colour = Some(colour);
+        self
+    }
+
+    /// The icon's size (20px by default; most of 1.0.0's menus give 18).
+    pub fn icon_size(mut self, size: Rems) -> Self {
+        self.icon_size = Some(size);
         self
     }
 
@@ -364,6 +372,7 @@ impl RenderOnce for MenuRow {
                 d.child(
                     Icon::new(name)
                         .fill(fill)
+                        .when_some(self.icon_size, |i, size| i.size(size))
                         .color(self.icon_colour.unwrap_or(rest))
                         .when(self.icon_colour.is_none(), |i| i.hover_color(group, hover)),
                 )
