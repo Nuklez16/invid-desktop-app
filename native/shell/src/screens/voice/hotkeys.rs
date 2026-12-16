@@ -46,21 +46,24 @@ pub fn shortcut(k: &Keystroke) -> Option<String> {
     Some(s)
 }
 
-/// The settings with push to talk bound to `keys` in both places 1.0.0
-/// kept it.
-pub fn bind(settings: &mut VoiceSettings, action: HotkeyAction, keys: &str) {
-    settings.bind(action, keys);
+/// 1.0.0's `isBareKey`: a combination without a modifier (and not a
+/// function key), so typing that key would set it off.
+pub fn bare(keys: &str) -> bool {
+    !keys.is_empty() && !keys.contains('+') && {
+        let f = keys.strip_prefix('F');
+        !f.is_some_and(|n| (1..=2).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
+    }
 }
 
 struct Grab {
     manager: GlobalHotKeyManager,
-    keys: Vec<(HotKey, HotkeyAction)>,
+    keys: Vec<HotKey>,
     _task: Task<()>,
 }
 
 impl Drop for Grab {
     fn drop(&mut self) {
-        for (k, _) in &self.keys {
+        for k in &self.keys {
             let _ = self.manager.unregister(*k);
         }
     }
@@ -74,6 +77,14 @@ pub struct Hotkeys {
     grab: Option<Grab>,
     /// Shown under the setting: "System-wide", or why not.
     pub status: String,
+    /// Why no combination is system-wide (the desktop offers no portal),
+    /// shown over the list as 1.0.0's `note`.
+    pub note: Option<String>,
+    /// Combinations the system or the desktop did not take, which only
+    /// work while Invid has the focus.
+    pub failed: Vec<String>,
+    /// The trigger the desktop chose for a combination, when it differs.
+    pub triggers: Vec<(String, String)>,
     down: Vec<HotkeyAction>,
     /// The portal's binding; dropping it lets go of the keys.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -126,6 +137,9 @@ impl Hotkeys {
         self.grab = None;
         self.portal = None;
         self.portal_keys.clear();
+        self.note = None;
+        self.failed.clear();
+        self.triggers.clear();
         self.generation += 1;
         if !self.global || self.bound.is_empty() {
             self.status = if self.global {
@@ -144,12 +158,27 @@ impl Hotkeys {
             self.status = "Global shortcuts unavailable · Invid must have focus".into();
             return;
         };
+        // Each combination once; every action bound to it runs.
         let mut keys = Vec::new();
-        for (k, action) in &self.bound {
-            if let Ok(h) = k.parse::<HotKey>()
-                && manager.register(h).is_ok()
-            {
-                keys.push((h, *action));
+        let mut ids: Vec<(u32, HotkeyAction)> = Vec::new();
+        let mut combinations: Vec<&String> = Vec::new();
+        for (k, _) in &self.bound {
+            if !combinations.contains(&k) {
+                combinations.push(k);
+            }
+        }
+        for k in combinations {
+            match k.parse::<HotKey>() {
+                Ok(h) if manager.register(h).is_ok() => {
+                    keys.push(h);
+                    ids.extend(
+                        self.bound
+                            .iter()
+                            .filter(|(bound, _)| bound == k)
+                            .map(|(_, a)| (h.id(), *a)),
+                    );
+                }
+                _ => self.failed.push(k.clone()),
             }
         }
         if keys.is_empty() {
@@ -158,22 +187,24 @@ impl Hotkeys {
         }
         let events = GlobalHotKeyEvent::receiver();
         while events.try_recv().is_ok() {}
-        let ids: Vec<(u32, HotkeyAction)> = keys.iter().map(|(h, a)| (h.id(), *a)).collect();
         let timer = cx.background_executor().clone();
         let task = cx.spawn(async move |this, cx| {
             loop {
                 timer.timer(std::time::Duration::from_millis(10)).await;
                 while let Ok(e) = events.try_recv() {
-                    let Some((_, action)) = ids.iter().find(|(id, _)| *id == e.id()) else {
-                        continue;
-                    };
                     let pressed = e.state() == HotKeyState::Pressed;
-                    let action = *action;
-                    if this
-                        .update(cx, |s, cx| s.hotkey(action, pressed, cx))
-                        .is_err()
-                    {
-                        return;
+                    let actions: Vec<HotkeyAction> = ids
+                        .iter()
+                        .filter(|(id, _)| *id == e.id())
+                        .map(|(_, a)| *a)
+                        .collect();
+                    for action in actions {
+                        if this
+                            .update(cx, |s, cx| s.hotkey(action, pressed, cx))
+                            .is_err()
+                        {
+                            return;
+                        }
                     }
                 }
             }
@@ -233,7 +264,19 @@ impl Hotkeys {
                                 .filter(|(_, t)| !t.is_empty())
                                 .map(|(_, t)| t.clone())
                                 .collect();
+                            h.triggers = keys
+                                .iter()
+                                .filter(|(_, t)| !t.is_empty())
+                                .cloned()
+                                .collect();
                             h.portal_keys = keys.into_iter().map(|(k, _)| k).collect();
+                            h.failed = h
+                                .bound
+                                .iter()
+                                .map(|(k, _)| k.clone())
+                                .filter(|k| !h.portal_keys.contains(k))
+                                .collect();
+                            h.failed.dedup();
                             h.status = if h.portal_keys.is_empty() {
                                 "The desktop bound none of these · Invid must have focus".into()
                             } else if triggers.is_empty() {
@@ -245,6 +288,7 @@ impl Hotkeys {
                         super::portal::Bound::Unavailable => {
                             h.portal = None;
                             h.status = "Your desktop doesn't offer system-wide hotkeys to apps, so these work while Invid has the focus. KDE Plasma and GNOME 48 or later offer them.".into();
+                            h.note = Some("Your desktop doesn't offer system-wide hotkeys to apps, so these work while Invid Desktop has the focus. KDE Plasma and GNOME 48 or later offer them.".into());
                         }
                     }
                     cx.notify();
@@ -293,20 +337,25 @@ impl Hotkeys {
         self.grab.is_some() || !self.portal_keys.is_empty()
     }
 
-    /// A key pressed in the window: the action it is bound to, when the
-    /// system-wide grab does not already see it.
-    pub fn key(&self, k: &Keystroke) -> Option<HotkeyAction> {
-        if self.grab.is_some() {
-            return None;
-        }
-        let s = shortcut(k)?;
-        if self.portal_keys.contains(&s) {
-            return None;
+    /// A key pressed in the window: the actions bound to it (each runs,
+    /// as 1.0.0 ran them), when the system-wide grab does not already see
+    /// it.
+    pub fn key(&self, k: &Keystroke) -> Vec<HotkeyAction> {
+        let Some(s) = shortcut(k) else {
+            return Vec::new();
+        };
+        let grabbed = self
+            .grab
+            .as_ref()
+            .is_some_and(|_| !self.failed.contains(&s));
+        if grabbed || self.portal_keys.contains(&s) {
+            return Vec::new();
         }
         self.bound
             .iter()
-            .find(|(keys, _)| *keys == s)
+            .filter(|(keys, _)| *keys == s)
             .map(|(_, a)| *a)
+            .collect()
     }
 
     pub fn mark(&mut self, action: HotkeyAction, pressed: bool) -> bool {
@@ -473,5 +522,29 @@ mod tests {
             assert!(invid_core::voice_settings::keys_ok(&name));
         }
         assert!(shortcut(&Keystroke::parse("x").unwrap()).is_none());
+    }
+
+    #[test]
+    fn one_combination_runs_every_action_bound_to_it() {
+        let hotkeys = Hotkeys {
+            bound: vec![
+                ("Control+KeyM".into(), HotkeyAction::ToggleMute),
+                ("F8".into(), HotkeyAction::PushToTalk),
+                ("Control+KeyM".into(), HotkeyAction::ToggleDeafen),
+            ],
+            ..Default::default()
+        };
+        let ctrl_m = Keystroke::parse("ctrl-m").unwrap();
+        assert_eq!(
+            hotkeys.key(&ctrl_m),
+            [HotkeyAction::ToggleMute, HotkeyAction::ToggleDeafen]
+        );
+        assert_eq!(
+            hotkeys.key(&Keystroke::parse("f8").unwrap()),
+            [HotkeyAction::PushToTalk]
+        );
+        assert!(hotkeys.key(&Keystroke::parse("f9").unwrap()).is_empty());
+        assert!(bare("KeyM") && bare("Space") && !bare("F8") && !bare("F12"));
+        assert!(!bare("Control+KeyM") && !bare(""));
     }
 }
