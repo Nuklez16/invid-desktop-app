@@ -7,9 +7,7 @@ use super::{
     conversations::{Sidebar, SidebarEvent, nothing_open},
     friends::Friends,
     login::Login,
-    model::{
-        Account, AccountEvent, Backend, Current, LastInput, Messenger, MessengerEvent, View, fail,
-    },
+    model::{Account, AccountEvent, LastInput, Messenger, MessengerEvent, View, fail},
     notifications::Notifications,
     spelling::Speller,
     thread::ThreadView,
@@ -26,7 +24,7 @@ use gpui::{
     AnyView, App, AppContext, Context, Entity, EventEmitter, Global, IntoElement, Render,
     Subscription, Window, div, prelude::*,
 };
-use invid_core::{account::User, settings::MessagePrefs};
+use invid_core::settings::MessagePrefs;
 use std::{io, rc::Rc};
 
 /// What the app asks of the screen's owner.
@@ -84,8 +82,8 @@ impl MessagesScreen {
             window,
             |this, account, event, window, cx| match event {
                 AccountEvent::SignedIn => {
-                    if let Some(user) = account.read(cx).user.clone() {
-                        this.signed_in(user, window, cx);
+                    if let Some(messenger) = account.read(cx).messenger.clone() {
+                        this.signed_in(messenger, window, cx);
                     }
                 }
                 AccountEvent::SignedOut => this.signed_out(window, cx),
@@ -105,6 +103,8 @@ impl MessagesScreen {
         if cx.try_global::<LastInput>().is_none() {
             super::model::input(cx);
         }
+        // Signed in already, while the app ran in the tray.
+        let messenger = account.read(cx).messenger.clone();
         let mut this = Self {
             account: Some(account),
             state,
@@ -116,7 +116,10 @@ impl MessagesScreen {
             leave: None,
             window: Some(window.window_handle()),
         };
-        this.show_login(window, cx);
+        match messenger {
+            Some(messenger) => this.signed_in(messenger, window, cx),
+            None => this.show_login(window, cx),
+        }
         this
     }
 
@@ -215,17 +218,20 @@ impl MessagesScreen {
         self.login = Some(cx.new(|cx| Login::new(account, notice, window, cx)));
     }
 
-    fn signed_in(&mut self, user: User, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(account) = &self.account else {
-            return;
-        };
-        let a = account.read(cx);
-        let backend = Backend::new(a.discovery.inbox(), a.profile.clone());
-        let avatars = a.discovery.avatars();
-        let state = self.state.clone();
-        let handle = self.window;
-        let messenger = cx.new(|cx| Messenger::new(backend, avatars, user, state, handle, cx));
-        cx.set_global(Current(messenger.downgrade()));
+    /// Shows the inbox the account opened, in this window.
+    fn signed_in(
+        &mut self,
+        messenger: Entity<Messenger>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(handle) = self.window {
+            let active = window.is_window_active();
+            messenger.update(cx, |m, _| {
+                m.set_window(handle);
+                m.set_reading(active);
+            });
+        }
         self.attach_messenger(messenger, window, cx);
         self.login = None;
         self.give_notifications(cx);

@@ -131,7 +131,8 @@ fn main() -> ExitCode {
             cx.set_app_identity(integration::APP_ID, "Invid");
             invid_shell::ui::init(cx);
             cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
+                // With the tray icon showing, the app goes on without a window.
+                if cx.windows().is_empty() && !invid_shell::state::close_to_tray(cx) {
                     cx.quit();
                 }
             })
@@ -159,21 +160,73 @@ fn main() -> ExitCode {
     }
 }
 
-/// The messages and voice screens in the window's frame.
-fn wire_messages(
-    window: &mut Window,
+/// What runs with or without the window: the account and its inbox, the
+/// voice session, saved-server sync, and what the tray and Settings ask of
+/// them. A launch into the tray runs all of it before any window opens.
+struct Running {
     state: gpui::Entity<invid_shell::state::AppState>,
+    account: gpui::Entity<invid_shell::screens::messages::model::Account>,
+    voice: gpui::Entity<invid_shell::screens::voice::VoiceSession>,
+}
+
+fn run_session(
     list: gpui::Entity<ServerList>,
-    tracker: gpui::Entity<invid_shell::window_state::Tracker>,
     discovery: std::sync::Arc<Discovery>,
     profile: std::sync::Arc<NativeProfile>,
     cx: &mut App,
-) -> gpui::Entity<invid_shell::root::Root> {
+) -> Running {
     use invid_shell::screens::messages::{model, screen};
-    let account = cx.new(|cx| model::Account::new(discovery.clone(), profile.clone(), cx));
+    let state = cx.new(|_| invid_shell::state::AppState {
+        voice: Some(Default::default()),
+        ..Default::default()
+    });
+    let account =
+        cx.new(|cx| model::Account::new(discovery.clone(), profile.clone(), state.clone(), cx));
+    let voice = invid_shell::screens::voice::session(profile, discovery, &state, cx);
+    // Settings and the tray share one mute.
+    let quiet = list.downgrade();
+    cx.set_global(model::PrefsHook(std::rc::Rc::new(move |prefs, cx| {
+        if let Some(list) = quiet.upgrade() {
+            list.update(cx, |v, cx| {
+                if v.alerts.quiet != prefs.muted {
+                    v.set_quiet(prefs.muted, cx);
+                }
+            });
+        }
+    })));
+    if integration::autostart_available() {
+        cx.set_global(screen::Autostart {
+            get: std::rc::Rc::new(integration::autostart_enabled),
+            set: std::rc::Rc::new(integration::set_autostart),
+        });
+    }
+    // The tray carries the unread count, window or not.
+    cx.observe(&state, |state, cx| {
+        tray::set_unread(cx, state.read(cx).messages_unread as u64);
+    })
+    .detach();
+    alerts::listen(cx);
+    cx.set_global(LegacyList(list.downgrade()));
+    advanced::register(list, cx);
+    Running {
+        state,
+        account,
+        voice,
+    }
+}
+
+/// The messages and voice screens in the window's frame, over what runs.
+fn wire_messages(
+    window: &mut Window,
+    running: &Running,
+    tracker: gpui::Entity<invid_shell::window_state::Tracker>,
+    cx: &mut App,
+) -> gpui::Entity<invid_shell::root::Root> {
+    use invid_shell::screens::messages::screen;
+    let (state, account) = (running.state.clone(), running.account.clone());
     // Voice mode is its own screen (`screens::voice`).
     let voice_screen =
-        invid_shell::screens::voice::start(profile.clone(), discovery.clone(), &state, window, cx);
+        invid_shell::screens::voice::start(running.voice.clone(), &state, window, cx);
     let screen = cx.new(|cx| screen::MessagesScreen::new(account, state.clone(), window, cx));
     // The voice bar sits above the account row on the messages sidebar too,
     // and voice mode shows the same account row.
@@ -194,33 +247,15 @@ fn wire_messages(
             }
         }
     });
-    // Settings and the tray share one mute.
-    let voice = list.downgrade();
-    cx.set_global(model::PrefsHook(std::rc::Rc::new(move |prefs, cx| {
-        if let Some(list) = voice.upgrade() {
-            list.update(cx, |v, cx| {
-                if v.alerts.quiet != prefs.muted {
-                    v.set_quiet(prefs.muted, cx);
-                }
-            });
-        }
-    })));
-    if integration::autostart_available() {
-        cx.set_global(screen::Autostart {
-            get: std::rc::Rc::new(integration::autostart_enabled),
-            set: std::rc::Rc::new(integration::set_autostart),
-        });
-    }
     let quit = cx.subscribe(&screen, |_, event, cx| {
         if *event == screen::ScreenEvent::Quit {
             cx.quit();
         }
     });
-    // The window title and the taskbar carry the unread count.
+    // The window title carries the unread count.
     let handle = window.window_handle();
     let titles = cx.observe(&state, move |state, cx| {
         let unread = state.read(cx).messages_unread;
-        tray::set_unread(cx, unread as u64);
         let title = if unread == 0 {
             "Invid".to_string()
         } else {
@@ -254,8 +289,6 @@ fn wire_messages(
         });
         root
     });
-    cx.set_global(LegacyList(list.downgrade()));
-    advanced::register(list, cx);
     let titlebar = root.read(cx).titlebar().clone();
     screen.update(cx, |s, cx| s.attach(titlebar, cx));
     quit.detach();
@@ -329,13 +362,44 @@ fn launch(
     let display = settings::DisplayPreferences::load(profile.folder());
     cx.set_reduce_motion(display.reduce_motion());
     display.apply_scale(cx);
-    let profile_for_view = profile.clone();
-    let profile_for_messages = profile.clone();
-    let discovery_for_messages = worker.clone();
-
     let root = profile.folder().to_path_buf();
+    let list = cx.new(|cx| {
+        // The choice is read from the protected profile, then the list is
+        // kept in step about once a minute.
+        let choice = discovery.sync_choice();
+        let timer = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let choice = choice.await;
+            if this
+                .update(cx, |view: &mut ServerList, _| view.sync = choice)
+                .is_err()
+            {
+                return;
+            }
+            loop {
+                if this
+                    .update(cx, |view, cx| view.sync_servers(None, cx))
+                    .is_err()
+                {
+                    return;
+                }
+                timer.timer(std::time::Duration::from_secs(60)).await;
+            }
+        })
+        .detach();
+        ServerList {
+            display,
+            alerts: alerts::Alerts::new(&profile),
+            discovery: discovery.clone(),
+            sync: None,
+            updates,
+            manual_update: Default::default(),
+            profile: profile.clone(),
+        }
+    });
+    let running = run_session(list, discovery, profile.clone(), cx);
     // Window placement is kept beside the profile.
-    let state_dir = Some(profile.folder().to_path_buf()).filter(|dir| dir.is_dir());
+    let state_dir = Some(root.clone()).filter(|dir| dir.is_dir());
     let open = move |cx: &mut App| {
         let window_bounds = invid_shell::window_state::initial_bounds(state_dir.as_deref(), cx);
         let window = cx.open_window(
@@ -347,55 +411,10 @@ fn launch(
                     });
                 }
                 window.set_window_title("Invid");
-                alerts::listen(window, cx);
                 let tracker = invid_shell::window_state::Tracker::new(window, cx, state_dir);
-                let state = cx.new(|_| invid_shell::state::AppState {
-                    voice: Some(Default::default()),
-                    ..Default::default()
-                });
-                let list = cx.new(|cx| {
-                    // The choice is read from the protected profile, then
-                    // the list is kept in step about once a minute.
-                    let choice = discovery.sync_choice();
-                    let timer = cx.background_executor().clone();
-                    cx.spawn(async move |this, cx| {
-                        let choice = choice.await;
-                        if this
-                            .update(cx, |view: &mut ServerList, _| view.sync = choice)
-                            .is_err()
-                        {
-                            return;
-                        }
-                        loop {
-                            if this
-                                .update(cx, |view, cx| view.sync_servers(None, cx))
-                                .is_err()
-                            {
-                                return;
-                            }
-                            timer.timer(std::time::Duration::from_secs(60)).await;
-                        }
-                    })
-                    .detach();
-                    ServerList {
-                        display,
-                        alerts: alerts::Alerts::new(&profile_for_view),
-                        discovery,
-                        sync: None,
-                        updates,
-                        manual_update: Default::default(),
-                        profile: profile_for_view,
-                    }
-                });
-                wire_messages(
-                    window,
-                    state,
-                    list,
-                    tracker,
-                    discovery_for_messages,
-                    profile_for_messages,
-                    cx,
-                )
+                let root = wire_messages(window, &running, tracker, cx);
+                alerts::opened(window, cx);
+                root
             },
         );
         cx.activate(true);
@@ -411,10 +430,11 @@ fn launch(
         muted,
         open,
         move |window, app| {
-            if let Some(handle) = window {
-                let _ = handle.update(app, |_, _, cx| {
-                    set_muted(!tray::notifications_muted(cx), cx)
-                });
+            // The inbox runs without a window too, and keeps the choice.
+            use invid_shell::screens::messages::model::Current;
+            let inbox = app.try_global::<Current>().and_then(|c| c.0.upgrade());
+            if window.is_some() || inbox.is_some() {
+                set_muted(!tray::notifications_muted(app), app);
             } else {
                 let muted = !tray::notifications_muted(app);
                 let mut prefs = saved.message_prefs();
