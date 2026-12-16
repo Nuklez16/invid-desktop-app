@@ -104,12 +104,7 @@ impl Gate {
 pub(super) struct Updates(pub(super) Gate);
 impl gpui::Global for Updates {}
 
-/// The tray's Check for updates, as the owner asked: "instead of opening
-/// the menu just update it if there is one". It checks without opening
-/// the window. An update is downloaded and verified while the app goes
-/// on, then installed, and the app restarts by itself, showing progress on
-/// the update card. Otherwise a system notification says it is up to date
-/// or that the check failed.
+/// Where the tray's Check for updates is.
 #[derive(Default)]
 enum TrayCheck {
     #[default]
@@ -139,20 +134,28 @@ fn starts_check(cx: &mut App) -> bool {
     true
 }
 
-/// What the tray's check says when there is nothing to install.
-fn tray_notice(found: Result<(), ()>) -> (&'static str, String) {
-    match found {
-        Ok(()) => (
+/// What the tray's check says when there is nothing to install: that this
+/// is the latest version, or that the check failed.
+fn tray_notice(checked: bool) -> (&'static str, String) {
+    if checked {
+        (
             "You’re up to date",
             format!("Invid Desktop v{VERSION} is the latest version."),
-        ),
-        Err(()) => (
+        )
+    } else {
+        (
             "Couldn’t check for updates",
             "Check your connection and try again.".into(),
-        ),
+        )
     }
 }
 
+/// The tray's Check for updates, as the owner asked: "instead of opening
+/// the menu just update it if there is one". It checks without opening
+/// the window. An update is downloaded and verified while the app goes
+/// on, then installed, and the app restarts by itself, showing progress on
+/// the update card. Otherwise a system notification says it is up to date
+/// or that the check failed.
 pub(super) fn check_from_tray(cx: &mut App) {
     let Some(gate) = cx.try_global::<Updates>().map(|u| u.0.clone()) else {
         return;
@@ -174,7 +177,7 @@ pub(super) fn check_from_tray(cx: &mut App) {
                 Ok(Some(release)) => release,
                 other => {
                     cx.set_global(TrayCheck::Idle);
-                    let (title, body) = tray_notice(other.map(|_| ()).map_err(|_| ()));
+                    let (title, body) = tray_notice(other.is_ok());
                     cx.show_system_notification(gpui::SystemNotification {
                         tag: NOTIFICATION_TAG.into(),
                         title: title.into(),
@@ -562,12 +565,12 @@ mod tests {
     #[test]
     fn the_tray_says_what_it_found() {
         assert_eq!(
-            tray_notice(Ok(())),
+            tray_notice(true),
             (
                 "You’re up to date",
                 format!("Invid Desktop v{VERSION} is the latest version.")
             )
         );
-        assert_eq!(tray_notice(Err(())).0, "Couldn’t check for updates");
+        assert_eq!(tray_notice(false).0, "Couldn’t check for updates");
     }
 }
