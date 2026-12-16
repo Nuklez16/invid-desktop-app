@@ -60,16 +60,18 @@ pub fn message(
     id: u64,
     author: (u64, &str),
     body: &str,
-    minutes_ago: u64,
+    minutes_before: u64,
     edited: bool,
 ) -> Message {
+    // The references were taken at 7:55 AM (UTC, as captures run).
     let now = super::session::now_ms();
+    let at = now - now % 86_400_000 + (7 * 60 + 55) * 60_000;
     Message {
         id,
         author: author.1.into(),
         author_id: author.0,
         author_avatar: None,
-        created_at: now - minutes_ago * 60_000,
+        created_at: at - minutes_before * 60_000,
         edited,
         mine: author.0 == BEN,
         reply_to: None,
@@ -137,8 +139,8 @@ pub fn server_view() -> View {
     let text = TextView {
         channel: Some("lobby".into()),
         messages: Arc::new(vec![
-            message(10, (ANA, "ana"), "anyone up for a scrim at 8?", 3, true),
-            message(11, (BEN, "ben"), "in 5", 2, false),
+            message(10, (ANA, "ana"), "anyone up for a scrim at 8?", 0, true),
+            message(11, (BEN, "ben"), "in 5", 0, false),
         ]),
         can_attach: true,
         can_react: true,
@@ -242,9 +244,30 @@ pub fn members_view() -> View {
     view.board.standing.me = ANA;
     view.board.standing.admin = true;
     view.board.standing.permissions = vec!["*".into()];
+    let mut messages = reply_messages(true);
+    for m in &mut messages {
+        m.mine = m.author_id == ANA;
+    }
+    view.text.messages = Arc::new(messages);
+    view
+}
+
+/// Polish Server's chat at 7:48 AM: ana's caption with a picture, then the
+/// sound on its own; ben replies to the picture and, with `second`, to the
+/// sound.
+pub fn reply_messages(second: bool) -> Vec<Message> {
     let caption = "look at this picture with a very long caption that goes on and on and on so the reply line has to cut it short somewhere before the end of the row, surely, at this width";
-    let mut sound = message(20, (ANA, "ana"), caption, 3, false);
-    sound.mine = true;
+    let mut picture = message(20, (ANA, "ana"), caption, 7, false);
+    picture.attachments = vec![Attachment {
+        kind: MediaKind::Image,
+        mime: "image/png".into(),
+        size: 68,
+        name: "dot.png".into(),
+    }];
+    if let Content::Text { attachments, .. } = &mut picture.content {
+        *attachments = 1;
+    }
+    let mut sound = message(21, (ANA, "ana"), "", 7, false);
     sound.attachments = vec![Attachment {
         kind: MediaKind::Audio,
         mime: "audio/wav".into(),
@@ -254,16 +277,17 @@ pub fn members_view() -> View {
     if let Content::Text { attachments, .. } = &mut sound.content {
         *attachments = 1;
     }
-    let mut first = message(21, (BEN, "ben"), "nice one", 2, false);
-    first.mine = false;
+    let mut first = message(22, (BEN, "ben"), "nice one", 7, false);
     first.reply_to = Some(20);
     first.quote = Some(caption.into());
-    let mut second = message(22, (BEN, "ben"), "and the sound", 1, false);
-    second.mine = false;
-    second.reply_to = Some(20);
-    second.quote = Some(String::new());
-    view.text.messages = Arc::new(vec![sound, first, second]);
-    view
+    let mut out = vec![picture, sound, first];
+    if second {
+        let mut next = message(23, (BEN, "ben"), "and the sound", 7, false);
+        next.reply_to = Some(21);
+        next.quote = Some(String::new());
+        out.push(next);
+    }
+    out
 }
 
 fn servers() -> Vec<Saved> {

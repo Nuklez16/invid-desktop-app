@@ -12,7 +12,7 @@ use invid_core::{
     community::{MediaStats, MemberInfo, Role, Service},
     session::View,
     sidebar::{ChangeResult, ChannelFile, ChannelFiles, Details, FileLimit, FileUploader, Row},
-    text::{Attachment, Content, MediaKind},
+    text::Content,
 };
 use std::sync::Arc;
 
@@ -694,7 +694,7 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
             view.voice.speaking = Vec::new();
             view.community.quality.clear();
             log_badge(&mut view, 4);
-            let mut waiting = message(30, (ANA, "ana"), "", 1, false);
+            let mut waiting = message(30, (ANA, "ana"), "", 6, false);
             waiting.content = Content::Waiting;
             view.text.messages = Arc::new(vec![waiting]);
             (outage(), Some(live(view, None)), None)
@@ -764,40 +764,9 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
             }
             view.members = Arc::new(members);
             as_me(&mut view, BEN);
-            // ana's caption with a picture, then the sound on its own; ben
-            // replies to the picture, and in polish-reply-file to the sound.
-            let caption = "look at this picture with a very long caption that goes on and on and on so the reply line has to cut it short somewhere before the end of the row, surely, at this width";
-            let mut picture = message(20, (ANA, "ana"), caption, 0, false);
-            picture.attachments = vec![Attachment {
-                kind: MediaKind::Image,
-                mime: "image/png".into(),
-                size: 68,
-                name: "dot.png".into(),
-            }];
-            if let Content::Text { attachments, .. } = &mut picture.content {
-                *attachments = 1;
-            }
-            let mut sound = message(21, (ANA, "ana"), "", 0, false);
-            sound.attachments = vec![Attachment {
-                kind: MediaKind::Audio,
-                mime: "audio/wav".into(),
-                size: 48,
-                name: "beep.wav".into(),
-            }];
-            if let Content::Text { attachments, .. } = &mut sound.content {
-                *attachments = 1;
-            }
-            let mut first = message(22, (BEN, "ben"), "nice one", 0, false);
-            first.reply_to = Some(20);
-            first.quote = Some(caption.into());
-            let mut messages = vec![picture, sound, first];
-            if state == "polish-reply-file" {
-                let mut second = message(23, (BEN, "ben"), "and the sound", 0, false);
-                second.reply_to = Some(21);
-                second.quote = Some(String::new());
-                messages.push(second);
-            }
-            view.text.messages = Arc::new(messages);
+            view.text.messages = Arc::new(super::fixtures::reply_messages(
+                state == "polish-reply-file",
+            ));
             log_badge(&mut view, 2);
             (modes(), Some(live(view, None)), None)
         }
@@ -835,6 +804,16 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
 /// Opens what a scene shows over the screen: a dialog, panel or menu.
 pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, cx: &mut App) {
     use crate::ui::toast::{self, Toast};
+    if state == "voice-members" || state.starts_with("polish-") && !state.starts_with("polish-badge") {
+        // ana's picture: one dark red pixel.
+        if let Some(red) = solid(1, 1, [0x14, 0x0c, 0x8b, 0xff]) {
+            let chat = screen.read(cx).chat().clone();
+            chat.update(cx, |c, cx| {
+                c.fixture_picture(20, 0, red);
+                cx.notify();
+            });
+        }
+    }
     screen.update(cx, |s, cx| match state {
         "voice-member-menu" => s.member_menu(BEN, false, point(px(161.), px(325.)), window, cx),
         "voice-kicked" => toast::show(Toast::info("You were moved", "ana moved you to Lobby."), cx),
@@ -943,15 +922,6 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             );
         }
         "polish-category-edit" => s.open_ask(Ask::Category("iconic".into()), window, cx),
-        "polish-reply-file" | "polish-reply-picture" => {
-            // ana's picture: a dark red square.
-            if let Some(red) = solid(16, 16, [0x14, 0x0c, 0x8b, 0xff]) {
-                s.chat().update(cx, |c, cx| {
-                    c.fixture_picture(20, 0, red);
-                    cx.notify();
-                });
-            }
-        }
         _ => {}
     });
 }

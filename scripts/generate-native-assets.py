@@ -35,6 +35,9 @@ INTER_OPSZ = 14
 # src/components/window.tsx (10-unit grid, 1px stroke). Kept in step by hand.
 GLYPH_STYLE = 'fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"'
 GLYPHS = {
+    # Chromium's audio player's menu button (the Material font here has no
+    # more_vert).
+    "more_vert": '<circle cx="12" cy="5" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="12" cy="19" r="1"/>',
     "headphones": '<path d="M4 14v-2a8 8 0 0 1 16 0v2"/><rect x="3" y="13" width="5" height="7" rx="1.5"/><rect x="16" y="13" width="5" height="7" rx="1.5"/>',
     "call_end": '<path d="M3.5 14.5c-.8-.8-.8-2 0-2.8a12 12 0 0 1 17 0c.8.8.8 2 0 2.8l-1.2 1.2c-.5.5-1.3.5-1.9.1l-2.2-1.5a1.5 1.5 0 0 1-.6-1.2v-1.3a9.5 9.5 0 0 0-5.2 0v1.3c0 .5-.2.9-.6 1.2l-2.2 1.5c-.6.4-1.4.4-1.9-.1z"/>',
     "music_note": '<circle cx="9" cy="17.5" r="3"/><path d="M12 17.5V4h6v4h-6"/>',

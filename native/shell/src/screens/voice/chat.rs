@@ -74,6 +74,8 @@ pub struct Chat {
     pub(super) members_by_role: bool,
     /// The sound players' volume, and what Unmute goes back to.
     audio_volume: f32,
+    /// The sound player whose volume slider shows (pointer over its button).
+    volume_open: Option<Key>,
     audio_unmuted: f32,
     list: ListState,
     /// The channel and messages the list was last told about.
@@ -170,6 +172,7 @@ impl Chat {
             members_query,
             members_by_role: false,
             audio_volume: 1.,
+            volume_open: None,
             audio_unmuted: 1.,
             list,
             shown: None,
@@ -1328,8 +1331,10 @@ impl Chat {
                 .flex()
                 .items_center()
                 .gap(theme::sp(6.))
-                .max_w_full()
+                // 1.0.0's button is the row's width moved 16px right, so
+                // its text runs past the row's end.
                 .ml(theme::sp(16.))
+                .mr(theme::sp(-16.))
                 .mb(theme::sp(2.))
                 .pl(theme::sp(28.))
                 .h(theme::sp(20.))
@@ -1801,10 +1806,24 @@ impl Chat {
                 }
             }
         }
+        // `.line__attachments`: under the text with a 6px gap, 8px apart;
+        // the gallery (`.vgallery`) has its own 6px margin.
+        let mut shown = Vec::new();
         if any_image {
-            out.insert(0, gallery.into_any_element());
+            shown.push(gallery.mt(theme::sp(6.)).into_any_element());
         }
-        out
+        if !out.is_empty() {
+            shown.push(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(theme::sp(8.))
+                    .mt(theme::sp(6.))
+                    .children(out)
+                    .into_any_element(),
+            );
+        }
+        shown
     }
 
     /// The inline sound player (`.vaudio`): play, time, seek, volume, menu.
@@ -1905,38 +1924,55 @@ impl Chat {
                                 ))),
                         ),
                     )
+                    // Chromium shows the volume slider only while the
+                    // pointer is over the sound button.
                     .child(
-                        IconButton::new(
-                            ("vaudio-volume", n),
-                            if volume > 0. {
-                                "volume_up"
-                            } else {
-                                "volume_off"
-                            },
-                            if volume > 0. { "Mute" } else { "Unmute" },
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let to = if this.audio_volume > 0. {
-                                0.
-                            } else {
-                                this.audio_unmuted.max(0.05)
-                            };
-                            this.set_audio_volume(to, cx);
-                        })),
+                        div()
+                            .id(("vaudio-sound", n))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                                this.volume_open = on.then_some(key);
+                                cx.notify();
+                            }))
+                            .child(
+                                IconButton::new(
+                                    ("vaudio-volume", n),
+                                    if volume > 0. {
+                                        "volume_up"
+                                    } else {
+                                        "volume_off"
+                                    },
+                                    if volume > 0. { "Mute" } else { "Unmute" },
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let to = if this.audio_volume > 0. {
+                                        0.
+                                    } else {
+                                        this.audio_unmuted.max(0.05)
+                                    };
+                                    this.set_audio_volume(to, cx);
+                                })),
+                            )
+                            .when(self.volume_open == Some(key), |d| {
+                                d.child(
+                                    div().flex_none().w(theme::sp(64.)).child(
+                                        crate::ui::Slider::new(("vaudio-level", n), volume, 0., 1.)
+                                            .step(0.01)
+                                            .track(gpui::rgb(0x5f5f66))
+                                            .label("Volume")
+                                            .on_change(style::owned(cx.listener(
+                                                move |this, v: &f32, _, cx| {
+                                                    this.set_audio_volume(*v, cx)
+                                                },
+                                            ))),
+                                    ),
+                                )
+                            }),
                     )
                     .child(
-                        div().flex_none().w(theme::sp(64.)).child(
-                            crate::ui::Slider::new(("vaudio-level", n), volume, 0., 1.)
-                                .step(0.01)
-                                .track(gpui::rgb(0x5f5f66))
-                                .label("Volume")
-                                .on_change(style::owned(cx.listener(
-                                    move |this, v: &f32, _, cx| this.set_audio_volume(*v, cx),
-                                ))),
-                        ),
-                    )
-                    .child(
-                        IconButton::new(("vaudio-more", n), "more_horiz", "More").on_click(
+                        IconButton::new(("vaudio-more", n), "more_vert", "More").on_click(
                             cx.listener(move |_, e: &ClickEvent, window, cx| {
                                 let save = cx.entity();
                                 let name = save_name.clone();
