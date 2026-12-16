@@ -131,6 +131,9 @@ fn main() -> ExitCode {
             cx.set_app_identity(integration::APP_ID, "Invid");
             invid_shell::ui::init(cx);
             cx.set_global(update::Updates(gate.clone()));
+            // GPUI would quit with the last window, such as the tray's menu
+            // after a launch into the tray. The rule below decides instead.
+            cx.set_quit_mode(gpui::QuitMode::Explicit);
             cx.on_window_closed(|cx, _| {
                 // With the tray icon showing, the app goes on without a window.
                 if cx.windows().is_empty() && !invid_shell::state::close_to_tray(cx) {
