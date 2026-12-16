@@ -1,5 +1,5 @@
 //! A channel's files (`FilesDialog.tsx`): the list, uploads and downloads.
-//! Uploads still going when it closes go on in the core; their rows go.
+//! Uploads still going when it closes are cancelled.
 use super::{model, screen::VoiceScreen};
 use crate::{
     theme,
@@ -83,7 +83,20 @@ pub struct Upload {
     pub path: PathBuf,
     pub name: String,
     pub size: u64,
+    /// How much has gone, 0 to 1.
+    pub done: f64,
     pub failure: Option<Failure>,
+}
+
+/// An upload's line while it goes: `0% · 0 B of 1.3 KB`.
+pub fn progress_line(done: f64, size: u64) -> String {
+    let done = done.clamp(0., 1.);
+    format!(
+        "{}% · {} of {}",
+        (done * 100.).round() as u32,
+        model::format_bytes((done * size as f64).round() as u64),
+        model::format_bytes(size)
+    )
 }
 
 /// The file's size as written: an encrypted one less its tag.
@@ -99,6 +112,7 @@ impl VoiceScreen {
     /// Starts an upload, or shows why the file cannot go up.
     pub(super) fn start_upload(&mut self, mut upload: Upload, cx: &mut Context<Self>) {
         upload.failure = None;
+        upload.done = 0.;
         let limit = self.session.read(cx).connected_view().and_then(|v| {
             v.voice
                 .channel_change
@@ -123,18 +137,40 @@ impl VoiceScreen {
         let max_bytes = limit
             .and_then(|l| l.max_bytes)
             .map_or(usize::MAX, |m| m as usize);
+        let (progress, mut sent) = invid_core::sidebar::upload_progress();
         let (command, reply) = Command::transfer_file(FileTransfer::Upload {
             channel: upload.channel.clone(),
             path: upload.path.clone(),
             max_bytes,
+            progress: Some(progress),
         });
         self.session.read(cx).send(command);
         let key = upload.key;
-        cx.spawn(async move |this, cx| {
-            let result = reply
-                .await
-                .unwrap_or_else(|_| Err("The connection closed.".into()));
+        let task = cx.spawn(async move |this, cx| {
+            let watch = async {
+                while sent.changed().await.is_ok() {
+                    let (gone, total) = *sent.borrow_and_update();
+                    let done = if total == 0 {
+                        0.
+                    } else {
+                        gone as f64 / total as f64
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(row) = this.uploads.iter_mut().find(|u| u.key == key) {
+                            row.done = done;
+                            cx.notify();
+                        }
+                    });
+                }
+                std::future::pending::<()>().await;
+            };
+            let result = match futures_util::future::select(reply, Box::pin(watch)).await {
+                futures_util::future::Either::Left((result, _)) => result,
+                futures_util::future::Either::Right(((), _)) => return,
+            };
+            let result = result.unwrap_or_else(|_| Err("The connection closed.".into()));
             let _ = this.update(cx, |this, cx| {
+                this.upload_tasks.remove(&key);
                 match result {
                     Ok(()) => {
                         let channel = this
@@ -165,8 +201,15 @@ impl VoiceScreen {
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        });
+        self.upload_tasks.insert(key, task);
+        cx.notify();
+    }
+
+    /// Stops an upload; a cancelled one just goes.
+    fn cancel_upload(&mut self, key: u64, cx: &mut Context<Self>) {
+        self.upload_tasks.remove(&key);
+        self.uploads.retain(|u| u.key != key);
         cx.notify();
     }
 
@@ -196,6 +239,7 @@ impl VoiceScreen {
                         path,
                         name,
                         size,
+                        done: 0.,
                         failure: None,
                     };
                     this.start_upload(upload, cx);
@@ -292,11 +336,12 @@ pub fn render(
         .cloned()
         .collect();
 
+    // `.vfiles`: 180px with its 8px padding, which a -8px margin takes back.
     let mut body = div()
         .flex()
         .flex_col()
-        .gap(theme::sp(8.))
-        .min_h(theme::sp(160.));
+        .gap(theme::sp(4.))
+        .min_h(theme::sp(164.));
     if listed.is_none() {
         body = body.child(
             div()
@@ -354,21 +399,32 @@ pub fn render(
                 None => div()
                     .flex()
                     .flex_col()
-                    .gap(theme::sp(4.))
                     .child(
+                        // `.vfile progress`: 4px, 6px above and 4px below.
                         div()
                             .id(("vupload-progress", i))
+                            .mt(theme::sp(6.))
+                            .mb(theme::sp(4.))
                             .h(theme::sp(4.))
                             .rounded_full()
+                            .overflow_hidden()
                             .bg(theme::CONTROL_BORDER)
                             .role(gpui::Role::ProgressIndicator)
-                            .aria_label(format!("Uploading {}", up.name)),
+                            .aria_label(format!("Uploading {}", up.name))
+                            .aria_value(format!("{}%", (up.done * 100.).round()))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(up.done.clamp(0., 1.) as f32))
+                                    .bg(theme::ACCENT),
+                            ),
                     )
                     .child(
                         div()
+                            .truncate()
                             .text_size(theme::sp(12.))
                             .text_color(theme::TEXT_3)
-                            .child(format!("Uploading · {}", model::format_bytes(up.size))),
+                            .child(progress_line(up.done, up.size)),
                     )
                     .into_any_element(),
             };
@@ -380,6 +436,7 @@ pub fn render(
                     "refresh",
                     format!("Retry {}", up.name),
                 )
+                .medium()
                 .on_click(cx.listener(move |this, _, _, cx| this.start_upload(again.clone(), cx)))
             });
             let failed = up.failure.is_some();
@@ -396,21 +453,21 @@ pub fn render(
                     )
                     .child(text(up.name.clone(), small))
                     .children(retry)
-                    .when(failed, |d| {
-                        d.child(
-                            IconButton::new(
-                                ("vupload-close", i),
-                                "close",
-                                format!("Dismiss {}", up.name),
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.uploads.retain(|u| u.key != key);
-                                    cx.notify();
-                                },
-                            )),
+                    .child(
+                        IconButton::new(
+                            ("vupload-close", i),
+                            "close",
+                            if failed {
+                                format!("Dismiss {}", up.name)
+                            } else {
+                                format!("Cancel uploading {}", up.name)
+                            },
                         )
-                    }),
+                        .medium()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.cancel_upload(key, cx)
+                        })),
+                    ),
             );
         }
         body = body.child(list);
@@ -472,6 +529,7 @@ pub fn render(
                             "download",
                             format!("Download {}", f.name),
                         )
+                        .medium()
                         .on_click(
                             cx.listener(move |this, _, _, cx| download(this, file.clone(), cx)),
                         ),
@@ -483,6 +541,7 @@ pub fn render(
                                 "delete",
                                 format!("Delete {fname}"),
                             )
+                            .medium()
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     this.open_confirm(
@@ -543,6 +602,13 @@ pub fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_going_upload_says_its_percent_and_bytes() {
+        assert_eq!(progress_line(0., 1_300), "0% · 0 B of 1.3 KB");
+        assert_eq!(progress_line(0.5, 2_048), "50% · 1.0 KB of 2.0 KB");
+        assert_eq!(progress_line(1.2, 10), "100% · 10 B of 10 B");
+    }
 
     #[test]
     fn upload_lines_follow_1_0_0() {

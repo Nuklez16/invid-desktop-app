@@ -4,7 +4,7 @@ pub(crate) use manage::refusal;
 pub use manage::{
     CATEGORY_ICONS, CHANNEL_PERMISSIONS, Change, ChangeResult, ChannelEdit, ChannelFile,
     ChannelFiles, FileLimit, FileTransfer, FileUploader, Kind, NumberField, Override, Setup,
-    TextField,
+    TextField, UploadProgress, upload_progress,
 };
 
 use crate::session::{Connected, Error};

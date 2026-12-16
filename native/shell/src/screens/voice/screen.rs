@@ -116,6 +116,8 @@ pub struct VoiceScreen {
     pub(super) channel_form: Option<super::channel_form::ChannelForm>,
     /// The Files dialog's uploads, going or failed.
     pub(super) uploads: Vec<super::files::Upload>,
+    /// The uploads going: dropping one's task cancels it in the core.
+    pub(super) upload_tasks: std::collections::HashMap<u64, gpui::Task<()>>,
     pub(super) next_upload: u64,
     pub(super) confirm: Option<(Confirm, ConfirmRun)>,
     pub(super) fields: Fields,
@@ -244,6 +246,7 @@ impl VoiceScreen {
             roles: None,
             channel_form: None,
             uploads: Vec::new(),
+            upload_tasks: Default::default(),
             next_upload: 0,
             confirm: None,
             fields,
@@ -362,6 +365,9 @@ impl VoiceScreen {
     // ---- Asking and confirming ------------------------------------------------
 
     pub(super) fn open_ask(&mut self, ask: Ask, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ask.as_ref() != Some(&ask) {
+            self.end_uploads();
+        }
         if let Ask::Text(t) = &ask {
             let value = t.value.clone();
             self.fields.ask.update(cx, |f, cx| {
@@ -407,7 +413,17 @@ impl VoiceScreen {
         cx.notify();
     }
 
+    /// Uploads still going when the Files dialog closes are cancelled, and
+    /// failed ones go with it (`FilesDialog.tsx`).
+    fn end_uploads(&mut self) {
+        if matches!(self.ask, Some(Ask::Files(_))) {
+            self.upload_tasks.clear();
+            self.uploads.clear();
+        }
+    }
+
     pub(super) fn close_ask(&mut self, cx: &mut Context<Self>) {
+        self.end_uploads();
         self.ask = None;
         self.roles = None;
         self.channel_form = None;

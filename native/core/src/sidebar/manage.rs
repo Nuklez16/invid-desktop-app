@@ -150,11 +150,23 @@ pub struct ChannelFile {
     pub created_at: u64,
 }
 
+/// Where an upload says how much has gone: `(sent, total)` bytes.
+pub type UploadProgress = tokio::sync::watch::Receiver<(u64, u64)>;
+
+/// A sender for `FileTransfer::Upload` and the receiver that watches it.
+pub fn upload_progress() -> (tokio::sync::watch::Sender<(u64, u64)>, UploadProgress) {
+    tokio::sync::watch::channel((0, 0))
+}
+
+/// A channel file going up or down. The transfer stops when the answer's
+/// receiver is dropped.
 pub enum FileTransfer {
     Upload {
         channel: String,
         path: std::path::PathBuf,
         max_bytes: usize,
+        /// `(sent, total)` bytes of the encrypted upload, as they go.
+        progress: Option<tokio::sync::watch::Sender<(u64, u64)>>,
     },
     Download {
         file: ChannelFile,

@@ -315,7 +315,11 @@ fn file(name: &str, size: u64, by: (u64, &str)) -> ChannelFile {
             username: by.1.into(),
         },
         meta: serde_json::Value::Null,
-        created_at: super::session::now_ms() - 120_000,
+        // 7:48 AM today, as the references show.
+        created_at: {
+            let now = super::session::now_ms();
+            now - now % 86_400_000 + (7 * 60 + 48) * 60_000
+        },
     }
 }
 
@@ -887,6 +891,7 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
                     path: std::path::PathBuf::from(name),
                     name: name.into(),
                     size,
+                    done: 0.,
                     failure,
                 }
             };

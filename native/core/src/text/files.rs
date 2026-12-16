@@ -200,9 +200,41 @@ impl Endpoint {
         data: Bytes,
         limit: usize,
     ) -> Result<Bytes> {
+        self.send(builder, http_body_util::Full::new(data), limit)
+            .await
+    }
+
+    /// An upload whose body says how much of it has gone.
+    pub(super) async fn request_counted(
+        &self,
+        builder: hyper::http::request::Builder,
+        data: Bytes,
+        limit: usize,
+        progress: tokio::sync::watch::Sender<(u64, u64)>,
+    ) -> Result<Bytes> {
+        let body = crate::discovery::Counted::new(data, progress);
+        self.send(builder, body, limit).await
+    }
+
+    async fn send<B>(
+        &self,
+        builder: hyper::http::request::Builder,
+        body: B,
+        limit: usize,
+    ) -> Result<Bytes>
+    where
+        B: hyper::body::Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         let builder = builder.header("Authorization", format!("Bearer {}", self.token.as_str()));
-        let job =
-            crate::discovery::http(&self.host, self.port, Some(self.pin), builder, data, limit);
+        let job = crate::discovery::http_body(
+            &self.host,
+            self.port,
+            Some(self.pin),
+            builder,
+            body,
+            limit,
+        );
         match tokio::time::timeout(Duration::from_secs(120), job).await {
             Ok(Ok((status, bytes, ..))) if status.is_success() => Ok(bytes),
             _ => fail("The file transfer failed."),
