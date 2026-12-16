@@ -4,6 +4,7 @@
 pub mod channel_form;
 pub mod channels;
 pub mod chat;
+pub mod colour;
 pub mod dialogs;
 pub mod files;
 pub mod fixtures;

@@ -7,6 +7,7 @@ use super::{
     screen::{Ask, NewKind, Panel, VoiceScreen},
     session::{EndedAt, Live, VoiceSession, saved},
 };
+use crate::theme;
 use gpui::{App, AppContext, Entity, Window, point, px};
 use invid_core::{
     community::{MediaStats, MemberInfo, Role, Service},
@@ -1155,6 +1156,11 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         "voice-old-server" => s.open_ask(Ask::Channel("lobby".into()), window, cx),
         "voice-roles" => {
             s.open_ask(Ask::Roles, window, cx);
+            // 70-voice-roles was taken with the fields scrolled 35px.
+            if let Some(r) = s.roles.as_ref() {
+                r.scroll
+                    .set_offset(point(px(0.), -theme::scaled(35., window)));
+            }
             toast::show(
                 Toast::info("You're an admin", "You can now manage Friday Night Squad."),
                 cx,
