@@ -183,6 +183,9 @@ pub struct Voice {
     pub channel: Option<String>,
     /// A join request is waiting for the server's answer.
     pub joining: bool,
+    /// Going back to the voice channel this device was in is still to be
+    /// decided or answered.
+    pub returning: bool,
     /// Every member confirmed the same group and media keys are in use.
     pub secured: bool,
     pub muted: bool,
@@ -194,6 +197,9 @@ pub struct Voice {
     pub speaking: Vec<u64>,
     /// The last thing that went wrong, in words for the person.
     pub notice: Option<String>,
+    /// Going back to the voice channel this device was in didn't work, in
+    /// words for the person; numbered so each is told once.
+    pub not_back: Option<(u64, String)>,
     /// The chosen voice profile sets the bitrate under the channel's cap,
     /// the capture channel count, and the playout delay.
     pub profile: Profile,
@@ -208,6 +214,55 @@ pub struct Voice {
 
 /// How long a roster may wait for the device list that names its members.
 const PINS: Duration = Duration::from_secs(5);
+
+/// How long going back to voice waits for the member list to say whether
+/// another of this person's devices has voice.
+const SETTLE: Duration = Duration::from_secs(3);
+
+/// Numbers `Voice::not_back`.
+static NOT_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The voice channel to go back to, on launch or after a lost connection.
+struct Rejoin {
+    channel: String,
+    /// On launch any refusal is told; after a lost connection only a full
+    /// channel, as 1.0.0.
+    launch: bool,
+    /// When to stop waiting for the member list.
+    until: Instant,
+}
+
+/// What to do about going back to a voice channel.
+#[derive(Debug, PartialEq, Eq)]
+enum Back {
+    Join,
+    /// This person is listed in voice, which may still be this device's
+    /// own connection that the server is replacing: wait for the next list.
+    Wait,
+    /// Quietly stay out: voice is offline, the channel is gone, or another
+    /// of this person's devices has voice (joining would take it).
+    Skip,
+}
+
+/// 1.0.0's rules for going back to voice (`connectOnStartup` and
+/// `reconnect`). `settled` says the member list has been updated since
+/// this connection opened, or waiting for that is over.
+fn back(view: &View, me: u64, channel: &str, settled: bool) -> Back {
+    let exists =
+        (view.channels.iter()).any(|row| matches!(row, Row::Voice { id, .. } if id == channel));
+    if view.community.service != crate::community::Service::Running || !exists {
+        return Back::Skip;
+    }
+    let listed = view
+        .members
+        .iter()
+        .any(|m| m.id == me && m.channel_id.is_some());
+    match (listed, settled) {
+        (false, _) => Back::Join,
+        (true, false) => Back::Wait,
+        (true, true) => Back::Skip,
+    }
+}
 
 struct Session<'a> {
     reorder: Option<u64>,
@@ -227,6 +282,10 @@ struct Session<'a> {
     next: u64,
     /// The request ID and channel of a join the server has not answered.
     asked: Option<(u64, String)>,
+    /// The voice channel to go back to, until it is joined or skipped.
+    rejoin: Option<Rejoin>,
+    /// Going back was asked: what to say if the server refuses.
+    rejoining: Option<Rejoin>,
     /// A roster whose devices are not all listed yet, and when to give up.
     roster: Option<(Value, Instant)>,
     /// Channels, categories and grants arrive separately: when an
@@ -262,6 +321,7 @@ impl Session<'_> {
             self.view.text.can_react = has("text.react");
         }
         self.refresh_share();
+        self.view.voice.returning = self.rejoin.is_some() || self.rejoining.is_some();
         let update = if self.settling.is_some() {
             Update::Synchronising
         } else {
@@ -1175,6 +1235,7 @@ impl Session<'_> {
         };
         let _ = id;
         self.view.voice.joining = false;
+        let rejoining = self.rejoining.take().filter(|r| r.channel == channel);
         if reply["ok"] == true {
             self.end_shares();
             self.view.community.elsewhere = None;
@@ -1192,6 +1253,9 @@ impl Session<'_> {
             },
             _ => "The server refused the join.".to_owned(),
         };
+        if let Some(rejoin) = rejoining {
+            self.not_back(&rejoin, reply["error"] == "full");
+        }
         self.view.voice.notice = Some(notice);
         // A refused switch leaves this device where it was.
         match self.view.voice.channel.clone() {
@@ -1356,6 +1420,7 @@ impl Session<'_> {
                             || (voice.channel.is_none() && self.asked.is_none()))
                 });
                 self.moderation.log_presence(&mut self.view, next, &event);
+                self.rejoin(true)?;
                 let me = self.view.members.iter().find(|m| m.id == self.me);
                 let muted = me.is_some_and(|m| m.server_muted);
                 if muted != self.view.voice.server_muted {
@@ -1567,17 +1632,83 @@ impl Session<'_> {
     }
 
     fn deadline(&self) -> Option<Instant> {
-        [self.settling, self.roster.as_ref().map(|(_, until)| *until)]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.settling,
+            self.roster.as_ref().map(|(_, until)| *until),
+            self.rejoin.as_ref().map(|r| r.until),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn overdue(&mut self) -> Result<(), Error> {
         if self.settling.is_some_and(|at| at <= Instant::now()) {
             return Err(Error::Invalid);
         }
+        if self
+            .rejoin
+            .as_ref()
+            .is_some_and(|r| r.until <= Instant::now())
+        {
+            self.rejoin(true)?;
+        }
         self.approve()
+    }
+
+    /// Goes back to the voice channel this device was in, by `back`'s
+    /// rules. A join made meanwhile by the person wins.
+    fn rejoin(&mut self, settled: bool) -> Result<(), Error> {
+        let Some(rejoin) = &self.rejoin else {
+            return Ok(());
+        };
+        if self.asked.is_some() || self.view.voice.channel.is_some() {
+            self.rejoin = None;
+            return Ok(());
+        }
+        let settled = settled || rejoin.until <= Instant::now();
+        match back(&self.view, self.me, &rejoin.channel, settled) {
+            Back::Wait => return Ok(()),
+            Back::Skip => {
+                self.rejoin = None;
+                return self.publish();
+            }
+            Back::Join => {
+                let Some(rejoin) = self.rejoin.take() else {
+                    return Ok(());
+                };
+                self.command(Command::Join(rejoin.channel.clone()))?;
+                if self.asked.is_some() {
+                    self.rejoining = Some(rejoin);
+                } else {
+                    // Refused here: no device, or no right to connect.
+                    self.not_back(&rejoin, false);
+                    return self.publish();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Says that going back to voice didn't work: on launch always, after
+    /// a lost connection only when the channel is full (1.0.0).
+    fn not_back(&mut self, rejoin: &Rejoin, full: bool) {
+        if !full && !rejoin.launch {
+            return;
+        }
+        let name = (self.view.channels.iter())
+            .find_map(|row| match row {
+                Row::Voice { id, name, .. } if *id == rejoin.channel => Some(name.as_str()),
+                _ => None,
+            })
+            .unwrap_or("your voice channel");
+        let words = if full {
+            format!("{name} is full, so you weren't put back in voice.")
+        } else {
+            format!("Couldn't rejoin {name}.")
+        };
+        let seq = NOT_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        self.view.voice.not_back = Some((seq, words));
     }
 }
 
@@ -1659,6 +1790,12 @@ impl Connected {
             server,
             next: 1,
             asked: None,
+            rejoin: self.rejoin.take().map(|channel| Rejoin {
+                channel,
+                launch: self.first,
+                until: Instant::now() + SETTLE,
+            }),
+            rejoining: None,
             roster: None,
             settling: None,
             text,
@@ -1723,6 +1860,9 @@ impl Connected {
         } else if muted || deafened {
             session.request(json!({"op":"voice.state","muted":muted,"deafened":deafened}))?;
         }
+        // Back where this device was before the first view is shown, so
+        // the shell never sees it out of voice on the way.
+        session.rejoin(false)?;
         session.publish()?;
         let queues = Queues {
             local,
@@ -1739,10 +1879,6 @@ impl Connected {
                 .map_err(|_| "session stalled".into())
         });
         tokio::pin!(engine);
-        if let Some(channel) = self.rejoin.take() {
-            // Back after a lost connection: the server decides again.
-            session.command(Command::Join(channel))?;
-        }
         held.borrow_and_update();
         let result = async {
             loop {
@@ -1796,7 +1932,60 @@ impl Connected {
         // How to come back if this session is reopened.
         self.kept = Some((session.view.voice.muted, session.view.voice.deafened));
         self.rejoin = (session.view.voice.channel.take())
-            .or(session.asked.take().map(|(_, channel)| channel));
+            .or(session.asked.take().map(|(_, channel)| channel))
+            .or(session.rejoin.take().map(|r| r.channel));
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::Member;
+
+    fn view(service: crate::community::Service, me_in: Option<&str>) -> View {
+        let mut community = Box::<crate::community::Community>::default();
+        community.service = service;
+        View {
+            channels: std::sync::Arc::new(vec![Row::Voice {
+                id: "lobby".into(),
+                name: "Lobby".into(),
+                details: Default::default(),
+                can_connect: true,
+                can_speak: true,
+            }]),
+            members: std::sync::Arc::new(vec![Member {
+                id: 7,
+                username: "Sam".into(),
+                devices: 1,
+                channel_id: me_in.map(str::to_owned),
+                ..Default::default()
+            }]),
+            voice: Default::default(),
+            text: Default::default(),
+            board: Default::default(),
+            community,
+        }
+    }
+
+    #[test]
+    fn going_back_to_voice_never_takes_it_from_another_device() {
+        use crate::community::Service::{Running, Stopped};
+        // Out of voice everywhere: back in.
+        assert_eq!(back(&view(Running, None), 7, "lobby", false), Back::Join);
+        // Listed in voice: maybe this device's old connection, which the
+        // server is replacing; once the list is settled, another device.
+        let elsewhere = view(Running, Some("lobby"));
+        assert_eq!(back(&elsewhere, 7, "lobby", false), Back::Wait);
+        assert_eq!(back(&elsewhere, 7, "lobby", true), Back::Skip);
+        assert_eq!(
+            back(&view(Running, Some("other")), 7, "lobby", true),
+            Back::Skip
+        );
+        // Someone else in voice doesn't matter.
+        assert_eq!(back(&elsewhere, 8, "lobby", true), Back::Join);
+        // Quietly not: the channel is gone, or voice is offline.
+        assert_eq!(back(&view(Running, None), 7, "gone", true), Back::Skip);
+        assert_eq!(back(&view(Stopped, None), 7, "lobby", true), Back::Skip);
     }
 }

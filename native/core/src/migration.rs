@@ -1005,6 +1005,17 @@ mod tests {
             ),
             (1, Some("lobby"), Some("Lobby"))
         );
+        // Connected without a voice channel: back to the server only, and
+        // ahead of the one marked for startup.
+        fresh.save_resume(Some((1, None, Some("Lobby")))).unwrap();
+        assert_eq!(
+            fresh.startup_target(),
+            Some(StartupTarget {
+                index: 1,
+                channel_id: None,
+                channel_name: None
+            })
+        );
         fresh.save_resume(None).unwrap();
         assert_eq!(fresh.startup_target().unwrap().index, 0);
         fresh.set_connect_on_startup(None).unwrap();
