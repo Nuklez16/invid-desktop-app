@@ -48,6 +48,7 @@ pub fn voice_row(id: &str, name: &str, default: bool) -> Row {
                 String::new()
             },
             screenshare: true,
+            bitrate: 64_000,
             ..Default::default()
         },
         can_connect: true,
@@ -295,12 +296,25 @@ pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
         "voice-server" | "voice-switcher" => {
             (servers(), Some(live(Some(server_view()), None)), None)
         }
-        "voice-members" => (servers(), Some(live(Some(members_view()), None)), None),
+        "voice-members" => {
+            let mut view = members_view();
+            super::scenes::log_badge(&mut view, 10);
+            (servers(), Some(live(Some(view), None)), None)
+        }
         "voice-share" => {
             let mut view = server_view();
             view.voice.share.sharers = vec![ANA];
             view.voice.share.watching = Some(ANA);
-            view.voice.speaking = vec![BEN];
+            // 22 is ana's own view: nobody talking, four log entries unseen.
+            view.voice.speaking = Vec::new();
+            view.board.standing.me = ANA;
+            view.community.quality.clear();
+            super::scenes::log_badge(&mut view, 4);
+            let mut messages = (*view.text.messages).clone();
+            for m in &mut messages {
+                m.mine = m.author_id == ANA;
+            }
+            view.text.messages = Arc::new(messages);
             (servers(), Some(live(Some(view), None)), None)
         }
         "vstate-reconnecting" => (

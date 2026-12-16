@@ -11,11 +11,11 @@ use invid_shell::{
 
 /// The account row ("ben, Online") at the foot of the sidebar, named for
 /// whoever the state is signed in as.
-struct Account(&'static str);
+struct Account(String);
 
 impl Render for Account {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let name = self.0;
+        let name = self.0.clone();
         div()
             .flex()
             .flex_none()
@@ -27,7 +27,7 @@ impl Render for Account {
             .border_color(theme::BORDER)
             .bg(theme::CANVAS)
             .child(
-                Avatar::new(name)
+                Avatar::new(name.clone())
                     .size(theme::sp(32.))
                     .round(true)
                     .presence(Some(Presence::Online)),
@@ -69,17 +69,22 @@ pub fn build(
     }
     let session = fixtures::session(name, cx);
     let signal = invid_shell::screens::voice::session::signal(session.read(cx));
-    let me = session
-        .read(cx)
-        .connected_view()
-        .map(|v| v.board.standing.me);
+    // Whoever the state is signed in as; ana for the ended vstates.
+    let me = session.read(cx).connected_view().and_then(|v| {
+        v.members
+            .iter()
+            .find(|m| m.id == v.board.standing.me)
+            .map(|m| m.username.clone())
+    });
     let screen = cx.new(|cx| VoiceScreen::new(session, window, cx));
     let account = cx.new(|_| {
-        Account(if me == Some(fixtures::ANA) || name.starts_with("vstate") {
-            "ana"
-        } else {
-            "ben"
-        })
+        Account(me.unwrap_or_else(|| {
+            if name.starts_with("vstate") || name == "voice-connect" {
+                "ana".into()
+            } else {
+                "ben".into()
+            }
+        }))
     });
     screen.update(cx, |s, cx| {
         s.set_account(account.into(), cx);

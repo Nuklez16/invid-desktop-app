@@ -1100,6 +1100,13 @@ impl Chat {
         }
     }
 
+    /// Puts a decoded attachment picture in, for preview states, whose
+    /// fixture session answers no media requests.
+    pub fn fixture_picture(&mut self, message: u64, index: usize, image: Arc<RenderImage>) {
+        self.pictures
+            .insert((message, index), Picture::Ready(image));
+    }
+
     pub fn open_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
         if let Some(channel) = self.shown.clone() {
@@ -1219,46 +1226,155 @@ impl Chat {
         });
         let grouped = grouped && !new_day;
         let clock = invid_core::local_time::clock_time((m.created_at / 1000) as i64);
+        // The reply line (`ReplyLine`): a curve from the avatar, the
+        // original's author with their small avatar, its first picture (or a
+        // glyph for a video or file), and its text.
         let reply = m.reply_to.map(|rid| {
-            let original = messages.iter().find(|x| x.id == rid);
-            let (who, words) = match original {
-                Some(o) => (
-                    Some(o.author.clone()),
-                    match &o.content {
-                        Content::Text { body, .. } => body.chars().take(160).collect(),
-                        Content::Deleted => lines::DELETED_REPLY_TEXT.into(),
-                        Content::Waiting => lines::WAITING_TEXT.into(),
-                        Content::Unreadable => lines::FAILED_TEXT.into(),
-                        Content::Unencrypted(b) => b.chars().take(160).collect(),
-                    },
-                ),
-                None => (None, m.quote.clone().unwrap_or_default()),
+            let original = messages.iter().find(|x| x.id == rid).cloned();
+            let deleted = original
+                .as_ref()
+                .is_some_and(|o| matches!(o.content, Content::Deleted));
+            let count = original.as_ref().map_or(0, |o| match &o.content {
+                Content::Text { attachments, .. } => {
+                    (*attachments as usize).max(o.attachments.len() + o.filenames.len())
+                }
+                _ => 0,
+            });
+            let sealed = original
+                .as_ref()
+                .is_some_and(|o| matches!(o.content, Content::Waiting | Content::Unreadable));
+            let body: String = match original.as_ref().map(|o| &o.content) {
+                Some(Content::Text { body, .. }) => body.chars().take(160).collect(),
+                Some(Content::Deleted) => lines::DELETED_REPLY_TEXT.into(),
+                Some(Content::Waiting) => lines::WAITING_TEXT.into(),
+                Some(Content::Unreadable) => lines::FAILED_TEXT.into(),
+                Some(Content::Unencrypted(b)) => b.chars().take(160).collect(),
+                None => m.quote.clone().unwrap_or_default(),
+            };
+            let words = if !deleted && body.trim().is_empty() && count > 0 {
+                if count == 1 {
+                    "An attachment".to_owned()
+                } else {
+                    format!("{count} attachments")
+                }
+            } else {
+                body
+            };
+            let thumb = original
+                .as_ref()
+                .filter(|_| !deleted && count > 0)
+                .map(|o| match o.attachments.first() {
+                    Some(a) if a.kind == invid_core::text::MediaKind::Image => {
+                        let picture = self.picture((o.id, 0), &a.mime.clone(), cx);
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size(theme::sp(20.))
+                            .overflow_hidden()
+                            .rounded(theme::RADIUS_CONTROL)
+                            .bg(theme::RAISED)
+                            .when_some(picture, |d, p| {
+                                d.child(gpui::img(p).size_full().object_fit(gpui::ObjectFit::Cover))
+                            })
+                    }
+                    first => div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .size(theme::sp(20.))
+                        .rounded(theme::RADIUS_CONTROL)
+                        .bg(theme::RAISED)
+                        .child(
+                            Icon::new(
+                                if first
+                                    .is_some_and(|a| a.kind == invid_core::text::MediaKind::Video)
+                                {
+                                    "movie"
+                                } else {
+                                    "attach_file"
+                                },
+                            )
+                            .size(theme::sp(14.))
+                            .color(theme::TEXT_3),
+                        ),
+                });
+            let who = original.as_ref().filter(|_| !deleted).map(|o| {
+                let colour = view
+                    .community
+                    .author_colour(o.author_id, &view.members)
+                    .as_deref()
+                    .and_then(style::hex_colour);
+                let picture = self.avatar(o.author_avatar.as_deref(), cx);
+                let mut small = Avatar::new(o.author.clone())
+                    .size(theme::sp(16.))
+                    .round(true);
+                if let Some(p) = picture {
+                    small = small.picture(p);
+                }
+                (o.author.clone(), colour, small)
+            });
+            let label = match &who {
+                Some((name, ..)) => format!("Replying to {name}: {words}"),
+                None if deleted => "Replying to a deleted message".to_owned(),
+                None => format!("Replying to: {words}"),
             };
             div()
                 .id(("vreply", id))
+                .group("vreply")
+                .relative()
                 .flex()
                 .items_center()
                 .gap(theme::sp(6.))
-                .pl(theme::sp(18.))
+                .max_w_full()
+                .ml(theme::sp(16.))
+                .mb(theme::sp(2.))
+                .pl(theme::sp(28.))
                 .h(theme::sp(20.))
                 .text_size(theme::TEXT_META)
                 .text_color(theme::TEXT_3)
-                .cursor_pointer()
+                .role(gpui::Role::Button)
+                .aria_label(SharedString::from(label))
+                .when(!deleted, |d| d.cursor_pointer())
                 .on_click(cx.listener(move |this, _, _, _| {
                     if let Some(i) = this.messages.iter().position(|x| x.id == rid) {
                         this.list.scroll_to_reveal_item(i);
                     }
                 }))
-                .child(Icon::new("reply").size(theme::sp(14.)).color(theme::TEXT_3))
-                .when_some(who, |d, who| {
-                    d.child(
+                .child(
+                    div()
+                        .absolute()
+                        .top(theme::sp(8.))
+                        .left_0()
+                        .w(theme::sp(26.))
+                        .h(theme::sp(10.))
+                        .border_t_2()
+                        .border_l_2()
+                        .border_color(theme::BORDER)
+                        .rounded_tl(theme::sp(6.)),
+                )
+                .when_some(who, |d, (name, colour, small)| {
+                    d.child(div().flex_none().child(small)).child(
                         div()
+                            .flex_none()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::TEXT_2)
-                            .child(who),
+                            .when_some(colour, |d, c| d.text_color(c))
+                            .child(name),
                     )
                 })
-                .child(div().truncate().child(words))
+                .children(thumb)
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .pr(theme::sp(3.))
+                        .line_height(gpui::relative(1.4))
+                        .when(deleted || sealed, |d| d.italic())
+                        .group_hover("vreply", |s| s.text_color(theme::TEXT))
+                        .child(words),
+                )
         });
         let attachments = self.attachments(m, cx);
         let reactions = self.reactions(m, &view, cx);

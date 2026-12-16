@@ -219,9 +219,12 @@ fn main() {
                 let voice = voice::build(&name, window, cx);
                 if let Some((_, signal)) = &voice {
                     let signal = *signal;
+                    // The voice references' title bars show no unread counts.
                     state.update(cx, |s, _| {
                         s.mode = invid_shell::state::Mode::Voice;
                         s.voice = Some(signal);
+                        s.messages_unread = 0;
+                        s.notifications_unread = 0;
                     });
                 }
                 let root = cx.new(|cx| {

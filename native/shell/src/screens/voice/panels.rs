@@ -11,7 +11,9 @@ use crate::{
     theme,
     ui::{Avatar, EmptyState, Icon, IconButton, Presence, overline},
 };
-use gpui::{AnyElement, Context, FontWeight, IntoElement, SharedString, Window, div, prelude::*};
+use gpui::{
+    AnyElement, Context, FontWeight, IntoElement, SharedString, Window, div, prelude::*, relative,
+};
 use invid_core::{
     moderation::LogKind,
     session::View,
@@ -45,7 +47,7 @@ pub fn render(
         Panel::Threads => threads(view, cx),
         Panel::Log => log(chat, view),
         Panel::Users => users(chat, view, cx),
-        Panel::Info => info(chat, view),
+        Panel::Info => info(view, cx),
     };
     div()
         .id("vpanel")
@@ -66,14 +68,15 @@ pub fn render(
                 .items_center()
                 .justify_between()
                 .gap(theme::sp(8.))
-                .h(theme::sp(48.))
+                // Channel info is the DM details panel (`.details__head`).
+                .h(theme::sp(if panel == Panel::Info { 56. } else { 48. }))
                 .pl(theme::sp(16.))
-                .pr(theme::sp(8.))
+                .pr(theme::sp(if panel == Panel::Info { 12. } else { 8. }))
                 .border_b_1()
                 .border_color(theme::BORDER)
                 .child(
                     div()
-                        .text_size(theme::sp(15.))
+                        .text_size(theme::sp(if panel == Panel::Info { 14. } else { 15. }))
                         .font_weight(FontWeight::BOLD)
                         .child(title(panel)),
                 )
@@ -169,9 +172,10 @@ pub fn render(
                 .when(panel == Panel::Log, |d| {
                     d.pt(theme::sp(6.)).px(theme::sp(8.)).pb(theme::sp(12.))
                 })
-                .when(panel != Panel::Users && panel != Panel::Log, |d| {
-                    d.p(theme::sp(12.)).gap(theme::sp(8.))
-                })
+                .when(
+                    !matches!(panel, Panel::Users | Panel::Log | Panel::Info),
+                    |d| d.p(theme::sp(12.)).gap(theme::sp(8.)),
+                )
                 .child(body),
         )
         .into_any_element()
@@ -886,82 +890,331 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
         .into_any_element()
 }
 
-fn info(chat: &Chat, view: &View) -> AnyElement {
-    let _ = chat;
+/// Channel info (`ChannelInfo.tsx`): the DM details panel's sections, an
+/// icon tile with the name and facts, the details rows and the description.
+fn info(view: &View, cx: &mut Context<Chat>) -> AnyElement {
     let Some(id) = view.text.channel.as_deref() else {
         return empty("info", "No channel", "");
     };
     let Some(c) = model::find_channel(&view.channels, id) else {
         return empty("info", "No channel", "");
     };
-    let fact = |label: &'static str, value: String| {
+    let server = &view.community.server;
+    let people = view
+        .members
+        .iter()
+        .filter(|m| m.channel_id.as_deref() == Some(c.id))
+        .count();
+    let limit = if server.has("channel.limit") {
+        c.details.user_limit as usize
+    } else {
+        0
+    };
+    let occupancy = if limit > 0 {
+        format!("{people} of {limit} people in this channel")
+    } else if people == 1 {
+        "1 person in this channel".to_owned()
+    } else {
+        format!("{people} people in this channel")
+    };
+    let mut rows: Vec<(&str, &str)> = Vec::new();
+    if c.voice {
+        rows.push((
+            "Screen sharing",
+            if c.details.screenshare { "On" } else { "Off" },
+        ));
+        rows.push(("Access", if c.allowed { "Open" } else { "Locked" }));
+        rows.push(("Encryption", "End-to-end"));
+        if c.details.is_default {
+            rows.push(("Default channel", "Yes"));
+        }
+    } else {
+        rows.push(("Encryption", "End-to-end"));
+    }
+    // Servers from before descriptions had only the topic.
+    let description = if server.has("channel.description") {
+        c.details.description.clone()
+    } else {
+        c.details.topic.clone()
+    };
+    let label = if c.voice {
+        c.name.to_owned()
+    } else {
+        format!("#{}", c.name)
+    };
+    let server_label = if server.name.is_empty() {
+        "Voice server".to_owned()
+    } else {
+        server.name.clone()
+    };
+    let section = || {
         div()
             .flex()
+            .flex_none()
             .flex_col()
-            .gap(theme::sp(2.))
-            .child(overline(label))
-            .child(
-                div()
-                    .text_size(theme::TEXT_CONTROL)
-                    .text_color(theme::TEXT_2)
-                    .child(value),
-            )
+            .gap(theme::sp(4.))
+            .p(theme::sp(16.))
+            .border_b_1()
+            .border_color(theme::BORDER)
     };
-    div()
-        .flex()
-        .flex_col()
-        .gap(theme::sp(16.))
+    let label_row = |text: &'static str| {
+        div()
+            .flex()
+            .items_center()
+            .min_h(theme::sp(28.))
+            .child(overline(text))
+    };
+    let fact = |icon: &'static str, text: String| {
+        div()
+            .flex()
+            .items_center()
+            .gap(theme::sp(4.))
+            .child(Icon::new(icon).size(theme::sp(15.)).color(theme::TEXT_3))
+            .child(text)
+    };
+    let about = section()
+        .gap(theme::sp(6.))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(theme::sp(8.))
-                .text_size(theme::sp(18.))
-                .font_weight(FontWeight::SEMIBOLD)
+                .justify_center()
+                .size(theme::sp(48.))
+                .rounded(theme::RADIUS_CONTROL)
+                .bg(theme::MUTED_FILL)
                 .child(
                     Icon::new(if c.voice { "volume_up" } else { "tag" })
-                        .size(theme::sp(20.))
-                        .color(theme::TEXT_3),
-                )
-                .child(c.name.to_owned()),
+                        .size(theme::sp(24.))
+                        .color(theme::TEXT_2),
+                ),
         )
-        .when(!c.details.topic.is_empty(), |d| {
-            d.child(fact("Topic", c.details.topic.clone()))
-        })
-        .when(!c.details.description.is_empty(), |d| {
-            d.child(fact("Description", c.details.description.clone()))
-        })
-        .when(c.details.slowmode > 0, |d| {
-            d.child(fact("Slow mode", model::slowmode_label(c.details.slowmode)))
-        })
-        .when(c.voice && c.details.user_limit > 0, |d| {
-            d.child(fact("User limit", c.details.user_limit.to_string()))
-        })
-        .when(c.voice && c.details.bitrate > 0, |d| {
-            d.child(fact(
-                "Bitrate",
-                format!("{} kbps", c.details.bitrate / 1000),
-            ))
-        })
+        .child(
+            div()
+                .mt(theme::sp(4.))
+                .text_size(theme::sp(16.))
+                .line_height(theme::sp(24.))
+                .font_weight(FontWeight::BOLD)
+                .whitespace_normal()
+                .child(label),
+        )
+        .child(
+            div()
+                .text_size(theme::TEXT_META)
+                .line_height(theme::sp(18.))
+                .text_color(theme::TEXT_3)
+                .child(format!(
+                    "{} · {server_label}",
+                    if c.voice {
+                        "Voice channel"
+                    } else {
+                        "Text channel"
+                    }
+                )),
+        )
         .when(c.voice, |d| {
-            d.child(fact(
-                "Screen sharing",
-                if c.details.screenshare {
-                    "On".into()
-                } else {
-                    "Off".into()
+            d.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x(theme::sp(12.))
+                    .gap_y(theme::sp(4.))
+                    .text_size(theme::TEXT_META)
+                    .line_height(theme::sp(18.))
+                    .text_color(theme::TEXT_2)
+                    .child(
+                        div()
+                            .id("vinfo-codec")
+                            .tooltip(crate::ui::tooltip("Codec"))
+                            .child(fact(
+                                "graphic_eq",
+                                format!("{} kbps Opus", (c.details.bitrate as f64 / 1000.).round()),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("vinfo-people")
+                            .role(gpui::Role::Image)
+                            .aria_label(SharedString::from(occupancy.clone()))
+                            .tooltip(crate::ui::tooltip(occupancy))
+                            .child(fact(
+                                "group",
+                                if limit > 0 {
+                                    format!("{people}/{limit}")
+                                } else {
+                                    people.to_string()
+                                },
+                            )),
+                    ),
+            )
+        });
+    let details = section()
+        .gap(theme::sp(2.))
+        .child(label_row("Details").mb(theme::sp(2.)))
+        .children(rows.into_iter().map(|(name, value)| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(theme::sp(12.))
+                .min_h(theme::sp(28.))
+                .text_size(theme::TEXT_CONTROL)
+                .child(div().text_color(theme::TEXT_3).child(name))
+                .child(
+                    div()
+                        .text_color(theme::TEXT_2)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(value),
+                )
+        }));
+    let text = description
+        .chars()
+        .take(DESCRIPTION_MAX)
+        .collect::<String>();
+    let body: AnyElement = if text.trim().is_empty() {
+        div()
+            .text_size(theme::TEXT_CONTROL)
+            .line_height(relative(1.5))
+            .text_color(theme::TEXT_3)
+            .child("No description set.")
+            .into_any_element()
+    } else {
+        description_body(text, cx)
+    };
+    let desc = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(theme::sp(200.))
+        .gap(theme::sp(8.))
+        .p(theme::sp(16.))
+        .child(label_row("Description"))
+        .child(
+            div()
+                .id("vinfo-text")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .gap(theme::sp(6.))
+                .pr(theme::sp(4.))
+                .overflow_y_scroll()
+                .role(gpui::Role::Region)
+                .aria_label("Description")
+                .child(body),
+        );
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .child(about)
+        .child(details)
+        .child(desc)
+        .into_any_element()
+}
+
+/// At most this many characters of a description are shown (`DESCRIPTION_MAX`).
+const DESCRIPTION_MAX: usize = 2000;
+/// At most this many pictures are offered, whatever the server sends.
+const IMAGES_MAX: usize = 8;
+
+/// The description with web links, and a "Show image" button under it for
+/// each picture address. The site a picture is on would see who looks at it,
+/// so nothing loads until the person asks; the native core has no fetcher
+/// for remote pictures yet, so the button opens the picture in the browser.
+fn description_body(text: String, cx: &mut Context<Chat>) -> AnyElement {
+    use gpui::{HighlightStyle, InteractiveText, StyledText, UnderlineStyle};
+    let links = super::lines::links(&text);
+    let mut images: Vec<String> = Vec::new();
+    for (_, url) in &links {
+        let path = url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let picture = [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+            .iter()
+            .any(|e| path.ends_with(e));
+        if picture && !images.contains(url) && images.len() < IMAGES_MAX {
+            images.push(url.clone());
+        }
+    }
+    let highlights: Vec<_> = links
+        .iter()
+        .map(|(r, _)| {
+            (
+                r.clone(),
+                HighlightStyle {
+                    color: Some(theme::colour(theme::ACCENT_TEXT)),
+                    underline: Some(UnderlineStyle {
+                        thickness: gpui::px(1.),
+                        color: Some(theme::colour(theme::ACCENT_TEXT)),
+                        wavy: false,
+                    }),
+                    ..Default::default()
                 },
-            ))
+            )
         })
-        .child(fact(
-            "Encryption",
-            if view.text.operator_reads {
-                "End-to-end encrypted. This server's operator can also read its text history."
-                    .into()
-            } else {
-                "End-to-end encrypted.".into()
-            },
-        ))
+        .collect();
+    let ranges: Vec<_> = links.iter().map(|(r, _)| r.clone()).collect();
+    let urls: Vec<String> = links.into_iter().map(|(_, u)| u).collect();
+    let styled = StyledText::new(text).with_highlights(highlights);
+    let content = InteractiveText::new("vinfo-desc", styled)
+        .on_click(ranges, move |n, _, cx| cx.open_url(&urls[n]));
+    div()
+        .flex()
+        .flex_col()
+        .gap(theme::sp(6.))
+        .child(
+            div()
+                .text_size(theme::TEXT_CONTROL)
+                .line_height(relative(1.5))
+                .text_color(theme::TEXT_2)
+                .whitespace_normal()
+                .child(content),
+        )
+        .children(images.into_iter().enumerate().map(|(i, url)| {
+            let host = url
+                .split("://")
+                .nth(1)
+                .and_then(|r| r.split(['/', '?', '#']).next())
+                .unwrap_or_default()
+                .to_owned();
+            let open = url.clone();
+            div()
+                .id(("vinfo-reveal", i))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(theme::sp(10.))
+                .min_h(theme::sp(44.))
+                .py(theme::sp(6.))
+                .px(theme::sp(10.))
+                .border_1()
+                .border_dashed()
+                .border_color(theme::CONTROL_BORDER)
+                .rounded(theme::RADIUS_CONTROL)
+                .bg(theme::SURFACE)
+                .text_color(theme::TEXT_2)
+                .text_size(theme::TEXT_CONTROL)
+                .font_weight(FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .role(gpui::Role::Button)
+                .tooltip(crate::ui::tooltip(url))
+                .hover(|d| d.border_color(theme::CONTROL_HOVER).text_color(theme::TEXT))
+                .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&open)))
+                .child(Icon::new("image").size(theme::sp(18.)).color(theme::TEXT_3))
+                .child(
+                    div().flex().flex_col().min_w_0().child("Show image").child(
+                        div()
+                            .truncate()
+                            .text_size(theme::TEXT_OVERLINE)
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(theme::TEXT_3)
+                            .child(format!("{host} will see that you viewed it.")),
+                    ),
+                )
+        }))
         .into_any_element()
 }
 

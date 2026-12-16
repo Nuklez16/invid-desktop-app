@@ -17,6 +17,8 @@ use invid_core::{
 use std::sync::Arc;
 
 pub const CARA: u64 = 3;
+/// The Iconic category's own picture in polish-category-image.
+const ICONIC_PICTURE: &str = "/api/category-icons/iconic/1.png";
 
 /// The states this module adds.
 pub const SCENES: &[&str] = &[
@@ -52,6 +54,12 @@ pub const SCENES: &[&str] = &[
     "polish-channel-info",
     "polish-reply-file",
     "polish-voice-people",
+    "polish-reply-picture",
+    "polish-category-image",
+    "polish-drag-line-up",
+    "voice-channel-drag",
+    "voice-holding-member",
+    "voice-share-picker",
 ];
 
 fn text_row(id: &str, category: Option<&str>) -> Row {
@@ -112,9 +120,10 @@ fn make_admin(view: &mut View, me: u64) {
     view.text.can_create = true;
 }
 
-/// Modes Server (90 to 107): text channels, voice channels and three
-/// categories; ana and ben in Lobby.
-fn modes_view(me: u64) -> View {
+/// Modes Server (90 to 107) as its channels stood at reference `stage`:
+/// the spec built them up as it went (90 has only Lobby and Gaming, 94 adds
+/// lore, 96 Duo, 98 files-room). ana and ben in Lobby, ana an admin.
+fn modes_view(me: u64, stage: u32) -> View {
     let mut view = server_view();
     let mut duo = voice_row("duo", "Duo", false);
     if let Row::Voice { details, .. } = &mut duo {
@@ -124,36 +133,121 @@ fn modes_view(me: u64) -> View {
     if let Row::Text { details, .. } = &mut lore {
         details.description = "House rules: be kind.\nWiki: https://wiki.example.com/raids (read it).\nMap\nhttps://pictures.example.com/map.png\njavascript:alert(1)".into();
     }
-    view.channels = Arc::new(vec![
-        text_row("strats", None),
-        text_row("old-news", None),
-        text_row("order-a", None),
-        text_row("order-b", None),
-        text_row("order-c", None),
-        lore,
-        text_row("files-room", None),
-        voice_row("lobby", "Lobby", true),
-        voice_row("gaming", "Gaming", false),
-        voice_row("order-v", "order-v", false),
-        duo,
-        category("raids", "Raids", "emoji_events"),
-        text_row("raid-chat", Some("raids")),
-        category("scrims", "Scrim nights", "sports_esports"),
-        text_row("scrim-chat", Some("scrims")),
-        category("zone", "Drag zone", "folder"),
-        text_row("zoned", Some("zone")),
-        text_row("other-z", Some("zone")),
-    ]);
+    // (row, the stage it first appears at)
+    let rows: Vec<(Row, u32)> = vec![
+        (text_row("strats", None), 92),
+        (text_row("old-news", None), 93),
+        (text_row("order-a", None), 93),
+        (text_row("order-b", None), 93),
+        (text_row("order-c", None), 93),
+        (lore, 94),
+        (text_row("files-room", None), 98),
+        (voice_row("lobby", "Lobby", true), 0),
+        (voice_row("gaming", "Gaming", false), 0),
+        (voice_row("order-v", "order-v", false), 93),
+        (duo, 96),
+        (category("raids", "Raids", "emoji_events"), 91),
+        (text_row("raid-chat", Some("raids")), 91),
+        (category("scrims", "Scrim nights", "sports_esports"), 93),
+        (text_row("scrim-chat", Some("scrims")), 93),
+        (category("zone", "Drag zone", "folder"), 93),
+        (text_row("zoned", Some("zone")), 93),
+        (text_row("other-z", Some("zone")), 93),
+    ];
+    view.channels = Arc::new(
+        rows.into_iter()
+            .filter(|(_, at)| *at <= stage)
+            .map(|(r, _)| r)
+            .collect(),
+    );
     view.members = Arc::new(vec![
         member(ANA, "ana", Some("lobby")),
         member(BEN, "ben", Some("lobby")),
     ]);
     view.community.server.name = "Modes Server".into();
     view.community.server.id = "modes".into();
+    view.community
+        .server
+        .features
+        .extend(["channel.limit".into(), "channel.description".into()]);
     view.text.messages = Arc::new(Vec::new());
-    view.board.standing.me = me;
-    view.voice.speaking = vec![ANA, BEN];
+    view.voice.speaking = vec![ANA];
+    view.community.quality.clear();
+    make_admin(&mut view, ANA);
+    as_me(&mut view, me);
+    log_badge(&mut view, 4);
     view
+}
+
+/// Who is online and where, and who is talking: the reference's sidebar.
+fn people(view: &mut View, list: &[(u64, &str, Option<&str>)], speaking: &[u64]) {
+    let admins: Vec<u64> = view
+        .members
+        .iter()
+        .filter(|m| m.admin)
+        .map(|m| m.id)
+        .collect();
+    view.members = Arc::new(
+        list.iter()
+            .map(|(id, name, channel)| {
+                let mut m = member(*id, name, *channel);
+                if admins.contains(id) {
+                    m.admin = true;
+                    m.roles = vec!["admin".into()];
+                }
+                m
+            })
+            .collect(),
+    );
+    view.voice.speaking = speaking.to_vec();
+}
+
+/// Signs the view in as `me`: their standing, and which messages are theirs.
+/// Only an admin keeps the admin standing `make_admin` gave.
+fn as_me(view: &mut View, me: u64) {
+    view.board.standing.me = me;
+    let admin = view.members.iter().any(|m| m.id == me && m.admin);
+    if !admin {
+        let s = &mut view.board.standing;
+        s.admin = false;
+        s.permissions = Vec::new();
+        s.roles = Vec::new();
+        view.text.can_manage = false;
+        view.text.can_create = false;
+    }
+    let mut messages = (*view.text.messages).clone();
+    for m in &mut messages {
+        m.mine = m.author_id == me;
+    }
+    view.text.messages = Arc::new(messages);
+}
+
+/// Good connections for `who`: their signal bars.
+fn signal_bars(view: &mut View, who: &[u64]) {
+    for id in who {
+        view.community.quality.insert(
+            *id,
+            invid_core::community::Quality {
+                ping: Some(24),
+                loss: Some(0.),
+            },
+        );
+    }
+}
+
+/// `n` server log entries since the log was last open: the badge on the
+/// header's "more" button.
+pub(super) fn log_badge(view: &mut View, n: u64) {
+    let mut entries = std::collections::VecDeque::new();
+    for seq in 1..=n {
+        entries.push_back(invid_core::moderation::LogEntry {
+            seq,
+            at: super::session::now_ms(),
+            kind: invid_core::moderation::LogKind::People,
+            text: "ben joined Lobby".into(),
+        });
+    }
+    view.board.log.entries = Arc::new(entries);
 }
 
 /// Outage Server (the vstate set): one voice channel, ana alone.
@@ -183,13 +277,10 @@ fn polish_view(me: u64) -> View {
         member(ANA, "ana", Some("lobby")),
         member(BEN, "ben", Some("lobby")),
     ]);
-    view.board.standing.me = me;
-    if me == ANA {
-        make_admin(&mut view, ANA);
-    } else {
-        view.board.standing.admin = false;
-        view.board.standing.permissions = Vec::new();
-    }
+    make_admin(&mut view, ANA);
+    as_me(&mut view, me);
+    view.voice.speaking = vec![ANA];
+    log_badge(&mut view, 2);
     view
 }
 
@@ -257,64 +348,81 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         ]
     };
     let outage = || vec![saved("Outage Server", "127.0.0.1:37589")];
+    let lobby = Some("lobby");
     let (saved, live_now, ended) = match state {
-        "voice-member-menu" | "voice-client-info" | "voice-files" => {
+        "voice-member-menu" | "voice-client-info" | "voice-files" | "voice-holding-member" => {
             let mut view = server_view();
-            if state == "voice-files" {
-                // Ana, not an admin: ben's file has no Delete.
-                view.board.standing.me = ANA;
-            } else {
-                make_admin(&mut view, ANA);
-            }
-            if state == "voice-member-menu" {
-                // Ana had server-muted ben and asked where he went.
-                let mut members = (*view.members).clone();
-                for m in members.iter_mut().filter(|m| m.id == BEN) {
-                    m.server_muted = true;
+            make_admin(&mut view, ANA);
+            as_me(&mut view, ANA);
+            match state {
+                "voice-member-menu" | "voice-holding-member" => {
+                    // Ana had server-muted ben and asked where he went.
+                    let mut members = (*view.members).clone();
+                    for m in members.iter_mut().filter(|m| m.id == BEN) {
+                        m.server_muted = state == "voice-member-menu";
+                    }
+                    view.members = Arc::new(members);
+                    view.channels = Arc::new(vec![
+                        voice_row("lobby", "Lobby", true),
+                        voice_row("gaming", "Gaming", false),
+                        voice_row("raid-night", "Raid night", false),
+                    ]);
+                    let mut messages = (*view.text.messages).clone();
+                    let mut asked = message(12, (ANA, "ana"), "where did you go", 0, false);
+                    asked.mine = true;
+                    messages.push(asked);
+                    view.text.messages = Arc::new(messages);
+                    if state == "voice-member-menu" {
+                        view.voice.speaking = vec![ANA];
+                        log_badge(&mut view, 11);
+                    } else {
+                        view.voice.speaking = vec![BEN];
+                        log_badge(&mut view, 10);
+                    }
                 }
-                view.members = Arc::new(members);
-                view.channels = Arc::new(vec![
-                    voice_row("lobby", "Lobby", true),
-                    voice_row("gaming", "Gaming", false),
-                    voice_row("raid-night", "Raid night", false),
-                ]);
-                let mut messages = (*view.text.messages).clone();
-                let mut asked = message(12, (ANA, "ana"), "where did you go", 0, false);
-                asked.mine = true;
-                messages.push(asked);
-                view.text.messages = Arc::new(messages);
-            }
-            if state == "voice-files" {
-                files(
-                    &mut view,
-                    vec![file("tuesday demo.txt", 8_500, (BEN, "ben"))],
-                );
-            }
-            if state == "voice-client-info" {
-                view.community.info = Some(MemberInfo {
-                    id: BEN,
-                    username: "ben".into(),
-                    admin: false,
-                    channel_id: Some("lobby".into()),
-                    connected_ms: 8_000,
-                    idle_ms: 0,
-                    ping: Some(0),
-                    devices: Some(1),
-                    stats: Some(MediaStats {
-                        bytes_sent: 155_648,
-                        bytes_received: 188_416,
-                        rate_sent: 17_700.,
-                        rate_received: 17_700.,
-                        loss_sent: 0.,
-                        loss_received: 0.,
-                        voice_bitrate: 64_000,
-                    }),
-                });
-                view.community.security.code = Some((
-                    BEN,
-                    Some("28933 39339 86804 17501 63824 87393 85951 02741".into()),
-                    invid_core::community::KeyTrust::Unverified,
-                ));
+                "voice-files" => {
+                    // Ana, not an admin: ben's file has no Delete.
+                    let mut members = (*view.members).clone();
+                    for m in members.iter_mut() {
+                        m.admin = false;
+                        m.roles.clear();
+                    }
+                    view.members = Arc::new(members);
+                    as_me(&mut view, ANA);
+                    view.voice.speaking = vec![ANA];
+                    log_badge(&mut view, 5);
+                    files(
+                        &mut view,
+                        vec![file("tuesday demo.txt", 8_500, (BEN, "ben"))],
+                    );
+                }
+                _ => {
+                    log_badge(&mut view, 6);
+                    view.community.info = Some(MemberInfo {
+                        id: BEN,
+                        username: "ben".into(),
+                        admin: false,
+                        channel_id: Some("lobby".into()),
+                        connected_ms: 8_000,
+                        idle_ms: 0,
+                        ping: Some(0),
+                        devices: Some(1),
+                        stats: Some(MediaStats {
+                            bytes_sent: 155_648,
+                            bytes_received: 188_416,
+                            rate_sent: 17_700.,
+                            rate_received: 17_700.,
+                            loss_sent: 0.,
+                            loss_received: 0.,
+                            voice_bitrate: 64_000,
+                        }),
+                    });
+                    view.community.security.code = Some((
+                        BEN,
+                        Some("28933 39339 86804 17501 63824 87393 85951 02741".into()),
+                        invid_core::community::KeyTrust::Unverified,
+                    ));
+                }
             }
             (fns(), Some(live(view, None)), None)
         }
@@ -328,150 +436,235 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                 why: Ended::Kicked("afk".into()),
             }),
         ),
-        "voice-create-category"
-        | "voice-category-folded"
-        | "voice-channel-info"
-        | "voice-log"
-        | "voice-saved-servers"
-        | "voice-share-ended"
-        | "voice-old-server"
-        | "voice-roles"
-        | "voice-member-roles" => {
-            let mut view = if state.ends_with("roles") {
-                // Friday Night Squad, with cara in Lobby too.
-                let mut view = server_view();
-                let mut members = (*view.members).clone();
-                members.push(member(CARA, "cara", Some("lobby")));
-                view.members = Arc::new(members);
-                view
-            } else {
-                modes_view(ANA)
+        "voice-roles" | "voice-member-roles" => {
+            // Friday Night Squad, with cara in Lobby too.
+            let mut view = server_view();
+            let mut members = (*view.members).clone();
+            members.push(member(CARA, "cara", Some("lobby")));
+            view.members = Arc::new(members);
+            let role = |id: &str, name: &str, colour: Option<&str>, position, hoist| Role {
+                id: id.into(),
+                name: name.into(),
+                colour: colour.map(Into::into),
+                position,
+                permissions: Vec::new(),
+                mentionable: false,
+                hoist,
             };
-            make_admin(&mut view, ANA);
-            if state == "voice-log" {
-                view.members = Arc::new(vec![member(ANA, "ana", Some("lobby"))]);
-                let mut entries = std::collections::VecDeque::new();
-                let lines = [
-                    (invid_core::moderation::LogKind::People, "ben joined Lobby"),
-                    (
-                        invid_core::moderation::LogKind::Moves,
-                        "ben moved to Gaming",
-                    ),
-                    (invid_core::moderation::LogKind::Status, "ben is away"),
-                    (
-                        invid_core::moderation::LogKind::Files,
-                        "Files changed in files-room",
-                    ),
-                    (invid_core::moderation::LogKind::People, "ben disconnected"),
-                ];
-                for (seq, (kind, text)) in lines.into_iter().enumerate() {
-                    entries.push_back(invid_core::moderation::LogEntry {
-                        seq: seq as u64 + 1,
-                        at: super::session::now_ms(),
-                        kind,
-                        text: text.into(),
-                    });
-                }
-                view.board.log.entries = Arc::new(entries);
+            view.community.roles = vec![
+                role("everyone", "everyone", None, 0, false),
+                role("moderator", "Moderator", Some("#46a758"), 2, true),
+                admin_role(),
+            ];
+            if state == "voice-roles" {
+                view.community
+                    .roles
+                    .push(role("regular", "Regular", None, 1, false));
             }
-            if state == "voice-old-server" {
-                // A server from before categories, channel descriptions and
-                // limits: its channels in one list.
-                view.community.server.features = vec!["members.list".into()];
-                view.channels = Arc::new(
-                    [
-                        "raid-chat",
-                        "strats",
-                        "scrim-chat",
-                        "old-news",
-                        "order-a",
-                        "order-b",
-                        "order-c",
-                        "zoned",
-                        "other-z",
-                        "lore",
-                        "files-room",
-                    ]
-                    .iter()
-                    .map(|id| text_row(id, None))
-                    .chain([
+            make_admin(&mut view, ANA);
+            as_me(&mut view, ANA);
+            let mut members = (*view.members).clone();
+            for m in members.iter_mut().filter(|m| m.id == BEN) {
+                m.roles = vec!["moderator".into()];
+            }
+            view.members = Arc::new(members);
+            (fns(), Some(live(view, None)), None)
+        }
+        "voice-create-category"
+        | "voice-category-member"
+        | "voice-category-folded"
+        | "voice-channel-drag"
+        | "polish-drag-line-up"
+        | "voice-channel-info"
+        | "voice-channel-description"
+        | "voice-channel-full"
+        | "voice-log"
+        | "voice-files-uploading"
+        | "voice-files-failed"
+        | "voice-saved-servers"
+        | "voice-bar-menu"
+        | "voice-share-popover"
+        | "voice-sharing"
+        | "voice-share-picker"
+        | "voice-share-from-picker"
+        | "voice-share-ended"
+        | "voice-old-server" => {
+            let (me, stage) = match state {
+                "voice-create-category" => (ANA, 90),
+                "voice-category-member" => (BEN, 91),
+                "voice-category-folded" => (ANA, 92),
+                "voice-channel-drag" | "polish-drag-line-up" => (ANA, 93),
+                "voice-channel-info" => (ANA, 94),
+                "voice-channel-description" => (BEN, 94),
+                "voice-channel-full" => (CARA, 96),
+                "voice-log" => (ANA, 96),
+                "voice-files-uploading" | "voice-files-failed" | "voice-bar-menu" => (BEN, 98),
+                "voice-share-popover" | "voice-sharing" | "voice-share-from-picker" => (BEN, 98),
+                "voice-saved-servers" => (CARA, 98),
+                _ => (ANA, 98),
+            };
+            let mut view = modes_view(me, stage);
+            match state {
+                "voice-category-member" => {
+                    // The text channels came later; raid-chat is in Raids.
+                    view.channels = Arc::new(vec![
                         voice_row("lobby", "Lobby", true),
                         voice_row("gaming", "Gaming", false),
-                        voice_row("order-v", "order-v", false),
-                        voice_row("duo", "Duo", false),
-                    ])
-                    .collect(),
-                );
-            }
-            if matches!(state, "voice-roles" | "voice-member-roles") {
-                let role = |id: &str, name: &str, colour: Option<&str>, position, hoist| Role {
-                    id: id.into(),
-                    name: name.into(),
-                    colour: colour.map(Into::into),
-                    position,
-                    permissions: Vec::new(),
-                    mentionable: false,
-                    hoist,
-                };
-                view.community.roles = vec![
-                    role("everyone", "everyone", None, 0, false),
-                    role("moderator", "Moderator", Some("#46a758"), 2, true),
-                    admin_role(),
-                ];
-                if state == "voice-roles" {
-                    view.community
-                        .roles
-                        .push(role("regular", "Regular", None, 1, false));
+                        category("raids", "Raids", "emoji_events"),
+                        text_row("raid-chat", Some("raids")),
+                    ]);
+                    log_badge(&mut view, 2);
                 }
-                make_admin(&mut view, ANA);
-                let mut members = (*view.members).clone();
-                for m in members.iter_mut().filter(|m| m.id == BEN) {
-                    m.roles = vec!["moderator".into()];
+                "voice-channel-description" => {
+                    view.text.channel = Some("lore".into());
+                    view.voice.speaking = Vec::new();
+                    log_badge(&mut view, 2);
                 }
-                view.members = Arc::new(members);
+                "voice-channel-full" => {
+                    people(
+                        &mut view,
+                        &[
+                            (ANA, "ana", lobby),
+                            (CARA, "cara", lobby),
+                            (BEN, "ben", Some("duo")),
+                        ],
+                        &[],
+                    );
+                    as_me(&mut view, CARA);
+                    view.text.channel = Some("duo".into());
+                    view.voice.channel = Some("lobby".into());
+                    log_badge(&mut view, 3);
+                }
+                "voice-log" => {
+                    people(
+                        &mut view,
+                        &[(ANA, "ana", lobby), (BEN, "ben", None)],
+                        &[ANA],
+                    );
+                    let mut entries = std::collections::VecDeque::new();
+                    let lines = [
+                        (invid_core::moderation::LogKind::People, "ben joined Lobby"),
+                        (
+                            invid_core::moderation::LogKind::Moves,
+                            "ben moved to Gaming",
+                        ),
+                        (invid_core::moderation::LogKind::Status, "ben is away"),
+                        (
+                            invid_core::moderation::LogKind::Files,
+                            "Files changed in files-room",
+                        ),
+                        (invid_core::moderation::LogKind::People, "ben disconnected"),
+                    ];
+                    for (seq, (kind, text)) in lines.into_iter().enumerate() {
+                        entries.push_back(invid_core::moderation::LogEntry {
+                            seq: seq as u64 + 1,
+                            at: super::session::now_ms(),
+                            kind,
+                            text: text.into(),
+                        });
+                    }
+                    view.board.log.entries = Arc::new(entries);
+                }
+                "voice-files-uploading" | "voice-files-failed" => {
+                    people(&mut view, &[(BEN, "ben", lobby)], &[BEN]);
+                    let list = if state == "voice-files-failed" {
+                        vec![file("notes.txt", 1_300, (BEN, "ben"))]
+                    } else {
+                        Vec::new()
+                    };
+                    files(&mut view, list);
+                    log_badge(&mut view, if state == "voice-files-failed" { 3 } else { 2 });
+                }
+                "voice-saved-servers" => {
+                    people(&mut view, &[(CARA, "cara", lobby)], &[CARA]);
+                    as_me(&mut view, CARA);
+                    log_badge(&mut view, 2);
+                }
+                "voice-bar-menu" | "voice-share-popover" | "voice-sharing" => {
+                    let speaking: &[u64] = match state {
+                        "voice-bar-menu" => &[BEN],
+                        "voice-share-popover" => &[CARA],
+                        _ => &[BEN, CARA],
+                    };
+                    people(
+                        &mut view,
+                        &[(BEN, "ben", lobby), (CARA, "cara", lobby)],
+                        speaking,
+                    );
+                    if state == "voice-sharing" {
+                        view.voice.share.local = invid_core::share::Local::Sharing {
+                            name: "Your screen".into(),
+                            audio: false,
+                        };
+                        view.voice.share.sharers = vec![BEN];
+                    }
+                }
+                "voice-share-picker" => {
+                    people(
+                        &mut view,
+                        &[(ANA, "ana", lobby), (BEN, "ben", lobby)],
+                        &[BEN],
+                    );
+                }
+                "voice-share-from-picker" => {
+                    view.voice.speaking = Vec::new();
+                    view.voice.share.sharers = vec![ANA];
+                    view.voice.share.watching = Some(ANA);
+                    log_badge(&mut view, 2);
+                }
+                "voice-share-ended" => view.voice.speaking = vec![ANA, BEN],
+                "voice-old-server" => {
+                    people(&mut view, &[(ANA, "ana", lobby)], &[ANA]);
+                    log_badge(&mut view, 2);
+                    // A server from before categories, channel descriptions and
+                    // limits: its channels in one list.
+                    view.community.server.features = vec!["members.list".into()];
+                    view.channels = Arc::new(
+                        [
+                            "raid-chat",
+                            "strats",
+                            "scrim-chat",
+                            "old-news",
+                            "order-a",
+                            "order-b",
+                            "order-c",
+                            "zoned",
+                            "other-z",
+                            "lore",
+                            "files-room",
+                        ]
+                        .iter()
+                        .map(|id| text_row(id, None))
+                        .chain([
+                            voice_row("lobby", "Lobby", true),
+                            voice_row("gaming", "Gaming", false),
+                            voice_row("order-v", "order-v", false),
+                            voice_row("duo", "Duo", false),
+                        ])
+                        .collect(),
+                    );
+                }
+                "polish-drag-line-up" => view.voice.speaking = vec![BEN],
+                _ => {}
             }
             let saved = if state == "voice-saved-servers" {
                 modes()
-            } else {
+            } else if matches!(
+                state,
+                "voice-create-category"
+                    | "voice-category-folded"
+                    | "voice-channel-info"
+                    | "voice-log"
+                    | "voice-share-ended"
+                    | "voice-old-server"
+                    | "voice-channel-drag"
+                    | "polish-drag-line-up"
+            ) {
                 fns()
+            } else {
+                modes()
             };
             (saved, Some(live(view, None)), None)
-        }
-        "voice-category-member" => {
-            let mut view = modes_view(BEN);
-            view.channels = Arc::new(vec![
-                voice_row("lobby", "Lobby", true),
-                voice_row("gaming", "Gaming", false),
-                category("raids", "Raids", "emoji_events"),
-                text_row("raid-chat", Some("raids")),
-            ]);
-            (modes(), Some(live(view, None)), None)
-        }
-        "voice-channel-description" => {
-            let mut view = modes_view(BEN);
-            view.text.channel = Some("lore".into());
-            (modes(), Some(live(view, None)), None)
-        }
-        "voice-channel-full" => {
-            let mut view = modes_view(CARA);
-            view.members = Arc::new(vec![
-                member(ANA, "ana", Some("lobby")),
-                member(CARA, "cara", Some("lobby")),
-                member(BEN, "ben", Some("duo")),
-            ]);
-            view.text.channel = Some("duo".into());
-            view.voice.channel = Some("lobby".into());
-            (modes(), Some(live(view, None)), None)
-        }
-        "voice-files-uploading" | "voice-files-failed" => {
-            let mut view = modes_view(BEN);
-            let list = if state == "voice-files-failed" {
-                vec![file("notes.txt", 1_300, (BEN, "ben"))]
-            } else {
-                Vec::new()
-            };
-            files(&mut view, list);
-            (modes(), Some(live(view, None)), None)
         }
         "vstate-no-internet" => (
             outage(),
@@ -499,63 +692,92 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
             view.members = Arc::new(vec![member(ANA, "ana", None)]);
             view.voice.channel = None;
             view.voice.speaking = Vec::new();
+            view.community.quality.clear();
+            log_badge(&mut view, 4);
             let mut waiting = message(30, (ANA, "ana"), "", 1, false);
             waiting.content = Content::Waiting;
             view.text.messages = Arc::new(vec![waiting]);
             (outage(), Some(live(view, None)), None)
         }
-        "voice-bar-menu" | "voice-share-popover" | "voice-sharing" | "voice-share-from-picker" => {
-            let mut view = modes_view(BEN);
-            if state == "voice-sharing" {
-                view.voice.share.local = invid_core::share::Local::Sharing {
-                    name: "Your screen".into(),
-                    audio: false,
-                };
-                view.voice.share.sharers = vec![BEN];
-            }
-            if state == "voice-share-from-picker" {
-                view.voice.share.sharers = vec![ANA];
-                view.voice.share.watching = Some(ANA);
-            }
-            (modes(), Some(live(view, None)), None)
-        }
         "polish-badge-1"
         | "polish-badge-2-digits"
         | "polish-category-edit"
+        | "polish-category-image"
         | "polish-channel-info"
         | "polish-voice-people" => {
             let mut view = polish_view(ANA);
-            if state.starts_with("polish-badge") {
-                view.text.channel = Some("log-other".into());
-                view.text.messages = Arc::new(Vec::new());
-                let unseen = if state == "polish-badge-1" { 1 } else { 10 };
-                let mut entries = std::collections::VecDeque::new();
-                for seq in 1..=unseen {
-                    entries.push_back(invid_core::moderation::LogEntry {
-                        seq,
-                        at: super::session::now_ms(),
-                        kind: invid_core::moderation::LogKind::People,
-                        text: "ben joined Lobby".into(),
-                    });
+            match state {
+                "polish-badge-1" | "polish-badge-2-digits" => {
+                    // Before ana was made an admin; only log-other then.
+                    view.channels = Arc::new(vec![
+                        text_row("log-other", None),
+                        voice_row("lobby", "Lobby", true),
+                        voice_row("gaming", "Gaming", false),
+                    ]);
+                    let two = state == "polish-badge-2-digits";
+                    people(
+                        &mut view,
+                        &[
+                            (ANA, "ana", lobby),
+                            (BEN, "ben", Some(if two { "lobby" } else { "gaming" })),
+                        ],
+                        if two { &[ANA, BEN] } else { &[] },
+                    );
+                    let mut members = (*view.members).clone();
+                    for m in &mut members {
+                        m.admin = false;
+                        m.roles.clear();
+                    }
+                    view.members = Arc::new(members);
+                    as_me(&mut view, ANA);
+                    view.text.channel = Some("log-other".into());
+                    view.text.messages = Arc::new(Vec::new());
+                    log_badge(&mut view, if two { 10 } else { 1 });
                 }
-                view.board.log.entries = Arc::new(entries);
+                "polish-voice-people" => {
+                    log_badge(&mut view, 4);
+                }
+                _ => {
+                    people(&mut view, &[(ANA, "ana", lobby)], &[ANA]);
+                    if state == "polish-channel-info" {
+                        view.voice.speaking = Vec::new();
+                    }
+                    if state == "polish-category-image" {
+                        view.community
+                            .category_images
+                            .insert("iconic".into(), ICONIC_PICTURE.into());
+                    }
+                }
             }
             (modes(), Some(live(view, None)), None)
         }
-        "polish-reply-file" => {
+        "polish-reply-file" | "polish-reply-picture" => {
             let mut view = polish_view(BEN);
             view.channels = Arc::new(vec![
                 voice_row("lobby", "Lobby", true),
                 voice_row("gaming", "Gaming", false),
             ]);
-            let mut sound = message(
-                20,
-                (ANA, "ana"),
-                "look at this picture with a very long caption that goes on and on and on so the reply line has to cut it short somewhere before the end of the row, surely, at this width",
-                3,
-                false,
-            );
-            sound.mine = false;
+            let mut members = (*view.members).clone();
+            for m in &mut members {
+                m.admin = false;
+                m.roles.clear();
+            }
+            view.members = Arc::new(members);
+            as_me(&mut view, BEN);
+            // ana's caption with a picture, then the sound on its own; ben
+            // replies to the picture, and in polish-reply-file to the sound.
+            let caption = "look at this picture with a very long caption that goes on and on and on so the reply line has to cut it short somewhere before the end of the row, surely, at this width";
+            let mut picture = message(20, (ANA, "ana"), caption, 0, false);
+            picture.attachments = vec![Attachment {
+                kind: MediaKind::Image,
+                mime: "image/png".into(),
+                size: 68,
+                name: "dot.png".into(),
+            }];
+            if let Content::Text { attachments, .. } = &mut picture.content {
+                *attachments = 1;
+            }
+            let mut sound = message(21, (ANA, "ana"), "", 0, false);
             sound.attachments = vec![Attachment {
                 kind: MediaKind::Audio,
                 mime: "audio/wav".into(),
@@ -565,14 +787,47 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
             if let Content::Text { attachments, .. } = &mut sound.content {
                 *attachments = 1;
             }
-            let mut reply = message(21, (BEN, "ben"), "nice one", 2, false);
-            reply.reply_to = Some(20);
-            reply.quote = Some(String::new());
-            view.text.messages = Arc::new(vec![sound, reply]);
+            let mut first = message(22, (BEN, "ben"), "nice one", 0, false);
+            first.reply_to = Some(20);
+            first.quote = Some(caption.into());
+            let mut messages = vec![picture, sound, first];
+            if state == "polish-reply-file" {
+                let mut second = message(23, (BEN, "ben"), "and the sound", 0, false);
+                second.reply_to = Some(21);
+                second.quote = Some(String::new());
+                messages.push(second);
+            }
+            view.text.messages = Arc::new(messages);
+            log_badge(&mut view, 2);
             (modes(), Some(live(view, None)), None)
         }
         _ => return None,
     };
+    let mut live_now = live_now;
+    if let Some(view) = live_now.as_mut().and_then(|l| l.view.as_mut()) {
+        // Whose signal bars the reference shows.
+        let bars: &[u64] = match state {
+            "voice-member-menu"
+            | "voice-files"
+            | "voice-client-info"
+            | "voice-holding-member"
+            | "voice-category-folded"
+            | "voice-channel-drag"
+            | "voice-channel-description"
+            | "voice-share-picker"
+            | "voice-share-from-picker"
+            | "voice-share-ended"
+            | "polish-badge-1"
+            | "polish-badge-2-digits"
+            | "polish-drag-line-up" => &[ANA, BEN],
+            "voice-channel-full" => &[ANA, BEN, CARA],
+            "voice-saved-servers" => &[CARA],
+            "voice-category-member" | "polish-reply-file" | "polish-reply-picture" => &[ANA],
+            _ => &[],
+        };
+        view.community.quality.clear();
+        signal_bars(view, bars);
+    }
     let entity = cx.new(|cx| VoiceSession::fixture(saved, live_now, ended, cx));
     Some(entity)
 }
@@ -688,6 +943,26 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             );
         }
         "polish-category-edit" => s.open_ask(Ask::Category("iconic".into()), window, cx),
+        "polish-reply-file" | "polish-reply-picture" => {
+            // ana's picture: a dark red square.
+            if let Some(red) = solid(16, 16, [0x14, 0x0c, 0x8b, 0xff]) {
+                s.chat().update(cx, |c, cx| {
+                    c.fixture_picture(20, 0, red);
+                    cx.notify();
+                });
+            }
+        }
         _ => {}
     });
+}
+
+/// A picture of one colour (BGRA), for fixtures.
+fn solid(width: u32, height: u32, bgra: [u8; 4]) -> Option<Arc<gpui::RenderImage>> {
+    let bytes = bgra
+        .iter()
+        .copied()
+        .cycle()
+        .take((width * height * 4) as usize)
+        .collect();
+    crate::video_frame(width, height, bytes)
 }
