@@ -706,10 +706,7 @@ impl<'a> Stream<'a> {
         match track.samples[self.next..].iter().position(|s| s.sync) {
             Some(skip) => {
                 self.next += skip;
-                if self.reset().is_err() {
-                    return false;
-                }
-                true
+                self.reset().is_ok()
             }
             None => {
                 self.next = track.samples.len();
