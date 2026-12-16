@@ -348,6 +348,32 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                 modes_view(ANA)
             };
             make_admin(&mut view, ANA);
+            if state == "voice-log" {
+                view.members = Arc::new(vec![member(ANA, "ana", Some("lobby"))]);
+                let mut entries = std::collections::VecDeque::new();
+                let lines = [
+                    (invid_core::moderation::LogKind::People, "ben joined Lobby"),
+                    (
+                        invid_core::moderation::LogKind::Moves,
+                        "ben moved to Gaming",
+                    ),
+                    (invid_core::moderation::LogKind::Status, "ben is away"),
+                    (
+                        invid_core::moderation::LogKind::Files,
+                        "Files changed in files-room",
+                    ),
+                    (invid_core::moderation::LogKind::People, "ben disconnected"),
+                ];
+                for (seq, (kind, text)) in lines.into_iter().enumerate() {
+                    entries.push_back(invid_core::moderation::LogEntry {
+                        seq: seq as u64 + 1,
+                        at: super::session::now_ms(),
+                        kind,
+                        text: text.into(),
+                    });
+                }
+                view.board.log.entries = Arc::new(entries);
+            }
             if state == "voice-old-server" {
                 // A server from before categories, channel descriptions and
                 // limits: its channels in one list.
@@ -594,7 +620,12 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             Toast::danger("Couldn't join the channel", "This channel is full."),
             cx,
         ),
-        "voice-log" => s.chat().update(cx, |c, cx| c.open_panel(Panel::Log, cx)),
+        "voice-log" => s.chat().update(cx, |c, cx| {
+            use invid_core::moderation::LogKind;
+            c.open_panel(Panel::Log, cx);
+            c.log_prefs.hidden = vec![LogKind::People, LogKind::Status];
+            c.log_menu = true;
+        }),
         "voice-files-uploading" | "voice-files-failed" => {
             s.open_ask(Ask::Files("files-room".into()), window, cx);
             let upload = |key, name: &str, size, failure: Option<super::files::Failure>| {

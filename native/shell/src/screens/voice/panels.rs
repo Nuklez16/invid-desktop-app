@@ -1,7 +1,12 @@
 //! The panels beside a channel's chat, one at a time (`SearchPanel.tsx`,
 //! `PinsPanel.tsx`, `ThreadPanel.tsx`, `ServerLogPanel`, `MembersPanel.tsx`,
 //! `ChannelInfo.tsx`).
-use super::{chat::Chat, model, screen::Panel, style};
+use super::{
+    chat::{Chat, IntoDismiss},
+    model,
+    screen::Panel,
+    style,
+};
 use crate::{
     theme,
     ui::{Avatar, EmptyState, Icon, IconButton, Presence, overline},
@@ -38,7 +43,7 @@ pub fn render(
         Panel::Search => search(view, cx),
         Panel::Pins => pins(view),
         Panel::Threads => threads(view, cx),
-        Panel::Log => log(view),
+        Panel::Log => log(chat, view),
         Panel::Users => users(chat, view, cx),
         Panel::Info => info(chat, view),
     };
@@ -91,6 +96,7 @@ pub fn render(
                     )
                 })
                 .when(panel != Panel::Users, |d| d.child(div().flex_1()))
+                .when(panel == Panel::Log, |d| d.children(log_options(chat, cx)))
                 .child(
                     IconButton::new(
                         "vpanel-close",
@@ -105,6 +111,53 @@ pub fn render(
                     })),
                 ),
         )
+        .when(
+            panel == Panel::Log && !chat.log_prefs.hidden.is_empty(),
+            |d| {
+                let showing: Vec<&str> = LogKind::ALL
+                    .iter()
+                    .filter(|k| chat.log_prefs.shows(**k))
+                    .map(|k| k.label())
+                    .collect();
+                d.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(theme::sp(6.))
+                        .py(theme::sp(6.))
+                        .px(theme::sp(16.))
+                        .border_b_1()
+                        .border_color(theme::BORDER)
+                        .text_size(theme::TEXT_META)
+                        .text_color(theme::TEXT_3)
+                        .child(div().flex_1().min_w_0().truncate().child(format!(
+                            "Showing {}",
+                            if showing.is_empty() {
+                                "nothing".to_owned()
+                            } else {
+                                showing.join(", ")
+                            }
+                        )))
+                        .child(
+                            div()
+                                .id("vlog-show-all")
+                                .flex_none()
+                                .text_color(theme::ACCENT_TEXT)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .cursor_pointer()
+                                .role(gpui::Role::Button)
+                                .aria_label("Show all")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.log_prefs.hidden.clear();
+                                    this.save_log_prefs(cx);
+                                    cx.notify();
+                                }))
+                                .child("Show all"),
+                        ),
+                )
+            },
+        )
         .child(
             div()
                 .id("vpanel-body")
@@ -113,7 +166,10 @@ pub fn render(
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .when(panel != Panel::Users, |d| {
+                .when(panel == Panel::Log, |d| {
+                    d.pt(theme::sp(6.)).px(theme::sp(8.)).pb(theme::sp(12.))
+                })
+                .when(panel != Panel::Users && panel != Panel::Log, |d| {
                     d.p(theme::sp(12.)).gap(theme::sp(8.))
                 })
                 .child(body),
@@ -387,44 +443,165 @@ fn threads_list(view: &View, cx: &mut Context<Chat>) -> AnyElement {
     }
 }
 
-fn log(view: &View) -> AnyElement {
-    let entries = &view.board.log.entries;
-    if entries.is_empty() {
-        return empty(
-            "history",
-            "Nothing yet",
-            "Joins, moves and changes on this server show here.",
+/// The Server log's muted mark and options button with its menu: the four
+/// filters, Mute the feed and Clear the log.
+fn log_options(chat: &Chat, cx: &mut Context<Chat>) -> Vec<AnyElement> {
+    use crate::ui::{MenuRow, Popover, menu_rule, popover::Placement, popover_surface};
+    let mut out = Vec::new();
+    let muted = chat.log_prefs.muted;
+    if muted {
+        out.push(
+            div()
+                .id("vlog-muted")
+                .role(gpui::Role::Image)
+                .aria_label("Muted")
+                .tooltip(crate::ui::tooltip(
+                    "The feed is muted. New events aren't added or counted.",
+                ))
+                .child(
+                    Icon::new("notifications_off")
+                        .size(theme::sp(16.))
+                        .color(theme::TEXT_3),
+                )
+                .into_any_element(),
         );
     }
+    let open = chat.log_menu;
+    let trigger = IconButton::new(
+        "vlog-options",
+        if chat.log_prefs.hidden.is_empty() {
+            "more_horiz"
+        } else {
+            "filter_list"
+        },
+        "Server log options",
+    )
+    .medium()
+    .active(open)
+    .on_click(cx.listener(|this, _, _, cx| {
+        this.log_menu = !this.log_menu;
+        cx.notify();
+    }));
+    let mut menu = popover_surface()
+        .id("vlog-menu")
+        .w(theme::sp(220.))
+        .p(theme::sp(4.))
+        .role(gpui::Role::Menu)
+        .aria_label("Server log options");
+    for (i, kind) in LogKind::ALL.into_iter().enumerate() {
+        let on = chat.log_prefs.shows(kind);
+        menu = menu.child(
+            MenuRow::new(("vlog-filter", i), kind.label())
+                .icon(if on {
+                    "check_box"
+                } else {
+                    "check_box_outline_blank"
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.log_prefs.shows(kind) {
+                        this.log_prefs.hidden.push(kind);
+                    } else {
+                        this.log_prefs.hidden.retain(|k| *k != kind);
+                    }
+                    this.save_log_prefs(cx);
+                    cx.notify();
+                })),
+        );
+    }
+    menu = menu
+        .child(menu_rule())
+        .child(
+            MenuRow::new(
+                "vlog-mute",
+                if muted {
+                    "Unmute the feed"
+                } else {
+                    "Mute the feed"
+                },
+            )
+            .icon(if muted {
+                "notifications"
+            } else {
+                "notifications_off"
+            })
+            .on_click(cx.listener(move |this, _, _, cx| this.set_log_muted(!muted, cx))),
+        )
+        .child(
+            MenuRow::new("vlog-clear", "Clear the log")
+                .icon("delete_sweep")
+                .on_click(cx.listener(|this, _, _, cx| this.clear_log(cx))),
+        );
+    out.push(
+        Popover::new(
+            "vlog-options-menu",
+            open,
+            trigger,
+            cx.listener(|this, _: &(), _, cx| {
+                this.log_menu = false;
+                cx.notify();
+            })
+            .into_dismiss(),
+        )
+        .placement(Placement::BelowEnd)
+        .gap(theme::sp(6.))
+        .when(open, |p| p.content(menu))
+        .into_any_element(),
+    );
+    out
+}
+
+/// The Server log (`ServerLogPanel`): one event a line, time first, the
+/// icon in its kind's colour.
+fn log(chat: &Chat, view: &View) -> AnyElement {
+    let entries = &view.board.log.entries;
+    let shown: Vec<_> = entries.iter().filter(|e| chat.log_shows(e)).collect();
+    if shown.is_empty() {
+        return div()
+            .my(theme::sp(24.))
+            .mx(theme::sp(8.))
+            .text_size(theme::TEXT_CONTROL)
+            .text_color(theme::TEXT_3)
+            .text_center()
+            .child(if entries.iter().all(|e| e.seq <= chat.log_cleared) {
+                "Nothing has happened since you connected."
+            } else {
+                "Nothing matches these filters."
+            })
+            .into_any_element();
+    }
     div()
+        .id("vlog-list")
         .flex()
         .flex_col()
-        .gap(theme::sp(2.))
-        .children(entries.iter().rev().map(|e| {
-            let icon = match e.kind {
-                LogKind::People => "person",
-                LogKind::Moves => "swap_horiz",
-                LogKind::Status => "info",
-                LogKind::Files => "attach_file",
+        .role(gpui::Role::Log)
+        .aria_label("Server events")
+        .children(shown.into_iter().map(|e| {
+            let (icon, colour) = match e.kind {
+                LogKind::People => ("person", theme::ONLINE),
+                LogKind::Moves => ("swap_horiz", gpui::rgb(0x5b8def)),
+                LogKind::Status => ("info", gpui::rgb(0xf0a73a)),
+                LogKind::Files => ("attach_file", gpui::rgb(0xa77bf3)),
             };
             div()
                 .flex()
+                .items_center()
                 .gap(theme::sp(8.))
                 .py(theme::sp(4.))
+                .px(theme::sp(8.))
+                .rounded(theme::RADIUS_CONTROL)
+                .hover(|s| s.bg(theme::SURFACE))
                 .text_size(theme::TEXT_CONTROL)
-                .child(Icon::new(icon).size(theme::sp(16.)).color(theme::TEXT_3))
+                .line_height(theme::sp(18.2))
+                .text_color(theme::TEXT_3)
                 .child(
                     div()
-                        .flex_1()
-                        .text_color(theme::TEXT_2)
-                        .child(e.text.clone()),
-                )
-                .child(
-                    div()
-                        .text_size(theme::TEXT_META)
-                        .text_color(theme::TEXT_3)
+                        .flex_none()
+                        .w(theme::sp(52.))
+                        .text_size(theme::sp(11.))
                         .child(invid_core::local_time::clock_time((e.at / 1000) as i64)),
                 )
+                .child(Icon::new(icon).size(theme::sp(14.)).color(colour))
+                .child(div().flex_1().min_w_0().child(e.text.clone()))
         }))
         .into_any_element()
 }

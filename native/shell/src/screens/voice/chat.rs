@@ -94,6 +94,16 @@ pub struct Chat {
     unseen: usize,
     pub stage: Entity<Stage>,
     log_seen: usize,
+    /// The Server log's filters and mute (`logHidden`, `logMuted`), saved.
+    pub(super) log_prefs: invid_core::moderation::LogPreferences,
+    /// The Server log's options menu is open.
+    pub(super) log_menu: bool,
+    /// Entries up to this one were cleared from the panel.
+    pub(super) log_cleared: u64,
+    /// While muted, the last entry before muting; entries after it are not
+    /// added or counted, also after unmuting.
+    pub(super) log_muted_at: Option<u64>,
+    pub(super) log_skipped: Vec<std::ops::RangeInclusive<u64>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -177,8 +187,16 @@ impl Chat {
             unseen: 0,
             stage,
             log_seen: 0,
+            log_prefs: Default::default(),
+            log_menu: false,
+            log_cleared: 0,
+            log_muted_at: None,
+            log_skipped: Vec::new(),
             _subscriptions: subscriptions,
         };
+        if let Some(prefs) = this.session.read(cx).profile().map(|p| p.log_preferences()) {
+            this.log_prefs = prefs;
+        }
         // The grouping and open panel saved last time (`voicePrefs`).
         if let Some(saved) = this.session.read(cx).profile().map(|p| p.voice_settings()) {
             this.members_by_role = saved.group_by_role;
@@ -746,7 +764,7 @@ impl Chat {
             .log
             .entries
             .iter()
-            .filter(|e| e.seq as usize > self.log_seen)
+            .filter(|e| e.seq as usize > self.log_seen && self.log_shows(e))
             .count();
         let new_count = if new_in_log > 99 {
             "99+".to_string()
@@ -1024,6 +1042,53 @@ impl Chat {
     }
 
     /// Saves the Members grouping and whether Members or the log is open.
+    /// Whether the Server log shows an entry: not cleared, not of a hidden
+    /// kind, and not one that arrived while the feed was muted.
+    pub(super) fn log_shows(&self, e: &invid_core::moderation::LogEntry) -> bool {
+        e.seq > self.log_cleared
+            && self.log_prefs.shows(e.kind)
+            && self.log_muted_at.is_none_or(|at| e.seq <= at)
+            && !self.log_skipped.iter().any(|r| r.contains(&e.seq))
+    }
+
+    fn last_log(&self, cx: &App) -> u64 {
+        self.session
+            .read(cx)
+            .connected_view()
+            .and_then(|v| v.board.log.entries.back())
+            .map_or(0, |e| e.seq)
+    }
+
+    /// Mutes or unmutes the Server log's feed and saves it.
+    pub(super) fn set_log_muted(&mut self, muted: bool, cx: &mut Context<Self>) {
+        let last = self.last_log(cx);
+        if muted {
+            self.log_muted_at = Some(last);
+        } else if let Some(at) = self.log_muted_at.take()
+            && last > at
+        {
+            self.log_skipped.push(at + 1..=last);
+        }
+        self.log_prefs.muted = muted;
+        self.log_menu = false;
+        self.save_log_prefs(cx);
+        cx.notify();
+    }
+
+    /// Clears the Server log as shown here.
+    pub(super) fn clear_log(&mut self, cx: &mut Context<Self>) {
+        self.log_cleared = self.last_log(cx);
+        self.log_menu = false;
+        cx.notify();
+    }
+
+    pub(super) fn save_log_prefs(&self, cx: &App) {
+        if let Some(profile) = self.session.read(cx).profile() {
+            // Not saving a view preference is not worth interrupting for.
+            let _ = profile.save_log_preferences(&self.log_prefs);
+        }
+    }
+
     pub(super) fn save_panels(&self, cx: &App) {
         if let Some(profile) = self.session.read(cx).profile() {
             let mut s = profile.voice_settings();
@@ -2244,7 +2309,7 @@ pub enum ChatEvent {
 
 impl gpui::EventEmitter<ChatEvent> for Chat {}
 
-trait IntoDismiss {
+pub(super) trait IntoDismiss {
     fn into_dismiss(self) -> impl Fn(&mut Window, &mut App) + 'static;
 }
 
