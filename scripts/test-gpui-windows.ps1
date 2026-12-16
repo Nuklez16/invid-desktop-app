@@ -4,6 +4,10 @@ $ErrorActionPreference = 'Stop'
 $root = Join-Path $env:RUNNER_TEMP ("gpui-" + [guid]::NewGuid())
 $exe = (Resolve-Path "target/debug/invid-shell.exe").Path
 $seed = (Resolve-Path "target/debug/examples/seed_profile.exe").Path
+# A console program opens a command window beside the app.
+$bytes = [IO.File]::ReadAllBytes($exe)
+if ([BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 0x3c) + 92) -ne 2) { throw 'The app is built as a console program.' }
+Remove-Variable bytes
 # Use the same UI Automation provider a screen reader uses, restricted to the
 # windows of the process under test.
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing

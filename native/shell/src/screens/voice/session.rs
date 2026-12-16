@@ -147,6 +147,9 @@ pub struct VoiceSession {
     pub fixture_retry: Option<Duration>,
     /// The old device to remove once a key reset has connected again.
     pending_removal: Option<String>,
+    /// The messages a fixture's screens asked the core to send.
+    #[cfg(test)]
+    pub asked: std::cell::RefCell<Vec<(String, invid_core::text::Write)>>,
 }
 
 impl EventEmitter<SessionEvent> for VoiceSession {}
@@ -191,6 +194,8 @@ impl VoiceSession {
             fixture_retry: None,
             pending_removal: None,
             hotkeys: Default::default(),
+            #[cfg(test)]
+            asked: Default::default(),
         }
     }
 
@@ -414,6 +419,10 @@ impl VoiceSession {
 
     /// Sends a command over the live session; nothing happens without one.
     pub fn send(&self, command: Command) {
+        #[cfg(test)]
+        if let Command::WriteText(_, body, mode) = &command {
+            self.asked.borrow_mut().push((body.clone(), *mode));
+        }
         if let Some(remote) = self.live.as_ref().and_then(|l| l.remote.as_ref()) {
             remote.voice(command);
         }

@@ -1,4 +1,4 @@
-param([ValidateSet('1.0.0','1.1.0')][string]$From = '1.0.0')
+param([ValidateSet('1.0.0','1.2.0')][string]$From = '1.0.0')
 # Disposable Actions guest only. Never touch an existing profile.
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REPOSITORY -ne 'Nuklez16/invid-desktop-app' -or
@@ -16,12 +16,12 @@ if ((Get-FileHash $bridge).Hash -ne 'f99c8145d9a6e736cd8f8e023ba29188b7348ec7566
 $version = & python -c "import sys; sys.path.insert(0, sys.argv[1]); from fixture import VERSION; print(VERSION)" $PSScriptRoot
 if ($LASTEXITCODE -or $version -notmatch '^\d+\.\d+\.\d+$') { throw 'Unknown release version.' }
 $previous = ''
-if ($From -eq '1.1.0') {
+if ($From -eq '1.2.0') {
     # The published package, reached from 1.0.0 as its users reached it.
     $previous = (New-Item -Type Directory previous).FullName
     foreach ($part in '', '.sig', '.sha256') {
-        $name = "Invid.Desktop_1.1.0_x64-setup.exe$part"
-        Invoke-WebRequest "https://github.com/Nuklez16/invid-desktop-app/releases/download/v1.1.0/$name" -OutFile (Join-Path $previous $name)
+        $name = "Invid.Desktop_1.2.0_x64-setup.exe$part"
+        Invoke-WebRequest "https://github.com/Nuklez16/invid-desktop-app/releases/download/v1.2.0/$name" -OutFile (Join-Path $previous $name)
     }
 }
 function Wait-Marker($name) {
@@ -67,16 +67,16 @@ try {
         }
         throw 'Expected one responsive native window.'
     }
-    if ($From -eq '1.1.0') {
+    if ($From -eq '1.2.0') {
         New-Item first-retry -Type File | Out-Null
         Start-Process $exe
         Wait-Marker first-valid
         Wait-Marker first-restarted
         $app = Wait-Window
-        if ((Get-ItemProperty $reg).DisplayVersion -ne '1.1.0') { throw '1.1.0 was not installed.' }
+        if ((Get-ItemProperty $reg).DisplayVersion -ne '1.2.0') { throw '1.2.0 was not installed.' }
         $identity = (Get-FileHash "$profile\native-profile-v1.sealed").Hash
         $app.Kill()
-        if (!$app.WaitForExit(10000)) { throw '1.1.0 did not stop.' }
+        if (!$app.WaitForExit(10000)) { throw '1.2.0 did not stop.' }
         New-Item advance -Type File | Out-Null
     }
     $before = (Get-FileHash $exe).Hash

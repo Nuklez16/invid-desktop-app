@@ -12,10 +12,14 @@ $stream = [IO.File]::OpenRead($app)
 $reader = [IO.BinaryReader]::new($stream)
 try {
     $stream.Position = 0x3c
-    $stream.Position = $reader.ReadUInt32()
+    $header = $reader.ReadUInt32()
+    $stream.Position = $header
     if ($reader.ReadUInt32() -ne 0x00004550 -or $reader.ReadUInt16() -ne 0x8664) {
         throw 'The native app must be a Windows x64 executable.'
     }
+    # Subsystem 2 is a window; 3 opens a command window beside the app.
+    $stream.Position = $header + 92
+    if ($reader.ReadUInt16() -ne 2) { throw 'The native app would open a console window.' }
 } finally {
     $reader.Dispose()
 }

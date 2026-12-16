@@ -9,7 +9,7 @@ case ${GITHUB_REF:-} in
     *) exit 1 ;;
 esac
 kind=$1
-# The release the desktop is on when it meets the candidate. 1.1.0 is reached
+# The release the desktop is on when it meets the candidate. 1.2.0 is reached
 # as its users reached it: 1.0.0 updates itself to the published package.
 from=${2:-1.0.0}
 case "$kind" in
@@ -17,7 +17,7 @@ case "$kind" in
     *) exit 2 ;;
 esac
 case "$from" in
-    1.0.0|1.1.0) ;;
+    1.0.0|1.2.0) ;;
     *) exit 2 ;;
 esac
 payload=$(realpath candidate)
@@ -36,12 +36,12 @@ if digest(Path(sys.argv[2])) != PACKAGES[sys.argv[1]][3]:
 PY
 version=$(python3 -c 'from fixture import VERSION; print(VERSION)')
 previous=()
-if [[ $from == 1.1.0 ]]; then
+if [[ $from == 1.2.0 ]]; then
     mkdir previous
     name=$(python3 -c 'from fixture import PACKAGES, PREVIOUS; import sys; print(PACKAGES[sys.argv[1]][0].format(PREVIOUS))' "$kind")
     for part in "" .sig .sha256; do
         curl --fail --location --silent --show-error --retry 3 --max-time 180 \
-            "https://github.com/Nuklez16/invid-desktop-app/releases/download/v1.1.0/$name$part" -o "previous/$name$part"
+            "https://github.com/Nuklez16/invid-desktop-app/releases/download/v1.2.0/$name$part" -o "previous/$name$part"
     done
     previous=("$root/previous")
 fi
@@ -114,7 +114,7 @@ wait_marker() {
 }
 profile="$XDG_DATA_HOME/au.invid.desktop"
 window() { timeout 45 xdotool search --onlyvisible --sync --name '^Invid$' | head -n1; }
-if [[ $from == 1.1.0 ]]; then
+if [[ $from == 1.2.0 ]]; then
     touch "$work/markers/first-retry"
     setsid "$app" &
     wait_marker first-valid
@@ -124,7 +124,7 @@ if [[ $from == 1.1.0 ]]; then
     identity=$(sha256sum "$profile/native-profile-v1.sealed")
     kill "$pid"
     for _ in {1..60}; do kill -0 "$pid" 2>/dev/null || break; sleep .5; done
-    if kill -0 "$pid" 2>/dev/null; then echo "1.1.0 did not stop" >&2; exit 1; fi
+    if kill -0 "$pid" 2>/dev/null; then echo "1.2.0 did not stop" >&2; exit 1; fi
     touch "$work/markers/advance"
 fi
 before=$(sha256sum "$app")
@@ -134,7 +134,7 @@ wait_marker corrupt
 sleep 4
 kill -0 "$old"
 [[ $(sha256sum "$app") == "$before" ]]
-[[ $from == 1.1.0 || ! -e "$profile/handoff-v1.sealed" ]]
+[[ $from == 1.2.0 || ! -e "$profile/handoff-v1.sealed" ]]
 kill -- "-$old"
 wait "$old" || true
 if [[ $from == 1.0.0 ]]; then
@@ -148,7 +148,7 @@ wait_marker restarted
 [[ $(sha256sum "$app") != "$before" ]]
 [[ $(stat -c %a "$profile") == 755 ]]
 cmp "$profile/handoff-v1.sealed" "$profile/native-profile-v1.sealed"
-[[ $from != 1.1.0 || $(sha256sum "$profile/native-profile-v1.sealed") == "$identity" ]]
+[[ $from != 1.2.0 || $(sha256sum "$profile/native-profile-v1.sealed") == "$identity" ]]
 [[ -n $(window) ]]
 kill -0 "$keyring"
 echo "Invid $from refused tampering and reopened the native profile after upgrade."

@@ -89,6 +89,9 @@ pub struct Chat {
     messages: Arc<Vec<Message>>,
     write: Write,
     files: Vec<PathBuf>,
+    /// The message being sent: the box as it was, and the core's count of
+    /// finished sends then. The box keeps its text until the server has it.
+    outgoing: Option<(String, u64)>,
     hovered: Option<u64>,
     pub panel: Option<Panel>,
     menu: bool,
@@ -134,12 +137,13 @@ impl Chat {
             TextField::new(cx)
                 .multiline(theme::sp(200.))
                 .chrome(FieldChrome::Bare)
-                .on_key(|key, _, _| {
-                    matches!(
-                        key,
-                        FieldKey::Up | FieldKey::Down | FieldKey::Enter | FieldKey::Escape
-                    )
-                })
+        });
+        let keys = cx.weak_entity();
+        composer.update(cx, |field, _| {
+            field.set_key_hook(move |key, window, cx| {
+                keys.update(cx, |chat, cx| chat.composer_key(key, window, cx))
+                    .unwrap_or(false)
+            });
         });
         let search = cx.new(|cx| {
             TextField::new(cx)
@@ -202,6 +206,7 @@ impl Chat {
             messages: Arc::new(Vec::new()),
             write: Write::New,
             files: Vec::new(),
+            outgoing: None,
             hovered: None,
             panel: None,
             menu: false,
@@ -263,6 +268,7 @@ impl Chat {
             self.shown = open.clone();
             self.write = Write::New;
             self.files.clear();
+            self.outgoing = None;
             self.pictures.clear();
             self.audio = None;
             self.unseen = 0;
@@ -298,7 +304,95 @@ impl Chat {
             }
         }
         self.messages = messages;
+        self.sent(cx);
         cx.notify();
+    }
+
+    /// Empties the box once its message was sent; a refused one stays there
+    /// to send again, with the reason above it.
+    fn sent(&mut self, cx: &mut Context<Self>) {
+        let Some((text, before)) = &self.outgoing else {
+            return;
+        };
+        let Some(view) = self.session.read(cx).connected_view() else {
+            return;
+        };
+        if view.text.sending || view.text.completed == *before {
+            return;
+        }
+        if view.text.write_ok {
+            // Anything typed since stays.
+            let rest = (self.composer.read(cx).value())
+                .strip_prefix(text.as_str())
+                .map(str::to_owned);
+            self.write = Write::New;
+            self.files.clear();
+            self.typing_sent = None;
+            if let Some(rest) = rest {
+                self.composer.update(cx, |f, cx| f.set_value(&rest, cx));
+            }
+        }
+        self.outgoing = None;
+    }
+
+    /// Keys in the message box, before it acts on them: the picker's, then
+    /// Escape for a reply or edit, and Up in an empty box to edit the last
+    /// message. The box is busy with the key, so changes to it come after.
+    fn composer_key(&mut self, key: FieldKey, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some((found, chosen)) = &mut self.picker {
+            let n = found.len();
+            match key {
+                FieldKey::Up => *chosen = (*chosen + n - 1) % n,
+                FieldKey::Down => *chosen = (*chosen + 1) % n,
+                FieldKey::Enter => {
+                    let (index, this) = (*chosen, cx.weak_entity());
+                    window.defer(cx, move |_, cx| {
+                        let _ = this.update(cx, |chat, cx| chat.pick(index, cx));
+                    });
+                }
+                FieldKey::Escape => self.picker = None,
+                FieldKey::ShiftEnter => return false,
+            }
+            cx.notify();
+            return true;
+        }
+        let this = cx.weak_entity();
+        match key {
+            FieldKey::Escape if self.write != Write::New => {
+                window.defer(cx, move |_, cx| {
+                    let _ = this.update(cx, |chat, cx| chat.cancel_write(cx));
+                });
+                true
+            }
+            FieldKey::Up => {
+                window.defer(cx, move |window, cx| {
+                    let _ = this.update(cx, |chat, cx| chat.edit_last(window, cx));
+                });
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Stops replying or editing.
+    fn cancel_write(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.write, Write::Edit(_)) {
+            self.composer.update(cx, |f, cx| f.clear(cx));
+        }
+        self.write = Write::New;
+        cx.notify();
+    }
+
+    fn edit_last(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.write != Write::New || !self.composer.read(cx).value().is_empty() {
+            return;
+        }
+        let last = self.messages.iter().rev().find(|m| {
+            m.mine && matches!(&m.content, Content::Text { body, verified: true, .. } if !body.is_empty())
+        });
+        if let Some(m) = last.cloned() {
+            self.edit(&m, window, cx);
+        }
     }
 
     fn scrolled(&mut self, top: bool, bottom: bool, cx: &mut Context<Self>) {
@@ -348,7 +442,8 @@ impl Chat {
     fn update_picker(&mut self, cx: &mut Context<Self>) {
         let field = self.composer.read(cx);
         let text = field.value().to_owned();
-        let caret = field.buffer().caret();
+        // The field counts in UTF-16, the text here in bytes.
+        let caret = crate::prompt::byte(&text, field.buffer().caret()).unwrap_or(text.len());
         let session = self.session.read(cx);
         let Some(view) = session.connected_view() else {
             return;
@@ -410,7 +505,8 @@ impl Chat {
         };
         let field = self.composer.read(cx);
         let text = field.value().to_owned();
-        let caret = field.buffer().caret();
+        // The field counts in UTF-16, the text here in bytes.
+        let caret = crate::prompt::byte(&text, field.buffer().caret()).unwrap_or(text.len());
         let start = lines::token_before(&text, caret, '@')
             .or_else(|| lines::token_before(&text, caret, ':'))
             .map(|(s, _)| s)
@@ -430,7 +526,8 @@ impl Chat {
         let Some(channel) = self.shown.clone() else {
             return;
         };
-        let body = self.composer.read(cx).value().trim().to_owned();
+        let typed = self.composer.read(cx).value().to_owned();
+        let body = typed.trim().to_owned();
         if body.is_empty() && self.files.is_empty() {
             return;
         }
@@ -451,12 +548,10 @@ impl Chat {
         let command = if self.files.is_empty() {
             Command::WriteText(channel, body, self.write)
         } else {
-            Command::Attach(channel, body, self.write, std::mem::take(&mut self.files))
+            Command::Attach(channel, body, self.write, self.files.clone())
         };
+        self.outgoing = Some((typed, view.text.completed));
         session.send(command);
-        self.write = Write::New;
-        self.typing_sent = None;
-        self.composer.update(cx, |f, cx| f.clear(cx));
         self.list.set_follow_mode(gpui::FollowMode::Tail);
         cx.notify();
     }
@@ -2610,13 +2705,7 @@ impl Chat {
                         .child(
                             IconButton::new("vwrite-cancel", "close", "Cancel")
                                 .icon_size(theme::sp(16.))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if matches!(this.write, Write::Edit(_)) {
-                                        this.composer.update(cx, |f, cx| f.clear(cx));
-                                    }
-                                    this.write = Write::New;
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel_write(cx))),
                         ),
                 )
             })
@@ -2987,5 +3076,110 @@ fn reaction_glyph(
             .text_size(theme::sp(12.))
             .child(emoji.to_owned())
             .into_any_element(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    /// The channel on screen, with the keyboard in its message box.
+    fn open(cx: &mut TestAppContext) -> (Entity<Chat>, &mut VisualTestContext) {
+        cx.update(crate::ui::init);
+        let (chat, cx) = cx.add_window_view(|window, cx| {
+            let session = super::super::fixtures::session("voice-server", cx);
+            Chat::new(session, window, cx)
+        });
+        cx.update(|window, cx| {
+            let focus = chat.read(cx).composer.focus_handle(cx);
+            window.focus(&focus, cx);
+        });
+        cx.run_until_parked();
+        (chat, cx)
+    }
+
+    fn text(chat: &Entity<Chat>, cx: &mut VisualTestContext) -> String {
+        chat.read_with(cx, |c, cx| c.composer.read(cx).value().to_owned())
+    }
+
+    /// The messages asked to be sent so far.
+    fn sent(chat: &Entity<Chat>, cx: &mut VisualTestContext) -> Vec<(String, Write)> {
+        chat.read_with(cx, |c, cx| c.session.read(cx).asked.borrow().clone())
+    }
+
+    /// The core finished a send.
+    fn finish(chat: &Entity<Chat>, ok: bool, cx: &mut VisualTestContext) {
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, cx| {
+                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                text.completed += 1;
+                text.write_ok = ok;
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn enter_sends_and_the_text_stays_until_it_went(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        cx.simulate_input("hello there");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(sent(&chat, cx), [("hello there".into(), Write::New)]);
+        assert_eq!(text(&chat, cx), "hello there");
+        finish(&chat, false, cx);
+        assert_eq!(text(&chat, cx), "hello there");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(sent(&chat, cx).len(), 2);
+        finish(&chat, true, cx);
+        assert_eq!(text(&chat, cx), "");
+        // Shift+Enter starts a line instead, and an empty box sends nothing.
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("a");
+        cx.simulate_keystrokes("shift-enter");
+        assert_eq!(text(&chat, cx), "a\n");
+        assert_eq!(sent(&chat, cx).len(), 2);
+    }
+
+    #[gpui::test]
+    fn the_picker_takes_arrows_enter_and_escape(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        cx.simulate_input("\u{1f600} é :sm");
+        let found = chat.read_with(cx, |c, _| c.picker.clone().unwrap().0);
+        assert!(found.len() > 1);
+        cx.simulate_keystrokes("down enter");
+        assert_eq!(text(&chat, cx), format!("\u{1f600} é {}", found[1].1));
+        assert!(sent(&chat, cx).is_empty());
+        cx.simulate_input(":sm");
+        cx.simulate_keystrokes("escape enter");
+        assert_eq!(sent(&chat, cx).len(), 1);
+    }
+
+    #[gpui::test]
+    fn escape_stops_a_reply_and_up_edits_the_last_message(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        let mine = chat.read_with(cx, |c, _| {
+            let last = c.messages.iter().rev();
+            last.filter(|m| m.mine)
+                .find_map(|m| match &m.content {
+                    Content::Text {
+                        body,
+                        verified: true,
+                        ..
+                    } if !body.is_empty() => Some((m.id, body.clone())),
+                    _ => None,
+                })
+                .expect("a message of one's own")
+        });
+        cx.simulate_keystrokes("up");
+        assert_eq!(text(&chat, cx), mine.1);
+        assert_eq!(chat.read_with(cx, |c, _| c.write), Write::Edit(mine.0));
+        cx.simulate_keystrokes("escape");
+        assert_eq!(text(&chat, cx), "");
+        assert_eq!(chat.read_with(cx, |c, _| c.write), Write::New);
+        chat.update(cx, |c, _| c.write = Write::Reply(mine.0));
+        cx.simulate_keystrokes("escape");
+        assert_eq!(chat.read_with(cx, |c, _| c.write), Write::New);
     }
 }
