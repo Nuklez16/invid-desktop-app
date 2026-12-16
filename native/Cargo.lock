@@ -3595,6 +3595,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "invid-setup"
+version = "1.2.1"
+dependencies = [
+ "gpui",
+ "gpui_platform",
+ "invid-shell",
+ "windows-registry",
+]
+
+[[package]]
 name = "invid-shell"
 version = "1.2.1"
 dependencies = [
