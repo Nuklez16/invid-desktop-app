@@ -73,4 +73,6 @@ node native/core/tests/community.mjs "$control" "$probes/community_probe"
 check_keyring
 node native/core/tests/share.mjs "$control" "$probes/share_probe"
 check_keyring
+node native/core/tests/two_clients.mjs "$control" "$probes/two_clients"
+check_keyring
 TEST

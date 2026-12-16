@@ -440,6 +440,24 @@ impl Feed {
         )
     }
 
+    /// As `open`, the way a launch goes back where the app closed
+    /// (`Discovery::connect_on_launch`): back to voice `channel`, and a
+    /// server that can't be reached is tried again.
+    pub fn open_on_launch<L, F>(channel: Option<String>, login: L) -> Self
+    where
+        L: FnMut() -> F + Send + 'static,
+        F: Future<Output = Result<Connected, Error>> + Send + 'static,
+    {
+        Self::start(
+            &tokio::runtime::Handle::current(),
+            Default::default(),
+            None,
+            Retry::Unreachable,
+            channel,
+            login,
+        )
+    }
+
     /// `login` is called for the first connection and again for each
     /// reconnection, so every attempt signs in afresh with a new pass.
     /// With `retry`, a session that was open and is then lost is reopened

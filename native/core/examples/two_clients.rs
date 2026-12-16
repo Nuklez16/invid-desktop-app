@@ -1,7 +1,10 @@
 //! Two native clients through the native server, as two people would use
 //! it: both connect, join one voice channel, talk in a text channel, one
 //! mutes, and after the server restarts both come back by themselves, to
-//! the same channel, still talking. Driven by tests/two_clients.mjs, which
+//! the same channel, still talking. Then one quits and launches again and
+//! is back in the channel; launches again while its old
+//! connection lingers and is back too; and a second device of the same
+//! account, launching, leaves voice with the first. Driven by tests/two_clients.mjs, which
 //! restarts the server when this says "Restart". Protected test identities
 //! and passes from a disposable issuer come over stdin; nothing here
 //! weakens a check. Never print a ticket or pass.
@@ -37,6 +40,9 @@ struct Fixture {
 #[derive(Deserialize)]
 struct Client {
     account: u64,
+    /// The device this client is, when the account has more than one.
+    #[serde(default)]
+    device: Option<u8>,
     /// One pass for each sign-in, in order.
     passes: Vec<String>,
 }
@@ -45,8 +51,9 @@ struct Peer {
     feed: Feed,
     view: View,
     reconnects: u32,
-    _root: tempfile::TempDir,
-    _profile: Arc<NativeProfile>,
+    root: Arc<tempfile::TempDir>,
+    profile: Arc<NativeProfile>,
+    passes: Arc<Mutex<std::vec::IntoIter<String>>>,
 }
 
 impl Peer {
@@ -95,14 +102,19 @@ fn shows(view: &View, author: u64, body: &str) -> bool {
     })
 }
 
-async fn connect(fixture: &Fixture, index: usize) -> Result<Peer, Error> {
+/// A new client, connecting as `launch` does.
+async fn connect(
+    fixture: &Fixture,
+    index: usize,
+    back: Option<Option<String>>,
+) -> Result<Peer, Error> {
     let client = &fixture.clients[index];
     let saved = json!([{"host":"127.0.0.1","name":"Test","port":fixture.port,
         "serverId":fixture.server,"pin":fixture.pin}])
     .to_string();
     let root = tempfile::tempdir().unwrap();
     // One device for each account: a device ID belongs to whoever registered it.
-    let id = B64.encode([client.account as u8; 16]);
+    let id = B64.encode([client.device.unwrap_or(client.account as u8); 16]);
     let keys =
         identity::handle(json!({"op":"create","device":id})).map_err(|_| Error::Credential)?;
     let mut input = b"invid-e2ee-device-v1\n".to_vec();
@@ -135,11 +147,31 @@ async fn connect(fixture: &Fixture, index: usize) -> Result<Peer, Error> {
     std::fs::write(root.path().join(handoff::FILE), sealed.as_slice()).unwrap();
     let profile = Arc::new(NativeProfile::open(root.path()).map_err(|_| Error::Credential)?);
     let passes = Arc::new(Mutex::new(client.passes.clone().into_iter()));
-    let (account, server) = (client.account, fixture.server.clone());
-    let source = profile.clone();
-    // As the application does: every connection signs in with a fresh pass.
-    let mut feed = Feed::open(move || {
-        let (profile, passes, server) = (source.clone(), passes.clone(), server.clone());
+    launch(
+        fixture,
+        client.account,
+        Arc::new(root),
+        profile,
+        passes,
+        back,
+    )
+    .await
+}
+
+/// Opens a session as the application does: every connection signs in with
+/// a fresh pass. With `back`, as a launch going back to that voice channel.
+async fn launch(
+    fixture: &Fixture,
+    account: u64,
+    root: Arc<tempfile::TempDir>,
+    profile: Arc<NativeProfile>,
+    passes: Arc<Mutex<std::vec::IntoIter<String>>>,
+    back: Option<Option<String>>,
+) -> Result<Peer, Error> {
+    let server = fixture.server.clone();
+    let (source, tickets) = (profile.clone(), passes.clone());
+    let login = move || {
+        let (profile, passes, server) = (source.clone(), tickets.clone(), server.clone());
         async move {
             profile
                 .connect_imported(0, account, None, |audience| {
@@ -148,18 +180,26 @@ async fn connect(fixture: &Fixture, index: usize) -> Result<Peer, Error> {
                 })
                 .await
         }
-    });
-    let view = match feed.next().await {
-        Some(Update::Ready(view)) => view,
-        Some(Update::Ended(error)) => return Err(error),
-        _ => return Err(Error::Invalid),
+    };
+    let mut feed = match back {
+        Some(channel) => Feed::open_on_launch(channel, login),
+        None => Feed::open(login),
+    };
+    let view = loop {
+        match feed.next().await {
+            Some(Update::Ready(view)) => break view,
+            Some(Update::Synchronising) => {}
+            Some(Update::Ended(error)) => return Err(error),
+            _ => return Err(Error::Invalid),
+        }
     };
     Ok(Peer {
         feed,
         view,
         reconnects: 0,
-        _root: root,
-        _profile: profile,
+        root,
+        profile,
+        passes,
     })
 }
 
@@ -181,8 +221,8 @@ async fn run(
     let opened = |v: &View| v.text.channel.as_deref() == Some(&text) && !v.text.loading;
 
     // Connect and join.
-    let mut a = connect(&fixture, 0).await?;
-    let mut b = connect(&fixture, 1).await?;
+    let mut a = connect(&fixture, 0, None).await?;
+    let mut b = connect(&fixture, 1, None).await?;
     a.feed.voice(Command::Join(voice.clone()));
     b.feed.voice(Command::Join(voice.clone()));
     a.until("b in the group", 30, together(second)).await?;
@@ -259,7 +299,75 @@ async fn run(
         shows(v, second, "still here")
     })
     .await?;
-    for peer in [a, b] {
+
+    // Quit and launch again. The shell saved the place while connected
+    // (VoiceSession::remember); the new launch finds it and goes back to
+    // the same channel. (Mute is kept by the app's own sign-in, which
+    // gives the session the profile; these probe sessions have none.)
+    a.profile
+        .save_resume(Some((0, Some(&voice), Some("Lounge"))))
+        .map_err(|_| Error::Credential)?;
+    let (root, passes) = (a.root.clone(), a.passes.clone());
+    a.feed.disconnect().await?;
+    drop(a.profile);
+    b.until("a gone", 20, |v| {
+        !(v.members.iter()).any(|m| m.id == first && m.channel_id.is_some())
+    })
+    .await?;
+    let profile = Arc::new(NativeProfile::open(root.path()).map_err(|_| Error::Credential)?);
+    let target = profile.startup_target().ok_or(Error::Invalid)?;
+    if (target.index, target.channel_id.as_deref()) != (0, Some(voice.as_str())) {
+        return Err(Error::Invalid);
+    }
+    let mut a = launch(
+        &fixture,
+        first,
+        root,
+        profile,
+        passes,
+        Some(target.channel_id),
+    )
+    .await?;
+    a.until("the channel after launching", 30, together(second))
+        .await?;
+    println!("Back");
+
+    // Launch again while the old connection lingers (the app was killed and
+    // the server hasn't noticed): the server lists this person in voice
+    // until it replaces that connection, and that is not another device.
+    let mut old = a;
+    let mut a = launch(
+        &fixture,
+        first,
+        old.root.clone(),
+        old.profile.clone(),
+        old.passes.clone(),
+        Some(Some(voice.clone())),
+    )
+    .await?;
+    a.until("the channel past the old connection", 30, together(second))
+        .await?;
+    if !matches!(
+        old.until("replaced", 20, |_| false).await,
+        Err(Error::Replaced)
+    ) {
+        return Err(Error::Invalid);
+    }
+    println!("Replaced");
+
+    // The same account's other device launches going back to the channel:
+    // it stays out, and the first keeps voice.
+    let mut other = connect(&fixture, 2, Some(Some(voice.clone()))).await?;
+    other
+        .until("the member list to settle", 10, |v| !v.voice.returning)
+        .await?;
+    if other.view.voice.channel.is_some() || other.view.voice.joining {
+        eprintln!("the other device took voice: {:?}", other.view.voice);
+        return Err(Error::Invalid);
+    }
+    a.until("still in voice", 5, together(second)).await?;
+    println!("Elsewhere");
+    for peer in [a, b, other] {
         peer.feed.disconnect().await?;
     }
     Ok(())

@@ -236,8 +236,9 @@ struct Rejoin {
 #[derive(Debug, PartialEq, Eq)]
 enum Back {
     Join,
-    /// This person is listed in voice, which may still be this device's
-    /// own connection that the server is replacing: wait for the next list.
+    /// The member list hasn't come since this connection opened (the
+    /// server sends it just after), or lists this person in voice as this
+    /// device's own old connection, which the server is replacing: wait.
     Wait,
     /// Quietly stay out: voice is offline, the channel is gone, or another
     /// of this person's devices has voice (joining would take it).
@@ -245,8 +246,8 @@ enum Back {
 }
 
 /// 1.0.0's rules for going back to voice (`connectOnStartup` and
-/// `reconnect`). `settled` says the member list has been updated since
-/// this connection opened, or waiting for that is over.
+/// `reconnect`). `settled` says the member list has come since this
+/// connection opened, or waiting for it is over.
 fn back(view: &View, me: u64, channel: &str, settled: bool) -> Back {
     let exists =
         (view.channels.iter()).any(|row| matches!(row, Row::Voice { id, .. } if id == channel));
@@ -258,8 +259,8 @@ fn back(view: &View, me: u64, channel: &str, settled: bool) -> Back {
         .iter()
         .any(|m| m.id == me && m.channel_id.is_some());
     match (listed, settled) {
-        (false, _) => Back::Join,
-        (true, false) => Back::Wait,
+        (_, false) => Back::Wait,
+        (false, true) => Back::Join,
         (true, true) => Back::Skip,
     }
 }
@@ -1971,10 +1972,11 @@ mod tests {
     #[test]
     fn going_back_to_voice_never_takes_it_from_another_device() {
         use crate::community::Service::{Running, Stopped};
-        // Out of voice everywhere: back in.
-        assert_eq!(back(&view(Running, None), 7, "lobby", false), Back::Join);
-        // Listed in voice: maybe this device's old connection, which the
-        // server is replacing; once the list is settled, another device.
+        // Out of voice everywhere, by the list sent after connecting: back in.
+        assert_eq!(back(&view(Running, None), 7, "lobby", false), Back::Wait);
+        assert_eq!(back(&view(Running, None), 7, "lobby", true), Back::Join);
+        // Listed in voice by that list: another device. (An old connection
+        // of this one is replaced before the list is sent.)
         let elsewhere = view(Running, Some("lobby"));
         assert_eq!(back(&elsewhere, 7, "lobby", false), Back::Wait);
         assert_eq!(back(&elsewhere, 7, "lobby", true), Back::Skip);
