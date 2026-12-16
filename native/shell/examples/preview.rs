@@ -172,7 +172,15 @@ const STATES: &[(&str, &str, Build)] = &[
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let name = args.next().unwrap_or_default();
+    let mut name = args.next().unwrap_or_default();
+    // `preview --pointer <state>`: where the capture leaves the pointer.
+    if name == "--pointer" {
+        name = args.next().unwrap_or_default();
+        if let Some((x, y)) = invid_shell::screens::voice::fixtures::pointer(&name) {
+            println!("{x} {y}");
+        }
+        return;
+    }
     let voice_state = invid_shell::screens::voice::fixtures::states().contains(&name.as_str());
     let found = STATES.iter().find(|(n, ..)| *n == name).map(|s| s.2);
     let Some(build) = found.or(voice_state.then_some(voice_frame as Build)) else {

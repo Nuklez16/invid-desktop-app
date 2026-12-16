@@ -443,6 +443,15 @@ fn outage_view() -> View {
 }
 
 /// Every voice state the preview can show.
+/// Where a capture leaves the pointer, for the states whose reference was
+/// taken with it over something (the row a menu was opened from).
+pub fn pointer(state: &str) -> Option<(u32, u32)> {
+    match state {
+        "voice-member-menu" => Some((100, 323)),
+        _ => None,
+    }
+}
+
 pub fn states() -> Vec<&'static str> {
     STATES
         .iter()

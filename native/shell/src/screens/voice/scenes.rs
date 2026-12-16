@@ -837,7 +837,7 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         });
     }
     screen.update(cx, |s, cx| match state {
-        "voice-member-menu" => s.member_menu(BEN, false, point(px(161.), px(325.)), window, cx),
+        "voice-member-menu" => s.member_menu(BEN, false, point(px(160.), px(324.)), window, cx),
         "voice-kicked" => toast::show(Toast::info("You were moved", "ana moved you to Lobby."), cx),
         "voice-files" => {
             s.open_ask(Ask::Files("lobby".into()), window, cx);
