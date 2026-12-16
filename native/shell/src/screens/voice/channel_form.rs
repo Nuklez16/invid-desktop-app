@@ -378,7 +378,7 @@ fn labelled(label: impl Into<SharedString>, body: impl IntoElement) -> gpui::Div
 }
 
 /// The radio mark of a `.vmode`.
-fn radio(on: bool) -> impl IntoElement {
+pub(super) fn radio(on: bool) -> impl IntoElement {
     div()
         .flex_none()
         .size(theme::sp(14.))

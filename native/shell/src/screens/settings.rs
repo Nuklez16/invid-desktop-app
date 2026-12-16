@@ -79,6 +79,8 @@ pub fn group(legend: &'static str, rows: impl IntoIterator<Item = AnyElement>) -
 
 pub struct Settings {
     tab: &'static str,
+    /// The open tab's scrolling, with the gutter 1.0.0 kept for its bar.
+    scroll: gpui::ScrollHandle,
     tabs: Vec<FocusHandle>,
     on_close: crate::ui::Handler,
 }
@@ -98,6 +100,7 @@ impl Settings {
         };
         Self {
             tab,
+            scroll: gpui::ScrollHandle::new(),
             tabs: Vec::new(),
             on_close: Rc::new(on_close),
         }
@@ -105,6 +108,11 @@ impl Settings {
 
     pub fn tab(&self) -> &'static str {
         self.tab
+    }
+
+    /// The open tab's scrolling (previews start part way down).
+    pub fn scroll(&self) -> &gpui::ScrollHandle {
+        &self.scroll
     }
 }
 
@@ -192,29 +200,52 @@ impl Render for Settings {
                         cx.notify();
                     }))
             }));
+        // `.vsettings__panel`: 20px 14px 24px 24px inside a stable
+        // scrollbar gutter (15px as Chromium kept it, the bar 10px of it);
+        // its blocks keep their height and scroll.
         let panel = div()
-            .id("settings-panel")
-            .role(gpui::Role::TabPanel)
-            .aria_label(label)
+            .relative()
             .flex()
-            .flex_col()
             .flex_1()
-            .gap(sp(24.))
             .min_w_0()
             .min_h_0()
-            .pt(sp(20.))
-            .pr(sp(14.))
-            .pb(sp(24.))
-            .pl(sp(24.))
-            .overflow_y_scroll()
-            .line_height(relative(theme::LINE_HEIGHT))
             .child(
                 div()
-                    .text_size(sp(16.))
-                    .font_weight(FontWeight::BOLD)
-                    .child(label),
+                    .id("settings-panel")
+                    .role(gpui::Role::TabPanel)
+                    .aria_label(label)
+                    .track_scroll(&self.scroll)
+                    .size_full()
+                    .pt(sp(20.))
+                    .pr(sp(29.))
+                    .pb(sp(24.))
+                    .pl(sp(24.))
+                    .overflow_y_scroll()
+                    .line_height(relative(theme::LINE_HEIGHT))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .gap(sp(24.))
+                            .child(
+                                div()
+                                    .text_size(sp(16.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(label),
+                            )
+                            .children(body),
+                    ),
             )
-            .children(body);
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right(sp(3.))
+                    .w(sp(10.))
+                    .child(crate::ui::Scrollbar::new("settings-panel-bar", &self.scroll).wide()),
+            );
         let close = self.on_close.clone();
         let done = self.on_close.clone();
         let autofocus = self.tabs.get(at).cloned();

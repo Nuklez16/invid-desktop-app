@@ -63,6 +63,8 @@ pub const SCENES: &[&str] = &[
     "voice-custom-emoji",
     "voice-stress",
     "voice-stress-scroll",
+    "voice-settings-capture",
+    "voice-settings-hotkeys",
 ];
 
 fn text_row(id: &str, category: Option<&str>) -> Row {
@@ -357,12 +359,20 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
     let outage = || vec![saved("Outage Server", "127.0.0.1:37589")];
     let lobby = Some("lobby");
     let (saved, live_now, ended) = match state {
-        "voice-member-menu" | "voice-client-info" | "voice-files" | "voice-holding-member" => {
+        "voice-member-menu"
+        | "voice-client-info"
+        | "voice-files"
+        | "voice-holding-member"
+        | "voice-settings-capture"
+        | "voice-settings-hotkeys" => {
             let mut view = server_view();
             make_admin(&mut view, ANA);
             as_me(&mut view, ANA);
             match state {
-                "voice-member-menu" | "voice-holding-member" => {
+                "voice-member-menu"
+                | "voice-holding-member"
+                | "voice-settings-capture"
+                | "voice-settings-hotkeys" => {
                     // Ana had server-muted ben and asked where he went.
                     let mut members = (*view.members).clone();
                     for m in members.iter_mut().filter(|m| m.id == BEN) {
@@ -382,6 +392,16 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                     if state == "voice-member-menu" {
                         view.voice.speaking = vec![ANA];
                         log_badge(&mut view, 11);
+                    } else if state.starts_with("voice-settings") {
+                        // 28 and 29: both talking, the filters off and a
+                        // 300 ms release.
+                        view.voice.speaking = vec![ANA, BEN];
+                        log_badge(&mut view, 10);
+                        let audio = &mut view.voice.audio;
+                        audio.sensitivity = -45;
+                        audio.voice_release_ms = 300;
+                        audio.noise_suppression = false;
+                        audio.echo_cancellation = false;
                     } else {
                         view.voice.speaking = vec![BEN];
                         log_badge(&mut view, 10);

@@ -194,6 +194,56 @@ fn settings_voice(
     Built::view(view(&screen))
 }
 
+/// Settings over voice mode (28 and 29): the messages screen holds them.
+fn settings_over_voice(
+    name: &str,
+    tab: &'static str,
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    use invid_shell::screens::voice::settings as voice_settings;
+    let (screen, _) = messages::screen(state, None, window, cx);
+    let session = invid_shell::screens::voice::fixtures::session(name, cx);
+    let prefs = cx.new(|cx| voice_settings::VoicePrefs::new(session, cx));
+    if tab == "audio" {
+        // 28: the test running, and transmitting.
+        prefs.update(cx, |p, _| p.show_test(-70., true));
+    }
+    for t in voice_settings::tabs_of(prefs) {
+        settings::register(t.id, t.panel, cx);
+    }
+    screen.update(cx, |s, cx| s.open_settings(tab, window, cx));
+    let mut built = Built::view(view(&screen));
+    if tab == "audio" {
+        // 28 had scrolled to the test.
+        built.after = Some(Box::new(move |window: &mut Window, cx: &mut App| {
+            if let Some(settings) = screen.read(cx).settings_dialog() {
+                let scroll = settings.read(cx).scroll().clone();
+                scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(-308.)));
+            }
+            window.refresh();
+        }));
+    }
+    built
+}
+
+pub fn voice_settings_capture(
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    settings_over_voice("voice-settings-capture", "audio", state, window, cx)
+}
+
+pub fn voice_settings_hotkeys(
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    settings_over_voice("voice-settings-hotkeys", "hotkeys", state, window, cx)
+}
+
 pub fn settings_audio(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
     settings_voice("audio", state, window, cx)
 }

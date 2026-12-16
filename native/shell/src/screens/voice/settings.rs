@@ -42,7 +42,11 @@ pub const TABS: [(&str, &str, &str); 6] = [
 
 /// The voice tabs for the Settings dialog, drawn by one view.
 pub fn tabs(session: Entity<VoiceSession>, cx: &mut App) -> Vec<Tab> {
-    let view = cx.new(|cx| VoicePrefs::new(session, cx));
+    tabs_of(cx.new(|cx| VoicePrefs::new(session, cx)))
+}
+
+/// The tabs drawn by `view` (previews keep the view to arrange it).
+pub fn tabs_of(view: Entity<VoicePrefs>) -> Vec<Tab> {
     TABS.iter()
         .map(|&(id, label, icon)| {
             let view = view.clone();
@@ -101,9 +105,62 @@ fn hint(text: impl Into<SharedString>) -> AnyElement {
         .into_any_element()
 }
 
+/// The quietest and loudest levels the meter and the activation slider
+/// span, in dBFS.
+const METER_MIN: f32 = -70.;
+const METER_MAX: f32 = 0.;
+const MIC_FAILED: &str = "The microphone could not be opened.";
+
+/// How far along the meter `db` sits, 0 to 1.
+fn meter_share(db: f32) -> f32 {
+    ((db - METER_MIN) / (METER_MAX - METER_MIN)).clamp(0., 1.)
+}
+
+/// The microphone test while it runs.
+struct MicTest {
+    meter: invid_core::audio_profile::Meter,
+    run: Option<invid_core::audio_profile::MicTest>,
+    /// dBFS, for the meter.
+    level: f32,
+    /// Over the activation level, so transmitting.
+    open: bool,
+    _tick: Option<gpui::Task<()>>,
+}
+
+/// `.field`: a 13px label 6px above its control.
+fn field(label: impl Into<SharedString>, control: impl IntoElement) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(theme::sp(6.))
+        .child(super::screen::field_label(label))
+        .child(control)
+        .into_any_element()
+}
+
+/// `.voice-form__hint` and `.vmode small`: 12px, quiet.
+fn small(text: impl Into<SharedString>) -> AnyElement {
+    div()
+        .text_size(theme::sp(12.))
+        .line_height(theme::sp(18.))
+        .text_color(theme::TEXT_3)
+        .child(text.into())
+        .into_any_element()
+}
+
+/// `.vsettings__row > span`: 13px, the row's free width.
+fn row_text(text: gpui::Div) -> gpui::Div {
+    text.flex_1()
+        .min_w_0()
+        .text_size(theme::TEXT_CONTROL)
+        .text_color(theme::TEXT_2)
+}
+
 pub struct VoicePrefs {
     session: Entity<VoiceSession>,
     pub tab: &'static str,
+    test: Option<MicTest>,
+    test_error: Option<String>,
     /// The action whose keys are being recorded.
     recording: Option<HotkeyAction>,
     focus: gpui::FocusHandle,
@@ -116,6 +173,8 @@ impl VoicePrefs {
         Self {
             session,
             tab: "audio",
+            test: None,
+            test_error: None,
             recording: None,
             focus: cx.focus_handle(),
             _observe: observe,
@@ -142,14 +201,91 @@ impl VoicePrefs {
         cx.notify();
     }
 
-    fn audio_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// Begins or stops the microphone test: the microphone played back
+    /// through the speakers, its level on the meter.
+    fn toggle_test(&mut self, cx: &mut Context<Self>) {
+        if self.test.take().is_some() {
+            cx.notify();
+            return;
+        }
+        self.test_error = None;
         let audio = self.audio(cx);
-        let devices = self
-            .session
+        let devices = self.devices(cx);
+        let meter = invid_core::audio_profile::Meter::default();
+        match meter.test(&audio, &devices) {
+            Ok(run) => {
+                let tick = cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(60))
+                            .await;
+                        let Ok(going) = this.update(cx, |this, cx| this.read_meter(cx)) else {
+                            break;
+                        };
+                        if !going {
+                            break;
+                        }
+                    }
+                });
+                self.test = Some(MicTest {
+                    meter,
+                    run: Some(run),
+                    level: METER_MIN,
+                    open: false,
+                    _tick: Some(tick),
+                });
+            }
+            Err(_) => self.test_error = Some(MIC_FAILED.into()),
+        }
+        cx.notify();
+    }
+
+    /// The test's level now; false once it has ended.
+    fn read_meter(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(test) = self.test.as_mut() else {
+            return false;
+        };
+        if test.run.as_ref().is_some_and(|r| r.ended()) {
+            self.test = None;
+            self.test_error = Some(MIC_FAILED.into());
+            cx.notify();
+            return false;
+        }
+        // The meter's 0 to 100 spans -70 to 0 dBFS, as the slider does.
+        test.level = METER_MIN + f32::from(test.meter.percent()) / 100. * (METER_MAX - METER_MIN);
+        let audio = self.audio(cx);
+        if let Some(test) = self.test.as_mut() {
+            test.open =
+                audio.activation != Activation::Voice || test.level >= f32::from(audio.sensitivity);
+        }
+        cx.notify();
+        true
+    }
+
+    /// Previews: the test as if running, at `level` dB, transmitting or not.
+    pub fn show_test(&mut self, level: f32, open: bool) {
+        self.test = Some(MicTest {
+            meter: Default::default(),
+            run: None,
+            level,
+            open,
+            _tick: None,
+        });
+    }
+
+    fn devices(&self, cx: &App) -> Vec<invid_core::audio_profile::AudioDevice> {
+        self.session
             .read(cx)
             .connected_view()
             .and_then(|v| v.voice.devices.clone())
-            .unwrap_or_else(invid_core::audio_profile::list_devices);
+            .unwrap_or_else(invid_core::audio_profile::list_devices)
+    }
+
+    /// `VoiceAudio`: the microphone, when it transmits, a test, processing,
+    /// the speakers and troubleshooting.
+    fn audio_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let audio = self.audio(cx);
+        let devices = self.devices(cx);
         let pick = |capture: bool, current: &str| {
             let list: Vec<_> = devices.iter().filter(|d| d.capture == capture).collect();
             let mut names = vec!["System default".to_string()];
@@ -160,159 +296,397 @@ impl VoicePrefs {
         };
         let (in_names, in_ids, in_at) = pick(true, &audio.input_id);
         let (out_names, out_ids, out_at) = pick(false, &audio.output_id);
-        let a1 = audio.clone();
-        let a2 = audio.clone();
-        let a3 = audio.clone();
-        let a4 = audio.clone();
-        let a5 = audio.clone();
-        let a6 = audio.clone();
-        let a7 = audio.clone();
-        let a8 = audio.clone();
-        let activation = match audio.activation {
-            Activation::Voice => 0,
-            Activation::Ptt => 1,
-            Activation::Continuous => 2,
+        // Each control changes one field of the current choices.
+        let change = |f: fn(&mut AudioPrefs, f32)| {
+            let audio = audio.clone();
+            style::owned(cx.listener(move |this: &mut Self, v: &f32, _, cx| {
+                let mut a = audio.clone();
+                f(&mut a, *v);
+                this.set_audio(a, cx);
+            }))
         };
+        let toggle = |f: fn(&mut AudioPrefs, bool)| {
+            let audio = audio.clone();
+            style::owned(cx.listener(move |this: &mut Self, on: &bool, _, cx| {
+                let mut a = audio.clone();
+                f(&mut a, *on);
+                this.set_audio(a, cx);
+            }))
+        };
+
+        let a = audio.clone();
+        let microphone = group(
+            "Microphone",
+            [field(
+                "Microphone",
+                Select::new("vs-input", in_names, in_at)
+                    .large()
+                    .label("Microphone")
+                    .on_change(style::owned(cx.listener(move |this, i: &usize, _, cx| {
+                        let mut a = a.clone();
+                        a.input_id = i
+                            .checked_sub(1)
+                            .and_then(|i| in_ids.get(i).cloned())
+                            .unwrap_or_default();
+                        this.set_audio(a, cx);
+                    }))),
+            )],
+        );
+
+        let modes = [
+            (
+                Activation::Voice,
+                "Voice activation",
+                "Transmits when you speak above the level below.",
+            ),
+            (
+                Activation::Ptt,
+                "Push to talk",
+                "Transmits only while you hold a key.",
+            ),
+            (
+                Activation::Continuous,
+                "Continuous",
+                "Always transmits while you are unmuted.",
+            ),
+        ];
+        let mut cards = div()
+            .id("vs-modes")
+            .role(gpui::Role::RadioGroup)
+            .aria_label("When the microphone transmits")
+            .flex()
+            .flex_col()
+            .gap(theme::sp(6.));
+        for (i, (mode, label, about)) in modes.into_iter().enumerate() {
+            let on = audio.activation == mode;
+            let a = audio.clone();
+            cards = cards.child(
+                div()
+                    .id(("vs-mode", i))
+                    .role(gpui::Role::RadioButton)
+                    .aria_toggled(gpui::Toggled::from(on))
+                    .aria_label(label)
+                    .flex()
+                    .items_start()
+                    .gap(theme::sp(10.))
+                    .py(theme::sp(10.))
+                    .px(theme::sp(12.))
+                    .rounded(theme::RADIUS_CONTROL)
+                    .border_1()
+                    .border_color(if on {
+                        theme::ACCENT_LINE
+                    } else {
+                        theme::BORDER
+                    })
+                    .when(on, |d| d.bg(theme::ACCENT_TINT))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let mut a = a.clone();
+                        a.activation = mode;
+                        this.set_audio(a, cx);
+                    }))
+                    .child(
+                        div()
+                            .mt(theme::sp(3.5))
+                            .child(super::channel_form::radio(on)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(theme::TEXT_BODY)
+                                    .line_height(theme::sp(21.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::TEXT)
+                                    .child(label),
+                            )
+                            .child(small(about)),
+                    ),
+            );
+        }
+        let mut transmit = vec![cards.into_any_element()];
+        let level = self.test.as_ref().map_or(METER_MIN, |t| t.level);
+        let open = self.test.as_ref().is_some_and(|t| t.open);
+        match audio.activation {
+            Activation::Voice => {
+                let mark = meter_share(f32::from(audio.sensitivity));
+                transmit.push(field(
+                    format!("Voice activation level: {} dB", audio.sensitivity),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(theme::sp(6.))
+                        .child(
+                            // `.vmeter__bar`: the level behind the marker.
+                            div()
+                                .id("vs-meter")
+                                .role(gpui::Role::Meter)
+                                .aria_label("Microphone level")
+                                .relative()
+                                .h(theme::sp(10.))
+                                .rounded(theme::sp(5.))
+                                .overflow_hidden()
+                                .bg(theme::RAISED)
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .left_0()
+                                        .w(gpui::relative(meter_share(level)))
+                                        .bg(if open { theme::ONLINE } else { theme::TEXT_3 }),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .left(gpui::relative(mark))
+                                        .w(theme::sp(2.))
+                                        .bg(theme::TEXT),
+                                ),
+                        )
+                        .child(
+                            Slider::new(
+                                "vs-sensitivity",
+                                f32::from(audio.sensitivity),
+                                METER_MIN,
+                                METER_MAX,
+                            )
+                            .step(1.)
+                            .label("Voice activation level")
+                            .on_change(change(|a, v| a.sensitivity = v.round() as i16)),
+                        )
+                        // The hint is the field's own, 6px below.
+                        .child(small(
+                            "Speech should pass the marker and background noise should stay below it. Begin the test to see your level.",
+                        )),
+                ));
+                transmit.push(field(
+                    format!(
+                        "Voice activation release delay: {} ms",
+                        audio.voice_release_ms
+                    ),
+                    Slider::new(
+                        "vs-voice-release",
+                        f32::from(audio.voice_release_ms),
+                        50.,
+                        1500.,
+                    )
+                    .step(10.)
+                    .label("Voice activation release delay")
+                    .on_change(change(|a, v| a.voice_release_ms = v.round() as u16)),
+                ));
+            }
+            Activation::Ptt => {
+                let key = (!audio.ptt_key.is_empty()).then(|| model::hotkey_label(&audio.ptt_key));
+                transmit.push(
+                    row_text(
+                        div()
+                            .child("Push-to-talk key: ")
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(key.clone().unwrap_or_else(|| "not set".into())),
+                            )
+                            .flex(),
+                    )
+                    .into_any_element(),
+                );
+                if key.is_none() {
+                    transmit.push(
+                        crate::ui::Alert::new(
+                            "info",
+                            "Nobody will hear you until a push-to-talk key is set.",
+                        )
+                        .kind(crate::ui::alert::AlertKind::Info)
+                        .into_any_element(),
+                    );
+                }
+                transmit.push(field(
+                    format!(
+                        "Keep transmitting after release: {} ms",
+                        audio.ptt_release_ms
+                    ),
+                    Slider::new("vs-ptt-release", f32::from(audio.ptt_release_ms), 0., 1000.)
+                        .step(50.)
+                        .label("Keep transmitting after release")
+                        .on_change(change(|a, v| a.ptt_release_ms = v.round() as u16)),
+                ));
+            }
+            Activation::Continuous => {}
+        }
+        let transmit = group("Transmit", transmit);
+
+        let testing = self.test.is_some();
+        let lamp = if testing {
+            if open {
+                "Transmitting: you should hear yourself"
+            } else {
+                "Not transmitting"
+            }
+        } else {
+            "The test plays your microphone back to you. Use headphones to avoid echo."
+        };
+        let lit = open;
+        let mut test_rows = vec![
+            div()
+                .flex()
+                .items_center()
+                .gap(theme::sp(10.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(theme::sp(8.))
+                        .text_size(theme::TEXT_CONTROL)
+                        .text_color(theme::TEXT_2)
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(theme::sp(8.))
+                                .rounded_full()
+                                .bg(if lit { theme::ONLINE } else { theme::TEXT_3 }),
+                        )
+                        .child(lamp),
+                )
+                .child({
+                    let b =
+                        Button::new("vs-test", if testing { "Stop test" } else { "Begin test" })
+                            .small()
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_test(cx)));
+                    if testing { b } else { b.primary() }
+                })
+                .into_any_element(),
+        ];
+        if let Some(error) = &self.test_error {
+            test_rows.push(
+                crate::ui::Alert::new("error", error.clone())
+                    .kind(crate::ui::alert::AlertKind::Danger)
+                    .into_any_element(),
+            );
+        }
+
+        let mut processing = vec![
+            Switch::new(
+                "vs-noise",
+                audio.noise_suppression,
+                "Remove background noise",
+            )
+            .hint("Uses RNNoise to filter out keyboards, fans and other background noise.")
+            .on_change(toggle(|a, on| a.noise_suppression = on))
+            .into_any_element(),
+            Switch::new("vs-echo", audio.echo_cancellation, "Echo cancellation")
+                .hint("Stops your speakers feeding back into your microphone.")
+                .on_change(toggle(|a, on| a.echo_cancellation = on))
+                .into_any_element(),
+        ];
+        if audio.activation == Activation::Voice {
+            processing.push(
+                Switch::new("vs-auto", audio.auto_sensitivity, "Automatic sensitivity")
+                    .hint("Raise the activation level above steady background noise. The slider sets the lowest level.")
+                    .on_change(toggle(|a, on| a.auto_sensitivity = on))
+                    .into_any_element(),
+            );
+        }
+        processing.push(
+            Switch::new("vs-gain", audio.auto_gain_control, "Automatic gain")
+                .hint("Evens out your volume as you move closer to or further from the microphone.")
+                .on_change(toggle(|a, on| a.auto_gain_control = on))
+                .into_any_element(),
+        );
+
+        let a = audio.clone();
+        let mut playback = vec![
+            field(
+                "Speakers",
+                Select::new("vs-output", out_names, out_at)
+                    .large()
+                    .label("Speakers")
+                    .on_change(style::owned(cx.listener(move |this, i: &usize, _, cx| {
+                        let mut a = a.clone();
+                        a.output_id = i
+                            .checked_sub(1)
+                            .and_then(|i| out_ids.get(i).cloned())
+                            .unwrap_or_default();
+                        this.set_audio(a, cx);
+                    }))),
+            ),
+            field(
+                format!("Voice volume: {}%", (audio.output_volume * 100.).round()),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(theme::sp(6.))
+                    .child(
+                        Slider::new("vs-volume", audio.output_volume, 0., 1.)
+                            .step(0.05)
+                            .label("Voice volume")
+                            .on_change(change(|a, v| a.output_volume = v)),
+                    )
+                    .child(small(
+                        "Everyone in the channel and their screen shares. Right-click a person to turn only them down.",
+                    )),
+            ),
+        ];
+        let session = self.session.read(cx);
+        if let Some(profile) = session.profile().cloned() {
+            let prefs = profile.sounds();
+            let volume = prefs.sound_volume;
+            playback.push(field(
+                format!("Sound pack volume: {}%", (volume * 100.).round()),
+                Slider::new("vs-sound-volume", volume, 0., 1.)
+                    .step(0.05)
+                    .label("Sound pack volume")
+                    .on_change(style::owned(cx.listener(move |this, v: &f32, _, cx| {
+                        let mut p = prefs.clone();
+                        p.sound_volume = *v;
+                        let _ = p.save(&profile);
+                        this.session.update(cx, |s, _| {
+                            if let Some(sounds) = s.sounds.as_mut() {
+                                sounds.prefs.sound_volume = *v;
+                            }
+                        });
+                        cx.notify();
+                    }))),
+            ));
+        }
+        if session.sounds.is_some() {
+            playback.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme::sp(10.))
+                    .child(row_text(
+                        div().child("Check that the speakers above are the ones you hear."),
+                    ))
+                    .child(
+                        Button::new("vs-test-sound", "Play test sound")
+                            .small()
+                            .icon("volume_up")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(s) = this.session.read(cx).sounds.as_ref() {
+                                    s.player.play(&s.prefs, "connected", true, &s.output);
+                                }
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+
         div()
             .flex()
             .flex_col()
             .gap(theme::sp(24.))
-            .child(group(
-                "Devices",
-                [
-                    Select::new("vs-input", in_names, in_at)
-                        .large()
-                        .label("Microphone")
-                        .on_change(style::owned(cx.listener(move |this, i: &usize, _, cx| {
-                            let mut a = a1.clone();
-                            a.input_id = i
-                                .checked_sub(1)
-                                .and_then(|i| in_ids.get(i).cloned())
-                                .unwrap_or_default();
-                            this.set_audio(a, cx);
-                        })))
-                        .into_any_element(),
-                    Select::new("vs-output", out_names, out_at)
-                        .large()
-                        .label("Speakers")
-                        .on_change(style::owned(cx.listener(move |this, i: &usize, _, cx| {
-                            let mut a = a2.clone();
-                            a.output_id = i
-                                .checked_sub(1)
-                                .and_then(|i| out_ids.get(i).cloned())
-                                .unwrap_or_default();
-                            this.set_audio(a, cx);
-                        })))
-                        .into_any_element(),
-                    Slider::new("vs-volume", audio.output_volume * 100., 0., 100.)
-                        .step(1.)
-                        .label("Output volume")
-                        .on_change(style::owned(cx.listener(move |this, v: &f32, _, cx| {
-                            let mut a = a3.clone();
-                            a.output_volume = v / 100.;
-                            this.set_audio(a, cx);
-                        })))
-                        .into_any_element(),
-                ],
-            ))
-            .child(group(
-                "Input mode",
-                [
-                    Segmented::new(
-                        "vs-activation",
-                        ["Voice activity", "Push to talk", "Always on"],
-                        activation,
-                    )
-                    .on_change(style::owned(cx.listener(move |this, i: &usize, _, cx| {
-                        let mut a = a4.clone();
-                        a.activation = match i {
-                            1 => Activation::Ptt,
-                            2 => Activation::Continuous,
-                            _ => Activation::Voice,
-                        };
-                        this.set_audio(a, cx);
-                    })))
-                    .into_any_element(),
-                    if audio.activation == Activation::Voice {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(theme::sp(8.))
-                            .child(
-                                Switch::new(
-                                    "vs-auto",
-                                    audio.auto_sensitivity,
-                                    "Set sensitivity automatically",
-                                )
-                                .on_change(style::owned(
-                                    cx.listener(move |this, on: &bool, _, cx| {
-                                        let mut a = a5.clone();
-                                        a.auto_sensitivity = *on;
-                                        this.set_audio(a, cx);
-                                    }),
-                                )),
-                            )
-                            .when(!audio.auto_sensitivity, |d| {
-                                d.child(
-                                    Slider::new(
-                                        "vs-sensitivity",
-                                        f32::from(audio.sensitivity),
-                                        -100.,
-                                        0.,
-                                    )
-                                    .step(1.)
-                                    .label("Sensitivity (dB)")
-                                    .on_change(style::owned(cx.listener(
-                                        move |this, v: &f32, _, cx| {
-                                            let mut a = a6.clone();
-                                            a.sensitivity = *v as i16;
-                                            this.set_audio(a, cx);
-                                        },
-                                    ))),
-                                )
-                            })
-                            .into_any_element()
-                    } else if audio.activation == Activation::Ptt {
-                        let keys = if audio.ptt_key.is_empty() {
-                            "Not set".to_string()
-                        } else {
-                            model::hotkey_label(&audio.ptt_key)
-                        };
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(theme::sp(8.))
-                            .child(
-                                div()
-                                    .text_size(theme::TEXT_CONTROL)
-                                    .child(format!("Push to talk: {keys}")),
-                            )
-                            .child(hint("Change it under Hotkeys."))
-                            .into_any_element()
-                    } else {
-                        hint("Your microphone is always sending while you aren't muted.")
-                    },
-                ],
-            ))
-            .child(group(
-                "Processing",
-                [
-                    Switch::new("vs-noise", audio.noise_suppression, "Noise suppression")
-                        .on_change(style::owned(cx.listener(move |this, on: &bool, _, cx| {
-                            let mut a = a7.clone();
-                            a.noise_suppression = *on;
-                            this.set_audio(a, cx);
-                        })))
-                        .into_any_element(),
-                    Switch::new("vs-echo", audio.echo_cancellation, "Echo cancellation")
-                        .on_change(style::owned(cx.listener(move |this, on: &bool, _, cx| {
-                            let mut a = a8.clone();
-                            a.echo_cancellation = *on;
-                            this.set_audio(a, cx);
-                        })))
-                        .into_any_element(),
-                ],
-            ))
+            .child(microphone)
+            .child(transmit)
+            .child(group("Test", test_rows))
+            .child(group("Processing", processing))
+            .child(group("Playback", playback))
             .into_any_element()
     }
 
@@ -802,5 +1176,19 @@ impl Render for VoicePrefs {
             .on_key_down(cx.listener(Self::record))
             .w_full()
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod meter_tests {
+    use super::*;
+
+    #[test]
+    fn the_meter_and_the_activation_slider_share_one_scale() {
+        assert_eq!(meter_share(METER_MIN), 0.);
+        assert_eq!(meter_share(METER_MAX), 1.);
+        assert_eq!(meter_share(-35.), 0.5);
+        assert_eq!(meter_share(-100.), 0.);
+        assert_eq!(meter_share(6.), 1.);
     }
 }

@@ -110,6 +110,16 @@ const STATES: &[(&str, &str, Build)] = &[
         "extra-settings-security.png (at 1440x900)",
         screens::settings_security,
     ),
+    (
+        "voice-settings-capture",
+        "28-voice-settings-capture.png",
+        screens::voice_settings_capture,
+    ),
+    (
+        "voice-settings-hotkeys",
+        "29-voice-settings-hotkeys.png",
+        screens::voice_settings_hotkeys,
+    ),
     ("empty-inbox", "extra-empty-inbox.png", screens::empty_inbox),
     (
         "inbox",
