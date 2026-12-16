@@ -533,6 +533,10 @@ impl VoiceSession {
                         self.request(Request::RemoveDevice(old));
                     }
                     self.bind_hotkeys(cx);
+                    // A new connection's microphone starts open.
+                    if self.hotkeys.push_muted() {
+                        self.send(Command::PushMute(true));
+                    }
                 }
                 self.after_view(old.as_ref(), cx);
                 cx.notify();

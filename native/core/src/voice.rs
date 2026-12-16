@@ -49,6 +49,9 @@ pub enum Command {
         muted: bool,
         deafened: bool,
     },
+    /// The push-to-mute key is held: the microphone stays closed meanwhile,
+    /// without changing the mute others see (1.0.0's `setMuteKey`).
+    PushMute(bool),
     /// The voice profile, saved for later sessions and applied at once.
     Profile(Profile),
     /// The audio choices (devices, volumes, filters, activation), saved and
@@ -276,6 +279,8 @@ struct Session<'a> {
     change: Option<(u64, u64, &'static str, crate::sidebar::Change)>,
     away: &'a mut crate::away::Away,
     hold: Option<bool>,
+    /// The push-to-mute key is held.
+    push_mute: bool,
     hello: &'a mut Value,
     pins: Option<&'a mut crate::pins::Pins>,
     device: Option<&'a crate::device::Device>,
@@ -373,7 +378,7 @@ impl Session<'_> {
             && !voice.server_muted;
         let mut config = json!({"op":"local.config","channelId":channel,
             "muted":voice.muted,"deafened":voice.deafened,"mayTalk":may_talk,
-            "held":self.hold == Some(true),"pushMuted":voice.audio.activation == crate::audio_profile::Activation::Ptt && self.hold.is_none(),"profile":voice.profile,
+            "held":self.hold == Some(true),"pushMuted":self.push_mute || (voice.audio.activation == crate::audio_profile::Activation::Ptt && self.hold.is_none()),"profile":voice.profile,
             // The figures stay on this computer, for Copy diagnostics.
             "debug":true});
         if let (Some(base), Some(audio)) = (
@@ -701,6 +706,12 @@ impl Session<'_> {
                     profile.remember_mute(muted, deafened);
                 }
                 self.reconfigure()?;
+            }
+            Command::PushMute(held) => {
+                if self.push_mute != held {
+                    self.push_mute = held;
+                    self.reconfigure()?;
+                }
             }
             Command::Threads(channel, action) => {
                 if let Some(text) = self.text.as_mut() {
@@ -1775,6 +1786,7 @@ impl Connected {
             change: None,
             away,
             hold: None,
+            push_mute: false,
             hello: &mut self.hello,
             pins: self.pins.as_mut(),
             device: self.device.as_ref(),

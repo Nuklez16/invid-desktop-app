@@ -333,7 +333,14 @@ impl Render for Stage {
                                         format!("Mute {name}'s stream")
                                     },
                                 )
-                                .active(quiet)
+                                // 1.0.0 styled `.is-off` only in the voice
+                                // bar: here the icon alone says it.
+                                .pressed(quiet)
+                                .title(if quiet {
+                                    "Unmute this stream's sound"
+                                } else {
+                                    "Mute this stream's sound, for you only"
+                                })
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
                                         let session = this.session.read(cx);

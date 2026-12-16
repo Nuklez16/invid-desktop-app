@@ -13,6 +13,7 @@ pub mod lines;
 pub mod media;
 pub mod menus;
 pub mod model;
+pub mod mute;
 pub mod panels;
 pub mod pictures;
 #[cfg(target_os = "linux")]

@@ -1,11 +1,16 @@
 //! `IconButton` from ui.tsx (`.icon-button`, `--md`, `--outlined`,
 //! `.is-active`): a square button holding one icon, named for screen
-//! readers and its tooltip by `label`.
+//! readers and its tooltip by `label`. With `off` the icon is 1.0.0's
+//! `OffIcon` instead, crossed out, as the voice bar's mute and deafen are.
 use crate::theme;
-use crate::ui::{focus, icon::Icon, tooltip::tooltip};
+use crate::ui::{
+    focus,
+    icon::{self, Icon},
+    tooltip::tooltip,
+};
 use gpui::{
-    AnyElement, App, ClickEvent, ElementId, FocusHandle, Hsla, IntoElement, RenderOnce,
-    SharedString, Window, div, prelude::*,
+    AnyElement, App, ClickEvent, CursorStyle, ElementId, FocusHandle, Hsla, IntoElement,
+    RenderOnce, Rgba, SharedString, Window, div, prelude::*,
 };
 use std::rc::Rc;
 
@@ -32,7 +37,13 @@ pub struct IconButton {
     outlined: bool,
     expanded: Option<bool>,
     colour: Option<Hsla>,
+    hover_colour: Option<Hsla>,
     background: Option<Hsla>,
+    surface: Rgba,
+    off: bool,
+    disabled: bool,
+    pressed: Option<bool>,
+    title: Option<SharedString>,
     focus: Option<FocusHandle>,
     on_click: Option<Handler>,
     children: Vec<AnyElement>,
@@ -57,7 +68,13 @@ impl IconButton {
             outlined: false,
             expanded: None,
             colour: None,
+            hover_colour: None,
             background: None,
+            surface: theme::CANVAS,
+            off: false,
+            disabled: false,
+            pressed: None,
+            title: None,
             focus: None,
             on_click: None,
             children: Vec::new(),
@@ -105,6 +122,45 @@ impl IconButton {
     /// Overrides the resting icon colour (`--ui-text-2`).
     pub fn color(mut self, colour: impl Into<Hsla>) -> Self {
         self.colour = Some(colour.into());
+        self
+    }
+
+    /// Overrides the icon colour while hovered or active (`--ui-text`), as
+    /// `.voicebar .icon-button.is-off` keeps its red.
+    pub fn hover_color(mut self, colour: impl Into<Hsla>) -> Self {
+        self.hover_colour = Some(colour.into());
+        self
+    }
+
+    /// The icon crossed out (`OffIcon`) in place of the plain one.
+    pub fn off(mut self, off: bool) -> Self {
+        self.off = off;
+        self
+    }
+
+    /// The colour the button sits on (`--surface`, else the canvas), which
+    /// parts an `off` icon's slash from the icon while nothing is behind it.
+    pub fn surface(mut self, colour: Rgba) -> Self {
+        self.surface = colour;
+        self
+    }
+
+    /// A `disabled` button: `--ui-disabled`, not clickable, and the
+    /// not-allowed pointer (`.voicebar .icon-button:disabled`).
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// `aria-pressed`, for a button that turns something on and off.
+    pub fn pressed(mut self, pressed: bool) -> Self {
+        self.pressed = Some(pressed);
+        self
+    }
+
+    /// A tooltip (`title`) that says more than the button's name.
+    pub fn title(mut self, title: impl Into<SharedString>) -> Self {
+        self.title = Some(title.into());
         self
     }
 
@@ -162,10 +218,36 @@ impl RenderOnce for IconButton {
             IconButtonSize::Medium => theme::CONTROL,
         };
         let group = SharedString::from(format!("icon-button-{:?}", self.id));
-        let rest = self.colour.unwrap_or(theme::colour(theme::TEXT_2));
-        let lit = theme::colour(theme::TEXT);
-        let on_click = self.on_click.clone();
+        let disabled = self.disabled;
+        let (rest, lit) = if disabled {
+            let grey = theme::colour(theme::DISABLED);
+            (grey, grey)
+        } else {
+            (
+                self.colour.unwrap_or(theme::colour(theme::TEXT_2)),
+                self.hover_colour.unwrap_or(theme::colour(theme::TEXT)),
+            )
+        };
+        let on_click = self.on_click.clone().filter(|_| !disabled);
         let label = self.label.clone();
+        let tip = self.title.clone().unwrap_or_else(|| label.clone());
+        // What shows behind the icon: the button's own background, else
+        // what it sits on; hovered or active, `--ui-raised`.
+        let raised = theme::colour(theme::RAISED);
+        let behind = self.background.unwrap_or(theme::colour(self.surface));
+        let icon = Icon::new(self.icon)
+            .fill(self.fill)
+            .size(self.icon_size.unwrap_or(theme::ICON.into()));
+        let icon = match (self.off, self.active) {
+            (true, true) => icon::off_in_button(icon, group.clone(), (lit, raised), (lit, raised)),
+            (true, false) => {
+                icon::off_in_button(icon, group.clone(), (rest, behind), (lit, raised))
+            }
+            (false, active) => icon
+                .color(if active { lit } else { rest })
+                .hover_color(group.clone(), lit)
+                .into_any_element(),
+        };
         let badge = self.badge;
         let button = div()
             .id(self.id)
@@ -174,6 +256,7 @@ impl RenderOnce for IconButton {
             .role(gpui::Role::Button)
             .aria_label(label.clone())
             .when_some(self.expanded, |d, e| d.aria_expanded(e))
+            .when_some(self.pressed, |d, p| d.aria_toggled(gpui::Toggled::from(p)))
             .relative()
             .flex()
             .flex_none()
@@ -181,7 +264,13 @@ impl RenderOnce for IconButton {
             .justify_center()
             .size(side)
             .rounded(theme::RADIUS_CONTROL)
-            .cursor_pointer()
+            .map(|d| {
+                if disabled {
+                    d.cursor(CursorStyle::OperationNotAllowed)
+                } else {
+                    d.cursor_pointer()
+                }
+            })
             .when_some(self.background, |d, bg| d.bg(bg))
             .when(self.outlined, |d| {
                 d.border_1().border_color(theme::CONTROL_BORDER)
@@ -198,18 +287,12 @@ impl RenderOnce for IconButton {
                     }
                 }
             })
-            .child(
-                Icon::new(self.icon)
-                    .fill(self.fill)
-                    .size(self.icon_size.unwrap_or(theme::ICON.into()))
-                    .color(if self.active { lit } else { rest })
-                    .hover_color(group, lit),
-            )
+            .child(icon)
             .children(self.children)
             // A browser hides a `title` once the button is pressed; at least
             // keep it off the menu or popover the button opened.
             .when(self.tooltip && self.expanded != Some(true), |d| {
-                d.tooltip(tooltip(label))
+                d.tooltip(tooltip(tip))
             })
             .when(ring, |d| d.child(focus::ring(theme::RADIUS_CONTROL)))
             .when_some(on_click, |d, handler| {

@@ -358,6 +358,11 @@ impl Hotkeys {
             .collect()
     }
 
+    /// The push-to-mute key is held (1.0.0's `pushMuted`).
+    pub fn push_muted(&self) -> bool {
+        self.down.contains(&HotkeyAction::PushToMute)
+    }
+
     pub fn mark(&mut self, action: HotkeyAction, pressed: bool) -> bool {
         let was = self.down.contains(&action);
         if pressed {
@@ -378,7 +383,7 @@ impl VoiceSession {
         if !self.hotkeys.mark(action, pressed) {
             return;
         }
-        let Some(view) = self.connected_view().cloned() else {
+        let Some(view) = super::mute::live_view(self).cloned() else {
             return;
         };
         let voice = &view.voice;
@@ -386,26 +391,24 @@ impl VoiceSession {
             HotkeyAction::PushToTalk => {
                 if voice.audio.activation == Activation::Ptt {
                     self.push_to_talk(Some(pressed));
+                    // No click while muted, as 1.0.0.
                     if let Some(s) = &self.sounds
                         && !self.quiet
+                        && !voice.muted
                     {
                         s.play(if pressed { "ptt_on" } else { "ptt_off" });
                     }
                 }
             }
-            HotkeyAction::PushToMute => self.send(Command::State {
-                muted: pressed,
-                deafened: voice.deafened,
-            }),
+            // Closes the microphone while held without changing the mute
+            // others see, and without a sound (1.0.0's `setMuteKey`).
+            HotkeyAction::PushToMute => {
+                self.send(Command::PushMute(pressed));
+                cx.notify();
+            }
             _ if !pressed => {}
-            HotkeyAction::ToggleMute => self.send(Command::State {
-                muted: !voice.muted,
-                deafened: voice.deafened,
-            }),
-            HotkeyAction::ToggleDeafen => self.send(Command::State {
-                muted: voice.muted,
-                deafened: !voice.deafened,
-            }),
+            HotkeyAction::ToggleMute => self.toggle(super::mute::Toggle::Mute),
+            HotkeyAction::ToggleDeafen => self.toggle(super::mute::Toggle::Deafen),
             HotkeyAction::NextInput | HotkeyAction::NextOutput => {
                 let capture = action == HotkeyAction::NextInput;
                 let devices: Vec<String> = voice
