@@ -50,6 +50,8 @@ pub const SCENES: &[&str] = &[
     "voice-member-roles",
     "polish-badge-1",
     "polish-badge-2-digits",
+    // No 1.0.0 picture: the "99+" pill, for checking its width.
+    "polish-badge-99",
     "polish-category-edit",
     "polish-channel-info",
     "polish-reply-file",
@@ -756,20 +758,21 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         }
         "polish-badge-1"
         | "polish-badge-2-digits"
+        | "polish-badge-99"
         | "polish-category-edit"
         | "polish-category-image"
         | "polish-channel-info"
         | "polish-voice-people" => {
             let mut view = polish_view(ANA);
             match state {
-                "polish-badge-1" | "polish-badge-2-digits" => {
+                "polish-badge-1" | "polish-badge-2-digits" | "polish-badge-99" => {
                     // Before ana was made an admin; only log-other then.
                     view.channels = Arc::new(vec![
                         text_row("log-other", None),
                         voice_row("lobby", "Lobby", true),
                         voice_row("gaming", "Gaming", false),
                     ]);
-                    let two = state == "polish-badge-2-digits";
+                    let two = state != "polish-badge-1";
                     people(
                         &mut view,
                         &[
@@ -787,7 +790,14 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                     as_me(&mut view, ANA);
                     view.text.channel = Some("log-other".into());
                     view.text.messages = Arc::new(Vec::new());
-                    log_badge(&mut view, if two { 10 } else { 1 });
+                    log_badge(
+                        &mut view,
+                        match state {
+                            "polish-badge-1" => 1,
+                            "polish-badge-2-digits" => 10,
+                            _ => 120,
+                        },
+                    );
                 }
                 "polish-voice-people" => {
                     log_badge(&mut view, 4);

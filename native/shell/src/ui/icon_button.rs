@@ -36,6 +36,7 @@ pub struct IconButton {
     focus: Option<FocusHandle>,
     on_click: Option<Handler>,
     children: Vec<AnyElement>,
+    badge: Option<AnyElement>,
     tooltip: bool,
 }
 
@@ -60,6 +61,7 @@ impl IconButton {
             focus: None,
             on_click: None,
             children: Vec::new(),
+            badge: None,
             tooltip: true,
         }
     }
@@ -129,6 +131,16 @@ impl IconButton {
         self
     }
 
+    /// A count that overhangs the button's corner (`.vbadge` in a
+    /// `.vbadged` wrapper). It is drawn after the button, in a relative
+    /// wrapper of the button's size, so an outlined button's border, which
+    /// GPUI paints after an element's children, cannot cross it. Position
+    /// it absolutely against that wrapper.
+    pub fn badge(mut self, badge: impl IntoElement) -> Self {
+        self.badge = Some(badge.into_any_element());
+        self
+    }
+
     pub fn on_click(
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -154,7 +166,8 @@ impl RenderOnce for IconButton {
         let lit = theme::colour(theme::TEXT);
         let on_click = self.on_click.clone();
         let label = self.label.clone();
-        div()
+        let badge = self.badge;
+        let button = div()
             .id(self.id)
             .group(group.clone())
             .track_focus(&handle)
@@ -201,6 +214,17 @@ impl RenderOnce for IconButton {
             .when(ring, |d| d.child(focus::ring(theme::RADIUS_CONTROL)))
             .when_some(on_click, |d, handler| {
                 d.on_click(move |event, window, cx| handler(event, window, cx))
-            })
+            });
+        match badge {
+            None => button.into_any_element(),
+            Some(badge) => div()
+                .relative()
+                .flex()
+                .flex_none()
+                .size(side)
+                .child(button)
+                .child(badge)
+                .into_any_element(),
+        }
     }
 }
