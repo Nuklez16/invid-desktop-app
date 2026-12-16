@@ -177,6 +177,51 @@ fn voice_tabs(cx: &mut App) {
     }
 }
 
+/// Settings on one of voice's own tabs, registered from a voice session
+/// that is not connected, as on a computer that has not joined a server.
+fn settings_voice(
+    tab: &'static str,
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    let (screen, _) = messages::screen(state, None, window, cx);
+    let session = invid_shell::screens::voice::fixtures::session("voice-empty", cx);
+    for t in invid_shell::screens::voice::settings::tabs(session, cx) {
+        settings::register(t.id, t.panel, cx);
+    }
+    screen.update(cx, |s, cx| s.open_settings(tab, window, cx));
+    Built::view(view(&screen))
+}
+
+pub fn settings_audio(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    settings_voice("audio", state, window, cx)
+}
+
+pub fn settings_sounds(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    settings_voice("sounds", state, window, cx)
+}
+
+pub fn settings_hotkeys(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    settings_voice("hotkeys", state, window, cx)
+}
+
+pub fn settings_away(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    settings_voice("away", state, window, cx)
+}
+
+pub fn settings_notifications(
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    settings_voice("notifications", state, window, cx)
+}
+
+pub fn settings_security(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    settings_voice("security", state, window, cx)
+}
+
 pub fn settings_messages(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
     let (screen, _) = messages::screen(state, None, window, cx);
     voice_tabs(cx);

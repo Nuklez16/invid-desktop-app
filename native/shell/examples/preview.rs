@@ -80,6 +80,36 @@ const STATES: &[(&str, &str, Build)] = &[
         "19-settings-messages.png",
         screens::settings_messages,
     ),
+    (
+        "settings-voice-audio",
+        "extra-settings-voice-audio.png (at 1440x900)",
+        screens::settings_audio,
+    ),
+    (
+        "settings-voice-sounds",
+        "extra-settings-voice-sounds.png (at 1440x900)",
+        screens::settings_sounds,
+    ),
+    (
+        "settings-hotkeys",
+        "extra-settings-hotkeys.png (at 1440x900)",
+        screens::settings_hotkeys,
+    ),
+    (
+        "settings-away",
+        "extra-settings-away.png (at 1440x900)",
+        screens::settings_away,
+    ),
+    (
+        "settings-notifications",
+        "extra-settings-notifications.png (at 1440x900)",
+        screens::settings_notifications,
+    ),
+    (
+        "settings-security",
+        "extra-settings-security.png (at 1440x900)",
+        screens::settings_security,
+    ),
     ("empty-inbox", "extra-empty-inbox.png", screens::empty_inbox),
     (
         "inbox",

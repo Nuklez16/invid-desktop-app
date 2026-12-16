@@ -3,6 +3,7 @@
 //! screens draw their own dialogs and popovers through `deferred`). It also
 //! owns the window frame: resize edges for a client-decorated window, and
 //! the Escape that closes the newest layer.
+use crate::screens::messages::screen::MessagesScreen;
 use crate::state::{AppState, Mode};
 use crate::titlebar::TitleBar;
 use crate::window_state::Tracker;
@@ -54,6 +55,7 @@ impl Root {
     ) -> Self {
         let titlebar = cx.new(|cx| TitleBar::new(state.clone(), cx));
         cx.observe(&state, |_, _, cx| cx.notify()).detach();
+        Self::follow_settings(&messages, cx);
         Self {
             state,
             titlebar,
@@ -70,6 +72,7 @@ impl Root {
     }
 
     pub fn set_messages(&mut self, view: AnyView, cx: &mut Context<Self>) {
+        Self::follow_settings(&view, cx);
         self.messages = view;
         cx.notify();
     }
@@ -88,6 +91,23 @@ impl Root {
 
     pub fn titlebar(&self) -> &Entity<TitleBar> {
         &self.titlebar
+    }
+
+    /// Settings belong to the messages screen, which opens them from the
+    /// account row both modes share: draw again when they open or close.
+    fn follow_settings(messages: &AnyView, cx: &mut Context<Self>) {
+        if let Ok(screen) = messages.clone().downcast::<MessagesScreen>() {
+            cx.observe(&screen, |_, _, cx| cx.notify()).detach();
+        }
+    }
+
+    /// Settings opened in voice mode, shown over it as 1.0.0 did.
+    fn voice_settings(&self, cx: &App) -> Option<AnyView> {
+        if self.state.read(cx).mode != Mode::Voice || self.voice.is_none() {
+            return None;
+        }
+        let screen = self.messages.clone().downcast::<MessagesScreen>().ok()?;
+        screen.read(cx).settings_dialog().map(Into::into)
     }
 
     /// The screen showing now.
@@ -247,6 +267,7 @@ impl Render for Root {
         window.set_rem_size(gpui::px(theme::REM * crate::state::UiScale::get(cx)));
         ui::layers::sweep(window, cx);
         let content = self.content(cx);
+        let settings = self.voice_settings(cx);
         let menu = ui::context_menu::render_host(window, cx);
         let toasts = ui::toast::render_host(window, cx);
         div()
@@ -267,7 +288,15 @@ impl Render for Root {
             .capture_any_mouse_down(|_, _, cx| crate::screens::messages::model::input(cx))
             .on_mouse_move(|_, _, cx| crate::screens::messages::model::input(cx))
             .child(self.titlebar.clone())
-            .child(div().flex().flex_1().min_h_0().child(content))
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(content)
+                    .children(settings),
+            )
             .child(toasts)
             .children(menu)
             .children(resize_band(window))
