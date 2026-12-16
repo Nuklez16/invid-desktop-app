@@ -1603,10 +1603,12 @@ mod search_summary_tests {
         assert_eq!(thousands(1240), "1,240");
         assert_eq!(thousands(999), "999");
         assert_eq!(thousands(1_000_000), "1,000,000");
-        let mut s = invid_core::text::search::Status::default();
-        s.running = true;
-        s.searched = 1;
-        s.channels = 3;
+        let mut s = invid_core::text::search::Status {
+            running: true,
+            searched: 1,
+            channels: 3,
+            ..Default::default()
+        };
         assert_eq!(search_summary(&s), "Searched 1 message in 3 channels");
         s.running = false;
         s.stopped = true;
