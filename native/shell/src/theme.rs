@@ -174,6 +174,18 @@ pub fn ui_font(weight: FontWeight) -> Font {
     font(assets::FONT_UI, weight)
 }
 
+/// The system's monospace face (`--ui-font-mono`: ui-monospace, Menlo,
+/// Consolas, monospace), for the version under the start-up card.
+pub fn mono_font() -> Font {
+    #[cfg(target_os = "windows")]
+    const FAMILY: &str = "Consolas";
+    #[cfg(target_os = "macos")]
+    const FAMILY: &str = "Menlo";
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    const FAMILY: &str = "DejaVu Sans Mono";
+    font(FAMILY, FontWeight::NORMAL)
+}
+
 /// Saira Condensed 700 (`--ui-font-display`).
 pub fn display_font() -> Font {
     font(assets::FONT_DISPLAY, FontWeight::BOLD)

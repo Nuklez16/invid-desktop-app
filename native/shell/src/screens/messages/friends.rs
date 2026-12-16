@@ -257,6 +257,7 @@ impl Friends {
                 Button::new(("friend-message", n), "Message")
                     .small()
                     .icon("chat_bubble")
+                    .icon_size(sp(16.))
                     .title(format!("Message {}", friend.username))
                     .on_click(cx.listener(move |f, _, _, cx| f.message(vec![person.clone()], cx))),
             )

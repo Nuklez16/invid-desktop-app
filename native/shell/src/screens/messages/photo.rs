@@ -94,11 +94,15 @@ pub fn decode(photo: &Photo, side: u32, still: bool) -> Option<Arc<RenderImage>>
     };
     let mut reader = ImageReader::with_format(bytes, format);
     reader.limits(limits());
-    let decoder = reader.into_decoder().ok()?;
+    let mut decoder = reader.into_decoder().ok()?;
     pixels(decoder.dimensions())?;
-    let image = image::DynamicImage::from_decoder(decoder)
-        .ok()?
-        .into_rgba8();
+    // Turn camera photos upright from their EXIF orientation, as browsers do.
+    let orientation = decoder.orientation().ok();
+    let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
+    if let Some(orientation) = orientation {
+        image.apply_orientation(orientation);
+    }
+    let image = image.into_rgba8();
     Some(Arc::new(RenderImage::new([Frame::new(bgra(image, side))])))
 }
 

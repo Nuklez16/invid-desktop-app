@@ -121,6 +121,7 @@ pub fn card(
                 .child(
                     div()
                         .text_size(sp(11.))
+                        .font(theme::mono_font())
                         .text_color(theme::DISABLED)
                         .child(concat!("v", env!("CARGO_PKG_VERSION"))),
                 ),

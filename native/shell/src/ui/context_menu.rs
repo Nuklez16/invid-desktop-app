@@ -230,10 +230,10 @@ pub fn render_host(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
     }
     Some(
         deferred(
-            anchored()
-                .position(position)
-                .snap_to_window_with_margin(theme::scaled(8., window))
-                .child(menu),
+            // 1.0.0 opened toward the bottom right of the pointer and flipped
+            // to the other side at the window's edges (contextMenu.tsx);
+            // GPUI's default fit mode does the same.
+            anchored().position(position).child(menu),
         )
         .priority(Z::Menu.priority())
         .into_any_element(),

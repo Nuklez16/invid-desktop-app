@@ -131,6 +131,43 @@ const STATES: &[(&str, &str, Build)] = &[
     ("lightbox", "The photo viewer's frame", |_, w, cx| {
         Built::view(overlays::lightbox(w, cx))
     }),
+    (
+        "reply",
+        "Replying with \"hello\" (12-menu-text before the right-click)",
+        screens::reply,
+    ),
+    ("attach", "13-attach.png", screens::attach),
+    ("drop", "14-drop.png", screens::drop),
+    (
+        "photo-thread",
+        "The group with lockjaw's photo (15-menu-photo, extra-photo-lightbox before the click)",
+        screens::photo_thread,
+    ),
+    (
+        "upgrade-paused",
+        "extra-boot-upgrade-paused.png",
+        screens::upgrade_paused,
+    ),
+    (
+        "polish-dm",
+        "polish-dm-grouped.png (at 1280x800)",
+        screens::polish_dm,
+    ),
+    (
+        "polish-dm-reply",
+        "polish-dm-composer-reply.png (at 1280x800)",
+        screens::polish_dm_reply,
+    ),
+    (
+        "polish-dm-photo-emoji",
+        "polish-dm-composer-photo-emoji.png (at 1280x800)",
+        screens::polish_dm_photo_emoji,
+    ),
+    (
+        "photo-colours",
+        "Solid PNG, JPEG and half-transparent PNG photos, for colour checks",
+        screens::photo_colours,
+    ),
 ];
 
 fn main() {

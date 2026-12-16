@@ -200,16 +200,17 @@ pub fn group_thread() -> Thread {
 
 /// A sunset-like gradient as a PNG photo, as 1.0.0's fixture had.
 pub fn photo() -> (invid_core::inbox::Photo, std::sync::Arc<gpui::RenderImage>) {
-    let image = image::RgbaImage::from_fn(640, 400, |x, y| {
-        let t = x as f32 / 640.;
-        let v = y as f32 / 400.;
-        let (dx, dy) = (x as f32 - 448., y as f32 - 136.);
-        if dx * dx + dy * dy < 48. * 48. {
-            return image::Rgba([0xe0, 0xb0, 0x50, 0xff]);
+    // 800x500 with a diagonal gradient and a sun, sampled from the
+    // reference lightbox (extra-photo-lightbox.png shows it at full size).
+    let image = image::RgbaImage::from_fn(800, 500, |x, y| {
+        let t = (x as f32 / 799. + y as f32 / 499.) / 2.;
+        let (dx, dy) = (x as f32 - 560., y as f32 - 170.);
+        if dx * dx + dy * dy < 60. * 60. {
+            return image::Rgba([0xff, 0xd2, 0x7a, 0xff]);
         }
-        let r = (60. + 150. * (t * 0.5 + v * 0.5)) as u8;
-        let g = (30. + 70. * v) as u8;
-        let b = (120. - 90. * v) as u8;
+        let r = (61. + 160. * t).round() as u8;
+        let g = (43. + 99. * t).round() as u8;
+        let b = (105. - 47. * t).round() as u8;
         image::Rgba([r, g, b, 0xff])
     });
     let mut png = Vec::new();
@@ -364,4 +365,64 @@ pub fn notifications_view(messenger: &Entity<Messenger>, cx: &mut App) -> AnyVie
     let m = messenger.clone();
     cx.new(|_| Notifications::fixture(m, notifications()))
         .into()
+}
+
+/// The direct conversation of the polish-dm-* images: ana (signed in) and
+/// lockjaw, two messages a minute apart, nobody else.
+pub fn polish_dm(
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<MessagesScreen> {
+    const DM: &str = "c-lockjaw";
+    let ana = Person {
+        username: "ana".into(),
+        ..me()
+    };
+    let lockjaw = Person {
+        avatar: None,
+        owner: false,
+        ..lockjaw()
+    };
+    let first = today(7, 45);
+    let row = Conversation {
+        id: DM.into(),
+        name: "lockjaw".into(),
+        kind: Kind::Direct,
+        last_message: Some("second thing right after".into()),
+        last_message_at: Some(now() - 2 * 60),
+        last_message_id: Some(2),
+        last_system: false,
+        last_sender_id: Some(2),
+        last_sender: Some("lockjaw".into()),
+        unread: 0,
+        presence: Some(Presence::Online),
+        pinned: false,
+        muted: false,
+        archived: false,
+        mention: false,
+        participants: vec![ana.clone(), lockjaw.clone()],
+        primary: Some(lockjaw.clone()),
+    };
+    let mut thread = direct_thread(DM, lockjaw.clone());
+    thread.participants = vec![ana.clone(), lockjaw.clone()];
+    thread.messages = vec![
+        message(1, &lockjaw, first, "first thing"),
+        message(2, &lockjaw, first + 60, "second thing right after"),
+    ];
+    let state2 = state.clone();
+    let messenger = cx.new(|cx| {
+        Messenger::fixture(
+            User {
+                id: 1,
+                username: "ana".into(),
+            },
+            state2,
+            vec![row],
+            People::default(),
+            cx,
+        )
+    });
+    let (screen, _) = screen_over(state, messenger, Some((DM, thread, None)), window, cx);
+    screen
 }

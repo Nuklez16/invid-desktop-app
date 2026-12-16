@@ -103,6 +103,29 @@ Rules that are easy to miss:
   proof screen draws its mention as a separate box, which only works for a
   leading mention.
 
+### Selectable text (`ui::selectable`)
+
+Message text can be selected with the pointer, within one text or across
+several, and copied, as in 1.0.0. A region (a conversation, a channel's
+chat) keeps one `ui::Selection` and wraps each text:
+
+    let styled = StyledText::new(shown.clone()).with_highlights(highlights);
+    let layout = styled.layout().clone();
+    let content = styled.into_any_element(); // or InteractiveText for links
+    selectable(key, layout, content, shown, hidden, &self.selection)
+
+- `key` orders the texts for selections that span several (an entry index
+  in reading order); `hidden` lists byte ranges of `shown` that copies
+  leave out (the thin spaces that pad mentions).
+- The region's own left mouse-down calls `selection.press_elsewhere()`:
+  `None` means the press started a selection on a text (focus the region so
+  Ctrl+C reaches it), `Some(true)` means a selection was cleared.
+- On Ctrl+C with the region focused, `selection.copy(cx)`. The right-click
+  menu offers "Copy" (Ctrl+C) instead of "Copy text" while
+  `!selection.is_empty()`.
+- The selection is painted in `theme::SELECTION` (1.0.0's `--ui-selection`)
+  behind the glyphs. Dragging past the visible rows does not scroll.
+
 ## Layers
 
 `ui::layers` keeps the open dialogs, viewers and popovers per window, in the

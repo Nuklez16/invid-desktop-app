@@ -35,6 +35,7 @@ pub struct Button {
     id: ElementId,
     label: SharedString,
     icon: Option<(SharedString, bool)>,
+    icon_size: Option<gpui::Rems>,
     variant: ButtonVariant,
     size: ButtonSize,
     danger: bool,
@@ -62,6 +63,7 @@ impl Button {
             id: id.into(),
             label: label.into(),
             icon: None,
+            icon_size: None,
             variant: ButtonVariant::Secondary,
             size: ButtonSize::Medium,
             danger: false,
@@ -144,6 +146,12 @@ impl Button {
     /// An icon before the label (20px).
     pub fn icon(mut self, name: impl Into<SharedString>) -> Self {
         self.icon = Some((name.into(), false));
+        self
+    }
+
+    /// The icon's size when not the usual 20px (`<Icon size={16}>`).
+    pub fn icon_size(mut self, size: gpui::Rems) -> Self {
+        self.icon_size = Some(size);
         self
     }
 
@@ -299,6 +307,7 @@ impl RenderOnce for Button {
                 d.child(
                     Icon::new(name)
                         .fill(fill)
+                        .when_some(self.icon_size, |i, size| i.size(size))
                         .color(icon_colour.unwrap_or(normal.text))
                         .when(!disabled && icon_colour.is_none(), |i| {
                             i.hover_color(group.clone(), hover.text)

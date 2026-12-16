@@ -359,3 +359,212 @@ pub fn tray_menu(_: &Entity<AppState>, _: &mut Window, cx: &mut App) -> Built {
     built.bare = true;
     built
 }
+
+/// Three 120x120 photos decoded like message photos, side by side at
+/// (40, 40), (200, 40) and (360, 40) on the surface colour: solid
+/// #c83c1e PNG, solid #1e78dc JPEG (quality 100) and #00c800 at 50% alpha.
+pub fn photo_colours(_: &Entity<AppState>, _: &mut Window, cx: &mut App) -> Built {
+    use invid_shell::screens::messages::photo;
+    let encode = |rgba: [u8; 4], format: image::ImageFormat| {
+        let image = image::RgbaImage::from_pixel(120, 120, image::Rgba(rgba));
+        let mut bytes = Vec::new();
+        if format == image::ImageFormat::Jpeg {
+            let rgb = image::DynamicImage::ImageRgba8(image).into_rgb8();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 100)
+                .encode_image(&rgb)
+                .expect("JPEG");
+        } else {
+            image::DynamicImage::ImageRgba8(image)
+                .write_to(&mut std::io::Cursor::new(&mut bytes), format)
+                .expect("PNG");
+        }
+        let p = invid_core::inbox::Photo::from_bytes(bytes).expect("photo");
+        photo::decode(&p, photo::INLINE_SIDE, true).expect("decoded")
+    };
+    let shots = [
+        encode([0xc8, 0x3c, 0x1e, 0xff], image::ImageFormat::Png),
+        encode([0x1e, 0x78, 0xdc, 0xff], image::ImageFormat::Jpeg),
+        encode([0x00, 0xc8, 0x00, 0x80], image::ImageFormat::Png),
+    ];
+    let view = cx.new(|_| PhotoColours(shots));
+    let mut built = Built::view(view.into());
+    built.bare = true;
+    built
+}
+
+struct PhotoColours([std::sync::Arc<gpui::RenderImage>; 3]);
+
+impl gpui::Render for PhotoColours {
+    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::{ParentElement as _, Styled as _};
+        gpui::div()
+            .size_full()
+            .bg(invid_shell::theme::SURFACE)
+            .flex()
+            .gap(gpui::px(40.))
+            .p(gpui::px(40.))
+            .children(self.0.iter().map(|i| {
+                gpui::img(gpui::ImageSource::Render(i.clone()))
+                    .w(gpui::px(120.))
+                    .h(gpui::px(120.))
+            }))
+    }
+}
+
+/// The panther logo as an attached photo (13-attach used the app icon).
+fn logo_photo() -> (String, invid_core::inbox::Photo) {
+    let bytes = include_bytes!("../../../../src-tauri/icons/128x128.png").to_vec();
+    (
+        "icon.png".into(),
+        invid_core::inbox::Photo::from_bytes(bytes).expect("logo"),
+    )
+}
+
+fn danger_toast(title: &'static str, detail: &'static str, cx: &mut App) {
+    toast::show(Toast::danger(title, detail), cx);
+}
+
+/// Two photos and a line waiting to be sent, after a file that wasn't one.
+pub fn attach(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    let (screen, _) = messages::screen(
+        state,
+        Some((GROUP, messages::group_thread(), Some(14))),
+        window,
+        cx,
+    );
+    if let Some(t) = screen.read(cx).thread().cloned() {
+        t.update(cx, |t, cx| {
+            t.fixture_attach(
+                vec![logo_photo(), logo_photo()],
+                "Lineup and bracket for tonight",
+                cx,
+            )
+        });
+        let focus = t.read(cx).composer_focus(cx);
+        window.focus(&focus, cx);
+    }
+    danger_toast(
+        "Only photos can be attached",
+        "Use JPG, PNG, WebP or GIF.",
+        cx,
+    );
+    Built::view(view(&screen))
+}
+
+/// Files dragged over the conversation, after a photo over the limit.
+pub fn drop(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    let (screen, _) = messages::screen(
+        state,
+        Some((GROUP, messages::group_thread(), Some(14))),
+        window,
+        cx,
+    );
+    if let Some(t) = screen.read(cx).thread().cloned() {
+        t.update(cx, |t, cx| {
+            t.fixture_attach(
+                vec![logo_photo(), logo_photo()],
+                "Lineup and bracket for tonight",
+                cx,
+            );
+            t.fixture_dragging(cx);
+        });
+    }
+    danger_toast(
+        "That photo is too large",
+        "Photos can be up to 10 MB each.",
+        cx,
+    );
+    Built::view(view(&screen))
+}
+
+/// Replying to NuKleZ's message with "hello" typed (12-menu-text before its
+/// right-click).
+pub fn reply(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    let (screen, _) = messages::screen(
+        state,
+        Some((GROUP, messages::group_thread(), None)),
+        window,
+        cx,
+    );
+    if let Some(t) = screen.read(cx).thread().cloned() {
+        t.update(cx, |t, cx| t.fixture_reply(12, "hello", window, cx));
+    }
+    Built::view(view(&screen))
+}
+
+/// The group after lockjaw's photo with nothing open over it (15-menu-photo
+/// and extra-photo-lightbox before their clicks).
+pub fn photo_thread(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    let screen = with_photo(state, window, cx);
+    friend_added(cx);
+    Built::view(view(&screen))
+}
+
+pub fn polish_dm(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    signed_in_as_ana(state, cx);
+    let screen = messages::polish_dm(state, window, cx);
+    Built::view(view(&screen))
+}
+
+pub fn polish_dm_reply(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    signed_in_as_ana(state, cx);
+    let screen = messages::polish_dm(state, window, cx);
+    if let Some(t) = screen.read(cx).thread().cloned() {
+        t.update(cx, |t, cx| t.fixture_reply(2, "answering that", window, cx));
+    }
+    Built::view(view(&screen))
+}
+
+pub fn polish_dm_photo_emoji(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    signed_in_as_ana(state, cx);
+    let screen = messages::polish_dm(state, window, cx);
+    if let Some(t) = screen.read(cx).thread().cloned() {
+        let red = image::RgbaImage::from_pixel(44, 44, image::Rgba([0x8b, 0, 0, 0xff]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(red)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("PNG");
+        let photo = invid_core::inbox::Photo::from_bytes(png).expect("photo");
+        t.update(cx, |t, cx| {
+            t.fixture_reply(2, "answering that", window, cx);
+            t.fixture_attach(vec![("red.png".into(), photo)], "answering that", cx);
+            t.show_picker(cx);
+        });
+    }
+    Built::view(view(&screen))
+}
+
+/// No unread counts: the polish images had none.
+fn signed_in_as_ana(state: &Entity<AppState>, cx: &mut App) {
+    state.update(cx, |s, _| {
+        s.messages_unread = 0;
+        s.notifications_unread = 0;
+    });
+}
+
+/// 1.0.0's card when protecting data for an upgrade failed (native has no
+/// such stage yet; the card is checked against extra-boot-upgrade-paused).
+pub fn upgrade_paused(state: &Entity<AppState>, _: &mut Window, cx: &mut App) -> Built {
+    boot(
+        state,
+        |_| {
+            card::card(
+                "Upgrade paused",
+                "Couldn’t protect your data. Unlock your keyring and retry, or continue on this version.",
+                Indicator::Failed("wifi_off"),
+                vec![
+                    Button::new("retry", "Try again")
+                        .primary()
+                        .block()
+                        .icon("refresh")
+                        .into_any_element(),
+                    Button::new("skip", "Continue without updating")
+                        .block()
+                        .into_any_element(),
+                ],
+            )
+            .into_any_element()
+        },
+        cx,
+    )
+}

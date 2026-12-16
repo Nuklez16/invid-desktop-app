@@ -14,8 +14,9 @@ use crate::{
     theme,
     ui::{
         Avatar, Button, ConfirmDialog, FieldChrome, FieldEvent, FieldKey, Icon, IconButton,
-        IconButtonSize, Lightbox, MenuRow, Popover, Scrollbar, Spaced, TextField, confirm::Confirm,
-        context_menu, popover::Placement, popover_surface, toast, tooltip::tooltip,
+        IconButtonSize, Lightbox, MenuRow, Popover, Scrollbar, Selection, Spaced, TextField,
+        confirm::Confirm, context_menu, popover::Placement, popover_surface, selectable, toast,
+        tooltip::tooltip,
     },
 };
 use gpui::{
@@ -42,6 +43,34 @@ use std::{
 
 /// The quick emoji under the composer (`EMOJIS`).
 const PICKER: [&str; 16] = logic::EMOJIS;
+
+/// 1.0.0's per-photo upload limit (`MAX_IMAGE_BYTES`).
+const UPLOAD_BYTES: usize = 10 * 1024 * 1024;
+
+/// Why a file was not attached; each has its own toast, as in 1.0.0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refused {
+    NotPhoto,
+    TooLarge,
+}
+
+impl Refused {
+    /// A file that could not be read as a photo: too large when it has a
+    /// photo's extension and is over the limit (1.0.0 went by file type).
+    fn of_path(path: &std::path::Path) -> Self {
+        let photo = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            ["jpg", "jpeg", "png", "webp", "gif"]
+                .iter()
+                .any(|x| e.eq_ignore_ascii_case(x))
+        });
+        let large = std::fs::metadata(path).is_ok_and(|m| m.len() > UPLOAD_BYTES as u64);
+        if photo && large {
+            Self::TooLarge
+        } else {
+            Self::NotPhoto
+        }
+    }
+}
 
 #[derive(Clone)]
 enum Picture {
@@ -104,6 +133,10 @@ pub struct ThreadView {
     picker_open: bool,
     /// Escape closes the open emoji picker (1.0.0's `useDismiss`).
     picker_layer: Option<crate::ui::layers::Layer>,
+    /// Message text selected with the pointer, and the focus it takes so
+    /// Ctrl+C copies it.
+    selection: Selection,
+    text_focus: FocusHandle,
     unread_from: Option<u64>,
     unread_at_open: u32,
     pending: Vec<Pending>,
@@ -183,6 +216,7 @@ impl ThreadView {
         let composer = cx.new(|cx| {
             let mut field = TextField::new(cx)
                 .chrome(FieldChrome::Bare)
+                .bare_padding(sp(8.))
                 .multiline(sp(160.))
                 .placeholder(placeholder)
                 .label("Message");
@@ -207,8 +241,9 @@ impl ThreadView {
                 paste.update(cx, |t, cx| t.paste(item, cx)).unwrap_or(false)
             });
             let menu = this.clone();
-            field.set_menu_hook(move |at, _, cx| {
-                menu.update(cx, |t, cx| t.spelling_menu(at, cx))
+            field.set_menu_hook(move |field, at, _, cx| {
+                let (value, underlines) = (field.value(), field.underlines());
+                menu.update(cx, |t, cx| t.spelling_menu(value, underlines, at, cx))
                     .unwrap_or_default()
             });
         });
@@ -246,6 +281,8 @@ impl ThreadView {
             menu_open: false,
             picker_open: false,
             picker_layer: None,
+            selection: Selection::new(),
+            text_focus: cx.focus_handle(),
             unread_from: None,
             unread_at_open,
             pending: Vec::new(),
@@ -300,6 +337,50 @@ impl ThreadView {
         if let Some(i) = self.entries.iter().position(|e| e.message.id == message) {
             self.message_menu(i, at, None, false, window, cx);
         }
+    }
+
+    /// Photos waiting to be sent and the composer's text, for the preview's
+    /// 13-attach (decoded here, as a preview has no frame to wait for).
+    pub fn fixture_attach(
+        &mut self,
+        photos: Vec<(String, Photo)>,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        for (name, photo) in photos {
+            let image = photo::decode(&photo, 176, true);
+            self.pending.push(Pending {
+                key: client_msg_id(),
+                name,
+                photo,
+                image,
+            });
+        }
+        self.composer.update(cx, |f, cx| f.set_value(text, cx));
+        cx.notify();
+    }
+
+    /// Files are being dragged over the conversation (the preview's 14-drop).
+    pub fn fixture_dragging(&mut self, cx: &mut Context<Self>) {
+        self.dragging = true;
+        cx.notify();
+    }
+
+    /// Replying to `message` with `text` typed (the preview's 12-menu-text
+    /// and polish-dm-composer-reply).
+    pub fn fixture_reply(
+        &mut self,
+        message: u64,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(m) = self.entries.iter().find(|e| e.message.id == message) {
+            let m = m.message.clone();
+            self.start_reply(m, window, cx);
+        }
+        self.composer.update(cx, |f, cx| f.set_value(text, cx));
+        cx.notify();
     }
 
     /// Asks before deleting a message (the preview's extra-confirm-dialog).
@@ -661,17 +742,23 @@ impl ThreadView {
             .update(cx, |f, cx| f.set_underlines(wrong, cx));
     }
 
-    fn spelling_menu(&mut self, at: usize, cx: &mut Context<Self>) -> Vec<context_menu::Item> {
-        let field = self.composer.read(cx);
-        let Some(range) = field
-            .underlines()
+    fn spelling_menu(
+        &mut self,
+        value: &str,
+        underlines: &[std::ops::Range<usize>],
+        at: usize,
+        cx: &mut Context<Self>,
+    ) -> Vec<context_menu::Item> {
+        let Some(range) = underlines
             .iter()
             .find(|r| r.start <= at && at <= r.end)
             .cloned()
         else {
             return Vec::new();
         };
-        let word = field.value()[range.clone()].to_owned();
+        let Some(word) = value.get(range.clone()).map(str::to_owned) else {
+            return Vec::new();
+        };
         let mut items = Vec::new();
         let suggestions = self.speller.suggestions(&word);
         if suggestions.is_empty() {
@@ -1067,21 +1154,35 @@ impl ThreadView {
 
     /// Add photos to the next message within the website's limits, saying
     /// why any were left out, as `addPhotos` did.
-    fn add_photos(&mut self, found: Vec<(String, Result<Photo, Error>)>, cx: &mut Context<Self>) {
+    fn add_photos(&mut self, found: Vec<(String, Result<Photo, Refused>)>, cx: &mut Context<Self>) {
         if found.is_empty() || self.blocked() {
             return;
         }
-        let total = found.len();
+        let not_photo = found
+            .iter()
+            .any(|(_, r)| matches!(r, Err(Refused::NotPhoto)));
+        let too_large = found
+            .iter()
+            .any(|(_, r)| matches!(r, Err(Refused::TooLarge)));
         let good: Vec<(String, Photo)> = found
             .into_iter()
             .filter_map(|(n, r)| r.ok().map(|p| (n, p)))
             .collect();
         let room = MAX_PHOTOS.saturating_sub(self.pending.len());
-        if good.len() < total {
+        // The same three toasts, in the same order, as 1.0.0's addFiles.
+        if not_photo {
             toast::show(
                 crate::ui::Toast::danger(
                     "Only photos can be attached",
-                    "Use JPG, PNG, WebP or GIF, up to 10 MB each.",
+                    "Use JPG, PNG, WebP or GIF.",
+                ),
+                cx,
+            );
+        } else if too_large {
+            toast::show(
+                crate::ui::Toast::danger(
+                    "That photo is too large",
+                    "Photos can be up to 10 MB each.",
                 ),
                 cx,
             );
@@ -1129,7 +1230,8 @@ impl ThreadView {
                     let name = p
                         .file_name()
                         .map_or_else(|| "photo".into(), |n| n.to_string_lossy().into_owned());
-                    (name, Photo::read(&p))
+                    let photo = Photo::read(&p).map_err(|_| Refused::of_path(&p));
+                    (name, photo)
                 })
                 .collect::<Vec<_>>()
         });
@@ -1163,7 +1265,13 @@ impl ThreadView {
             match entry {
                 ClipboardEntry::Image(image) => found.push((
                     "Pasted photo".to_owned(),
-                    Photo::from_bytes(image.bytes.clone()),
+                    Photo::from_bytes(image.bytes.clone()).map_err(|_| {
+                        if image.bytes.len() > UPLOAD_BYTES {
+                            Refused::TooLarge
+                        } else {
+                            Refused::NotPhoto
+                        }
+                    }),
                 )),
                 ClipboardEntry::ExternalPaths(p) => paths.extend(p.paths().iter().cloned()),
                 ClipboardEntry::String(_) => {}
@@ -1495,7 +1603,7 @@ impl ThreadView {
                 me,
                 blocked: self.blocked(),
                 photo: photo.is_some(),
-                selection: false,
+                selection: !self.selection.is_empty(),
             },
         );
         if entries.is_empty() {
@@ -1528,7 +1636,10 @@ impl ThreadView {
                 }
                 MessageAction::Reply => t.start_reply(message, window, cx),
                 MessageAction::Edit => t.start_edit(message, window, cx),
-                MessageAction::Copy | MessageAction::CopyText => {
+                MessageAction::Copy => {
+                    t.selection.copy(cx);
+                }
+                MessageAction::CopyText => {
                     cx.write_to_clipboard(ClipboardItem::new_string(message.text.clone()))
                 }
                 MessageAction::Profile => {
@@ -1625,13 +1736,27 @@ impl ThreadView {
             Line::New(_) => divider("New messages".into(), true),
             Line::System(i) => {
                 let text = self.entries[i].message.text.clone();
+                // 1.0.0's 4px margins collapse into a divider's 12px or the
+                // previous system line's 4px above it.
+                let collapsed = ix > 0
+                    && matches!(
+                        self.lines.get(ix - 1),
+                        Some(Line::Day(_) | Line::New(_) | Line::System(_))
+                    );
                 div()
                     .id(("system", ix))
                     .flex()
                     .items_center()
                     .justify_center()
                     .gap(sp(6.))
-                    .my(sp(4.))
+                    .mt(sp(if collapsed { 0. } else { 4. }))
+                    .mb(sp(
+                        if matches!(self.lines.get(ix + 1), Some(Line::Day(_) | Line::New(_))) {
+                            0.
+                        } else {
+                            4.
+                        },
+                    ))
                     .px(sp(20.))
                     .text_size(theme::TEXT_META)
                     .text_color(theme::TEXT_3)
@@ -1854,7 +1979,8 @@ impl ThreadView {
                     &members,
                     m.edited_at.is_some(),
                     entry.sending,
-                    cx,
+                    i as u64,
+                    &self.selection,
                 )
             }
         });
@@ -1914,7 +2040,7 @@ impl ThreadView {
                         .on_click(cx.listener(move |t, _, _, cx| t.react(id, emoji.clone(), cx)))
                 }))
         });
-        let toolbar = (hovered && usable && !blocked).then(|| self.toolbar(i, &entry, cx));
+        let toolbar = (hovered && usable && !blocked).then(|| self.toolbar(i, &entry, window, cx));
         let (menu_key_id, hover_key) = (key.clone(), key.clone());
         div()
             .id(SharedString::from(format!("message-{key}")))
@@ -1995,7 +2121,13 @@ impl ThreadView {
             .into_any_element()
     }
 
-    fn toolbar(&self, i: usize, entry: &Entry, cx: &mut Context<Self>) -> AnyElement {
+    fn toolbar(
+        &self,
+        i: usize,
+        entry: &Entry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let m = &entry.message;
         let mine = m.sender_id == Some(self.me(cx));
         let reactions = self
@@ -2024,8 +2156,20 @@ impl ThreadView {
             .occlude()
             .children(reactions.into_iter().enumerate().map(|(r, emoji)| {
                 let pick = emoji.clone();
+                // Tab stops, as 1.0.0's buttons were (17-message-keyboard).
+                let handle = crate::ui::focus::handle(
+                    SharedString::from(format!("toolbar-emoji-{id}-{r}")),
+                    window,
+                    cx,
+                );
+                let ring = crate::ui::focus::visible(&handle, window);
                 div()
                     .id(("toolbar-emoji", r))
+                    .track_focus(&handle)
+                    .relative()
+                    .when(ring, |d| {
+                        d.child(crate::ui::focus::ring(theme::RADIUS_CONTROL))
+                    })
                     .role(gpui::Role::Button)
                     .aria_label(SharedString::from(format!("React {emoji}")))
                     .flex()
@@ -2730,13 +2874,7 @@ impl ThreadView {
                                     ),
                                 )
                             })
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .py(sp(8.))
-                                    .child(self.composer.clone()),
-                            )
+                            .child(div().flex_1().min_w_0().child(self.composer.clone()))
                             .child(
                                 IconButton::new("emoji", "mood", "Emoji")
                                     .size(IconButtonSize::Medium)
@@ -2867,7 +3005,9 @@ fn divider(label: String, new: bool) -> AnyElement {
 }
 
 /// Message text: plain, with members' @names highlighted in groups and web
-/// addresses that open in the browser, then "(edited)".
+/// addresses that open in the browser, then "(edited)". The text can be
+/// selected with the pointer (`selection`, under `key`).
+#[allow(clippy::too_many_arguments)]
 fn body(
     id: (&'static str, usize),
     text: &str,
@@ -2875,25 +3015,43 @@ fn body(
     members: &[String],
     edited: bool,
     sending: bool,
-    cx: &mut App,
+    key: u64,
+    selection: &Selection,
 ) -> AnyElement {
-    let _ = cx;
     let spans = logic::spans(text, group, members);
-    let mut shown = text.to_owned();
+    // `.mention` has 3px of padding each side; a thin space (about 3px at
+    // 14px) inside the highlight stands in for it and is left out of copies.
+    const PAD: &str = "\u{2009}";
+    let mut shown = String::with_capacity(text.len() + 8);
+    let mut hidden: Vec<std::ops::Range<usize>> = Vec::new();
     let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
     let mut links: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let mut tints: Vec<(std::ops::Range<usize>, gpui::Hsla)> = Vec::new();
     for span in spans {
         match span {
-            logic::Span::Mention(r) => highlights.push((
-                r,
-                HighlightStyle {
-                    color: Some(theme::WARN.into()),
-                    background_color: Some(theme::WARN_TINT.into()),
-                    font_weight: Some(FontWeight::SEMIBOLD),
-                    ..Default::default()
-                },
-            )),
+            logic::Span::Text(r) => shown.push_str(&text[r]),
+            logic::Span::Mention(r) => {
+                let start = shown.len();
+                shown.push_str(PAD);
+                hidden.push(start..shown.len());
+                shown.push_str(&text[r]);
+                let pad = shown.len();
+                shown.push_str(PAD);
+                hidden.push(pad..shown.len());
+                tints.push((start..shown.len(), theme::WARN_TINT.into()));
+                highlights.push((
+                    start..shown.len(),
+                    HighlightStyle {
+                        color: Some(theme::WARN.into()),
+                        font_weight: Some(FontWeight::SEMIBOLD),
+                        ..Default::default()
+                    },
+                ));
+            }
             logic::Span::Link(r, url) => {
+                let start = shown.len();
+                shown.push_str(&text[r]);
+                let r = start..shown.len();
                 highlights.push((
                     r.clone(),
                     HighlightStyle {
@@ -2908,7 +3066,6 @@ fn body(
                 ));
                 links.push((r, url));
             }
-            logic::Span::Text(_) => {}
         }
     }
     if edited {
@@ -2923,7 +3080,8 @@ fn body(
             },
         ));
     }
-    let styled = StyledText::new(shown).with_highlights(highlights);
+    let styled = StyledText::new(shown.clone()).with_highlights(highlights);
+    let layout = styled.layout().clone();
     let ranges: Vec<_> = links.iter().map(|(r, _)| r.clone()).collect();
     let urls: Vec<String> = links.into_iter().map(|(_, u)| u).collect();
     let content = if ranges.is_empty() {
@@ -2933,6 +3091,7 @@ fn body(
             .on_click(ranges, move |n, _, cx| cx.open_url(&urls[n]))
             .into_any_element()
     };
+    let content = selectable(key, layout, content, shown, hidden, selection).tints(tints);
     div()
         .max_w(sp(72. * 7.8))
         .text_color(if sending {
@@ -2979,8 +3138,28 @@ impl Render for ThreadView {
                 .into_any_element()
         } else {
             div()
+                .id("thread-messages")
                 .relative()
                 .size_full()
+                .track_focus(&self.text_focus)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|t, _, window, cx| match t.selection.press_elsewhere() {
+                        None => window.focus(&t.text_focus, cx),
+                        Some(true) => cx.notify(),
+                        Some(false) => {}
+                    }),
+                )
+                .on_key_down(cx.listener(|t, e: &gpui::KeyDownEvent, window, cx| {
+                    let k = &e.keystroke;
+                    if k.key == "c"
+                        && (k.modifiers.control || k.modifiers.platform)
+                        && t.text_focus.is_focused(window)
+                        && t.selection.copy(cx)
+                    {
+                        cx.stop_propagation();
+                    }
+                }))
                 .child(
                     list(
                         self.list.clone(),
