@@ -626,8 +626,11 @@ fn pictures(n: usize) -> Vec<Picture> {
 
 // ---- The codec ---------------------------------------------------------------
 
-/// Cisco's library, when the tests are given it.
+/// Cisco's library, when the tests are given it (Linux only).
 fn codec() -> Option<PathBuf> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
     let path = std::env::var_os("INVID_TEST_OPENH264").map(PathBuf::from)?;
     path.is_file().then_some(path)
 }
@@ -646,6 +649,7 @@ macro_rules! need_codec {
 
 /// A folder laid out as a profile's, with the codec kept in it, so
 /// `Player::open` finds it without downloading.
+#[cfg(target_os = "linux")]
 fn codec_home() -> Option<&'static Path> {
     static HOME: OnceLock<Option<tempfile::TempDir>> = OnceLock::new();
     HOME.get_or_init(|| {
@@ -658,6 +662,11 @@ fn codec_home() -> Option<&'static Path> {
     })
     .as_ref()
     .map(|h| h.path())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn codec_home() -> Option<&'static Path> {
+    None
 }
 
 use std::path::Path;
@@ -1374,6 +1383,7 @@ fn run(player: &Player, time: Duration) -> usize {
 /// A clip encoded by OpenH264 (constrained baseline, as screen share
 /// sends): a bar moving over a gradient, 30 frames a second, a keyframe
 /// each second, with silent AAC when `sound`.
+#[cfg(target_os = "linux")]
 pub(super) fn encoded_clip(width: usize, height: usize, frames: usize, sound: bool) -> Vec<u8> {
     use openh264::encoder::{Encoder, EncoderConfig, FrameRate};
     use openh264::formats::YUVBuffer;
@@ -1423,6 +1433,11 @@ pub(super) fn encoded_clip(width: usize, height: usize, frames: usize, sound: bo
     }
     mux.prefixed = true;
     mux.build()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn encoded_clip(_: usize, _: usize, _: usize, _: bool) -> Vec<u8> {
+    unreachable!("codec() is None here, so no test encodes")
 }
 
 /// Real files, kept out of the repository (their licences are not ours):
