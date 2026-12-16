@@ -1,24 +1,37 @@
 //! The voice tabs of Settings (`VoiceSettings.tsx`, `DeveloperStats.tsx`):
-//! Voice audio, Voice sounds, Hotkeys, Away, Notifications and Security,
-//! with the developer figures under Security. The Settings dialog's frame
-//! draws the tab list; each tab here is an id, a label, an icon and a
+//! Voice audio (with Troubleshooting and the developer figures), Voice
+//! sounds, Hotkeys, Away, Notifications and Security. The Settings dialog's
+//! frame draws the tab list; each tab here is an id, a label, an icon and a
 //! function that draws its panel ([`tabs`]).
+//!
+//! The tabs read and save through a [`Store`]: the signed-in profile's
+//! sealed and protected files, or for previews, plain values the preview
+//! supplies ([`VoicePrefs::with_store`]). A store holds settings only; it
+//! carries no keys and signs nobody in.
 use super::{hotkeys, model, session::VoiceSession, style};
 use crate::{
     theme,
-    ui::{Button, Icon, Segmented, Select, Slider, Switch},
+    ui::{
+        Button, IconButton, Select, Slider, Switch, TextField, Toast,
+        confirm::{Confirm, ConfirmDialog},
+        text_field::{FieldChrome, FieldEvent},
+        toast,
+    },
 };
 use gpui::{
-    AnyElement, App, Context, Entity, FontWeight, IntoElement, KeyDownEvent, Render, SharedString,
-    Subscription, Window, div, prelude::*,
+    AnyElement, App, ClipboardItem, Context, Entity, FontWeight, IntoElement, KeyDownEvent, Render,
+    SharedString, Subscription, Window, div, prelude::*,
 };
 use invid_core::{
     audio_profile::{Activation, AudioPrefs},
+    away,
     community::Request,
+    migration::NativeProfile,
+    sounds,
     voice::Command,
-    voice_settings::{HotkeyAction, NotifyLevel},
+    voice_settings::{Hotkey, HotkeyAction, NotifyLevel, ServerNotify, VoiceSettings},
 };
-use std::rc::Rc;
+use std::{path::PathBuf, rc::Rc, sync::Arc};
 
 /// Draws a tab's panel.
 pub type Panel = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
@@ -40,6 +53,68 @@ pub const TABS: [(&str, &str, &str); 6] = [
     ("security", "Security", "lock"),
 ];
 
+/// Where the voice tabs read and save the settings kept on this computer.
+pub trait Store {
+    /// The audio settings while no server is connected.
+    fn audio(&self) -> AudioPrefs;
+    fn save_audio(&self, audio: &AudioPrefs);
+    fn sounds(&self) -> sounds::Preferences;
+    fn save_sounds(&self, prefs: &sounds::Preferences);
+    /// Every pack by id and name: the built-in ones, then added ones.
+    fn sound_packs(&self) -> Vec<(String, String)>;
+    /// Adds a pack from audio files named after the events; its id.
+    fn import_pack(&self, files: Vec<PathBuf>) -> Result<String, &'static str>;
+    fn remove_pack(&self, id: &str) -> Result<(), &'static str>;
+    fn voice(&self) -> VoiceSettings;
+    fn save_voice(&self, settings: &VoiceSettings);
+    fn away(&self) -> away::Preferences;
+    fn save_away(&self, prefs: away::Preferences);
+    /// A server's notification settings (changes go through its session).
+    fn notify(&self, server: &str) -> ServerNotify;
+}
+
+/// The signed-in profile.
+struct ProfileStore(Arc<NativeProfile>);
+
+impl Store for ProfileStore {
+    fn audio(&self) -> AudioPrefs {
+        self.0.audio_prefs()
+    }
+    fn save_audio(&self, audio: &AudioPrefs) {
+        let _ = self.0.save_audio_prefs(audio);
+    }
+    fn sounds(&self) -> sounds::Preferences {
+        self.0.sounds()
+    }
+    fn save_sounds(&self, prefs: &sounds::Preferences) {
+        let _ = prefs.save(&self.0);
+    }
+    fn sound_packs(&self) -> Vec<(String, String)> {
+        self.0.sound_packs()
+    }
+    fn import_pack(&self, files: Vec<PathBuf>) -> Result<String, &'static str> {
+        self.0.import_sounds(files)
+    }
+    fn remove_pack(&self, id: &str) -> Result<(), &'static str> {
+        self.0.remove_sound_pack(id)
+    }
+    fn voice(&self) -> VoiceSettings {
+        self.0.voice_settings()
+    }
+    fn save_voice(&self, settings: &VoiceSettings) {
+        let _ = self.0.save_voice_settings(settings);
+    }
+    fn away(&self) -> away::Preferences {
+        self.0.away_preferences()
+    }
+    fn save_away(&self, prefs: away::Preferences) {
+        let _ = self.0.save_away_preferences(prefs);
+    }
+    fn notify(&self, server: &str) -> ServerNotify {
+        self.0.server_notify(server)
+    }
+}
+
 /// The voice tabs for the Settings dialog, drawn by one view.
 pub fn tabs(session: Entity<VoiceSession>, cx: &mut App) -> Vec<Tab> {
     tabs_of(cx.new(|cx| VoicePrefs::new(session, cx)))
@@ -54,12 +129,14 @@ pub fn tabs_of(view: Entity<VoicePrefs>) -> Vec<Tab> {
                 id,
                 label,
                 icon,
-                panel: Rc::new(move |window, cx| {
+                panel: Rc::new(move |_, cx| {
                     view.update(cx, |v, cx| {
-                        v.tab = id;
-                        cx.notify();
+                        if v.tab != id {
+                            v.tab = id;
+                            v.capturing = None;
+                            cx.notify();
+                        }
                     });
-                    let _ = window;
                     view.clone().into_any_element()
                 }),
             }
@@ -67,9 +144,107 @@ pub fn tabs_of(view: Entity<VoicePrefs>) -> Vec<Tab> {
         .collect()
 }
 
+/// 1.0.0's `BUILT_IN_PACKS` names, where the native list differs.
+fn pack_name(id: &str, name: &str) -> String {
+    match id {
+        "off" => "No sounds".into(),
+        _ => name.into(),
+    }
+}
+
+/// `.voice-form__hint` paragraphs under a tab's groups.
+fn paragraphs(items: impl IntoIterator<Item = AnyElement>) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(theme::sp(24.))
+        .children(items)
+        .into_any_element()
+}
+
+/// `.vmodes`: radio cards, one chosen.
+fn modes(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    items: Vec<(&'static str, &'static str, bool, crate::ui::Handler)>,
+) -> AnyElement {
+    let mut cards = div()
+        .id(id)
+        .role(gpui::Role::RadioGroup)
+        .aria_label(label.into())
+        .flex()
+        .flex_col()
+        .gap(theme::sp(6.));
+    for (i, (label, about, on, pick)) in items.into_iter().enumerate() {
+        cards = cards.child(
+            div()
+                .id((id, i))
+                .role(gpui::Role::RadioButton)
+                .aria_toggled(gpui::Toggled::from(on))
+                .aria_label(label)
+                .flex()
+                .items_start()
+                .gap(theme::sp(10.))
+                .py(theme::sp(10.))
+                .px(theme::sp(12.))
+                .rounded(theme::RADIUS_CONTROL)
+                .border_1()
+                .border_color(if on {
+                    theme::ACCENT_LINE
+                } else {
+                    theme::BORDER
+                })
+                .when(on, |d| d.bg(theme::ACCENT_TINT))
+                .cursor_pointer()
+                .on_click(move |_, w, cx| pick(w, cx))
+                .child(
+                    div()
+                        .mt(theme::sp(3.5))
+                        .child(super::channel_form::radio(on)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(theme::TEXT_BODY)
+                                .line_height(theme::sp(21.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::TEXT)
+                                .child(label),
+                        )
+                        .child(small(about)),
+                ),
+        );
+    }
+    cards.into_any_element()
+}
+
+/// `.vsettings__row`: text taking the free width, then controls.
+fn settings_row(
+    text: impl IntoElement,
+    controls: impl IntoIterator<Item = AnyElement>,
+) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(theme::sp(10.))
+        .child(row_text(div().child(text)))
+        .children(controls)
+        .into_any_element()
+}
+
+/// What a confirmation in the Security tab runs.
+#[derive(Clone)]
+enum Ask {
+    RemoveDevice(String),
+    ResetKeys(usize),
+}
+
 /// `.vsettings__group`: a legend, then its rows 12px apart.
 /// `.vsettings__group > legend`: 12px bold capitals, 0.06em apart.
-pub fn legend(text: &'static str) -> impl IntoElement {
+pub fn legend(text: impl Into<SharedString>) -> impl IntoElement {
     crate::ui::Spaced::new(text)
         .uppercase()
         .weight(FontWeight::BOLD)
@@ -79,7 +254,10 @@ pub fn legend(text: &'static str) -> impl IntoElement {
         .color(theme::TEXT_3)
 }
 
-pub fn group(title: &'static str, rows: impl IntoIterator<Item = AnyElement>) -> AnyElement {
+pub fn group(
+    title: impl Into<SharedString>,
+    rows: impl IntoIterator<Item = AnyElement>,
+) -> AnyElement {
     div()
         .flex()
         .flex_col()
@@ -94,14 +272,6 @@ pub fn group(title: &'static str, rows: impl IntoIterator<Item = AnyElement>) ->
                 .gap(theme::sp(12.))
                 .children(rows),
         )
-        .into_any_element()
-}
-
-fn hint(text: impl Into<SharedString>) -> AnyElement {
-    div()
-        .text_size(theme::TEXT_META)
-        .text_color(theme::TEXT_3)
-        .child(text.into())
         .into_any_element()
 }
 
@@ -138,6 +308,23 @@ fn field(label: impl Into<SharedString>, control: impl IntoElement) -> AnyElemen
         .into_any_element()
 }
 
+/// A [`field`] holding a select: the label's line is 19.5px, and Chrome
+/// put the select on the next whole pixel down where GPUI rounds the half
+/// away (measured on every tab with one).
+fn select_field(label: impl Into<SharedString>, control: impl IntoElement) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(theme::sp(6.))
+        .child(
+            div()
+                .pb(theme::sp(1.))
+                .child(super::screen::field_label(label)),
+        )
+        .child(control)
+        .into_any_element()
+}
+
 /// `.voice-form__hint` and `.vmode small`: 12px, quiet.
 fn small(text: impl Into<SharedString>) -> AnyElement {
     div()
@@ -161,10 +348,15 @@ pub struct VoicePrefs {
     pub tab: &'static str,
     test: Option<MicTest>,
     test_error: Option<String>,
-    /// The action whose keys are being recorded.
-    recording: Option<HotkeyAction>,
+    /// The Hotkeys row whose keys are being recorded.
+    capturing: Option<usize>,
     focus: gpui::FocusHandle,
+    /// Plain values in place of the signed-in profile (previews).
+    store: Option<Rc<dyn Store>>,
+    away_message: Option<Entity<TextField>>,
+    ask: Option<Ask>,
     _observe: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl VoicePrefs {
@@ -175,17 +367,37 @@ impl VoicePrefs {
             tab: "audio",
             test: None,
             test_error: None,
-            recording: None,
+            capturing: None,
             focus: cx.focus_handle(),
+            store: None,
+            away_message: None,
+            ask: None,
             _observe: observe,
+            _subscriptions: Vec::new(),
         }
+    }
+
+    /// Previews: settings from `store` rather than a profile, which the
+    /// preview has none of.
+    pub fn with_store(mut self, store: Rc<dyn Store>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    fn store(&self, cx: &App) -> Option<Rc<dyn Store>> {
+        self.store.clone().or_else(|| {
+            self.session
+                .read(cx)
+                .profile()
+                .map(|p| Rc::new(ProfileStore(p.clone())) as Rc<dyn Store>)
+        })
     }
 
     fn audio(&self, cx: &App) -> AudioPrefs {
         let s = self.session.read(cx);
         s.connected_view()
             .map(|v| (*v.voice.audio).clone())
-            .or_else(|| s.profile().map(|p| p.audio_prefs()))
+            .or_else(|| self.store(cx).map(|s| s.audio()))
             .unwrap_or_default()
     }
 
@@ -194,10 +406,70 @@ impl VoicePrefs {
         let s = self.session.read(cx);
         if s.connected_view().is_some() {
             s.send(Command::Audio(audio));
-        } else if let Some(p) = s.profile() {
-            let _ = p.save_audio_prefs(&audio);
+        } else if let Some(store) = self.store(cx) {
+            store.save_audio(&audio);
         }
         self.session.update(cx, |s, cx| s.bind_hotkeys(cx));
+        cx.notify();
+    }
+
+    /// Changes the sound settings, saved and used at once.
+    fn change_sounds(&self, f: impl FnOnce(&mut sounds::Preferences), cx: &mut Context<Self>) {
+        let Some(store) = self.store(cx) else {
+            return;
+        };
+        let mut p = store.sounds();
+        f(&mut p);
+        store.save_sounds(&p);
+        self.session.update(cx, |s, _| {
+            if let Some(sounds) = s.sounds.as_mut() {
+                sounds.prefs = p;
+            }
+        });
+        cx.notify();
+    }
+
+    /// Saves the hotkey list (and push to talk's key in the audio settings,
+    /// where the microphone reads it), then binds it.
+    fn set_hotkeys(&mut self, rows: Vec<Hotkey>, cx: &mut Context<Self>) {
+        let Some(store) = self.store(cx) else {
+            return;
+        };
+        let mut s = store.voice();
+        s.hotkeys = rows;
+        store.save_voice(&s);
+        let talk = s
+            .keys_for(HotkeyAction::PushToTalk)
+            .unwrap_or("")
+            .to_owned();
+        let mut a = self.audio(cx);
+        if a.ptt_key != talk {
+            a.ptt_key = talk;
+            self.set_audio(a, cx);
+        } else {
+            self.session.update(cx, |s, cx| s.bind_hotkeys(cx));
+        }
+        cx.notify();
+    }
+
+    fn change_voice(&self, f: impl FnOnce(&mut VoiceSettings), cx: &mut Context<Self>) {
+        let Some(store) = self.store(cx) else {
+            return;
+        };
+        let mut s = store.voice();
+        f(&mut s);
+        store.save_voice(&s);
+        self.session.update(cx, |s, cx| s.bind_hotkeys(cx));
+        cx.notify();
+    }
+
+    fn change_away(&self, f: impl FnOnce(&mut away::Preferences), cx: &mut Context<Self>) {
+        let Some(store) = self.store(cx) else {
+            return;
+        };
+        let mut p = store.away();
+        f(&mut p);
+        store.save_away(p);
         cx.notify();
     }
 
@@ -278,7 +550,14 @@ impl VoicePrefs {
             .read(cx)
             .connected_view()
             .and_then(|v| v.voice.devices.clone())
-            .unwrap_or_else(invid_core::audio_profile::list_devices)
+            .unwrap_or_else(|| {
+                if self.store.is_some() {
+                    // A preview lists no devices of the computer it runs on.
+                    Vec::new()
+                } else {
+                    invid_core::audio_profile::list_devices()
+                }
+            })
     }
 
     /// `VoiceAudio`: the microphone, when it transmits, a test, processing,
@@ -317,7 +596,7 @@ impl VoicePrefs {
         let a = audio.clone();
         let microphone = group(
             "Microphone",
-            [field(
+            [select_field(
                 "Microphone",
                 Select::new("vs-input", in_names, in_at)
                     .large()
@@ -481,19 +760,44 @@ impl VoicePrefs {
                 ));
             }
             Activation::Ptt => {
-                let key = (!audio.ptt_key.is_empty()).then(|| model::hotkey_label(&audio.ptt_key));
+                // `talkKey`: the first push-to-talk row with keys.
+                let talk = self
+                    .store(cx)
+                    .map(|s| s.voice().rows(&audio.ptt_key))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|h| h.action == HotkeyAction::PushToTalk && !h.keys.is_empty());
+                let key = talk.map(|h| model::hotkey_label(&h.keys));
                 transmit.push(
-                    row_text(
-                        div()
-                            .child("Push-to-talk key: ")
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(key.clone().unwrap_or_else(|| "not set".into())),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(theme::sp(10.))
+                        .child(
+                            row_text(
+                                div().child("Push-to-talk key: ").child(
+                                    div()
+                                        .font_weight(FontWeight::BOLD)
+                                        .child(key.clone().unwrap_or_else(|| "not set".into())),
+                                ),
                             )
                             .flex(),
-                    )
-                    .into_any_element(),
+                        )
+                        .child(
+                            Button::new(
+                                "vs-ptt-hotkeys",
+                                if key.is_some() {
+                                    "Change in Hotkeys"
+                                } else {
+                                    "Set a key in Hotkeys"
+                                },
+                            )
+                            .small()
+                            .on_click(|_, _, cx| {
+                                crate::screens::settings::request_tab("hotkeys", cx)
+                            }),
+                        )
+                        .into_any_element(),
                 );
                 if key.is_none() {
                     transmit.push(
@@ -528,7 +832,7 @@ impl VoicePrefs {
                 "Not transmitting"
             }
         } else {
-            "The test plays your microphone back to you. Use headphones to avoid echo."
+            "The test pauses your microphone in the channel. Use headphones to avoid echo."
         };
         let lit = open;
         let mut test_rows = vec![
@@ -602,7 +906,7 @@ impl VoicePrefs {
 
         let a = audio.clone();
         let mut playback = vec![
-            field(
+            select_field(
                 "Speakers",
                 Select::new("vs-output", out_names, out_at)
                     .large()
@@ -633,29 +937,19 @@ impl VoicePrefs {
                     )),
             ),
         ];
-        let session = self.session.read(cx);
-        if let Some(profile) = session.profile().cloned() {
-            let prefs = profile.sounds();
-            let volume = prefs.sound_volume;
+        if let Some(store) = self.store(cx) {
+            let volume = store.sounds().sound_volume;
             playback.push(field(
                 format!("Sound pack volume: {}%", (volume * 100.).round()),
-                Slider::new("vs-sound-volume", volume, 0., 1.)
+                Slider::new("vs-sound-pack-volume", volume, 0., 1.)
                     .step(0.05)
                     .label("Sound pack volume")
                     .on_change(style::owned(cx.listener(move |this, v: &f32, _, cx| {
-                        let mut p = prefs.clone();
-                        p.sound_volume = *v;
-                        let _ = p.save(&profile);
-                        this.session.update(cx, |s, _| {
-                            if let Some(sounds) = s.sounds.as_mut() {
-                                sounds.prefs.sound_volume = *v;
-                            }
-                        });
-                        cx.notify();
+                        this.change_sounds(|p| p.sound_volume = *v, cx);
                     }))),
             ));
         }
-        if session.sounds.is_some() {
+        {
             playback.push(
                 div()
                     .flex()
@@ -687,263 +981,651 @@ impl VoicePrefs {
             .child(group("Test", test_rows))
             .child(group("Processing", processing))
             .child(group("Playback", playback))
+            .child(self.troubleshooting(cx))
             .into_any_element()
     }
 
-    fn sounds_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(profile) = self.session.read(cx).profile().cloned() else {
-            return hint("Sign in to change sounds.");
+    /// `Troubleshooting`: Copy diagnostics, and the developer figures.
+    fn troubleshooting(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let session = self.session.read(cx);
+        let on = match session.connected_view() {
+            Some(v) => v.community.developer_on,
+            None => self.store(cx).is_some_and(|s| s.voice().developer_stats),
         };
-        let prefs = profile.sounds();
-        let packs = profile.sound_packs();
-        let mut names: Vec<String> = packs.iter().map(|(_, n)| n.clone()).collect();
-        let ids: Vec<String> = packs.iter().map(|(i, _)| i.clone()).collect();
-        if names.is_empty() {
-            names.push("Tones".into());
+        let mut rows = vec![settings_row(
+            "Copy a report of the app, the connection, your audio devices and recent errors, to paste into a bug report. It leaves out messages, people's names, keys and file names.",
+            [Button::new("vs-diagnostics", "Copy diagnostics")
+                .small()
+                .icon("content_copy")
+                .icon_size(theme::sp(18.))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let text = this.diagnostics(cx);
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    toast::show(
+                        Toast::done("Diagnostics copied", "Paste them into your bug report."),
+                        cx,
+                    );
+                }))
+                .into_any_element()],
+        )];
+        rows.push(
+            Switch::new("vs-dev", on, "Developer statistics")
+                .hint("Timing and connection figures from the voice engine, shown here while you're in voice and added to Copy diagnostics. They stay on this computer.")
+                .on_change(style::owned(cx.listener(|this, on: &bool, _, cx| {
+                    this.change_voice(|s| s.developer_stats = *on, cx);
+                    this.session
+                        .update(cx, |s, _| s.request(Request::DeveloperStats(*on)));
+                })))
+                .into_any_element(),
+        );
+        if on {
+            rows.push(self.developer_figures(cx));
         }
-        let at = ids.iter().position(|i| *i == prefs.sound_pack).unwrap_or(0);
-        let save = {
-            let profile = profile.clone();
-            move |p: invid_core::sounds::Preferences| {
-                let _ = p.save(&profile);
+        group("Troubleshooting", rows)
+    }
+
+    /// The diagnostics report: a fixed list of known values, as the
+    /// Advanced tab's (`crate::diagnostics`).
+    fn diagnostics(&self, cx: &App) -> String {
+        let session = self.session.read(cx);
+        let view = session.connected_view();
+        let voice = view.map(|v| v.voice.clone()).unwrap_or_default();
+        let profile = session
+            .profile()
+            .map(|p| p.voice_profile())
+            .unwrap_or_default();
+        let audio = self.audio(cx);
+        let devices = self.devices(cx);
+        let mut text = crate::diagnostics::voice_diagnostics(
+            view.is_some(),
+            &voice,
+            profile,
+            &audio,
+            &devices,
+        );
+        if let Some(v) = view.filter(|v| v.community.developer_on) {
+            text.push_str("Developer statistics:\n");
+            for (k, value) in &v.community.developer {
+                text.push_str(&format!("  {k}: {value}\n"));
             }
-        };
-        let (s1, s2, s3) = (save.clone(), save.clone(), save.clone());
-        let (p1, p2, p3) = (prefs.clone(), prefs.clone(), prefs.clone());
-        let mut events = Vec::new();
-        for (i, e) in invid_core::sounds::EVENTS.iter().enumerate() {
-            let on = prefs.enabled(e.id);
-            let p = prefs.clone();
-            let save = save.clone();
-            let id = e.id;
-            events.push(
-                Switch::new(("vs-sound", i), on, e.label)
-                    .on_change(style::owned(cx.listener(move |_, _: &bool, _, cx| {
-                        let mut p = p.clone();
-                        p.toggle(id);
-                        save(p);
-                        cx.notify();
-                    })))
-                    .into_any_element(),
-            );
         }
-        div()
+        text
+    }
+
+    /// `DeveloperStats`: the engine's figures while in voice.
+    fn developer_figures(&self, cx: &App) -> AnyElement {
+        let session = self.session.read(cx);
+        let Some(view) = session.connected_view() else {
+            return small("Join a voice channel to see figures. They update every second.");
+        };
+        let mut list = div()
             .flex()
             .flex_col()
-            .gap(theme::sp(24.))
-            .child(group(
-                "Sound pack",
-                [
+            .text_size(theme::TEXT_META)
+            .font(style::mono_font());
+        if let Some(s) = view.community.stats {
+            list = list
+                .child(format!(
+                    "sent {} ({}/s), loss {}",
+                    model::format_bytes(s.bytes_sent),
+                    model::format_bytes(s.rate_sent as u64),
+                    model::percent(s.loss_sent)
+                ))
+                .child(format!(
+                    "received {} ({}/s), loss {}",
+                    model::format_bytes(s.bytes_received),
+                    model::format_bytes(s.rate_received as u64),
+                    model::percent(s.loss_received)
+                ))
+                .child(format!("voice bitrate {} kbps", s.voice_bitrate / 1000));
+        }
+        if view.community.developer.is_empty() && view.community.stats.is_none() {
+            return small("Join a voice channel to see figures. They update every second.");
+        }
+        for (k, v) in &view.community.developer {
+            list = list.child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .child(k.clone())
+                    .child(format!("{v}")),
+            );
+        }
+        list.into_any_element()
+    }
+
+    /// `VoiceSounds`: the sound pack, which events play one, and the
+    /// mention sound.
+    fn sounds_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(store) = self.store(cx) else {
+            return small("Sign in to change sounds.");
+        };
+        let prefs = store.sounds();
+        let packs = store.sound_packs();
+        let names: Vec<String> = packs.iter().map(|(i, n)| pack_name(i, n)).collect();
+        let ids: Vec<String> = packs.iter().map(|(i, _)| i.clone()).collect();
+        let at = ids.iter().position(|i| *i == prefs.sound_pack).unwrap_or(0);
+        let off = prefs.sound_pack == "off";
+        // Added packs (not the 1.0.0 ones carried over) can be removed.
+        let custom = packs
+            .iter()
+            .find(|(i, _)| *i == prefs.sound_pack && i.starts_with("custom:"))
+            .cloned();
+        let mut pack_row = div()
+            .flex()
+            .items_center()
+            .gap(theme::sp(10.))
+            .child(
+                div().flex_1().min_w_0().child(
                     Select::new("vs-pack", names, at)
                         .large()
                         .label("Sound pack")
-                        .on_change(style::owned(cx.listener(move |_, i: &usize, _, cx| {
-                            let mut p = p1.clone();
-                            if let Some(id) = ids.get(*i) {
-                                p.sound_pack = id.clone();
+                        .on_change(style::owned(cx.listener(move |this, i: &usize, _, cx| {
+                            if let Some(id) = ids.get(*i).cloned() {
+                                this.change_sounds(|p| p.sound_pack = id, cx);
                             }
-                            s1(p);
-                            cx.notify();
-                        })))
-                        .into_any_element(),
-                    Slider::new("vs-sound-volume", prefs.sound_volume * 100., 0., 100.)
-                        .label("Sound volume")
-                        .on_change(style::owned(cx.listener(move |_, v: &f32, _, cx| {
-                            let mut p = p2.clone();
-                            p.sound_volume = v / 100.;
-                            s2(p);
-                            cx.notify();
-                        })))
-                        .into_any_element(),
-                    Slider::new("vs-mention-volume", prefs.mention_volume * 100., 0., 100.)
-                        .label("Mention volume")
-                        .on_change(style::owned(cx.listener(move |_, v: &f32, _, cx| {
-                            let mut p = p3.clone();
-                            p.mention_volume = v / 100.;
-                            s3(p);
-                            cx.notify();
-                        })))
-                        .into_any_element(),
-                ],
-            ))
-            .child(group("Play a sound when", events))
-            .into_any_element()
-    }
+                        }))),
+                ),
+            )
+            .child(
+                Button::new("vs-pack-add", "Add a pack…")
+                    .small()
+                    .icon("folder_open")
+                    .icon_size(theme::sp(18.))
+                    .title("Choose a folder of audio files named after the events, such as mic_muted.wav. Events without a file use the tone.")
+                    .on_click(cx.listener(|this, _, _, cx| this.add_pack(cx))),
+            );
+        if let Some((id, name)) = custom {
+            pack_row = pack_row.child(
+                IconButton::new("vs-pack-remove", "delete", format!("Remove {name}"))
+                    .medium()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(store) = this.store(cx)
+                            && let Err(e) = store.remove_pack(&id)
+                        {
+                            toast::show(Toast::danger("Couldn't remove the sound pack", e), cx);
+                            return;
+                        }
+                        this.change_sounds(|p| p.sound_pack = "tones".into(), cx);
+                    })),
+            );
+        }
 
-    fn hotkeys_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(profile) = self.session.read(cx).profile().cloned() else {
-            return hint("Sign in to change hotkeys.");
-        };
-        let settings = profile.voice_settings();
-        let audio = self.audio(cx);
-        let keys: Vec<(usize, String)> = HotkeyAction::ALL
+        // `everyEvent`: what differs from each event's default.
+        let events: Vec<&sounds::Event> = sounds::EVENTS
             .iter()
-            .enumerate()
-            .map(|(i, a)| {
-                let k = settings.keys_for(*a).map(str::to_owned).unwrap_or_else(|| {
-                    if *a == HotkeyAction::PushToTalk {
-                        audio.ptt_key.clone()
-                    } else {
-                        String::new()
-                    }
-                });
-                (i, k)
-            })
+            .filter(|e| e.id != "mention")
             .collect();
-        let refs: Vec<(usize, &str)> = keys.iter().map(|(i, k)| (*i, k.as_str())).collect();
-        let conflicts = model::hotkey_conflicts(&refs);
-        let status = self.session.read(cx).hotkeys.status.clone();
-        let global = settings.global_hotkeys;
-        let mut rows = Vec::new();
-        for (i, action) in HotkeyAction::ALL.iter().enumerate() {
-            let action = *action;
-            let k = &keys[i].1;
-            let recording = self.recording == Some(action);
-            let clash = conflicts.contains(&i);
-            rows.push(
+        let all_on = events.iter().all(|e| prefs.enabled(e.id));
+        let mut list = div()
+            .id("vs-sound-events")
+            .aria_label("Sound events")
+            .flex()
+            .flex_col()
+            .gap(theme::sp(4.))
+            .when(off, |d| d.opacity(0.5));
+        for (i, e) in events.iter().enumerate() {
+            let id = e.id;
+            list = list.child(
                 div()
                     .flex()
                     .items_center()
                     .gap(theme::sp(8.))
+                    .min_h(theme::sp(44.))
                     .child(
-                        div()
-                            .flex_1()
-                            .text_size(theme::TEXT_CONTROL)
-                            .child(action.label()),
+                        div().flex_1().min_w_0().child(
+                            Switch::new(("vs-sound", i), prefs.enabled(id) && !off, e.label)
+                                .hint(id)
+                                .hint_font(style::mono_font())
+                                .disabled(off)
+                                .on_change(style::owned(cx.listener(
+                                    move |this, _: &bool, _, cx| {
+                                        this.change_sounds(|p| p.toggle(id), cx);
+                                    },
+                                ))),
+                        ),
                     )
-                    .when(clash, |d| {
+                    .when(!off, |d| {
                         d.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(theme::sp(4.))
-                                .text_size(theme::TEXT_META)
-                                .text_color(theme::WARN)
-                                .child(Icon::new("warning").size(theme::sp(14.)).color(theme::WARN))
-                                .child("Also used by another action"),
-                        )
-                    })
-                    .child(
-                        Button::new(
-                            ("vs-hotkey", i),
-                            if recording {
-                                "Press keys…".to_string()
-                            } else if k.is_empty() {
-                                "Set".to_string()
-                            } else {
-                                model::hotkey_label(k)
-                            },
-                        )
-                        .small()
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.recording = Some(action);
-                                window.focus(&this.focus, cx);
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .when(!k.is_empty(), |d| {
-                        d.child(
-                            crate::ui::IconButton::new(
-                                ("vs-hotkey-clear", i),
-                                "close",
-                                format!("Clear {}", action.label()),
+                            IconButton::new(
+                                ("vs-sound-play", i),
+                                "play_arrow",
+                                format!("Play: {}", e.label),
                             )
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.set_hotkey(action, "", cx)),
-                            ),
+                            .medium()
+                            .on_click(cx.listener(move |this, _, _, cx| this.play(id, cx))),
                         )
-                    })
-                    .into_any_element(),
+                    }),
             );
         }
-        let p = profile.clone();
+        let mention = prefs.mention_sound;
         div()
             .flex()
             .flex_col()
             .gap(theme::sp(24.))
+            .child(group("Sound pack", [select_field("Sound pack", pack_row)]))
             .child(group(
-                "Hotkeys",
+                "Events",
                 [
-                    Switch::new("vs-global", global, "Work while Invid isn't focused")
-                        .hint(if status.is_empty() {
-                            SharedString::default()
-                        } else {
-                            status.into()
-                        })
-                        .on_change(style::owned(cx.listener(move |this, on: &bool, _, cx| {
-                            let mut s = p.voice_settings();
-                            s.global_hotkeys = *on;
-                            let _ = p.save_voice_settings(&s);
-                            this.session.update(cx, |s, cx| s.bind_hotkeys(cx));
-                            cx.notify();
-                        })))
-                        .into_any_element(),
-                    hint("Click a hotkey, then press the keys. Escape cancels; Backspace clears."),
+                    settings_row(
+                        "Sound events",
+                        [Button::new(
+                            "vs-sounds-all",
+                            if all_on {
+                                "Switch all off"
+                            } else {
+                                "Switch all on"
+                            },
+                        )
+                        .small()
+                        .disabled(off)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.change_sounds(|p| p.set_all(!all_on), cx);
+                        }))
+                        .into_any_element()],
+                    ),
+                    list.into_any_element(),
                 ],
             ))
-            .child(group("Actions", rows))
+            .child(group(
+                "Mention sound",
+                [
+                    Switch::new("vs-mention", mention, "Mention sound")
+                        .hint("Played when someone mentions you, whatever the sound pack.")
+                        .on_change(style::owned(cx.listener(|this, on: &bool, _, cx| {
+                            this.change_sounds(|p| p.mention_sound = *on, cx);
+                        })))
+                        .into_any_element(),
+                    field(
+                        "Mention sound volume",
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(theme::sp(10.))
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Slider::new("vs-mention-volume", prefs.mention_volume, 0., 1.)
+                                        .step(0.05)
+                                        .label("Mention sound volume")
+                                        .disabled(!mention)
+                                        .on_change(style::owned(cx.listener(
+                                            |this, v: &f32, _, cx| {
+                                                this.change_sounds(|p| p.mention_volume = *v, cx);
+                                            },
+                                        ))),
+                                ),
+                            )
+                            .child(
+                                Button::new("vs-mention-play", "Play")
+                                    .small()
+                                    .icon("play_arrow")
+                                    .icon_size(theme::sp(18.))
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.play("mention", cx)),
+                                    ),
+                            ),
+                    ),
+                ],
+            ))
             .into_any_element()
     }
 
-    /// Binds an action; push to talk also sets the audio settings' key.
-    fn set_hotkey(&mut self, action: HotkeyAction, keys: &str, cx: &mut Context<Self>) {
-        let Some(profile) = self.session.read(cx).profile().cloned() else {
-            return;
-        };
-        let mut s = profile.voice_settings();
-        hotkeys::bind(&mut s, action, keys);
-        let _ = profile.save_voice_settings(&s);
-        if action == HotkeyAction::PushToTalk {
-            let mut a = self.audio(cx);
-            a.ptt_key = keys.to_owned();
-            self.set_audio(a, cx);
-        } else {
-            self.session.update(cx, |s, cx| s.bind_hotkeys(cx));
+    /// Plays an event's sound as a preview, whatever is switched off.
+    fn play(&self, id: &str, cx: &App) {
+        if let Some(s) = self.session.read(cx).sounds.as_ref() {
+            s.player.play(&s.prefs, id, true, &s.output);
         }
-        self.recording = None;
-        cx.notify();
     }
 
+    /// `Add a pack…`: a folder of audio files named after the events.
+    fn add_pack(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.store(cx) else {
+            return;
+        };
+        let dialog = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Add pack".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = dialog.await else {
+                return;
+            };
+            let Some(folder) = paths.into_iter().next() else {
+                return;
+            };
+            let files: Vec<PathBuf> = std::fs::read_dir(&folder)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file())
+                .take(256)
+                .collect();
+            let added = store.import_pack(files);
+            let _ = this.update(cx, |this, cx| match added {
+                Ok(id) => this.change_sounds(|p| p.sound_pack = id, cx),
+                Err(e) => toast::show(Toast::danger("Couldn't add the sound pack", e), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// `Hotkeys`: 1.0.0's list (an action, its keys, remove), Add hotkey,
+    /// and whether they work while another app has the focus.
+    fn hotkeys_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(store) = self.store(cx) else {
+            return small("Sign in to change hotkeys.");
+        };
+        if self.capturing.is_some() && !self.focus.is_focused(window) {
+            // The focus moved away: as 1.0.0's blur, recording stops.
+            self.capturing = None;
+        }
+        let settings = store.voice();
+        let audio = self.audio(cx);
+        let rows = settings.rows(&audio.ptt_key);
+        let refs: Vec<(usize, &str)> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, h)| (i, h.keys.as_str()))
+            .collect();
+        let clashes = model::hotkey_conflicts(&refs);
+        let session = self.session.read(cx);
+        let connected = session.connected_view().is_some();
+        let bound = &session.hotkeys;
+        let global = settings.global_hotkeys;
+        let labels: Vec<&'static str> = HotkeyAction::ALL.iter().map(|a| a.label()).collect();
+
+        let mut group_rows: Vec<AnyElement> = Vec::new();
+        if rows.is_empty() {
+            group_rows.push(small(
+                "No hotkeys yet. Add one to mute, talk or switch microphone from the keyboard.",
+            ));
+        }
+        if global && let Some(note) = &bound.note {
+            group_rows.push(small(note.clone()));
+        }
+        let mut list = div()
+            .id("vs-hotkeys")
+            .aria_label("Hotkeys")
+            .flex()
+            .flex_col()
+            .gap(theme::sp(4.));
+        for (index, row) in rows.iter().enumerate() {
+            let label = row.action.label();
+            let at = HotkeyAction::ALL
+                .iter()
+                .position(|a| *a == row.action)
+                .unwrap_or(0);
+            let capturing = self.capturing == Some(index);
+            let keys_text = if capturing {
+                "Press keys…".to_string()
+            } else if row.keys.is_empty() {
+                "Not set".to_string()
+            } else {
+                model::hotkey_label(&row.keys)
+            };
+            let mut notes: Vec<String> = Vec::new();
+            if clashes.contains(&index) {
+                notes.push("These keys are bound twice; both actions will run.".into());
+            }
+            if !row.keys.is_empty() && bound.failed.contains(&row.keys) {
+                notes.push(format!(
+                    "{}, so they only work while Invid Desktop has the focus.",
+                    if cfg!(target_os = "linux") {
+                        "Your desktop didn't take these keys"
+                    } else {
+                        "Another app holds these keys"
+                    }
+                ));
+            }
+            if let Some((_, trigger)) = bound.triggers.iter().find(|(k, _)| *k == row.keys) {
+                notes.push(format!(
+                    "Your desktop triggers this with {trigger}. Change it in your desktop's keyboard settings."
+                ));
+            }
+            if global && hotkeys::bare(&row.keys) {
+                notes.push("A single key is taken from other apps while you are connected. Pick a key you don't type with, or add Ctrl, Alt or Shift.".into());
+            }
+            let edit = rows.clone();
+            let remove = rows.clone();
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(theme::sp(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(theme::sp(8.))
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Select::new(("vs-hotkey-action", index), labels.clone(), at)
+                                        .label(format!("Action for hotkey {}", index + 1))
+                                        .on_change(style::owned(cx.listener(
+                                            move |this, i: &usize, _, cx| {
+                                                let mut rows = edit.clone();
+                                                if let (Some(row), Some(action)) =
+                                                    (rows.get_mut(index), HotkeyAction::ALL.get(*i))
+                                                {
+                                                    row.action = *action;
+                                                }
+                                                this.set_hotkeys(rows, cx);
+                                            },
+                                        ))),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .id(("vs-hotkey-keys", index))
+                                    .role(gpui::Role::Button)
+                                    .aria_label(if capturing {
+                                        format!("Press the keys for {label}")
+                                    } else {
+                                        format!("Keys for {label}: {keys_text}")
+                                    })
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .justify_center()
+                                    .min_w(theme::sp(140.))
+                                    .min_h(theme::CONTROL_SM)
+                                    .px(theme::sp(10.))
+                                    .border_1()
+                                    .rounded(theme::RADIUS_CONTROL)
+                                    .border_color(if capturing {
+                                        theme::ACCENT_LINE
+                                    } else {
+                                        theme::CONTROL_BORDER
+                                    })
+                                    .bg(if capturing {
+                                        theme::ACCENT_TINT
+                                    } else {
+                                        theme::RAISED
+                                    })
+                                    .text_size(theme::TEXT_CONTROL)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::TEXT)
+                                    .font_features(theme::tabular_nums())
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .when(!capturing, |d| {
+                                        d.hover(|s| {
+                                            s.border_color(theme::CONTROL_HOVER).bg(theme::OVERLAY)
+                                        })
+                                    })
+                                    .child(keys_text)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.capturing = if this.capturing == Some(index) {
+                                            None
+                                        } else {
+                                            Some(index)
+                                        };
+                                        window.focus(&this.focus, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                IconButton::new(
+                                    ("vs-hotkey-remove", index),
+                                    "delete",
+                                    format!("Remove hotkey for {label}"),
+                                )
+                                .medium()
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        let mut rows = remove.clone();
+                                        if index < rows.len() {
+                                            rows.remove(index);
+                                        }
+                                        this.capturing = None;
+                                        this.set_hotkeys(rows, cx);
+                                    },
+                                )),
+                            ),
+                    )
+                    .children(notes.into_iter().map(|n| {
+                        div()
+                            .text_size(theme::sp(12.))
+                            .line_height(theme::sp(18.))
+                            .text_color(theme::TEXT_3)
+                            .child(n)
+                    })),
+            );
+        }
+        group_rows.push(list.into_any_element());
+        let add = rows.clone();
+        group_rows.push(
+            div()
+                .flex()
+                .child(
+                    Button::new("vs-hotkey-add", "Add hotkey")
+                        .small()
+                        .icon("add")
+                        .icon_size(theme::sp(18.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let mut rows = add.clone();
+                            rows.push(Hotkey {
+                                action: VoiceSettings::unused_action(&rows),
+                                keys: String::new(),
+                            });
+                            this.set_hotkeys(rows, cx);
+                        })),
+                )
+                .into_any_element(),
+        );
+        let mut other = vec![
+            Switch::new("vs-global", global, "Work while another app has the focus")
+                .hint("Hotkeys are active only while you are connected to a server. Mouse buttons cannot be bound.")
+                .on_change(style::owned(cx.listener(|this, on: &bool, _, cx| {
+                    this.change_voice(|s| s.global_hotkeys = *on, cx);
+                })))
+                .into_any_element(),
+        ];
+        if !connected {
+            other.push(small("Connect to a server to try your hotkeys."));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(theme::sp(24.))
+            .child(group("Hotkeys", group_rows))
+            .child(group("While in another app", other))
+            .into_any_element()
+    }
+
+    /// A key pressed while a row records: Escape cancels; a combination
+    /// sets the row's keys. Lone modifiers wait for the key.
     fn record(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(action) = self.recording else { return };
+        let Some(index) = self.capturing else { return };
+        cx.stop_propagation();
         if event.is_held {
             return;
         }
-        match event.keystroke.key.as_str() {
-            "escape" => {
-                self.recording = None;
-                cx.notify();
-            }
-            "backspace" => self.set_hotkey(action, "", cx),
-            _ => {
-                if let Some(keys) = hotkeys::shortcut(&event.keystroke) {
-                    self.set_hotkey(action, &keys, cx);
-                }
-            }
+        if event.keystroke.key == "escape" {
+            self.capturing = None;
+            cx.notify();
+            return;
         }
-        cx.stop_propagation();
+        let Some(keys) = hotkeys::shortcut(&event.keystroke) else {
+            return;
+        };
+        let Some(store) = self.store(cx) else { return };
+        let mut rows = store.voice().rows(&self.audio(cx).ptt_key);
+        if let Some(row) = rows.get_mut(index) {
+            row.keys = keys;
+        }
+        self.capturing = None;
+        self.set_hotkeys(rows, cx);
     }
 
-    fn away_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(profile) = self.session.read(cx).profile().cloned() else {
-            return hint("Sign in to change away settings.");
+    /// `Away`: mute carried over, going away when idle, the away message
+    /// and muting while away.
+    fn away_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(store) = self.store(cx) else {
+            return small("Sign in to change away settings.");
         };
-        let prefs = profile.away_preferences();
-        let choices: [(u16, &str); 6] = [
-            (0, "Never"),
-            (5, "5 minutes"),
-            (10, "10 minutes"),
-            (15, "15 minutes"),
-            (30, "30 minutes"),
-            (60, "1 hour"),
-        ];
-        let at = choices
+        let prefs = store.away();
+        let voice = store.voice();
+        let field_entity = match &self.away_message {
+            Some(f) => f.clone(),
+            None => {
+                let f = cx.new(|cx| {
+                    TextField::new(cx)
+                        .chrome(FieldChrome::Large)
+                        .label("Away message")
+                        .placeholder("Shown beside your name, such as Back in 5")
+                });
+                let text = voice.away_message.clone();
+                f.update(cx, |f, cx| f.set_value(&text, cx));
+                let sub = cx.subscribe(&f, |this: &mut Self, f, e: &FieldEvent, cx| {
+                    if !matches!(e, FieldEvent::Changed) {
+                        return;
+                    }
+                    let text: String = f
+                        .read(cx)
+                        .value()
+                        .chars()
+                        .take(invid_core::community::AWAY_MAX)
+                        .collect();
+                    let session = this.session.read(cx);
+                    if session.connected_view().is_some() {
+                        // Saved by the session, and used for the next away.
+                        session.send(Command::Community(Request::AwayMessage(text)));
+                    } else {
+                        this.change_voice(|s| s.away_message = text, cx);
+                    }
+                });
+                self._subscriptions.push(sub);
+                self.away_message = Some(f.clone());
+                f
+            }
+        };
+        let _ = window;
+        let choices: [u16; 6] = [0, 5, 10, 15, 30, 60];
+        let names: Vec<String> = choices
             .iter()
-            .position(|(m, _)| *m == prefs.minutes)
-            .unwrap_or(2);
-        let (pa, pb) = (profile.clone(), profile.clone());
+            .map(|m| {
+                if *m == 0 {
+                    "Never".into()
+                } else {
+                    format!("After {m} minutes")
+                }
+            })
+            .collect();
+        let mut names = names;
+        let mut minutes: Vec<u16> = choices.to_vec();
+        // A value set outside these choices (1.0.0 kept any) stays listed.
+        let at = match minutes.iter().position(|m| *m == prefs.minutes) {
+            Some(at) => at,
+            None => {
+                minutes.push(prefs.minutes);
+                names.push(format!("After {} minutes", prefs.minutes));
+                minutes.len() - 1
+            }
+        };
         div()
             .flex()
             .flex_col()
@@ -951,22 +1633,39 @@ impl VoicePrefs {
             .child(group(
                 "Away",
                 [
-                    Select::new("vs-away", choices.map(|(_, l)| l), at)
-                        .large()
-                        .label("Go away after no activity for")
-                        .on_change(style::owned(cx.listener(move |_, i: &usize, _, cx| {
-                            let mut p = pa.away_preferences();
-                            p.minutes = choices[*i].0;
-                            let _ = pa.save_away_preferences(p);
-                            cx.notify();
+                    Switch::new("vs-remember-mute", voice.remember_mute, "Remember mute and deafen")
+                        .hint("Connect muted or deafened if you were when you last left.")
+                        .on_change(style::owned(cx.listener(|this, on: &bool, _, cx| {
+                            this.change_voice(|s| s.remember_mute = *on, cx);
                         })))
                         .into_any_element(),
-                    Switch::new("vs-away-mute", prefs.mute, "Mute my microphone while away")
-                        .on_change(style::owned(cx.listener(move |_, on: &bool, _, cx| {
-                            let mut p = pb.away_preferences();
-                            p.mute = *on;
-                            let _ = pb.save_away_preferences(p);
-                            cx.notify();
+                    select_field(
+                        "Go away when idle",
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(theme::sp(6.))
+                            .child(
+                                Select::new("vs-away", names, at)
+                                    .large()
+                                    .label("Go away when idle")
+                                    .on_change(style::owned(cx.listener(
+                                        move |this, i: &usize, _, cx| {
+                                            if let Some(m) = minutes.get(*i).copied() {
+                                                this.change_away(|p| p.minutes = m, cx);
+                                            }
+                                        },
+                                    ))),
+                            )
+                            .child(small(
+                                "Idle means no keyboard or mouse input and no talking. You come back as soon as you return.",
+                            )),
+                    ),
+                    field("Away message", field_entity),
+                    Switch::new("vs-away-mute", prefs.mute, "Mute and deafen while away")
+                        .hint("Your microphone and speakers come back on when you return.")
+                        .on_change(style::owned(cx.listener(|this, on: &bool, _, cx| {
+                            this.change_away(|p| p.mute = *on, cx);
                         })))
                         .into_any_element(),
                 ],
@@ -974,208 +1673,308 @@ impl VoicePrefs {
             .into_any_element()
     }
 
+    /// `VoiceNotifications`: the connected server's, apart from Invid.au's.
     fn notifications_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let after = small(
+            "Voice server notifications are separate from Invid.au's messages. Mute all notifications (Messages tab, or the tray menu) silences both.",
+        );
+        let store = self.store(cx);
         let session = self.session.read(cx);
-        let Some(view) = session.connected_view() else {
-            return hint("Connect to a server to choose its notifications.");
-        };
-        let Some(profile) = session.profile().cloned() else {
-            return hint("");
+        let (Some(view), Some(store)) = (session.connected_view(), store) else {
+            return paragraphs([
+                small("Connect to a server to change its notifications."),
+                after,
+            ]);
         };
         let server = view.community.server.id.clone();
         let name = view.community.server.name.clone();
-        let prefs = profile.server_notify(&server);
-        let at = match prefs.level {
-            NotifyLevel::All => 0,
-            NotifyLevel::Mentions => 1,
-            NotifyLevel::Nothing => 2,
-        };
+        let prefs = store.notify(&server);
         let send = {
             let session = self.session.clone();
-            move |p: invid_core::voice_settings::ServerNotify, cx: &mut App| {
+            move |f: &dyn Fn(&mut ServerNotify), p: &ServerNotify, cx: &mut App| {
+                let mut p = p.clone();
+                f(&mut p);
                 session.read(cx).send(Command::Notify(p));
             }
         };
-        let (s1, s2, s3, s4) = (send.clone(), send.clone(), send.clone(), send.clone());
-        let (p1, p2, p3, p4) = (prefs.clone(), prefs.clone(), prefs.clone(), prefs.clone());
-        div()
-            .flex()
-            .flex_col()
-            .gap(theme::sp(24.))
-            .child(group(
-                "This server",
+        let send = Rc::new(send);
+        let level = |id: NotifyLevel, label: &'static str, about: &'static str| {
+            let (send, p) = (send.clone(), prefs.clone());
+            let pick: crate::ui::Handler = Rc::new(move |_, cx| send(&|p| p.level = id, &p, cx));
+            (label, about, prefs.level == id, pick)
+        };
+        let levels = vec![
+            level(
+                NotifyLevel::All,
+                "All messages",
+                "A notification for every message in the channels you can see.",
+            ),
+            level(
+                NotifyLevel::Mentions,
+                "Only @mentions",
+                "Only when someone mentions you, your role, @everyone or @here.",
+            ),
+            level(
+                NotifyLevel::Nothing,
+                "Nothing",
+                "No notifications from this server.",
+            ),
+        ];
+        let switch = |id: &'static str,
+                      on: bool,
+                      label: &'static str,
+                      hint: &'static str,
+                      f: fn(&mut ServerNotify, bool)| {
+            let (send, p) = (send.clone(), prefs.clone());
+            Switch::new(id, on, label)
+                .hint(hint)
+                .on_change(move |on: bool, _, cx| send(&|p| f(p, on), &p, cx))
+                .into_any_element()
+        };
+        paragraphs([
+            group(
+                name.clone(),
                 [
-                    div()
-                        .text_size(theme::TEXT_CONTROL)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(name)
-                        .into_any_element(),
-                    Segmented::new(
-                        "vs-notify",
-                        ["All messages", "Only @mentions", "Nothing"],
-                        at,
-                    )
-                    .on_change(style::owned(cx.listener(move |_, i: &usize, _, cx| {
-                        let mut p = p1.clone();
-                        p.level = match i {
-                            0 => NotifyLevel::All,
-                            1 => NotifyLevel::Mentions,
-                            _ => NotifyLevel::Nothing,
-                        };
-                        s1(p, cx);
-                    })))
-                    .into_any_element(),
-                    Switch::new(
+                    modes("vs-notify", format!("Notifications for {name}"), levels),
+                    switch(
                         "vs-everyone",
                         prefs.suppress_everyone,
                         "Suppress @everyone and @here",
-                    )
-                    .on_change(style::owned(cx.listener(move |_, on: &bool, _, cx| {
-                        let mut p = p2.clone();
-                        p.suppress_everyone = *on;
-                        s2(p, cx);
-                    })))
-                    .into_any_element(),
-                    Switch::new(
+                        "They no longer count as mentioning you.",
+                        |p, on| p.suppress_everyone = on,
+                    ),
+                    switch(
                         "vs-roles",
                         prefs.suppress_roles,
-                        "Suppress all role @mentions",
-                    )
-                    .on_change(style::owned(cx.listener(move |_, on: &bool, _, cx| {
-                        let mut p = p3.clone();
-                        p.suppress_roles = *on;
-                        s3(p, cx);
-                    })))
-                    .into_any_element(),
-                    Switch::new("vs-mute-server", prefs.muted, "Mute this server")
-                        .on_change(style::owned(cx.listener(move |_, on: &bool, _, cx| {
-                            let mut p = p4.clone();
-                            p.muted = *on;
-                            s4(p, cx);
-                        })))
-                        .into_any_element(),
+                        "Suppress role mentions",
+                        "Mentions of your roles no longer count as mentioning you.",
+                        |p, on| p.suppress_roles = on,
+                    ),
+                    switch(
+                        "vs-mute-server",
+                        prefs.muted,
+                        "Mute this server",
+                        "No notifications and no unread highlights. Channels can be set apart from their right-click menu.",
+                        |p, on| p.muted = on,
+                    ),
                 ],
-            ))
-            .into_any_element()
+            ),
+            after,
+        ])
     }
 
+    /// `Security`: your security code and devices on the connected server,
+    /// resetting this computer's keys there, and the codec credit.
     fn security_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let session = self.session.read(cx);
         let Some(view) = session.connected_view() else {
-            return hint("Connect to a server to see its security codes and your devices there.");
+            return paragraphs(
+                [
+                    Some(small(
+                        "Connect to a server to see your security code and devices there.",
+                    )),
+                    codec_notice(),
+                ]
+                .into_iter()
+                .flatten(),
+            );
         };
+        let index = session.live.as_ref().map(|l| l.index);
+        let server = view.community.server.name.clone();
+        let label = session.viewed_name();
         let security = view.community.security.clone();
-        let developer = view.community.developer.clone();
-        let on = view.community.developer_on;
-        let stats = view.community.stats;
-        let mut rows = vec![
-            hint(
-                "Others compare your security code with what their app shows for you. If they match, nobody is in between.",
-            ),
-            super::screen::fingerprint_box(
-                security
-                    .own_code
-                    .clone()
-                    .unwrap_or_else(|| "Loading…".into()),
-            )
-            .into_any_element(),
-        ];
-        for d in &security.own_devices {
-            rows.push(
+        let mut code = vcode("lock", "Your security code");
+        code = match &security.own_code {
+            None => code.child(super::dialogs::muted("Working out the security code…")),
+            Some(c) => code.child(super::dialogs::code_digits(c)),
+        };
+        code = code.child(super::dialogs::code_hint(
+            "Check your device list and compare this code with another trusted device before confirming.",
+        ));
+        let mut devices = vcode("devices", "Your devices on this server");
+        if security.own_devices.is_empty() {
+            devices = devices.child(super::dialogs::muted("None registered yet."));
+        }
+        let count = security.own_devices.len();
+        for (i, d) in security.own_devices.iter().enumerate() {
+            let added = invid_core::local_time::date_time(d.created_at as i64);
+            let id = d.device_id.clone();
+            devices = devices.child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(theme::sp(8.))
-                    .text_size(theme::TEXT_META)
-                    .child(
-                        Icon::new("devices")
-                            .size(theme::sp(16.))
-                            .color(theme::TEXT_3),
-                    )
+                    .justify_between()
+                    .gap(theme::sp(16.))
+                    .min_h(theme::sp(36.))
+                    .py(theme::sp(4.))
+                    .when(i + 1 < count, |d| {
+                        d.border_b_1().border_color(theme::BORDER)
+                    })
                     .child(
                         div()
-                            .flex_1()
-                            .font(style::mono_font())
-                            .truncate()
-                            .child(d.device_id.clone()),
+                            .text_size(theme::TEXT_CONTROL)
+                            .text_color(theme::TEXT_3)
+                            .child(format!("Added {added}")),
                     )
-                    .when(d.current, |e| {
-                        e.child(div().text_color(theme::ONLINE).child("This device"))
-                    })
-                    .into_any_element(),
+                    .child(if d.current {
+                        div()
+                            .text_size(theme::TEXT_CONTROL)
+                            .text_color(theme::TEXT_3)
+                            .child("This computer")
+                            .into_any_element()
+                    } else {
+                        Button::new(("vs-device-remove", i), "Remove")
+                            .small()
+                            .ghost()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.ask = Some(Ask::RemoveDevice(id.clone()));
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    }),
             );
         }
-        let mut dev = vec![
-            Switch::new("vs-dev", on, "Show developer figures")
-                .on_change(style::owned(cx.listener(|this, on: &bool, _, cx| {
-                    this.session
-                        .update(cx, |s, _| s.request(Request::DeveloperStats(*on)));
-                })))
-                .into_any_element(),
+        devices = devices.child(super::dialogs::code_hint(
+            "Devices unseen for 90 days are removed by the server.",
+        ));
+        let mut items = vec![
+            Some(code.into_any_element()),
+            Some(small(format!(
+                "Encryption keys are per server: this is {server}."
+            ))),
+            Some(devices.into_any_element()),
         ];
-        if on {
-            if let Some(s) = stats {
-                dev.push(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .text_size(theme::TEXT_META)
-                        .font(style::mono_font())
-                        .child(format!(
-                            "sent {} ({}/s), loss {}",
-                            model::format_bytes(s.bytes_sent),
-                            model::format_bytes(s.rate_sent as u64),
-                            model::percent(s.loss_sent)
-                        ))
-                        .child(format!(
-                            "received {} ({}/s), loss {}",
-                            model::format_bytes(s.bytes_received),
-                            model::format_bytes(s.rate_received as u64),
-                            model::percent(s.loss_received)
-                        ))
-                        .child(format!("voice bitrate {} kbps", s.voice_bitrate / 1000))
-                        .into_any_element(),
-                );
-            }
-            for (k, v) in developer {
-                dev.push(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .text_size(theme::TEXT_META)
-                        .font(style::mono_font())
-                        .child(k)
-                        .child(format!("{v}"))
-                        .into_any_element(),
-                );
-            }
+        if let Some(index) = index {
+            items.push(Some(
+                vcode("key", "Reset keys for this server")
+                    .child(small(format!(
+                        "If this computer's keys for {label} stop working (after {} or a reinstall), give it a new device here. You are reconnected.",
+                        if cfg!(target_os = "linux") {
+                            "a keyring reset"
+                        } else {
+                            "a Windows profile change"
+                        }
+                    )))
+                    .child(
+                        div().flex().child(
+                            Button::new("vs-reset-keys", "Reset keys for this server")
+                                .small()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.ask = Some(Ask::ResetKeys(index));
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                    .into_any_element(),
+            ));
         }
+        items.push(codec_notice());
         div()
             .flex()
             .flex_col()
-            .gap(theme::sp(24.))
-            .child(group("Your security code", rows))
-            .child(group("Developer", dev))
+            .children(items.into_iter().flatten())
             .into_any_element()
+    }
+
+    /// The question a Security button asked, over the dialog.
+    fn ask_dialog(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let ask = self.ask.clone()?;
+        let confirm = match &ask {
+            Ask::RemoveDevice(id) => {
+                let added = self
+                    .session
+                    .read(cx)
+                    .connected_view()
+                    .and_then(|v| {
+                        v.community
+                            .security
+                            .own_devices
+                            .iter()
+                            .find(|d| d.device_id == *id)
+                            .map(|d| invid_core::local_time::date_time(d.created_at as i64))
+                    })
+                    .unwrap_or_default();
+                Confirm {
+                    title: "Remove device".into(),
+                    body: format!("Remove the device added {added}? It won't get keys for new messages or voice on this server. If it connects again it is added back as a new device.").into(),
+                    label: "Remove".into(),
+                }
+            }
+            Ask::ResetKeys(_) => super::screen::reset_confirm(&self.session.read(cx).viewed_name()),
+        };
+        let this = cx.entity().downgrade();
+        let close = this.clone();
+        Some(
+            ConfirmDialog::new(
+                "vs-confirm",
+                confirm,
+                move |_, cx| {
+                    let _ = close.update(cx, |v, cx| {
+                        v.ask = None;
+                        cx.notify();
+                    });
+                },
+                move |_, cx| {
+                    let _ = this.update(cx, |v, cx| {
+                        match v.ask.take() {
+                            Some(Ask::RemoveDevice(id)) => v
+                                .session
+                                .update(cx, |s, _| s.request(Request::RemoveDevice(id))),
+                            Some(Ask::ResetKeys(index)) => {
+                                v.session.update(cx, |s, cx| s.reset_keys(index, cx))
+                            }
+                            None => {}
+                        }
+                        cx.notify();
+                    });
+                },
+            )
+            .into_any_element(),
+        )
     }
 }
 
+/// `.vcode`: a titled section under a rule.
+fn vcode(icon: &'static str, title: &'static str) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(theme::sp(8.))
+        .mt(theme::sp(16.))
+        .pt(theme::sp(14.))
+        .border_t_1()
+        .border_color(theme::BORDER)
+        .child(super::dialogs::code_title(icon, title))
+}
+
+/// `CodecNotice`: on Linux, screen shares use Cisco's OpenH264, which the
+/// app downloads, and Cisco's terms ask for this credit.
+fn codec_notice() -> Option<AnyElement> {
+    cfg!(target_os = "linux").then(|| {
+        small(
+            "Screen shares use the OpenH264 Video Codec provided by Cisco Systems, Inc. Invid Desktop downloads it from Cisco the first time you watch or share a screen, and checks it before use.",
+        )
+    })
+}
+
 impl Render for VoicePrefs {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match self.tab {
             "sounds" => self.sounds_tab(cx),
-            "hotkeys" => self.hotkeys_tab(cx),
-            "away" => self.away_tab(cx),
+            "hotkeys" => self.hotkeys_tab(window, cx),
+            "away" => self.away_tab(window, cx),
             "notifications" => self.notifications_tab(cx),
             "security" => self.security_tab(cx),
             _ => self.audio_tab(cx),
         };
+        let ask = self.ask_dialog(cx);
         div()
             .id("voice-settings")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::record))
             .w_full()
             .child(body)
+            .children(ask)
     }
 }
 
@@ -1190,5 +1989,11 @@ mod meter_tests {
         assert_eq!(meter_share(-35.), 0.5);
         assert_eq!(meter_share(-100.), 0.);
         assert_eq!(meter_share(6.), 1.);
+    }
+
+    #[test]
+    fn packs_carry_1_0_0_s_names() {
+        assert_eq!(pack_name("off", "Off"), "No sounds");
+        assert_eq!(pack_name("tones", "Tones"), "Tones");
     }
 }
