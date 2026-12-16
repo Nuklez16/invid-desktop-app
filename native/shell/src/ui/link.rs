@@ -18,6 +18,7 @@ pub struct Link {
     quiet: bool,
     size: Option<gpui::Rems>,
     colour: Option<gpui::Rgba>,
+    underline: Option<gpui::Rgba>,
     on_click: Option<Click>,
 }
 
@@ -29,6 +30,7 @@ impl Link {
             quiet: false,
             size: None,
             colour: None,
+            underline: None,
             on_click: None,
         }
     }
@@ -48,6 +50,13 @@ impl Link {
     /// accent's text colour).
     pub fn colour(mut self, colour: gpui::Rgba) -> Self {
         self.colour = Some(colour);
+        self
+    }
+
+    /// The underline's colour at rest when not `--ui-control-hover`, as
+    /// `.setup__terms-link` (its text colour).
+    pub fn underline(mut self, colour: gpui::Rgba) -> Self {
+        self.underline = Some(colour);
         self
     }
 
@@ -85,7 +94,7 @@ impl RenderOnce for Link {
             .text_color(colour)
             .line_height(gpui::relative(1.5))
             .text_decoration_1()
-            .text_decoration_color(theme::CONTROL_HOVER)
+            .text_decoration_color(self.underline.unwrap_or(theme::CONTROL_HOVER))
             .hover(|s| {
                 s.text_color(theme::ACCENT_TEXT)
                     .text_decoration_color(theme::ACCENT_TEXT)

@@ -157,6 +157,11 @@ pub struct TextField {
     /// reach the field, as in a padded textarea).
     bare_padding: gpui::Rems,
     disabled: bool,
+    /// Selectable and copyable, never changed by typing.
+    read_only: bool,
+    /// Drawn with the accent's line, as `aria-invalid` fields are.
+    invalid: bool,
+    text_colour: gpui::Rgba,
     /// Multi-line fields grow with their text up to this many pixels.
     max_height: Option<gpui::Rems>,
     text_size: Option<gpui::Rems>,
@@ -249,6 +254,9 @@ impl TextField {
             trailing_space: false,
             bare_padding: sp(0.),
             disabled: false,
+            read_only: false,
+            invalid: false,
+            text_colour: theme::TEXT,
             max_height: None,
             text_size: None,
             underlines: Vec::new(),
@@ -275,6 +283,19 @@ impl TextField {
     /// The accessible name, when no visible label names the field.
     pub fn label(mut self, text: impl Into<SharedString>) -> Self {
         self.label = text.into();
+        self
+    }
+
+    /// Selectable but not editable (`readonly`). Its focus shows only when
+    /// the keyboard put it there, as `:focus-visible`.
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
+    }
+
+    /// The value's colour, when not `--ui-text`.
+    pub fn text_colour(mut self, colour: gpui::Rgba) -> Self {
+        self.text_colour = colour;
         self
     }
 
@@ -441,6 +462,12 @@ impl TextField {
         cx.notify();
     }
 
+    /// Marks the value as refused (`aria-invalid`): an accent border.
+    pub fn set_invalid(&mut self, invalid: bool, cx: &mut Context<Self>) {
+        self.invalid = invalid;
+        cx.notify();
+    }
+
     pub fn set_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
         self.disabled = disabled;
         cx.notify();
@@ -480,7 +507,7 @@ impl TextField {
         cx: &mut Context<Self>,
         edit: impl FnOnce(&mut Buffer),
     ) {
-        if self.disabled {
+        if self.disabled || self.read_only {
             return;
         }
         self.update_buffer(window, cx, edit);
@@ -874,6 +901,7 @@ impl EntityInputHandler for TextField {
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
+        let ringed = focused && (!self.read_only || window.last_input_was_keyboard());
         if focused != self.was_focused {
             self.was_focused = focused;
             cx.emit(if focused {
@@ -959,14 +987,16 @@ impl Render for TextField {
                         sp(12.)
                     })
                     .border_1()
-                    .border_color(if focused {
+                    .border_color(if ringed {
                         theme::ACCENT
+                    } else if self.invalid {
+                        theme::ACCENT_LINE
                     } else {
                         theme::CONTROL_BORDER
                     })
                     .rounded(theme::RADIUS_CONTROL)
                     .bg(self.background)
-                    .when(focused, |d| d.shadow(theme::focus_ring()))
+                    .when(ringed, |d| d.shadow(theme::focus_ring()))
             })
             .when(!boxed, |d| d.py(self.bare_padding))
             .when(self.disabled, |d| d.opacity(0.5).cursor(CursorStyle::Arrow))
@@ -1232,7 +1262,7 @@ impl Element for TextElement {
         let colour = theme::colour(if placeholder {
             theme::TEXT_3
         } else {
-            theme::TEXT
+            field.text_colour
         });
         let marked = buffer.marked.as_ref().map(|m| buffer.shown_range(m));
         let (lines, starts) = self.shape(&shown, colour, marked, wrap, window);

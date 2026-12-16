@@ -41,8 +41,11 @@ pub struct AppState {
     /// (the preview, captured under X11 without a compositor).
     pub force_window_controls: bool,
     /// Whether the close button may close the window now (the update
-    /// window refuses while it installs); None always may.
+    /// window refuses while it installs); None always may. A refused close
+    /// button is drawn disabled. Notify the state when it changes.
     pub may_close: Option<Rc<Cell<bool>>>,
+    /// The close button's tooltip while closing is refused.
+    pub close_wait: Option<gpui::SharedString>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

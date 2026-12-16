@@ -1,6 +1,7 @@
 //! The title bar (`TitleBar.tsx`, `window.tsx`, `.titlebar` in shell.css):
 //! the brand, a drag area, the tools group with its badges, and the window
-//! controls. Double-clicking the drag area maximises.
+//! controls. Double-clicking the drag area maximises, unless the window has
+//! a fixed size (setup's), which has no maximise button either.
 //!
 //! On Windows the system does the dragging and the buttons through
 //! `window_control_area`. On Linux the app moves the window itself and draws
@@ -204,7 +205,7 @@ impl TitleBar {
     }
 }
 
-/// One of the three window buttons: 36x36, a 10px line drawing.
+/// One of the window buttons: 36x36, a 10px line drawing.
 fn window_button(
     id: &'static str,
     icon: &'static str,
@@ -225,7 +226,7 @@ fn window_button(
         .size(theme::CONTROL)
         .rounded(theme::RADIUS_CONTROL)
         .hover(move |s| s.bg(hover_bg))
-        .tooltip(tooltip(if close { "Close to tray" } else { label }))
+        .when(!close, |d| d.tooltip(tooltip(label)))
         .map(|d| {
             if cfg!(windows) {
                 d.window_control_area(area)
@@ -241,8 +242,64 @@ fn window_button(
         )
 }
 
-fn window_controls(cx: &mut Context<TitleBar>) -> impl IntoElement + use<> {
+/// The close button while the window refuses to close (`:disabled`).
+fn refused_close(title: Option<SharedString>) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id("close")
+        .role(gpui::Role::Button)
+        .aria_label("Close")
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(theme::CONTROL)
+        .rounded(theme::RADIUS_CONTROL)
+        .cursor(gpui::CursorStyle::OperationNotAllowed)
+        .when_some(title, |d, title| d.tooltip(tooltip(title)))
+        .child(
+            Icon::new("window_close")
+                .size(sp(10.))
+                .color(theme::DISABLED),
+        )
+}
+
+/// Minimise, maximise (only for a window that can be resized) and close.
+fn window_controls(
+    refused: bool,
+    wait: Option<SharedString>,
+    window: &Window,
+    cx: &mut Context<TitleBar>,
+) -> impl IntoElement + use<> {
     let linux = !cfg!(windows);
+    let close = if refused {
+        refused_close(wait)
+    } else {
+        window_button(
+            "close",
+            "window_close",
+            "Close",
+            WindowControlArea::Close,
+            true,
+        )
+        .when(close_to_tray(cx), |d| d.tooltip(tooltip("Close to tray")))
+        .when(linux, |d| {
+            d.on_click(cx.listener(|bar, _, window, cx| {
+                let refused = bar
+                    .state
+                    .read(cx)
+                    .may_close
+                    .as_ref()
+                    .is_some_and(|may| !may.get());
+                if refused {
+                    return;
+                }
+                if close_to_tray(cx) {
+                    window.minimize_window();
+                } else {
+                    window.remove_window();
+                }
+            }))
+        })
+    };
     div()
         .flex()
         .flex_none()
@@ -261,43 +318,19 @@ fn window_controls(cx: &mut Context<TitleBar>) -> impl IntoElement + use<> {
                 d.on_click(|_, window, _| window.minimize_window())
             }),
         )
-        .child(
-            window_button(
-                "maximise",
-                "window_maximise",
-                "Maximise",
-                WindowControlArea::Max,
-                false,
+        .when(window.is_resizable(), |d| {
+            d.child(
+                window_button(
+                    "maximise",
+                    "window_maximise",
+                    "Maximise",
+                    WindowControlArea::Max,
+                    false,
+                )
+                .when(linux, |d| d.on_click(|_, window, _| window.zoom_window())),
             )
-            .when(linux, |d| d.on_click(|_, window, _| window.zoom_window())),
-        )
-        .child(
-            window_button(
-                "close",
-                "window_close",
-                "Close",
-                WindowControlArea::Close,
-                true,
-            )
-            .when(linux, |d| {
-                d.on_click(cx.listener(|bar, _, window, cx| {
-                    let refused = bar
-                        .state
-                        .read(cx)
-                        .may_close
-                        .as_ref()
-                        .is_some_and(|may| !may.get());
-                    if refused {
-                        return;
-                    }
-                    if close_to_tray(cx) {
-                        window.minimize_window();
-                    } else {
-                        window.remove_window();
-                    }
-                }))
-            }),
-        )
+        })
+        .child(close)
 }
 
 /// `BrandMark` from window.tsx: logo, wordmark and Beta tag.
@@ -363,7 +396,7 @@ impl TitleBar {
                     }
                 }))
                 .on_click(|event, window, _| {
-                    if event.click_count() == 2 {
+                    if event.click_count() == 2 && window.is_resizable() {
                         window.zoom_window();
                     }
                 })
@@ -377,6 +410,9 @@ impl Render for TitleBar {
         let own_buttons = cfg!(windows)
             || self.state.read(cx).force_window_controls
             || matches!(window.window_decorations(), Decorations::Client { .. });
+        let state = self.state.read(cx);
+        let refused = state.may_close.as_ref().is_some_and(|may| !may.get());
+        let wait = state.close_wait.clone();
         let tools = self.tools(window, cx);
         let tools = tools.map(|tools| {
             div()
@@ -425,7 +461,9 @@ impl Render for TitleBar {
                     .when(tools.is_some(), |d| d.pr(sp(32.))),
             )
             .children(tools)
-            .when(own_buttons, |d| d.child(window_controls(cx)))
+            .when(own_buttons, |d| {
+                d.child(window_controls(refused, wait, window, cx))
+            })
             .when(!own_buttons, |d| d.pr(sp(14.)))
     }
 }
