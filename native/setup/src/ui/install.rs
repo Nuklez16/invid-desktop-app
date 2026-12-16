@@ -335,7 +335,7 @@ impl Install {
                     Relation::Same => format!("This version of {PRODUCT} is already installed."),
                 };
                 Some(format!(
-                    "{installed} Setup installs into the same folder and keeps your sign-in and settings. If {PRODUCT} is open, setup closes it first."
+                    "{installed} Setup installs into the same folder and keeps your sign-in and settings. If {PRODUCT} is open, quit it from the tray first."
                 ))
             }
             None if info.returning => Some(format!(
