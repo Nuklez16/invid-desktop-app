@@ -39,3 +39,4 @@ dist-ssr
 .claude/skills/
 skills-lock.json
 /native/target/
+__pycache__/
