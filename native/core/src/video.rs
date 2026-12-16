@@ -595,13 +595,17 @@ impl<'a> Stream<'a> {
 
     fn reset(&mut self) -> Result<(), Refusal> {
         let sps = &self.parsed.config.info;
-        self.decoder = None;
-        self.decoder = Some(decoder::Decoder::new(
-            self.library.as_deref(),
-            sps.width,
-            sps.height,
-            self.parsed.fps,
-        )?);
+        // Media Foundation flushes and keeps its decoder; OpenH264 starts a
+        // new one.
+        if !self.decoder.as_mut().is_some_and(|d| d.restart()) {
+            self.decoder = None;
+            self.decoder = Some(decoder::Decoder::new(
+                self.library.as_deref(),
+                sps.width,
+                sps.height,
+                self.parsed.fps,
+            )?);
+        }
         self.pending.clear();
         Ok(())
     }
