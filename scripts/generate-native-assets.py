@@ -116,7 +116,10 @@ def fonts() -> None:
 
     saira = [FONTS / "saira" / "saira-condensed-latin-700-normal.woff2", FONTS / "saira" / "saira-condensed-latin-ext-700-normal.woff2"]
     font = merged([static(p, {}) for p in saira], "saira")
-    rename(font, "Invid Saira Condensed", "Bold", 700)
+    # DirectWrite moves width words out of the family name ("Invid Saira", width
+    # Condensed), so the app would never find it by its full name on Windows.
+    rename(font, "Invid Saira", "Bold", 700)
+    font["OS/2"].usWidthClass = 5
     save(font, out / "InvidSairaCondensed-Bold.ttf")
 
     font = static(FONTS / "causten" / "Causten-Bold.woff2", {})

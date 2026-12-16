@@ -9,7 +9,7 @@ include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 /// Font families, as named in the generated files. They carry an "Invid"
 /// prefix so an installed copy of the same typeface is never chosen instead.
 pub const FONT_UI: &str = "Invid Inter";
-pub const FONT_DISPLAY: &str = "Invid Saira Condensed";
+pub const FONT_DISPLAY: &str = "Invid Saira";
 pub const FONT_BRAND: &str = "Invid Causten";
 pub const FONT_EMOJI: &str = "Invid Emoji";
 
@@ -107,5 +107,55 @@ mod tests {
         ] {
             assert!(has_icon(name), "{name}");
         }
+    }
+
+    /// A font table, from the file's directory.
+    fn table(font: &'static [u8], tag: &[u8; 4]) -> &'static [u8] {
+        let at = |i: usize| u32::from_be_bytes(font[i..i + 4].try_into().unwrap()) as usize;
+        let count = u16::from_be_bytes([font[4], font[5]]) as usize;
+        let record = (0..count)
+            .map(|n| 12 + 16 * n)
+            .find(|&r| &font[r..r + 4] == tag)
+            .unwrap();
+        &font[at(record + 8)..at(record + 8) + at(record + 12)]
+    }
+
+    /// The Windows-platform name with this ID.
+    fn name(font: &'static [u8], id: u16) -> Option<String> {
+        let names = table(font, b"name");
+        let at = |i: usize| u16::from_be_bytes([names[i], names[i + 1]]);
+        let record = (0..at(2) as usize)
+            .map(|n| 6 + 12 * n)
+            .find(|&r| at(r) == 3 && at(r + 6) == id)?;
+        let start = (at(4) + at(record + 10)) as usize;
+        let units: Vec<u16> = (0..at(record + 8) as usize / 2)
+            .map(|n| at(start + 2 * n))
+            .collect();
+        String::from_utf16(&units).ok()
+    }
+
+    /// DirectWrite moves width words from a family's name into its width, so a
+    /// family called "... Condensed" is not found by that name on Windows.
+    #[test]
+    fn windows_finds_every_family_by_its_name() {
+        let mut families = std::collections::BTreeSet::new();
+        for (path, font) in FILES.iter().filter(|(path, _)| path.ends_with(".ttf")) {
+            let family = name(font, 16).or_else(|| name(font, 1)).unwrap();
+            for word in [
+                "condensed",
+                "narrow",
+                "compressed",
+                "expanded",
+                "extended",
+                "wide",
+            ] {
+                assert!(!family.to_lowercase().contains(word), "{path}: {family}");
+            }
+            let os2 = table(font, b"OS/2");
+            assert_eq!(u16::from_be_bytes([os2[6], os2[7]]), 5, "{path}: width");
+            families.insert(family);
+        }
+        let used = [FONT_UI, FONT_DISPLAY, FONT_BRAND, FONT_EMOJI];
+        assert_eq!(families, used.map(String::from).into());
     }
 }

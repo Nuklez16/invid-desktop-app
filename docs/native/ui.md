@@ -32,7 +32,7 @@ per-element measurements in JSON, are in `native/target/reference-100/`.
   notification sound, embedded. Regenerate with
   `scripts/generate-native-assets.py` (fonttools and brotli in a venv), which
   also exports every Material Symbol named in `src/`. Font families are
-  "Invid Inter", "Invid Saira Condensed", "Invid Causten" and "Invid Emoji".
+  "Invid Inter", "Invid Saira", "Invid Causten" and "Invid Emoji".
 
 ## Sizes and the interface scale
 
