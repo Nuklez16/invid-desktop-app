@@ -835,7 +835,11 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
                 form.icon = "emoji_events";
                 form.name.update(cx, |f, cx| f.set_value("Raids", cx));
             }
-            window.blur(cx);
+            // The reference's name field had lost the focus by then.
+            window.on_next_frame(|window, cx| {
+                window.on_next_frame(|window, cx| window.blur(cx));
+                cx.refresh_windows();
+            });
             toast::show(
                 Toast::info("You're an admin", "You can now manage Modes Server."),
                 cx,

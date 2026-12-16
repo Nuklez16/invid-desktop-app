@@ -2424,8 +2424,10 @@ impl Chat {
                     .border_color(if focused {
                         theme::ACCENT
                     } else {
-                        theme::BORDER
+                        theme::CONTROL_BORDER
                     })
+                    // `.chat__box:focus-within`: the soft ring outside.
+                    .when(focused, |d| d.shadow(theme::focus_ring()))
                     .children(tray)
                     .child(
                         div()

@@ -170,6 +170,7 @@ impl VoicePrefs {
                 "Devices",
                 [
                     Select::new("vs-input", in_names, in_at)
+                    .large()
                         .label("Microphone")
                         .on_change(style::owned(cx.listener(move |this, i: &usize, _, cx| {
                             let mut a = a1.clone();
@@ -181,6 +182,7 @@ impl VoicePrefs {
                         })))
                         .into_any_element(),
                     Select::new("vs-output", out_names, out_at)
+                    .large()
                         .label("Speakers")
                         .on_change(style::owned(cx.listener(move |this, i: &usize, _, cx| {
                             let mut a = a2.clone();
@@ -348,6 +350,7 @@ impl VoicePrefs {
                 "Sound pack",
                 [
                     Select::new("vs-pack", names, at)
+                    .large()
                         .label("Sound pack")
                         .on_change(style::owned(cx.listener(move |_, i: &usize, _, cx| {
                             let mut p = p1.clone();
@@ -564,6 +567,7 @@ impl VoicePrefs {
                 "Away",
                 [
                     Select::new("vs-away", choices.map(|(_, l)| l), at)
+                        .large()
                         .label("Go away after no activity for")
                         .on_change(style::owned(cx.listener(move |_, i: &usize, _, cx| {
                             let mut p = pa.away_preferences();

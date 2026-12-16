@@ -486,9 +486,11 @@ pub fn render(
                         div()
                             .flex()
                             .flex_col()
+                            // `.vmode strong` keeps the body's 14px.
                             .child(
                                 div()
-                                    .text_size(theme::TEXT_CONTROL)
+                                    .text_size(theme::TEXT_BODY)
+                                    .line_height(theme::sp(21.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::TEXT)
                                     .child(label),
@@ -624,6 +626,7 @@ pub fn render(
             body = body.child(labelled(
                 "Category",
                 Select::new("vform-category", names, selected)
+                    .large()
                     .label("Category")
                     .on_change(move |i, _, cx| {
                         let pick = ids.get(i).cloned().flatten();
@@ -655,6 +658,7 @@ pub fn render(
             labelled(
                 "Slow mode",
                 Select::new("vform-slowmode", labels, selected)
+                    .large()
                     .label("Slow mode")
                     .on_change(move |i, _, cx| {
                         let seconds = choices.get(i).copied().unwrap_or(0);
