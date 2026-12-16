@@ -90,7 +90,7 @@ The pull-request workflow (`.github/workflows/ci.yml`) works like this:
 
 ## Invid.au Setup
 
-Windows users install with **Invid.au Setup** (`Invid.au-Setup-<version>.exe`). Setup embeds the NSIS installer from the same build and runs it silently with the options picked in its window. The NSIS installer stays the update payload.
+From 1.2.1 the native app installs, updates and uninstalls with one file, `Invid.Desktop_<version>_x64-setup.exe`, built from `native/setup` (see [Installers](docs/deployment/windows-updates.md#installers)). The rest of this section is about 1.0.0, whose users installed with **Invid.au Setup** (`Invid.au-Setup-<version>.exe`). That setup embeds the NSIS installer from the same build and runs it silently with the options picked in its window.
 
 To build setup, first build the NSIS installer, then point setup's build at it:
 

@@ -35,7 +35,7 @@ Commit "Release $VERSION: <one-line summary>" and push develop.
 
 ## 4. Builds on master
 The merge starts both builds. Don't start them again by hand.
-- **Windows x64 installer:** the NSIS installer with its updater `.sig`, plus Invid.au Setup.
+- **Windows x64 installer:** the setup program (`Invid.Desktop_<version>_x64-setup.exe`) with its updater `.sig`, and the ZIP.
 - **Linux x64 packages:** the AppImage, .deb and .rpm, each with its `.sig`. Also install tests on the latest Fedora and on Ubuntu 24.04.
 - Watch both runs until they finish. Both must succeed.
 
