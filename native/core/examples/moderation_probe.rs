@@ -595,6 +595,7 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
         channel: fixture.file_channel.clone(),
         path: source,
         max_bytes: 1_000_000,
+        progress: None,
     })
     .await?;
     assert_eq!(

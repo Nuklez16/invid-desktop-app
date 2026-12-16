@@ -134,7 +134,7 @@ pub fn render(
 fn info_row(label: &'static str, value: AnyElement, n: usize, last: bool) -> impl IntoElement {
     // Chromium's rows come to 38.5px with their rule; laid out in whole
     // pixels they take 39 and 38 in turn, as its did on screen.
-    let height = if n % 2 == 0 { 39. } else { 38. } - if last { 1. } else { 0. };
+    let height = if n.is_multiple_of(2) { 39. } else { 38. } - if last { 1. } else { 0. };
     div()
         .flex()
         .items_baseline()

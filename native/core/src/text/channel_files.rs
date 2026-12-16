@@ -98,9 +98,7 @@ impl Text {
                             .upload_file(&channel, path, max_bytes, progress)
                             .await
                     }
-                    FileTransfer::Download { file, path } => {
-                        shared.download_file(file, path).await
-                    }
+                    FileTransfer::Download { file, path } => shared.download_file(file, path).await,
                 }
             };
             // Nobody waiting for the answer cancels the transfer, and

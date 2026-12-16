@@ -1286,7 +1286,7 @@ impl Chat {
                 .is_some_and(|o| matches!(o.content, Content::Deleted));
             let count = original.as_ref().map_or(0, |o| match &o.content {
                 Content::Text { attachments, .. } => {
-                    (*attachments as usize).max(o.attachments.len() + o.filenames.len())
+                    (*attachments).max(o.attachments.len() + o.filenames.len())
                 }
                 _ => 0,
             });

@@ -408,8 +408,7 @@ impl hyper::body::Body for Counted {
     ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
         let total = self.data.len();
         // A piece is asked for once the one before it has been written.
-        self.progress
-            .send_replace((self.sent as u64, total as u64));
+        self.progress.send_replace((self.sent as u64, total as u64));
         if self.sent >= total {
             return std::task::Poll::Ready(None);
         }

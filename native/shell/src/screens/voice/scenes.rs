@@ -1099,11 +1099,11 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         }
         "voice-share-popover" | "voice-sharing" => {
             // The spec had shared at 720p, 15 fps, without sound before.
-            if state == "voice-sharing" {
-                if let Some(frame) = screen_frame() {
-                    s.chat()
-                        .update(cx, |c, cx| c.stage.update(cx, |st, _| st.put(BEN, frame)));
-                }
+            if state == "voice-sharing"
+                && let Some(frame) = screen_frame()
+            {
+                s.chat()
+                    .update(cx, |c, cx| c.stage.update(cx, |st, _| st.put(BEN, frame)));
             }
             s.bar().update(cx, |b, cx| {
                 b.open_share(window, cx);
