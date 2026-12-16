@@ -181,7 +181,7 @@ impl VoicePrefs {
                 "Devices",
                 [
                     Select::new("vs-input", in_names, in_at)
-                    .large()
+                        .large()
                         .label("Microphone")
                         .on_change(style::owned(cx.listener(move |this, i: &usize, _, cx| {
                             let mut a = a1.clone();
@@ -193,7 +193,7 @@ impl VoicePrefs {
                         })))
                         .into_any_element(),
                     Select::new("vs-output", out_names, out_at)
-                    .large()
+                        .large()
                         .label("Speakers")
                         .on_change(style::owned(cx.listener(move |this, i: &usize, _, cx| {
                             let mut a = a2.clone();
@@ -361,7 +361,7 @@ impl VoicePrefs {
                 "Sound pack",
                 [
                     Select::new("vs-pack", names, at)
-                    .large()
+                        .large()
                         .label("Sound pack")
                         .on_change(style::owned(cx.listener(move |_, i: &usize, _, cx| {
                             let mut p = p1.clone();

@@ -464,9 +464,7 @@ pub fn render(
                             },
                         )
                         .medium()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.cancel_upload(key, cx)
-                        })),
+                        .on_click(cx.listener(move |this, _, _, cx| this.cancel_upload(key, cx))),
                     ),
             );
         }

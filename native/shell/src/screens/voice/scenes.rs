@@ -14,7 +14,7 @@ use invid_core::{
     sidebar::{ChangeResult, ChannelFile, ChannelFiles, Details, FileLimit, FileUploader, Row},
     text::Content,
 };
-use std::sync::Arc;
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 pub const CARA: u64 = 3;
 /// The Iconic category's own picture in polish-category-image.
@@ -61,6 +61,8 @@ pub const SCENES: &[&str] = &[
     "voice-holding-member",
     "voice-share-picker",
     "voice-custom-emoji",
+    "voice-stress",
+    "voice-stress-scroll",
 ];
 
 fn text_row(id: &str, category: Option<&str>) -> Row {
@@ -762,6 +764,51 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
             }
             (modes(), Some(live(view, None)), None)
         }
+        "voice-stress" | "voice-stress-scroll" => {
+            // No reference: 500 people, 1000 messages, long and
+            // right-to-left names, for overlap and scrolling.
+            let mut view = server_view();
+            let names = [
+                "ana",
+                "a_name_that_is_as_long_as_allowed",
+                "مستخدم_بإسم_طويل_جدا_جدا",
+                "שם_משתמש_ארוך",
+                "Zoë-Ångström",
+            ];
+            let channels = ["lobby", "gaming"];
+            let mut members = Vec::new();
+            for i in 0..500u64 {
+                let name = format!("{}{}", names[(i % 5) as usize], i);
+                let channel = (i % 3 != 0).then(|| channels[(i % 2) as usize]);
+                let mut m = member(i + 1, &name, channel);
+                m.muted = i % 7 == 0;
+                m.away = i % 11 == 0;
+                members.push(m);
+            }
+            view.members = Arc::new(members);
+            let bodies = [
+                "short one",
+                "a longer message that wraps across the line because it keeps going with more words than fit in one row of the chat at this width",
+                "مرحبا بالجميع، هذه رسالة باللغة العربية تمتد على أكثر من سطر لنرى كيف تلتف الكلمات من اليمين إلى اليسار",
+                "שלום לכולם, זו הודעה בעברית",
+                "mixed עברית and English and عربي in one line",
+            ];
+            let mut messages = Vec::new();
+            for i in 0..1000u64 {
+                let author = (i % 500) + 1;
+                let name = format!("{}{}", names[(author - 1) as usize % 5], author - 1);
+                messages.push(message(
+                    1000 + i,
+                    (author, &name),
+                    bodies[(i % 5) as usize],
+                    1000 - i,
+                    i % 13 == 0,
+                ));
+            }
+            view.text.messages = Arc::new(messages);
+            as_me(&mut view, 1);
+            (fns(), Some(live(view, None)), None)
+        }
         "voice-custom-emoji" => {
             // No 1.0.0 reference: the server's own emoji in text, alone
             // (large), in a reaction and in the picker.
@@ -849,6 +896,13 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             });
         }
     }
+    if matches!(state, "voice-stress" | "voice-stress-scroll") {
+        let chat = screen.read(cx).chat().clone();
+        chat.update(cx, |c, cx| c.open_panel(Panel::Users, cx));
+    }
+    if state == "voice-stress-scroll" {
+        stress_scroll(screen.clone(), window);
+    }
     if state == "voice-custom-emoji" {
         let pictures = screen.read(cx).session.read(cx).pictures.clone();
         pictures.update(cx, |p, _| {
@@ -856,7 +910,9 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             p.insert("emoji:e2".into(), solid(64, 32, [0x5e, 0xde, 0x4a, 0xff]));
         });
         let chat = screen.read(cx).chat().clone();
-        chat.update(cx, |c, cx| c.emoji_menu(point(px(900.), px(420.)), window, cx));
+        chat.update(cx, |c, cx| {
+            c.emoji_menu(point(px(900.), px(420.)), window, cx)
+        });
     }
     if matches!(state, "polish-category-image" | "polish-category-edit") {
         // Iconic's own picture: a dark red square.
@@ -1006,6 +1062,61 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         "polish-category-edit" => s.open_ask(Ask::Category("iconic".into()), window, cx),
         _ => {}
     });
+}
+
+/// Scrolls the chat, the sidebar and the member list a step each frame for
+/// 240 frames, then prints how long the frames took and quits.
+fn stress_scroll(screen: Entity<VoiceScreen>, window: &mut Window) {
+    struct Run {
+        frame: usize,
+        last: std::time::Instant,
+        took: Vec<f64>,
+    }
+    fn step(screen: Entity<VoiceScreen>, run: Rc<RefCell<Run>>, window: &mut Window, cx: &mut App) {
+        let now = std::time::Instant::now();
+        {
+            let mut r = run.borrow_mut();
+            if r.frame > 10 {
+                let took = now.duration_since(r.last).as_secs_f64() * 1000.;
+                r.took.push(took);
+            }
+            r.last = now;
+            r.frame += 1;
+        }
+        let frame = run.borrow().frame;
+        if frame > 250 {
+            let mut took = run.borrow().took.clone();
+            took.sort_by(f64::total_cmp);
+            let at = |q: f64| took[((took.len() - 1) as f64 * q) as usize];
+            eprintln!(
+                "stress scroll: {} frames, median {:.1} ms, 95th {:.1} ms, worst {:.1} ms",
+                took.len(),
+                at(0.5),
+                at(0.95),
+                at(1.)
+            );
+            cx.quit();
+            return;
+        }
+        // Down for the first half, back up for the second.
+        let delta = if frame < 130 { -60. } else { 60. };
+        screen.update(cx, |s, cx| {
+            let offset = s.channels_scroll.offset();
+            let max = s.channels_scroll.max_offset().y;
+            let y = (offset.y + px(delta / 4.)).clamp(-max, px(0.));
+            s.channels_scroll.set_offset(point(offset.x, y));
+            s.chat()
+                .update(cx, |c, cx| c.scroll_for_test(px(delta), cx));
+            cx.notify();
+        });
+        window.on_next_frame(move |window, cx| step(screen, run, window, cx));
+    }
+    let run = Rc::new(RefCell::new(Run {
+        frame: 0,
+        last: std::time::Instant::now(),
+        took: Vec::new(),
+    }));
+    window.on_next_frame(move |window, cx| step(screen, run, window, cx));
 }
 
 /// A picture of one colour (BGRA), for fixtures.

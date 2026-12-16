@@ -127,11 +127,7 @@ pub fn server_picture(
     pictures.update(cx, |p, cx| {
         p.fetch(
             key,
-            || {
-                Some(async move {
-                    reply.await.ok()?.ok().and_then(|a| image(&a))
-                })
-            },
+            || Some(async move { reply.await.ok()?.ok().and_then(|a| image(&a)) }),
             cx,
         )
     })

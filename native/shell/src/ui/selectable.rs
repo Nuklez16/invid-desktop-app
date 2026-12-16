@@ -208,18 +208,14 @@ pub fn selectable(
     hidden: Vec<Range<usize>>,
     selection: &Selection,
 ) -> Selectable {
-    selection
-        .0
-        .borrow_mut()
-        .texts
-        .insert(
-            key,
-            Copyable {
-                shown,
-                hidden,
-                replaced: Vec::new(),
-            },
-        );
+    selection.0.borrow_mut().texts.insert(
+        key,
+        Copyable {
+            shown,
+            hidden,
+            replaced: Vec::new(),
+        },
+    );
     Selectable {
         key,
         layout,
@@ -327,10 +323,7 @@ pub fn pictures_over(layout: TextLayout, pictures: Vec<InlinePicture>) -> impl I
                 else {
                     continue;
                 };
-                let bounds = Bounds::new(
-                    point(at.x + gpui::px(1.), at.y + top),
-                    size(side, side),
-                );
+                let bounds = Bounds::new(point(at.x + gpui::px(1.), at.y + top), size(side, side));
                 // `object-fit: contain`.
                 let frame = image.size(0);
                 let (w, h) = (frame.width.0.max(1) as f32, frame.height.0.max(1) as f32);

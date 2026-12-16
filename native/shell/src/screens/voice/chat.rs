@@ -78,6 +78,10 @@ pub struct Chat {
     volume_open: Option<Key>,
     audio_unmuted: f32,
     list: ListState,
+    /// The Members panel's list, drawing only the rows in sight, and what
+    /// each of its lines was when last measured.
+    pub(super) members_list: ListState,
+    pub(super) members_shape: std::cell::RefCell<Vec<u64>>,
     /// The channel and messages the list was last told about.
     shown: Option<String>,
     messages: Arc<Vec<Message>>,
@@ -133,6 +137,7 @@ impl Chat {
             TextField::new(cx)
                 .placeholder("Search members")
                 .leading_icon("search")
+                .leading_room(9., 16., 30.)
                 .label("Search members")
         });
         let list = ListState::new(1, ListAlignment::Top, gpui::px(600.));
@@ -175,6 +180,8 @@ impl Chat {
             volume_open: None,
             audio_unmuted: 1.,
             list,
+            members_list: ListState::new(0, ListAlignment::Top, gpui::px(600.)),
+            members_shape: Default::default(),
             shown: None,
             messages: Arc::new(Vec::new()),
             write: Write::New,
@@ -1607,12 +1614,8 @@ impl Chat {
             if let Piece::Emoji { name, glyph: None } = p
                 && !out.contains_key(name)
             {
-                let image = super::pictures::custom_emoji(
-                    &self.session,
-                    &view.community.emojis,
-                    name,
-                    cx,
-                );
+                let image =
+                    super::pictures::custom_emoji(&self.session, &view.community.emojis, name, cx);
                 let failed = view
                     .community
                     .emojis
@@ -2286,6 +2289,14 @@ impl Chat {
     }
 
     /// The emoji picker: the server's own first, then the standard ones.
+    /// Scrolls the Members panel by `delta` and the messages, which start
+    /// at the newest, the other way (previews that measure scrolling).
+    pub(super) fn scroll_for_test(&mut self, delta: gpui::Pixels, cx: &mut Context<Self>) {
+        self.list.scroll_by(delta);
+        self.members_list.scroll_by(-delta);
+        cx.notify();
+    }
+
     pub(super) fn emoji_menu(
         &mut self,
         at: gpui::Point<gpui::Pixels>,
@@ -2881,10 +2892,7 @@ fn reaction_glyph(
     view: &View,
     cx: &mut App,
 ) -> AnyElement {
-    let Some(name) = emoji
-        .strip_prefix(':')
-        .and_then(|e| e.strip_suffix(':'))
-    else {
+    let Some(name) = emoji.strip_prefix(':').and_then(|e| e.strip_suffix(':')) else {
         return div()
             .text_size(theme::sp(14.))
             .child(emoji.to_owned())

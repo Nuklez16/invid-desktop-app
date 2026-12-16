@@ -67,8 +67,9 @@ pub fn render(
                 .flex_none()
                 .items_center()
                 .justify_between()
-                .gap(theme::sp(8.))
-                // Channel info is the DM details panel (`.details__head`).
+                // Members and Channel info are the DM details panel
+                // (`.details__head`, 14px titles; `.vmembers__head` gap 6).
+                .gap(theme::sp(if panel == Panel::Users { 6. } else { 8. }))
                 .h(theme::sp(if panel == Panel::Info { 56. } else { 48. }))
                 .pl(theme::sp(16.))
                 .pr(theme::sp(if panel == Panel::Info { 12. } else { 8. }))
@@ -76,7 +77,11 @@ pub fn render(
                 .border_color(theme::BORDER)
                 .child(
                     div()
-                        .text_size(theme::sp(if panel == Panel::Info { 14. } else { 15. }))
+                        .text_size(theme::sp(if matches!(panel, Panel::Info | Panel::Users) {
+                            14.
+                        } else {
+                            15.
+                        }))
                         .font_weight(FontWeight::BOLD)
                         .child(title(panel)),
                 )
@@ -168,7 +173,7 @@ pub fn render(
                 .flex_col()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
+                .when(panel != Panel::Users, |d| d.overflow_y_scroll())
                 .when(panel == Panel::Log, |d| {
                     d.pt(theme::sp(6.)).px(theme::sp(8.)).pb(theme::sp(12.))
                 })
@@ -620,12 +625,7 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
     let sections = model::member_sections(&groups, &view.community.roles, by_role, &query);
     let me = view.board.standing.me;
     let now = super::session::now_ms();
-    let mut list = div()
-        .flex()
-        .flex_col()
-        .px(theme::sp(6.))
-        .pt(theme::sp(4.))
-        .pb(theme::sp(12.));
+    let mut items: Vec<MemberItem> = Vec::new();
     if sections.is_empty() {
         let words = if !query.trim().is_empty() {
             "No members match."
@@ -634,14 +634,7 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
         } else {
             "Nobody here yet."
         };
-        list = list.child(
-            div()
-                .px(theme::sp(8.))
-                .py(theme::sp(12.))
-                .text_size(theme::TEXT_META)
-                .text_color(theme::TEXT_3)
-                .child(words),
-        );
+        items.push(MemberItem::Empty(words));
     }
     for section in sections {
         let dot = match (section.presence, &section.colour) {
@@ -650,21 +643,18 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
             (_, Some(c)) => style::hex_colour(c).unwrap_or(theme::TEXT_3),
             _ => theme::TEXT_3,
         };
-        list = list.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(theme::sp(6.))
-                .px(theme::sp(8.))
-                .pt(theme::sp(12.))
-                .pb(theme::sp(4.))
-                .child(div().size(theme::sp(8.)).rounded_full().bg(dot))
-                .child(overline(format!(
-                    "{} — {}",
-                    section.label,
-                    section.entries.len()
-                ))),
-        );
+        if let Some(MemberItem::Row(r)) = items.last_mut() {
+            r.last = true;
+        }
+        let heads = items
+            .iter()
+            .filter(|i| matches!(i, MemberItem::Head { .. }))
+            .count();
+        items.push(MemberItem::Head {
+            dot,
+            round_up: heads % 2 == 0,
+            label: format!("{} — {}", section.label, section.entries.len()).into(),
+        });
         for e in section.entries {
             let id = e.id;
             let offline = e.presence == model::Presence::Offline;
@@ -707,12 +697,6 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
                 model::Presence::Away => Presence::Idle,
                 model::Presence::Offline => Presence::Offline,
             };
-            let picture = chat
-                .session
-                .read(cx)
-                .pictures
-                .clone()
-                .update(cx, |p, cx| p.avatar(e.avatar.as_deref(), cx));
             let you = if id == me { " (you)" } else { "" };
             let label = [
                 Some(format!("{}{you}", e.name)),
@@ -737,129 +721,57 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
             let top = (!by_role)
                 .then(|| held.first().map(|r| ((*r).clone(), held.len() - 1)))
                 .flatten();
-            let open = move |at: gpui::Point<gpui::Pixels>, cx: &mut Context<Chat>| {
-                cx.emit(super::chat::ChatEvent::MemberMenu { id, offline, at });
-            };
-            list = list.child(
-                div()
-                    .id(("vmrow", id as usize))
-                    .flex()
-                    .items_center()
-                    .gap(theme::sp(10.))
-                    .h(theme::sp(44.))
-                    .px(theme::sp(8.))
-                    .mb(theme::sp(1.))
-                    .rounded(theme::RADIUS_CONTROL)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme::RAISED))
-                    .when(offline, |d| d.opacity(0.6))
-                    .role(gpui::Role::Button)
-                    .aria_label(label)
-                    .on_click(
-                        cx.listener(move |_, e: &gpui::ClickEvent, _, cx| open(e.position(), cx)),
-                    )
-                    .on_mouse_down(
-                        gpui::MouseButton::Right,
-                        cx.listener(move |_, e: &gpui::MouseDownEvent, _, cx| open(e.position, cx)),
-                    )
-                    .child({
-                        let avatar = Avatar::new(e.name.clone())
-                            .size(theme::sp(32.))
-                            .round(true)
-                            .presence(Some(presence));
-                        match picture {
-                            Some(p) => avatar.picture(p),
-                            None => avatar,
-                        }
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(theme::sp(5.))
-                                    .h(theme::sp(18.9))
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(theme::sp(14.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(colour.unwrap_or(theme::TEXT_2))
-                                            .child(format!("{}{you}", e.name)),
-                                    )
-                                    .when(e.admin, |d| {
-                                        d.child(
-                                            Icon::new("shield")
-                                                .size(theme::sp(14.))
-                                                .color(theme::DANGER_TEXT),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(theme::sp(4.))
-                                    .h(theme::sp(16.2))
-                                    .text_size(theme::TEXT_META)
-                                    .text_color(theme::TEXT_3)
-                                    .when_some(icon, |d, i| {
-                                        d.child(Icon::new(i).size(theme::sp(14.)).color(tone))
-                                    })
-                                    .child(div().truncate().child(detail)),
-                            ),
-                    )
-                    .when_some(top, |d, (role, more)| {
-                        let dot = role
-                            .colour
-                            .as_deref()
-                            .and_then(style::hex_colour)
-                            .unwrap_or(theme::TEXT_3);
-                        d.child(
-                            div()
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .gap(theme::sp(4.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(theme::sp(4.))
-                                        .h(theme::sp(20.))
-                                        .pl(theme::sp(6.))
-                                        .pr(theme::sp(7.))
-                                        .rounded_full()
-                                        .border_1()
-                                        .border_color(theme::CONTROL_BORDER)
-                                        .text_size(theme::sp(11.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme::TEXT_2)
-                                        .child(div().size(theme::sp(6.)).rounded_full().bg(dot))
-                                        .child(role.name.clone()),
-                                )
-                                .when(more > 0, |d| {
-                                    d.child(
-                                        div()
-                                            .h(theme::sp(20.))
-                                            .px(theme::sp(6.))
-                                            .rounded_full()
-                                            .border_1()
-                                            .border_color(theme::CONTROL_BORDER)
-                                            .text_size(theme::sp(11.))
-                                            .child(format!("+{more}")),
-                                    )
-                                }),
-                        )
-                    }),
-            );
+            items.push(MemberItem::Row(Box::new(MemberRow {
+                id,
+                last: false,
+                offline,
+                name: format!("{}{you}", e.name).into(),
+                initials_of: e.name.clone().into(),
+                avatar: e.avatar.clone(),
+                presence,
+                label: label.into(),
+                colour,
+                admin: e.admin,
+                icon,
+                tone,
+                detail: detail.into(),
+                top: top.map(|(role, more)| {
+                    let dot = role
+                        .colour
+                        .as_deref()
+                        .and_then(style::hex_colour)
+                        .unwrap_or(theme::TEXT_3);
+                    (dot, SharedString::from(role.name.clone()), more)
+                }),
+            })));
         }
     }
+    if let Some(MemberItem::Row(r)) = items.last_mut() {
+        r.last = true;
+    }
+    let count = items.len();
+    // Rows change place as people come and go: measure them again, keeping
+    // the scroll position (`splice` does; `reset` would go to the top).
+    let shape: Vec<u64> = items.iter().map(MemberItem::key).collect();
+    if *chat.members_shape.borrow() != shape {
+        let before = chat.members_list.item_count();
+        chat.members_list.splice(0..before, count);
+        *chat.members_shape.borrow_mut() = shape;
+    }
+    let items = std::rc::Rc::new(items);
+    let weak = cx.entity().downgrade();
+    let list = gpui::list(chat.members_list.clone(), move |ix, _, cx| {
+        let Some(item) = items.get(ix) else {
+            return div().into_any_element();
+        };
+        weak.update(cx, |chat, cx| {
+            member_item(chat, item, (ix == 0, ix + 1 == count), cx)
+        })
+        .unwrap_or_else(|_| div().into_any_element())
+    })
+    .flex_1()
+    .min_h_0()
+    .px(theme::sp(6.));
     let grouping = crate::ui::Segmented::new(
         "vmembers-grouping",
         ["Status", "Role"],
@@ -874,6 +786,8 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
     div()
         .flex()
         .flex_col()
+        .size_full()
+        .min_h_0()
         .child(
             div()
                 .flex()
@@ -887,6 +801,221 @@ fn users(chat: &Chat, view: &View, cx: &mut Context<Chat>) -> AnyElement {
                 .child(grouping),
         )
         .child(list)
+        .into_any_element()
+}
+
+/// One line of the Members panel's list.
+enum MemberItem {
+    Empty(&'static str),
+    /// `round_up`: Chromium's 16.5px line ends on a half pixel; it rounds
+    /// every other section's heading up.
+    Head {
+        dot: gpui::Rgba,
+        label: SharedString,
+        round_up: bool,
+    },
+    Row(Box<MemberRow>),
+}
+
+impl MemberItem {
+    /// What sets the line's height and place.
+    fn key(&self) -> u64 {
+        match self {
+            MemberItem::Empty(_) => 0,
+            MemberItem::Head { .. } => 1,
+            MemberItem::Row(r) => 2 + r.id,
+        }
+    }
+}
+
+/// A person's row, worked out before it is drawn.
+struct MemberRow {
+    id: u64,
+    /// The section's last: no gap after it (`.vmembers__list`'s grid gap).
+    last: bool,
+    offline: bool,
+    name: SharedString,
+    initials_of: SharedString,
+    avatar: Option<String>,
+    presence: Presence,
+    label: SharedString,
+    colour: Option<gpui::Rgba>,
+    admin: bool,
+    icon: Option<&'static str>,
+    tone: gpui::Rgba,
+    detail: SharedString,
+    top: Option<(gpui::Rgba, SharedString, usize)>,
+}
+
+/// Draws one line of the list; only those in sight are drawn, as 1.0.0's
+/// `content-visibility: auto` left the rest out.
+fn member_item(
+    chat: &Chat,
+    item: &MemberItem,
+    (first, last): (bool, bool),
+    cx: &mut Context<Chat>,
+) -> AnyElement {
+    let line = match item {
+        MemberItem::Empty(words) => div()
+            .px(theme::sp(8.))
+            .py(theme::sp(12.))
+            .text_size(theme::TEXT_META)
+            .text_color(theme::TEXT_3)
+            .child(*words)
+            .into_any_element(),
+        MemberItem::Head {
+            dot,
+            label,
+            round_up,
+        } => div()
+            .flex()
+            .items_center()
+            .gap(theme::sp(6.))
+            .px(theme::sp(8.))
+            // `.vmembers__heading`: 11px bold, 0.1em, 16.5px lines; the
+            // half pixel goes to the line, as Chromium's rounding put it.
+            .pt(theme::sp(12.))
+            .pb(theme::sp(4.))
+            .h(theme::sp(if *round_up { 33. } else { 32. }))
+            .child(div().size(theme::sp(8.)).rounded_full().bg(*dot))
+            .child(
+                crate::ui::Spaced::new(label.clone())
+                    .uppercase()
+                    .weight(FontWeight::BOLD)
+                    .size(theme::sp(11.))
+                    .line_height(theme::sp(17.))
+                    .tracking(0.1)
+                    .color(theme::TEXT_3),
+            )
+            .into_any_element(),
+        MemberItem::Row(r) => {
+            let (id, offline) = (r.id, r.offline);
+            let picture = chat
+                .session
+                .read(cx)
+                .pictures
+                .clone()
+                .update(cx, |p, cx| p.avatar(r.avatar.as_deref(), cx));
+            let open = move |at: gpui::Point<gpui::Pixels>, cx: &mut Context<Chat>| {
+                cx.emit(super::chat::ChatEvent::MemberMenu { id, offline, at });
+            };
+            div()
+                .id(("vmrow", id as usize))
+                .flex()
+                .items_center()
+                .gap(theme::sp(10.))
+                .h(theme::sp(44.))
+                .px(theme::sp(8.))
+                .when(!r.last, |d| d.mb(theme::sp(1.)))
+                .rounded(theme::RADIUS_CONTROL)
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::RAISED))
+                .when(r.offline, |d| d.opacity(0.6))
+                .role(gpui::Role::Button)
+                .aria_label(r.label.clone())
+                .on_click(cx.listener(move |_, e: &gpui::ClickEvent, _, cx| open(e.position(), cx)))
+                .on_mouse_down(
+                    gpui::MouseButton::Right,
+                    cx.listener(move |_, e: &gpui::MouseDownEvent, _, cx| open(e.position, cx)),
+                )
+                .child({
+                    let avatar = Avatar::new(r.initials_of.clone())
+                        .size(theme::sp(32.))
+                        .round(true)
+                        .presence(Some(r.presence));
+                    match picture {
+                        Some(p) => avatar.picture(p),
+                        None => avatar,
+                    }
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(theme::sp(5.))
+                                .h(theme::sp(18.9))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(theme::sp(14.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(r.colour.unwrap_or(theme::TEXT_2))
+                                        .child(r.name.clone()),
+                                )
+                                .when(r.admin, |d| {
+                                    d.child(
+                                        Icon::new("shield")
+                                            .size(theme::sp(14.))
+                                            .color(theme::DANGER_TEXT),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(theme::sp(4.))
+                                .h(theme::sp(16.2))
+                                .text_size(theme::TEXT_META)
+                                .text_color(theme::TEXT_3)
+                                .when_some(r.icon, |d, i| {
+                                    d.child(Icon::new(i).size(theme::sp(14.)).color(r.tone))
+                                })
+                                .child(div().truncate().child(r.detail.clone())),
+                        ),
+                )
+                .when_some(r.top.clone(), |d, (dot, role, more)| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(theme::sp(4.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(theme::sp(4.))
+                                    .h(theme::sp(20.))
+                                    .pl(theme::sp(6.))
+                                    .pr(theme::sp(7.))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(theme::CONTROL_BORDER)
+                                    .text_size(theme::sp(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::TEXT_2)
+                                    .child(div().size(theme::sp(6.)).rounded_full().bg(dot))
+                                    .child(role),
+                            )
+                            .when(more > 0, |d| {
+                                d.child(
+                                    div()
+                                        .h(theme::sp(20.))
+                                        .px(theme::sp(6.))
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(theme::CONTROL_BORDER)
+                                        .text_size(theme::sp(11.))
+                                        .child(format!("+{more}")),
+                                )
+                            }),
+                    )
+                })
+                .into_any_element()
+        }
+    };
+    // The list's own padding: 4px above, 12px below.
+    div()
+        .when(first, |d| d.pt(theme::sp(4.)))
+        .when(last, |d| d.pb(theme::sp(12.)))
+        .child(line)
         .into_any_element()
 }
 
