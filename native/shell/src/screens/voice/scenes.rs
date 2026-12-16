@@ -1051,6 +1051,23 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
                 );
             }
         }
+        // Drags held still: the row being moved dimmed, where it would land,
+        // and for a person the name GPUI draws under the pointer.
+        "voice-channel-drag" | "polish-drag-line-up" => {
+            let (moving, target, edge) = if state == "voice-channel-drag" {
+                ("order-a", "order-b", super::model::Edge::After)
+            } else {
+                ("order-c", "order-a", super::model::Edge::Before)
+            };
+            s.drag.channel = Some(moving.into());
+            s.drag.slot = Some((target.into(), edge));
+            s.drag.still = Some(None);
+        }
+        "voice-holding-member" => {
+            s.drag.member = Some(BEN);
+            s.drag.over = Some("raid-night".into());
+            s.drag.still = Some(Some(("ben".into(), point(px(62.), px(354.)))));
+        }
         "voice-saved-servers" => s.switcher = true,
         "voice-bar-menu" => s.bar().update(cx, |b, cx| b.open_menu(cx)),
         "voice-share-picker" => {

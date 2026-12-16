@@ -46,12 +46,24 @@ pub struct Drag {
     pub slot: Option<(String, Edge)>,
     pub member: Option<u64>,
     pub over: Option<String>,
+    /// Previews: kept without a drag under way, the held name (if any)
+    /// drawn at a place in the screen as GPUI draws it under the pointer.
+    pub still: Option<Option<(SharedString, gpui::Point<gpui::Pixels>)>>,
 }
 
 impl Drag {
-    /// Nothing extra floats while dragging: GPUI draws the held name.
+    /// While dragging GPUI draws the held name; a preview's still drag
+    /// draws it here.
     pub fn held(&self, _: &App) -> Option<AnyElement> {
-        None
+        let (name, at) = self.still.clone().flatten()?;
+        Some(
+            div()
+                .absolute()
+                .left(at.x)
+                .top(at.y)
+                .child(held_chip(name))
+                .into_any_element(),
+        )
     }
 }
 
@@ -70,6 +82,13 @@ pub struct Held {
 
 impl Render for Held {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        held_chip(self.name.clone())
+    }
+}
+
+/// `.vheld`: the held person's avatar and name in a pill.
+fn held_chip(name: SharedString) -> gpui::Div {
+    {
         div()
             .flex()
             .items_center()
@@ -84,18 +103,17 @@ impl Render for Held {
             .shadow(theme::shadow_pop())
             .text_size(theme::TEXT_CONTROL)
             .font_weight(FontWeight::SEMIBOLD)
-            .child(
-                Avatar::new(self.name.clone())
-                    .size(theme::sp(20.))
-                    .round(true),
-            )
-            .child(self.name.clone())
+            .child(Avatar::new(name.clone()).size(theme::sp(20.)).round(true))
+            .child(name)
     }
 }
 
 impl VoiceScreen {
     pub(super) fn sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if !cx.has_active_drag() && (self.drag.channel.is_some() || self.drag.member.is_some()) {
+        if !cx.has_active_drag()
+            && self.drag.still.is_none()
+            && (self.drag.channel.is_some() || self.drag.member.is_some())
+        {
             self.drag = Drag::default();
         }
         let header = self.server_header(window, cx);
@@ -938,6 +956,10 @@ impl VoiceScreen {
                 theme::TEXT_2
             })
             .when(selected, |d| d.bg(theme::RAISED))
+            // A drag's target is the row under the pointer, lit as hovered.
+            .when(line.is_some() || drop_over, |d| {
+                d.bg(theme::RAISED).text_color(theme::TEXT)
+            })
             .when(muted && !selected, |d| d.opacity(0.55))
             .hover(|s| s.bg(theme::RAISED).text_color(theme::TEXT))
             .role(gpui::Role::Button)
@@ -1033,8 +1055,11 @@ impl VoiceScreen {
             .flex_col()
             .rounded(theme::RADIUS_CONTROL)
             .when(dragging, |d| d.opacity(0.45))
+            // `.channel.is-drop`: the tint, and a dashed outline 1px
+            // outside the row (the margin keeps the row where it was).
             .when(drop_over, |d| {
                 d.bg(theme::ACCENT_TINT)
+                    .m(theme::sp(-1.))
                     .border_1()
                     .border_dashed()
                     .border_color(theme::ACCENT_LINE)
