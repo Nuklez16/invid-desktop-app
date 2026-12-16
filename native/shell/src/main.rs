@@ -211,7 +211,15 @@ fn run_session(
     }
     // The tray carries the unread count, window or not.
     cx.observe(&state, |state, cx| {
-        tray::set_unread(cx, state.read(cx).messages_unread as u64);
+        let count = state.read(cx).messages_unread as u64;
+        tray::set_unread(cx, count);
+    })
+    .detach();
+    // And the voice state, as 1.0.0's tray icon did: a store the tray reads
+    // on its next refresh.
+    cx.observe(&voice, |session, cx| {
+        let shown = invid_shell::screens::voice::session::tray_voice(session.read(cx));
+        tray::set_voice(cx, shown);
     })
     .detach();
     alerts::listen(cx);

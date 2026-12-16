@@ -91,37 +91,7 @@ pub fn off_icon(
         .flex_none()
         .size(side)
         .child(Icon::new(name).size(side).color(colour))
-        .child(
-            canvas(
-                |_, _, _| {},
-                move |bounds: Bounds<Pixels>, _, window, _| {
-                    let c = bounds.center();
-                    let k = theme::scaled(1., window).as_f32();
-                    let half =
-                        gpui::px(bounds.size.width.as_f32() * 0.42 / std::f32::consts::SQRT_2);
-                    let line = |width: f32, colour: Hsla, window: &mut gpui::Window| {
-                        let mut path = PathBuilder::stroke(gpui::px(width * k)).with_style(
-                            PathStyle::Stroke(StrokeOptions {
-                                line_width: width * k,
-                                line_cap: LineCap::Round,
-                                ..Default::default()
-                            }),
-                        );
-                        path.move_to(point(c.x - half, c.y + half));
-                        path.line_to(point(c.x + half, c.y - half));
-                        if let Ok(path) = path.build() {
-                            window.paint_path(path, colour);
-                        }
-                    };
-                    line(5., theme::colour(surface), window);
-                    line(2., colour, window);
-                },
-            )
-            .absolute()
-            .top_0()
-            .left_0()
-            .size(side),
-        )
+        .child(crate::ui::icon::slash(colour, theme::colour(surface)))
         .into_any_element()
 }
 

@@ -835,19 +835,19 @@ impl Render for Sidebar {
                 } else {
                     "Turn message sounds on"
                 };
-                IconButton::new(
-                    "sound",
-                    if sound { "music_note" } else { "music_off" },
-                    label,
-                )
-                .icon_size(sp(18.))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.messenger.update(cx, |m, cx| {
-                        let mut prefs = m.prefs;
-                        prefs.sound = !prefs.sound;
-                        m.set_prefs(prefs, cx);
-                    })
-                }))
+                // 1.0.0's `OffIcon`: the same note, crossed out, its slash
+                // parted in the sidebar's colour.
+                IconButton::new("sound", "music_note", label)
+                    .icon_size(sp(18.))
+                    .off(!sound)
+                    .surface(theme::SUNKEN)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.messenger.update(cx, |m, cx| {
+                            let mut prefs = m.prefs;
+                            prefs.sound = !prefs.sound;
+                            m.set_prefs(prefs, cx);
+                        })
+                    }))
             })
             .child(filter_popover);
         let empty = loaded == Some(0) && list_error.is_none();

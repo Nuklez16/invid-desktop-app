@@ -3,9 +3,9 @@
 //! on every screen while a server is connected, so it is its own view.
 use super::{
     model::{self, Phase},
+    mute::{Toggle, live_view},
     session::VoiceSession,
     share::{self, SharePanel},
-    style,
 };
 use crate::ui::Keyboard as _;
 use crate::{
@@ -39,11 +39,11 @@ impl VoiceBar {
         let observe = cx.observe(&session, |this: &mut Self, session, cx| {
             // Leaving the channel or disconnecting closes the menu and popover.
             let s = session.read(cx);
-            let can = s.connected_view().is_some_and(share::can_share);
+            let can = live_view(s).is_some_and(share::can_share);
             if !can {
                 this.share = None;
             }
-            if s.connected_view().is_none_or(|v| v.voice.channel.is_none()) {
+            if live_view(s).is_none_or(|v| v.voice.channel.is_none()) {
                 this.menu = false;
             }
             cx.notify();
@@ -114,7 +114,8 @@ impl VoiceBar {
     fn bar(&mut self, lost: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let session = self.session.read(cx);
         let phase = session.live_phase();
-        let view = session.connected_view();
+        // The server voice is on, whichever one is on screen.
+        let view = live_view(session);
         let server = if lost {
             session
                 .ended
@@ -167,7 +168,6 @@ impl VoiceBar {
         } else {
             theme::TEXT_3
         };
-        let surface = theme::SUNKEN;
         let mic_label = if server_muted {
             "Muted by an admin"
         } else if muted {
@@ -245,61 +245,43 @@ impl VoiceBar {
                         ),
                 )
             });
-        let mic = IconButton::new("voicebar-mic", "mic", mic_label)
-            .medium()
-            .icon_size(theme::sp(20.))
-            .active(muted || server_muted)
-            .when(muted || server_muted, |b| {
-                b.child(style::off_icon(
-                    "mic",
-                    20.,
-                    theme::colour(theme::DANGER_TEXT),
-                    surface,
-                ))
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if server_muted || lost {
-                    return;
-                }
-                let s = this.session.read(cx);
-                if let Some(v) = s.connected_view() {
-                    s.send(Command::State {
-                        muted: !muted,
-                        deafened: v.voice.deafened,
-                    });
-                }
-            }));
-        let deafen = IconButton::new(
-            "voicebar-deafen",
-            "headphones",
-            if deafened {
-                "Undeafen: hear the channel again"
-            } else {
-                "Deafen: stop hearing the channel"
-            },
+        // `.voicebar .icon-button.is-off`: crossed out and red, hovered
+        // too; disabled, grey (an admin's mute, or the connection lost).
+        let off = |b: IconButton, off: bool| {
+            b.medium()
+                .icon_size(theme::sp(20.))
+                .surface(theme::SURFACE)
+                .off(off)
+                .pressed(off)
+                .when(off, |b| {
+                    b.color(theme::colour(theme::DANGER_TEXT))
+                        .hover_color(theme::colour(theme::DANGER_TEXT))
+                })
+        };
+        let mic = off(
+            IconButton::new("voicebar-mic", "mic", mic_label),
+            muted || server_muted,
         )
-        .medium()
-        .icon_size(theme::sp(20.))
-        .active(deafened)
-        .when(deafened, |b| {
-            b.child(style::off_icon(
+        .disabled(server_muted || lost)
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.session.read(cx).toggle(Toggle::Mute);
+        }));
+        let deafen = off(
+            IconButton::new(
+                "voicebar-deafen",
                 "headphones",
-                20.,
-                theme::colour(theme::DANGER_TEXT),
-                surface,
-            ))
+                if deafened { "Undeafen" } else { "Deafen" },
+            ),
+            deafened,
+        )
+        .title(if deafened {
+            "Undeafen: hear the channel again"
+        } else {
+            "Deafen: stop hearing the channel"
         })
-        .on_click(cx.listener(move |this, _, _, cx| {
-            if lost {
-                return;
-            }
-            let s = this.session.read(cx);
-            if let Some(v) = s.connected_view() {
-                s.send(Command::State {
-                    muted: v.voice.muted,
-                    deafened: !deafened,
-                });
-            }
+        .disabled(lost)
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.session.read(cx).toggle(Toggle::Deafen);
         }));
         let open = self.menu;
         let more = IconButton::new("voicebar-more", "more_horiz", "More voice options")

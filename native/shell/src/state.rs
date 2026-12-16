@@ -27,6 +27,36 @@ pub enum VoiceSignal {
     Mentions(usize),
 }
 
+/// What the tray icon says about voice (1.0.0's `TrayVoice`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TrayVoice {
+    /// Not in a voice channel with voice working: the app's own picture.
+    #[default]
+    Off,
+    /// In voice, not speaking.
+    Silent,
+    Speaking,
+    /// Muted, held muted, or not allowed to speak.
+    Muted,
+    Deafened,
+}
+
+impl TrayVoice {
+    pub const ALL: [Self; 5] = [
+        Self::Off,
+        Self::Silent,
+        Self::Speaking,
+        Self::Muted,
+        Self::Deafened,
+    ];
+
+    /// Back from the number kept for the tray.
+    pub fn from_u8(n: u8) -> Self {
+        Self::ALL.get(usize::from(n)).copied().unwrap_or_default()
+    }
+}
+
 #[derive(Default)]
 pub struct AppState {
     pub mode: Mode,

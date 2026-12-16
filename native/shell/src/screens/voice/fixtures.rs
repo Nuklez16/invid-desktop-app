@@ -322,6 +322,30 @@ pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
         "voice-server" | "voice-switcher" => {
             (servers(), Some(live(Some(server_view()), None)), None)
         }
+        "voice-bar-muted"
+        | "voice-bar-muted-hover"
+        | "voice-bar-deafened"
+        | "voice-bar-both"
+        | "voice-bar-admin-muted" => {
+            // The voice bar's mute and deafen, as ben in Lobby.
+            let mut view = server_view();
+            let (muted, deafened, admin) = match state {
+                "voice-bar-deafened" => (false, true, false),
+                "voice-bar-both" => (true, true, false),
+                "voice-bar-admin-muted" => (false, false, true),
+                _ => (true, false, false),
+            };
+            view.voice.muted = muted;
+            view.voice.deafened = deafened;
+            view.voice.server_muted = admin;
+            view.voice.speaking.retain(|id| *id != BEN);
+            let mut members = (*view.members).clone();
+            for m in members.iter_mut().filter(|m| m.id == BEN) {
+                (m.muted, m.deafened, m.server_muted) = (muted, deafened, admin);
+            }
+            view.members = Arc::new(members);
+            (servers(), Some(live(Some(view), None)), None)
+        }
         "voice-members" => {
             let mut view = members_view();
             super::scenes::log_badge(&mut view, 10);
@@ -454,11 +478,16 @@ fn outage_view() -> View {
 /// Every voice state the preview can show.
 /// Where a capture leaves the pointer, for the states whose reference was
 /// taken with it over something (the row a menu was opened from).
+/// The voice bar's microphone button at 1440x900.
+const MIC_POINTER: (u32, u32) = (197, 818);
+
 pub fn pointer(state: &str) -> Option<(u32, u32)> {
     match state {
         "voice-member-menu" => Some((100, 323)),
         // 97-voice-log-filters had the pointer on Status.
         "voice-log" => Some((1128, 281)),
+        // Over the muted microphone.
+        "voice-bar-muted-hover" => Some(MIC_POINTER),
         _ => None,
     }
 }
@@ -472,7 +501,7 @@ pub fn states() -> Vec<&'static str> {
 }
 
 /// The voice states the preview can show.
-pub const STATES: [&str; 16] = [
+pub const STATES: [&str; 21] = [
     "voice-empty",
     "voice-connect",
     "voice-saved",
@@ -480,6 +509,11 @@ pub const STATES: [&str; 16] = [
     "voice-switcher",
     "voice-share",
     "voice-members",
+    "voice-bar-muted",
+    "voice-bar-muted-hover",
+    "voice-bar-deafened",
+    "voice-bar-both",
+    "voice-bar-admin-muted",
     "vstate-connecting",
     "vstate-reconnecting",
     "vstate-trying",

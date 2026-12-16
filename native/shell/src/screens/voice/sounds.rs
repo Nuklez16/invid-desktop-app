@@ -82,14 +82,9 @@ pub fn feedback(
         Some("poke")
     } else if v.server_muted && !old.server_muted {
         Some("server_muted")
-    } else if v.deafened != old.deafened {
-        Some(if v.deafened {
-            "sound_muted"
-        } else {
-            "sound_unmuted"
-        })
-    } else if v.muted != old.muted {
-        Some(if v.muted { "mic_muted" } else { "mic_unmuted" })
+    } else if let Some(sound) = super::mute::sound((old.muted, old.deafened), (v.muted, v.deafened))
+    {
+        Some(sound)
     } else if v.channel != old.channel {
         Some(
             if v.notice.as_deref() == Some("You were moved to another channel.") {
