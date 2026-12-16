@@ -30,6 +30,7 @@ pub struct Dialog {
     id: ElementId,
     title: SharedString,
     framed: Option<Rems>,
+    ruled: bool,
     on_close: Close,
     width: Rems,
     body: Vec<AnyElement>,
@@ -49,6 +50,7 @@ impl Dialog {
             on_close: Rc::new(on_close),
             width: theme::DIALOG_WIDTH,
             framed: None,
+            ruled: false,
             body: Vec::new(),
             footer: Vec::new(),
             autofocus: None,
@@ -66,6 +68,13 @@ impl Dialog {
     /// padding or scrolling that the content lays out itself.
     pub fn framed(mut self, height: Rems) -> Self {
         self.framed = Some(height);
+        self
+    }
+
+    /// A rule over the buttons, 16px under the body, as the channel form
+    /// has (`.dialog:has(.vchannel-form) .dialog__foot`).
+    pub fn ruled(mut self) -> Self {
+        self.ruled = true;
         self
     }
 
@@ -250,6 +259,9 @@ impl RenderOnce for Dialog {
                                 .pt(sp(8.))
                                 .px(sp(24.))
                                 .pb(sp(20.))
+                                .when(self.ruled && !framed, |d| {
+                                    d.pt(sp(16.)).border_t_1().border_color(theme::BORDER)
+                                })
                                 .when(framed, |d| {
                                     d.items_center()
                                         .py(sp(12.))

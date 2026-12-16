@@ -1,0 +1,829 @@
+//! Create or edit a channel or category (1.0.0's `ChannelDialog`): the kind,
+//! a name led by the icon it will have, a category's icon, and a channel's
+//! category, topic, description, slow mode, voice quality, user limit and
+//! screen sharing. Editing sends only what changed, so a field a server
+//! lacks is never touched.
+use super::{
+    model,
+    screen::{NewKind, VoiceScreen, field_label},
+};
+use crate::{
+    theme,
+    ui::{Button, Dialog, FieldChrome, Icon, Select, Slider, Switch, TextField},
+};
+use gpui::{
+    AnyElement, App, AppContext, Context, Entity, Focusable, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    Window, div, prelude::FluentBuilder,
+};
+use invid_core::{
+    community::ServerInfo,
+    sidebar::{
+        CATEGORY_ICONS, Change, ChannelEdit, Details, Kind, NumberField, Row, Setup,
+        TextField as Field,
+    },
+};
+
+/// Slow mode choices in seconds (the server takes 0 to 21,600).
+pub const SLOWMODE_CHOICES: [u32; 14] = [
+    0, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 21_600,
+];
+
+/// The best a share can be (`SHARE_BEST`).
+pub const SHARE_BEST: &str = "Up to 1080p at 60 frames a second";
+
+pub const USER_LIMIT_MAX: u32 = 99;
+
+/// What the dialog makes or changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    New,
+    Channel(String),
+    Category(String),
+}
+
+pub struct ChannelForm {
+    pub target: Target,
+    pub kind: NewKind,
+    pub icon: &'static str,
+    pub category: Option<String>,
+    pub slowmode: u32,
+    pub kbps: u32,
+    pub screenshare: bool,
+    pub name: Entity<TextField>,
+    pub topic: Entity<TextField>,
+    pub description: Entity<TextField>,
+    pub limit: Entity<TextField>,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// A known category icon, or the folder for one this app doesn't know.
+pub fn category_icon(icon: &str) -> &'static str {
+    CATEGORY_ICONS
+        .iter()
+        .find(|&&(known, _)| known == icon)
+        .map_or("folder", |&(known, _)| known)
+}
+
+/// Whether the server has an optional ability. The native server lists no
+/// features and has them all.
+pub fn supports(server: &ServerInfo, feature: &str) -> bool {
+    server.features.is_empty() || server.has(feature)
+}
+
+/// The slow mode choices to offer: the list, and `current` if it is not one.
+pub fn slowmode_choices(current: u32) -> Vec<u32> {
+    let mut choices = SLOWMODE_CHOICES.to_vec();
+    if !choices.contains(&current) {
+        choices.push(current);
+    }
+    choices
+}
+
+/// The user limit typed, as 1.0.0 read it: a whole number from 0 to 99.
+pub fn typed_limit(text: &str) -> u32 {
+    let n = text.trim().parse::<f64>().unwrap_or(0.);
+    if n.is_finite() {
+        n.floor().clamp(0., f64::from(USER_LIMIT_MAX)) as u32
+    } else {
+        0
+    }
+}
+
+/// The edits that turn `was` into the form's values, one request each.
+pub struct Values<'a> {
+    pub voice: bool,
+    pub name: &'a str,
+    pub topic: &'a str,
+    pub description: Option<&'a str>,
+    pub category: Option<Option<&'a str>>,
+    pub slowmode: u32,
+    pub kbps: u32,
+    pub limit: Option<u32>,
+    pub screenshare: bool,
+}
+
+pub fn edits(name: &str, was: &Details, now: &Values) -> Vec<ChannelEdit> {
+    let mut out = Vec::new();
+    if now.name.trim() != name {
+        out.push(ChannelEdit::Text(Field::Name, now.name.trim().to_owned()));
+    }
+    if now.topic.trim() != was.topic {
+        out.push(ChannelEdit::Text(Field::Topic, now.topic.trim().to_owned()));
+    }
+    if let Some(d) = now.description
+        && d.trim() != was.description
+    {
+        out.push(ChannelEdit::Text(Field::Description, d.trim().to_owned()));
+    }
+    if let Some(category) = now.category
+        && category != was.category.as_deref()
+    {
+        out.push(ChannelEdit::Category(category.map(str::to_owned)));
+    }
+    if now.slowmode != was.slowmode {
+        out.push(ChannelEdit::Number(NumberField::SlowMode, now.slowmode));
+    }
+    if now.voice {
+        if now.kbps * 1000 != was.bitrate {
+            out.push(ChannelEdit::Number(NumberField::Bitrate, now.kbps));
+        }
+        if now.screenshare != was.screenshare {
+            out.push(ChannelEdit::Screenshare(now.screenshare));
+        }
+        if let Some(limit) = now.limit
+            && limit != was.user_limit
+        {
+            out.push(ChannelEdit::Number(NumberField::UserLimit, limit));
+        }
+    }
+    out
+}
+
+fn find_channel<'a>(rows: &'a [Row], id: &str) -> Option<(bool, &'a str, &'a Details)> {
+    rows.iter().find_map(|row| match row {
+        Row::Voice {
+            id: found,
+            name,
+            details,
+            ..
+        } if found == id => Some((true, name.as_str(), details)),
+        Row::Text {
+            id: found,
+            name,
+            details,
+            ..
+        } if found == id => Some((false, name.as_str(), details)),
+        _ => None,
+    })
+}
+
+fn categories(rows: &[Row]) -> Vec<(String, String)> {
+    rows.iter()
+        .filter_map(|row| match row {
+            Row::Category { id, name, .. } => Some((id.clone(), name.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+impl ChannelForm {
+    /// For a new channel of `kind` (in `category`), or for editing one.
+    pub fn new(
+        target: Target,
+        kind: NewKind,
+        category: Option<String>,
+        rows: &[Row],
+        window: &mut Window,
+        cx: &mut Context<VoiceScreen>,
+    ) -> Self {
+        let field = |cx: &mut Context<VoiceScreen>, label: &str, chrome| {
+            let label = label.to_owned();
+            cx.new(|cx| TextField::new(cx).chrome(chrome).label(label))
+        };
+        let name = field(cx, "Channel name", FieldChrome::Bare);
+        let topic = field(cx, "Topic", FieldChrome::Large);
+        let description = cx.new(|cx| {
+            TextField::new(cx)
+                .label("Description")
+                .multiline(theme::sp(112.))
+        });
+        let limit = cx.new(|cx| {
+            TextField::new(cx)
+                .chrome(FieldChrome::Large)
+                .label("User limit")
+                .placeholder("No limit")
+        });
+        let mut form = Self {
+            target: target.clone(),
+            kind,
+            icon: "folder",
+            category,
+            slowmode: 0,
+            kbps: 64,
+            screenshare: true,
+            name,
+            topic,
+            description,
+            limit,
+            _subscriptions: Vec::new(),
+        };
+        match &target {
+            Target::Channel(id) => {
+                if let Some((voice, name, d)) = find_channel(rows, id) {
+                    form.kind = if voice { NewKind::Voice } else { NewKind::Text };
+                    form.category = d.category.clone();
+                    form.slowmode = d.slowmode;
+                    form.kbps = (d.bitrate / 1000).clamp(16, 128);
+                    if d.bitrate == 0 {
+                        form.kbps = 64;
+                    }
+                    form.screenshare = d.screenshare;
+                    let (name, topic, description) =
+                        (name.to_owned(), d.topic.clone(), d.description.clone());
+                    let limit = if d.user_limit > 0 && !d.is_default {
+                        d.user_limit.to_string()
+                    } else {
+                        String::new()
+                    };
+                    form.name.update(cx, |f, cx| f.set_value(&name, cx));
+                    form.topic.update(cx, |f, cx| f.set_value(&topic, cx));
+                    form.description
+                        .update(cx, |f, cx| f.set_value(&description, cx));
+                    form.limit.update(cx, |f, cx| f.set_value(&limit, cx));
+                }
+            }
+            Target::Category(id) => {
+                form.kind = NewKind::Category;
+                if let Some((name, icon)) = rows.iter().find_map(|row| match row {
+                    Row::Category {
+                        id: found,
+                        name,
+                        icon,
+                    } if found == id => Some((name.clone(), icon.clone())),
+                    _ => None,
+                }) {
+                    form.icon = category_icon(&icon);
+                    form.name.update(cx, |f, cx| f.set_value(&name, cx));
+                }
+            }
+            Target::New => {}
+        }
+        let renders = |this: &mut VoiceScreen,
+                       _: &Entity<TextField>,
+                       _: &crate::ui::FieldEvent,
+                       _: &mut Window,
+                       cx: &mut Context<VoiceScreen>| {
+            let _ = this;
+            cx.notify();
+        };
+        form._subscriptions = vec![
+            cx.subscribe_in(&form.name, window, renders),
+            cx.subscribe_in(&form.limit, window, renders),
+        ];
+        window.focus(&form.name.focus_handle(cx), cx);
+        form
+    }
+
+    fn title(&self) -> &'static str {
+        match (&self.target, self.kind) {
+            (Target::Category(_), _) => "Edit category",
+            (Target::Channel(_), NewKind::Voice) => "Edit voice channel",
+            (Target::Channel(_), _) => "Edit text channel",
+            (Target::New, NewKind::Category) => "Create category",
+            (Target::New, _) => "Create channel",
+        }
+    }
+
+    /// The requests to send, or why not.
+    pub fn changes(
+        &self,
+        rows: &[Row],
+        server: &ServerInfo,
+        cx: &App,
+    ) -> Result<Vec<Change>, &'static str> {
+        let name = self.name.read(cx).value().trim().to_owned();
+        Field::Name.clean(&name)?;
+        let topic = self.topic.read(cx).value().to_owned();
+        let voice = self.kind == NewKind::Voice;
+        let has_categories = !categories(rows).is_empty();
+        Ok(match &self.target {
+            Target::Category(id) => {
+                let (was_name, was_icon) = rows
+                    .iter()
+                    .find_map(|row| match row {
+                        Row::Category {
+                            id: found,
+                            name,
+                            icon,
+                        } if found == id => Some((name.clone(), icon.clone())),
+                        _ => None,
+                    })
+                    .ok_or("The category is no longer available.")?;
+                let mut out = Vec::new();
+                if name != was_name {
+                    out.push(Change::RenameCategory {
+                        id: id.clone(),
+                        name,
+                    });
+                }
+                // An icon this app doesn't know shows as a folder; it is only
+                // replaced when the person picks one.
+                if self.icon != category_icon(&was_icon) {
+                    out.push(Change::CategoryIcon {
+                        id: id.clone(),
+                        icon: self.icon.to_owned(),
+                    });
+                }
+                out
+            }
+            Target::New if self.kind == NewKind::Category => vec![Change::CreateCategory {
+                name,
+                icon: Some(self.icon.to_owned()),
+            }],
+            Target::New => vec![Change::CreateChannel {
+                name,
+                kind: if voice { Kind::Voice } else { Kind::Text },
+                category: self.category.clone().filter(|_| has_categories),
+                setup: Setup {
+                    topic: Some(topic),
+                    slowmode: Some(self.slowmode),
+                    bitrate: voice.then_some(self.kbps),
+                    screenshare: voice.then_some(self.screenshare),
+                },
+            }],
+            Target::Channel(id) => {
+                let (_, was_name, was) =
+                    find_channel(rows, id).ok_or("The channel is no longer available.")?;
+                let description = self.description.read(cx).value().to_owned();
+                let limit = typed_limit(self.limit.read(cx).value());
+                let values = Values {
+                    voice,
+                    name: &name,
+                    topic: &topic,
+                    description: supports(server, "channel.description")
+                        .then_some(description.as_str()),
+                    category: has_categories.then_some(self.category.as_deref()),
+                    slowmode: self.slowmode,
+                    kbps: self.kbps,
+                    limit: (supports(server, "channel.limit") && !was.is_default).then_some(limit),
+                    screenshare: self.screenshare,
+                };
+                edits(was_name, was, &values)
+                    .into_iter()
+                    .map(|edit| Change::EditChannel {
+                        id: id.clone(),
+                        edit,
+                    })
+                    .collect()
+            }
+        })
+    }
+}
+
+fn hint(text: impl Into<SharedString>) -> impl IntoElement {
+    div()
+        .text_size(theme::TEXT_META)
+        .text_color(theme::TEXT_3)
+        .child(text.into())
+}
+
+fn labelled(label: impl Into<SharedString>, body: impl IntoElement) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(theme::sp(6.))
+        .child(field_label(label))
+        .child(body)
+}
+
+/// The radio mark of a `.vmode`.
+fn radio(on: bool) -> impl IntoElement {
+    div()
+        .flex_none()
+        .size(theme::sp(14.))
+        .rounded_full()
+        .border_1()
+        .border_color(if on { theme::ACCENT } else { theme::TEXT_3 })
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(on, |d| {
+            d.child(div().size(theme::sp(8.)).rounded_full().bg(theme::ACCENT))
+        })
+}
+
+pub fn render(
+    screen: &mut VoiceScreen,
+    dismiss: impl Fn(&mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut Context<VoiceScreen>,
+) -> AnyElement {
+    let Some(view) = screen.session.read(cx).connected_view().cloned() else {
+        return div().into_any_element();
+    };
+    let Some(form) = screen.channel_form.as_ref() else {
+        return div().into_any_element();
+    };
+    let rows = &view.channels;
+    let server = &view.community.server;
+    let groups = categories(rows);
+    let editing = form.target != Target::New;
+    let is_category = form.kind == NewKind::Category;
+    let voiced = form.kind == NewKind::Voice;
+    let name_value = form.name.read(cx).value().to_owned();
+    let error = (!name_value.is_empty())
+        .then(|| Field::Name.clean(&name_value).err())
+        .flatten();
+    let mut body = div().flex().flex_col().gap(theme::sp(16.));
+
+    if !editing {
+        let mut kinds = div()
+            .id("vform-kinds")
+            .role(gpui::Role::RadioGroup)
+            .aria_label("Channel type")
+            .flex()
+            .flex_col()
+            .gap(theme::sp(6.));
+        let options: [(NewKind, &str, &str, &str); 3] = [
+            (
+                NewKind::Text,
+                "tag",
+                "Text",
+                "Messages, images, files and reactions",
+            ),
+            (
+                NewKind::Voice,
+                "volume_up",
+                "Voice",
+                "Talk and share screens, with a chat beside it",
+            ),
+            (
+                NewKind::Category,
+                "create_new_folder",
+                "Category",
+                "Groups channels under a heading with its own icon",
+            ),
+        ];
+        for (i, (kind, icon, label, about)) in options.into_iter().enumerate() {
+            if kind == NewKind::Category && !supports(server, "categories") {
+                continue;
+            }
+            let on = form.kind == kind;
+            kinds = kinds.child(
+                div()
+                    .id(("vform-kind", i))
+                    .role(gpui::Role::RadioButton)
+                    .aria_toggled(gpui::Toggled::from(on))
+                    .aria_label(label)
+                    .flex()
+                    .items_center()
+                    .gap(theme::sp(10.))
+                    .py(theme::sp(10.))
+                    .px(theme::sp(12.))
+                    .rounded(theme::RADIUS_CONTROL)
+                    .border_1()
+                    .border_color(if on {
+                        theme::ACCENT_LINE
+                    } else {
+                        theme::BORDER
+                    })
+                    .when(on, |d| d.bg(theme::ACCENT_TINT))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(f) = this.channel_form.as_mut() {
+                            f.kind = kind;
+                        }
+                        cx.notify();
+                    }))
+                    .child(radio(on))
+                    .child(Icon::new(icon).size(theme::sp(20.)).color(if on {
+                        theme::ACCENT_TEXT
+                    } else {
+                        theme::TEXT_3
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(theme::TEXT_CONTROL)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::TEXT)
+                                    .child(label),
+                            )
+                            .child(hint(about)),
+                    ),
+            );
+        }
+        body = body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(theme::sp(8.))
+                .child(crate::ui::overline("Channel type"))
+                .child(kinds),
+        );
+    }
+
+    // The name, led by the icon it will have (`.vname`).
+    let focused = form.name.focus_handle(cx).is_focused(window);
+    let lead = if is_category {
+        form.icon
+    } else if voiced {
+        "volume_up"
+    } else {
+        "tag"
+    };
+    body = body.child(
+        labelled(
+            if is_category {
+                "Category name"
+            } else {
+                "Channel name"
+            },
+            div()
+                .flex()
+                .items_center()
+                .gap(theme::sp(8.))
+                .min_h(theme::sp(44.))
+                .px(theme::sp(12.))
+                .rounded(theme::RADIUS_CONTROL)
+                .border_1()
+                .border_color(if focused {
+                    theme::ACCENT
+                } else {
+                    theme::CONTROL_BORDER
+                })
+                .bg(theme::SUNKEN)
+                .child(Icon::new(lead).size(theme::sp(20.)).color(theme::TEXT_3))
+                .child(div().flex_1().min_w_0().child(form.name.clone())),
+        )
+        .when_some(error, |d, e| {
+            d.child(
+                div()
+                    .text_size(theme::TEXT_META)
+                    .text_color(theme::DANGER_TEXT)
+                    .child(e),
+            )
+        }),
+    );
+
+    if is_category {
+        let mut grid = div()
+            .id("vform-icons")
+            .role(gpui::Role::RadioGroup)
+            .aria_label("Icon")
+            .grid()
+            .grid_cols(8)
+            .gap(theme::sp(6.));
+        for (i, (icon, label)) in CATEGORY_ICONS.iter().enumerate() {
+            let on = form.icon == *icon;
+            let icon: &'static str = icon;
+            grid = grid.child(
+                div()
+                    .id(("vform-icon", i))
+                    .role(gpui::Role::RadioButton)
+                    .aria_toggled(gpui::Toggled::from(on))
+                    .aria_label(*label)
+                    .tooltip(crate::ui::tooltip(*label))
+                    .h(theme::sp(40.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(theme::RADIUS_CONTROL)
+                    .border_1()
+                    .border_color(if on {
+                        theme::ACCENT
+                    } else {
+                        theme::CONTROL_BORDER
+                    })
+                    .when(on, |d| d.bg(theme::ACCENT_TINT))
+                    .when(!on, |d| d.hover(|s| s.bg(theme::RAISED)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(f) = this.channel_form.as_mut() {
+                            f.icon = icon;
+                        }
+                        cx.notify();
+                    }))
+                    .child(Icon::new(icon).size(theme::sp(22.)).color(if on {
+                        theme::ACCENT_TEXT
+                    } else {
+                        theme::TEXT_2
+                    })),
+            );
+        }
+        body = body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(theme::sp(6.))
+                .child(field_label("Icon"))
+                .child(grid)
+                .child(hint(format!(
+                    "Everyone on {} sees this category. Add channels to it with its + button.",
+                    screen.session.read(cx).live_name()
+                ))),
+        );
+    } else {
+        if !groups.is_empty() {
+            let selected = form
+                .category
+                .as_ref()
+                .and_then(|c| groups.iter().position(|(id, _)| id == c))
+                .map_or(0, |i| i + 1);
+            let ids: Vec<Option<String>> = std::iter::once(None)
+                .chain(groups.iter().map(|(id, _)| Some(id.clone())))
+                .collect();
+            let names: Vec<String> = std::iter::once("No category".to_owned())
+                .chain(groups.iter().map(|(_, n)| n.clone()))
+                .collect();
+            let entity = cx.entity().downgrade();
+            body = body.child(labelled(
+                "Category",
+                Select::new("vform-category", names, selected)
+                    .label("Category")
+                    .on_change(move |i, _, cx| {
+                        let pick = ids.get(i).cloned().flatten();
+                        let _ = entity.update(cx, |this, cx| {
+                            if let Some(f) = this.channel_form.as_mut() {
+                                f.category = pick;
+                            }
+                            cx.notify();
+                        });
+                    }),
+            ));
+        }
+        body = body.child(labelled("Topic", form.topic.clone()));
+        if editing && supports(server, "channel.description") {
+            body = body.child(
+                labelled("Description", form.description.clone()).child(hint(
+                    "Shown in Channel info, where links open in your browser and pictures they link to can be shown.",
+                )),
+            );
+        }
+        let choices = slowmode_choices(form.slowmode);
+        let selected = choices
+            .iter()
+            .position(|&c| c == form.slowmode)
+            .unwrap_or(0);
+        let labels: Vec<String> = choices.iter().map(|&c| model::slowmode_label(c)).collect();
+        let entity = cx.entity().downgrade();
+        body = body.child(
+            labelled(
+                "Slow mode",
+                Select::new("vform-slowmode", labels, selected)
+                    .label("Slow mode")
+                    .on_change(move |i, _, cx| {
+                        let seconds = choices.get(i).copied().unwrap_or(0);
+                        let _ = entity.update(cx, |this, cx| {
+                            if let Some(f) = this.channel_form.as_mut() {
+                                f.slowmode = seconds;
+                            }
+                            cx.notify();
+                        });
+                    }),
+            )
+            .child(hint(
+                "How long each person waits between messages. People allowed to ignore slow mode aren't limited.",
+            )),
+        );
+        if voiced {
+            let kbps = form.kbps;
+            let entity = cx.entity().downgrade();
+            body = body.child(
+                labelled(
+                    format!("Voice quality: {kbps} kbps"),
+                    Slider::new("vform-quality", kbps as f32, 16., 128.)
+                        .step(8.)
+                        .label("Voice quality")
+                        .on_change(move |v, _, cx| {
+                            let _ = entity.update(cx, |this, cx| {
+                                if let Some(f) = this.channel_form.as_mut() {
+                                    f.kbps = ((v / 8.).round() * 8.).clamp(16., 128.) as u32;
+                                }
+                                cx.notify();
+                            });
+                        }),
+                )
+                .child(hint(
+                    "Opus. 64 kbps suits speech; higher uses more bandwidth for everyone in the channel. Applies straight away to the people inside.",
+                )),
+            );
+            if let Target::Channel(id) = &form.target
+                && supports(server, "channel.limit")
+            {
+                let default = find_channel(rows, id).is_some_and(|(_, _, d)| d.is_default);
+                form.limit.update(cx, |f, cx| f.set_disabled(default, cx));
+                body = body.child(
+                    labelled(
+                        "User limit",
+                        div().w(theme::sp(120.)).child(form.limit.clone()),
+                    )
+                    .child(hint(if default {
+                        "The default channel can't have a user limit, as everyone arrives there.".to_owned()
+                    } else {
+                        format!("Up to {USER_LIMIT_MAX} people. 0 or empty is no limit. People who manage channels, and anyone moved in, can still join a full channel.")
+                    })),
+                );
+            }
+            let entity = cx.entity().downgrade();
+            body = body.child(
+                Switch::new("vform-share", form.screenshare, "Screen sharing")
+                    .hint(SHARE_BEST)
+                    .on_change(move |on, _, cx| {
+                        let _ = entity.update(cx, |this, cx| {
+                            if let Some(f) = this.channel_form.as_mut() {
+                                f.screenshare = on;
+                            }
+                            cx.notify();
+                        });
+                    }),
+            );
+        }
+    }
+
+    let title = form.title();
+    let focus = form.name.focus_handle(cx);
+    let blocked = name_value.trim().is_empty() || error.is_some();
+    Dialog::new("vform", title, dismiss)
+        .ruled()
+        .autofocus(&focus)
+        .child(body)
+        .footer(
+            Button::new("vform-cancel", "Cancel")
+                .ghost()
+                .on_click(cx.listener(|this, _, _, cx| this.close_ask(cx))),
+        )
+        .footer(
+            Button::new("vform-save", if editing { "Save" } else { "Create" })
+                .primary()
+                .disabled(blocked)
+                .on_click(cx.listener(|this, _, _, cx| this.save_channel_form(cx))),
+        )
+        .into_any_element()
+}
+
+impl VoiceScreen {
+    pub(super) fn save_channel_form(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.session.read(cx).connected_view().cloned() else {
+            return;
+        };
+        let Some(form) = self.channel_form.as_ref() else {
+            return;
+        };
+        match form.changes(&view.channels, &view.community.server, cx) {
+            Ok(changes) => {
+                for change in changes {
+                    super::channels::manage(self.session.read(cx), change);
+                }
+                self.close_ask(cx);
+            }
+            Err(e) => crate::ui::toast::show(crate::ui::toast::Toast::danger(e, ""), cx),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edits_only_what_changed() {
+        let was = Details {
+            topic: "Old".into(),
+            bitrate: 64_000,
+            screenshare: true,
+            slowmode: 0,
+            ..Default::default()
+        };
+        let same = Values {
+            voice: true,
+            name: "Lobby",
+            topic: "Old",
+            description: None,
+            category: None,
+            slowmode: 0,
+            kbps: 64,
+            limit: None,
+            screenshare: true,
+        };
+        assert!(edits("Lobby", &was, &same).is_empty());
+        let changed = Values {
+            name: " Hall ",
+            slowmode: 30,
+            kbps: 96,
+            screenshare: false,
+            ..same
+        };
+        assert_eq!(
+            edits("Lobby", &was, &changed),
+            vec![
+                ChannelEdit::Text(Field::Name, "Hall".into()),
+                ChannelEdit::Number(NumberField::SlowMode, 30),
+                ChannelEdit::Number(NumberField::Bitrate, 96),
+                ChannelEdit::Screenshare(false),
+            ]
+        );
+        // Bitrate and screen sharing mean nothing without voice.
+        let text = Values {
+            voice: false,
+            ..changed
+        };
+        assert_eq!(edits("Lobby", &was, &text).len(), 2);
+    }
+
+    #[test]
+    fn limits_and_choices() {
+        assert_eq!(typed_limit(""), 0);
+        assert_eq!(typed_limit("12.7"), 12);
+        assert_eq!(typed_limit("500"), 99);
+        assert_eq!(typed_limit("-3"), 0);
+        assert_eq!(slowmode_choices(30).len(), 14);
+        assert_eq!(slowmode_choices(45).last(), Some(&45));
+        assert_eq!(category_icon("emoji_events"), "emoji_events");
+        assert_eq!(category_icon("javascript"), "folder");
+    }
+}

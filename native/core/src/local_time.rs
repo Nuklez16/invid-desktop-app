@@ -55,6 +55,13 @@ pub fn clock_time(at: i64) -> String {
     zoned(at, &system_zone()).map_or_else(String::new, |z| clock(&z))
 }
 
+/// A full date and time, such as "Oct 12, 2026, 3:05 PM".
+pub fn date_time(at: i64) -> String {
+    zoned(at, &system_zone()).map_or_else(String::new, |z| {
+        z.strftime("%b %-d, %Y, ").to_string() + &clock(&z)
+    })
+}
+
 /// "Today at 3:05 PM", "Yesterday at 3:05 PM" or "Oct 12, 3:05 PM".
 pub fn message_time(at: i64) -> String {
     message_time_at(at, now(), &system_zone())

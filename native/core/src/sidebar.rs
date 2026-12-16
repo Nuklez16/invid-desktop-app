@@ -3,7 +3,8 @@ mod manage;
 pub(crate) use manage::refusal;
 pub use manage::{
     CATEGORY_ICONS, CHANNEL_PERMISSIONS, Change, ChangeResult, ChannelEdit, ChannelFile,
-    ChannelFiles, FileLimit, FileTransfer, Kind, NumberField, Override, TextField,
+    ChannelFiles, FileLimit, FileTransfer, FileUploader, Kind, NumberField, Override, Setup,
+    TextField,
 };
 
 use crate::session::{Connected, Error};

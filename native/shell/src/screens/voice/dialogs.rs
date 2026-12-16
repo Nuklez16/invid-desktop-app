@@ -4,7 +4,7 @@
 //! security code and volume, bans, roles and a channel's permissions.
 use super::{
     model,
-    screen::{Ask, ConfirmRun, NewKind, VoiceScreen},
+    screen::{Ask, ConfirmRun, VoiceScreen},
     style,
 };
 use crate::{
@@ -16,23 +16,12 @@ use gpui::{
 };
 use invid_core::{
     community::{KeyTrust, Request},
-    sidebar::{Change, ChannelEdit, Kind, TextField as Field},
+    sidebar::Change,
     voice::Command,
 };
 
 fn close(this: &mut VoiceScreen, cx: &mut Context<VoiceScreen>) {
     this.close_ask(cx);
-}
-
-fn fact(label: &'static str, value: impl Into<SharedString>) -> impl IntoElement {
-    div()
-        .flex()
-        .justify_between()
-        .gap(theme::sp(12.))
-        .py(theme::sp(4.))
-        .text_size(theme::TEXT_CONTROL)
-        .child(div().text_color(theme::TEXT_3).child(label))
-        .child(div().text_color(theme::TEXT_2).child(value.into()))
 }
 
 pub fn render(
@@ -41,7 +30,6 @@ pub fn render(
     window: &mut Window,
     cx: &mut Context<VoiceScreen>,
 ) -> AnyElement {
-    let _ = window;
     let on_close = cx.listener(|this, _: &(), _, cx| close(this, cx));
     let dismiss = move |w: &mut Window, cx: &mut gpui::App| on_close(&(), w, cx);
     let cancel = || {
@@ -81,155 +69,8 @@ pub fn render(
                 )
                 .into_any_element()
         }
-        Ask::NewChannel(kind, category) => {
-            let title = match kind {
-                NewKind::Text => "Create text channel",
-                NewKind::Voice => "Create voice channel",
-                NewKind::Category => "Create category",
-            };
-            let value = field.read(cx).value().to_owned();
-            let error = (!value.is_empty())
-                .then(|| Field::Name.clean(&value).err())
-                .flatten();
-            Dialog::new("vask-new", title, dismiss)
-                .autofocus(&field.focus_handle(cx))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(theme::sp(6.))
-                        .child(super::screen::field_label("Name"))
-                        .child(field)
-                        .when_some(error, |d, e| {
-                            d.child(
-                                div()
-                                    .text_size(theme::TEXT_META)
-                                    .text_color(theme::DANGER_TEXT)
-                                    .child(e),
-                            )
-                        }),
-                )
-                .when(kind != NewKind::Category, |d| {
-                    d.child(
-                        Checkbox::new("vask-kind", kind == NewKind::Voice, "Voice channel")
-                            .on_change(style::owned(cx.listener(move |this, on: &bool, _, cx| {
-                                this.ask = Some(Ask::NewChannel(
-                                    if *on { NewKind::Voice } else { NewKind::Text },
-                                    category.clone(),
-                                ));
-                                cx.notify();
-                            }))),
-                    )
-                })
-                .footer(cancel().on_click(cx.listener(|this, _, _, cx| close(this, cx))))
-                .footer(
-                    Button::new("vask-create", "Create")
-                        .primary()
-                        .disabled(value.trim().is_empty() || error.is_some())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let Some(Ask::NewChannel(kind, category)) = this.ask.clone() else {
-                                return;
-                            };
-                            let name = this.fields.ask.read(cx).value().trim().to_owned();
-                            let change = match kind {
-                                NewKind::Category => Change::CreateCategory { name },
-                                NewKind::Text => Change::CreateChannel {
-                                    name,
-                                    kind: Kind::Text,
-                                    category,
-                                },
-                                NewKind::Voice => Change::CreateChannel {
-                                    name,
-                                    kind: Kind::Voice,
-                                    category,
-                                },
-                            };
-                            super::channels::manage(this.session.read(cx), change);
-                            close(this, cx);
-                        })),
-                )
-                .into_any_element()
-        }
-        Ask::Channel(id) | Ask::Category(id) => {
-            let is_category = matches!(screen.ask, Some(Ask::Category(_)));
-            let value = field.read(cx).value().to_owned();
-            let error = (!value.is_empty())
-                .then(|| Field::Name.clean(&value).err())
-                .flatten();
-            let title = if is_category {
-                "Edit category"
-            } else {
-                "Edit channel"
-            };
-            let mut dialog = Dialog::new("vask-edit", title, dismiss)
-                .autofocus(&field.focus_handle(cx))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(theme::sp(6.))
-                        .child(super::screen::field_label("Name"))
-                        .child(field)
-                        .when_some(error, |d, e| {
-                            d.child(
-                                div()
-                                    .text_size(theme::TEXT_META)
-                                    .text_color(theme::DANGER_TEXT)
-                                    .child(e),
-                            )
-                        }),
-                );
-            if is_category {
-                let mut icons = div().flex().flex_wrap().gap(theme::sp(4.));
-                for (i, (icon, label)) in invid_core::sidebar::CATEGORY_ICONS.iter().enumerate() {
-                    let cat = id.clone();
-                    icons = icons.child(
-                        crate::ui::IconButton::new(("vask-icon", i), *icon, *label).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                super::channels::manage(
-                                    this.session.read(cx),
-                                    Change::CategoryIcon {
-                                        id: cat.clone(),
-                                        icon: (*icon).to_owned(),
-                                    },
-                                );
-                            }),
-                        ),
-                    );
-                }
-                dialog = dialog.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(theme::sp(6.))
-                        .child(overline("Icon"))
-                        .child(icons),
-                );
-            }
-            dialog
-                .footer(cancel().on_click(cx.listener(|this, _, _, cx| close(this, cx))))
-                .footer(
-                    Button::new("vask-save", "Save")
-                        .primary()
-                        .disabled(value.trim().is_empty() || error.is_some())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let name = this.fields.ask.read(cx).value().trim().to_owned();
-                            let change = if is_category {
-                                Change::RenameCategory {
-                                    id: id.clone(),
-                                    name,
-                                }
-                            } else {
-                                Change::EditChannel {
-                                    id: id.clone(),
-                                    edit: ChannelEdit::Text(Field::Name, name),
-                                }
-                            };
-                            super::channels::manage(this.session.read(cx), change);
-                            close(this, cx);
-                        })),
-                )
-                .into_any_element()
+        Ask::NewChannel(..) | Ask::Channel(_) | Ask::Category(_) => {
+            super::channel_form::render(screen, dismiss, window, cx)
         }
         Ask::Volume(user) => {
             let session = screen.session.read(cx);
@@ -289,6 +130,71 @@ pub fn render(
     }
 }
 
+/// A `dl.vinfo` row: the label left, the value right, a rule under it.
+fn info_row(label: &'static str, value: AnyElement, last: bool) -> impl IntoElement {
+    div()
+        .flex()
+        .items_baseline()
+        .justify_between()
+        .gap(theme::sp(16.))
+        .py(theme::sp(8.))
+        .when(!last, |d| d.border_b_1().border_color(theme::BORDER))
+        .child(
+            div()
+                .flex_none()
+                .text_size(theme::TEXT_CONTROL)
+                .text_color(theme::TEXT_3)
+                .child(label),
+        )
+        .child(
+            div()
+                .text_size(theme::sp(14.))
+                .text_color(theme::TEXT)
+                .text_right()
+                .child(value),
+        )
+}
+
+/// A `.vcode` section's head: a 16px icon and 13px bold title.
+fn code_title(icon: &'static str, title: impl Into<SharedString>) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(theme::sp(6.))
+        .text_size(theme::TEXT_CONTROL)
+        .font_weight(FontWeight::BOLD)
+        .child(Icon::new(icon).size(theme::sp(16.)).color(theme::TEXT_3))
+        .child(title.into())
+}
+
+fn muted(text: impl Into<SharedString>) -> impl IntoElement {
+    div()
+        .text_size(theme::sp(14.))
+        .text_color(theme::TEXT_3)
+        .child(text.into())
+}
+
+/// `.vcode__digits`: the code's groups, four to a row, in a sunken box.
+fn code_digits(code: &str) -> impl IntoElement {
+    let mut grid = div()
+        .grid()
+        .grid_cols(4)
+        .gap_x(theme::sp(14.))
+        .gap_y(theme::sp(6.))
+        .py(theme::sp(10.))
+        .px(theme::sp(12.))
+        .rounded(theme::RADIUS_PANEL)
+        .bg(theme::SUNKEN)
+        .font(style::mono_font())
+        .text_size(theme::sp(15.));
+    for group in code.split(' ') {
+        grid = grid.child(div().child(group.to_owned()));
+    }
+    div().flex().child(grid)
+}
+
+/// Client info (1.0.0's `ClientInfoDialog`): a connected person's details,
+/// their security code and, for oneself, one's devices.
 fn client_info(
     screen: &mut VoiceScreen,
     user: u64,
@@ -313,16 +219,6 @@ fn client_info(
     );
     let info = view.community.info.as_ref().filter(|i| i.id == user);
     let me = view.board.standing.me == user;
-    let roles: Vec<String> = member
-        .map(|m| {
-            view.community
-                .roles
-                .iter()
-                .filter(|r| m.roles.contains(&r.id))
-                .map(|r| r.name.clone())
-                .collect()
-        })
-        .unwrap_or_default();
     let code = view
         .community
         .security
@@ -331,103 +227,295 @@ fn client_info(
         .filter(|(id, _, _)| *id == user);
     let own_code = view.community.security.own_code.clone();
     let devices = view.community.security.own_devices.clone();
-    let quality = view.community.quality.get(&user).copied();
-    let mut body = div().flex().flex_col().gap(theme::sp(4.));
-    body = body.child(
-        div()
-            .flex()
-            .items_center()
-            .gap(theme::sp(12.))
-            .pb(theme::sp(8.))
-            .child(
-                crate::ui::Avatar::new(name.clone())
-                    .size(theme::sp(48.))
-                    .round(true),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(
+    let mut body = div().flex().flex_col();
+    match info {
+        None => body = body.child(muted("Loading client info…")),
+        Some(i) => {
+            let none = "Not in a channel";
+            let admin = i.admin || member.is_some_and(|m| m.admin);
+            let roles: Vec<_> = view
+                .community
+                .roles
+                .iter()
+                .filter(|r| {
+                    member.is_some_and(|m| m.roles.contains(&r.id)) || (admin && r.id == "admin")
+                })
+                .collect();
+            let roles_value = if roles.is_empty() {
+                "None".into_any_element()
+            } else {
+                let mut wrap = div().flex().flex_wrap().justify_end().gap(theme::sp(4.));
+                for r in roles {
+                    wrap = wrap.child(
                         div()
-                            .text_size(theme::sp(18.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(name.clone()),
-                    )
-                    .child(
-                        div()
+                            .flex()
+                            .items_center()
+                            .gap(theme::sp(6.))
+                            .py(theme::sp(1.))
+                            .px(theme::sp(8.))
+                            .border_1()
+                            .border_color(
+                                r.colour
+                                    .as_deref()
+                                    .and_then(style::hex_colour)
+                                    .unwrap_or(theme::CONTROL_BORDER),
+                            )
+                            .rounded_full()
                             .text_size(theme::TEXT_META)
-                            .text_color(theme::TEXT_3)
-                            .child(if roles.is_empty() {
-                                "No roles".into()
-                            } else {
-                                roles.join(", ")
-                            }),
-                    ),
-            ),
-    );
-    if let Some(i) = info {
-        body = body
-            .child(fact("Connected for", model::duration(i.connected_ms)))
-            .child(fact("Idle for", model::duration(i.idle_ms)))
-            .when_some(i.ping, |d, p| d.child(fact("Ping", format!("{p} ms"))))
-            .when_some(i.devices, |d, n| d.child(fact("Devices", n.to_string())))
-            .when_some(i.stats, |d, s| {
-                d.child(fact("Sent", model::format_bytes(s.bytes_sent)))
-                    .child(fact("Received", model::format_bytes(s.bytes_received)))
-                    .child(fact("Loss sent", model::percent(s.loss_sent)))
-                    .child(fact("Loss received", model::percent(s.loss_received)))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(super::roles::role_dot(r.colour.as_deref()).size(theme::sp(8.)))
+                            .child(r.name.clone()),
+                    );
+                }
+                wrap.into_any_element()
+            };
+            let timeout = member
+                .and_then(|m| m.timeout_until)
+                .filter(|&t| t > super::session::now_ms());
+            let devices_n = i
+                .devices
+                .or(member.map(|m| u64::from(m.devices)))
+                .unwrap_or(1);
+            let channel = i.channel_id.as_ref().map(|id| {
+                view.channels
+                    .iter()
+                    .find_map(|row| match row {
+                        invid_core::sidebar::Row::Voice {
+                            id: found, name, ..
+                        }
+                        | invid_core::sidebar::Row::Text {
+                            id: found, name, ..
+                        } if found == id => Some(name.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "A channel you can't see".into())
             });
+            let stats = i.stats;
+            let or_none = |f: &dyn Fn(&invid_core::community::MediaStats) -> String| {
+                stats.as_ref().map_or_else(|| none.to_owned(), f)
+            };
+            let mut rows: Vec<(&'static str, AnyElement)> = vec![
+                ("Username", i.username.clone().into_any_element()),
+                ("Roles", roles_value),
+            ];
+            if let Some(t) = timeout {
+                rows.push((
+                    "Timed out",
+                    format!("Until {}", super::menus::until_label(t)).into_any_element(),
+                ));
+            }
+            rows.extend([
+                (
+                    "Devices",
+                    if devices_n > 1 {
+                        format!("Connected on {devices_n} devices")
+                    } else {
+                        "Connected on 1 device".into()
+                    }
+                    .into_any_element(),
+                ),
+                (
+                    "Channel",
+                    channel.unwrap_or_else(|| "None".into()).into_any_element(),
+                ),
+                (
+                    "Connected for",
+                    model::duration(i.connected_ms).into_any_element(),
+                ),
+                ("Idle for", model::duration(i.idle_ms).into_any_element()),
+                (
+                    "Ping",
+                    i.ping
+                        .map_or_else(|| "Measuring…".into(), |p| format!("{p} ms"))
+                        .into_any_element(),
+                ),
+                (
+                    "Packet loss",
+                    or_none(&|s| {
+                        format!(
+                            "{} sent · {} received",
+                            model::percent(s.loss_sent),
+                            model::percent(s.loss_received)
+                        )
+                    })
+                    .into_any_element(),
+                ),
+                (
+                    "Bytes sent",
+                    or_none(&|s| model::format_bytes(s.bytes_sent)).into_any_element(),
+                ),
+                (
+                    "Bytes received",
+                    or_none(&|s| model::format_bytes(s.bytes_received)).into_any_element(),
+                ),
+                (
+                    "Bandwidth, last second",
+                    or_none(&|s| {
+                        format!(
+                            "{}/s sent · {}/s received",
+                            model::format_bytes(s.rate_sent as u64),
+                            model::format_bytes(s.rate_received as u64)
+                        )
+                    })
+                    .into_any_element(),
+                ),
+                (
+                    "Voice codec",
+                    or_none(&|s| {
+                        if s.voice_bitrate > 0 {
+                            format!(
+                                "Opus, up to {} kbps",
+                                (s.voice_bitrate as f64 / 1000.).round()
+                            )
+                        } else {
+                            "Opus, microphone closed".into()
+                        }
+                    })
+                    .into_any_element(),
+                ),
+            ]);
+            let count = rows.len();
+            for (n, (label, value)) in rows.into_iter().enumerate() {
+                body = body.child(info_row(label, value, n + 1 == count));
+            }
+        }
+    }
+
+    // The security code (`SecurityCode`).
+    let mut section = div()
+        .flex()
+        .flex_col()
+        .gap(theme::sp(8.))
+        .mt(theme::sp(16.))
+        .pt(theme::sp(14.))
+        .border_t_1()
+        .border_color(theme::BORDER)
+        .child(code_title(
+            "lock",
+            if me {
+                "Your security code"
+            } else {
+                "Security code"
+            },
+        ));
+    let (text, trust) = if me {
+        (own_code.map(Some), None)
     } else {
-        body = body.child(
+        match code {
+            Some((_, text, trust)) => (Some(text), Some(trust)),
+            None => (None, None),
+        }
+    };
+    let changed = trust == Some(KeyTrust::Changed);
+    if changed {
+        section = section.child(
             div()
-                .text_size(theme::TEXT_CONTROL)
-                .text_color(theme::TEXT_3)
-                .child("Loading…"),
+                .flex()
+                .items_center()
+                .gap(theme::sp(6.))
+                .py(theme::sp(8.))
+                .px(theme::sp(12.))
+                .text_color(theme::WARN)
+                .child(Icon::new("warning").size(theme::sp(16.)).color(theme::WARN))
+                .child(format!(
+                    "{name}'s security keys changed since you last saw them."
+                )),
         );
     }
-    if let Some(q) = quality {
-        body = body.child(fact("Connection", model::quality_text(&q)));
+    match &text {
+        None => section = section.child(muted("Working out the security code…")),
+        Some(None) => {
+            section = section.child(muted(if me {
+                "No security keys yet: this device hasn't registered.".to_owned()
+            } else {
+                format!("No security keys yet: {name} hasn't connected with encryption.")
+            }))
+        }
+        Some(Some(code)) => section = section.child(code_digits(code)),
     }
-    body = body.child(div().pt(theme::sp(12.)).child(overline("Security code")));
+    section = section.child(muted(if me {
+        "Check your device list and compare this code with another trusted device before confirming.".to_owned()
+    } else {
+        format!("Compare this code with {name} over a separate trusted channel before confirming.")
+    }));
+    if changed {
+        section = section.child(
+            div()
+                .text_size(theme::sp(14.))
+                .text_color(theme::WARN)
+                .child("Device keys changed. Confirm the new code before using these devices for encrypted conversations."),
+        );
+    }
+    if trust == Some(KeyTrust::Verified) {
+        section = section.child(muted("Security code verified"));
+    } else if !me && let Some(Some(code)) = text {
+        section = section.child(
+            div().flex().child(
+                Button::new("vcode-confirm", "I compared the code and it matches")
+                    .small()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.session.update(cx, |s, _| {
+                            s.request(Request::ConfirmCode(user, code.clone()))
+                        });
+                    })),
+            ),
+        );
+    }
+    body = body.child(section);
+
+    // One's devices (`OwnDevices`).
     if me {
-        body = body
-            .child(
-                div()
-                    .text_size(theme::TEXT_CONTROL)
-                    .text_color(theme::TEXT_3)
-                    .child("Others compare this with what their app shows for you."),
-            )
-            .child(super::screen::fingerprint_box(
-                own_code.unwrap_or_else(|| "Loading…".into()),
-            ));
-        if !devices.is_empty() {
-            body = body.child(
-                div()
-                    .pt(theme::sp(12.))
-                    .child(overline("Your devices on this server")),
-            );
+        let mut own = div()
+            .flex()
+            .flex_col()
+            .gap(theme::sp(8.))
+            .mt(theme::sp(16.))
+            .pt(theme::sp(14.))
+            .border_t_1()
+            .border_color(theme::BORDER)
+            .child(code_title("devices", "Your devices on this server"));
+        if devices.is_empty() {
+            own = own.child(muted("None registered yet."));
+        } else {
+            let count = devices.len();
             for (i, d) in devices.iter().enumerate() {
                 let id = d.device_id.clone();
-                body = body.child(
+                let added = invid_core::local_time::date_time(d.created_at as i64);
+                let body_text = format!(
+                    "Remove the device added {added}? It won't get keys for new messages or voice on this server. If it connects again it is added back as a new device."
+                );
+                own = own.child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(theme::sp(8.))
+                        .justify_between()
+                        .gap(theme::sp(16.))
+                        .min_h(theme::sp(36.))
                         .py(theme::sp(4.))
-                        .child(Icon::new("devices").size(theme::sp(16.)).color(theme::TEXT_3))
-                        .child(div().flex_1().truncate().font(style::mono_font()).text_size(theme::TEXT_META).child(d.device_id.clone()))
+                        .when(i + 1 < count, |d| {
+                            d.border_b_1().border_color(theme::BORDER)
+                        })
+                        .child(
+                            div()
+                                .text_size(theme::TEXT_CONTROL)
+                                .text_color(theme::TEXT_3)
+                                .child(format!("Added {added}")),
+                        )
                         .child(if d.current {
-                            div().text_size(theme::TEXT_META).text_color(theme::ONLINE).child("This device").into_any_element()
+                            div()
+                                .text_size(theme::TEXT_CONTROL)
+                                .text_color(theme::TEXT_3)
+                                .child("This computer")
+                                .into_any_element()
                         } else {
                             Button::new(("vdevice-remove", i), "Remove")
                                 .small()
-                                .danger(true)
+                                .ghost()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_confirm(
                                         Confirm {
                                             title: "Remove device".into(),
-                                            body: "That device can't read new messages on this server until it connects again as a new device.".into(),
+                                            body: body_text.clone().into(),
                                             label: "Remove".into(),
                                         },
                                         ConfirmRun::RemoveDevice(id.clone()),
@@ -439,60 +527,16 @@ fn client_info(
                 );
             }
         }
-    } else {
-        match code {
-            Some((_, Some(text), trust)) => {
-                let verified = trust == KeyTrust::Verified;
-                let changed = trust == KeyTrust::Changed;
-                body = body
-                    .child(
-                        div()
-                            .text_size(theme::TEXT_CONTROL)
-                            .text_color(if changed { theme::WARN } else { theme::TEXT_3 })
-                            .child(if verified {
-                                format!("You verified {name}'s security code.")
-                            } else if changed {
-                                format!("{name}'s security code changed since you verified it. Compare it again before trusting it.")
-                            } else {
-                                format!("Compare this with what {name}'s app shows for themselves, in person or on a call.")
-                            }),
-                    )
-                    .child(super::screen::fingerprint_box(text.clone()))
-                    .when(!verified, |d| {
-                        d.child(
-                            div().flex().child(
-                                Button::new("vcode-confirm", "Mark as verified")
-                                    .small()
-                                    .icon("verified_user")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.session.update(cx, |s, _| s.request(Request::ConfirmCode(user, text.clone())));
-                                    })),
-                            ),
-                        )
-                    });
-            }
-            Some((_, None, _)) => {
-                body = body.child(
-                    div()
-                        .text_size(theme::TEXT_CONTROL)
-                        .text_color(theme::TEXT_3)
-                        .child(format!("{name} has no keys on this server yet.")),
-                );
-            }
-            None => {
-                body = body.child(
-                    div()
-                        .text_size(theme::TEXT_CONTROL)
-                        .text_color(theme::TEXT_3)
-                        .child("Loading…"),
-                );
-            }
-        }
+        own = own.child(muted(
+            "Devices unseen for 90 days are removed by the server.",
+        ));
+        body = body.child(own);
     }
-    Dialog::new("vinfo", "Client info", dismiss)
+    Dialog::new("vinfo", format!("Client info: {name}"), dismiss)
         .child(body)
         .footer(
             Button::new("vinfo-close", "Close")
+                .primary()
                 .on_click(cx.listener(|this, _, _, cx| close(this, cx))),
         )
         .into_any_element()
@@ -659,6 +703,7 @@ fn member_roles(
                 })
                 .child(
                     Checkbox::new(("vrole", i), on, role.name.clone())
+                        .lead(role_dot(role.colour.as_deref()))
                         .disabled(locked)
                         .on_change(style::owned(cx.listener(
                             move |this, checked: &bool, _, cx| {
@@ -675,8 +720,7 @@ fn member_roles(
                                 this.session.update(cx, |s, _| s.request(request));
                             },
                         ))),
-                )
-                .child(role_dot(role.colour.as_deref())),
+                ),
         );
     }
     Dialog::new("vmember-roles", format!("Roles: {name}"), dismiss)

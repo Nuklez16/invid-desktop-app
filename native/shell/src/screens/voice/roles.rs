@@ -33,7 +33,10 @@ pub const SWATCHES: [(&str, &str); 8] = [
 
 /// Server keys then channel keys, grouped as the Roles dialog shows them
 /// (`SERVER_GROUPS`, `CHANNEL_GROUPS`): group, key, label, hint.
-pub const GROUPS: [(&str, &[(&str, &str, &str)]); 5] = [
+/// A permission: key, label, hint.
+pub type Permission = (&'static str, &'static str, &'static str);
+
+pub const GROUPS: [(&str, &[Permission]); 5] = [
     (
         "Server",
         &[
@@ -834,21 +837,16 @@ fn edit_pane(
             fields = fields.child(block);
         }
     }
-    let scroll = div()
-        .id("vroles-edit")
+    let form_label = if everyone {
+        "Edit @everyone".to_owned()
+    } else {
+        format!("Edit {}", role.name)
+    };
+    // Laid out in a block that scrolls, so the fields keep their height.
+    let fields_column = div()
         .flex()
         .flex_col()
         .gap(theme::sp(16.))
-        .flex_1()
-        .min_h_0()
-        .pr(theme::sp(8.))
-        .overflow_y_scroll()
-        .role(gpui::Role::Form)
-        .aria_label(if everyone {
-            "Edit @everyone".to_owned()
-        } else {
-            format!("Edit {}", role.name)
-        })
         .when(!touchable, |d| {
             d.child(note(
                 "lock",
@@ -934,7 +932,17 @@ fn edit_pane(
         .flex_1()
         .min_w_0()
         .min_h_0()
-        .child(scroll)
+        .child(
+            div()
+                .id("vroles-edit")
+                .flex_1()
+                .min_h_0()
+                .pr(theme::sp(8.))
+                .overflow_y_scroll()
+                .role(gpui::Role::Form)
+                .aria_label(form_label)
+                .child(fields_column),
+        )
         .children(actions)
         .into_any_element()
 }

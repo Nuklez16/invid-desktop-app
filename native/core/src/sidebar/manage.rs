@@ -196,6 +196,9 @@ pub enum Change {
         name: String,
         kind: Kind,
         category: Option<String>,
+        /// What 1.0.0's Create channel dialog also set; None leaves the
+        /// server's defaults.
+        setup: Setup,
     },
     EditChannel {
         id: String,
@@ -220,6 +223,8 @@ pub enum Change {
     },
     CreateCategory {
         name: String,
+        /// One of `CATEGORY_ICONS`; None is a folder.
+        icon: Option<String>,
     },
     RenameCategory {
         id: String,
@@ -229,6 +234,16 @@ pub enum Change {
         id: String,
         icon: String,
     },
+}
+
+/// A new channel's settings beyond its name, each sent only when set.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Setup {
+    pub topic: Option<String>,
+    pub slowmode: Option<u32>,
+    /// Voice quality in kbps (16 to 128).
+    pub bitrate: Option<u32>,
+    pub screenshare: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -268,15 +283,32 @@ impl Change {
                 name,
                 kind,
                 category: group,
+                setup,
             } => {
                 if let Some(id) = group {
                     category(id)?;
                 }
                 let name = TextField::Name.clean(name)?;
-                (
-                    json!({"op":"channel.create","kind":kind,"name":name,"categoryId":group}),
-                    "Channel created.",
-                )
+                let voice = *kind == Kind::Voice;
+                let mut request =
+                    json!({"op":"channel.create","kind":kind,"name":name,"categoryId":group});
+                if let Some(topic) = &setup.topic {
+                    request["topic"] = json!(TextField::Topic.clean(topic)?);
+                }
+                if let Some(seconds) = setup.slowmode {
+                    let (key, value) = NumberField::SlowMode.setting(seconds, voice, false)?;
+                    request[key] = json!(value);
+                }
+                if let Some(kbps) = setup.bitrate {
+                    let (key, value) = NumberField::Bitrate.setting(kbps, voice, false)?;
+                    request[key] = json!(value);
+                }
+                match setup.screenshare {
+                    Some(on) if voice => request["screenshare"] = json!(on),
+                    Some(_) => return Err("Only voice channels can share screens."),
+                    None => {}
+                }
+                (request, "Channel created.")
             }
             Self::EditChannel { id, edit } => {
                 let (voice, details) = channel(id)?;
@@ -360,10 +392,16 @@ impl Change {
                     "Channel file deleted.",
                 )
             }
-            Self::CreateCategory { name } => (
-                json!({"op":"category.create","name":TextField::Name.clean(name)?,"icon":"folder"}),
-                "Category created.",
-            ),
+            Self::CreateCategory { name, icon } => {
+                let icon = icon.as_deref().unwrap_or("folder");
+                if !CATEGORY_ICONS.iter().any(|&(known, _)| known == icon) {
+                    return Err("Choose one of the category icons.");
+                }
+                (
+                    json!({"op":"category.create","name":TextField::Name.clean(name)?,"icon":icon}),
+                    "Category created.",
+                )
+            }
             Self::RenameCategory { id, name } => {
                 category(id)?;
                 (
@@ -417,6 +455,7 @@ mod tests {
         ];
         let group = Change::CreateCategory {
             name: "  Games ".into(),
+            icon: None,
         };
         assert_eq!(
             group.record(&rows).unwrap().0,
@@ -426,11 +465,51 @@ mod tests {
             name: "Talk".into(),
             kind: Kind::Text,
             category: Some("ca".into()),
+            setup: Setup::default(),
         };
         assert_eq!(
             channel.record(&rows).unwrap().0,
             json!({"op":"channel.create","name":"Talk","kind":"text","categoryId":"ca"})
         );
+        let trophy = Change::CreateCategory {
+            name: "Raids".into(),
+            icon: Some("emoji_events".into()),
+        };
+        assert_eq!(
+            trophy.record(&rows).unwrap().0["icon"],
+            json!("emoji_events")
+        );
+        let odd = Change::CreateCategory {
+            name: "Raids".into(),
+            icon: Some("javascript".into()),
+        };
+        assert!(odd.record(&rows).is_err());
+        let voice = Change::CreateChannel {
+            name: "Talk".into(),
+            kind: Kind::Voice,
+            category: None,
+            setup: Setup {
+                topic: Some(" Hi ".into()),
+                slowmode: Some(30),
+                bitrate: Some(96),
+                screenshare: Some(false),
+            },
+        };
+        assert_eq!(
+            voice.record(&rows).unwrap().0,
+            json!({"op":"channel.create","name":"Talk","kind":"voice","categoryId":null,
+                "topic":"Hi","slowmode":30,"bitrate":96000,"screenshare":false})
+        );
+        let text_share = Change::CreateChannel {
+            name: "Talk".into(),
+            kind: Kind::Text,
+            category: None,
+            setup: Setup {
+                bitrate: Some(64),
+                ..Setup::default()
+            },
+        };
+        assert!(text_share.record(&rows).is_err());
         assert!(channel.record(&[]).is_err());
         let topic = Change::EditChannel {
             id: "ch".into(),

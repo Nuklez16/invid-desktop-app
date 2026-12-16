@@ -284,6 +284,7 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     let initial = a.view.channels.clone();
     let create_group = Change::CreateCategory {
         name: "Fixture category".into(),
+        icon: None,
     };
     assert_eq!(
         b.change(b.view.channels.clone(), 1, create_group.clone())
@@ -320,6 +321,7 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
                 name: "Fixture channel".into(),
                 category: Some(group_id.clone()),
                 kind: Kind::Text,
+                setup: Default::default(),
             }
         )
         .await?,

@@ -113,6 +113,7 @@ pub struct VoiceScreen {
     pub(super) ask: Option<Ask>,
     /// The Roles dialog's state while it is open.
     pub(super) roles: Option<super::roles::RolesEditor>,
+    pub(super) channel_form: Option<super::channel_form::ChannelForm>,
     /// The Files dialog's uploads, going or failed.
     pub(super) uploads: Vec<super::files::Upload>,
     pub(super) next_upload: u64,
@@ -241,6 +242,7 @@ impl VoiceScreen {
             channels_scroll: ScrollHandle::new(),
             ask: None,
             roles: None,
+            channel_form: None,
             uploads: Vec::new(),
             next_upload: 0,
             confirm: None,
@@ -368,6 +370,33 @@ impl VoiceScreen {
             });
             window.focus(&self.fields.ask.focus_handle(cx), cx);
         }
+        let form = match &ask {
+            Ask::NewChannel(kind, category) => {
+                Some((super::channel_form::Target::New, *kind, category.clone()))
+            }
+            Ask::Channel(id) => Some((
+                super::channel_form::Target::Channel(id.clone()),
+                NewKind::Text,
+                None,
+            )),
+            Ask::Category(id) => Some((
+                super::channel_form::Target::Category(id.clone()),
+                NewKind::Category,
+                None,
+            )),
+            _ => None,
+        };
+        if let Some((target, kind, category)) = form {
+            let rows = self
+                .session
+                .read(cx)
+                .connected_view()
+                .map(|v| v.channels.clone())
+                .unwrap_or_default();
+            self.channel_form = Some(super::channel_form::ChannelForm::new(
+                target, kind, category, &rows, window, cx,
+            ));
+        }
         if ask == Ask::Roles {
             let view = self.session.read(cx).connected_view().cloned();
             self.roles = view.map(|v| {
@@ -381,6 +410,7 @@ impl VoiceScreen {
     pub(super) fn close_ask(&mut self, cx: &mut Context<Self>) {
         self.ask = None;
         self.roles = None;
+        self.channel_form = None;
         cx.notify();
     }
 

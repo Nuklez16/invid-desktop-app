@@ -310,11 +310,13 @@ pub fn render(
             .id(id)
             .flex()
             .items_center()
-            .gap(theme::sp(12.))
-            .px(theme::sp(10.))
-            .py(theme::sp(8.))
+            .gap(theme::sp(10.))
+            .min_h(theme::sp(48.))
+            .pl(theme::sp(10.))
+            .pr(theme::sp(4.))
+            .py(theme::sp(4.))
             .rounded(theme::RADIUS_CONTROL)
-            .bg(theme::SUNKEN)
+            .hover(|s| s.bg(theme::RAISED))
     };
     let text = |title: String, small: AnyElement| {
         div()
@@ -322,11 +324,10 @@ pub fn render(
             .flex_col()
             .flex_1()
             .min_w_0()
-            .gap(theme::sp(2.))
             .child(
                 div()
                     .truncate()
-                    .text_size(theme::TEXT_CONTROL)
+                    .text_size(theme::sp(14.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title),
             )
@@ -338,6 +339,9 @@ pub fn render(
             .flex()
             .flex_col()
             .gap(theme::sp(4.))
+            .pb(theme::sp(8.))
+            .border_b_1()
+            .border_color(theme::BORDER)
             .role(gpui::Role::List)
             .aria_label("Uploads");
         for (i, up) in uploads.iter().enumerate() {
