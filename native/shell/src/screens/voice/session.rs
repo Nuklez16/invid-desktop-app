@@ -208,6 +208,11 @@ impl VoiceSession {
             .as_ref()
             .and_then(|l| l.view.as_ref())
             .map(|v| v.board.standing.me);
+        // The channel on screen is the one whose text the view holds.
+        this.selected = live
+            .as_ref()
+            .and_then(|l| l.view.as_ref())
+            .and_then(|v| v.text.channel.clone());
         this.live = live;
         this.ended = ended;
         this.frozen = Some(Instant::now());

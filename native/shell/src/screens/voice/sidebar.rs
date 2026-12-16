@@ -527,13 +527,17 @@ impl VoiceScreen {
         let list = model::group_channels(&view.channels);
         let people = model::people(&view.members, &view.channels, &view.community);
         let collapsed = self.collapsed.clone();
+        // Chromium kept an 11px gutter for the scrollbar once the list
+        // overflowed, so rows end 10px further in (`.vchannels` is 8px in).
+        let overflows = self.channels_scroll.max_offset().y > gpui::px(0.);
         let mut nav = div()
             .id("vchannels")
             .flex()
             .flex_col()
             .gap(theme::sp(4.))
             .size_full()
-            .px(theme::sp(8.))
+            .pl(theme::sp(8.))
+            .pr(theme::sp(if overflows { 18. } else { 8. }))
             .py(theme::sp(12.))
             .overflow_y_scroll()
             .track_scroll(&self.channels_scroll)
@@ -670,7 +674,17 @@ impl VoiceScreen {
             .flex_1()
             .min_h_0()
             .child(nav)
-            .child(Scrollbar::new("vchannels-scroll", &self.channels_scroll))
+            // The thumb as Chromium drew it: 6px, 2px in from the edge,
+            // between the 11px arrow buttons.
+            .child(
+                div()
+                    .absolute()
+                    .top(theme::sp(11.))
+                    .bottom(theme::sp(11.))
+                    .right(theme::sp(1.))
+                    .w(theme::sp(8.))
+                    .child(Scrollbar::new("vchannels-scroll", &self.channels_scroll)),
+            )
             .into_any_element()
     }
 

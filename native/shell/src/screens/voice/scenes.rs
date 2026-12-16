@@ -515,6 +515,7 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                     ]);
                     log_badge(&mut view, 2);
                 }
+                "voice-category-folded" => view.text.channel = Some("strats".into()),
                 "voice-channel-description" => {
                     view.text.channel = Some("lore".into());
                     view.voice.speaking = Vec::new();
@@ -531,6 +532,8 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                         &[],
                     );
                     as_me(&mut view, CARA);
+                    // cara was talking as she tried Duo.
+                    view.voice.talking = true;
                     view.text.channel = Some("duo".into());
                     view.voice.channel = Some("lobby".into());
                     log_badge(&mut view, 3);

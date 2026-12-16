@@ -105,7 +105,7 @@ impl RenderOnce for Scrollbar {
                 .w(WIDTH)
                 .child(
                     canvas(
-                        move |bounds, _, cx| drag.update(cx, |d, _| d.track = bounds),
+                        move |bounds, window, cx| record(&drag, bounds, window, cx),
                         |_, _, _, _| {},
                     )
                     .size_full(),
@@ -122,7 +122,7 @@ impl RenderOnce for Scrollbar {
             .w(WIDTH)
             .child(
                 canvas(
-                    move |bounds, _, cx| recorder.update(cx, |d, _| d.track = bounds),
+                    move |bounds, window, cx| record(&recorder, bounds, window, cx),
                     move |_, _, window, _| {
                         let (moving, ending) = (mover.clone(), mover.clone());
                         let source = source.clone();
@@ -172,6 +172,20 @@ impl RenderOnce for Scrollbar {
                         });
                     }),
             )
+    }
+}
+
+/// Keeps the track's bounds, drawing again when they change: the thumb is
+/// placed from the last frame's track, so an area that is not otherwise
+/// redrawn (a sidebar at rest) would never show its thumb.
+fn record(drag: &gpui::Entity<Drag>, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+    let changed = drag.update(cx, |d, _| {
+        let changed = d.track != bounds;
+        d.track = bounds;
+        changed
+    });
+    if changed {
+        window.refresh();
     }
 }
 

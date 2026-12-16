@@ -2249,8 +2249,15 @@ impl Chat {
         let focused = self.composer.read(cx).is_focused(window);
         let can_send = model::find_channel(&view.channels, self.shown.as_deref().unwrap_or(""))
             .is_some_and(|c| c.allowed);
+        // 1.0.0's label: "#general" for text, the plain name for voice.
         let channel_name = model::find_channel(&view.channels, self.shown.as_deref().unwrap_or(""))
-            .map(|c| c.name.to_owned())
+            .map(|c| {
+                if c.voice {
+                    c.name.to_owned()
+                } else {
+                    format!("#{}", c.name)
+                }
+            })
             .unwrap_or_default();
         let placeholder = if can_send {
             format!("Message {channel_name}")
