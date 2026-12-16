@@ -1018,13 +1018,24 @@ impl State {
         });
         // Developer statistics (or any debug build): local only, never sent on.
         if cfg!(debug_assertions) || self.config.as_ref().is_some_and(|c| c.debug) {
-            let (target, concealed) = audio.mixer.diagnostics();
+            let (target, held, concealed) = audio.mixer.diagnostics();
             counters["diagnostics"] = json!({"maxAudioTickUs":self.processing_us,"jitterTargetMs":target,
                 "concealmentRequests":concealed,"rttMs":totals.path.rtt.as_millis(),
                 "lateTicks":self.late_ticks,"mostBlocksPerTick":self.most_blocks,
                 "fecLossPercent":(self.loss * 10.).round() / 10.,"frameMs":audio.mic.frame_ms(),
                 "profile":self.config.as_ref().and_then(|c| c.profile),
-                "timer1ms":self.timer_1ms,"audioPriority":self.audio_priority});
+                "timer1ms":self.timer_1ms,"audioPriority":self.audio_priority,
+                "playoutQueueMs":held,"bitrate":bitrate,"stereo":audio.mic.stereo(),
+                // Opus pauses in silence and repairs loss at this packet length only.
+                "dtx":audio.mic.frame_ms() == 10,"inbandFec":audio.mic.frame_ms() == 10});
+            #[cfg(devices)]
+            for (name, stream) in [("output", audio.output.as_ref()), ("input", audio.input.as_ref())] {
+                if let Some(f) = stream.map(|s| s.figures()) {
+                    for (part, ms) in [("Buffer", f.buffer), ("Period", f.period), ("Queue", f.queued)] {
+                        counters["diagnostics"][format!("{name}{part}Ms")] = json!(ms);
+                    }
+                }
+            }
         }
         emit(json!({"event":"native.stats","channelId":self.channel,"counters":counters}));
     }

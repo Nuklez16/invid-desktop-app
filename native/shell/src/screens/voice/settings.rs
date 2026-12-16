@@ -879,6 +879,10 @@ impl VoicePrefs {
         }
 
         let mut processing = vec![
+            Switch::new("vs-studio", audio.studio(), "Studio microphone")
+                .hint("For a good microphone and headphones: turns background noise removal, echo cancellation and automatic gain off together. Turn it off to bring all three back.")
+                .on_change(toggle(|a, on| a.set_studio(on)))
+                .into_any_element(),
             Switch::new(
                 "vs-noise",
                 audio.noise_suppression,
@@ -1013,7 +1017,7 @@ impl VoicePrefs {
         )];
         rows.push(
             Switch::new("vs-dev", on, "Developer statistics")
-                .hint("Timing and connection figures from the voice engine, shown here while you're in voice and added to Copy diagnostics. They stay on this computer.")
+                .hint("Timing and connection figures from the voice engine, shown here while you're in voice. Copy diagnostics includes them either way. They stay on this computer until you paste the report.")
                 .on_change(style::owned(cx.listener(|this, on: &bool, _, cx| {
                     this.change_voice(|s| s.developer_stats = *on, cx);
                     this.session
@@ -1046,8 +1050,8 @@ impl VoicePrefs {
             &audio,
             &devices,
         );
-        if let Some(v) = view.filter(|v| v.community.developer_on) {
-            text.push_str("Developer statistics:\n");
+        if let Some(v) = view.filter(|v| !v.community.developer.is_empty()) {
+            text.push_str("Voice engine figures:\n");
             for (k, value) in &v.community.developer {
                 text.push_str(&format!("  {k}: {value}\n"));
             }

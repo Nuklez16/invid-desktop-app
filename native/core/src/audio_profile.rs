@@ -338,8 +338,35 @@ fn store(root: &Path, saved: &Saved) -> io::Result<()> {
     Ok(())
 }
 
+impl AudioPrefs {
+    /// No voice processing at all, for a good microphone and headphones.
+    pub fn studio(&self) -> bool {
+        !(self.noise_suppression || self.echo_cancellation || self.auto_gain_control)
+    }
+
+    pub fn set_studio(&mut self, on: bool) {
+        self.noise_suppression = !on;
+        self.echo_cancellation = !on;
+        self.auto_gain_control = !on;
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_studio_microphone_turns_all_processing_off_and_back_on() {
+        let mut audio = AudioPrefs::default();
+        assert!(!audio.studio());
+        audio.set_studio(true);
+        assert!(audio.studio() && !audio.noise_suppression && !audio.auto_gain_control);
+        // One of them back on is no longer the preset.
+        audio.echo_cancellation = true;
+        assert!(!audio.studio());
+        audio.set_studio(true);
+        audio.set_studio(false);
+        assert_eq!(audio, AudioPrefs::default());
+    }
+
     use super::*;
 
     fn save(root: &Path, profile: Profile) {

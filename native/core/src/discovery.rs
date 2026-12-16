@@ -136,7 +136,10 @@ impl Servers {
 pub struct Discovery {
     runtime: tokio::runtime::Runtime,
     profile: Arc<crate::migration::NativeProfile>,
+    /// Held by a session for as long as it is open.
     slot: Arc<tokio::sync::Mutex<()>>,
+    /// Held while the saved list is changed.
+    edits: Arc<tokio::sync::Mutex<()>>,
     stopping: tokio::sync::watch::Sender<bool>,
     avatars: crate::avatars::Avatars,
 }
@@ -152,9 +155,21 @@ impl Discovery {
             runtime,
             profile,
             slot: Default::default(),
+            edits: Default::default(),
             stopping: tokio::sync::watch::channel(false).0,
             avatars,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn block_on<T>(&self, job: impl Future<Output = T>) -> T {
+        self.runtime.block_on(job)
+    }
+
+    /// The place an open session holds.
+    #[cfg(test)]
+    pub(crate) fn hold(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.slot.clone().try_lock_owned().unwrap()
     }
 
     /// Called by the desktop outside the runtime after its window loop ends.
@@ -192,6 +207,9 @@ impl Discovery {
     ) -> crate::session::Feed {
         use crate::session::Error;
         let profile = self.profile.clone();
+        // A session outlives changes to the list: find its server by address
+        // each time it reconnects, never by its old place.
+        let address = self.address(index);
         crate::session::Feed::start(
             self.runtime.handle(),
             self.slot.clone(),
@@ -200,12 +218,16 @@ impl Discovery {
             channel,
             move || {
                 let (profile, password) = (profile.clone(), password.clone());
+                let address = address.clone();
                 async move {
                     let user = profile
                         .remembered()
                         .await
                         .map_err(Error::Account)?
                         .ok_or(Error::Account(crate::account::Error::Expired))?;
+                    let index = address
+                        .and_then(|a| profile.servers().at(&a))
+                        .ok_or(Error::Invalid)?;
                     profile
                         .connect_account(index, user.id, password.as_ref().map(|p| p.as_str()))
                         .await
@@ -235,9 +257,10 @@ impl Discovery {
         fingerprint: [u8; 32],
     ) -> impl Future<Output = Result<Status, Failure>> + use<> {
         let profile = self.profile.clone();
-        let slot = self.slot.clone();
+        let (slot, edits) = (self.slot.clone(), self.edits.clone());
         let job = self.runtime.spawn(async move {
             let _guard = slot.try_lock_owned().map_err(|_| Failure::Busy)?;
+            let _edit = edits.lock_owned().await;
             let servers = profile.servers();
             let seen = servers.verify_trusting(index, Some(fingerprint)).await?;
             let next = servers
@@ -273,25 +296,39 @@ impl Discovery {
     ) -> impl Future<Output = Result<usize, crate::AddError>> + use<> {
         use crate::AddError;
         let profile = self.profile.clone();
-        let slot = self.slot.clone();
+        let (slot, edits) = (self.slot.clone(), self.edits.clone());
         let (address, name) = (address.to_owned(), name.to_owned());
         let job = self.runtime.spawn(async move {
             let _guard = slot.try_lock_owned().map_err(|_| AddError::Busy)?;
+            let _edit = edits.lock_owned().await;
             profile.add_server(&address, &name)
         });
         async move { job.await.map_err(|_| AddError::Busy)? }
     }
 
-    /// Remove a saved server. Disconnect first: an open session keeps its
-    /// place. This computer's keys for the server are kept.
-    pub fn remove(&self, index: usize) -> impl Future<Output = Result<(), Failure>> + use<> {
+    /// Remove the saved server at `address`, as `address()` gives it. Its own
+    /// session must end first; `elsewhere` says the open one is another
+    /// server's, which is not disturbed. This computer's keys are kept.
+    pub fn remove(
+        &self,
+        address: &str,
+        elsewhere: bool,
+    ) -> impl Future<Output = Result<(), Failure>> + use<> {
         let profile = self.profile.clone();
-        let slot = self.slot.clone();
+        let (slot, edits) = (self.slot.clone(), self.edits.clone());
+        let address = address.to_owned();
         let job = self.runtime.spawn(async move {
-            let _guard = slot.try_lock_owned().map_err(|_| Failure::Busy)?;
-            let next = profile
-                .servers()
-                .without(index)
+            let _guard = match slot.try_lock_owned() {
+                Ok(guard) => Some(guard),
+                Err(_) if elsewhere => None,
+                Err(_) => return Err(Failure::Busy),
+            };
+            let _edit = edits.lock_owned().await;
+            let servers = profile.servers();
+            let next = servers
+                .at(&address)
+                .ok_or(Failure::InvalidBookmark)
+                .map(|index| servers.without(index))?
                 .map_err(|_| Failure::InvalidBookmark)?;
             profile.replace_servers(next).map_err(|_| Failure::Storage)
         });
@@ -316,10 +353,11 @@ impl Discovery {
     ) -> impl Future<Output = Result<bool, crate::bookmarks_sync::SyncError>> + use<> {
         use crate::bookmarks_sync::SyncError;
         let profile = self.profile.clone();
-        let slot = self.slot.clone();
+        let (slot, edits) = (self.slot.clone(), self.edits.clone());
         let job = self.runtime.spawn(async move {
-            // A session addresses its server by position in the list.
+            // The window shows an open session by its server's position.
             let _guard = slot.try_lock_owned().map_err(|_| SyncError::Network)?;
+            let _edit = edits.lock_owned().await;
             if let Some(enabled) = choice {
                 profile.set_sync(enabled).await?;
             }

@@ -152,6 +152,9 @@ impl Microphone {
     pub fn frame_ms(&self) -> usize {
         self.size.samples() / 48
     }
+    pub fn stereo(&self) -> bool {
+        self.encoder.stereo()
+    }
     pub fn loss(&mut self, percent: i32) {
         self.encoder.loss(percent)
     }
@@ -341,13 +344,16 @@ impl Mixer {
     pub fn timing(&self, peer: u64) -> Option<(u32, Instant)> {
         self.streams.get(&(peer, 2))?.audio.played
     }
-    pub fn diagnostics(&self) -> (u128, u64) {
+    /// The longest playout delay aimed for and sound held, in milliseconds,
+    /// and the packets concealed.
+    pub fn diagnostics(&self) -> (u128, usize, u64) {
         self.streams
             .values()
             .filter(|s| s.audio.played.is_some())
-            .fold((0, 0), |(delay, lost), s| {
+            .fold((0, 0, 0), |(delay, held, lost), s| {
                 (
                     delay.max(s.audio.target().as_millis()),
+                    held.max(s.audio.held_ms()),
                     lost + s.audio.concealed,
                 )
             })

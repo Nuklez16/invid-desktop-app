@@ -226,6 +226,10 @@ pub(crate) fn run(id: &str, capture: bool, stereo: bool, audio: &Audio) -> Resul
         stream = open(channels);
     }
     let stream = stream.map_err(|error| format!("could not open the audio device: {error}"))?;
+    // What was asked for; the server may round it to its own period.
+    let block = (FRAMES * 1000 / 48) as u32;
+    audio.buffer.store(if capture { block } else { 4 * block }, Ordering::Relaxed);
+    audio.period.store(block, Ordering::Relaxed);
     if capture {
         record(&stream, audio, usize::from(channels))
     } else {

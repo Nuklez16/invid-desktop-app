@@ -298,7 +298,6 @@ impl VoiceScreen {
             }
             None => Vec::new(),
         };
-        let many = saved.len() > 1;
         let mut list = div().flex().flex_col().w(theme::sp(283.)).p(theme::sp(4.));
         if !saved.is_empty() {
             list = list.child(
@@ -386,36 +385,34 @@ impl VoiceScreen {
                             d.child(Icon::new("check").size(theme::sp(16.)).color(theme::ACCENT))
                         }),
                 )
-                .when(many, |d| {
-                    d.child(
-                        div()
-                            .id(("vswitcher-remove", i))
-                            .keyboard()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .size(theme::sp(28.))
-                            .mr(theme::sp(6.))
-                            .rounded(theme::RADIUS_CONTROL)
-                            .cursor_pointer()
-                            .group("vremove")
-                            .role(gpui::Role::MenuItem)
-                            .aria_label(SharedString::from(remove_label.clone()))
-                            .tooltip(crate::ui::tooltip(remove_label.clone()))
-                            .hover(|s| s.bg(theme::OVERLAY))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.switcher = false;
-                                this.ask_remove(i, cx);
-                            }))
-                            .child(
-                                Icon::new("bookmark_remove")
-                                    .size(theme::sp(18.))
-                                    .color(theme::TEXT_3)
-                                    .hover_color("vremove", theme::DANGER_TEXT),
-                            ),
-                    )
-                });
+                .child(
+                    div()
+                        .id(("vswitcher-remove", i))
+                        .keyboard()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .size(theme::sp(28.))
+                        .mr(theme::sp(6.))
+                        .rounded(theme::RADIUS_CONTROL)
+                        .cursor_pointer()
+                        .group("vremove")
+                        .role(gpui::Role::MenuItem)
+                        .aria_label(SharedString::from(remove_label.clone()))
+                        .tooltip(crate::ui::tooltip(remove_label.clone()))
+                        .hover(|s| s.bg(theme::OVERLAY))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.switcher = false;
+                            this.ask_remove(i, cx);
+                        }))
+                        .child(
+                            Icon::new("bookmark_remove")
+                                .size(theme::sp(18.))
+                                .color(theme::TEXT_3)
+                                .hover_color("vremove", theme::DANGER_TEXT),
+                        ),
+                );
             list = list.child(row);
         }
         if !saved.is_empty() {

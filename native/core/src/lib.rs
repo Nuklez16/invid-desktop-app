@@ -342,6 +342,11 @@ impl Servers {
     }
 
     /// The list without one server. Its device and archive keys are kept.
+    /// The position of the server at `host:port`.
+    pub(crate) fn at(&self, address: &str) -> Option<usize> {
+        (self.saved.iter()).position(|b| format!("{}:{}", b.host, b.port) == address)
+    }
+
     pub fn without(&self, index: usize) -> Result<Self, ImportError> {
         let mut saved = self.saved.clone();
         if index >= saved.len() {

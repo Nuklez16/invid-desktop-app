@@ -322,6 +322,10 @@ pub struct Playout {
     missing: usize,
 }
 impl Playout {
+    /// Sound received and not yet played, in milliseconds.
+    pub fn held_ms(&self) -> usize {
+        self.queued.len() * self.size.samples() / 48
+    }
     pub fn new(size: FrameSize, stereo: bool) -> opus::Result<Self> {
         Ok(Self {
             decoder: Decoder::new(

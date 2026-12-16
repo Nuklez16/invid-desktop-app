@@ -1030,17 +1030,19 @@ impl VoiceSession {
 
     /// Removes a saved server, disconnecting first when it is the live one.
     pub fn remove(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(address) = self.saved.get(index).map(|s| s.address.clone()) else {
+            return;
+        };
         if self.live.as_ref().is_some_and(|l| l.index == index) {
             self.disconnect(cx);
         }
         if self.ended.as_ref().is_some_and(|e| e.index == index) {
             self.ended = None;
         }
+        let elsewhere = self.live.is_some();
         let Some(b) = &self.backend else {
-            if index < self.saved.len() {
-                self.saved.remove(index);
-            }
-            self.viewed = None;
+            self.saved.remove(index);
+            self.closed_up(index);
             cx.notify();
             return;
         };
@@ -1048,31 +1050,26 @@ impl VoiceSession {
         let timer = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             // A session being left gives up its place within moments.
-            let mut result = discovery.remove(index).await;
+            let mut result = discovery.remove(&address, elsewhere).await;
             for _ in 0..30 {
                 if result != Err(Failure::Busy) {
                     break;
                 }
                 timer.timer(Duration::from_millis(100)).await;
-                result = discovery.remove(index).await;
+                result = discovery.remove(&address, elsewhere).await;
             }
+            let removed = result.is_ok();
             let _ = this.update(cx, |session, cx| {
                 match result {
                     Ok(()) => {
                         session.refresh_saved();
-                        session.viewed = None;
-                        // Indexes after it moved down by one.
-                        if let Some(live) = &mut session.live
-                            && live.index > index
-                        {
-                            live.index -= 1;
-                        }
+                        session.closed_up(index);
                     }
                     Err(failure) => toast::show(
                         Toast::danger(
                             "Couldn't remove the server",
                             match failure {
-                                Failure::Busy => "Disconnect before removing this server.",
+                                Failure::Busy => "It's still disconnecting. Try again in a moment.",
                                 Failure::Storage => "Cannot save to the protected profile.",
                                 _ => "Unable to remove this server.",
                             },
@@ -1082,8 +1079,32 @@ impl VoiceSession {
                 }
                 cx.notify();
             });
+            // Tell the account's other devices, if its servers are synced.
+            // With a session open this waits for the next start.
+            if removed && !elsewhere && discovery.sync(None).await == Ok(true) {
+                let _ = this.update(cx, |session, cx| {
+                    // A connection begun meanwhile holds its place.
+                    if session.live.is_none() {
+                        session.refresh_saved();
+                        session.viewed = None;
+                        cx.notify();
+                    }
+                });
+            }
         })
         .detach();
+    }
+
+    /// The saved servers after `index` moved up by one when it was removed.
+    fn closed_up(&mut self, index: usize) {
+        self.viewed = None;
+        let live = self.live.as_mut().map(|l| &mut l.index);
+        let ended = self.ended.as_mut().map(|e| &mut e.index);
+        for at in live.into_iter().chain(ended) {
+            if *at > index {
+                *at -= 1;
+            }
+        }
     }
 
     // ---- Settings kept with the profile ----------------------------------------
@@ -1207,3 +1228,36 @@ pub fn now_ms() -> u64 {
 
 #[allow(dead_code)]
 fn _app(_: &App) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn removing_a_server_keeps_the_others_in_place(cx: &mut gpui::TestAppContext) {
+        let session = cx.update(|cx| super::super::fixtures::session("voice-server", cx));
+        session.update(cx, |s, cx| {
+            s.saved = ["a:1", "b:2", "c:3"]
+                .map(|address| Saved {
+                    name: String::new(),
+                    address: address.into(),
+                    startup: false,
+                })
+                .into();
+            s.live.as_mut().unwrap().index = 2;
+            s.remove(0, cx);
+            // Still connected, to the same server.
+            assert_eq!(s.live.as_ref().unwrap().index, 1);
+            assert_eq!(s.viewed(), Some(1));
+            assert_eq!(s.saved[1].address, "c:3");
+            // Nothing there: nothing happens.
+            s.remove(7, cx);
+            assert_eq!(s.saved.len(), 2);
+            // The connected one, then the last: the list may be empty.
+            s.remove(1, cx);
+            assert!(s.live.is_none());
+            s.remove(0, cx);
+            assert!(s.saved.is_empty() && s.viewed().is_none());
+        });
+    }
+}

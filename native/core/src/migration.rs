@@ -890,6 +890,48 @@ mod tests {
 
     #[test]
     #[ignore = "requires disposable OS keyring"]
+    fn a_saved_server_goes_while_another_one_is_open() {
+        use crate::discovery::Failure;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("native");
+        let profile = std::sync::Arc::new(initialise(std::slice::from_ref(&root)).unwrap());
+        let saved = br#"[{"host":"home","port":9987,"name":"Home"},{"host":"work","port":9000,"name":"Work"}]"#;
+        profile
+            .replace_servers(crate::Servers::read(saved, None).unwrap())
+            .unwrap();
+        let discovery = crate::discovery::Discovery::new(profile.clone()).unwrap();
+        // A session is open on Work: Home may go, Work itself may not yet.
+        let session = discovery.hold();
+        assert_eq!(
+            discovery.block_on(discovery.remove("work:9000", false)),
+            Err(Failure::Busy)
+        );
+        assert_eq!(
+            discovery.block_on(discovery.remove("home:9987", true)),
+            Ok(())
+        );
+        // The session still finds its server, now in the first place.
+        assert_eq!(profile.server_names(), ["Work"]);
+        assert_eq!(profile.servers().at("work:9000"), Some(0));
+        drop(session);
+        // The last one can go too, and a second removal finds nothing.
+        assert_eq!(
+            discovery.block_on(discovery.remove("work:9000", false)),
+            Ok(())
+        );
+        assert!(profile.server_names().is_empty());
+        assert_eq!(
+            discovery.block_on(discovery.remove("work:9000", false)),
+            Err(Failure::InvalidBookmark)
+        );
+        drop(discovery);
+        drop(profile);
+        let reopened = NativeProfile::open(&root).unwrap();
+        assert!(reopened.server_names().is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires disposable OS keyring"]
     fn leaving_forgets_the_device_and_keys_and_startup_follows_choices() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("native");
