@@ -120,6 +120,11 @@ const STATES: &[(&str, &str, Build)] = &[
         "29-voice-settings-hotkeys.png",
         screens::voice_settings_hotkeys,
     ),
+    (
+        "voice-bar-in-messages",
+        "24-voice-bar-in-messages.png",
+        screens::voice_bar_in_messages,
+    ),
     ("empty-inbox", "extra-empty-inbox.png", screens::empty_inbox),
     (
         "inbox",

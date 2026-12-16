@@ -279,6 +279,34 @@ pub fn settings_messages(state: &Entity<AppState>, window: &mut Window, cx: &mut
     Built::view(view(&screen))
 }
 
+/// 24: messages mode with nothing open, ana in Lobby: the voice bar sits
+/// above the account row.
+pub fn voice_bar_in_messages(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    use invid_shell::screens::voice::{VoiceScreen, fixtures, session};
+    let voice_session = fixtures::session("voice-settings-capture", cx);
+    let signal = session::signal(voice_session.read(cx));
+    state.update(cx, |s, _| {
+        s.messages_unread = 0;
+        s.notifications_unread = 0;
+        s.voice = Some(signal);
+    });
+    // Ana, with nobody on her friends list yet.
+    let messenger = messages::messenger_as("ana", state, Vec::new(), Default::default(), cx);
+    let s = state.clone();
+    let screen = cx.new(|cx| MessagesScreen::fixture(messenger, s, window, cx));
+    let voice = cx.new(|cx| VoiceScreen::new(voice_session, window, cx));
+    let bar = voice.read(cx).bar().clone();
+    if let Some(sidebar) = screen.read(cx).sidebar().cloned() {
+        sidebar.update(cx, |s, cx| {
+            s.voice_bar = Some(bar.into());
+            cx.notify();
+        });
+    }
+    // The preview's window keeps the voice screen for its whole life.
+    std::mem::forget(voice);
+    Built::view(view(&screen))
+}
+
 pub fn empty_inbox(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
     state.update(cx, |s, _| {
         s.messages_unread = 0;
