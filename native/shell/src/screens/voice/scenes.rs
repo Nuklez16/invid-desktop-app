@@ -60,6 +60,7 @@ pub const SCENES: &[&str] = &[
     "voice-channel-drag",
     "voice-holding-member",
     "voice-share-picker",
+    "voice-custom-emoji",
 ];
 
 fn text_row(id: &str, category: Option<&str>) -> Row {
@@ -761,6 +762,28 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
             }
             (modes(), Some(live(view, None)), None)
         }
+        "voice-custom-emoji" => {
+            // No 1.0.0 reference: the server's own emoji in text, alone
+            // (large), in a reaction and in the picker.
+            let mut view = server_view();
+            view.community.emojis = vec![
+                invid_core::community::Emoji {
+                    id: "e1".into(),
+                    name: "party".into(),
+                },
+                invid_core::community::Emoji {
+                    id: "e2".into(),
+                    name: "gg".into(),
+                },
+            ];
+            let mut said = message(40, (ANA, "ana"), "that was :party: :gg: everyone", 3, false);
+            said.reactions = vec![(":party:".into(), 2, false), ("👍".into(), 1, false)];
+            said.reactors = vec![vec![ANA, BEN], vec![BEN]];
+            let alone = message(41, (BEN, "ben"), ":party:", 2, false);
+            let unknown = message(42, (BEN, "ben"), "and :nothere: stays text", 1, false);
+            view.text.messages = Arc::new(vec![said, alone, unknown]);
+            (fns(), Some(live(view, None)), None)
+        }
         "polish-reply-file" | "polish-reply-picture" => {
             let mut view = polish_view(BEN);
             view.channels = Arc::new(vec![
@@ -825,6 +848,15 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
                 cx.notify();
             });
         }
+    }
+    if state == "voice-custom-emoji" {
+        let pictures = screen.read(cx).session.read(cx).pictures.clone();
+        pictures.update(cx, |p, _| {
+            p.insert("emoji:e1".into(), solid(32, 32, [0x2b, 0xb3, 0xf4, 0xff]));
+            p.insert("emoji:e2".into(), solid(64, 32, [0x5e, 0xde, 0x4a, 0xff]));
+        });
+        let chat = screen.read(cx).chat().clone();
+        chat.update(cx, |c, cx| c.emoji_menu(point(px(900.), px(420.)), window, cx));
     }
     if matches!(state, "polish-category-image" | "polish-category-edit") {
         // Iconic's own picture: a dark red square.

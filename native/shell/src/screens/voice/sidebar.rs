@@ -863,27 +863,7 @@ impl VoiceScreen {
         key: &str,
         cx: &mut Context<Self>,
     ) -> Option<std::sync::Arc<gpui::RenderImage>> {
-        let pictures = self.session.read(cx).pictures.clone();
-        if pictures.read(cx).known(key) {
-            return pictures.read(cx).ready(key);
-        }
-        let (command, reply) = Command::picture(picture);
-        self.session.read(cx).send(command);
-        pictures.update(cx, |p, cx| {
-            p.fetch(
-                key,
-                || {
-                    Some(async move {
-                        reply
-                            .await
-                            .ok()?
-                            .ok()
-                            .and_then(|a| super::pictures::image(&a))
-                    })
-                },
-                cx,
-            )
-        })
+        super::pictures::server_picture(&self.session, picture, key, cx)
     }
 
     fn channel_block(&mut self, c: &Channel, ctx: &RowCtx, cx: &mut Context<Self>) -> AnyElement {

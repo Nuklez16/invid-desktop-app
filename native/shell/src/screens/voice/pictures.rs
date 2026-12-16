@@ -109,3 +109,46 @@ impl Pictures {
         None
     }
 }
+
+/// A custom emoji or category picture from the server, fetched once under
+/// `key`; None until it has come (and when it could not).
+pub fn server_picture(
+    session: &gpui::Entity<super::session::VoiceSession>,
+    picture: invid_core::text::ServerPicture,
+    key: &str,
+    cx: &mut gpui::App,
+) -> Option<Arc<RenderImage>> {
+    let pictures = session.read(cx).pictures.clone();
+    if pictures.read(cx).known(key) {
+        return pictures.read(cx).ready(key);
+    }
+    let (command, reply) = invid_core::voice::Command::picture(picture);
+    session.read(cx).send(command);
+    pictures.update(cx, |p, cx| {
+        p.fetch(
+            key,
+            || {
+                Some(async move {
+                    reply.await.ok()?.ok().and_then(|a| image(&a))
+                })
+            },
+            cx,
+        )
+    })
+}
+
+/// A custom emoji's picture by its name, when the server has one by that name.
+pub fn custom_emoji(
+    session: &gpui::Entity<super::session::VoiceSession>,
+    emojis: &[invid_core::community::Emoji],
+    name: &str,
+    cx: &mut gpui::App,
+) -> Option<Arc<RenderImage>> {
+    let emoji = emojis.iter().find(|e| e.name == name)?;
+    server_picture(
+        session,
+        invid_core::text::ServerPicture::Emoji(emoji.id.clone()),
+        &format!("emoji:{}", emoji.id),
+        cx,
+    )
+}

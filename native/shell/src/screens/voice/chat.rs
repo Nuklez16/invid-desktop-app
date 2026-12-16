@@ -1242,7 +1242,8 @@ impl Chat {
                 ..
             }
         );
-        let text = self.rich(m, &pieces, sealed, &view);
+        let emoji_pictures = self.emoji_pictures(&pieces, &view, cx);
+        let text = self.rich(m, &pieces, sealed, &view, emoji_pictures);
         let hovered = self.hovered == Some(m.id);
         let id = m.id;
         let picture = if grouped {
@@ -1592,8 +1593,56 @@ impl Chat {
     }
 
     /// The body with mentions, emoji and links, as plain text only.
-    fn rich(&self, m: &Message, pieces: &[Piece], sealed: bool, view: &View) -> AnyElement {
+    /// The pictures of the custom emoji among `pieces`, by name: None while
+    /// one is on its way. A name whose picture failed is left out, and
+    /// shows as text.
+    fn emoji_pictures(
+        &mut self,
+        pieces: &[Piece],
+        view: &View,
+        cx: &mut Context<Self>,
+    ) -> HashMap<String, Option<Arc<RenderImage>>> {
+        let mut out = HashMap::new();
+        for p in pieces {
+            if let Piece::Emoji { name, glyph: None } = p
+                && !out.contains_key(name)
+            {
+                let image = super::pictures::custom_emoji(
+                    &self.session,
+                    &view.community.emojis,
+                    name,
+                    cx,
+                );
+                let failed = view
+                    .community
+                    .emojis
+                    .iter()
+                    .find(|e| &e.name == name)
+                    .is_none_or(|e| {
+                        self.session
+                            .read(cx)
+                            .pictures
+                            .read(cx)
+                            .failed(&format!("emoji:{}", e.id))
+                    });
+                if !failed {
+                    out.insert(name.clone(), image);
+                }
+            }
+        }
+        out
+    }
+
+    fn rich(
+        &self,
+        m: &Message,
+        pieces: &[Piece],
+        sealed: bool,
+        view: &View,
+        emoji_pictures: HashMap<String, Option<Arc<RenderImage>>>,
+    ) -> AnyElement {
         let big = !sealed && lines::only_emoji(pieces);
+        let mut pictures: Vec<crate::ui::InlinePicture> = Vec::new();
         let mut text = String::new();
         let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
         let mention = HighlightStyle {
@@ -1656,6 +1705,19 @@ impl Chat {
                 Piece::Here => text.push_str("@here"),
                 Piece::Emoji { name, glyph } => {
                     start = text.len();
+                    // A custom emoji is its picture, kept room for in the
+                    // line (`img.emoji`); copies give its `:name:`.
+                    if glyph.is_none()
+                        && let Some(image) = emoji_pictures.get(name)
+                    {
+                        text.push_str(crate::ui::PICTURE_ROOM);
+                        pictures.push(crate::ui::InlinePicture {
+                            range: start..text.len(),
+                            image: image.clone(),
+                            copy: format!(":{name}:"),
+                        });
+                        continue;
+                    }
                     match glyph {
                         Some(g) => text.push_str(g),
                         None => {
@@ -1713,10 +1775,12 @@ impl Chat {
                 .into_any_element()
         };
         let content = crate::ui::selectable(m.id, layout, content, text, hidden, &self.selection)
-            .tints(tints);
+            .tints(tints)
+            .pictures(pictures);
         div()
-            .text_size(if big { theme::sp(44.) } else { theme::sp(14.) })
-            .line_height(if big { theme::sp(52.) } else { theme::sp(21.) })
+            // `.rich--big`: 32px, 1.2 lines.
+            .text_size(if big { theme::sp(32.) } else { theme::sp(14.) })
+            .line_height(if big { theme::sp(38.4) } else { theme::sp(21.) })
             .text_color(if sealed { theme::TEXT_3 } else { theme::TEXT_2 })
             .when(sealed, |d| d.italic())
             .whitespace_normal()
@@ -2136,7 +2200,7 @@ impl Chat {
                     .when(can, |d| {
                         d.on_click(cx.listener(move |this, _, _, cx| this.react(&message, &e, cx)))
                     })
-                    .child(div().text_size(theme::sp(14.)).child(shown))
+                    .child(reaction_glyph(&shown, &self.session, view, cx))
                     .child(
                         div()
                             .text_size(theme::TEXT_META)
@@ -2222,17 +2286,18 @@ impl Chat {
     }
 
     /// The emoji picker: the server's own first, then the standard ones.
-    fn emoji_menu(
+    pub(super) fn emoji_menu(
         &mut self,
         at: gpui::Point<gpui::Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let this = cx.entity();
-        let session = self.session.read(cx);
-        let custom: Vec<String> = session
+        let emojis: Vec<invid_core::community::Emoji> = self
+            .session
+            .read(cx)
             .connected_view()
-            .map(|v| v.community.emojis.iter().map(|e| e.name.clone()).collect())
+            .map(|v| v.community.emojis.clone())
             .unwrap_or_default();
         let insert = move |text: String, this: &Entity<Self>, cx: &mut App| {
             this.update(cx, |c, cx| {
@@ -2241,6 +2306,69 @@ impl Chat {
             });
         };
         let mut items: Vec<Item> = Vec::new();
+        // `.vemoji`: "This server" with its pictures, then "Emoji".
+        if !emojis.is_empty() {
+            items.push(Item::custom(|_, _| {
+                div()
+                    .px(theme::sp(6.))
+                    .py(theme::sp(4.))
+                    .child(crate::ui::overline("This server"))
+                    .into_any_element()
+            }));
+            let session = self.session.clone();
+            for (row, chunk) in emojis.chunks(8).enumerate() {
+                let (this, session, chunk) = (this.clone(), session.clone(), chunk.to_vec());
+                items.push(Item::custom(move |_, cx| {
+                    let mut grid = div().flex().gap(theme::sp(2.));
+                    for (i, emoji) in chunk.iter().enumerate() {
+                        let picture = super::pictures::server_picture(
+                            &session,
+                            invid_core::text::ServerPicture::Emoji(emoji.id.clone()),
+                            &format!("emoji:{}", emoji.id),
+                            cx,
+                        );
+                        let (this, text) = (this.clone(), format!(":{}: ", emoji.name));
+                        let name = format!(":{}:", emoji.name);
+                        grid = grid.child(
+                            div()
+                                .id(("vemoji-server", row * 8 + i))
+                                .role(gpui::Role::Button)
+                                .aria_label(SharedString::from(name.clone()))
+                                .tooltip(crate::ui::tooltip(name))
+                                .flex()
+                                .flex_1()
+                                .items_center()
+                                .justify_center()
+                                .h(theme::sp(36.))
+                                .rounded(theme::RADIUS_CONTROL)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::RAISED))
+                                .on_click(move |_, window, cx| {
+                                    crate::ui::context_menu::close(window, cx);
+                                    insert(text.clone(), &this, cx);
+                                })
+                                .children(picture.map(|p| {
+                                    img(p)
+                                        .size(theme::sp(26.))
+                                        .object_fit(gpui::ObjectFit::Contain)
+                                })),
+                        );
+                    }
+                    // A short last row keeps the grid's columns.
+                    for _ in chunk.len()..8 {
+                        grid = grid.child(div().flex_1());
+                    }
+                    grid.into_any_element()
+                }));
+            }
+            items.push(Item::custom(|_, _| {
+                div()
+                    .px(theme::sp(6.))
+                    .py(theme::sp(4.))
+                    .child(crate::ui::overline("Emoji"))
+                    .into_any_element()
+            }));
+        }
         let glyphs: Vec<SharedString> = lines::STANDARD_EMOJI
             .iter()
             .map(|(_, g)| SharedString::from(*g))
@@ -2249,13 +2377,6 @@ impl Chat {
             let this = this.clone();
             items.push(Item::reactions(chunk.to_vec(), move |g, _, cx| {
                 insert(g.to_string(), &this, cx)
-            }));
-        }
-        for name in custom {
-            let this = this.clone();
-            let text = format!(":{name}: ");
-            items.push(Item::action(format!(":{name}:"), move |_, cx| {
-                insert(text.clone(), &this, cx)
             }));
         }
         crate::ui::context_menu::open(at, items, window, cx);
@@ -2750,3 +2871,36 @@ impl Render for Chat {
 
 #[allow(dead_code)]
 fn _unused(_: session::Saved) {}
+
+/// A reaction's emoji (1.0.0's `EmojiGlyph`): a custom one's picture
+/// (`.vreact .emoji`, 18px), a missing one's `:name:` in 12px, else the
+/// glyph.
+fn reaction_glyph(
+    emoji: &str,
+    session: &Entity<VoiceSession>,
+    view: &View,
+    cx: &mut App,
+) -> AnyElement {
+    let Some(name) = emoji
+        .strip_prefix(':')
+        .and_then(|e| e.strip_suffix(':'))
+    else {
+        return div()
+            .text_size(theme::sp(14.))
+            .child(emoji.to_owned())
+            .into_any_element();
+    };
+    let known = view.community.emojis.iter().any(|e| e.name == name);
+    match known.then(|| super::pictures::custom_emoji(session, &view.community.emojis, name, cx)) {
+        Some(Some(picture)) => img(picture)
+            .size(theme::sp(18.))
+            .object_fit(gpui::ObjectFit::Contain)
+            .into_any_element(),
+        // Still on its way: its room.
+        Some(None) => div().size(theme::sp(18.)).into_any_element(),
+        None => div()
+            .text_size(theme::sp(12.))
+            .child(emoji.to_owned())
+            .into_any_element(),
+    }
+}

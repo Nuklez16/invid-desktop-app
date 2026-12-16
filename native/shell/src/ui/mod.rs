@@ -49,7 +49,7 @@ pub use popover::{MenuRow, Popover, menu_rule, popover_surface};
 pub use scrollbar::Scrollbar;
 pub use segmented::Segmented;
 pub use select::Select;
-pub use selectable::{Selection, selectable};
+pub use selectable::{InlinePicture, PICTURE_ROOM, Selection, selectable};
 pub use slider::Slider;
 pub use spinner::{Busy, Spinner};
 pub use switch::Switch;

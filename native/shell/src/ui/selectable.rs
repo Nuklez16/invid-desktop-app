@@ -38,19 +38,30 @@ struct Copyable {
     shown: String,
     /// Byte ranges of `shown` that are only decoration (left out of copies).
     hidden: Vec<Range<usize>>,
+    /// Byte ranges that copy as other text: a picture's room copies as its
+    /// `:name:`. Sorted, apart from `hidden`'s.
+    replaced: Vec<(Range<usize>, String)>,
 }
 
 impl Copyable {
     fn slice(&self, range: Range<usize>) -> String {
         let mut out = String::new();
         let mut at = range.start;
-        for hidden in &self.hidden {
+        let mut cuts: Vec<(&Range<usize>, &str)> = self
+            .hidden
+            .iter()
+            .map(|r| (r, ""))
+            .chain(self.replaced.iter().map(|(r, s)| (r, s.as_str())))
+            .collect();
+        cuts.sort_by_key(|(r, _)| r.start);
+        for (hidden, instead) in cuts {
             if hidden.end <= at || hidden.start >= range.end {
                 continue;
             }
             if hidden.start > at {
                 out.push_str(&self.shown[at..hidden.start]);
             }
+            out.push_str(instead);
             at = at.max(hidden.end);
         }
         if at < range.end {
@@ -201,13 +212,21 @@ pub fn selectable(
         .0
         .borrow_mut()
         .texts
-        .insert(key, Copyable { shown, hidden });
+        .insert(
+            key,
+            Copyable {
+                shown,
+                hidden,
+                replaced: Vec::new(),
+            },
+        );
     Selectable {
         key,
         layout,
         content: content.into_any_element(),
         selection: selection.clone(),
         tints: Vec::new(),
+        pictures: Vec::new(),
     }
 }
 
@@ -218,7 +237,21 @@ pub struct Selectable {
     content: gpui::AnyElement,
     selection: Selection,
     tints: Vec<(Range<usize>, gpui::Hsla)>,
+    pictures: Vec<InlinePicture>,
 }
+
+/// A picture in a line of text (1.0.0's `img.emoji`): drawn over the room
+/// kept for it at `range`, 1.375em square and 0.3em below the baseline.
+/// Copies give `copy` for that range.
+pub struct InlinePicture {
+    pub range: Range<usize>,
+    pub image: Option<std::sync::Arc<gpui::RenderImage>>,
+    pub copy: String,
+}
+
+/// The room a line keeps for an [`InlinePicture`]: three en spaces,
+/// 1.5em, the picture's 1.375em and its 1px margins.
+pub const PICTURE_ROOM: &str = "\u{2002}\u{2002}\u{2002}";
 
 impl Selectable {
     /// Backgrounds behind byte ranges of the text, drawn like a CSS inline
@@ -227,6 +260,18 @@ impl Selectable {
     /// line box square, which is taller.
     pub fn tints(mut self, tints: Vec<(Range<usize>, gpui::Hsla)>) -> Self {
         self.tints = tints;
+        self
+    }
+
+    /// Pictures drawn in the text, which copies give as their names.
+    pub fn pictures(mut self, pictures: Vec<InlinePicture>) -> Self {
+        if let Some(text) = self.selection.0.borrow_mut().texts.get_mut(&self.key) {
+            text.replaced = pictures
+                .iter()
+                .map(|p| (p.range.clone(), p.copy.clone()))
+                .collect();
+        }
+        self.pictures = pictures;
         self
     }
 }
@@ -241,7 +286,9 @@ impl IntoElement for Selectable {
             content,
             selection,
             tints,
+            pictures,
         } = self;
+        let layout2 = layout.clone();
         div()
             .relative()
             .cursor(gpui::CursorStyle::IBeam)
@@ -257,8 +304,58 @@ impl IntoElement for Selectable {
                 .size_full(),
             )
             .child(content)
+            .when(!pictures.is_empty(), |d| {
+                d.child(pictures_over(layout2, pictures))
+            })
             .into_any_element()
     }
+}
+
+/// Draws `pictures` over the text laid out as `layout`, after the text.
+pub fn pictures_over(layout: TextLayout, pictures: Vec<InlinePicture>) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |_, _, window, _| {
+            let line = layout.line_height();
+            let font = window.text_style().font_size.to_pixels(window.rem_size());
+            let side = font * 1.375;
+            // Inter's baseline in the line box, then 0.3em below it.
+            let baseline = (line - font * 1.21) / 2. + font * 0.96875;
+            let top = baseline + font * 0.3 - side;
+            for p in &pictures {
+                let (Some(image), Some(at)) = (&p.image, layout.position_for_index(p.range.start))
+                else {
+                    continue;
+                };
+                let bounds = Bounds::new(
+                    point(at.x + gpui::px(1.), at.y + top),
+                    size(side, side),
+                );
+                // `object-fit: contain`.
+                let frame = image.size(0);
+                let (w, h) = (frame.width.0.max(1) as f32, frame.height.0.max(1) as f32);
+                let scale = (side / gpui::px(w)).min(side / gpui::px(h));
+                let fitted = size(gpui::px(w) * scale, gpui::px(h) * scale);
+                let inner = Bounds::new(
+                    point(
+                        bounds.origin.x + (side - fitted.width) / 2.,
+                        bounds.origin.y + (side - fitted.height) / 2.,
+                    ),
+                    fitted,
+                );
+                let _ = window.paint_image(
+                    bounds,
+                    inner,
+                    gpui::Corners::default(),
+                    image.clone(),
+                    0,
+                    false,
+                );
+            }
+        },
+    )
+    .absolute()
+    .size_full()
 }
 
 /// The tints, each row its glyph height (1.21em, Inter's ascent plus
@@ -353,6 +450,7 @@ mod tests {
                 Copyable {
                     shown: "hi \u{2009}@mira\u{2009} there".into(),
                     hidden: vec![3..6, 11..14],
+                    replaced: Vec::new(),
                 },
             );
             s.texts.insert(
@@ -360,6 +458,7 @@ mod tests {
                 Copyable {
                     shown: "second".into(),
                     hidden: vec![],
+                    replaced: Vec::new(),
                 },
             );
             s.anchor = Some((2, 3));
@@ -371,5 +470,27 @@ mod tests {
         assert_eq!(selection.text().as_deref(), Some("second"));
         assert_eq!(selection.press_elsewhere(), Some(true));
         assert!(selection.is_empty());
+    }
+
+    #[test]
+    fn a_picture_in_text_copies_as_its_name() {
+        let selection = Selection::new();
+        let room = PICTURE_ROOM.len();
+        {
+            let mut s = selection.0.borrow_mut();
+            s.texts.insert(
+                1,
+                Copyable {
+                    shown: format!("gg {PICTURE_ROOM} all"),
+                    hidden: vec![],
+                    replaced: vec![(3..3 + room, ":party:".into())],
+                },
+            );
+        }
+        selection.select_all_of(1);
+        assert_eq!(selection.text().as_deref(), Some("gg :party: all"));
+        // Part of its room still copies the whole name.
+        selection.0.borrow_mut().anchor = Some((1, 6));
+        assert_eq!(selection.text().as_deref(), Some(":party: all"));
     }
 }
