@@ -1,0 +1,455 @@
+//! The voice bar (`VoiceBar.tsx`, `voicebar.css`): where voice is, mute,
+//! deafen, and the options menu with screen sharing and Disconnect. It shows
+//! on every screen while a server is connected, so it is its own view.
+use super::{
+    model::{self, Phase},
+    session::VoiceSession,
+    share::{self, SharePanel},
+    style,
+};
+use crate::ui::Keyboard as _;
+use crate::{
+    theme,
+    ui::{
+        Button, Icon, IconButton, MenuRow, Popover, menu_rule, popover::Placement, popover_surface,
+    },
+};
+use gpui::{
+    App, Context, Entity, FontWeight, IntoElement, Render, SharedString, Subscription, Window, div,
+    prelude::*,
+};
+use invid_core::{community::Service, share::Local, voice::Command};
+
+pub enum BarEvent {
+    /// The person asked to see the server (`onOpen`).
+    Open,
+}
+
+impl gpui::EventEmitter<BarEvent> for VoiceBar {}
+
+pub struct VoiceBar {
+    session: Entity<VoiceSession>,
+    menu: bool,
+    share: Option<Entity<SharePanel>>,
+    _observe: Subscription,
+}
+
+impl VoiceBar {
+    pub fn new(session: Entity<VoiceSession>, cx: &mut Context<Self>) -> Self {
+        let observe = cx.observe(&session, |this: &mut Self, session, cx| {
+            // Leaving the channel or disconnecting closes the menu and popover.
+            let s = session.read(cx);
+            let can = s.connected_view().is_some_and(share::can_share);
+            if !can {
+                this.share = None;
+            }
+            if s.connected_view().is_none_or(|v| v.voice.channel.is_none()) {
+                this.menu = false;
+            }
+            cx.notify();
+        });
+        Self {
+            session,
+            menu: false,
+            share: None,
+            _observe: observe,
+        }
+    }
+
+    /// Opens the share popover (the toggle-share hotkey).
+    /// Opens the options menu (Share your screen, Disconnect).
+    pub fn open_menu(&mut self, cx: &mut Context<Self>) {
+        self.menu = true;
+        cx.notify();
+    }
+
+    /// The share popover, while open.
+    pub fn share_panel(&self) -> Option<Entity<SharePanel>> {
+        self.share.clone()
+    }
+
+    pub fn open_share(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = false;
+        let session = self.session.clone();
+        let this = cx.entity().downgrade();
+        let panel = cx.new(|cx| {
+            SharePanel::new(
+                session,
+                move |_, cx| {
+                    let _ = this.update(cx, |bar, cx| {
+                        bar.share = None;
+                        cx.notify();
+                    });
+                },
+                window,
+                cx,
+            )
+        });
+        self.share = Some(panel);
+        cx.notify();
+    }
+}
+
+impl Render for VoiceBar {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let session = self.session.read(cx);
+        let Some(live) = session.live.as_ref() else {
+            // After reconnecting gave up, the bar stays until Disconnect or
+            // the pane is closed.
+            let lost = session
+                .ended
+                .as_ref()
+                .is_some_and(|e| matches!(e.why, model::Ended::GaveUp(_)));
+            if !lost {
+                return div().into_any_element();
+            }
+            return self.bar(true, cx).into_any_element();
+        };
+        let _ = live;
+        self.bar(false, cx).into_any_element()
+    }
+}
+
+impl VoiceBar {
+    fn bar(&mut self, lost: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let session = self.session.read(cx);
+        let phase = session.live_phase();
+        let view = session.connected_view();
+        let server = if lost {
+            session
+                .ended
+                .as_ref()
+                .map(|e| e.name.clone())
+                .unwrap_or_default()
+        } else {
+            session.live_name()
+        };
+        let voice = view.map(|v| &v.voice);
+        let channel = view.and_then(|v| {
+            let id = v.voice.channel.as_deref()?;
+            model::find_channel(&v.channels, id).map(|c| c.name.to_owned())
+        });
+        let in_voice = channel.is_some();
+        let voice_off = view.is_some_and(|v| v.community.service != Service::Running);
+        let elsewhere = view.and_then(|v| {
+            if v.voice.channel.is_some() {
+                return None;
+            }
+            let id = v.community.elsewhere.as_deref()?;
+            model::find_channel(&v.channels, id).map(|c| (c.id.to_owned(), c.name.to_owned()))
+        });
+        let joining = voice.is_some_and(|v| v.joining || (v.channel.is_some() && !v.secured));
+        let waiting = phase.is_some() || voice_off || joining;
+        let on = in_voice && !waiting;
+        let where_ = model::voice_bar_where(
+            lost,
+            phase.as_ref(),
+            voice_off,
+            channel.as_deref(),
+            elsewhere.is_some(),
+        );
+        let status = voice
+            .filter(|_| in_voice)
+            .map(model::voice_status_label)
+            .unwrap_or_default();
+        let muted = voice.is_some_and(|v| v.muted);
+        let server_muted = voice.is_some_and(|v| v.server_muted);
+        let deafened = voice.is_some_and(|v| v.deafened);
+        let sharing = voice.is_some_and(|v| matches!(v.share.local, Local::Sharing { .. }));
+        let can_share = view.is_some_and(share::can_share);
+        let media_on = voice.is_some_and(|v| v.secured && v.channel.is_some());
+        let icon_colour = if lost {
+            theme::DANGER_TEXT
+        } else if waiting {
+            theme::WARN
+        } else if on {
+            theme::ONLINE
+        } else {
+            theme::TEXT_3
+        };
+        let surface = theme::SUNKEN;
+        let mic_label = if server_muted {
+            "Muted by an admin"
+        } else if muted {
+            "Unmute microphone"
+        } else {
+            "Mute microphone"
+        };
+        let where_title = format!("Open {server}");
+        let where_label = match &elsewhere {
+            Some((_, name)) => format!("{where_}, {name} · {server}"),
+            None => format!("{where_}, {server}"),
+        };
+        let where_button = div()
+            .id("voicebar-where")
+            .keyboard()
+            .flex()
+            .flex_1()
+            .items_center()
+            .gap(theme::sp(10.))
+            .min_w_0()
+            .h(theme::sp(40.))
+            .px(theme::sp(6.))
+            .rounded(theme::RADIUS_CONTROL)
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::RAISED))
+            .role(gpui::Role::Button)
+            .aria_label(SharedString::from(where_label))
+            .aria_description(SharedString::from(status.clone()))
+            .tooltip(crate::ui::tooltip(where_title))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.session.update(cx, |s, cx| s.show_connected(cx));
+                cx.emit(BarEvent::Open);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Icon::new("graphic_eq")
+                            .size(theme::sp(20.))
+                            .color(icon_colour),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(theme::TEXT_BODY)
+                    .line_height(theme::sp(21.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::TEXT)
+                    .child(where_),
+            )
+            .when(sharing, |d| {
+                d.child(
+                    div()
+                        .id("voicebar-live")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .h(theme::sp(18.))
+                        .px(theme::sp(5.))
+                        .rounded(theme::RADIUS_CONTROL)
+                        .bg(theme::ACCENT)
+                        .tooltip(crate::ui::tooltip("You're sharing your screen"))
+                        .child(
+                            crate::ui::Spaced::new("LIVE")
+                                .size(theme::sp(10.))
+                                .weight(FontWeight::BOLD)
+                                .tracking(0.1)
+                                .color(theme::WHITE),
+                        ),
+                )
+            });
+        let mic = IconButton::new("voicebar-mic", "mic", mic_label)
+            .medium()
+            .icon_size(theme::sp(20.))
+            .active(muted || server_muted)
+            .when(muted || server_muted, |b| {
+                b.child(style::off_icon(
+                    "mic",
+                    20.,
+                    theme::colour(theme::DANGER_TEXT),
+                    surface,
+                ))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if server_muted || lost {
+                    return;
+                }
+                let s = this.session.read(cx);
+                if let Some(v) = s.connected_view() {
+                    s.send(Command::State {
+                        muted: !muted,
+                        deafened: v.voice.deafened,
+                    });
+                }
+            }));
+        let deafen = IconButton::new(
+            "voicebar-deafen",
+            "headphones",
+            if deafened {
+                "Undeafen: hear the channel again"
+            } else {
+                "Deafen: stop hearing the channel"
+            },
+        )
+        .medium()
+        .icon_size(theme::sp(20.))
+        .active(deafened)
+        .when(deafened, |b| {
+            b.child(style::off_icon(
+                "headphones",
+                20.,
+                theme::colour(theme::DANGER_TEXT),
+                surface,
+            ))
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if lost {
+                return;
+            }
+            let s = this.session.read(cx);
+            if let Some(v) = s.connected_view() {
+                s.send(Command::State {
+                    muted: v.voice.muted,
+                    deafened: !deafened,
+                });
+            }
+        }));
+        let open = self.menu;
+        let more = IconButton::new("voicebar-more", "more_horiz", "More voice options")
+            .medium()
+            .icon_size(theme::sp(20.))
+            .active(open)
+            .expanded(open)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.share = None;
+                this.menu = !this.menu;
+                cx.notify();
+            }));
+        let menu = open.then(|| {
+            // `.voicebar__menu`: the menu's 6px padding and 2px gaps, with
+            // 14px rows, 12px from their icon in the third text colour.
+            popover_surface()
+                .w(theme::sp(220.))
+                .p(theme::sp(6.))
+                .flex()
+                .flex_col()
+                .gap(theme::sp(2.))
+                .id("vrole-3-284")
+                .role(gpui::Role::Menu)
+                .aria_label("Voice options")
+                .when(can_share && !lost, |d| {
+                    d.child(
+                        MenuRow::new(
+                            "voicebar-share",
+                            if sharing {
+                                "Screen share (live)"
+                            } else {
+                                "Share your screen"
+                            },
+                        )
+                        .icon("cast")
+                        .text_size(theme::TEXT_BODY)
+                        .gap(theme::sp(12.))
+                        .text_colour(theme::TEXT)
+                        .icon_colour(if sharing {
+                            theme::ACCENT_TEXT
+                        } else {
+                            theme::TEXT_3
+                        })
+                        .active(sharing)
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                if media_on {
+                                    this.open_share(window, cx);
+                                }
+                            },
+                        )),
+                    )
+                    .child(menu_rule())
+                })
+                .child(
+                    MenuRow::new("voicebar-disconnect", "Disconnect")
+                        .icon("link_off")
+                        .text_size(theme::TEXT_BODY)
+                        .gap(theme::sp(12.))
+                        .danger(true)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.menu = false;
+                            this.session.update(cx, |s, cx| {
+                                if s.live.is_some() {
+                                    s.disconnect(cx);
+                                } else {
+                                    s.dismiss_ended(cx);
+                                }
+                            });
+                        })),
+                )
+        });
+        let mut more = Popover::new(
+            "voicebar-menu",
+            open,
+            more,
+            cx.listener(|this, _: &(), _, cx| {
+                this.menu = false;
+                cx.notify();
+            })
+            .into_dismiss(),
+        )
+        .placement(Placement::AboveEnd)
+        .gap(theme::sp(VOICEBAR_POPOVER_GAP));
+        if let Some(menu) = menu {
+            more = more.content(menu);
+        }
+        let share_panel = self.share.clone();
+        let more = match share_panel {
+            Some(panel) => Popover::new(
+                "voicebar-share-panel",
+                true,
+                more,
+                cx.listener(|this, _: &(), _, cx| {
+                    this.share = None;
+                    cx.notify();
+                })
+                .into_dismiss(),
+            )
+            .placement(Placement::AboveEnd)
+            .gap(theme::sp(VOICEBAR_POPOVER_GAP))
+            .content(panel)
+            .into_any_element(),
+            None => more.into_any_element(),
+        };
+        let _ = Phase::Connecting;
+        div()
+            .id("voicebar")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(theme::sp(2.))
+            .h(theme::sp(52.))
+            .px(theme::sp(8.))
+            .border_t_1()
+            .border_color(theme::BORDER)
+            .bg(theme::SURFACE)
+            .role(gpui::Role::Group)
+            .aria_label("Voice")
+            .child(where_button)
+            .when_some(elsewhere, |d, (id, name)| {
+                d.child(
+                    Button::new("voicebar-take", "Take voice back")
+                        .small()
+                        .title(format!(
+                            "Join {name} here, taking voice from your other device"
+                        ))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.session.read(cx).send(Command::Join(id.clone()))
+                        })),
+                )
+            })
+            .child(mic)
+            .child(deafen)
+            .child(more)
+    }
+}
+
+/// How far above the More button the bar's popovers end. 1.0.0 put them
+/// 6px above the bar's padding box (`bottom: calc(100% + 6px)`), at 687 in
+/// an 800px window; the 36px button's top lands at 700 there.
+const VOICEBAR_POPOVER_GAP: f32 = 13.;
+
+/// A dismiss callback from a listener taking `()`.
+trait IntoDismiss {
+    fn into_dismiss(self) -> impl Fn(&mut Window, &mut App) + 'static;
+}
+
+impl<F: Fn(&(), &mut Window, &mut App) + 'static> IntoDismiss for F {
+    fn into_dismiss(self) -> impl Fn(&mut Window, &mut App) + 'static {
+        move |w, cx| self(&(), w, cx)
+    }
+}

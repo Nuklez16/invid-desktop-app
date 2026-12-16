@@ -18,6 +18,8 @@ pub(crate) struct Pins {
     devices: HashMap<String, Bundle>,
     /// Every device the server lists now, blocked or not.
     listed: HashSet<String>,
+    /// Those devices' bundles, for security codes and own devices.
+    directory: HashMap<String, Bundle>,
     blocked: HashSet<u64>,
 }
 
@@ -114,6 +116,7 @@ impl Pins {
             server: server.to_owned(),
             me,
             listed: devices.keys().cloned().collect(),
+            directory: devices.clone(),
             own,
             pinned,
             codes,
@@ -142,6 +145,10 @@ impl Pins {
             }
         }
         directory.insert(self.own.device_id.clone(), self.own.clone());
+        self.apply(directory)
+    }
+
+    fn apply(&mut self, directory: HashMap<String, Bundle>) -> Result<Change, Error> {
         let of = |user: u64| -> Vec<&Bundle> {
             directory.values().filter(|b| b.user_id == user).collect()
         };
@@ -197,6 +204,7 @@ impl Pins {
         }
         change.changed.sort_unstable();
         self.listed = directory.keys().cloned().collect();
+        self.directory = directory.clone();
         self.devices = directory
             .into_iter()
             .filter(|(_, b)| !blocked.contains(&b.user_id))
@@ -205,6 +213,78 @@ impl Pins {
             .insert(self.own.device_id.clone(), self.own.clone());
         self.blocked = blocked;
         Ok(change)
+    }
+
+    /// Someone's security code over the devices the server lists for them
+    /// now (this person's own too); None when none are listed.
+    pub(crate) fn code(&self, user: u64) -> Option<String> {
+        let bundles: Vec<&Bundle> = self
+            .directory
+            .values()
+            .filter(|b| b.user_id == user)
+            .collect();
+        if bundles.is_empty() {
+            return None;
+        }
+        security_code(&bundles)
+    }
+
+    /// Whether someone's devices are confirmed, changed since, or neither.
+    pub(crate) fn standing(&self, user: u64) -> crate::community::KeyTrust {
+        use crate::community::KeyTrust;
+        if self.blocked.contains(&user) {
+            KeyTrust::Changed
+        } else if self.codes.contains_key(&user) {
+            KeyTrust::Verified
+        } else {
+            KeyTrust::Unverified
+        }
+    }
+
+    /// Record that this person compared `code` with someone and it matched.
+    /// Refused when the devices changed meanwhile (the code differs now).
+    /// Returns the pin writes to save before relying on it.
+    pub(crate) fn confirm(&mut self, user: u64, code: &str) -> Result<Change, Error> {
+        if user == self.me || self.code(user).as_deref() != Some(code) {
+            return Err(Error::Identity);
+        }
+        let before = self.codes.clone();
+        self.codes.insert(user, code.to_owned());
+        let saved: HashMap<String, &String> =
+            self.codes.iter().map(|(u, c)| (u.to_string(), c)).collect();
+        let value = serde_json::to_value(saved).map_err(|_| Error::Invalid)?;
+        let mut change = match self.apply(self.directory.clone()) {
+            Ok(change) => change,
+            Err(error) => {
+                self.codes = before;
+                return Err(error);
+            }
+        };
+        change.writes.insert(
+            0,
+            (format!("{}\0{}\0verified", self.server, self.me), value),
+        );
+        Ok(change)
+    }
+
+    /// This person's devices as the server lists them, oldest first.
+    pub(crate) fn own_devices(&self) -> Vec<crate::community::OwnDevice> {
+        let mut own: Vec<_> = self
+            .directory
+            .values()
+            .filter(|b| b.user_id == self.me)
+            .map(|b| crate::community::OwnDevice {
+                device_id: b.device_id.clone(),
+                created_at: b.created_at,
+                current: b.device_id == self.own.device_id,
+            })
+            .collect();
+        own.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then(a.device_id.cmp(&b.device_id))
+        });
+        own
     }
 
     /// Whether this device may form a group with exactly these members.
@@ -418,6 +498,47 @@ mod tests {
             Verdict::Refused
         );
     }
+    #[test]
+    fn confirming_a_code_unblocks_only_while_it_still_matches() {
+        use crate::community::KeyTrust;
+        let (me, sam) = (device(1, 1), device(2, 2));
+        let mut pins = Pins::new("host:1", 1, me.clone(), HashMap::new(), HashMap::new());
+        pins.set(&json!([me, sam])).unwrap();
+        assert_eq!(pins.standing(2), KeyTrust::Unverified);
+        assert_eq!(pins.code(3), None);
+        let mut own = me.clone();
+        own.created_at = 1000;
+        let mine = pins.own_devices();
+        assert_eq!(mine.len(), 1);
+        assert!(mine[0].current);
+        // Sam's device is swapped: blocked until a new code is compared.
+        let mut swapped = device(2, 2);
+        swapped.device_id = sam.device_id.clone();
+        let swapped = resign(swapped);
+        pins.set(&json!([me, swapped])).unwrap();
+        assert_eq!(pins.standing(2), KeyTrust::Changed);
+        assert_eq!(
+            pins.approves(&json!([seat(&me), seat(&swapped)])),
+            Verdict::Refused
+        );
+        let old = security_code(&[&sam]).unwrap();
+        assert!(pins.confirm(2, &old).is_err());
+        assert!(pins.confirm(1, &pins.code(1).unwrap()).is_err());
+        let code = pins.code(2).unwrap();
+        let change = pins.confirm(2, &code).unwrap();
+        assert_eq!(change.writes[0].0, "host:1\x001\x00verified");
+        assert_eq!(change.writes[0].1, json!({"2": code}));
+        assert_eq!(pins.standing(2), KeyTrust::Verified);
+        assert_eq!(
+            pins.approves(&json!([seat(&me), seat(&swapped)])),
+            Verdict::Approved
+        );
+        // A further device later breaks the confirmed code again.
+        pins.set(&json!([me, swapped, device(2, 5)])).unwrap();
+        assert_eq!(pins.standing(2), KeyTrust::Changed);
+        drop(own);
+    }
+
     const REFERENCE: &str =
         "71675 86984 80867 18250 46748 08381 15472 44222 28013 14738 56851 78077";
 }

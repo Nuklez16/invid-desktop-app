@@ -1,18 +1,5 @@
 //! Keyboard traversal for controls alongside each panel's existing shortcuts.
-use gpui::{App, Div, FocusHandle, KeyDownEvent, Stateful, Window, prelude::*, rgb};
-
-pub(crate) trait KeyboardButton {
-    fn keyboard_button(self) -> Self;
-}
-
-impl KeyboardButton for Stateful<Div> {
-    fn keyboard_button(self) -> Self {
-        // Equal indices follow paint order, including dynamically rendered controls.
-        self.tab_index(0)
-            .role(gpui::Role::Button)
-            .focus_visible(|style| style.bg(rgb(0x334d82)).text_color(rgb(0xffffff)))
-    }
-}
+use gpui::{App, FocusHandle, KeyDownEvent, Window};
 
 #[derive(Debug, PartialEq, Eq)]
 enum Navigation {

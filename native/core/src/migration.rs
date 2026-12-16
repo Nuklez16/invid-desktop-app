@@ -25,6 +25,28 @@ const DEVICES_DOMAIN: &[u8] = b"au.invid.desktop:native-devices:v1";
 const EPOCHS: &str = "native-epochs-v1.sealed";
 const EPOCHS_DOMAIN: &[u8] = b"au.invid.desktop:native-epochs:v1";
 const LIMIT: u64 = handoff::MAX as u64 + 65536;
+/// Marks a device or key slot forgotten here; never a real slot (those
+/// start with the server's address).
+const FORGOTTEN: &str = "\u{1}forgotten\0";
+
+/// Where to connect on startup: a saved server, and a voice channel to
+/// rejoin when the app closed in one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartupTarget {
+    pub index: usize,
+    pub channel_id: Option<String>,
+    pub channel_name: Option<String>,
+}
+
+fn write_sealed(root: &Path, name: &str, sealed: &[u8]) -> io::Result<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(root)?;
+    temp.write_all(sealed)?;
+    temp.as_file().sync_all()?;
+    temp.persist(root.join(name)).map_err(|e| e.error)?;
+    #[cfg(unix)]
+    File::open(root)?.sync_all()?;
+    Ok(())
+}
 
 pub(crate) fn read(path: &Path) -> io::Result<Vec<u8>> {
     let meta = path.symlink_metadata()?;
@@ -60,6 +82,7 @@ pub struct NativeProfile {
     epochs: std::sync::Mutex<()>,
     mute: std::sync::Mutex<Option<(bool, bool)>>,
     pub(crate) quiet: std::sync::Mutex<crate::audio_profile::QuietShares>,
+    pub(crate) settings: std::sync::Mutex<crate::settings::Cached>,
     _lock: File,
 }
 
@@ -83,6 +106,7 @@ impl NativeProfile {
                 epochs: Default::default(),
                 mute: Default::default(),
                 quiet: Default::default(),
+                settings: Default::default(),
                 _lock: lock,
             });
         }
@@ -99,6 +123,7 @@ impl NativeProfile {
             epochs: Default::default(),
             mute: Default::default(),
             quiet: Default::default(),
+            settings: Default::default(),
             _lock: lock,
         })
     }
@@ -281,8 +306,9 @@ impl NativeProfile {
         prefix: &str,
     ) -> io::Result<HashMap<String, zeroize::Zeroizing<String>>> {
         let mut found = HashMap::new();
+        let gone = self.forgotten(prefix)?;
         for record in self.imported.iter().flat_map(|p| &p.records) {
-            if record.store == handoff::Store::Epochs && record.slot.starts_with(prefix) {
+            if !gone && record.store == handoff::Store::Epochs && record.slot.starts_with(prefix) {
                 let secret: String = serde_json::from_slice(&record.decode()?)
                     .map_err(|_| io::Error::from(ErrorKind::InvalidData))?;
                 found.insert(record.slot.clone(), zeroize::Zeroizing::new(secret));
@@ -348,20 +374,195 @@ impl NativeProfile {
             .and_then(|p| p.preferences.get("invid.voice.prefs"))
             .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
             .unwrap_or_default();
-        let kept = prefs["rememberMute"] != false;
-        let deafened = kept && prefs["deafened"] == true;
+        // Saved here since, else as 1.0.0 left them.
+        let saved = self.voice_settings();
+        let kept = saved.remember_mute;
+        let deafened = kept && saved.deafened;
         let open = prefs["transmit"]
             .as_str()
             .is_none_or(|mode| mode == "voice");
-        (
-            deafened || !open || (kept && prefs["muted"] == true),
-            deafened,
-        )
+        (deafened || !open || (kept && saved.muted), deafened)
     }
 
     /// Carry mute and deafen across servers and reconnects in this run.
+    /// When the person keeps them (`VoiceSettings::remember_mute`), they
+    /// are saved for the next launch too.
     pub(crate) fn remember_mute(&self, muted: bool, deafened: bool) {
         *self.mute.lock().unwrap_or_else(|p| p.into_inner()) = Some((muted, deafened));
+        let mut saved = self.voice_settings();
+        if saved.remember_mute && (saved.muted, saved.deafened) != (muted, deafened) {
+            (saved.muted, saved.deafened) = (muted, deafened);
+            let _ = self.save_voice_settings(&saved);
+        }
+    }
+
+    /// Delete this computer's device and text keys for an account on a
+    /// server (`host:port`), as 1.0.0's `forgetAccount` did after
+    /// `member.leave` or before a key reset. Imported copies cannot be
+    /// rewritten, so they are marked forgotten and never used again; the
+    /// next connection makes a new device.
+    pub(crate) fn forget_account(&self, address: &str, user: u64) -> io::Result<()> {
+        let slot = format!("{address}\0{user}");
+        {
+            let _guard = self.devices.lock().unwrap_or_else(|p| p.into_inner());
+            let mut all = self.device_file()?;
+            all.remove(&slot);
+            all.insert(format!("{FORGOTTEN}{slot}"), serde_json::Value::Bool(true));
+            let mut plain = zeroize::Zeroizing::new(
+                serde_json::to_vec(&all).map_err(|_| ErrorKind::InvalidData)?,
+            );
+            let sealed = protect(&mut plain, &mut DEVICES_DOMAIN.to_vec(), true)?;
+            write_sealed(&self.root, DEVICES, &sealed)?;
+        }
+        let _guard = self.epochs.lock().unwrap_or_else(|p| p.into_inner());
+        let prefix = format!("{slot}\0");
+        let mut all: HashMap<String, zeroize::Zeroizing<String>> = self
+            .epoch_file()?
+            .into_iter()
+            .filter(|(k, _)| !k.starts_with(&prefix))
+            .collect();
+        all.insert(format!("{FORGOTTEN}{prefix}"), Default::default());
+        let view: HashMap<&str, &str> = all.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let mut plain =
+            zeroize::Zeroizing::new(serde_json::to_vec(&view).map_err(|_| ErrorKind::InvalidData)?);
+        let sealed = protect(&mut plain, &mut EPOCHS_DOMAIN.to_vec(), true)?;
+        write_sealed(&self.root, EPOCHS, &sealed)
+    }
+
+    /// "Reset keys for this server", as 1.0.0 did it: forget this
+    /// computer's device and text keys for an account on a saved server
+    /// (see `forget_account`), so the next connection registers a new
+    /// device. Returns the old device's id when it could be read, to remove
+    /// with `community::Request::RemoveDevice` once connected again.
+    /// Disconnect from the server first. Fails, changing nothing, while the
+    /// sealed files cannot be opened.
+    pub fn reset_keys(&self, index: usize, user: u64) -> io::Result<Option<String>> {
+        let servers = self.servers();
+        let bookmark = servers
+            .bookmarks()
+            .get(index)
+            .ok_or(ErrorKind::InvalidInput)?;
+        let address = format!("{}:{}", bookmark.host.to_ascii_lowercase(), bookmark.port);
+        let slot = format!("{address}\0{user}");
+        let id_of = |value: &serde_json::Value| {
+            (value["bundle"]["userId"].as_u64() == Some(user))
+                .then(|| value["bundle"]["deviceId"].as_str().map(str::to_owned))
+                .flatten()
+        };
+        let made = self.device_file()?;
+        let old = match made.get(&slot) {
+            Some(value) => id_of(value),
+            None if self.forgotten(&slot)? => None,
+            None => self
+                .imported
+                .iter()
+                .flat_map(|p| &p.records)
+                .filter(|r| {
+                    r.store == handoff::Store::Devices && (r.slot == slot || r.slot == address)
+                })
+                .find_map(|r| {
+                    let data = r.decode().ok()?;
+                    id_of(&serde_json::from_slice(&data).ok()?)
+                }),
+        };
+        self.forget_account(&address, user)?;
+        Ok(old)
+    }
+
+    /// Whether an imported slot was forgotten here (see `forget_account`).
+    /// Markers match whole `\0`-separated components, so forgetting user 7
+    /// never touches user 70. A file that cannot be read is an error: a
+    /// locked keyring never brings a forgotten identity or its keys back.
+    pub(crate) fn forgotten(&self, slot: &str) -> io::Result<bool> {
+        let devices = self.device_file()?;
+        let epochs = self.epoch_file()?;
+        let slot = format!("{slot}\0");
+        Ok(devices
+            .keys()
+            .chain(epochs.iter().map(|(k, _)| k))
+            .filter_map(|key| key.strip_prefix(FORGOTTEN))
+            .any(|gone| {
+                let gone = format!("{}\0", gone.trim_end_matches('\0'));
+                slot.starts_with(&gone)
+            }))
+    }
+
+    /// Mark one saved server to connect to on startup, or none. Only one
+    /// server is ever marked.
+    pub fn set_connect_on_startup(&self, index: Option<usize>) -> Result<(), crate::AddError> {
+        let next = self
+            .servers()
+            .with_startup(index)
+            .map_err(|_| crate::AddError::Invalid)?;
+        self.replace_servers(next)
+            .map_err(|_| crate::AddError::Storage)
+    }
+
+    /// The saved server marked to connect on startup, if any.
+    pub fn startup_index(&self) -> Option<usize> {
+        self.servers().bookmarks().iter().position(|b| b.startup)
+    }
+
+    /// Where to connect when the app opens: back to the server and voice
+    /// channel it closed in (if that server is still saved), else the saved
+    /// server marked to connect on startup, as 1.0.0's `startupTarget`. A
+    /// server that needs a password is left for the person to open.
+    pub fn startup_target(&self) -> Option<StartupTarget> {
+        let servers = self.servers();
+        let saved = servers.bookmarks();
+        let resume = match self.setting("resume") {
+            Some(v) => Some(v),
+            None => self.imported_json("invid.voice.resume"),
+        };
+        if let Some(r) = resume.filter(|r| r.is_object()) {
+            let port = r["port"].as_u64();
+            let host = r["host"].as_str();
+            if let Some(index) = saved.iter().position(|b| {
+                Some(u64::from(b.port.get())) == port
+                    && host.is_some_and(|h| b.host.eq_ignore_ascii_case(h))
+            }) {
+                let channel_id = crate::community::plain_id(&r["channelId"], 128);
+                let channel_name = channel_id
+                    .as_ref()
+                    .map(|_| crate::community::display(&r["channelName"], 100))
+                    .filter(|n| !n.is_empty());
+                return Some(StartupTarget {
+                    index,
+                    channel_id,
+                    channel_name,
+                });
+            }
+        }
+        saved
+            .iter()
+            .position(|b| b.startup)
+            .map(|index| StartupTarget {
+                index,
+                channel_id: None,
+                channel_name: None,
+            })
+    }
+
+    /// Remember the server (and voice channel) the person is in, so the
+    /// next launch goes back there; None forgets it, as a deliberate
+    /// disconnect does. Quitting keeps it.
+    pub fn save_resume(
+        &self,
+        place: Option<(usize, Option<&str>, Option<&str>)>,
+    ) -> io::Result<()> {
+        let value = match place {
+            None => serde_json::json!(false),
+            Some((index, channel, name)) => {
+                let servers = self.servers();
+                let b = servers
+                    .bookmarks()
+                    .get(index)
+                    .ok_or(ErrorKind::InvalidInput)?;
+                serde_json::json!({"host": b.host, "port": b.port.get(),
+                    "channelId": channel, "channelName": channel.and(name)})
+            }
+        };
+        self.save_setting("resume", value)
     }
 
     pub fn server_names(&self) -> Vec<String> {
@@ -636,6 +837,136 @@ mod tests {
         assert!(NativeProfile::open(&root).unwrap().device(0, 7).is_err());
         let names: Vec<_> = fs::read_dir(&root).unwrap().count().to_string().into();
         assert!(!names.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires disposable OS keyring"]
+    fn forgetting_one_account_leaves_similar_ids_alone_and_fails_closed() {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let epoch = |user: u64| {
+            serde_json::json!({"store":"epochs","slot":format!("home:9987\x00{user}\x00text\x00c\x00000000000001"),
+                "data":B64.encode(b"\"secret\"")})
+        };
+        let mut raw = serde_json::to_vec(&serde_json::json!({"schema":1,"source":"1.0.0",
+            "preferences":{"invid.voice.servers":r#"[{"host":"home","port":9987,"name":"Home"}]"#},
+            "records":[epoch(7), epoch(70), epoch(700)],"packs":[]}))
+        .unwrap();
+        fs::write(root.join(handoff::FILE), handoff::seal(&mut raw).unwrap()).unwrap();
+        let profile = NativeProfile::open(root).unwrap();
+        let slots = |user: u64| {
+            profile
+                .epoch_slots(&format!("home:9987\x00{user}\x00text\x00"))
+                .map(|s| s.len())
+        };
+        assert_eq!(
+            (slots(7).unwrap(), slots(70).unwrap(), slots(700).unwrap()),
+            (1, 1, 1)
+        );
+        profile.forget_account("home:9987", 7).unwrap();
+        assert_eq!(
+            (slots(7).unwrap(), slots(70).unwrap(), slots(700).unwrap()),
+            (0, 1, 1)
+        );
+        assert!(profile.forgotten("home:9987\x007").unwrap());
+        assert!(!profile.forgotten("home:9987\x0070").unwrap());
+        assert!(!profile.forgotten("home:99870\x007").unwrap());
+        drop(profile);
+        // An unreadable file never brings the forgotten keys back.
+        for name in [EPOCHS, DEVICES] {
+            let kept = fs::read(root.join(name)).unwrap();
+            fs::write(root.join(name), b"locked").unwrap();
+            let profile = NativeProfile::open(root).unwrap();
+            assert!(profile.forgotten("home:9987\x007").is_err());
+            assert!(profile.epoch_slots("home:9987\x007\x00text\x00").is_err());
+            if name == DEVICES {
+                assert!(profile.device(0, 7).is_err());
+            }
+            drop(profile);
+            fs::write(root.join(name), kept).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires disposable OS keyring"]
+    fn leaving_forgets_the_device_and_keys_and_startup_follows_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("native");
+        let fresh = initialise(std::slice::from_ref(&root)).unwrap();
+        let saved = br#"[{"host":"home","port":9987,"name":"Home"},{"host":"work","port":9000,"name":"Work"}]"#;
+        fresh
+            .replace_servers(crate::Servers::read(saved, None).unwrap())
+            .unwrap();
+        let first = fresh.device(0, 7).unwrap();
+        let other = fresh.device(1, 7).unwrap();
+        fresh
+            .save_epochs(vec![
+                (
+                    "home:9987\x007\x00text\x00c\x00000000000001".into(),
+                    zeroize::Zeroizing::new("k1".into()),
+                ),
+                (
+                    "work:9000\x007\x00text\x00c\x00000000000001".into(),
+                    zeroize::Zeroizing::new("k2".into()),
+                ),
+            ])
+            .unwrap();
+        fresh.forget_account("home:9987", 7).unwrap();
+        // Another server keeps its device and keys; this one starts afresh.
+        assert!(fresh.epoch_slots("home:9987\x007\x00").unwrap().is_empty());
+        assert_eq!(fresh.epoch_slots("work:9000\x007\x00").unwrap().len(), 1);
+        assert_eq!(
+            fresh.device(1, 7).unwrap().bundle.device_id,
+            other.bundle.device_id
+        );
+        let new = fresh.device(0, 7).unwrap();
+        assert_ne!(new.bundle.device_id, first.bundle.device_id);
+        assert!(fresh.forgotten("home:9987\x007\x00text\x00").unwrap());
+        // Resetting gives back the device to remove and makes a new one next.
+        assert_eq!(
+            fresh.reset_keys(0, 7).unwrap(),
+            Some(new.bundle.device_id.clone())
+        );
+        assert_ne!(
+            fresh.device(0, 7).unwrap().bundle.device_id,
+            new.bundle.device_id
+        );
+        assert!(fresh.reset_keys(9, 7).is_err());
+        assert!(!fresh.forgotten("work:9000\x007\x00text\x00").unwrap());
+
+        // Connect on startup: one server at most, and the place the app
+        // closed in comes first while that server is saved.
+        assert_eq!(fresh.startup_target(), None);
+        fresh.set_connect_on_startup(Some(1)).unwrap();
+        assert_eq!(fresh.startup_target().unwrap().index, 1);
+        fresh.set_connect_on_startup(Some(0)).unwrap();
+        assert_eq!(
+            fresh
+                .servers()
+                .bookmarks()
+                .iter()
+                .filter(|b| b.startup)
+                .count(),
+            1
+        );
+        assert!(fresh.set_connect_on_startup(Some(5)).is_err());
+        fresh
+            .save_resume(Some((1, Some("lobby"), Some("Lobby"))))
+            .unwrap();
+        let target = fresh.startup_target().unwrap();
+        assert_eq!(
+            (
+                target.index,
+                target.channel_id.as_deref(),
+                target.channel_name.as_deref()
+            ),
+            (1, Some("lobby"), Some("Lobby"))
+        );
+        fresh.save_resume(None).unwrap();
+        assert_eq!(fresh.startup_target().unwrap().index, 0);
+        fresh.set_connect_on_startup(None).unwrap();
+        assert_eq!(fresh.startup_target(), None);
     }
 
     #[test]

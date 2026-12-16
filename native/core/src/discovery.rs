@@ -138,6 +138,7 @@ pub struct Discovery {
     profile: Arc<crate::migration::NativeProfile>,
     slot: Arc<tokio::sync::Mutex<()>>,
     stopping: tokio::sync::watch::Sender<bool>,
+    avatars: crate::avatars::Avatars,
 }
 
 impl Discovery {
@@ -146,11 +147,13 @@ impl Discovery {
             .worker_threads(1)
             .enable_all()
             .build()?;
+        let avatars = crate::avatars::Avatars::new(runtime.handle().clone());
         Ok(Self {
             runtime,
             profile,
             slot: Default::default(),
             stopping: tokio::sync::watch::channel(false).0,
+            avatars,
         })
     }
 
@@ -176,6 +179,17 @@ impl Discovery {
         index: usize,
         password: Option<zeroize::Zeroizing<String>>,
     ) -> crate::session::Feed {
+        self.connect_to(index, password, None)
+    }
+
+    /// As `connect`, then join `channel` once connected, if still allowed:
+    /// for going back where the app closed (`NativeProfile::startup_target`).
+    pub fn connect_to(
+        &self,
+        index: usize,
+        password: Option<zeroize::Zeroizing<String>>,
+        channel: Option<String>,
+    ) -> crate::session::Feed {
         use crate::session::Error;
         let profile = self.profile.clone();
         crate::session::Feed::start(
@@ -183,6 +197,7 @@ impl Discovery {
             self.slot.clone(),
             Some(self.stopping.subscribe()),
             true,
+            channel,
             move || {
                 let (profile, password) = (profile.clone(), password.clone());
                 async move {
@@ -321,6 +336,11 @@ impl Discovery {
     pub fn inbox(&self) -> crate::inbox::Inbox {
         crate::inbox::Inbox::new(self.runtime.handle().clone(), self.profile.clone())
     }
+
+    /// The run's profile picture cache, shared by messages and voice members.
+    pub fn avatars(&self) -> crate::avatars::Avatars {
+        self.avatars.clone()
+    }
 }
 
 pub(crate) async fn exchange(
@@ -354,6 +374,67 @@ pub(crate) async fn http(
     data: Bytes,
     limit: usize,
 ) -> Result<(StatusCode, Bytes, [u8; 32], std::net::SocketAddr), Failure> {
+    http_body(host, port, pin, builder, Full::new(data), limit).await
+}
+
+/// A request body sent in pieces, saying after each how much has gone:
+/// `(sent, total)` bytes.
+pub(crate) struct Counted {
+    data: Bytes,
+    sent: usize,
+    progress: tokio::sync::watch::Sender<(u64, u64)>,
+}
+
+impl Counted {
+    const PIECE: usize = 16 * 1024;
+
+    pub(crate) fn new(data: Bytes, progress: tokio::sync::watch::Sender<(u64, u64)>) -> Self {
+        progress.send_replace((0, data.len() as u64));
+        Self {
+            data,
+            sent: 0,
+            progress,
+        }
+    }
+}
+
+impl hyper::body::Body for Counted {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+        let total = self.data.len();
+        // A piece is asked for once the one before it has been written.
+        self.progress.send_replace((self.sent as u64, total as u64));
+        if self.sent >= total {
+            return std::task::Poll::Ready(None);
+        }
+        let end = (self.sent + Self::PIECE).min(total);
+        let piece = self.data.slice(self.sent..end);
+        self.sent = end;
+        std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(piece))))
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        hyper::body::SizeHint::with_exact((self.data.len() - self.sent) as u64)
+    }
+}
+
+pub(crate) async fn http_body<B>(
+    host: &str,
+    port: u16,
+    pin: Option<[u8; 32]>,
+    builder: hyper::http::request::Builder,
+    body: B,
+    limit: usize,
+) -> Result<(StatusCode, Bytes, [u8; 32], std::net::SocketAddr), Failure>
+where
+    B: hyper::body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let target = Target::new(host, port, pin).map_err(|_| Failure::InvalidBookmark)?;
     let connected = target.connect().await;
     let seen = target
@@ -383,7 +464,7 @@ pub(crate) async fn http(
     let request = builder
         .header("Host", authority)
         .header("Connection", "close")
-        .body(Full::new(data))
+        .body(body)
         .map_err(|_| Failure::InvalidBookmark)?;
     let (mut send, connection) = http1::Builder::new()
         .max_headers(64)
@@ -448,5 +529,25 @@ impl Discovery {
             Ok(result)
         });
         async move { job.await.map_err(|_| Error::Cancelled)? }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_counted_body_sends_everything_and_says_how_much() {
+        let data = Bytes::from(vec![7u8; Counted::PIECE * 2 + 5]);
+        let (sender, mut seen) = tokio::sync::watch::channel((9, 9));
+        let body = Counted::new(data.clone(), sender);
+        assert_eq!(*seen.borrow_and_update(), (0, data.len() as u64));
+        assert_eq!(
+            hyper::body::Body::size_hint(&body).exact(),
+            Some(data.len() as u64)
+        );
+        let sent = body.collect().await.unwrap().to_bytes();
+        assert_eq!(sent, data);
+        assert_eq!(*seen.borrow(), (data.len() as u64, data.len() as u64));
     }
 }

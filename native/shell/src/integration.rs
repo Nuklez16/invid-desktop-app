@@ -117,10 +117,14 @@ pub fn open_on_launch<V: Render>(
     initially_muted: bool,
     open: impl FnOnce(&mut App) -> Task<gpui::Result<WindowHandle<V>>> + 'static,
     mut toggle_notifications: impl FnMut(Option<WindowHandle<V>>, &mut App) + 'static,
+    mut check_updates: Option<impl FnMut(WindowHandle<V>, &mut App) + 'static>,
 ) {
     let executor = cx.background_executor().clone();
     let installed = installed_root().is_some_and(|installed| installed == root);
-    let mut tray = Tray::start(cx, initially_muted, installed);
+    let mut tray = Tray::start(cx, initially_muted, installed, check_updates.is_some());
+    // Choices from the menu window (Windows) arrive here like tray actions.
+    let (chosen, menu_choices) = std::sync::mpsc::channel::<Action>();
+    let mut menu_window: Option<gpui::AnyWindowHandle> = None;
     let mut open = Some(open);
     let initial = (!hidden).then(|| open.take().unwrap()(cx));
     cx.spawn(async move |cx| {
@@ -134,6 +138,7 @@ pub fn open_on_launch<V: Render>(
                     Ok(handle) => {
                         let available = tray.availability();
                         let _ = cx.update(|app| {
+                            app.set_global(invid_shell::state::CloseToTray(available.clone()));
                             handle.update(app, |_, win, cx| {
                                 win.on_window_should_close(cx, move |win, _| {
                                     if available.get() {
@@ -185,10 +190,74 @@ pub fn open_on_launch<V: Render>(
                 }
             }
             for _ in 0..16 {
-                match tray.next_action() {
+                let action = menu_choices.try_recv().ok().or_else(|| tray.next_action());
+                match action {
                     Some(Action::Open) => requested = true,
                     Some(Action::ToggleNotifications) => {
                         cx.update(|app| toggle_notifications(window, app));
+                    }
+                    Some(Action::ToggleAutostart) => {
+                        if autostart_enabled()
+                            .and_then(|on| set_autostart(!on))
+                            .is_err()
+                        {
+                            eprintln!("Could not change the start-up setting.");
+                        }
+                    }
+                    Some(Action::CheckUpdates) => {
+                        // Shown in the window: open it first if it is closed.
+                        match (window, check_updates.as_mut()) {
+                            (Some(handle), Some(check)) => {
+                                requested = true;
+                                cx.update(|app| check(handle, app));
+                            }
+                            _ => requested = true,
+                        }
+                    }
+                    Some(Action::Menu(x, y)) => {
+                        if let Some(old) = menu_window.take() {
+                            let _ = cx.update(|app| old.update(app, |_, w, _| w.remove_window()));
+                        }
+                        let send = chosen.clone();
+                        let opening = cx.update(|app| {
+                            // The pointer comes in physical pixels; the main
+                            // window's scale is the closest known.
+                            let scale = window
+                                .and_then(|h| h.update(app, |_, w, _| w.scale_factor()).ok())
+                                .unwrap_or(1.);
+                            let at = gpui::point(
+                                gpui::px((x / f64::from(scale)) as f32),
+                                gpui::px((y / f64::from(scale)) as f32),
+                            );
+                            let items = invid_shell::screens::tray_menu::TrayItems {
+                                muted: crate::tray::notifications_muted(app),
+                                autostart: autostart_available()
+                                    .then(autostart_enabled)
+                                    .and_then(Result::ok),
+                                updates: check_updates.is_some(),
+                            };
+                            invid_shell::screens::tray_menu::open(
+                                at,
+                                items,
+                                move |choice, menu, _| {
+                                    use invid_shell::screens::tray_menu::TrayChoice;
+                                    let action = match choice {
+                                        TrayChoice::Open => Some(Action::Open),
+                                        TrayChoice::Mute => Some(Action::ToggleNotifications),
+                                        TrayChoice::Autostart => Some(Action::ToggleAutostart),
+                                        TrayChoice::Updates => Some(Action::CheckUpdates),
+                                        TrayChoice::Quit => Some(Action::Quit),
+                                        TrayChoice::Hide => None,
+                                    };
+                                    if let Some(action) = action {
+                                        let _ = send.send(action);
+                                    }
+                                    menu.remove_window();
+                                },
+                                app,
+                            )
+                        });
+                        menu_window = opening.await;
                     }
                     Some(Action::Quit) => {
                         drop(tray);
@@ -244,5 +313,29 @@ mod tests {
         assert!(activate_running(dir.path()).is_err());
         assert!(!take_activation(dir.path()));
         assert_eq!(fs::read(path).unwrap(), b"keep");
+    }
+
+    /// Run by scripts/test-native-profile.sh in a private home: this changes
+    /// the desktop's real autostart entry.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs a private XDG_CONFIG_HOME"]
+    fn autostart_entry_is_written_and_removed() {
+        let config = dirs::config_dir().unwrap();
+        assert!(
+            config.starts_with(std::env::temp_dir()),
+            "not a private home"
+        );
+        let entry = config.join("autostart/Invid Desktop.desktop");
+        assert!(!entry.exists() && !autostart_enabled().unwrap());
+        set_autostart(true).unwrap();
+        assert!(autostart_enabled().unwrap());
+        let text = fs::read_to_string(&entry).unwrap();
+        assert!(
+            text.lines()
+                .any(|l| l.starts_with("Exec=") && l.ends_with(" --hidden"))
+        );
+        set_autostart(false).unwrap();
+        assert!(!entry.exists() && !autostart_enabled().unwrap());
     }
 }

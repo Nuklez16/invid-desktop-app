@@ -1,4 +1,9 @@
-"""Isolated HTTPS origin for the installed bridge and its signed GPUI successor."""
+"""Isolated HTTPS origin for installed releases and their signed successor.
+
+Normally 1.0.0 is offered the candidate. With a directory holding the published
+1.1.0 package, 1.0.0 is offered that first, and the candidate once the
+"advance" marker exists: the path of everyone who already runs 1.1.0.
+"""
 import hashlib
 import json
 import ssl
@@ -6,7 +11,8 @@ import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
+PREVIOUS = "1.1.0"
 ORIGIN = "https://updates.invid.au"
 # File name, feed platform, public object suffix, published 1.0.0 digest.
 PACKAGES = {
@@ -20,6 +26,14 @@ PACKAGES = {
             "96ba9acbc2556b3db27495428561d235189e4b876fc6033c586dee88a3436003"),
 }
 
+# The packages the stable feeds offered as 1.1.0.
+PREVIOUS_DIGESTS = {
+    "windows": "98c0a9d5d114714e70f00cc68ad92d383a560f9c7ba45bcd6039b65abf495d6a",
+    "appimage": "b635f065037cd4cc6cbe2b70a9eec260e67493a3b604e7566d3d3035c7c8cef7",
+    "deb": "3c19c76878e8b032e4c3fe704fae16f6edd0c3aac8f8537b9c4edcb64caebe8a",
+    "rpm": "bfda492e8df3ff2e64476493ac95fe46217e4fe0eb5886c3fd3817e68cc84d8b",
+}
+
 
 def digest(path):
     with path.open("rb") as stream:
@@ -29,9 +43,9 @@ def digest(path):
         return h.hexdigest()
 
 
-def candidate(directory, kind):
+def candidate(directory, kind, version=VERSION):
     name, platform, suffix, _ = PACKAGES[kind]
-    package = directory / name.format(VERSION)
+    package = directory / name.format(version)
     sha = digest(package)
     if Path(str(package) + ".sha256").read_text().split()[0] != sha:
         raise ValueError("Package checksum mismatch")
@@ -39,35 +53,56 @@ def candidate(directory, kind):
     if not signature:
         raise ValueError("Missing signature")
     prefix = "windows-x64" if kind == "windows" else "linux-x64"
-    path = f"/{prefix}/{VERSION}/InvidDesktop-{sha}-{suffix}"
+    path = f"/{prefix}/{version}/InvidDesktop-{sha}-{suffix}"
     return package, platform, {"url": ORIGIN + path, "signature": signature}
 
 
-def serve(directory, kind):
-    package, platform, entry = candidate(directory, kind)
-    path = entry["url"][len(ORIGIN):]
-    feed = "/" + path.split("/")[1] + "/stable-v1.json"
-    manifest = json.dumps({"version": VERSION, "platforms": {platform: entry}}).encode()
+class Stage:
+    """One offered release. Its markers record what the client fetched; the
+    first download is corrupt unless the "retry" marker exists."""
+
+    def __init__(self, directory, kind, version, mark):
+        self.package, platform, entry = candidate(directory, kind, version)
+        self.path = entry["url"][len(ORIGIN):]
+        self.feed = "/" + self.path.split("/")[1] + "/stable-v1.json"
+        self.manifest = json.dumps({"version": version, "platforms": {platform: entry}}).encode()
+        self.mark = mark
+
+    def answer(self, resource):
+        if resource == self.feed:
+            marker = "restarted" if Path(self.mark + "valid").exists() else "checking"
+            return self.manifest, self.mark + marker
+        if resource == self.path:
+            body = bytearray(self.package.read_bytes())
+            marker = "valid" if Path(self.mark + "retry").exists() else "corrupt"
+            if marker == "corrupt":
+                body[-1] ^= 1
+            return body, self.mark + marker
+        return None
+
+
+def serve(directory, kind, previous=None):
+    stages = [Stage(directory, kind, VERSION, "")]
+    if previous:
+        first = Stage(previous, kind, PREVIOUS, "first-")
+        if digest(first.package) != PREVIOUS_DIGESTS[kind]:
+            raise ValueError("Unexpected published package")
+        stages.insert(0, first)
     identity = Path(PACKAGES[kind][0].format("1.0.0"))
     if digest(identity) != PACKAGES[kind][3]:
         raise ValueError("Unexpected bridge installer")
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            resource = self.path.split("?")[0]
-            if resource == feed:
-                marker = "restarted" if Path("valid").exists() else "checking"
-                body = manifest
-            elif resource == path:
-                body = bytearray(package.read_bytes())
-                marker = "valid" if Path("retry").exists() else "corrupt"
-                if marker == "corrupt":
-                    body[-1] ^= 1
-            else:
+            stage = stages[-1] if Path("advance").exists() else stages[0]
+            answer = stage.answer(self.path.split("?")[0])
+            if not answer:
                 self.send_error(404)
                 return
+            body, marker = answer
             self.send_response(200)
-            self.send_header("Content-Type", "application/json" if resource == feed else "application/octet-stream")
+            self.send_header("Content-Type", "application/json" if marker.endswith(("checking", "restarted"))
+                             else "application/octet-stream")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -82,4 +117,4 @@ def serve(directory, kind):
 
 
 if __name__ == "__main__":
-    serve(Path(sys.argv[1]), sys.argv[2])
+    serve(Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3]) if len(sys.argv) > 3 else None)

@@ -109,11 +109,66 @@ fn prepare(path: PathBuf) -> Result<(File, Vec<u8>)> {
     ))
 }
 
-fn save(file: File, bytes: Bytes, path: PathBuf) -> Result<()> {
+/// Whether decrypted bytes are what their claimed type says, by signature,
+/// for the types the original client sent.
+fn matches(mime: &str, data: &[u8]) -> bool {
+    let at = |n: usize, tag: &[u8]| data.get(n..).is_some_and(|b| b.starts_with(tag));
+    match mime {
+        "image/png" => at(0, b"\x89PNG\r\n\x1a\n"),
+        "image/jpeg" => at(0, b"\xff\xd8\xff"),
+        "image/gif" => at(0, b"GIF87a") || at(0, b"GIF89a"),
+        "image/webp" => at(0, b"RIFF") && at(8, b"WEBP"),
+        "video/mp4" | "audio/mp4" | "audio/x-m4a" => at(4, b"ftyp"),
+        "video/webm" => at(0, b"\x1a\x45\xdf\xa3"),
+        "audio/mpeg" | "audio/mp3" => {
+            at(0, b"ID3") || matches!(data, [255, n, ..] if n & 0xe0 == 0xe0)
+        }
+        "audio/ogg" => at(0, b"OggS"),
+        "audio/wav" | "audio/x-wav" | "audio/wave" => at(0, b"RIFF") && at(8, b"WAVE"),
+        _ => false,
+    }
+}
+
+impl File {
+    /// `image`, `audio` or `video`, as checked by `verified`.
+    pub(super) fn kind(&self) -> &str {
+        &self.kind
+    }
+    pub(super) fn mime(&self) -> &str {
+        &self.mime
+    }
+    pub(super) fn size(&self) -> usize {
+        self.size
+    }
+    /// The sender's file name, cleaned for display only (never a path).
+    pub(super) fn display_name(&self) -> String {
+        let name = crate::community::display(&Value::String(self.name.clone()), 120);
+        if name.trim().is_empty() {
+            suggestion(self)
+        } else {
+            name
+        }
+    }
+}
+
+/// Decrypt an attachment's bytes and check them against its signed
+/// description: size, and a signature matching its type and kind.
+fn open(file: &File, bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     let key = Zeroizing::new(e2ee::unb64(&file.key, Some(32))?);
     let iv = e2ee::unb64(&file.iv, Some(12))?;
-    let plain = e2ee::decrypt(key.as_slice().try_into().unwrap(), &iv, &bytes, b"")?;
-    if plain.len() != file.size || !media(&path, &plain)?.starts_with(&format!("{}/", file.kind)) {
+    let plain = e2ee::decrypt(key.as_slice().try_into().unwrap(), &iv, bytes, b"")?;
+    if plain.len() != file.size
+        || !file.mime.starts_with(&format!("{}/", file.kind))
+        || !matches(&file.mime, &plain)
+    {
+        return fail("The attachment does not match its description.");
+    }
+    Ok(plain)
+}
+
+fn save(file: File, bytes: Bytes, path: PathBuf) -> Result<()> {
+    let plain = open(&file, &bytes)?;
+    if !media(&path, &plain)?.starts_with(&format!("{}/", file.kind)) {
         return fail("The attachment does not match its description.");
     }
     save_new(&plain, path)
@@ -145,9 +200,41 @@ impl Endpoint {
         data: Bytes,
         limit: usize,
     ) -> Result<Bytes> {
+        self.send(builder, http_body_util::Full::new(data), limit)
+            .await
+    }
+
+    /// An upload whose body says how much of it has gone.
+    pub(super) async fn request_counted(
+        &self,
+        builder: hyper::http::request::Builder,
+        data: Bytes,
+        limit: usize,
+        progress: tokio::sync::watch::Sender<(u64, u64)>,
+    ) -> Result<Bytes> {
+        let body = crate::discovery::Counted::new(data, progress);
+        self.send(builder, body, limit).await
+    }
+
+    async fn send<B>(
+        &self,
+        builder: hyper::http::request::Builder,
+        body: B,
+        limit: usize,
+    ) -> Result<Bytes>
+    where
+        B: hyper::body::Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         let builder = builder.header("Authorization", format!("Bearer {}", self.token.as_str()));
-        let job =
-            crate::discovery::http(&self.host, self.port, Some(self.pin), builder, data, limit);
+        let job = crate::discovery::http_body(
+            &self.host,
+            self.port,
+            Some(self.pin),
+            builder,
+            body,
+            limit,
+        );
         match tokio::time::timeout(Duration::from_secs(120), job).await {
             Ok(Ok((status, bytes, ..))) if status.is_success() => Ok(bytes),
             _ => fail("The file transfer failed."),
@@ -183,7 +270,7 @@ impl Endpoint {
         }
         Ok(files)
     }
-    pub(super) async fn download(&self, file: File, path: PathBuf) -> Result<()> {
+    async fn fetch(&self, file: &File) -> Result<Bytes> {
         if !valid_id(&file.id) || file.size > LIMIT {
             return fail("Invalid attachment or larger than 64 MiB.");
         }
@@ -192,7 +279,16 @@ impl Endpoint {
         if data.len() != file.size + 16 {
             return fail("Incomplete attachment.");
         }
+        Ok(data)
+    }
+    pub(super) async fn download(&self, file: File, path: PathBuf) -> Result<()> {
+        let data = self.fetch(&file).await?;
         blocking(move || save(file, data, path)).await?
+    }
+    /// An attachment's checked plain bytes, in memory only.
+    pub(super) async fn plain(&self, file: File) -> Result<Zeroizing<Vec<u8>>> {
+        let data = self.fetch(&file).await?;
+        blocking(move || open(&file, &data)).await?
     }
 }
 
@@ -240,6 +336,12 @@ pub(super) fn suggestion(file: &File) -> String {
 mod tests {
     use super::*;
 
+    fn input_gif(dir: &tempfile::TempDir) -> PathBuf {
+        let path = dir.path().join("memory.gif");
+        std::fs::write(&path, b"GIF89a fixture").unwrap();
+        path
+    }
+
     #[test]
     fn attachments_authenticate_before_writing_and_never_replace() {
         let dir = tempfile::tempdir().unwrap();
@@ -258,6 +360,24 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
         std::fs::write(&input, b"not a GIF").unwrap();
         assert!(prepare(input).is_err());
+        // In memory: the same checks, and a type that disagrees is refused.
+        let (file, bytes) = prepare(input_gif(&dir)).unwrap();
+        assert_eq!(&open(&file, &bytes).unwrap()[..], b"GIF89a fixture");
+        let (mut file, bytes) = prepare(input_gif(&dir)).unwrap();
+        file.mime = "image/png".into();
+        assert!(open(&file, &bytes).is_err());
+        let (mut file, bytes) = prepare(input_gif(&dir)).unwrap();
+        file.kind = "video".into();
+        assert!(open(&file, &bytes).is_err());
+        let (mut file, bytes) = prepare(input_gif(&dir)).unwrap();
+        file.size += 1;
+        assert!(open(&file, &bytes).is_err());
+        let (mut file, bytes) = prepare(input_gif(&dir)).unwrap();
+        file.name = "\u{202e}evil\nname.gif".into();
+        assert_eq!(file.display_name(), "evil name.gif");
+        file.name = "\u{200f}".into();
+        assert_eq!(file.display_name(), "attachment.gif");
+        drop(bytes);
         for id in ["", "../secret", "a?query", "a/b", "a%2Fb", "a#b"] {
             assert!(!valid_id(id));
         }

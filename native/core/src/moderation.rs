@@ -3,7 +3,7 @@
 //! client reads them), the requests that do it, and their answers in words.
 //! The server decides; this only hides what it would refuse.
 mod log;
-pub use log::{LogEntry, LogKind, LogPreferences, ServerLog};
+pub use log::{LogEntry, LogKind, LogPreferences, LogWho, ServerLog};
 
 use crate::{
     e2ee::{POKE_TEXT_MAX, SealedPoke},
@@ -509,6 +509,7 @@ mod tests {
                 standing,
                 ..Default::default()
             }),
+            community: Default::default(),
         }
     }
 

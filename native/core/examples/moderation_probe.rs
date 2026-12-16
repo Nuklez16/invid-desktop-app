@@ -284,6 +284,7 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     let initial = a.view.channels.clone();
     let create_group = Change::CreateCategory {
         name: "Fixture category".into(),
+        icon: None,
     };
     assert_eq!(
         b.change(b.view.channels.clone(), 1, create_group.clone())
@@ -320,6 +321,7 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
                 name: "Fixture channel".into(),
                 category: Some(group_id.clone()),
                 kind: Kind::Text,
+                setup: Default::default(),
             }
         )
         .await?,
@@ -593,6 +595,7 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
         channel: fixture.file_channel.clone(),
         path: source,
         max_bytes: 1_000_000,
+        progress: None,
     })
     .await?;
     assert_eq!(
@@ -696,7 +699,7 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
             .log
             .entries
             .iter()
-            .any(|entry| entry.kind == LogKind::People && entry.text == "probe12 connected")
+            .any(|entry| entry.kind == LogKind::People && entry.line(0) == "probe12 connected")
     );
     println!("Allowed");
 
@@ -768,13 +771,13 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     println!("Kicked");
     a.until("presence and server log entries", 20, |view| {
         view.board.log.entries.iter().any(|entry| {
-            entry.kind == LogKind::Status && entry.text == "probe13 was muted by an admin"
+            entry.kind == LogKind::Status && entry.line(0) == "probe13 was muted by an admin"
         }) && view
             .board
             .log
             .entries
             .iter()
-            .any(|entry| entry.kind == LogKind::People && entry.text == "probe12 disconnected")
+            .any(|entry| entry.kind == LogKind::People && entry.line(0) == "probe12 disconnected")
     })
     .await?;
     println!("Logged");

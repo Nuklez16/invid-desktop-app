@@ -501,3 +501,397 @@ impl Encoder {
         let _ = self.0.try_send((frame, time));
     }
 }
+
+/// What a [`FileDecoder`] holds a stream to: the player's size limits,
+/// which an in-band size change must also respect.
+#[derive(Clone, Copy, Debug)]
+pub struct FileLimits {
+    pub max_width: u32,
+    pub max_height: u32,
+    pub max_pixels: u64,
+}
+
+/// One decoded picture from a [`FileDecoder`]: I420 planes in `bytes`, each
+/// starting at the shown picture's top-left corner (the decoder's display
+/// aperture is already applied), with their own strides.
+pub struct Picture {
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub y: usize,
+    pub u: usize,
+    pub v: usize,
+    pub y_stride: usize,
+    pub uv_stride: usize,
+}
+
+/// Where the shown picture sits in the decoder's output buffers.
+#[derive(Clone, Copy, Debug)]
+struct Layout {
+    /// Coded rows (1080p is coded as 1088).
+    rows: usize,
+    stride: usize,
+    left: usize,
+    top: usize,
+    width: u32,
+    height: u32,
+    /// Bytes one output picture needs: three planes of `rows`.
+    needed: usize,
+}
+
+/// The smallest picture Media Foundation's H.264 decoder takes.
+pub const FILE_MIN_SIDE: u32 = 48;
+/// The most outputs taken after one input, or while draining (more than
+/// any H.264 stream holds for reordering).
+const FILE_OUTPUTS: usize = 34;
+/// The largest output buffer accepted from the decoder.
+const FILE_BUFFER: u32 = 64 * 1024 * 1024;
+/// The largest input sample (the player allows 4 MiB plus parameter sets).
+const FILE_INPUT: usize = 8 * 1024 * 1024;
+
+/// Media Foundation's H.264 decoder for recorded files (video attachments),
+/// beside screen share's [`Codec`], which it leaves as it is. Unlike share
+/// it keeps B-frames in display order (no low-latency mode), takes every
+/// picture an input releases, drains the held pictures at the end, flushes
+/// on seek, and follows the decoder's own output type: coded size, stride
+/// and display aperture, rather than forcing width × height.
+pub struct FileDecoder {
+    transform: IMFTransform,
+    limits: FileLimits,
+    layout: Layout,
+    time: i64,
+    duration: i64,
+    _foundation: Foundation,
+}
+
+impl FileDecoder {
+    /// A decoder for a stream showing `width` × `height` at about `fps`.
+    /// Refuses sizes below the decoder's minimum or beyond `limits`.
+    pub fn new(width: u32, height: u32, fps: u32, limits: FileLimits) -> Result<Self> {
+        if width < FILE_MIN_SIDE
+            || height < FILE_MIN_SIDE
+            || width > limits.max_width
+            || height > limits.max_height
+            || u64::from(width) * u64::from(height) > limits.max_pixels
+            || limits.max_width > 8192
+            || limits.max_height > 8192
+        {
+            return Err("unsupported video size".into());
+        }
+        let fps = fps.clamp(1, 120);
+        let foundation = Foundation::new()?;
+        unsafe {
+            let transform: IMFTransform =
+                CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)?;
+            // MF_LOW_LATENCY stays off: it lets the decoder release pictures
+            // before reordering, and files have B-frames.
+            let coded = |n: u32| n.div_ceil(16) * 16;
+            let h264 = format(&MFVideoFormat_H264, coded(width), coded(height), fps)?;
+            transform.SetInputType(0, &h264, 0)?;
+            let mut this = Self {
+                transform,
+                limits,
+                layout: Layout {
+                    rows: 0,
+                    stride: 0,
+                    left: 0,
+                    top: 0,
+                    width: 0,
+                    height: 0,
+                    needed: 0,
+                },
+                time: 0,
+                duration: 10_000_000 / i64::from(fps),
+                _foundation: foundation,
+            };
+            this.choose_output()?;
+            this.transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+            this.transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            Ok(this)
+        }
+    }
+
+    /// Decodes one access unit (Annex B) and returns every picture it
+    /// releases, in display order.
+    pub fn push(&mut self, unit: &[u8]) -> Result<Vec<Picture>> {
+        if unit.is_empty() || unit.len() > FILE_INPUT {
+            return Err("invalid video sample".into());
+        }
+        let mut out = Vec::new();
+        unsafe {
+            let input = sample(unit.len().try_into()?, Some(unit))?;
+            input.SetSampleTime(self.time)?;
+            input.SetSampleDuration(self.duration)?;
+            self.time = self.time.saturating_add(self.duration);
+            match self.transform.ProcessInput(0, &input, 0) {
+                Err(e) if e.code() == MF_E_NOTACCEPTING => {
+                    // Pictures are waiting: take them, then the input.
+                    self.outputs(&mut out)?;
+                    self.transform.ProcessInput(0, &input, 0)?;
+                }
+                other => other?,
+            }
+        }
+        self.outputs(&mut out)?;
+        Ok(out)
+    }
+
+    /// The end of the stream: returns the pictures the decoder still holds.
+    /// Call [`flush`](Self::flush) before decoding again.
+    pub fn drain(&mut self) -> Result<Vec<Picture>> {
+        unsafe {
+            self.transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
+            self.transform
+                .ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
+        }
+        let mut out = Vec::new();
+        self.outputs(&mut out)?;
+        Ok(out)
+    }
+
+    /// Discards everything held (for a seek or a replay) and starts a new
+    /// stream; the next input must be a keyframe with its parameter sets.
+    pub fn flush(&mut self) -> Result<()> {
+        unsafe {
+            self.transform
+                .ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)?;
+            self.transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+        }
+        self.time = 0;
+        Ok(())
+    }
+
+    /// Takes the decoder's I420 output type (its own, with its coded size
+    /// and stride) and works out where the shown picture is.
+    fn choose_output(&mut self) -> Result<()> {
+        unsafe {
+            let mut chosen = None;
+            for index in 0..64 {
+                let media = match self.transform.GetOutputAvailableType(0, index) {
+                    Ok(media) => media,
+                    Err(e) if e.code() == MF_E_NO_MORE_TYPES => break,
+                    Err(e) => return Err(e.into()),
+                };
+                let subtype = media.GetGUID(&MF_MT_SUBTYPE)?;
+                if subtype == MFVideoFormat_I420 || subtype == MFVideoFormat_IYUV {
+                    chosen = Some(media);
+                    break;
+                }
+            }
+            let media = chosen.ok_or("no I420 output")?;
+            self.transform.SetOutputType(0, &media, 0)?;
+            let current = self.transform.GetOutputCurrentType(0)?;
+            self.layout = self.layout_of(&current)?;
+        }
+        Ok(())
+    }
+
+    fn layout_of(&self, media: &IMFMediaType) -> Result<Layout> {
+        let size = unsafe { media.GetUINT64(&MF_MT_FRAME_SIZE)? };
+        let (coded_w, coded_h) = ((size >> 32) as u32, size as u32);
+        // Coded sizes are whole macroblocks at most 15 past the shown size.
+        if coded_w == 0
+            || coded_h == 0
+            || coded_w % 2 != 0
+            || coded_h % 2 != 0
+            || coded_w > self.limits.max_width + 16
+            || coded_h > self.limits.max_height + 16
+        {
+            return Err("unsupported video size".into());
+        }
+        let stride = match unsafe { media.GetUINT32(&MF_MT_DEFAULT_STRIDE) } {
+            // A negative stride (bottom-up) reads as a huge u32: refused.
+            Ok(stride) => stride,
+            Err(_) => coded_w,
+        };
+        if stride < coded_w || stride % 2 != 0 || stride > coded_w * 2 + 256 {
+            return Err("unsupported video stride".into());
+        }
+        let (mut left, mut top, mut width, mut height) = (0, 0, coded_w, coded_h);
+        if let Some((x, y, w, h)) = aperture(media, coded_w, coded_h) {
+            (left, top, width, height) = (x, y, w, h);
+        }
+        // Chroma starts on even pixels; a crop at an odd one moves by one.
+        left &= !1;
+        top &= !1;
+        if width > self.limits.max_width
+            || height > self.limits.max_height
+            || u64::from(width) * u64::from(height) > self.limits.max_pixels
+        {
+            return Err("video too large".into());
+        }
+        let (stride, rows) = (stride as usize, coded_h as usize);
+        let needed = stride
+            .checked_mul(rows)
+            .and_then(|luma| luma.checked_add(luma / 2))
+            .ok_or("video too large")?;
+        Ok(Layout {
+            rows,
+            stride,
+            left: left as usize,
+            top: top as usize,
+            width,
+            height,
+            needed,
+        })
+    }
+
+    /// Takes output until the decoder needs more input.
+    fn outputs(&mut self, out: &mut Vec<Picture>) -> Result<()> {
+        let mut changes = 0;
+        let mut taken = 0;
+        loop {
+            match self.output()? {
+                Output::Picture(picture) => {
+                    taken += 1;
+                    if taken > FILE_OUTPUTS {
+                        return Err("too many video outputs".into());
+                    }
+                    out.push(picture);
+                }
+                Output::Changed => {
+                    changes += 1;
+                    if changes > 3 {
+                        return Err("repeated video format changes".into());
+                    }
+                    self.choose_output()?;
+                }
+                Output::NeedInput => return Ok(()),
+            }
+        }
+    }
+
+    fn output(&mut self) -> Result<Output> {
+        let layout = self.layout;
+        unsafe {
+            let info = self.transform.GetOutputStreamInfo(0)?;
+            if info.cbSize > FILE_BUFFER {
+                return Err("oversize video buffer".into());
+            }
+            let supplied = info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
+            let size = info.cbSize.max(u32::try_from(layout.needed)?);
+            if size > FILE_BUFFER {
+                return Err("oversize video buffer".into());
+            }
+            let mut buffer = MFT_OUTPUT_DATA_BUFFER {
+                pSample: ManuallyDrop::new(if supplied {
+                    None
+                } else {
+                    Some(sample(size, None)?)
+                }),
+                ..Default::default()
+            };
+            let mut status = 0;
+            let result =
+                self.transform
+                    .ProcessOutput(0, std::slice::from_mut(&mut buffer), &mut status);
+            // Release both COM references on all return paths.
+            let output = ManuallyDrop::take(&mut buffer.pSample);
+            ManuallyDrop::drop(&mut buffer.pEvents);
+            match result {
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                    return Ok(Output::NeedInput);
+                }
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => return Ok(Output::Changed),
+                other => other?,
+            }
+            let output = output.ok_or("missing video sample")?;
+            let contiguous = output.ConvertToContiguousBuffer()?;
+            let length = contiguous.GetCurrentLength()? as usize;
+            if length < layout.needed {
+                return Err("short video output".into());
+            }
+            let mut ptr = std::ptr::null_mut();
+            let mut max = 0u32;
+            contiguous.Lock(&mut ptr, Some(&raw mut max), None)?;
+            if ptr.is_null() || (max as usize) < layout.needed {
+                let _ = contiguous.Unlock();
+                return Err("short video output".into());
+            }
+            // SAFETY: the buffer is locked and holds at least `needed`
+            // bytes, checked against both its current and its maximum
+            // length; only those bytes are read.
+            let bytes = std::slice::from_raw_parts(ptr, layout.needed).to_vec();
+            contiguous.Unlock()?;
+            Ok(Output::Picture(picture(bytes, &layout)?))
+        }
+    }
+}
+
+enum Output {
+    Picture(Picture),
+    Changed,
+    NeedInput,
+}
+
+/// The planes of one I420 output, from the shown corner, checked to lie
+/// inside `bytes`.
+fn picture(bytes: Vec<u8>, layout: &Layout) -> Result<Picture> {
+    let (stride, rows) = (layout.stride, layout.rows);
+    let uv_stride = stride / 2;
+    let u_plane = stride * rows;
+    let v_plane = u_plane + uv_stride * (rows / 2);
+    let (w, h) = (layout.width as usize, layout.height as usize);
+    let y = layout.top * stride + layout.left;
+    let chroma = (layout.top / 2) * uv_stride + layout.left / 2;
+    let (u, v) = (u_plane + chroma, v_plane + chroma);
+    // The last byte each plane's shown part reads.
+    let fits = |start: usize, stride: usize, w: usize, h: usize, end: usize| {
+        h.checked_sub(1)
+            .and_then(|r| r.checked_mul(stride))
+            .and_then(|o| o.checked_add(start))
+            .and_then(|o| o.checked_add(w))
+            .is_some_and(|last| w <= stride && last <= end)
+    };
+    if w == 0
+        || h == 0
+        || !fits(y, stride, w, h, u_plane)
+        || !fits(u, uv_stride, w.div_ceil(2), h.div_ceil(2), v_plane)
+        || !fits(v, uv_stride, w.div_ceil(2), h.div_ceil(2), bytes.len())
+    {
+        return Err("video aperture outside its buffer".into());
+    }
+    Ok(Picture {
+        bytes,
+        width: layout.width,
+        height: layout.height,
+        y,
+        u,
+        v,
+        y_stride: stride,
+        uv_stride,
+    })
+}
+
+/// The decoder's display aperture (left, top, width, height) when it gives
+/// one that lies inside the coded picture. MFVideoArea: two MFOffsets
+/// (u16 fraction, i16 value) then a SIZE (two i32).
+fn aperture(media: &IMFMediaType, coded_w: u32, coded_h: u32) -> Option<(u32, u32, u32, u32)> {
+    for key in [&MF_MT_MINIMUM_DISPLAY_APERTURE, &MF_MT_GEOMETRIC_APERTURE] {
+        let mut blob = [0u8; 16];
+        let mut size = 0u32;
+        if unsafe { media.GetBlob(key, &mut blob, Some(&raw mut size)) }.is_err() || size != 16 {
+            continue;
+        }
+        let x = i16::from_le_bytes([blob[2], blob[3]]);
+        let y = i16::from_le_bytes([blob[6], blob[7]]);
+        let w = i32::from_le_bytes([blob[8], blob[9], blob[10], blob[11]]);
+        let h = i32::from_le_bytes([blob[12], blob[13], blob[14], blob[15]]);
+        let (Ok(x), Ok(y), Ok(w), Ok(h)) = (
+            u32::try_from(x),
+            u32::try_from(y),
+            u32::try_from(w),
+            u32::try_from(h),
+        ) else {
+            continue;
+        };
+        if w > 0 && h > 0 && x + w <= coded_w && y + h <= coded_h {
+            return Some((x, y, w, h));
+        }
+    }
+    None
+}

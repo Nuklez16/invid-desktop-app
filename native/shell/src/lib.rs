@@ -1,12 +1,23 @@
-//! CPU compatibility path for the GPUI video surface experiment.
+//! The desktop app's interface: theme, bundled assets, components, the
+//! window frame and the screens, shared by the app and the `preview` example.
 #![forbid(unsafe_code)]
+pub mod assets;
+pub mod diagnostics;
+pub mod prompt;
+pub mod root;
+pub mod screens;
+pub mod state;
+pub mod theme;
+pub mod titlebar;
+pub mod ui;
 pub mod window_state;
 
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use std::sync::Arc;
 
-/// Accept a tightly packed BGRA frame. GPUI's atlas uses BGRA bytes.
+/// A video frame for the GPUI surface: accepts a tightly packed BGRA frame.
+/// GPUI's atlas uses BGRA bytes.
 /// Transfer buffer ownership instead of cloning the frame into the UI.
 pub fn video_frame(width: u32, height: u32, bytes: Vec<u8>) -> Option<Arc<RenderImage>> {
     if width == 0

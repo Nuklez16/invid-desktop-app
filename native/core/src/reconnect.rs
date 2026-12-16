@@ -10,6 +10,17 @@ enum Phase {
     Running { attempt: Attempt, counted: bool },
 }
 
+/// How long attempt `number` waits before dialling: 2, 5 and 10 seconds,
+/// then 30 (and always 30 while offline).
+pub fn wait(number: u8, offline: bool) -> Duration {
+    Duration::from_secs(match (offline, number) {
+        (false, 1) => 2,
+        (false, 2) => 5,
+        (false, 3) => 10,
+        _ => 30,
+    })
+}
+
 /// A retry cycle after a retryable transport failure. Dropping it cancels the cycle.
 pub struct Retries {
     phase: Phase,
@@ -28,13 +39,7 @@ impl Retries {
         value
     }
     fn wait(&mut self, now: Instant) {
-        let seconds = match (self.offline, self.number) {
-            (false, 1) => 2,
-            (false, 2) => 5,
-            (false, 3) => 10,
-            _ => 30,
-        };
-        self.phase = Phase::Waiting(now + Duration::from_secs(seconds));
+        self.phase = Phase::Waiting(now + wait(self.number, self.offline));
     }
     pub fn deadline(&self) -> Option<Instant> {
         match self.phase {

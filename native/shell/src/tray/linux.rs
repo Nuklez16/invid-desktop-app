@@ -1,4 +1,6 @@
-use super::{Action, MUTE, OPEN, QUIT, TITLE, icon_pixels, unread_description};
+use super::{
+    AUTOSTART, Action, BRAND, MUTE, OPEN, QUIT, TITLE, UPDATES, icon_pixels, unread_description,
+};
 use gpui::BackgroundExecutor;
 use ksni::{
     Icon, ToolTip, TrayMethods,
@@ -15,6 +17,7 @@ struct StatusItem {
     online: Arc<AtomicBool>,
     muted: Arc<AtomicBool>,
     unread: Arc<AtomicU64>,
+    updates: bool,
 }
 
 impl ksni::Tray for StatusItem {
@@ -61,20 +64,53 @@ impl ksni::Tray for StatusItem {
             }
             .into()
         };
-        vec![
-            command(OPEN, Action::Open),
+        let check = |label: &str, checked: bool, icon: &str, action| {
             CheckmarkItem {
-                label: MUTE.into(),
-                checked: self.muted.load(Ordering::Relaxed),
-                activate: Box::new(|item: &mut Self| {
-                    let _ = item.actions.try_send(Action::ToggleNotifications);
+                label: label.into(),
+                checked,
+                icon_name: icon.into(),
+                activate: Box::new(move |item: &mut Self| {
+                    let _ = item.actions.try_send(action);
                 }),
+                ..Default::default()
+            }
+            .into()
+        };
+        let muted = self.muted.load(Ordering::Relaxed);
+        let mut menu = vec![
+            StandardItem {
+                label: BRAND.into(),
+                icon_name: crate::integration::APP_ID.into(),
+                enabled: false,
                 ..Default::default()
             }
             .into(),
             MenuItem::Separator,
-            command(QUIT, Action::Quit),
-        ]
+            command(OPEN, Action::Open),
+            MenuItem::Separator,
+            check(
+                MUTE,
+                muted,
+                if muted {
+                    "notifications-disabled"
+                } else {
+                    "notifications"
+                },
+                Action::ToggleNotifications,
+            ),
+        ];
+        // Read each time the menu opens, as 1.0.0's menu did.
+        if crate::integration::autostart_available()
+            && let Ok(on) = crate::integration::autostart_enabled()
+        {
+            menu.push(check(AUTOSTART, on, "system-run", Action::ToggleAutostart));
+        }
+        if self.updates {
+            menu.push(command(UPDATES, Action::CheckUpdates));
+        }
+        menu.push(MenuItem::Separator);
+        menu.push(command(QUIT, Action::Quit));
+        menu
     }
 
     fn watcher_online(&self) {
@@ -100,6 +136,7 @@ impl Tray {
         online: Arc<AtomicBool>,
         muted: Arc<AtomicBool>,
         unread: Arc<AtomicU64>,
+        updates: bool,
     ) -> Option<Self> {
         let (sender, actions) = sync_channel(16);
         let displayed_muted = muted.load(Ordering::Relaxed);
@@ -109,6 +146,7 @@ impl Tray {
             online: online.clone(),
             muted,
             unread,
+            updates,
         };
         // The session watcher can appear after the app's sign-in entry runs.
         // ksni reports watcher loss and reappearance to the item.

@@ -25,17 +25,24 @@ cleanup() {
 trap cleanup EXIT
 mkdir -m 700 "$root/home" "$root/run"
 unset WAYLAND_DISPLAY GNOME_KEYRING_CONTROL
+# The private home must not hide the toolchain.
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 export HOME="$root/home" XDG_RUNTIME_DIR="$root/run" XDG_DATA_HOME="$root/home/data"
 export XDG_CONFIG_HOME="$root/home/config" XDG_CACHE_HOME="$root/home/cache"
 export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json
 xvfb-run -a dbus-run-session -- bash -eu -o pipefail <<'TEST'
 head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --unlock --components=secrets >/dev/null
 profile="$HOME/profile"
-app=${INVID_TEST_SHELL:-target/debug/invid-shell}
+app=${INVID_TEST_SHELL:-${CARGO_TARGET_DIR:-target}/debug/invid-shell}
 mkdir -m 700 "$HOME/empty"
 if timeout 10 "$app" "$HOME/empty" 2>"$HOME/missing"; then exit 1; fi
 grep -q 'Cannot open the protected profile' "$HOME/missing"
-target/debug/examples/seed_profile "$profile"
+"${CARGO_TARGET_DIR:-target}/debug/examples/seed_profile" "$profile"
+# Start with the computer writes and removes the desktop's own entry. Settings
+# offers it once signed in, so its code runs here in the private home.
+if [[ -z ${INVID_TEST_SHELL:-} ]]; then
+  cargo test --locked -q -p invid-shell --bin invid-shell -- --ignored --exact integration::tests::autostart_entry_is_written_and_removed
+fi
 start() {
   local label="$1"
   shift
@@ -91,89 +98,55 @@ if timeout 10 "$app" --first-install 2>"$HOME/refused"; then exit 1; fi
 grep -q 'Existing data detected' "$HOME/refused"
 start returning
 compare -metric AE target/profile-fresh.png target/profile-returning.png null:
-width=$(xdotool getwindowgeometry --shell "$id" | sed -n 's/^WIDTH=//p')
-xdotool windowfocus "$id" mousemove --window "$id" "$((width - 42))" 28 click 1
-sleep 0.4
-xdotool key End Return
-entry="$XDG_CONFIG_HOME/autostart/Invid Desktop.desktop"
-for _ in {1..20}; do
-  [[ ! -f "$entry" ]] || break
-  sleep 0.1
-done
-grep -q '^Exec=.* --hidden$' "$entry"
-xdotool key Return
-for _ in {1..20}; do
-  [[ -f "$entry" ]] || break
-  sleep 0.1
-done
-test ! -e "$entry"
-# Exercise every settings section, then verify the two Away controls.
-for section in appearance sound shortcuts security away diagnostics; do
-  xdotool key Tab
-  sleep 0.35
-  import -window "$id" "target/profile-$section.png"
-  if [[ $section == away ]]; then
-    xdotool key Return m
-    sleep 0.3
-    grep -q '"autoAwayMinutes":15' "$fresh/native-away-v1.json"
-    grep -q '"awayMutes":true' "$fresh/native-away-v1.json"
-  fi
-done
-xdotool key shift+Tab m
-sleep 0.3
-grep -q '"awayMutes":false' "$fresh/native-away-v1.json"
-# Move among controls in both directions and activate the focused section.
-xdotool key F6
-sleep 0.3
-import -window "$id" target/profile-control-back.png
+paint() {
+  sleep 0.5
+  import -window "$id" "target/profile-$1.png"
+}
+differ() { if compare -metric AE "target/profile-$1.png" "target/profile-$2.png" null:; then exit 1; fi; }
+same() { compare -metric AE "target/profile-$1.png" "target/profile-$2.png" null:; }
+# Signed out, Ctrl+2 opens the voice screen. Tab reaches the server switcher
+# and Connect to a server, in both directions.
+xdotool windowfocus "$id" key ctrl+2
+paint voice
 xdotool key Tab
-sleep 0.3
-import -window "$id" target/profile-control-audio.png
-if compare -metric AE target/profile-control-back.png target/profile-control-audio.png null:; then exit 1; fi
+paint voice-first
+differ voice voice-first
+xdotool key Tab
+paint voice-second
+differ voice-first voice-second
 xdotool key shift+Tab
-sleep 0.3
-import -window "$id" target/profile-control-back-again.png
-compare -metric AE target/profile-control-back.png target/profile-control-back-again.png null:
-xdotool key Tab
-sleep 0.3
-xdotool key space
-sleep 0.3
-# Escape returns to the panel. Reverse traversal from it reaches the final
-# audio row and must scroll it into view, even if it began below the fold.
+paint voice-first-again
+same voice-first voice-first-again
+# The switcher opens with Enter and closes with Escape, then the connect
+# dialog takes an address and Escape leaves nothing behind.
+xdotool key Return
+paint voice-switcher
+differ voice-first voice-switcher
 xdotool key Escape
 sleep 0.3
-xdotool key shift+F6
-sleep 0.3
+xdotool key ctrl+1 ctrl+2 Tab Tab
+paint voice-connect-button
 xdotool key Return
-for _ in {1..20}; do
-  [[ ! -f "$entry" ]] || break
-  sleep 0.1
-done
-grep -q '^Exec=.* --hidden$' "$entry"
-xdotool key space
-for _ in {1..20}; do
-  [[ -f "$entry" ]] || break
-  sleep 0.1
-done
-test ! -e "$entry"
-# Advancing the sign-in prompt through its focused button must give the
-# keyboard to the next field. The final control cancels without signing in.
-xdotool key Escape Escape ctrl+l
+paint voice-dialog
+differ voice-connect-button voice-dialog
+xdotool type --delay 25 voice.invalid
+paint voice-address
+differ voice-dialog voice-address
+xdotool key Escape
+paint voice-closed
+differ voice-address voice-closed
+# Ctrl+1 returns to the sign-in card with the keyboard in its username.
+# Tab must give the keyboard to the password; nothing is submitted.
+xdotool key ctrl+1
 sleep 0.3
 xdotool type fixture
-xdotool key F6
-sleep 0.3
-xdotool key Return
+xdotool key Tab
 sleep 0.3
 import -window "$id" target/profile-focus-password-empty.png
 xdotool type example-password
 sleep 0.3
 import -window "$id" target/profile-focus-password-typed.png
 if compare -metric AE target/profile-focus-password-empty.png target/profile-focus-password-typed.png null:; then exit 1; fi
-xdotool key shift+F6
-sleep 0.3
-xdotool key Return
-sleep 0.3
 stop_shell
 unset pid
 "$app" --hidden &
@@ -242,14 +215,14 @@ if [[ -n ${INVID_TEST_LOOPBACK_PIN:-} ]]; then
   stop_shell
   unset pid
   start pointer
-  xdotool windowfocus "$id" mousemove --window "$id" 65 148 click 1
-  xdotool mousemove --window "$id" 240 380
+  xdotool windowfocus "$id" mousemove --window "$id" 65 212 click 1
+  xdotool mousemove --window "$id" 240 444
   sleep 2
   kill -0 "$pid"
   import -window "$id" target/profile-pointer-result.png
   compare -metric AE target/profile-keyboard.png target/profile-pointer-result.png null:
-  xdotool mousemove --window "$id" 85 492 click 1
-  xdotool mousemove --window "$id" 240 380
+  xdotool mousemove --window "$id" 85 556 click 1
+  xdotool mousemove --window "$id" 240 444
   sleep 1
   import -window "$id" target/profile-no-account-click.png
   compare -metric AE target/profile-no-account.png target/profile-no-account-click.png null:

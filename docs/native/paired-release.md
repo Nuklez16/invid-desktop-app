@@ -1,6 +1,8 @@
 # Publishing the 1.1.0 developer release
 
-[Desktop PR 70](https://github.com/Nuklez16/invid-desktop-app/pull/70) and [voice PR 26](https://github.com/Nuklez16/invid-voice-server/pull/26) are a pair. The release host checks both clean develop checkouts. The owner must review and merge both PRs on GitHub. Use a merge commit. Branch protection requires passing checks and an up-to-date branch. GitHub cannot accept a self-review from the account that authored the PRs. The coordinator uses the owner's recorded merge of each PR as authorization.
+[Desktop PR 71](https://github.com/Nuklez16/invid-desktop-app/pull/71) and [voice PR 27](https://github.com/Nuklez16/invid-voice-server/pull/27) are a pair. The release host checks both clean develop checkouts. The owner must review and merge both PRs on GitHub. Use a merge commit. Branch protection requires passing checks and an up-to-date branch. GitHub cannot accept a self-review from the account that authored the PRs. The coordinator uses the owner's recorded merge of each PR as authorization.
+
+The 1.1.0 release completed on 16 December 2026. The commands below document the release at the reviewed revisions. Do not rerun promotion for an already published version. The coordinator, `scripts/release/pair.py`, is kept in the `v1.1.0` tag; desktop releases now use [release.md](release.md).
 
 ## Release host
 
@@ -9,7 +11,7 @@ Use the existing Linux host, its GitHub login and private release environment. K
 ```sh
 python3 -B scripts/release/pair.py
 python3 -B -m unittest discover -s scripts/release
-python3 -B scripts/release/pair.py --desktop-pr 70 --server-pr 26 --watch --promote
+python3 -B scripts/release/pair.py --desktop-pr 71 --server-pr 27 --watch --promote
 ```
 
 The last command waits up to 24 hours per PR for an owner merge and the required push CI jobs on master. Omit `--watch` for an immediate check. A changed PR head, unexpected merge tree, different master commit, missing job or failed workflow blocks promotion. The master-only signing jobs use the existing desktop keys. The server envelope is signed on the release host. Only public signed metadata goes to guest tests.

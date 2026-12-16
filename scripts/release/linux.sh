@@ -9,8 +9,15 @@ case ${GITHUB_REF:-} in
     *) exit 1 ;;
 esac
 kind=$1
+# The release the desktop is on when it meets the candidate. 1.1.0 is reached
+# as its users reached it: 1.0.0 updates itself to the published package.
+from=${2:-1.0.0}
 case "$kind" in
     deb|appimage|rpm) ;;
+    *) exit 2 ;;
+esac
+case "$from" in
+    1.0.0|1.1.0) ;;
     *) exit 2 ;;
 esac
 payload=$(realpath candidate)
@@ -27,6 +34,17 @@ from fixture import PACKAGES, Path, digest, sys
 if digest(Path(sys.argv[2])) != PACKAGES[sys.argv[1]][3]:
     raise SystemExit("Bridge digest mismatch")
 PY
+version=$(python3 -c 'from fixture import VERSION; print(VERSION)')
+previous=()
+if [[ $from == 1.1.0 ]]; then
+    mkdir previous
+    name=$(python3 -c 'from fixture import PACKAGES, PREVIOUS; import sys; print(PACKAGES[sys.argv[1]][0].format(PREVIOUS))' "$kind")
+    for part in "" .sig .sha256; do
+        curl --fail --location --silent --show-error --retry 3 --max-time 180 \
+            "https://github.com/Nuklez16/invid-desktop-app/releases/download/v1.1.0/$name$part" -o "previous/$name$part"
+    done
+    previous=("$root/previous")
+fi
 useradd -m -s /bin/bash upgrade
 binary=/usr/bin/invid-desktop-app
 case "$kind" in
@@ -47,6 +65,8 @@ if [[ $kind != appimage ]]; then
     mkdir bin
     printf '#!/bin/sh\nexec sudo -n "$@"\n' >bin/pkexec
     chmod 755 bin/pkexec
+    # 1.1.0 and later only run the system's own pkexec, by its full path.
+    install -m755 bin/pkexec /usr/bin/pkexec
 fi
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=InvidFixture -keyout ca.key -out ca.pem 2>/dev/null
 openssl req -newkey rsa:2048 -nodes -subj /CN=updates.invid.au -keyout leaf.key -out leaf.csr 2>/dev/null
@@ -62,7 +82,7 @@ else
 fi
 printf '127.0.0.1 updates.invid.au\n' >> /etc/hosts
 [[ $(getent ahostsv4 updates.invid.au | awk '{print $1}' | sort -u) == 127.0.0.1 ]]
-python3 fixture.py "$payload" "$kind" &
+python3 fixture.py "$payload" "$kind" "${previous[@]}" &
 server=$!
 trap 'kill "$server" 2>/dev/null || true' EXIT
 for _ in {1..100}; do [[ -e ready ]] && break; sleep .1; done
@@ -70,17 +90,17 @@ test -e ready
 # The worker enables the valid response only after seeing the corrupt download.
 mkdir markers
 chown upgrade markers
-ln -s markers/retry retry
+for name in retry first-retry advance; do ln -s "markers/$name" "$name"; done
 runuser -u upgrade -- env HOME=/home/upgrade PATH="$root/bin:$PATH" NO_PROXY=updates.invid.au \
     XDG_RUNTIME_DIR=/home/upgrade/run XDG_DATA_HOME=/home/upgrade/data \
     APPIMAGE_EXTRACT_AND_RUN=1 WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 \
-    bash -ec 'mkdir -m700 "$XDG_RUNTIME_DIR"; exec xvfb-run -a dbus-run-session -- bash -euo pipefail -s -- "$@"' bash "$binary" "$root" <<'TEST'
+    bash -ec 'mkdir -m700 "$XDG_RUNTIME_DIR"; exec xvfb-run -a dbus-run-session -- bash -euo pipefail -s -- "$@"' bash "$binary" "$root" "$from" <<'TEST'
 cd "$HOME"
 # Exercise the group-writable directory produced by the bridge with this umask.
 umask 002
 app=$1
 work=$2
-before=$(sha256sum "$app")
+from=$3
 head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --foreground --unlock --components=secrets >/dev/null &
 keyring=$!
 gdbus wait --session --timeout 15 org.freedesktop.secrets
@@ -93,16 +113,34 @@ wait_marker() {
     exit 1
 }
 profile="$XDG_DATA_HOME/au.invid.desktop"
+window() { timeout 45 xdotool search --onlyvisible --sync --name '^Invid$' | head -n1; }
+if [[ $from == 1.1.0 ]]; then
+    touch "$work/markers/first-retry"
+    setsid "$app" &
+    wait_marker first-valid
+    wait_marker first-restarted
+    pid=$(xdotool getwindowpid "$(window)")
+    cmp "$profile/handoff-v1.sealed" "$profile/native-profile-v1.sealed"
+    identity=$(sha256sum "$profile/native-profile-v1.sealed")
+    kill "$pid"
+    for _ in {1..60}; do kill -0 "$pid" 2>/dev/null || break; sleep .5; done
+    if kill -0 "$pid" 2>/dev/null; then echo "1.1.0 did not stop" >&2; exit 1; fi
+    touch "$work/markers/advance"
+fi
+before=$(sha256sum "$app")
 setsid "$app" &
 old=$!
 wait_marker corrupt
 sleep 4
 kill -0 "$old"
-[[ $(sha256sum "$app") == "$before" && ! -e "$profile/handoff-v1.sealed" ]]
+[[ $(sha256sum "$app") == "$before" ]]
+[[ $from == 1.1.0 || ! -e "$profile/handoff-v1.sealed" ]]
 kill -- "-$old"
 wait "$old" || true
-mkdir -p "$profile"
-chmod 775 "$profile"
+if [[ $from == 1.0.0 ]]; then
+    mkdir -p "$profile"
+    chmod 775 "$profile"
+fi
 touch "$work/markers/retry"
 setsid "$app" &
 wait_marker valid
@@ -110,12 +148,13 @@ wait_marker restarted
 [[ $(sha256sum "$app") != "$before" ]]
 [[ $(stat -c %a "$profile") == 755 ]]
 cmp "$profile/handoff-v1.sealed" "$profile/native-profile-v1.sealed"
-timeout 45 xdotool search --onlyvisible --sync --name '^Invid$'
+[[ $from != 1.1.0 || $(sha256sum "$profile/native-profile-v1.sealed") == "$identity" ]]
+[[ -n $(window) ]]
 kill -0 "$keyring"
-echo 'The installed bridge refused tampering and reopened the native profile after upgrade.'
+echo "Invid $from refused tampering and reopened the native profile after upgrade."
 TEST
 case "$kind" in
-    deb) [[ $(dpkg-query -W -f='${Version}' invid-desktop) == '1.1.0' ]] ;;
-    rpm) [[ $(rpm -q --qf '%{VERSION}' invid-desktop) == '1.1.0' ]] ;;
-    appimage) cmp "$binary" "$payload/Invid.Desktop_1.1.0_amd64.AppImage" ;;
+    deb) [[ $(dpkg-query -W -f='${Version}' invid-desktop) == "$version" ]] ;;
+    rpm) [[ $(rpm -q --qf '%{VERSION}' invid-desktop) == "$version" ]] ;;
+    appimage) cmp "$binary" "$payload/Invid.Desktop_${version}_amd64.AppImage" ;;
 esac

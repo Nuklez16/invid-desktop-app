@@ -1,0 +1,288 @@
+//! Two native clients through the native server, as two people would use
+//! it: both connect, join one voice channel, talk in a text channel, one
+//! mutes, and after the server restarts both come back by themselves, to
+//! the same channel, still talking. Driven by tests/two_clients.mjs, which
+//! restarts the server when this says "Restart". Protected test identities
+//! and passes from a disposable issuer come over stdin; nothing here
+//! weakens a check. Never print a ticket or pass.
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use invid_core::{
+    migration::NativeProfile,
+    session::{Error, Feed, Update, View},
+    text::Content,
+    voice::Command,
+};
+use invid_engine::{handoff, identity};
+use serde::Deserialize;
+use serde_json::json;
+use std::{
+    io::{self, BufRead},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use zeroize::Zeroizing;
+
+#[derive(Deserialize)]
+struct Fixture {
+    port: u16,
+    pin: String,
+    server: String,
+    /// The voice channel both join.
+    voice: String,
+    /// The text channel they talk in.
+    text: String,
+    clients: Vec<Client>,
+}
+
+#[derive(Deserialize)]
+struct Client {
+    account: u64,
+    /// One pass for each sign-in, in order.
+    passes: Vec<String>,
+}
+
+struct Peer {
+    feed: Feed,
+    view: View,
+    reconnects: u32,
+    _root: tempfile::TempDir,
+    _profile: Arc<NativeProfile>,
+}
+
+impl Peer {
+    /// The first view within `seconds` that satisfies `done`.
+    async fn until(
+        &mut self,
+        what: &str,
+        seconds: u64,
+        done: impl Fn(&View) -> bool,
+    ) -> Result<(), Error> {
+        let wait = async {
+            while !done(&self.view) {
+                match self.feed.next().await {
+                    Some(Update::Ready(view)) => self.view = view,
+                    Some(Update::Synchronising) => {}
+                    Some(Update::Reconnecting(_)) => self.reconnects += 1,
+                    Some(Update::Ended(error)) => return Err(error),
+                    None => return Err(Error::Transport),
+                }
+            }
+            Ok(())
+        };
+        match tokio::time::timeout(Duration::from_secs(seconds), wait).await {
+            Ok(result) => result,
+            Err(_) => {
+                eprintln!(
+                    "timed out waiting for {what}: {:?} {:?}",
+                    self.view.voice, self.view.text.notice
+                );
+                Err(Error::Timeout)
+            }
+        }
+    }
+}
+
+/// Whether the open channel shows `body` from `author`, decrypted and verified.
+fn shows(view: &View, author: u64, body: &str) -> bool {
+    view.text.messages.iter().any(|m| {
+        m.author_id == author
+            && m.content
+                == Content::Text {
+                    body: body.into(),
+                    verified: true,
+                    attachments: 0,
+                }
+    })
+}
+
+async fn connect(fixture: &Fixture, index: usize) -> Result<Peer, Error> {
+    let client = &fixture.clients[index];
+    let saved = json!([{"host":"127.0.0.1","name":"Test","port":fixture.port,
+        "serverId":fixture.server,"pin":fixture.pin}])
+    .to_string();
+    let root = tempfile::tempdir().unwrap();
+    // One device for each account: a device ID belongs to whoever registered it.
+    let id = B64.encode([client.account as u8; 16]);
+    let keys =
+        identity::handle(json!({"op":"create","device":id})).map_err(|_| Error::Credential)?;
+    let mut input = b"invid-e2ee-device-v1\n".to_vec();
+    let fields = (
+        1,
+        client.account,
+        &id,
+        &keys["x25519"],
+        &keys["mlkem"],
+        &keys["ed25519"],
+        1000,
+    );
+    serde_json::to_writer(&mut input, &fields).unwrap();
+    let sig = identity::handle(
+        json!({"op":"sign","device":id,"credential":keys["credential"],
+        "data":B64.encode(input)}),
+    )
+    .map_err(|_| Error::Credential)?;
+    let device = json!({"credential":keys["credential"],"bundle":{"v":1,"userId":client.account,
+        "deviceId":id,"x25519":keys["x25519"],"mlkem":keys["mlkem"],"ed25519":keys["ed25519"],
+        "createdAt":1000,"sig":sig}});
+    let mut bytes = Zeroizing::new(
+        serde_json::to_vec(&json!({"schema":1,"source":"1.0.0",
+            "preferences":{"invid.voice.servers":saved},
+            "records":[{"store":"devices","slot":format!("127.0.0.1:{}\0{}",fixture.port,client.account),
+                "data":B64.encode(device.to_string())}],"packs":[]}))
+        .unwrap(),
+    );
+    let sealed = handoff::seal(&mut bytes).map_err(|_| Error::Credential)?;
+    std::fs::write(root.path().join(handoff::FILE), sealed.as_slice()).unwrap();
+    let profile = Arc::new(NativeProfile::open(root.path()).map_err(|_| Error::Credential)?);
+    let passes = Arc::new(Mutex::new(client.passes.clone().into_iter()));
+    let (account, server) = (client.account, fixture.server.clone());
+    let source = profile.clone();
+    // As the application does: every connection signs in with a fresh pass.
+    let mut feed = Feed::open(move || {
+        let (profile, passes, server) = (source.clone(), passes.clone(), server.clone());
+        async move {
+            profile
+                .connect_imported(0, account, None, |audience| {
+                    let pass = passes.lock().unwrap().next().filter(|_| audience == server);
+                    std::future::ready(pass.map(Zeroizing::new).ok_or(Error::Identity))
+                })
+                .await
+        }
+    });
+    let view = match feed.next().await {
+        Some(Update::Ready(view)) => view,
+        Some(Update::Ended(error)) => return Err(error),
+        _ => return Err(Error::Invalid),
+    };
+    Ok(Peer {
+        feed,
+        view,
+        reconnects: 0,
+        _root: root,
+        _profile: profile,
+    })
+}
+
+async fn run(
+    fixture: Fixture,
+    mut go: tokio::sync::mpsc::UnboundedReceiver<String>,
+) -> Result<(), Error> {
+    let (voice, text) = (fixture.voice.clone(), fixture.text.clone());
+    let (first, second) = (fixture.clients[0].account, fixture.clients[1].account);
+    let together = |other: u64| {
+        let voice = voice.clone();
+        move |v: &View| {
+            v.voice.secured
+                && v.voice.channel.as_deref() == Some(&voice)
+                && (v.members.iter())
+                    .any(|m| m.id == other && m.channel_id.as_deref() == Some(&voice))
+        }
+    };
+    let opened = |v: &View| v.text.channel.as_deref() == Some(&text) && !v.text.loading;
+
+    // Connect and join.
+    let mut a = connect(&fixture, 0).await?;
+    let mut b = connect(&fixture, 1).await?;
+    a.feed.voice(Command::Join(voice.clone()));
+    b.feed.voice(Command::Join(voice.clone()));
+    a.until("b in the group", 30, together(second)).await?;
+    b.until("a in the group", 30, together(first)).await?;
+    println!("Joined");
+
+    // Chat, end to end encrypted, both ways.
+    for peer in [&mut a, &mut b] {
+        peer.feed.voice(Command::OpenText(text.clone()));
+        peer.until("the text channel", 20, opened).await?;
+    }
+    a.feed.voice(Command::SendText {
+        channel: text.clone(),
+        body: "hello from a".into(),
+    });
+    b.until("a's message", 60, |v| shows(v, first, "hello from a"))
+        .await?;
+    b.feed.voice(Command::SendText {
+        channel: text.clone(),
+        body: "hi from b".into(),
+    });
+    a.until("b's message", 60, |v| shows(v, second, "hi from b"))
+        .await?;
+    println!("Talked");
+
+    // Mute reaches the other person through the server.
+    a.feed.voice(Command::State {
+        muted: true,
+        deafened: false,
+    });
+    a.until("own mute", 20, |v| v.voice.muted).await?;
+    b.until("a's mute", 20, |v| {
+        v.members.iter().any(|m| m.id == first && m.muted)
+    })
+    .await?;
+    println!("Muted");
+
+    // The server restarts. Each client loses its session, reconnects with
+    // a fresh pass and returns to the channel by itself.
+    println!("Restart");
+    if go.recv().await.as_deref() != Some("restarted") {
+        return Err(Error::Invalid);
+    }
+    let back = |other: u64| together(other);
+    a.until("the loss", 30, |v| !v.voice.secured).await?;
+    b.until("the loss", 30, |v| !v.voice.secured).await?;
+    a.until("the channel again", 60, back(second)).await?;
+    b.until("the channel again", 60, back(first)).await?;
+    if a.reconnects == 0 || b.reconnects == 0 {
+        eprintln!("no reconnect seen: {} {}", a.reconnects, b.reconnects);
+        return Err(Error::Invalid);
+    }
+    // The mute came back with the session, for both.
+    a.until("own mute again", 20, |v| v.voice.muted).await?;
+    b.until("a's mute again", 20, |v| {
+        v.members.iter().any(|m| m.id == first && m.muted)
+    })
+    .await?;
+    println!("Reconnected");
+
+    // And the conversation goes on, with what was said before still there.
+    for peer in [&mut a, &mut b] {
+        peer.feed.voice(Command::OpenText(text.clone()));
+        peer.until("the text channel again", 30, |v| {
+            opened(v) && shows(v, first, "hello from a") && shows(v, second, "hi from b")
+        })
+        .await?;
+    }
+    b.feed.voice(Command::SendText {
+        channel: text.clone(),
+        body: "still here".into(),
+    });
+    a.until("b's message after the restart", 60, |v| {
+        shows(v, second, "still here")
+    })
+    .await?;
+    for peer in [a, b] {
+        peer.feed.disconnect().await?;
+    }
+    Ok(())
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+async fn main() {
+    let stdin = io::stdin();
+    let mut line = Zeroizing::new(String::new());
+    stdin.lock().read_line(&mut line).unwrap();
+    let fixture = serde_json::from_str(&line).expect("invalid fixture");
+    drop(line);
+    // The harness's go-aheads, read beside the runtime.
+    let (said, go) = tokio::sync::mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        for word in stdin.lock().lines().map_while(Result::ok) {
+            if said.send(word.trim().to_owned()).is_err() {
+                break;
+            }
+        }
+    });
+    match run(fixture, go).await {
+        Ok(()) => println!("Done"),
+        Err(error) => println!("{error:?}"),
+    }
+}

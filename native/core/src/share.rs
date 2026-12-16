@@ -96,6 +96,9 @@ pub struct ShareView {
     pub sharers: Vec<u64>,
     /// Whose share is shown (this person's own for a preview).
     pub watching: Option<u64>,
+    /// Further shares shown at once, each in its own area
+    /// (`voice::Command::Tile`), besides `watching`.
+    pub tiles: Vec<u64>,
     /// The latest listing, once asked for.
     pub sources: Option<Sources>,
     /// The last thing that went wrong with sharing or watching.
@@ -340,6 +343,15 @@ impl Sharing {
         serial == self.watch_serial
     }
 }
+
+/// Decode a listed source's thumbnail (`Sources::thumbnails`) with the
+/// same bounds as other pictures.
+pub fn thumbnail(jpeg: &[u8]) -> Option<crate::avatars::Avatar> {
+    crate::avatars::picture(jpeg).ok()
+}
+
+/// The most shares shown at once.
+pub const MAX_TILES: usize = 8;
 
 #[cfg(test)]
 mod tests {

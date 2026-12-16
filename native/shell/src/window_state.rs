@@ -20,10 +20,10 @@ pub const FILE: &str = "window-state.json";
 const DEBOUNCE: Duration = Duration::from_millis(600);
 const MAX_FILE: u64 = 4096;
 /// Smallest usable window, and the part of the title area that must stay on a display.
-const MIN_W: f32 = 320.0;
-const MIN_H: f32 = 240.0;
+const MIN_W: f32 = crate::theme::WINDOW_MIN.0;
+const MIN_H: f32 = crate::theme::WINDOW_MIN.1;
 const MIN_VISIBLE: f32 = 100.0;
-pub const DEFAULT_SIZE: (f32, f32) = (480.0, 560.0);
+pub const DEFAULT_SIZE: (f32, f32) = crate::theme::WINDOW_DEFAULT;
 
 /// A plain rectangle in logical pixels (the same space GPUI reports).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -283,8 +283,13 @@ mod tests {
 
     #[test]
     fn restores_inside_display_unchanged() {
-        let s = saved(100.0, 100.0, 800.0, 600.0);
+        let s = saved(100.0, 100.0, 1000.0, 700.0);
         assert_eq!(resolve(Some(s), &[D1]), Placement::Restore(s));
+        // An old, smaller window grows to the minimum.
+        let Placement::Restore(r) = resolve(Some(saved(100.0, 100.0, 480.0, 560.0)), &[D1]) else {
+            panic!()
+        };
+        assert_eq!((r.rect.w, r.rect.h), (940.0, 600.0));
     }
 
     #[test]
@@ -316,16 +321,17 @@ mod tests {
             panic!()
         };
         assert_eq!(r.rect, D1);
-        let Placement::Restore(r) = resolve(Some(saved(1500.0, 800.0, 800.0, 600.0)), &[D1]) else {
+        let Placement::Restore(r) = resolve(Some(saved(1500.0, 800.0, 1000.0, 700.0)), &[D1])
+        else {
             panic!()
         };
         assert_eq!(
             r.rect,
             Rect {
-                x: 1120.0,
-                y: 480.0,
-                w: 800.0,
-                h: 600.0
+                x: 920.0,
+                y: 380.0,
+                w: 1000.0,
+                h: 700.0
             }
         );
     }

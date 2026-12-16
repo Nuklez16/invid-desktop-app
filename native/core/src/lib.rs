@@ -2,24 +2,31 @@
 #![forbid(unsafe_code)]
 pub mod account;
 pub mod audio_profile;
+pub mod avatars;
 pub mod away;
 pub mod bookmarks_sync;
+pub mod community;
 mod device;
 pub mod discovery;
 mod e2ee;
 pub mod inbox;
+pub mod local_time;
 mod mentions;
 pub mod migration;
 pub mod moderation;
+pub mod network;
 mod pins;
 pub mod reconnect;
 pub mod session;
+pub mod settings;
 pub mod share;
 pub mod sidebar;
 pub mod sounds;
 pub mod text;
+pub mod video;
 mod video_codec;
 pub mod voice;
+pub mod voice_settings;
 #[path = "../../../src-tauri/src/voice_tls.rs"]
 mod voice_tls;
 
@@ -319,6 +326,18 @@ impl Servers {
             server_id: None,
             startup: false,
         });
+        Self::checked(saved, self.resume.clone())
+    }
+
+    /// The list with only `index` (or none) marked to connect on startup.
+    pub fn with_startup(&self, index: Option<usize>) -> Result<Self, ImportError> {
+        if index.is_some_and(|i| i >= self.saved.len()) {
+            return Err(ImportError::InvalidRecord);
+        }
+        let mut saved = self.saved.clone();
+        for (i, b) in saved.iter_mut().enumerate() {
+            b.startup = Some(i) == index;
+        }
         Self::checked(saved, self.resume.clone())
     }
 
