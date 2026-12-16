@@ -149,6 +149,14 @@ impl Setup {
         }
     }
 
+    /// Whether `dir` is the registered install, which is replaced in place.
+    fn is_installed_in(&self, dir: &Path) -> bool {
+        self.host.registration().is_ok_and(|registration| {
+            let location = rules::unquote(&registration.location);
+            !location.is_empty() && same_path(dir, Path::new(location))
+        })
+    }
+
     fn is_shortcut_to(&self, link: &Path, exe: &Path) -> bool {
         matches!(entry(link), Entry::File(_))
             && self
@@ -496,7 +504,7 @@ impl Engine for Setup {
         }
         match entry(dir) {
             Entry::File(_) => return Err("That path is a file. Choose a folder.".into()),
-            _ if !rules::dir_free(dir) => {
+            _ if !self.is_installed_in(dir) && !rules::dir_free(dir) => {
                 return Err("That folder isn't empty. Choose a new or empty folder.".into());
             }
             _ => {}
@@ -1103,6 +1111,11 @@ mod tests {
         account.host.set_startup(None).unwrap();
         let info = account.setup(Flags::default()).info().unwrap();
         assert!(info.existing.is_some() && !info.startup);
+        // Its own folder is not "in use" to a reinstall, as the window asks.
+        let again = account.setup(Flags::default());
+        assert_eq!(again.check_dir(&info.default_dir), Ok(()));
+        again.install(&account.options(), &|_| {}).unwrap();
+        account.check_installed(VERSION);
     }
 
     #[test]

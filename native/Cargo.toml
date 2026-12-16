@@ -12,3 +12,13 @@ debug = 0
 # Packing a debug build in CI compresses the app with xz; keep that quick.
 [profile.dev.package.liblzma-sys]
 opt-level = 3
+
+# Setup's program is downloaded with every Windows update, next to the app it
+# carries, and its uninstaller is kept beside the app: build it small.
+[profile.setup]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

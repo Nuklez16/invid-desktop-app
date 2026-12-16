@@ -134,9 +134,9 @@ To build it on Windows:
 ```sh
 cd native
 cargo build --release -p invid-shell --bin invid-shell
-cargo build --release -p invid-setup
+cargo build --profile setup -p invid-setup
 cd ..
-pwsh native/packaging/windows/build-release.ps1 -Binary native/target/release/invid-shell.exe -Setup native/target/release/invid-setup.exe
+pwsh native/packaging/windows/build-release.ps1 -Binary native/target/release/invid-shell.exe -Setup native/target/setup/invid-setup.exe
 ```
 
 `build-release.ps1` puts the installer in `windows-artifact/` and the ZIP in `zip-artifact/`, each with its `.sha256`; it expects `RUNNER_TEMP` to name a scratch folder.

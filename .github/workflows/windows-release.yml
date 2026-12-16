@@ -132,7 +132,7 @@ jobs:
         run: |
           cargo build --locked --release --target x86_64-pc-windows-msvc -p invid-shell --bin invid-shell
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --locked --release --target x86_64-pc-windows-msvc -p invid-setup
+          cargo build --locked --profile setup --target x86_64-pc-windows-msvc -p invid-setup
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --locked --target x86_64-pc-windows-msvc -p invid-core --example seed_profile
       - name: Build the installer and ZIP
@@ -140,7 +140,7 @@ jobs:
         run: >-
           ./native/packaging/windows/build-release.ps1
           -Binary native/target/x86_64-pc-windows-msvc/release/invid-shell.exe
-          -Setup native/target/x86_64-pc-windows-msvc/release/invid-setup.exe
+          -Setup native/target/x86_64-pc-windows-msvc/setup/invid-setup.exe
       - name: Install over 1.0.0 and run the installed desktop
         shell: pwsh
         run: >-

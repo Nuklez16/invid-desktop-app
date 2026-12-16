@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory)][string]$Seed
 )
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Use a disposable hosted guest.' }
 $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
 $native = (Resolve-Path "windows-artifact/Invid.Desktop_${version}_x64-setup.exe").Path
@@ -97,22 +97,56 @@ function Save-Screen([string]$Name) {
     $picture.Dispose()
 }
 
-# Opens setup or the uninstaller as a person would, then closes it unused.
-function Open-Setup([string]$Program, [string]$Process, [string]$Phase) {
-    $before = Get-State
+# Finds something in a window by the name a screen reader gives it.
+function Find-Named($Process, [string]$Name, [int]$Seconds) {
+    $match = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::NameProperty, $Name)
+    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    do {
+        Start-Sleep -Milliseconds 250
+        if ($Process.HasExited) { throw "The window closed before it showed '$Name'." }
+        $Process.Refresh()
+        try {
+            $window = [System.Windows.Automation.AutomationElement]::FromHandle($Process.MainWindowHandle)
+            $found = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $match)
+            if ($found) { return $found }
+        } catch [System.Windows.Automation.ElementNotAvailableException] { }
+    } while ([DateTime]::UtcNow -lt $deadline)
+    Save-Screen 'missing'
+    throw "The window never showed '$Name'."
+}
+
+# Runs setup or the uninstaller as a person would: opens it, presses its
+# button, waits for it to say it is done, then closes it.
+function Use-Window([string]$Program, [string]$ProcessName, [string]$Button, [string]$Done) {
+    Write-Host "Pressing $Button in the window."
     Start-Process -FilePath $Program
     $deadline = [DateTime]::UtcNow.AddSeconds(60)
     do {
         Start-Sleep -Milliseconds 250
-        if ([DateTime]::UtcNow -ge $deadline) { throw "No window opened for $Phase." }
-        $shown = Get-Process -Name $Process -ErrorAction SilentlyContinue |
+        if ([DateTime]::UtcNow -ge $deadline) { throw "No window opened to $Button." }
+        $shown = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue |
             Where-Object { $_.MainWindowTitle -eq 'Invid.au Setup' -and $_.Responding } | Select-Object -First 1
     } until ($shown)
-    Start-Sleep -Seconds 3
-    Save-Screen $Phase
+    $press = Find-Named $shown $Button 30
+    # The folder is checked just after the options appear.
+    Start-Sleep -Seconds 2
+    Save-Screen $Button
+    $press.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $null = Find-Named $shown $Done 120
+    Save-Screen "$Button-done"
     $null = $shown.CloseMainWindow()
-    if (!$shown.WaitForExit(20000)) { $shown.Kill(); throw "The window for $Phase did not close." }
-    if ((Get-State) -ne $before) { throw "Opening $Phase changed the installation." }
+    if (!$shown.WaitForExit(20000)) { $shown.Kill(); throw "The window did not close after $Button." }
+}
+
+function Wait-Uninstalled {
+    # The uninstaller's temporary copy removes it once the original has exited.
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    while ((Test-Path -LiteralPath $uninstaller) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 250 }
+    if ((Test-Path -LiteralPath $uninstaller) -or (Test-Path -LiteralPath $exe) -or (Test-Path -LiteralPath $registry)) {
+        throw 'Uninstall left the app or its registration.'
+    }
+    Test-Profile
 }
 
 # A new profile needs a person: silent installs into an empty account are refused.
@@ -146,8 +180,9 @@ if ((Get-FileHash -LiteralPath $recovery).Hash -ne $bridgeHash) {
 Open-Desktop 'the upgrade'
 Install-Package $native '/S /UPDATE' $version 'native reinstall'
 Install-Package $native '/S' $version 'silent reinstall'
-Open-Setup $native ([IO.Path]::GetFileNameWithoutExtension($native)) 'setup'
-Open-Setup $uninstaller 'uninstall' 'uninstaller'
+$state = Get-State
+Use-Window $native ([IO.Path]::GetFileNameWithoutExtension($native)) 'Reinstall' 'Launch Invid Desktop'
+if ((Get-State) -ne $state) { throw 'Reinstalling from the window changed the installation.' }
 
 # As an installed app's updater starts it: a window, then the app again.
 Install-Package $native '/P /UPDATE /R' $version 'update with a window'
@@ -190,14 +225,8 @@ try {
 # Uninstalling removes the app and its registration and keeps the profile.
 $code = Invoke-Setup $uninstaller '/S' 'silent uninstall'
 if ($code -ne 0) { throw "Uninstaller exited with $code." }
-# Its temporary copy removes the uninstaller once the original has exited.
-$deadline = [DateTime]::UtcNow.AddSeconds(30)
-while ((Test-Path -LiteralPath $uninstaller) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 250 }
-if ((Test-Path -LiteralPath $uninstaller) -or (Test-Path -LiteralPath $exe) -or (Test-Path -LiteralPath $registry)) {
-    throw 'Uninstall left the app or its registration.'
-}
+Wait-Uninstalled
 if ((Get-FileHash -LiteralPath $recovery).Hash -ne $bridgeHash) { throw 'Uninstall removed the bridge recovery files.' }
-Test-Profile
 
 # A profile the native app opened installs again silently, without a new profile.
 Install-Package $native "/S /D=$dir" $version 'returning install'
@@ -205,4 +234,6 @@ if ((Get-FileHash -LiteralPath $exe).Hash -ne $binaryHash -or !(Test-Path -Liter
     throw 'The returning install is incomplete.'
 }
 Open-Desktop 'the returning install'
+Use-Window $uninstaller 'uninstall' 'Uninstall' 'Invid Desktop is uninstalled'
+Wait-Uninstalled
 Write-Host "Installed $version over 1.0.0, opened the protected profile in GPUI, reinstalled, refused damaged files and a running app, uninstalled and installed again."
