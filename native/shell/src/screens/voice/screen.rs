@@ -120,6 +120,8 @@ pub struct VoiceScreen {
     pub(super) upload_tasks: std::collections::HashMap<u64, gpui::Task<()>>,
     pub(super) next_upload: u64,
     pub(super) confirm: Option<(Confirm, ConfirmRun)>,
+    /// The end the connection pane last showed, to focus its password once.
+    pane_ended: Option<Ended>,
     pub(super) fields: Fields,
     pub(super) drag: super::sidebar::Drag,
     /// Redraws once a second while a countdown shows.
@@ -249,6 +251,7 @@ impl VoiceScreen {
             upload_tasks: Default::default(),
             next_upload: 0,
             confirm: None,
+            pane_ended: None,
             fields,
             drag: Default::default(),
             ticker: None,
@@ -825,12 +828,20 @@ impl VoiceScreen {
     }
 
     /// The connection pane (`ConnectionPane`).
-    fn connection_pane(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn connection_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let ended = self.session.read(cx).ended_here().map(|e| e.why.clone());
+        // The one pane that asks for something takes the focus; the others
+        // leave it where it was.
+        if ended != self.pane_ended {
+            if matches!(ended, Some(Ended::Password { .. })) {
+                window.focus(&self.fields.pane_password.focus_handle(cx), cx);
+            }
+            self.pane_ended = ended.clone();
+        }
         let session = self.session.read(cx);
         let name = session.viewed_name();
         let address = session.viewed_address();
         let phase = session.phase();
-        let ended = session.ended_here().map(|e| e.why.clone());
         let Some(view) = model::connection_view(phase.as_ref(), ended.as_ref(), &name, &address)
         else {
             return div().into_any_element();

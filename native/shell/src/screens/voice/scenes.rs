@@ -414,8 +414,9 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                         stats: Some(MediaStats {
                             bytes_sent: 155_648,
                             bytes_received: 188_416,
-                            rate_sent: 17_700.,
-                            rate_received: 17_700.,
+                            // 17.7 KB/s, in 1.0.0's 1024-byte kilobytes.
+                            rate_sent: 18_125.,
+                            rate_received: 18_125.,
                             loss_sent: 0.,
                             loss_received: 0.,
                             voice_bitrate: 64_000,
@@ -423,7 +424,10 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                     });
                     view.community.security.code = Some((
                         BEN,
-                        Some("28933 39339 86804 17501 63824 87393 85951 02741".into()),
+                        Some(
+                            "28933 39339 86804 17501 63824 87393 85951 02741 48117 66205 31478 90562"
+                                .into(),
+                        ),
                         invid_core::community::KeyTrust::Unverified,
                     ));
                 }

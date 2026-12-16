@@ -131,13 +131,17 @@ pub fn render(
 }
 
 /// A `dl.vinfo` row: the label left, the value right, a rule under it.
-fn info_row(label: &'static str, value: AnyElement, last: bool) -> impl IntoElement {
+fn info_row(label: &'static str, value: AnyElement, n: usize, last: bool) -> impl IntoElement {
+    // Chromium's rows come to 38.5px with their rule; laid out in whole
+    // pixels they take 39 and 38 in turn, as its did on screen.
+    let height = if n % 2 == 0 { 39. } else { 38. } - if last { 1. } else { 0. };
     div()
         .flex()
         .items_baseline()
         .justify_between()
         .gap(theme::sp(16.))
         .py(theme::sp(8.))
+        .min_h(theme::sp(height))
         .when(!last, |d| d.border_b_1().border_color(theme::BORDER))
         .child(
             div()
@@ -167,6 +171,15 @@ fn code_title(icon: &'static str, title: impl Into<SharedString>) -> impl IntoEl
         .child(title.into())
 }
 
+/// `small.vcode__hint`: 12px.
+fn code_hint(text: impl Into<SharedString>) -> impl IntoElement {
+    div()
+        .text_size(theme::sp(12.))
+        .line_height(theme::sp(18.))
+        .text_color(theme::TEXT_3)
+        .child(text.into())
+}
+
 fn muted(text: impl Into<SharedString>) -> impl IntoElement {
     div()
         .text_size(theme::sp(14.))
@@ -174,23 +187,31 @@ fn muted(text: impl Into<SharedString>) -> impl IntoElement {
         .child(text.into())
 }
 
-/// `.vcode__digits`: the code's groups, four to a row, in a sunken box.
+/// `.vcode__digits`: the full width, four auto-sized columns at the start.
+/// The groups are equally wide digits, so rows of four line up as columns.
 fn code_digits(code: &str) -> impl IntoElement {
+    let groups: Vec<&str> = code.split(' ').collect();
     let mut grid = div()
-        .grid()
-        .grid_cols(4)
-        .gap_x(theme::sp(14.))
-        .gap_y(theme::sp(6.))
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(theme::sp(6.))
         .py(theme::sp(10.))
         .px(theme::sp(12.))
         .rounded(theme::RADIUS_PANEL)
         .bg(theme::SUNKEN)
         .font(style::mono_font())
-        .text_size(theme::sp(15.));
-    for group in code.split(' ') {
-        grid = grid.child(div().child(group.to_owned()));
+        .text_size(theme::sp(15.))
+        .line_height(theme::sp(22.5));
+    for row in groups.chunks(4) {
+        grid = grid.child(
+            div()
+                .flex()
+                .gap(theme::sp(14.))
+                .children(row.iter().map(|g| div().child(g.to_string()))),
+        );
     }
-    div().flex().child(grid)
+    grid
 }
 
 /// Client info (1.0.0's `ClientInfoDialog`): a connected person's details,
@@ -376,7 +397,7 @@ fn client_info(
             ]);
             let count = rows.len();
             for (n, (label, value)) in rows.into_iter().enumerate() {
-                body = body.child(info_row(label, value, n + 1 == count));
+                body = body.child(info_row(label, value, n, n + 1 == count));
             }
         }
     }
@@ -433,11 +454,13 @@ fn client_info(
         }
         Some(Some(code)) => section = section.child(code_digits(code)),
     }
-    section = section.child(muted(if me {
-        "Check your device list and compare this code with another trusted device before confirming.".to_owned()
-    } else {
-        format!("Compare this code with {name} over a separate trusted channel before confirming.")
-    }));
+    section = section.child(code_hint(if me {
+                "Check your device list and compare this code with another trusted device before confirming.".to_owned()
+            } else {
+                format!(
+                    "Compare this code with {name} over a separate trusted channel before confirming."
+                )
+            }));
     if changed {
         section = section.child(
             div()
@@ -450,9 +473,11 @@ fn client_info(
         section = section.child(muted("Security code verified"));
     } else if !me && let Some(Some(code)) = text {
         section = section.child(
+            // A grid item: the button spans the section.
             div().flex().child(
                 Button::new("vcode-confirm", "I compared the code and it matches")
                     .small()
+                    .block()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.session.update(cx, |s, _| {
                             s.request(Request::ConfirmCode(user, code.clone()))
@@ -527,7 +552,7 @@ fn client_info(
                 );
             }
         }
-        own = own.child(muted(
+        own = own.child(code_hint(
             "Devices unseen for 90 days are removed by the server.",
         ));
         body = body.child(own);
