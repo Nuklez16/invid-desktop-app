@@ -11,6 +11,7 @@ use super::{
     stage::Stage,
     style,
 };
+use crate::ui::Keyboard as _;
 use crate::{
     theme,
     ui::{
@@ -115,6 +116,19 @@ pub struct Chat {
 }
 
 impl Chat {
+    /// Ctrl+F: the keyboard to the channel's search box, its text selected.
+    /// False when no channel is on screen.
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let session = self.session.read(cx);
+        if session.connected_view().is_none() || session.shown().is_none() {
+            return false;
+        }
+        window.focus(&self.search.focus_handle(cx), cx);
+        self.search
+            .update(cx, |f, cx| f.select_all(&Default::default(), window, cx));
+        true
+    }
+
     pub fn new(session: Entity<VoiceSession>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let composer = cx.new(|cx| {
             TextField::new(cx)
@@ -1397,6 +1411,7 @@ impl Chat {
             };
             div()
                 .id(("vreply", id))
+                .keyboard()
                 .group("vreply")
                 .relative()
                 .flex()
@@ -1912,6 +1927,7 @@ impl Chat {
                     gallery = gallery.child(
                         div()
                             .id(("vimg", (m.id as usize).wrapping_mul(8) + i))
+                            .keyboard()
                             .w(theme::sp(w))
                             .h(theme::sp(h))
                             .rounded(theme::RADIUS_PANEL)
@@ -2231,6 +2247,7 @@ impl Chat {
             row = row.child(
                 div()
                     .id(("vreact", (m.id as usize).wrapping_mul(64) + i))
+                    .keyboard()
                     .flex()
                     .items_center()
                     .gap(theme::sp(4.))
@@ -2301,6 +2318,7 @@ impl Chat {
                 bar = bar.child(
                     div()
                         .id(("vtool-emoji", id * 4 + i))
+                        .keyboard()
                         .flex()
                         .items_center()
                         .justify_center()
@@ -2751,6 +2769,7 @@ impl Render for Chat {
         let jump = (!self.list.is_following_tail() && !self.messages.is_empty()).then(|| {
             div()
                 .id("vjump")
+                .keyboard()
                 .absolute()
                 .bottom(theme::sp(8.))
                 .left(theme::sp(16.))

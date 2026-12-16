@@ -9,6 +9,7 @@
 //! supplies ([`VoicePrefs::with_store`]). A store holds settings only; it
 //! carries no keys and signs nobody in.
 use super::{hotkeys, model, session::VoiceSession, style};
+use crate::ui::Keyboard as _;
 use crate::{
     theme,
     ui::{
@@ -179,6 +180,7 @@ fn modes(
         cards = cards.child(
             div()
                 .id((id, i))
+                .keyboard()
                 .role(gpui::Role::RadioButton)
                 .aria_toggled(gpui::Toggled::from(on))
                 .aria_label(label)
@@ -642,6 +644,7 @@ impl VoicePrefs {
             cards = cards.child(
                 div()
                     .id(("vs-mode", i))
+                    .keyboard()
                     .role(gpui::Role::RadioButton)
                     .aria_toggled(gpui::Toggled::from(on))
                     .aria_label(label)
@@ -1420,6 +1423,7 @@ impl VoicePrefs {
                             .child(
                                 div()
                                     .id(("vs-hotkey-keys", index))
+                                    .keyboard()
                                     .role(gpui::Role::Button)
                                     .aria_label(if capturing {
                                         format!("Press the keys for {label}")

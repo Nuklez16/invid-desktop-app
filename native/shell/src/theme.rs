@@ -247,6 +247,18 @@ pub fn focus_ring() -> Vec<BoxShadow> {
     }]
 }
 
+/// `:focus-visible` on a custom control: a 2px accent line inside its edge
+/// (an outer one would fill a control without a background).
+pub fn keyboard_ring() -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: colour(ACCENT),
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(2.),
+        inset: true,
+    }]
+}
+
 /// The 2px left edge of a mention or a selected row: `inset 2px 0 0 colour`.
 pub fn inset_left(colour_value: Rgba) -> Vec<BoxShadow> {
     vec![BoxShadow {

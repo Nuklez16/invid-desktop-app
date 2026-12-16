@@ -21,7 +21,12 @@ pub struct Root {
     messages: AnyView,
     voice: Option<AnyView>,
     focus_messages: Option<ui::Handler>,
+    focus_voice: Option<ui::Handler>,
+    /// Holds the keyboard while nothing else does, as a page's body does,
+    /// so Tab and the shortcuts work before anything is clicked.
+    focus: gpui::FocusHandle,
     _tracker: Option<Entity<Tracker>>,
+    _focus_lost: Option<gpui::Subscription>,
 }
 
 /// Options for the main window: frameless, 1280x800 unless a saved
@@ -62,7 +67,10 @@ impl Root {
             messages,
             voice: None,
             focus_messages: None,
+            focus_voice: None,
+            focus: cx.focus_handle(),
             _tracker: tracker,
+            _focus_lost: None,
         }
     }
 
@@ -118,6 +126,37 @@ impl Root {
         }
     }
 
+    /// Puts the keyboard in voice mode: when the mode opens, and when what
+    /// had the keyboard there goes away. Without somewhere to go, no
+    /// shortcut would work until the next click.
+    pub fn on_voice_shown(
+        &mut self,
+        run: impl Fn(&mut Window, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_voice = Some(std::rc::Rc::new(run));
+        cx.subscribe_in(&self.state, window, |this, _, event, window, cx| {
+            if matches!(event, crate::state::StateEvent::ModeChanged(Mode::Voice)) {
+                this.focus_mode(window, cx);
+            }
+        })
+        .detach();
+        self._focus_lost = Some(cx.on_focus_lost(window, Self::focus_mode));
+    }
+
+    fn focus_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let body = self.focus.clone();
+        let run = match self.state.read(cx).mode {
+            Mode::Voice => self.focus_voice.clone(),
+            Mode::Messages => None,
+        };
+        window.defer(cx, move |window, cx| match run {
+            Some(run) => run(window, cx),
+            None => window.focus(&body, cx),
+        });
+    }
+
     /// Called after Ctrl+1 shows messages mode, to put the keyboard there.
     pub fn on_messages_shortcut(&mut self, run: impl Fn(&mut Window, &mut App) + 'static) {
         self.focus_messages = Some(std::rc::Rc::new(run));
@@ -150,14 +189,8 @@ impl Root {
             return;
         }
         // Tab and Shift+Tab move among controls, as a browser did for 1.0.0.
-        // Dialogs keep the keyboard inside themselves before this; the
-        // legacy voice panel has its own traversal.
-        if key.key == "tab"
-            && !m.control
-            && !m.alt
-            && !m.platform
-            && self.state.read(cx).mode == Mode::Messages
-        {
+        // Dialogs keep the keyboard inside themselves before this.
+        if key.key == "tab" && !m.control && !m.alt && !m.platform {
             if m.shift {
                 window.focus_prev(cx);
             } else {
@@ -266,6 +299,14 @@ impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_rem_size(gpui::px(theme::REM * crate::state::UiScale::get(cx)));
         ui::layers::sweep(window, cx);
+        if window.focused(cx).is_none() {
+            let body = self.focus.clone();
+            window.defer(cx, move |window, cx| {
+                if window.focused(cx).is_none() {
+                    window.focus(&body, cx);
+                }
+            });
+        }
         let content = self.content(cx);
         let settings = self.voice_settings(cx);
         let menu = ui::context_menu::render_host(window, cx);
@@ -287,6 +328,7 @@ impl Render for Root {
             .capture_key_down(|_, _, cx| crate::screens::messages::model::input(cx))
             .capture_any_mouse_down(|_, _, cx| crate::screens::messages::model::input(cx))
             .on_mouse_move(|_, _, cx| crate::screens::messages::model::input(cx))
+            .child(div().absolute().size_0().track_focus(&self.focus))
             .child(self.titlebar.clone())
             .child(
                 div()

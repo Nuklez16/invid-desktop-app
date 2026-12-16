@@ -9,6 +9,7 @@ use super::{
     session::{self, VoiceSession},
     style,
 };
+use crate::ui::Keyboard as _;
 use crate::{
     theme,
     ui::{
@@ -177,6 +178,7 @@ impl VoiceScreen {
         let open = self.switcher;
         let trigger = div()
             .id("vserver-switch")
+            .keyboard()
             .flex()
             .flex_1()
             .items_center()
@@ -329,6 +331,7 @@ impl VoiceScreen {
                 .child(
                     div()
                         .id(("vswitcher-server", i))
+                        .keyboard()
                         .flex()
                         .flex_1()
                         .items_center()
@@ -387,6 +390,7 @@ impl VoiceScreen {
                     d.child(
                         div()
                             .id(("vswitcher-remove", i))
+                            .keyboard()
                             .flex()
                             .flex_none()
                             .items_center()
@@ -770,6 +774,7 @@ impl VoiceScreen {
             .child(
                 div()
                     .id(SharedString::from(format!("vcategory-{id}")))
+                    .keyboard()
                     .group("vcategory")
                     .flex()
                     .flex_1()
@@ -940,6 +945,7 @@ impl VoiceScreen {
         let icon_colour = if mine { theme::ONLINE } else { theme::TEXT_3 };
         let row = div()
             .id(SharedString::from(format!("vchannel-{id}")))
+            .keyboard()
             .flex()
             .items_center()
             .gap(theme::sp(8.))
@@ -1238,6 +1244,7 @@ impl VoiceScreen {
         };
         let row = div()
             .id(SharedString::from(format!("vmember-{id}")))
+            .keyboard()
             .group("vmember")
             .flex()
             .items_center()

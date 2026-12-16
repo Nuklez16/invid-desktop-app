@@ -377,7 +377,6 @@ impl VoiceScreen {
                 f.set_value(&value, cx);
                 f.set_placeholder(String::new(), cx);
             });
-            window.focus(&self.fields.ask.focus_handle(cx), cx);
         }
         let form = match &ask {
             Ask::NewChannel(kind, category) => {
@@ -611,7 +610,7 @@ impl VoiceScreen {
     pub(super) fn open_connect(
         &mut self,
         index: Option<usize>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let address = index
@@ -627,7 +626,6 @@ impl VoiceScreen {
             .address
             .update(cx, |f, cx| f.set_value(&address, cx));
         self.fields.password.update(cx, |f, cx| f.clear(cx));
-        window.focus(&self.fields.address.focus_handle(cx), cx);
         self.session.update(cx, |s, cx| s.open_connect(index, cx));
     }
 
@@ -1423,11 +1421,25 @@ impl Render for VoiceScreen {
         div()
             .id("voice-screen")
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
                 if e.is_held {
                     return;
                 }
                 let actions = this.session.read(cx).hotkeys.key(&e.keystroke);
+                // Ctrl+F searches, while a channel is on screen.
+                let m = e.keystroke.modifiers;
+                if actions.is_empty()
+                    && e.keystroke.key == "f"
+                    && (m.control || m.platform)
+                    && !m.alt
+                    && !m.shift
+                    && this
+                        .chat
+                        .update(cx, |chat, cx| chat.focus_search(window, cx))
+                {
+                    cx.stop_propagation();
+                    return;
+                }
                 for action in actions {
                     this.session.update(cx, |s, cx| s.hotkey(action, true, cx));
                 }

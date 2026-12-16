@@ -4,6 +4,7 @@
 //! Linux the desktop's own picker asks what to share, and the sound comes
 //! from an app picked here.
 use super::{pictures, session::VoiceSession, style};
+use crate::ui::Keyboard as _;
 use crate::{
     theme,
     ui::{Button, Icon, IconButton, Segmented, Select, Switch, overline},
@@ -413,6 +414,7 @@ impl Render for SharePanel {
                         tiles.push(
                             div()
                                 .id(("vshare-source", i))
+                                .keyboard()
                                 .flex()
                                 .flex_col()
                                 .gap(theme::sp(6.))

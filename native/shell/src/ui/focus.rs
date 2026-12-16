@@ -13,6 +13,17 @@ pub fn handle(id: impl Into<ElementId>, window: &mut Window, cx: &mut App) -> Fo
         .clone()
 }
 
+/// A custom control that Tab reaches, as 1.0.0's `<button>` was: Enter and
+/// Space click it, and the keyboard's focus shows as a ring around it.
+pub trait Keyboard: InteractiveElement + Sized {
+    fn keyboard(self) -> Self {
+        self.tab_index(0)
+            .focus_visible(|s| s.shadow(theme::keyboard_ring()))
+    }
+}
+
+impl<T: InteractiveElement> Keyboard for T {}
+
 /// Whether to draw the outline: focused, and the last input was the keyboard.
 pub fn visible(handle: &FocusHandle, window: &Window) -> bool {
     handle.is_focused(window) && window.last_input_was_keyboard()

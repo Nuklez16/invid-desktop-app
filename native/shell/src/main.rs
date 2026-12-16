@@ -157,8 +157,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// The new messages screen in the window's frame, with the legacy panel as
-/// voice mode until the voice screens exist.
+/// The messages and voice screens in the window's frame.
 fn wire_messages(
     window: &mut Window,
     state: gpui::Entity<invid_shell::state::AppState>,
@@ -234,7 +233,17 @@ fn wire_messages(
     let root = cx.new(|cx| {
         let mut root =
             invid_shell::root::Root::new(state, screen.clone().into(), Some(tracker), cx);
+        let voice = voice_screen.downgrade();
         root.set_voice(voice_screen.into(), cx);
+        root.on_voice_shown(
+            move |window, cx| {
+                if let Some(voice) = voice.upgrade() {
+                    window.focus(&gpui::Focusable::focus_handle(voice.read(cx), cx), cx);
+                }
+            },
+            window,
+            cx,
+        );
         let focus = screen.downgrade();
         root.on_messages_shortcut(move |window, cx| {
             if let Some(screen) = focus.upgrade() {

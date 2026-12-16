@@ -10,6 +10,7 @@ use super::{
     spelling::Speller,
 };
 use crate::theme::sp;
+use crate::ui::Keyboard as _;
 use crate::{
     theme,
     ui::{
@@ -1902,6 +1903,7 @@ impl ThreadView {
             let target = r.id;
             div()
                 .id(("reply", i))
+                .keyboard()
                 .flex()
                 .items_center()
                 .gap(sp(4.))
@@ -2000,6 +2002,7 @@ impl ThreadView {
                     let id = m.id;
                     div()
                         .id(("reaction", i * 64 + r))
+                        .keyboard()
                         .role(gpui::Role::Button)
                         .aria_label(SharedString::from(format!(
                             "{}, {} {}",
@@ -2214,6 +2217,7 @@ impl ThreadView {
                 d.child(
                     div()
                         .id(("tb-delete", i))
+                        .keyboard()
                         .role(gpui::Role::Button)
                         .aria_label("Delete")
                         .flex()
@@ -2655,6 +2659,7 @@ impl ThreadView {
                         .child(
                             div()
                                 .id(("pending-remove", n))
+                                .keyboard()
                                 .role(gpui::Role::Button)
                                 .aria_label(SharedString::from(format!("Remove {}", p.name)))
                                 .absolute()
@@ -2683,6 +2688,7 @@ impl ThreadView {
                     d.child(
                         div()
                             .id("pending-add")
+                            .keyboard()
                             .role(gpui::Role::Button)
                             .aria_label("Add another photo")
                             .flex()
@@ -2920,6 +2926,7 @@ fn attachment(
     match open {
         Some(id) => base
             .id(id)
+            .keyboard()
             .role(gpui::Role::Link)
             .aria_label(label)
             .cursor_pointer()

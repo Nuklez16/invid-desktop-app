@@ -8,6 +8,7 @@ use super::{
     screen::VoiceScreen,
     style,
 };
+use crate::ui::Keyboard as _;
 use crate::{
     theme,
     ui::{
@@ -561,6 +562,7 @@ pub fn render(
                 .child(
                     div()
                         .id(("vrole-pick", i))
+                        .keyboard()
                         .flex()
                         .flex_1()
                         .items_center()
@@ -774,7 +776,7 @@ fn edit_pane(
                 } else {
                     gpui::Toggled::False
                 })
-                .when(enabled, |d| d.cursor_pointer())
+                .when(enabled, |d| d.cursor_pointer().keyboard())
         };
         swatches = swatches.child(
             swatch(
@@ -821,6 +823,7 @@ fn edit_pane(
         let open = r.picker && enabled;
         let trigger = div()
             .id("vrole-colour-custom")
+            .keyboard()
             .flex_none()
             .w(theme::sp(36.))
             .h(theme::sp(30.))

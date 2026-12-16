@@ -8,6 +8,7 @@ use super::{
     thread::ThreadView,
 };
 use crate::theme::sp;
+use crate::ui::Keyboard as _;
 use crate::{
     theme,
     ui::{Avatar, Button, IconButton, IconButtonSize, context_menu, overline},
@@ -151,6 +152,7 @@ pub fn panel(
             .children(shown.into_iter().enumerate().map(|(n, key)| {
                 let base = div()
                     .id(("details-photo", n))
+                    .keyboard()
                     .size(sp(tile))
                     .overflow_hidden()
                     .border_1()

@@ -40,6 +40,7 @@ pub use chips::{Chip, chips_box};
 pub use confirm::{Confirm, ConfirmDialog};
 pub use dialog::Dialog;
 pub use empty::EmptyState;
+pub use focus::Keyboard;
 pub use icon::Icon;
 pub use icon_button::{IconButton, IconButtonSize};
 pub use label::{Spaced, display_title, overline};

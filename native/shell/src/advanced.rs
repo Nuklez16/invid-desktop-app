@@ -13,18 +13,13 @@ use invid_shell::{
 use std::rc::Rc;
 
 /// What Advanced lists under Keyboard shortcuts.
-pub const SHORTCUTS: [(&str, &str); 12] = [
+pub const SHORTCUTS: [(&str, &str); 7] = [
     ("Ctrl+1", "Messages"),
     ("Ctrl+2", "Voice"),
-    ("Shift+F10", "Open the menu for the focused item"),
+    ("Tab", "Move to the next control, or back with Shift"),
     ("Esc", "Close the newest menu, dialog or banner"),
-    ("Ctrl+M", "Mute or unmute"),
-    ("Ctrl+D", "Deafen or undeafen"),
-    ("Ctrl+H", "Leave voice"),
-    ("Ctrl+Enter", "Connect to the selected server"),
-    ("Ctrl+N", "Add a server"),
-    ("Ctrl+F", "Search loaded channel messages"),
-    ("Page Up", "Load older channel messages"),
+    ("Shift+F10", "Open the menu for a conversation or message"),
+    ("Ctrl+F", "Search the open voice server channel"),
     ("Shift+Enter", "Insert a line break in a message"),
 ];
 

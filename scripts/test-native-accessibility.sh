@@ -78,40 +78,49 @@ main=$(window '^Invid$')
 wait_for_name 'Username or email'
 wait_for_name 'Password'
 wait_for_name 'Log in'
-# The legacy voice panel, until the new voice screens replace it.
+# The voice screen, reached and used by keyboard, names what it shows.
 xdotool windowfocus "$main" key ctrl+2
-wait_for_name 'Add server'
-xdotool windowfocus "$main" key ctrl+n
-wait_for_name 'Server address · example.com, example.com:9000 or [::1]:9987'
-xdotool type --delay 25 'voice.invalid:9987'
-xdotool key Return
-wait_for_name 'Display name · optional, Enter to skip'
-xdotool type --delay 25 'Caf'
-xdotool key --delay 70 Multi_key apostrophe e
-# Clear a second composed character as one grapheme.
-xdotool key --delay 70 Multi_key asciitilde n BackSpace
-xdotool type --delay 25 ' bookmark'
-xdotool key Return
-wait_for_name 'Café bookmark'
-saved="$XDG_DATA_HOME/au.invid.desktop/native-servers-v1.sealed"
-test -s "$saved"
-if grep -aEq 'voice[.]invalid|Café bookmark' "$saved"; then exit 1; fi
-xdotool key Delete
-sleep 0.4
-xdotool key Return
+wait_for_name 'Switch server'
+wait_for_name 'Connect to a server'
+xdotool key Tab Tab Return
+wait_for_name 'Connect to a voice server'
+wait_for_name 'Server address'
+xdotool type --delay 25 'voice.invalid'
+xdotool key Escape
 for _ in {1..60}; do
   read_tree
-  if [[ $items != *"'Café bookmark',"* && $items == *"'Add server',"* ]]; then break; fi
+  if [[ $items != *"'Server address',"* ]]; then break; fi
   sleep 0.1
 done
-[[ $items != *"'Café bookmark',"* && $items == *"'Add server',"* ]]
+[[ $items != *"'Server address',"* ]]
+# The keyboard comes back from the dialog: Ctrl+1 still works.
 xdotool key ctrl+1
 wait_for_name 'Username or email'
-xdotool type --delay 25 'fixture'
+# XKB Compose writes the accented letter, and BackSpace removes a composed
+# letter whole: the field then looks as if the word had been typed directly.
+# Leaving the field each time keeps its blinking caret out of the pictures.
+field() {
+  xdotool key Tab
+  sleep 0.4
+  import -window "$main" "$HOME/field-$1.png"
+  xdotool key shift+Tab
+}
+field empty
+xdotool type --delay 25 'Caf'
+xdotool key --delay 70 Multi_key apostrophe e
+xdotool key --delay 70 Multi_key asciitilde n BackSpace
+field composed
+xdotool key ctrl+a BackSpace
+field cleared
+xdotool type --delay 50 'Café'
+field typed
+compare -metric AE "$HOME/field-empty.png" "$HOME/field-cleared.png" null:
+compare -metric AE "$HOME/field-composed.png" "$HOME/field-typed.png" null:
+if compare -metric AE "$HOME/field-empty.png" "$HOME/field-typed.png" null:; then exit 1; fi
 xdotool key Tab
 xdotool type --delay 25 'private-fixture-2486'
 sleep 0.4
 read_tree
 [[ $items == *"'Password',"* && $items != *private-fixture-2486* ]]
-echo "XKB composition, saved-server actions and protected sign-in accessibility passed."
+echo "Voice screen names and keyboard, XKB composition and protected sign-in accessibility passed."
 TEST

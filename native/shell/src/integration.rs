@@ -314,4 +314,28 @@ mod tests {
         assert!(!take_activation(dir.path()));
         assert_eq!(fs::read(path).unwrap(), b"keep");
     }
+
+    /// Run by scripts/test-native-profile.sh in a private home: this changes
+    /// the desktop's real autostart entry.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs a private XDG_CONFIG_HOME"]
+    fn autostart_entry_is_written_and_removed() {
+        let config = dirs::config_dir().unwrap();
+        assert!(
+            config.starts_with(std::env::temp_dir()),
+            "not a private home"
+        );
+        let entry = config.join("autostart/Invid Desktop.desktop");
+        assert!(!entry.exists() && !autostart_enabled().unwrap());
+        set_autostart(true).unwrap();
+        assert!(autostart_enabled().unwrap());
+        let text = fs::read_to_string(&entry).unwrap();
+        assert!(
+            text.lines()
+                .any(|l| l.starts_with("Exec=") && l.ends_with(" --hidden"))
+        );
+        set_autostart(false).unwrap();
+        assert!(!entry.exists() && !autostart_enabled().unwrap());
+    }
 }

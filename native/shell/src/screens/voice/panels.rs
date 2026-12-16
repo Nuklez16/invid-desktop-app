@@ -7,6 +7,7 @@ use super::{
     screen::Panel,
     style,
 };
+use crate::ui::Keyboard as _;
 use crate::{
     theme,
     ui::{Avatar, EmptyState, Icon, IconButton, Presence, overline},
@@ -331,6 +332,7 @@ fn search(view: &View, cx: &mut Context<Chat>) -> AnyElement {
         out = out.child(
             div()
                 .id(("vhit", i))
+                .keyboard()
                 .flex()
                 .flex_col()
                 .gap(theme::sp(4.))
@@ -432,6 +434,7 @@ fn threads_list(view: &View, cx: &mut Context<Chat>) -> AnyElement {
                 let id = thread.id.clone();
                 div()
                     .id(("vthread", i))
+                    .keyboard()
                     .flex()
                     .items_center()
                     .gap(theme::sp(8.))
@@ -974,6 +977,7 @@ fn member_item(
             };
             div()
                 .id(("vmrow", id as usize))
+                .keyboard()
                 .flex()
                 .items_center()
                 .gap(theme::sp(10.))
@@ -1294,6 +1298,7 @@ fn info(view: &View, cx: &mut Context<Chat>) -> AnyElement {
         .child(
             div()
                 .id("vinfo-text")
+                .keyboard()
                 .flex()
                 .flex_col()
                 .flex_1()
@@ -1385,6 +1390,7 @@ fn description_body(text: String, cx: &mut Context<Chat>) -> AnyElement {
             let open = url.clone();
             div()
                 .id(("vinfo-reveal", i))
+                .keyboard()
                 .flex()
                 .flex_none()
                 .items_center()

@@ -7,6 +7,7 @@ use super::{
     share::{self, SharePanel},
     style,
 };
+use crate::ui::Keyboard as _;
 use crate::{
     theme,
     ui::{
@@ -181,6 +182,7 @@ impl VoiceBar {
         };
         let where_button = div()
             .id("voicebar-where")
+            .keyboard()
             .flex()
             .flex_1()
             .items_center()

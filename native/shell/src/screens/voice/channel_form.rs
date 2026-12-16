@@ -7,6 +7,7 @@ use super::{
     model,
     screen::{NewKind, VoiceScreen, field_label},
 };
+use crate::ui::Keyboard as _;
 use crate::{
     theme,
     ui::{Button, Dialog, FieldChrome, Icon, Select, Slider, Switch, TextField},
@@ -261,7 +262,6 @@ impl ChannelForm {
             cx.subscribe_in(&form.name, window, renders),
             cx.subscribe_in(&form.limit, window, renders),
         ];
-        window.focus(&form.name.focus_handle(cx), cx);
         form
     }
 
@@ -457,6 +457,7 @@ pub fn render(
             kinds = kinds.child(
                 div()
                     .id(("vform-kind", i))
+                    .keyboard()
                     .role(gpui::Role::RadioButton)
                     .aria_toggled(gpui::Toggled::from(on))
                     .aria_label(label)
@@ -572,6 +573,7 @@ pub fn render(
             grid = grid.child(
                 div()
                     .id(("vform-icon", i))
+                    .keyboard()
                     .role(gpui::Role::RadioButton)
                     .aria_toggled(gpui::Toggled::from(on))
                     .aria_label(*label)
