@@ -752,8 +752,10 @@ impl Chat {
         &mut self,
         view: &View,
         channel: &model::Channel,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let search_focused = self.search.read(cx).is_focused(window);
         let mine = view.voice.channel.as_deref() == Some(channel.id);
         let offline = view.community.service != invid_core::community::Service::Running;
         let locked = channel.voice && !channel.allowed;
@@ -931,8 +933,11 @@ impl Chat {
                             .text_size(theme::TEXT_META)
                             .text_color(theme::TEXT_3)
                             .child(
+                                // `.vseal`: 2px in.
                                 div()
                                     .id("vseal")
+                                    .ml(theme::sp(2.))
+                                    .flex()
                                     .role(gpui::Role::Image)
                                     .aria_label("End-to-end encrypted")
                                     .tooltip(crate::ui::tooltip("End-to-end encrypted"))
@@ -970,23 +975,33 @@ impl Chat {
                     ),
             )
             .child(
+                // `.voice__channel-tools`: 2px apart.
                 div()
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(theme::sp(4.))
+                    .gap(theme::sp(2.))
                     .child(
+                        // `.vsearch`: 200px, 280px with the soft ring while
+                        // it has the focus.
                         div()
                             .flex()
                             .items_center()
                             .gap(theme::sp(6.))
-                            .w(theme::sp(200.))
+                            .w(theme::sp(if search_focused { 280. } else { 200. }))
+                            .flex_shrink(1.)
+                            .min_w(theme::sp(120.))
                             .h(theme::sp(32.))
-                            .px(theme::sp(10.))
-                            .mr(theme::sp(2.))
+                            .px(theme::sp(8.))
+                            .mr(theme::sp(4.))
                             .rounded(theme::RADIUS_CONTROL)
                             .border_1()
-                            .border_color(theme::CONTROL_BORDER)
+                            .border_color(if search_focused {
+                                theme::ACCENT
+                            } else {
+                                theme::CONTROL_BORDER
+                            })
+                            .when(search_focused, |d| d.shadow(theme::focus_ring()))
                             .bg(theme::SUNKEN)
                             .child(Icon::new("search").size(theme::sp(16.)).color(theme::TEXT_3))
                             .child(div().flex_1().min_w_0().child(self.search.clone())),
@@ -1003,7 +1018,8 @@ impl Chat {
                             .active(panel == Some(Panel::Info))
                             .on_click(cx.listener(toggle(Panel::Info))),
                     )
-                    .child(more),
+                    // `.vbadged`: 2px further along.
+                    .child(div().ml(theme::sp(2.)).child(more)),
             )
             .when(channel.voice && (mine || !locked), |d| {
                 d.child(div().flex().items_center().pl(theme::sp(12.)).border_l_1().border_color(theme::BORDER).child(if mine {
@@ -2534,7 +2550,7 @@ impl Render for Chat {
         let empty = self.messages.is_empty()
             && !view.text.loading
             && view.text.channel.as_deref() == Some(shown.as_str());
-        let header = self.header(&view, &channel, cx);
+        let header = self.header(&view, &channel, window, cx);
         let weak: WeakEntity<Self> = cx.entity().downgrade();
         let messages = list(self.list.clone(), move |ix, _, cx| {
             weak.update(cx, |chat, cx| chat.line(ix, cx))

@@ -543,6 +543,7 @@ pub fn render(
                 } else {
                     theme::CONTROL_BORDER
                 })
+                .when(focused, |d| d.shadow(theme::focus_ring()))
                 .bg(theme::SUNKEN)
                 .child(Icon::new(lead).size(theme::sp(20.)).color(theme::TEXT_3))
                 .child(div().flex_1().min_w_0().child(form.name.clone())),
