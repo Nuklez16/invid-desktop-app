@@ -1,4 +1,7 @@
-"""Coordinate the reviewed 1.1.0 release from the existing Linux signing host."""
+"""Publish a reviewed desktop release from the Linux release host.
+
+The voice server has its own releases; nothing here builds or changes it.
+"""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
@@ -12,18 +15,20 @@ import tempfile
 import time
 
 sys.dont_write_bytecode = True
-from fixture import ORIGIN, PACKAGES, VERSION, candidate, digest
+from fixture import ORIGIN, PACKAGES, PREVIOUS, PREVIOUS_DIGESTS, VERSION, candidate, digest
 
 DESKTOP = Path(__file__).resolve().parents[2]
-SERVER = DESKTOP.parent / "invid-voice-server"
 OWNER = "Nuklez16"
 TAG = "v" + VERSION
+NOTES = DESKTOP / f"docs/native/{VERSION}-notes.md"
 LEGACY = {
     "linux-x64": "664f89a52bd22128a60071cf17ae19abc0615d95d99ef7500335efadbfcbc02e",
     "windows-x64": "4dba7b644e9f471d11b98ccfdec089275edcd58c8959ce90df7efc2420974316",
     "voice-server": "ffd9ae21244ccfc4da9bad9af66d1bb3d9facab1c051c226994145153207b309",
 }
-CI = {DESKTOP: {"frontend", "native", "native-linux", "session-policy"}, SERVER: {"test", "linux-package"}}
+CI = {"frontend", "native", "native-linux", "session-policy"}
+REHEARSALS = {"provenance"} | {f"installed ({target}, from {old})" for old in ("1.0.0", PREVIOUS) for target in (
+    "windows-2025, windows", "windows-2022, windows", "ubuntu-24.04, deb", "ubuntu-24.04, rpm", "ubuntu-24.04, appimage")}
 
 
 def require(ok, message):
@@ -107,7 +112,7 @@ def ready(repo, number, expected, wait):
         require(api(repo, f"git/commits/{sha}")["tree"]["sha"] ==
                 cmd(repo, "git", "rev-parse", expected + "^{tree}"), "Unreviewed merge changes")
         runs = api(repo, f"actions/workflows/ci.yml/runs?branch=master&event=push&head_sha={sha}")["workflow_runs"]
-        if runs and verify_run(repo, sha, "ci", runs[0]["id"], "push", CI[repo]):
+        if runs and verify_run(repo, sha, "ci", runs[0]["id"], "push", CI):
             return sha
     return wait_until(check, timeout=86400 if wait else 0, interval=60)
 
@@ -174,7 +179,7 @@ def github_desktop(sha, assets, temp):
     existing = next((r for r in releases if r["tag_name"] == TAG), None)
     if not existing:
         cmd(DESKTOP, *args, "create", TAG, "--verify-tag", "--draft",
-            "--title", f"Invid Desktop {VERSION}", "--notes-file", "docs/native/1.1.0-testing.md", *map(str, assets))
+            "--title", f"Invid Desktop {VERSION}", "--notes-file", str(NOTES), *map(str, assets))
     release = next(r for r in api(DESKTOP, "releases?per_page=100") if r["tag_name"] == TAG)
     require(sorted(a["name"] for a in release["assets"]) == sorted(p.name for p in assets),
             "Unexpected GitHub asset list")
@@ -209,128 +214,85 @@ def remote_hash(url):
         return digest(Path(body.name))
 
 
-def verify_server(directory):
-    data = public("voice-server/stable-v1.json").decode()
-    manifest = json.loads(cmd(SERVER, "node", "--input-type=module", "-e",
-        'import fs from "node:fs"; import { readFeed } from "./src/updater.ts";'
-        'console.log(JSON.stringify(readFeed(fs.readFileSync(0,"utf8"))))', data=data))
-    require(manifest["version"] == VERSION, "Server feed is not live")
-    for platform, ext in [("linux-x64", "tar.gz"), ("win-x64", "zip")]:
-        path = directory / f"invid-voice-server-{VERSION}-{platform}.{ext}"
-        entry = manifest["packages"][platform]
-        require(entry["sha256"] == digest(path) == remote_hash(entry["url"]), "Public server payload differs")
-    require(not api(SERVER, "releases/tags/" + TAG)["draft"], "Server release is still a draft")
+def previous_feed(prefix):
+    """The stable feed must still offer exactly what the rehearsals started from."""
+    feed = json.loads(public(prefix + "/stable-v1.json"))
+    require(feed["version"] == PREVIOUS, f"{prefix} does not offer {PREVIOUS}")
+    for kind, (_, platform, suffix, _) in PACKAGES.items():
+        if (prefix == "windows-x64") == (kind == "windows"):
+            require(feed["platforms"][platform]["url"] ==
+                    f"{ORIGIN}/{prefix}/{PREVIOUS}/InvidDesktop-{PREVIOUS_DIGESTS[kind]}-{suffix}",
+                    f"Unexpected {PREVIOUS} package for {kind}")
 
 
 def promote(args, state, scratch, expected):
-    prs = {DESKTOP: args.desktop_pr, SERVER: args.server_pr}
+    def approval(wait=False):
+        require(baseline(DESKTOP) == expected, "Local revision changed")
+        return ready(DESKTOP, args.pr, expected, wait)
 
-    def approval(repo, wait=False):
-        require(baseline(repo) == expected[repo], "Local revision changed")
-        return ready(repo, prs[repo], expected[repo], wait)
-
-    revisions = {repo: approval(repo, args.watch) for repo in CI}
+    revision = approval(args.watch)
     require(cmd(DESKTOP, "gh", "api", "user", "--jq", ".login") == OWNER, "Owner credentials required")
+    require(NOTES.is_file(), "Write the release notes first")
     bridges()
-    server_tool = SERVER / "packaging/publish.ts"
-    require(all(flag in server_tool.read_text() for flag in ("--preflight", "--artifacts", "--fixture")),
-            "Outdated server publisher")
-    for repo in CI:
-        require(approval(repo) == revisions[repo], "Review changed")
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        package = pool.submit(dispatch, SERVER, revisions[SERVER], "release", {}, {"package"}, state, "server")
-        desktops = {p: pool.submit(dispatch, DESKTOP, revisions[DESKTOP], p + "-release",
-                     {"signed_candidate": True}, {"sign"}, state, p) for p in ("windows", "linux")}
-        build = package.result()
-        runs = {p: job.result() for p, job in desktops.items()}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = {p: pool.submit(dispatch, DESKTOP, revision, p + "-release",
+                {"signed_candidate": True}, {"sign"}, state, p) for p in ("windows", "linux")}
+        runs = {p: job.result() for p, job in jobs.items()}
     files = scratch / "desktop"
-    server_files = scratch / "server"
-    download(SERVER, build, "packages", server_files)
-    require((server_files / "BUILD_COMMIT").read_text().strip() == revisions[SERVER], "Server package source mismatch")
     for p, number in runs.items():
         download(DESKTOP, number, f"invid-desktop-{p}-x64", files)
-    bind_artifacts(state, [files, server_files])
+    bind_artifacts(state, [files])
     cmd(DESKTOP, "cargo", "build", "--manifest-path", "native/Cargo.toml", "--locked", "--release",
         "-p", "invid-update", capture=False)
     feeds, assets = validate_desktop(files)
-    for prefix, expected_feed in feeds.items():
-        old = public(prefix + "/stable-v1.json")
-        require(hashlib.sha256(old).hexdigest() == LEGACY[prefix] or json.loads(old) == expected_feed,
-                "Unexpected current desktop feed")
-    # The server publisher must run at the approved merge commit. A temporary
-    # worktree leaves local development files and dependencies untouched.
-    cmd(SERVER, "git", "fetch", "origin", "master")
-    release = scratch / "source"
-    cmd(SERVER, "git", "worktree", "add", "--detach", str(release), revisions[SERVER])
-    try:
-        publisher = ["node", "packaging/publish.ts", "--artifacts", str(server_files)]
-        cmd(release, *publisher, "--preflight", capture=False)
-        fixture = state / "signed.json"
-        if not fixture.exists():
-            cmd(release, *publisher, "--fixture", str(fixture), capture=False)
-        cmd(release, *publisher, "--signed", str(fixture), "--preflight", capture=False)
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            service = pool.submit(dispatch, SERVER, revisions[SERVER], "release",
-                    {"candidate_run": str(build), "signed_fixture": fixture.read_text()},
-                    {"native-inputs"} | {f"native-upgrade ({os_name}, {mode})" for os_name, mode in [
-                        ("ubuntu-24.04", "bookworm"), ("ubuntu-24.04", "trixie"),
-                        ("windows-2022", "Service"), ("windows-2025", "Service"), ("windows-2025", "Tray")]},
-                    state, "server-installed")
-            client = pool.submit(dispatch, DESKTOP, revisions[DESKTOP], "native-upgrade",
-                    {k + "_run": str(v) for k, v in runs.items()},
-                    {"provenance", "installed (windows-2025, windows)", "installed (windows-2022, windows)",
-                     "installed (ubuntu-24.04, deb)", "installed (ubuntu-24.04, rpm)",
-                     "installed (ubuntu-24.04, appimage)"}, state, "desktop-installed")
-            service.result()
-            client.result()
-        bind_artifacts(state, [files, server_files])
-        cmd(DESKTOP, "bash", "scripts/test-native-desktop.sh", capture=False)
-        cmd(DESKTOP, "bash", "scripts/release/returning.sh", str(server_files / f"invid-voice-server-{VERSION}-linux-x64.tar.gz"), capture=False)
-        bridges()
-        for repo in CI:
-            require(approval(repo) == revisions[repo], "Release target changed")
-        require(baseline(SERVER) == expected[SERVER], "Server source changed")
-        tag(SERVER, revisions[SERVER])
-        cmd(release, *publisher, "--signed", str(fixture), "--github", "--notes", str(DESKTOP / "docs/native/1.1.0-testing.md"), capture=False)
-        verify_server(server_files)
-        cmd(DESKTOP, "bash", "scripts/release/returning.sh",
-            str(server_files / f"invid-voice-server-{VERSION}-linux-x64.tar.gz"), capture=False)
-        bridges()
-        require(approval(DESKTOP) == revisions[DESKTOP], "Desktop target changed")
-        github_desktop(revisions[DESKTOP], assets, scratch)
-        for p in ("linux", "windows"):
+    for prefix, feed in feeds.items():
+        # A retry may find this release already in one of the feeds.
+        if json.loads(public(prefix + "/stable-v1.json")) != feed:
+            previous_feed(prefix)
+    dispatch(DESKTOP, revision, "native-upgrade", {k + "_run": str(v) for k, v in runs.items()},
+             REHEARSALS, state, "installed")
+    bind_artifacts(state, [files])
+    for script in ("test-native-desktop.sh", "test-native-profile.sh", "test-native-accessibility.sh"):
+        cmd(DESKTOP, "bash", "scripts/" + script, capture=False)
+    bridges()
+    require(approval() == revision, "Release target changed")
+    if not args.publish:
+        print("Every check passed. Nothing was published; add --publish to release.")
+        return
+    github_desktop(revision, assets, scratch)
+    for p in ("linux", "windows"):
+        prefix = p + "-x64"
+        if json.loads(public(prefix + "/stable-v1.json")) != feeds[prefix]:
             cmd(DESKTOP, "bash", "scripts/publish-local.sh", str(runs[p]), str(files), capture=False)
-            require(json.loads(public(p + "-x64/stable-v1.json")) == feeds[p + "-x64"], "Public feed mismatch")
-            for kind in PACKAGES:
-                file, _, entry = candidate(files, kind)
-                if entry["url"].startswith(ORIGIN + "/" + p + "-x64/"):
-                    require(remote_hash(entry["url"]) == digest(file), "Public desktop bytes differ")
-            bridges()
-    finally:
-        cmd(SERVER, "git", "worktree", "remove", str(release))
+        require(json.loads(public(prefix + "/stable-v1.json")) == feeds[prefix], "Public feed mismatch")
+        for kind in PACKAGES:
+            file, _, entry = candidate(files, kind)
+            if entry["url"].startswith(f"{ORIGIN}/{prefix}/"):
+                require(remote_hash(entry["url"]) == digest(file), "Public desktop bytes differ")
+        bridges()
+    print(f"The GitHub release and both {VERSION} desktop feeds are verified.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--desktop-pr", type=int)
-    parser.add_argument("--server-pr", type=int)
-    parser.add_argument("--promote", action="store_true", help="Publish the owner-merged pair after all gates")
-    parser.add_argument("--watch", action="store_true", help="Wait up to 24h for each merge and master CI")
+    parser.add_argument("--pr", type=int, help="The merged develop to master pull request")
+    parser.add_argument("--watch", action="store_true", help="Wait up to 24h for the merge and master's CI")
+    parser.add_argument("--publish", action="store_true", help="Publish once every check has passed")
     args = parser.parse_args()
-    if not args.promote:
+    if not args.pr:
+        require(not args.publish, "Name the release PR")
         bridges()
-        print("Read-only preflight. No dispatches, tags or updates.")
+        for prefix in ("linux-x64", "windows-x64"):
+            previous_feed(prefix)
+        print("Read-only check of the public feeds. Nothing was built or changed.")
         return
-    require(args.desktop_pr and args.server_pr, "Both release PRs are required")
     os.umask(0o077)
-    os.environ.setdefault("TMPDIR", tempfile.gettempdir())
-    expected = {repo: baseline(repo) for repo in CI}
-    state = Path.home() / ".local/state/invid-release" / VERSION / "-".join(expected.values())
+    expected = baseline(DESKTOP)
+    state = Path.home() / ".local/state/invid-release" / VERSION / expected
     state.mkdir(parents=True, exist_ok=True)
     with (state.parent / "lock").open("a") as lock, tempfile.TemporaryDirectory() as tmp:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         promote(args, state, Path(tmp), expected)
-    print("Both GitHub releases and all three stable feeds verified.")
 
 
 if __name__ == "__main__":

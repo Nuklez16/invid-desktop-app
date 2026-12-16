@@ -2,7 +2,7 @@
 
 [Desktop PR 71](https://github.com/Nuklez16/invid-desktop-app/pull/71) and [voice PR 27](https://github.com/Nuklez16/invid-voice-server/pull/27) are a pair. The release host checks both clean develop checkouts. The owner must review and merge both PRs on GitHub. Use a merge commit. Branch protection requires passing checks and an up-to-date branch. GitHub cannot accept a self-review from the account that authored the PRs. The coordinator uses the owner's recorded merge of each PR as authorization.
 
-The 1.1.0 release completed on 16 December 2026. The commands below document the release at the reviewed revisions. Do not rerun promotion for an already published version.
+The 1.1.0 release completed on 16 December 2026. The commands below document the release at the reviewed revisions. Do not rerun promotion for an already published version. The coordinator, `scripts/release/pair.py`, is kept in the `v1.1.0` tag; desktop releases now use [release.md](release.md).
 
 ## Release host
 
