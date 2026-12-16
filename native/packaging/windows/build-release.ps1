@@ -23,6 +23,8 @@ try {
 } finally {
     $reader.Dispose()
 }
+$icons = Add-Type -PassThru -Name Icons -Namespace Invid -MemberDefinition '[DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern uint ExtractIconExW(string file, int index, IntPtr[] large, IntPtr[] small, uint count);'
+if ($icons::ExtractIconExW($app, -1, $null, $null, 0) -lt 1) { throw 'The app has no icon.' }
 
 $tool = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ('nsis-' + [guid]::NewGuid()))
 $archive = Join-Path $tool.FullName 'nsis.zip'

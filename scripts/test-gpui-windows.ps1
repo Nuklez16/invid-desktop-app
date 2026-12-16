@@ -8,6 +8,8 @@ $seed = (Resolve-Path "target/debug/examples/seed_profile.exe").Path
 $bytes = [IO.File]::ReadAllBytes($exe)
 if ([BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 0x3c) + 92) -ne 2) { throw 'The app is built as a console program.' }
 Remove-Variable bytes
+$icons = Add-Type -PassThru -Name Icons -Namespace Invid -MemberDefinition '[DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern uint ExtractIconExW(string file, int index, IntPtr[] large, IntPtr[] small, uint count);'
+if ($icons::ExtractIconExW($exe, -1, $null, $null, 0) -lt 1) { throw 'The app has no icon.' }
 # Use the same UI Automation provider a screen reader uses, restricted to the
 # windows of the process under test.
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing

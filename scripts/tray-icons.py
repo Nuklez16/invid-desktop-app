@@ -3,11 +3,15 @@
 builds in (src-tauri/icons/tray-*.rgba). Standard library only.
 
     python3 scripts/tray-icons.py <folder>
+    python3 scripts/tray-icons.py app
 
 <folder> holds the design's voice.png, speaking.png, muted.png,
 muted-unread.png and deafened.png. The design has no deafened icon with the
 unread dot, so it is made here as the designer made muted-unread: the dot and
 the gap around it, taken from muted-unread, over the deafened icon.
+
+"app" makes tray-app.rgba and tray-app-unread.rgba, the ones the app shows:
+the taskbar's picture (32x32.png), plain and with the unread dot.
 """
 import hashlib
 import struct
@@ -20,6 +24,8 @@ SIZE = 32
 # The unread dot of the design's muted-unread icon: centre, and the radius
 # of the dot together with the transparent gap around it.
 DOT_CENTRE, DOT_REACH = 24.0, 9.5
+# The dot alone, for a picture that has no design with one.
+DOT_RADIUS, DOT_COLOUR = 7.0, (0xF4, 0x21, 0x43)
 
 
 def read_png(path: Path) -> bytes:
@@ -100,12 +106,32 @@ def with_dot(base: bytes, plain: bytes, dotted: bytes) -> bytes:
     return bytes(out)
 
 
+def drawn_dot(base: bytes) -> bytes:
+    """Base with the unread dot drawn on it, inside a clear ring."""
+    out = bytearray(base)
+    for y in range(SIZE):
+        for x in range(SIZE):
+            away = ((x + 0.5 - DOT_CENTRE) ** 2 + (y + 0.5 - DOT_CENTRE) ** 2) ** 0.5
+            dot = min(max(DOT_RADIUS + 0.5 - away, 0), 1)
+            outside = min(max(away - DOT_REACH + 0.5, 0), 1)
+            at = (y * SIZE + x) * 4
+            if dot > 0:
+                out[at:at + 4] = bytes([*DOT_COLOUR, round(255 * dot)])
+            else:
+                out[at + 3] = round(base[at + 3] * outside)
+    return bytes(out)
+
+
 def main() -> None:
     if len(sys.argv) != 2:
         raise SystemExit(__doc__)
-    folder = Path(sys.argv[1])
-    design = {name: read_png(folder / f"{name}.png") for name in ("voice", "speaking", "muted", "muted-unread", "deafened")}
-    design["deafened-unread"] = with_dot(design["deafened"], design["muted"], design["muted-unread"])
+    if sys.argv[1] == "app":
+        app = read_png(ICONS / "32x32.png")
+        design = {"app": app, "app-unread": drawn_dot(app)}
+    else:
+        folder = Path(sys.argv[1])
+        design = {name: read_png(folder / f"{name}.png") for name in ("voice", "speaking", "muted", "muted-unread", "deafened")}
+        design["deafened-unread"] = with_dot(design["deafened"], design["muted"], design["muted-unread"])
     for name, pixels in design.items():
         target = ICONS / f"tray-{name}.rgba"
         target.write_bytes(pixels)

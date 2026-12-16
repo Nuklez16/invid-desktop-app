@@ -43,10 +43,12 @@ mod platform {
     }
 }
 
+// The taskbar's picture, made by scripts/tray-icons.py.
 #[cfg(any(target_os = "linux", windows))]
-const ICON: &[u8; 32 * 32 * 4] = include_bytes!("../../../src-tauri/icons/tray.rgba");
+const ICON: &[u8; 32 * 32 * 4] = include_bytes!("../../../src-tauri/icons/tray-app.rgba");
 #[cfg(any(target_os = "linux", windows))]
-const UNREAD_ICON: &[u8; 32 * 32 * 4] = include_bytes!("../../../src-tauri/icons/tray-unread.rgba");
+const UNREAD_ICON: &[u8; 32 * 32 * 4] =
+    include_bytes!("../../../src-tauri/icons/tray-app-unread.rgba");
 #[cfg(any(target_os = "linux", windows))]
 const TITLE: &str = "Invid";
 // 1.0.0's tray menu (TrayMenu.tsx); Windows draws it itself

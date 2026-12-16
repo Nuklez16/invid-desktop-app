@@ -34,5 +34,8 @@ ashpd = { version = "=0.14.3", default-features = false, features = ["async-io",
 ksni = { version = "=0.3.6", default-features = false, features = ["async-io"] }
 rustix = { version = "1", features = ["process"] }
 
+[build-dependencies]
+embed-resource = "=3.0.12"
+
 [dev-dependencies]
 gpui = { version = "=0.3.0", features = ["test-support"] }

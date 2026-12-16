@@ -3600,6 +3600,7 @@ version = "1.2.1"
 dependencies = [
  "ashpd 0.14.3",
  "dirs",
+ "embed-resource",
  "futures-channel",
  "futures-util",
  "global-hotkey",
