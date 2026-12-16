@@ -393,7 +393,11 @@ pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
             None,
             Some(ended(Ended::Kicked("Being rude in Lobby.".into()))),
         ),
-        "vstate-banned" => (outage(), None, Some(ended(Ended::Banned(String::new())))),
+        "vstate-banned" => (
+            outage(),
+            None,
+            Some(ended(Ended::Banned("spamming the lobby".into()))),
+        ),
         "vstate-password" => (
             outage(),
             None,

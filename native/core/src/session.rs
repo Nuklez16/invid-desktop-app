@@ -65,6 +65,9 @@ struct Grant {
 #[derive(Deserialize)]
 struct Refusal {
     error: String,
+    /// The server's sentence; 1.0.0 showed a ban's as its reason.
+    #[serde(default)]
+    message: serde_json::Value,
 }
 
 /// A single-use grant. Dropping this before open discards the ticket.
@@ -143,7 +146,7 @@ impl Verified<'_> {
                 "password_required" => Error::PasswordRequired,
                 "wrong_password" => Error::WrongPassword,
                 "bad_pass" => Error::BadPass,
-                "banned" => Error::Banned(String::new()),
+                "banned" => Error::Banned(crate::community::display(&refusal.message, 200)),
                 "full" => Error::Full,
                 "slow_down" => Error::SlowDown,
                 "unavailable" => Error::Unavailable,
