@@ -1,6 +1,7 @@
 // Two native desktop cores through the native server, as two people use
-// it: connect, join one voice channel, talk in a text channel, mute, and
-// come back by themselves after the server restarts (examples/two_clients.rs).
+// it: connect, join one voice channel, talk in a text channel, mute, come
+// back by themselves after the server restarts, and go back to the channel
+// when launched again (examples/two_clients.rs).
 // Adapted from share.mjs and the server repository's voice.mjs; the server
 // checkout is only read. Run in a disposable Secret Service session:
 //   INVID_TEST_PROTECTED=1 dbus-run-session -- sh -c '
@@ -58,7 +59,8 @@ try {
   const passes = id => Array.from({ length: 6 }, () => issuer.pass(serverId, { id, name: `person${id}` }));
   const fixture = { port, server: serverId, voice: lounge.id, text: notes.id,
     pin: new X509Certificate(pair.cert).fingerprint256,
-    clients: [31, 32].map(id => ({ account: id, passes: passes(id) })) };
+    // The third is the first person's other device.
+    clients: [...[31, 32].map(id => ({ account: id, passes: passes(id) })), { account: 31, device: 41, passes: passes(31) }] };
   clients = spawn(probe, [], { stdio: ["pipe", "pipe", "inherit"] });
   const said = createInterface({ input: clients.stdout })[Symbol.asyncIterator]();
   const word = async () => {
@@ -81,6 +83,12 @@ try {
   clients.stdin.write("restarted\n");
   assert.equal(await word(), "Reconnected");
   console.log("After the server restarted both came back to the channel by themselves, still muted");
+  assert.equal(await word(), "Back");
+  console.log("One quit and launched again, and was back in the channel");
+  assert.equal(await word(), "Replaced");
+  console.log("Launched while its old connection lingered, it was back in the channel too");
+  assert.equal(await word(), "Elsewhere");
+  console.log("Their other device launched and left voice with the first");
   assert.equal(await word(), "Done");
   console.log("The conversation went on with its history");
   console.log("Two-client checks passed");

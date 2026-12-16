@@ -44,7 +44,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        from: ['1.0.0', '1.2.0']
+        from: ['1.0.0', '1.2.1']
         target:
           - { os: windows-2025, kind: windows }
           - { os: windows-2022, kind: windows }

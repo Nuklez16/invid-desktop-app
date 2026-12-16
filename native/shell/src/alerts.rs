@@ -59,16 +59,41 @@ impl ServerList {
 }
 
 /// A chosen message notification brings the window forward and opens its
-/// conversation, as `notify.ts` did.
-pub fn listen(window: &Window, cx: &mut App) {
-    let handle = window.window_handle();
+/// conversation, as `notify.ts` did. Before there is a window (a launch
+/// into the tray), it opens one first.
+pub fn listen(cx: &mut App) {
     cx.on_system_notification_response(move |reply, cx| {
-        if reply.tag.as_ref() == INBOX {
-            let _ = handle.update(cx, |_, w, cx| {
-                invid_shell::screens::messages::model::notification_chosen(w, cx)
-            });
+        if reply.tag.as_ref() != INBOX {
+            return;
+        }
+        match cx
+            .try_global::<crate::integration::MainWindow>()
+            .map(|w| w.0)
+        {
+            Some(handle) => {
+                let _ = handle.update(cx, |_, w, cx| {
+                    invid_shell::screens::messages::model::notification_chosen(w, cx)
+                });
+            }
+            None => {
+                cx.set_global(ChosenWhileHidden);
+                crate::integration::request_open(cx);
+            }
         }
     });
+}
+
+/// A notification was chosen before the window opened: it opens the
+/// conversation once the window is there.
+pub struct ChosenWhileHidden;
+impl gpui::Global for ChosenWhileHidden {}
+
+/// Called with the new window: carries out a choice made before it opened.
+pub fn opened(window: &mut Window, cx: &mut App) {
+    if cx.has_global::<ChosenWhileHidden>() {
+        cx.remove_global::<ChosenWhileHidden>();
+        invid_shell::screens::messages::model::notification_chosen(window, cx);
+    }
 }
 
 #[cfg(test)]

@@ -179,6 +179,12 @@ impl Discovery {
         });
     }
 
+    /// After `shutdown`, for the restart after an update: lets the new
+    /// process open the profile before this one has exited.
+    pub fn release_profile(&self) -> std::io::Result<()> {
+        self.profile.release()
+    }
+
     /// Call after the application event loop exits, outside the runtime.
     pub fn shutdown(&self) {
         self.stopping.send_replace(true);
@@ -205,6 +211,23 @@ impl Discovery {
         password: Option<zeroize::Zeroizing<String>>,
         channel: Option<String>,
     ) -> crate::session::Feed {
+        self.open_feed(index, password, channel, crate::session::Retry::Lost)
+    }
+
+    /// As `connect_to`, for going back on launch: a first connection that
+    /// can't reach the server (the network is often not up yet at sign-in)
+    /// keeps trying on the reconnect schedule. Refusals still end it.
+    pub fn connect_on_launch(&self, index: usize, channel: Option<String>) -> crate::session::Feed {
+        self.open_feed(index, None, channel, crate::session::Retry::Unreachable)
+    }
+
+    fn open_feed(
+        &self,
+        index: usize,
+        password: Option<zeroize::Zeroizing<String>>,
+        channel: Option<String>,
+        retry: crate::session::Retry,
+    ) -> crate::session::Feed {
         use crate::session::Error;
         let profile = self.profile.clone();
         // A session outlives changes to the list: find its server by address
@@ -214,7 +237,7 @@ impl Discovery {
             self.runtime.handle(),
             self.slot.clone(),
             Some(self.stopping.subscribe()),
-            true,
+            retry,
             channel,
             move || {
                 let (profile, password) = (profile.clone(), password.clone());

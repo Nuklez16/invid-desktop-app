@@ -364,6 +364,13 @@ impl NativeProfile {
         Ok(())
     }
 
+    /// Lets another process open this profile: for the restart after an
+    /// update, once this one has stopped its sessions and saves nothing
+    /// more. The lock file stays; the next owner locks the same file.
+    pub fn release(&self) -> io::Result<()> {
+        self._lock.unlock()
+    }
+
     /// Whether voice starts muted and deafened. Imported push-to-talk users
     /// start muted until they explicitly unmute in the native app.
     pub(crate) fn starts_muted(&self) -> (bool, bool) {
@@ -748,7 +755,10 @@ mod tests {
             profile_lock(dir.path()).unwrap_err().kind(),
             ErrorKind::WouldBlock
         );
-        drop(first);
+        // Released for a restart while this process still runs.
+        first.unlock().unwrap();
+        let second = profile_lock(dir.path()).unwrap();
+        drop((first, second));
         assert!(profile_lock(dir.path()).is_ok());
         assert!(NativeProfile::open(dir.path()).is_err());
         assert!(profile_lock(dir.path()).is_ok());
@@ -1005,10 +1015,24 @@ mod tests {
             ),
             (1, Some("lobby"), Some("Lobby"))
         );
+        // Connected without a voice channel: back to the server only, and
+        // ahead of the one marked for startup.
+        fresh.save_resume(Some((1, None, Some("Lobby")))).unwrap();
+        assert_eq!(
+            fresh.startup_target(),
+            Some(StartupTarget {
+                index: 1,
+                channel_id: None,
+                channel_name: None
+            })
+        );
         fresh.save_resume(None).unwrap();
         assert_eq!(fresh.startup_target().unwrap().index, 0);
         fresh.set_connect_on_startup(None).unwrap();
         assert_eq!(fresh.startup_target(), None);
+        // The restart after an update opens the profile while this runs.
+        fresh.release().unwrap();
+        assert!(profile_lock(&root).is_ok());
     }
 
     #[test]

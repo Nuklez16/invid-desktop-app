@@ -50,7 +50,7 @@ each answer.
 | Next retry, "Try now" | `Remote::next_retry()`, `Remote::retry_now()` |
 | Voice offline | `Community::service` |
 | Ban reason, restart message, device limit | `Update::Ended(Error::Banned(reason) / Closing(msg) / TooManyDevices(msg))` |
-| Connect on startup, resume | `NativeProfile::startup_target`, `set_connect_on_startup`, `save_resume`; `Discovery::connect_to(index, password, channel)` |
+| Connect on startup, resume | `NativeProfile::startup_target`, `set_connect_on_startup`, `save_resume`; `Discovery::connect_on_launch(index, channel)` (keeps trying a server it can't reach; never takes voice from another device, waiting for the member list; `Voice::back` says when it couldn't go back) |
 | Quality, ping, loss | `Community::quality` |
 | Own media stats, developer stats | `Community::stats`; `Request::DeveloperStats(true)` → `Community::developer` |
 

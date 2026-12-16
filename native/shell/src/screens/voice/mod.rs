@@ -39,18 +39,17 @@ use gpui::{App, AppContext, Entity, Window};
 use invid_core::{discovery::Discovery, migration::NativeProfile};
 use std::sync::Arc;
 
-/// Voice mode for the app's window: the session, its screen, the title
-/// bar's voice signal kept in step, the voice bar opening Voice mode, and
-/// connecting on startup (or back to where the app was when it closed).
-pub fn start(
+/// The app's voice session, made before any window so a launch into the
+/// tray connects too: the title bar's voice signal kept in step, the voice
+/// tabs of Settings, and connecting on startup (or back to where the app
+/// was when it closed).
+pub fn session(
     profile: Arc<NativeProfile>,
     discovery: Arc<Discovery>,
     state: &Entity<AppState>,
-    window: &mut Window,
     cx: &mut App,
-) -> Entity<VoiceScreen> {
+) -> Entity<VoiceSession> {
     let session = cx.new(|cx| VoiceSession::new(profile, discovery, cx));
-    let screen = cx.new(|cx| VoiceScreen::new(session.clone(), window, cx));
     let signal_state = state.clone();
     cx.observe(&session, move |session, cx| {
         let signal = session::signal(session.read(cx));
@@ -62,15 +61,6 @@ pub fn start(
         });
     })
     .detach();
-    let mode_state = state.clone();
-    let bar = screen.read(cx).bar().clone();
-    cx.subscribe(
-        &bar,
-        move |_, event: &voice_bar::BarEvent, cx| match event {
-            voice_bar::BarEvent::Open => mode_state.update(cx, |s, cx| s.set_mode(Mode::Voice, cx)),
-        },
-    )
-    .detach();
     state.update(cx, |s, cx| {
         s.voice = Some(crate::state::VoiceSignal::Idle);
         cx.notify();
@@ -80,5 +70,28 @@ pub fn start(
         crate::screens::settings::register(tab.id, tab.panel, cx);
     }
     session.update(cx, |s, cx| s.connect_on_startup(cx));
+    session
+}
+
+/// Voice mode in the app's window, over the app's session: its screen and
+/// the voice bar opening Voice mode.
+pub fn start(
+    session: Entity<VoiceSession>,
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<VoiceScreen> {
+    let active = window.is_window_active();
+    session.update(cx, |s, _| s.focused = active);
+    let screen = cx.new(|cx| VoiceScreen::new(session, window, cx));
+    let mode_state = state.clone();
+    let bar = screen.read(cx).bar().clone();
+    cx.subscribe(
+        &bar,
+        move |_, event: &voice_bar::BarEvent, cx| match event {
+            voice_bar::BarEvent::Open => mode_state.update(cx, |s, cx| s.set_mode(Mode::Voice, cx)),
+        },
+    )
+    .detach();
     screen
 }

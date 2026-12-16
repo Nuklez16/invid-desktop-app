@@ -62,11 +62,11 @@ impl Gate {
                 cx.update(|cx| {
                     if let Ok(Some(release)) = result {
                         Startup::show(
-                            profile,
+                            Some(profile),
                             installation,
                             self,
                             previous,
-                            worker,
+                            Some(worker),
                             Some(release),
                             cx,
                         );
@@ -78,13 +78,119 @@ impl Gate {
             })
             .detach();
         } else {
-            Startup::show(profile, installation, self, previous, worker, None, cx);
+            Startup::show(
+                Some(profile),
+                installation,
+                self,
+                previous,
+                Some(worker),
+                None,
+                cx,
+            );
         }
+    }
+
+    /// An update is installed and waits for the app to close to restart it.
+    pub(super) fn restarting(&self) -> bool {
+        self.restart.borrow().is_some()
     }
 
     pub(super) fn finish(&self) -> Option<io::Result<()>> {
         self.restart.borrow_mut().take().map(Restart::start)
     }
+}
+
+/// The gate of the running app, for the tray's Check for updates.
+pub(super) struct Updates(pub(super) Gate);
+impl gpui::Global for Updates {}
+
+/// Where the tray's Check for updates is.
+#[derive(Default)]
+enum TrayCheck {
+    #[default]
+    Idle,
+    Checking,
+    /// The update card is showing.
+    Card(AnyWindowHandle),
+}
+impl gpui::Global for TrayCheck {}
+
+const NOTIFICATION_TAG: &str = "invid-update";
+
+/// One check at a time: a click while checking does nothing, and one while
+/// the card shows brings it forward. Otherwise the check starts.
+fn starts_check(cx: &mut App) -> bool {
+    match cx.default_global::<TrayCheck>() {
+        TrayCheck::Checking => return false,
+        TrayCheck::Card(card) => {
+            let card = *card;
+            if card.update(cx, |_, w, _| w.activate_window()).is_ok() {
+                return false;
+            }
+        }
+        TrayCheck::Idle => {}
+    }
+    cx.set_global(TrayCheck::Checking);
+    true
+}
+
+/// What the tray's check says when there is nothing to install: that this
+/// is the latest version, or that the check failed.
+fn tray_notice(checked: bool) -> (&'static str, String) {
+    if checked {
+        (
+            "You’re up to date",
+            format!("Invid Desktop v{VERSION} is the latest version."),
+        )
+    } else {
+        (
+            "Couldn’t check for updates",
+            "Check your connection and try again.".into(),
+        )
+    }
+}
+
+/// The tray's Check for updates, as the owner asked: "instead of opening
+/// the menu just update it if there is one". It checks without opening
+/// the window. An update is downloaded and verified while the app goes
+/// on, then installed, and the app restarts by itself, showing progress on
+/// the update card. Otherwise a system notification says it is up to date
+/// or that the check failed.
+pub(super) fn check_from_tray(cx: &mut App) {
+    let Some(gate) = cx.try_global::<Updates>().map(|u| u.0.clone()) else {
+        return;
+    };
+    let Some(installation) = gate.installation.clone() else {
+        return;
+    };
+    if !starts_check(cx) {
+        return;
+    }
+    let package = installation.package;
+    let work = cx
+        .background_executor()
+        .spawn(async move { desktop::check(VERSION, package) });
+    cx.spawn(async move |cx| {
+        let result = work.await;
+        cx.update(|cx| {
+            let release = match result {
+                Ok(Some(release)) => release,
+                other => {
+                    cx.set_global(TrayCheck::Idle);
+                    let (title, body) = tray_notice(other.is_ok());
+                    cx.show_system_notification(gpui::SystemNotification {
+                        tag: NOTIFICATION_TAG.into(),
+                        title: title.into(),
+                        body: body.into(),
+                        actions: Vec::new(),
+                    });
+                    return;
+                }
+            };
+            Startup::show(None, installation, gate, None, None, Some(release), cx);
+        });
+    })
+    .detach();
 }
 
 #[derive(Clone, Copy)]
@@ -146,8 +252,13 @@ impl Phase {
     }
 }
 
+/// The update card: at launch before the workspace opens, or from the
+/// tray's Check for updates while the app runs (`running`).
 struct Startup {
     profile: Option<NativeProfile>,
+    /// Updating the running app: its session stays up until the update is
+    /// installed, and nothing else opens from here.
+    running: bool,
     installation: Installation,
     gate: Gate,
     worker: startup::Worker,
@@ -158,15 +269,17 @@ struct Startup {
 }
 
 impl Startup {
+    /// Without a profile, updates the running app (the tray).
     fn show(
-        profile: NativeProfile,
+        profile: Option<NativeProfile>,
         installation: Installation,
         gate: Gate,
         previous: Option<AnyWindowHandle>,
-        worker: startup::Worker,
+        worker: Option<startup::Worker>,
         found: Option<Release>,
         cx: &mut App,
     ) {
+        let running = profile.is_none();
         let open = cx.open_window(card_window_options(cx), move |window, app| {
             if let Some(previous) = previous {
                 app.defer(move |app| {
@@ -186,10 +299,11 @@ impl Startup {
             });
             let view = app.new(|cx| {
                 let mut view = Self {
-                    profile: Some(profile),
+                    profile,
+                    running,
                     installation,
                     gate,
-                    worker,
+                    worker: worker.unwrap_or_default(),
                     window: window.window_handle(),
                     focus,
                     can_close,
@@ -207,9 +321,14 @@ impl Startup {
             app.new(|cx| invid_shell::root::Root::new(state, view.into(), None, cx))
         });
         cx.spawn(async move |cx| {
-            if open.await.is_err() {
-                cx.update(|cx| cx.quit());
-            }
+            let opened = open.await;
+            cx.update(|cx| match opened {
+                Ok(card) if running => cx.set_global(TrayCheck::Card(card.into())),
+                // The running app goes on without its card.
+                Err(_) if running => cx.set_global(TrayCheck::Idle),
+                Err(_) => cx.quit(),
+                Ok(_) => {}
+            });
         })
         .detach();
         cx.activate(true);
@@ -267,6 +386,8 @@ impl Startup {
             let result = work.await;
             let _ = this.update(cx, |view, cx| match result {
                 Ok(Some(restart)) => {
+                    // main() stops the session, if one runs, and lets the
+                    // profile go before restarting.
                     *view.gate.restart.borrow_mut() = Some(restart);
                     drop(view.profile.take());
                     cx.quit();
@@ -284,6 +405,14 @@ impl Startup {
     }
 
     fn proceed(&mut self, cx: &mut Context<Self>) {
+        if self.running {
+            // The app was never left: the card just goes.
+            let window = self.window;
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, w, _| w.remove_window());
+            });
+            return;
+        }
         if let Some(profile) = self.profile.take() {
             launch(
                 profile,
@@ -407,5 +536,41 @@ impl ServerList {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn the_tray_checks_once_at_a_time(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            assert!(starts_check(cx));
+            // A second click while it checks does nothing.
+            assert!(!starts_check(cx));
+            assert!(matches!(cx.global::<TrayCheck>(), TrayCheck::Checking));
+        });
+        // While the card shows, a click brings it forward; once it has
+        // closed, a click checks again.
+        let card = cx.add_window(|_, _| gpui::EmptyView);
+        cx.update(|cx| {
+            cx.set_global(TrayCheck::Card(card.into()));
+            assert!(!starts_check(cx));
+        });
+        card.update(cx, |_, w, _| w.remove_window()).unwrap();
+        cx.update(|cx| assert!(starts_check(cx)));
+    }
+
+    #[test]
+    fn the_tray_says_what_it_found() {
+        assert_eq!(
+            tray_notice(true),
+            (
+                "You’re up to date",
+                format!("Invid Desktop v{VERSION} is the latest version.")
+            )
+        );
+        assert_eq!(tray_notice(false).0, "Couldn’t check for updates");
     }
 }

@@ -13,7 +13,7 @@ use invid_core::{
     community::{Request, Service},
     discovery::{Discovery, Failure},
     migration::NativeProfile,
-    session::{Error, Remote, Update, View},
+    session::{Error, Feed, Remote, Update, View},
     sidebar::Row,
     voice::Command,
 };
@@ -58,6 +58,9 @@ pub struct Live {
     pub opened: bool,
     /// Join the default channel once connected (a fresh connect).
     pub land: bool,
+    /// Going back where the app closed, on launch: a failure is told as a
+    /// toast, since the person may be anywhere in the app.
+    pub launch: bool,
 }
 
 impl Live {
@@ -147,6 +150,11 @@ pub struct VoiceSession {
     pub fixture_retry: Option<Duration>,
     /// The old device to remove once a key reset has connected again.
     pending_removal: Option<String>,
+    /// The place last saved for the next launch, so an unchanged one is
+    /// not written again.
+    remembered: Option<(usize, Option<String>)>,
+    /// The last "Not back in voice" told.
+    not_back: u64,
     /// The messages a fixture's screens asked the core to send.
     #[cfg(test)]
     pub asked: std::cell::RefCell<Vec<(String, invid_core::text::Write)>>,
@@ -164,6 +172,8 @@ impl VoiceSession {
         let sounds = Some(Sounds::new(&profile));
         let mut this = Self::blank(pictures, cx);
         this.sounds = sounds;
+        // No window yet (a launch into the tray): the screen says when it has the focus.
+        this.focused = false;
         this.backend = Some(Backend { profile, discovery });
         this.refresh_saved();
         this
@@ -193,6 +203,8 @@ impl VoiceSession {
             frozen: None,
             fixture_retry: None,
             pending_removal: None,
+            remembered: None,
+            not_back: 0,
             hotkeys: Default::default(),
             #[cfg(test)]
             asked: Default::default(),
@@ -442,11 +454,21 @@ impl VoiceSession {
         cx: &mut Context<Self>,
     ) {
         let Some(backend) = &self.backend else { return };
+        let land = channel.is_none();
+        let feed = backend.discovery.connect_to(index, password, channel);
+        // Off to another server: the last one is no longer where to go
+        // back to (1.0.0 disconnected first). This one is saved once open.
+        if self.remembered.as_ref().is_none_or(|(at, _)| *at != index) {
+            self.forget();
+        }
+        self.follow(index, feed, land, cx);
+    }
+
+    /// Shows and follows a connection the core is opening.
+    fn follow(&mut self, index: usize, mut feed: Feed, land: bool, cx: &mut Context<Self>) {
         self.task = None;
         self.generation += 1;
         let generation = self.generation;
-        let land = channel.is_none();
-        let mut feed = backend.discovery.connect_to(index, password, channel);
         if self.ended.as_ref().is_some_and(|e| e.index == index) {
             self.ended = None;
         }
@@ -462,6 +484,7 @@ impl VoiceSession {
             remote: Some(feed.remote()),
             opened: false,
             land,
+            launch: false,
         });
         self.viewed = Some(index);
         self.task = Some(cx.spawn(async move |this, cx| {
@@ -592,23 +615,17 @@ impl VoiceSession {
             );
         }
         // The channel followed: into the one joined.
-        if old.and_then(|o| o.voice.channel.as_ref()) != view.voice.channel.as_ref() {
-            if let Some(channel) = &view.voice.channel {
-                self.selected = Some(channel.clone());
-            }
-            if let (Some(b), Some(live)) = (&self.backend, &self.live) {
-                let name = view
-                    .voice
-                    .channel
-                    .as_deref()
-                    .and_then(|id| model::find_channel(&view.channels, id))
-                    .map(|c| c.name.to_owned());
-                let _ = b.profile.save_resume(Some((
-                    live.index,
-                    view.voice.channel.as_deref(),
-                    name.as_deref(),
-                )));
-            }
+        if old.and_then(|o| o.voice.channel.as_ref()) != view.voice.channel.as_ref()
+            && let Some(channel) = &view.voice.channel
+        {
+            self.selected = Some(channel.clone());
+        }
+        self.remember(&view);
+        if let Some((seq, words)) = &view.voice.back.failed
+            && *seq > self.not_back
+        {
+            self.not_back = *seq;
+            toast::show(Toast::info("Not back in voice", words.clone()), cx);
         }
         // Results of requests: failures as toasts (1.0.0's `act`).
         if let Some((seq, outcome)) = &view.community.result
@@ -673,8 +690,52 @@ impl VoiceSession {
         }
     }
 
+    /// Saves the server, and voice channel if any, for the next launch to
+    /// go back to (1.0.0's `remember`): from the moment it is connected,
+    /// with no channel too. Not while going back to a channel or switching:
+    /// the place stays the last one settled.
+    fn remember(&mut self, view: &View) {
+        let Some(live) = self.live.as_ref().filter(|l| l.connected()) else {
+            return;
+        };
+        if view.voice.joining || view.voice.back.pending {
+            return;
+        }
+        let place = (live.index, view.voice.channel.clone());
+        if self.remembered.as_ref() == Some(&place) {
+            return;
+        }
+        let name = (place.1.as_deref())
+            .and_then(|id| model::find_channel(&view.channels, id))
+            .map(|c| c.name.to_owned());
+        // Without a profile (previews and tests) it is only noted.
+        let saved = self.backend.as_ref().is_none_or(|b| {
+            (b.profile)
+                .save_resume(Some((place.0, place.1.as_deref(), name.as_deref())))
+                .is_ok()
+        });
+        if saved {
+            self.remembered = Some(place);
+        }
+    }
+
+    /// Forgets the place to go back to: the next launch doesn't.
+    fn forget(&mut self) {
+        self.remembered = None;
+        if let Some(b) = &self.backend {
+            let _ = b.profile.save_resume(None);
+        }
+    }
+
     fn ended(&mut self, error: Error, cx: &mut Context<Self>) {
         let Some(live) = self.live.take() else { return };
+        // Kicked, banned, replaced, left or refused while it was open: the
+        // next launch doesn't go back. Giving up after the network or the
+        // server went away keeps the place, as does a failure before the
+        // connection ever opened, such as a launch without a network.
+        if forgets(&error, live.opened) {
+            self.forget();
+        }
         let index = live.index;
         let saved = self.saved.get(index).cloned();
         let name = live
@@ -699,6 +760,25 @@ impl VoiceSession {
         if matches!(error, Error::Left) {
             cx.notify();
             return;
+        }
+        // Going back on launch didn't work: say so wherever the person is.
+        // A server that needs a password is left for them to open.
+        if live.launch && !opened {
+            if matches!(error, Error::PasswordRequired | Error::WrongPassword) {
+                cx.notify();
+                return;
+            }
+            let server = if name.is_empty() { &address } else { &name };
+            let why = match &error {
+                Error::Discovery(Failure::Changed(_) | Failure::Untrusted(_)) => {
+                    "Its certificate changed. Open Voice to check it.".to_owned()
+                }
+                other => error_words(other),
+            };
+            toast::show(
+                Toast::info(format!("Couldn't reconnect to {server}"), why),
+                cx,
+            );
         }
         // Before the connection opened, the connect dialog says what went
         // wrong when it is open.
@@ -772,9 +852,7 @@ impl VoiceSession {
         {
             s.end("disconnected", self.quiet);
         }
-        if let Some(b) = &self.backend {
-            let _ = b.profile.save_resume(None);
-        }
+        self.forget();
         // An ended page for the same server closes with it (the voice bar's
         // Disconnect after reconnecting gave up).
         if matches!(self.ended.as_ref().map(|e| &e.why), Some(Ended::GaveUp(_))) {
@@ -809,16 +887,22 @@ impl VoiceSession {
     }
 
     /// On launch: back to the server and channel the app closed in, else the
-    /// server marked to connect on startup.
+    /// server marked to connect on startup (1.0.0's `connectOnStartup`).
+    /// Without a channel to go back to it stays out of voice, as 1.0.0 did.
+    /// The network is often not up yet at sign-in, so a server that can't
+    /// be reached is tried again on the reconnect schedule.
     pub fn connect_on_startup(&mut self, cx: &mut Context<Self>) {
-        let Some(target) = self.profile().and_then(|p| p.startup_target()) else {
+        let Some(b) = &self.backend else { return };
+        let Some(target) = b.profile.startup_target() else {
             return;
         };
         if target.index < self.saved.len() {
-            let land = target.channel_id.is_none();
-            self.connect(target.index, None, target.channel_id, cx);
+            let feed = b
+                .discovery
+                .connect_on_launch(target.index, target.channel_id);
+            self.follow(target.index, feed, false, cx);
             if let Some(live) = &mut self.live {
-                live.land = land;
+                live.launch = true;
             }
         }
     }
@@ -1128,6 +1212,13 @@ impl VoiceSession {
     }
 }
 
+/// Whether a connection ending with `error` forgets the place to go back
+/// to on the next launch (1.0.0's `end`). Only once it had opened: a
+/// launch that fails, for whatever reason, keeps it for the next.
+pub fn forgets(error: &Error, opened: bool) -> bool {
+    matches!(error, Error::Left) || (opened && !error.retryable())
+}
+
 /// A refusal or failure, in words for the person.
 pub fn error_words(error: &Error) -> String {
     use invid_core::account::Error as Account;
@@ -1232,6 +1323,98 @@ fn _app(_: &App) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fixture's live view, with this device in `channel`.
+    fn ready(s: &VoiceSession, channel: Option<&str>, joining: bool) -> Option<Update> {
+        let mut view = s.view().cloned().unwrap();
+        view.voice.channel = channel.map(Into::into);
+        view.voice.joining = joining;
+        Some(Update::Ready(view))
+    }
+
+    #[gpui::test]
+    fn the_place_to_go_back_to_is_saved_once_connected_and_forgotten_by_refusals(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let session = cx.update(|cx| super::super::fixtures::session("voice-server", cx));
+        session.update(cx, |s, cx| {
+            // Connected without a voice channel: the server is saved.
+            s.apply(ready(s, None, false), cx);
+            assert_eq!(s.remembered, Some((0, None)));
+            // Switching: the last settled place stays until it lands.
+            let channel = s.view().unwrap().channels.iter().find_map(model::channel);
+            let channel = channel.unwrap().id.to_owned();
+            s.apply(ready(s, None, true), cx);
+            assert_eq!(s.remembered, Some((0, None)));
+            s.apply(ready(s, Some(&channel), false), cx);
+            assert_eq!(s.remembered, Some((0, Some(channel.clone()))));
+            // Kicked: the next launch doesn't go back.
+            s.apply(Some(Update::Ended(Error::Kicked("spam".into()))), cx);
+            assert_eq!(s.remembered, None);
+        });
+        for (error, kept) in [
+            (Error::Transport, true),
+            (Error::Closing(String::new()), true),
+            (Error::Banned(String::new()), false),
+            (Error::Replaced, false),
+            (Error::Left, false),
+            (Error::Discovery(Failure::Changed([0; 32])), false),
+        ] {
+            let session = cx.update(|cx| super::super::fixtures::session("voice-server", cx));
+            session.update(cx, |s, cx| {
+                s.apply(ready(s, None, false), cx);
+                s.apply(Some(Update::Ended(error.clone())), cx);
+                assert_eq!(s.remembered.is_some(), kept, "{error:?}");
+            });
+        }
+        // Before it ever opened (a launch without a network, or refused at
+        // the door), the place is kept for the next launch.
+        assert!(!forgets(&Error::Transport, false));
+        assert!(!forgets(&Error::Banned(String::new()), false));
+        assert!(forgets(&Error::Banned(String::new()), true));
+    }
+
+    #[gpui::test]
+    fn a_launch_that_cant_go_back_says_so_except_for_a_password(cx: &mut gpui::TestAppContext) {
+        for (error, told) in [
+            (
+                Error::Discovery(Failure::Changed([0; 32])),
+                Some("Its certificate changed. Open Voice to check it."),
+            ),
+            (Error::Transport, Some("Unable to reach this server.")),
+            (Error::PasswordRequired, None),
+        ] {
+            let session = cx.update(|cx| super::super::fixtures::session("voice-server", cx));
+            cx.update(crate::ui::toast::dismiss);
+            session.update(cx, |s, cx| {
+                let live = s.live.as_mut().unwrap();
+                (live.launch, live.opened) = (true, false);
+                s.apply(Some(Update::Ended(error.clone())), cx);
+            });
+            let shown = cx.update(|cx| crate::ui::toast::showing(cx));
+            assert_eq!(
+                shown.map(|t| (t.title.to_string(), t.message.to_string())),
+                told.map(|m| ("Couldn't reconnect to Friday Night Squad".into(), m.into())),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn not_back_in_voice_is_told_once(cx: &mut gpui::TestAppContext) {
+        let session = cx.update(|cx| super::super::fixtures::session("voice-server", cx));
+        session.update(cx, |s, cx| {
+            let mut view = s.view().cloned().unwrap();
+            view.voice.back.failed =
+                Some((1, "Lobby is full, so you weren't put back in voice.".into()));
+            s.apply(Some(Update::Ready(view.clone())), cx);
+        });
+        let shown = cx.update(|cx| crate::ui::toast::showing(cx)).unwrap();
+        assert_eq!(shown.title.as_ref(), "Not back in voice");
+        cx.update(crate::ui::toast::dismiss);
+        session.update(cx, |s, cx| s.apply(ready(s, None, false), cx));
+        assert!(cx.update(|cx| crate::ui::toast::showing(cx)).is_none());
+    }
 
     #[gpui::test]
     fn removing_a_server_keeps_the_others_in_place(cx: &mut gpui::TestAppContext) {

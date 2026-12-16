@@ -109,6 +109,14 @@ fn dismiss_if(id: u64, cx: &mut App) {
     }
 }
 
+/// The toast showing now, for tests.
+#[cfg(test)]
+pub fn showing(cx: &App) -> Option<Toast> {
+    cx.try_global::<Toasts>()
+        .and_then(|t| t.current.as_ref())
+        .map(|(_, toast)| toast.clone())
+}
+
 pub fn dismiss(cx: &mut App) {
     if let Some(id) = cx
         .try_global::<Toasts>()

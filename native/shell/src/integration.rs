@@ -105,6 +105,21 @@ pub fn activate_running(root: &Path) -> io::Result<()> {
     }
 }
 
+/// The app's main window, once it has opened.
+#[derive(Clone, Copy)]
+pub struct MainWindow(pub gpui::AnyWindowHandle);
+impl gpui::Global for MainWindow {}
+
+/// Asks for the main window to be shown, opening it if the app started in
+/// the tray (a chosen notification).
+#[derive(Default)]
+struct OpenRequested(std::rc::Rc<std::cell::Cell<bool>>);
+impl gpui::Global for OpenRequested {}
+
+pub fn request_open(cx: &mut App) {
+    cx.default_global::<OpenRequested>().0.set(true);
+}
+
 fn take_activation(root: &Path) -> bool {
     let path = activation_path(root);
     path.symlink_metadata().is_ok_and(|meta| is_request(&meta)) && fs::remove_file(path).is_ok()
@@ -117,11 +132,16 @@ pub fn open_on_launch<V: Render>(
     initially_muted: bool,
     open: impl FnOnce(&mut App) -> Task<gpui::Result<WindowHandle<V>>> + 'static,
     mut toggle_notifications: impl FnMut(Option<WindowHandle<V>>, &mut App) + 'static,
-    mut check_updates: Option<impl FnMut(WindowHandle<V>, &mut App) + 'static>,
+    mut check_updates: Option<impl FnMut(&mut App) + 'static>,
 ) {
     let executor = cx.background_executor().clone();
     let installed = installed_root().is_some_and(|installed| installed == root);
     let mut tray = Tray::start(cx, initially_muted, installed, check_updates.is_some());
+    // While the tray icon shows, the app runs without a window: closing the
+    // last one (the tray menu, or the window itself) doesn't quit.
+    let available = tray.availability();
+    cx.set_global(invid_shell::state::CloseToTray(available.clone()));
+    let asked = cx.default_global::<OpenRequested>().0.clone();
     // Choices from the menu window (Windows) arrive here like tray actions.
     let (chosen, menu_choices) = std::sync::mpsc::channel::<Action>();
     let mut menu_window: Option<gpui::AnyWindowHandle> = None;
@@ -136,9 +156,9 @@ pub fn open_on_launch<V: Render>(
             if let Some(task) = opening.take() {
                 match task.await {
                     Ok(handle) => {
-                        let available = tray.availability();
+                        let available = available.clone();
                         let _ = cx.update(|app| {
-                            app.set_global(invid_shell::state::CloseToTray(available.clone()));
+                            app.set_global(MainWindow(handle.into()));
                             handle.update(app, |_, win, cx| {
                                 win.on_window_should_close(cx, move |win, _| {
                                     if available.get() {
@@ -162,7 +182,7 @@ pub fn open_on_launch<V: Render>(
             let mut requested = {
                 let root = root.clone();
                 executor.spawn(async move { take_activation(&root) }).await
-            };
+            } | asked.take();
             tray.refresh(&executor);
             // Windows can stop painting minimized windows. Update on our existing
             // timer and reapply an active overlay if Explorer has restarted.
@@ -205,13 +225,9 @@ pub fn open_on_launch<V: Render>(
                         }
                     }
                     Some(Action::CheckUpdates) => {
-                        // Shown in the window: open it first if it is closed.
-                        match (window, check_updates.as_mut()) {
-                            (Some(handle), Some(check)) => {
-                                requested = true;
-                                cx.update(|app| check(handle, app));
-                            }
-                            _ => requested = true,
+                        // Without the window: it says what it found itself.
+                        if let Some(check) = check_updates.as_mut() {
+                            cx.update(|app| check(app));
                         }
                     }
                     Some(Action::Menu(x, y)) => {

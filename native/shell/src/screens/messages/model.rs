@@ -115,6 +115,11 @@ pub struct Account {
     pub restoring: bool,
     /// Said on the log-in card, as "Your session expired. Log in again."
     pub notice: Option<String>,
+    /// The signed-in person's inbox, polling the website with or without a
+    /// window (a launch into the tray still notifies).
+    pub messenger: Option<Entity<Messenger>>,
+    /// Where the messenger shows unread counts.
+    state: Entity<AppState>,
     heartbeat: Option<Task<()>>,
 }
 
@@ -124,6 +129,7 @@ impl Account {
     pub fn new(
         discovery: Arc<Discovery>,
         profile: Arc<NativeProfile>,
+        state: Entity<AppState>,
         cx: &mut Context<Self>,
     ) -> Self {
         let me = discovery.inbox().me();
@@ -144,12 +150,19 @@ impl Account {
             user: None,
             restoring: true,
             notice: None,
+            messenger: None,
+            state,
             heartbeat: None,
         }
     }
 
     fn signed_in(&mut self, user: User, cx: &mut Context<Self>) {
         let id = user.id;
+        let backend = Backend::new(self.discovery.inbox(), self.profile.clone());
+        let (avatars, me, state) = (self.discovery.avatars(), user.clone(), self.state.clone());
+        let messenger = cx.new(|cx| Messenger::new(backend, avatars, me, state, None, cx));
+        cx.set_global(Current(messenger.downgrade()));
+        self.messenger = Some(messenger);
         self.user = Some(user);
         self.notice = None;
         let api = self.discovery.inbox();
@@ -176,6 +189,7 @@ impl Account {
     pub fn expired(&mut self, cx: &mut Context<Self>) {
         if self.user.take().is_some() {
             self.heartbeat = None;
+            self.messenger = None;
             self.notice = Some("Your session expired. Log in again.".into());
             cx.emit(AccountEvent::SignedOut);
             cx.notify();
@@ -238,6 +252,7 @@ impl Account {
                 Ok(_) => {
                     account.user = None;
                     account.heartbeat = None;
+                    account.messenger = None;
                     account.notice = None;
                     cx.emit(AccountEvent::SignedOut);
                     cx.notify();
@@ -430,6 +445,8 @@ impl Messenger {
         let prefs = backend.profile.message_prefs();
         let details_open = backend.profile.details_open();
         let mut this = Self::empty(Some(backend), Some(avatars), me, state, window, cx);
+        // Nothing is read until a window is in front.
+        this.reading.store(window.is_some(), Ordering::Relaxed);
         this.prefs = prefs;
         this.details_open = details_open;
         this.watch_list(cx);
@@ -944,6 +961,12 @@ impl Messenger {
     pub fn prefs_changed(&mut self, prefs: MessagePrefs, cx: &mut Context<Self>) {
         self.prefs = prefs;
         cx.notify();
+    }
+
+    /// The window showing this inbox, once there is one: a notification
+    /// flashes it.
+    pub fn set_window(&mut self, window: gpui::AnyWindowHandle) {
+        self.window = Some(window);
     }
 
     /// Mark the window in front or behind: open conversations are read only in front.

@@ -306,6 +306,7 @@ fn live(view: Option<View>, phase: Option<Phase>) -> Live {
         remote: None,
         opened: true,
         land: false,
+        launch: false,
     }
 }
 
