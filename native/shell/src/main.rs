@@ -1,4 +1,4 @@
-//! 1.1.0 development shell. Fresh setup must be requested explicitly.
+//! The Invid desktop app. Fresh setup must be requested explicitly.
 #![forbid(unsafe_code)]
 mod advanced;
 mod alerts;
