@@ -418,6 +418,7 @@ fn heading(text: &'static str) -> impl IntoElement {
 pub fn render(
     screen: &mut VoiceScreen,
     dismiss: impl Fn(&mut Window, &mut App) + 'static,
+    window: &Window,
     cx: &mut Context<VoiceScreen>,
 ) -> AnyElement {
     let Some(view) = screen.session.read(cx).connected_view().cloned() else {
@@ -579,8 +580,11 @@ pub fn render(
     let body = div()
         .flex()
         .gap(theme::sp(24.))
-        .h(theme::sp(560.))
-        .max_h(gpui::relative(0.62))
+        // `min(62vh, 560px)`.
+        .h(gpui::px(
+            (f32::from(window.viewport_size().height) * 0.62)
+                .min(f32::from(theme::scaled(560., window))),
+        ))
         .child(side)
         .child(edit);
     Dialog::new("vroles", "Roles", dismiss)

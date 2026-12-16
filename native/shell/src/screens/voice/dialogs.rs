@@ -124,7 +124,7 @@ pub fn render(
         Ask::Info(user) => client_info(screen, user, dismiss, cx),
         Ask::Bans => bans(screen, dismiss, cx),
         Ask::MemberRoles(user) => member_roles(screen, user, dismiss, cx),
-        Ask::Roles => super::roles::render(screen, dismiss, cx),
+        Ask::Roles => super::roles::render(screen, dismiss, window, cx),
         Ask::Files(channel) => super::files::render(screen, channel, dismiss, cx),
         Ask::Permissions(channel) => permissions(screen, channel, dismiss, cx),
     }
