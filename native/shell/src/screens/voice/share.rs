@@ -29,6 +29,9 @@ pub const RATES: [u32; 3] = [15, 30, 60];
 
 /// Whether the share menu item shows: in a channel that allows sharing,
 /// with the permission to share there.
+/// A source card's width: half the popover's 256px, less half the gap.
+const SOURCE_WIDTH: f32 = 124.;
+
 pub fn can_share(view: &View) -> bool {
     let Some(id) = view.voice.channel.as_deref() else {
         return false;
@@ -143,6 +146,20 @@ impl SharePanel {
             close: Box::new(close),
             _refresh: refresh,
             _observe: observe,
+        }
+    }
+
+    /// Previews: windows rather than screens, `picked` chosen, and the
+    /// pictures for listed thumbnails (`bytes` as the listing holds them).
+    pub fn preview_pick(
+        &mut self,
+        picked: &str,
+        thumbnails: Vec<(String, Arc<[u8]>, Arc<RenderImage>)>,
+    ) {
+        self.kind = Kind::Window;
+        self.picked = Some(picked.to_owned());
+        for (id, bytes, image) in thumbnails {
+            self.thumbnails.insert(id, (bytes, Some(image)));
         }
     }
 
@@ -380,6 +397,8 @@ impl Render for SharePanel {
                                 }),
                         );
                     }
+                    // `.vshare__sources`: two columns 8px apart; `.vsource`:
+                    // a 16:9 picture over the name and its detail.
                     let mut grid = div().flex().flex_wrap().gap(theme::sp(8.));
                     for (i, s) in shown.iter().enumerate() {
                         let picture = list
@@ -393,14 +412,24 @@ impl Render for SharePanel {
                                 .id(("vshare-source", i))
                                 .flex()
                                 .flex_col()
-                                .gap(theme::sp(4.))
-                                .w(theme::sp(160.))
-                                .p(theme::sp(4.))
+                                .gap(theme::sp(6.))
+                                .w(theme::sp(SOURCE_WIDTH))
+                                .min_w_0()
+                                .p(theme::sp(6.))
                                 .rounded(theme::RADIUS_CONTROL)
                                 .border_1()
-                                .border_color(if on { theme::ACCENT } else { theme::BORDER })
+                                .border_color(if on {
+                                    theme::ACCENT
+                                } else {
+                                    theme::CONTROL_BORDER
+                                })
+                                .bg(if on {
+                                    theme::ACCENT_TINT
+                                } else {
+                                    theme::SUNKEN
+                                })
                                 .cursor_pointer()
-                                .hover(|st| st.bg(theme::RAISED))
+                                .when(!on, |d| d.hover(|st| st.border_color(theme::CONTROL_HOVER)))
                                 .role(gpui::Role::RadioButton)
                                 .aria_toggled(gpui::Toggled::from(on))
                                 .aria_label(SharedString::from(s.name.clone()))
@@ -411,9 +440,9 @@ impl Render for SharePanel {
                                 .child(
                                     div()
                                         .w_full()
-                                        .h(theme::sp(84.))
+                                        .h(theme::sp((SOURCE_WIDTH - 14.) * 9. / 16.))
                                         .rounded(theme::sp(3.))
-                                        .bg(theme::CANVAS)
+                                        .bg(theme::MUTED_FILL)
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -435,9 +464,28 @@ impl Render for SharePanel {
                                 )
                                 .child(
                                     div()
-                                        .text_size(theme::TEXT_META)
-                                        .truncate()
-                                        .child(s.name.clone()),
+                                        .flex()
+                                        .flex_col()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(theme::sp(12.))
+                                                .line_height(theme::sp(18.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::TEXT)
+                                                .child(s.name.clone()),
+                                        )
+                                        .when(!s.detail.is_empty(), |d| {
+                                            d.child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(theme::sp(11.))
+                                                    .line_height(theme::sp(16.5))
+                                                    .text_color(theme::TEXT_3)
+                                                    .child(s.detail.clone()),
+                                            )
+                                        }),
                                 ),
                         );
                     }

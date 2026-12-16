@@ -638,6 +638,28 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                         &[(ANA, "ana", lobby), (BEN, "ben", lobby)],
                         &[BEN],
                     );
+                    // 104 was taken on Windows: two windows to pick from.
+                    let window = |id: &str, name: &str, detail: &str| invid_core::share::Source {
+                        id: id.into(),
+                        kind: invid_core::share::Kind::Window,
+                        name: name.into(),
+                        detail: detail.into(),
+                    };
+                    let mut sources = invid_core::share::Sources {
+                        screens: vec![
+                            window("raid", "Raid planner", "planner.exe"),
+                            window("notes", "Patch notes", "notepad.exe"),
+                        ],
+                        // That Windows could not send a window's sound.
+                        audio: false,
+                        ..Default::default()
+                    };
+                    for id in ["raid", "notes"] {
+                        sources
+                            .thumbnails
+                            .insert(id.into(), Arc::from(id.as_bytes()));
+                    }
+                    view.voice.share.sources = Some(sources);
                 }
                 "voice-share-from-picker" => {
                     view.voice.speaking = Vec::new();
@@ -1031,6 +1053,33 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         }
         "voice-saved-servers" => s.switcher = true,
         "voice-bar-menu" => s.bar().update(cx, |b, cx| b.open_menu(cx)),
+        "voice-share-picker" => {
+            // Patch notes picked, at 1080p and 30 fps.
+            let thumbnails = s
+                .session()
+                .read(cx)
+                .connected_view()
+                .and_then(|v| v.voice.share.sources.clone())
+                .map(|list| list.thumbnails)
+                .unwrap_or_default();
+            let colour = |id: &str| match id {
+                "raid" => [0x2a, 0x8a, 0xdc, 0xff],
+                _ => [0xd6, 0x2a, 0xd6, 0xff],
+            };
+            let pictures: Vec<_> = thumbnails
+                .into_iter()
+                .filter_map(|(id, bytes)| Some((id.clone(), bytes, solid(320, 180, colour(&id))?)))
+                .collect();
+            s.bar().update(cx, |b, cx| {
+                b.open_share(window, cx);
+                if let Some(panel) = b.share_panel() {
+                    panel.update(cx, |p, _| {
+                        p.choose(1080, 30, false);
+                        p.preview_pick("notes", pictures);
+                    });
+                }
+            })
+        }
         "voice-share-popover" | "voice-sharing" => {
             // The spec had shared at 720p, 15 fps, without sound before.
             if state == "voice-sharing" {
