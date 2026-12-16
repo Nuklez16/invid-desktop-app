@@ -504,11 +504,12 @@ pub fn render(
             );
         }
         body = body.child(
+            // A fieldset's legend, 8px above its choices.
             div()
                 .flex()
                 .flex_col()
                 .gap(theme::sp(8.))
-                .child(crate::ui::overline("Channel type"))
+                .child(super::settings::legend("Channel type"))
                 .child(kinds),
         );
     }

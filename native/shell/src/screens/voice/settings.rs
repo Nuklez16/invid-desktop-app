@@ -6,7 +6,7 @@
 use super::{hotkeys, model, session::VoiceSession, style};
 use crate::{
     theme,
-    ui::{Button, Icon, Segmented, Select, Slider, Switch, overline},
+    ui::{Button, Icon, Segmented, Select, Slider, Switch},
 };
 use gpui::{
     AnyElement, App, Context, Entity, FontWeight, IntoElement, KeyDownEvent, Render, SharedString,
@@ -64,13 +64,24 @@ pub fn tabs(session: Entity<VoiceSession>, cx: &mut App) -> Vec<Tab> {
 }
 
 /// `.vsettings__group`: a legend, then its rows 12px apart.
-pub fn group(legend: &'static str, rows: impl IntoIterator<Item = AnyElement>) -> AnyElement {
+/// `.vsettings__group > legend`: 12px bold capitals, 0.06em apart.
+pub fn legend(text: &'static str) -> impl IntoElement {
+    crate::ui::Spaced::new(text)
+        .uppercase()
+        .weight(FontWeight::BOLD)
+        .size(theme::sp(12.))
+        .line_height(theme::sp(18.))
+        .tracking(0.06)
+        .color(theme::TEXT_3)
+}
+
+pub fn group(title: &'static str, rows: impl IntoIterator<Item = AnyElement>) -> AnyElement {
     div()
         .flex()
         .flex_col()
         .w_full()
         .min_w_0()
-        .child(div().mb(theme::sp(8.)).child(overline(legend)))
+        .child(div().mb(theme::sp(8.)).child(legend(title)))
         .child(
             div()
                 .flex()
