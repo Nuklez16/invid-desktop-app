@@ -1,5 +1,5 @@
 //! Embeds everything under assets/ (fonts, icons, brand, sound) as a sorted
-//! path table for src/assets.rs.
+//! path table for src/assets.rs, and the Windows program's icon.
 use std::{env, fs, path::Path};
 
 fn walk(dir: &Path, root: &Path, files: &mut Vec<String>) {
@@ -23,6 +23,13 @@ fn walk(dir: &Path, root: &Path, files: &mut Vec<String>) {
 }
 
 fn main() {
+    // Icon 1 is the one GPUI gives its windows; Windows shows it for the
+    // program, its shortcuts and the taskbar.
+    println!("cargo:rerun-if-changed=windows.rc");
+    println!("cargo:rerun-if-changed=../../src-tauri/icons/icon.ico");
+    embed_resource::compile("windows.rc", embed_resource::NONE)
+        .manifest_required()
+        .expect("the Windows icon");
     let manifest = env::var("CARGO_MANIFEST_DIR").unwrap();
     let root = Path::new(&manifest).join("assets");
     println!("cargo:rerun-if-changed={}", root.display());

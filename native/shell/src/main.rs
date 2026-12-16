@@ -1,5 +1,7 @@
 //! The Invid desktop app. Fresh setup must be requested explicitly.
 #![forbid(unsafe_code)]
+// A window only: without this, Windows opens a command window beside it.
+#![windows_subsystem = "windows"]
 mod advanced;
 mod alerts;
 mod focus;

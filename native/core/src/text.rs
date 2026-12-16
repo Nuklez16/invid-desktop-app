@@ -1228,6 +1228,47 @@ impl Text {
     }
 }
 
+/// A wait for a channel's live group. The server starts another generation
+/// when a device does not answer or someone comes or goes, so whichever one
+/// settles next counts, not only the one first named.
+struct Negotiation {
+    channel: String,
+    wanted: String,
+    /// What was ready and had failed before, which says nothing about this one.
+    stale: Option<String>,
+    failed: HashSet<String>,
+}
+
+impl Negotiation {
+    fn start(state: &State, channel: &str, wanted: &str) -> Self {
+        let others = |g: &&String| g.as_str() != wanted;
+        Self {
+            channel: channel.to_owned(),
+            wanted: wanted.to_owned(),
+            stale: state.ready.get(channel).filter(others).cloned(),
+            failed: (state.failed.iter())
+                .filter(|(c, _)| c == channel)
+                .map(|(_, g)| g)
+                .filter(others)
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// The confirmed generation, `Some(None)` once one failed, or None while
+    /// nothing has settled.
+    fn outcome(&self, state: &State) -> Option<Option<String>> {
+        if let Some(ready) = state.ready.get(&self.channel)
+            && (*ready == self.wanted || self.stale.as_ref() != Some(ready))
+        {
+            return Some(Some(ready.clone()));
+        }
+        (state.failed.iter())
+            .any(|(c, g)| *c == self.channel && !self.failed.contains(g))
+            .then_some(None)
+    }
+}
+
 impl Shared {
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
@@ -1846,26 +1887,26 @@ impl Shared {
                     .unwrap_or("Encrypted text is unavailable in this channel."),
             );
         };
-        let wanted = (channel.to_owned(), generation.to_owned());
-        let settled = self
-            .until(Duration::from_secs(55), |s| {
-                s.ready.get(channel) == Some(&wanted.1) || s.failed.contains(&wanted)
-            })
-            .await;
+        let negotiation = Negotiation::start(&self.lock(), channel, generation);
+        self.until(Duration::from_secs(55), |s| {
+            negotiation.outcome(s).is_some()
+        })
+        .await;
         let state = self.lock();
-        if state.failed.contains(&wanted) {
-            return fail(
-                "Encryption could not be confirmed. Check device security codes and retry.",
-            );
-        }
-        if !settled || state.ready.get(channel) != Some(&wanted.1) {
-            return fail("The channel's devices haven't confirmed encryption yet.");
-        }
+        let generation = match negotiation.outcome(&state) {
+            Some(Some(generation)) => generation,
+            Some(None) => {
+                return fail(
+                    "Encryption could not be confirmed. Check device security codes and retry.",
+                );
+            }
+            None => return fail("The channel's devices haven't confirmed encryption yet."),
+        };
         let roster = state.rosters.get(channel).cloned().unwrap_or_default();
         if state.trust.approves(&roster) != Verdict::Approved {
             return fail("Verify the changed device keys before sending.");
         }
-        Ok(wanted.1)
+        Ok(generation)
     }
 
     fn attachment(&self, channel: &str, id: u64, index: usize) -> Result<files::File> {
@@ -2310,6 +2351,33 @@ fn merge(into: &mut Value, from: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_send_follows_the_group_that_replaces_the_one_it_waited_for() {
+        let ready = |s: &mut State, g: &str| s.ready.insert("x".into(), g.into());
+        let failed = |s: &mut State, c: &str, g: &str| s.failed.insert((c.into(), g.into()));
+        let mut state = State::default();
+        // An earlier group and an earlier failure settle nothing.
+        ready(&mut state, "old");
+        failed(&mut state, "x", "older");
+        let wait = Negotiation::start(&state, "x", "first");
+        assert_eq!(wait.outcome(&state), None);
+        // A device did not answer: the server starts again without naming
+        // the first generation any more.
+        state.ready.remove("x");
+        failed(&mut state, "y", "elsewhere");
+        assert_eq!(wait.outcome(&state), None);
+        ready(&mut state, "second");
+        assert_eq!(wait.outcome(&state), Some(Some("second".into())));
+        // The second one failing ends the wait at once.
+        state.ready.remove("x");
+        failed(&mut state, "x", "second");
+        assert_eq!(wait.outcome(&state), Some(None));
+        // Already confirmed: nothing to wait for.
+        ready(&mut state, "third");
+        let wait = Negotiation::start(&state, "x", "third");
+        assert_eq!(wait.outcome(&state), Some(Some("third".into())));
+    }
 
     #[test]
     fn history_checks_order_scope_and_cursor() {

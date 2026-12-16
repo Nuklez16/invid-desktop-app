@@ -566,7 +566,7 @@ async fn moving_to_another_voice_channel_keeps_everyone_hearing_each_other() {
     let stats = ana.stats.lock().unwrap().clone();
     let figures = &stats["diagnostics"];
     assert_eq!(figures["frameMs"], 10, "{stats}");
-    for key in ["maxAudioTickUs", "jitterTargetMs", "lateTicks", "mostBlocksPerTick", "fecLossPercent", "rttMs"] {
+    for key in ["maxAudioTickUs", "jitterTargetMs", "lateTicks", "mostBlocksPerTick", "fecLossPercent", "rttMs", "playoutQueueMs", "bitrate"] {
         assert!(figures[key].is_number(), "{key} missing: {stats}");
     }
     for task in speaking {

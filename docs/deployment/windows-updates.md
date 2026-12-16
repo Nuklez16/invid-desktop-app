@@ -19,7 +19,7 @@ Create an R2 S3 API token with **Object Read & Write** access to this bucket onl
 | Secret | `UPDATE_R2_SECRET_ACCESS_KEY` | Bucket-scoped S3 secret access key |
 | Secret | `TAURI_SIGNING_PRIVATE_KEY` | Tauri updater signing key, already configured |
 
-The workflows set no `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, so the configured key has no password. If the key is ever replaced with a password-protected one, add that secret and pass it as `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` next to `TAURI_SIGNING_PRIVATE_KEY` in the **Build NSIS installer** step of both `windows-update.yml` and `windows-release.yml`. Otherwise signing fails in CI.
+The workflows set no `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, so the configured key has no password. If the key is ever replaced with a password-protected one, add that secret and pass it as `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` next to `TAURI_SIGNING_PRIVATE_KEY` in the **Sign and verify the tested installer** step of `windows-release.yml` (`windows-update.yml` calls it). Otherwise signing fails in CI.
 
 Keep a secure backup of the updater signing key. The public verification key is embedded in the Windows configuration. Future updates must be signed with the matching private key to reach existing installations. Updater signing verifies the downloaded package in the app. Windows Authenticode publisher signing is a separate setup. See [Tauri updater signing](https://v2.tauri.app/plugin/updater/#signing-updates).
 
@@ -35,10 +35,10 @@ The updater downloads over HTTPS with rustls. The app installs aws-lc-rs as the 
 
 ## Publish
 
-1. Bump the npm, Cargo and Tauri versions together (`package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json` and `setup/src-tauri/Cargo.toml`; the setup's Tauri config reads `package.json`) and update the lockfiles. Merge the release to `master`.
-2. Run **Windows x64 update** (`windows-update.yml`) from `master`. Before signing anything, it runs the unit tests (`npm run test:unit`) and the app crate's Rust tests on that commit. It then builds and signs the NSIS installer and publishes it to the feed, and nothing else: no Invid.au Setup and no silent-install check, so it is the quicker run when installed apps only need the new version. It does nothing when started from another branch. **Windows x64 installer** from `master` with **Publish this master build to the Windows update feed** enabled does the same and also builds Invid.au Setup. Builds triggered by a push to `master` also produce a signed artifact for review. **Windows x64 installer** runs the same tests before its build. The browser suite (`npm run test:e2e`) and the setup crate's tests run on every pull request (`ci.yml`), not in these workflows.
+1. Bump the versions together (`package.json`, `native/shell/Cargo.toml` and `native/setup/Cargo.toml`; `build-release.ps1` refuses a mismatch) and update the lockfiles. Merge the release to `master`.
+2. Run **Windows x64 update** (`windows-update.yml`) from `master`. Before signing anything, it runs the unit tests (`npm run test:unit`) and the app crate's Rust tests on that commit. It then builds and signs the installer and publishes it to the feed. It does nothing when started from another branch. Builds triggered by a push to `master` also produce a signed artifact for review. **Windows x64 installer** runs the same tests before its build. The browser suite (`npm run test:e2e`) and the setup crate's tests run on every pull request (`ci.yml`), not in these workflows.
 3. The publishing job verifies the installer checksum, uploads the installer, then publishes the manifest, reading each back through the R2 API. It then requests the public feed and raises a warning, without failing, if the hostname refuses the runner (bot protection can answer 403 to CI addresses). Publication rejects older versions and any different installer for an already published version.
-4. Download `Invid.au-Setup-<version>.exe` from the `invid-desktop-windows-x64-setup` artifact of a **Windows x64 installer** run for new users (see [Installers](#installers)). Verify the first rollout on Windows with an older updater-enabled version installed.
+4. The same `Invid.Desktop_<version>_x64-setup.exe` is the download for new users (see [Installers](#installers)). Verify the first rollout on Windows with an older updater-enabled version installed.
 
 ### Linux
 
@@ -57,59 +57,90 @@ The feed publication and the GitHub release are separate. The feed can serve sig
 
 ## Installers
 
-Each run of the workflow produces two installers. Both are built from the same commit and carry the same app.
+From 1.2.1 one file installs, updates and uninstalls the native app: `Invid.Desktop_<version>_x64-setup.exe`, Invid's own setup program (`native/setup`). It replaced the NSIS installer of 1.1.0 to 1.2.0 and keeps its file name, its updater signature and every rule below, so installed 1.0.0 and 1.2.0 apps update through it unchanged. The **Windows x64 installer** workflow uploads it with its `.sha256` (and, once signed, `.sig`) as `invid-desktop-windows-x64`, and the app alone as a ZIP. Neither is Authenticode-signed, so SmartScreen warns about an unknown publisher until publisher signing is set up.
 
-| Artifact | File | Use |
+### The file
+
+`build-release.ps1` checks the app and the setup program (64-bit, a window and no console, an icon), then runs `invid-setup-pack <invid-setup.exe> <app> <output>`. That appends the app, compressed with xz (the x86 filter and LZMA2 at level 9e), and a trailer: the program's, the compressed app's and the app's lengths, a SHA-256 of everything before the trailer and a SHA-256 of the app. Pack unpacks the result and compares it before writing it. The 1.2.0 app packs to 12.35 MB, against 13.39 MB for its NSIS package; the setup program comes on top.
+
+Setup checks the trailer and the digest before it looks at anything else, and checks the app's digest again as it unpacks it into the stage. A file without a trailer that ends where the program ends is the uninstaller (`uninstall.exe` is the program alone). Anything else, such as a cut-short download, is refused with code 13.
+
+The program carries the app icon and version details from `native/setup/build.rs`. GPUI embeds its manifest (`asInvoker`, per-monitor DPI awareness) into every MSVC program that links it, so Windows does not elevate an exe named "setup" or "uninstall"; adding a second manifest would clash. MinGW cross builds do not get GPUI's manifest.
+
+### Command line
+
+Flags are read in any case and unknown ones are ignored, as NSIS did.
+
+| Flags | From | What setup does |
 | --- | --- | --- |
-| `invid-desktop-windows-x64-setup` | `Invid.au-Setup-<version>.exe` and its `.sha256` | **Give this to users** for a first install. The branded setup window from the owner's design. |
-| `invid-desktop-windows-x64` | `Invid Desktop_<version>_x64-setup.exe`, `.sha256` and `.sig` | The NSIS installer. It is the update payload the feed serves and the in-app updater runs (`installMode: passive`). It still works as a plain wizard installer if setup cannot run. |
+| none | a person | The window: options, then install, update or reinstall |
+| `/P /UPDATE /R` | the 1.2.0 app's updater | Progress only, then start the app. Without a window (when one can't open) it updates silently |
+| `/P /UPDATE /R /ARGS ...` | 1.0.0's Tauri updater | The same; everything after `/ARGS` is the app's and ignored |
+| `/S`, `/S /UPDATE` | tests | No window at all |
+| `/D=<folder>` | last, unquoted, spaces allowed | The folder for a new install |
+| `/UNINSTALL` | | Uninstall, as `uninstall.exe` does |
 
-Neither is Authenticode-signed: the workflow signs only the updater signature (`.sig`), so Windows SmartScreen warns about an unknown publisher for both until publisher signing is set up.
+`/UPDATE` waits up to ten seconds for the app that started setup to exit. `/R` starts the app once the update finished.
 
-### How Invid.au Setup works
+### Rules and exit codes
 
-Setup is a separate Tauri app in `setup/` (native crate `setup/src-tauri`, frontend `src/setup` with entry `setup/index.html`). It has no bundle; CI ships its release exe. It embeds the NSIS installer built earlier in the same job and only drives it, so the update path is unchanged.
+The checks run before anything changes. An existing installation is updated in its own folder; a new install goes to `%LOCALAPPDATA%\Invid Desktop` or the folder picked in the window, which must be new, empty, or hold only `.invid-bridge-recovery`.
 
-1. `setup/src-tauri/build.rs` embeds the file in `INVID_SETUP_PAYLOAD` and fails the build when it is unset, missing, or not the `_<version>_x64-setup.exe` for `package.json`'s version. It also requires `INVID_SETUP_INSTALLED_BYTES`, and reads the product name, the NSIS manufacturer (the second part of the identifier, `invid`), the main binary name and the sign-in argument from `src-tauri/`.
-2. The workflow step **Check a silent install and measure its size** runs the NSIS installer with `/S /D=<folder with a space>`. It checks the exit code, the installed exe, the uninstall key and the desktop shortcut, then reinstalls and uninstalls silently. The bytes it finds in the folder become `INVID_SETUP_INSTALLED_BYTES`.
-3. On Windows, setup shows the version, the payload size and "Needs N MB of free space" from those values. The default folder is the template's per-user default, `%LOCALAPPDATA%\Invid Desktop`. Browse uses the native folder picker and, like the NSIS directory page, appends `Invid Desktop` to the folder picked. A folder on a drive without enough space, or one the account cannot write to, shows an inline error and blocks Install.
-4. Install writes the payload to `%TEMP%` and runs `<payload> /S /D=<folder>` (raw arguments: `/D=` must be last and unquoted). It waits for the exit code. Progress is the installer process's bytes written (`GetProcessIoCounters`) against the measured installed size, capped at 99%. The file name is the newest file to change in the install folder. Setup finishes at 100% only when the exit code is 0, `<folder>\<MainBinaryName>` exists and the uninstall key's `InstallLocation` is that folder. Anything else shows the error state.
-5. "Create a desktop shortcut" unticked: setup deletes `Desktop\Invid Desktop.lnk` afterwards, but only if the install created it. It does not pass `/NS`, which would also skip the Start menu shortcut.
-6. "Open Invid.au when I sign in": setup builds the same `auto-launch` 0.6.1 entry `tauri-plugin-autostart` makes for the app's own setting, with name `Invid Desktop`, the installed exe and `--hidden`. It always writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` and its `StartupApproved\Run` value (`WindowsEnableMode::CurrentUser`), so the setting shows the right state. It never writes HKLM, even when setup runs as administrator. A machine-wide entry would start the app for every account on the PC, and neither the unelevated app nor the uninstaller could remove it. Before writing, setup removes any existing entry of that name. This includes an HKLM entry an earlier elevated setup left behind, which only an elevated setup has the rights to remove. Unticked, setup only removes.
-7. With an existing install (the uninstall key below), the options say which version is installed, lock the folder to the installed one (installing elsewhere would leave a second copy) and label the button Update, or Reinstall for the same or a newer version. Launch starts the installed exe detached. If setup itself was run as administrator, it starts the exe through Explorer so the app does not run elevated.
+| Code | When |
+| --- | --- |
+| 0 | Done |
+| 1 | The window was closed, or no window could open for an install or uninstall |
+| 2 | Uninstall: no native installation for this account, the uninstaller is not the registered one, or the app could not be removed |
+| 10 | Not a 64-bit system, or a setup older than the native minimum (1.1.0) |
+| 11 | A newer native version is installed |
+| 12 | 1.0.0 is installed without a prepared handoff in its profile |
+| 13 | This setup file is damaged |
+| 14 | A step failed and everything was put back |
+| 15 | A step failed and putting it back failed too: the stage keeps the files for recovery |
+| 16, 17 | Setup could not check for the app, or it is running (the uninstaller too) |
+| 18 | `.invid-install-stage` exists: another setup is running, or an interrupted one needs recovery (the uninstaller too) |
+| 20 | An all-users (HKLM) install, in either registry view |
+| 21 | The registered `InstallLocation` is not a plain folder on a drive (quotes are stripped first) |
+| 22 | The registered binary, the folder, `invid-desktop-app.exe` or `uninstall.exe` is missing, not a plain file or folder, or a reparse point; or the registration could not be read |
+| 23 | The native marker is set on a version older than 1.1.0 |
+| 24 | 1.0.0 is installed and `.invid-bridge-recovery` already exists |
+| 25 | No installation, but leftovers: other values in the uninstall key, the marker, a sign-in entry, 1.0.0's own key, or `/UPDATE` |
+| 26 | No installation, and the folder or a profile is in the way, or a new profile would be made without a person (`/S` or an update) |
 
-Setup declares `asInvoker` in its manifest (`setup/src-tauri/setup.manifest`). Without it, Windows' installer detection would elevate an exe named "Setup", and the install could land in another account's profile. Setup's WebView profile lives in `%TEMP%\invid-setup-webview`. When setup exits, it starts a hidden `cmd.exe` that waits about three seconds for WebView2's processes to let go of the folder, then deletes it. An installer that a killed setup unpacked to `%TEMP%` is deleted by the next setup, once it is over an hour old. Setup needs the WebView2 runtime to open its own window. That is built into Windows 11 and current Windows 10. On a PC without it, use the NSIS installer, which downloads the runtime.
+A profile is never created, changed or deleted by setup. A new install starts the app with `--first-install`, which makes the profile, only after a person installed in the window. When the account has no installation but a native profile (`native-profile-v1.sealed` or `native-first-run-v1.sealed` in `%APPDATA%\au.invid.desktop`), as uninstalling leaves it, setup installs again, silently too, and starts the app without that flag so it opens the profile. 1.0.0's key is tolerated then; a profile with only 1.0.0's handoff is still refused.
 
-To build setup locally on Windows, build the NSIS installer, then run the following.
+### Install
+
+1. Refuse while any `invid-desktop-app.exe` runs (a process snapshot, not `tasklist`).
+2. Make the folder for a new install, then `.invid-install-stage` in it, on the same volume. The stage is the reservation: a second setup at the same time gets 18.
+3. Unpack the app to `new-app.exe` and the program to `new-uninstall.exe`, and check the app's digest.
+4. For an update, move `invid-desktop-app.exe` and `uninstall.exe` to `previous-app.exe` and `previous-uninstall.exe`; then move the new files in. Renames never replace a file.
+5. For a new install, write `DisplayName`, `InstallLocation` (quoted), `MainBinaryName`, `UninstallString` (`"<folder>\uninstall.exe"`) as strings and `NoModify`, `NoRepair` as DWORD 1 under `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Invid Desktop`. Then `InvidNative` (DWORD 1) and `DisplayVersion`.
+6. After 1.0.0, the stage becomes `.invid-bridge-recovery`, keeping 1.0.0's binaries; otherwise it is removed.
+7. A new install gets the Start menu shortcut. From the window, an install or reinstall also adds or removes the desktop shortcut and the sign-in entry the app's own setting writes (`HKCU\...\Run`, `"<exe>" --hidden`, and `StartupApproved\Run` when that key exists). An update or `/S` leaves both alone.
+
+If a step from 3 to 5 fails, setup undoes the steps already done, newest first, and exits with 14, or with 15 when undoing failed. Setup started elevated starts the app through Explorer, as the signed-in user.
+
+### Uninstall
+
+`uninstall.exe` checks it is the one in the registered folder of a native install, copies itself to `%TEMP%\invid-uninstall-<id>` and runs the copy, which reports its exit code back to the original. The copy refuses as above, deletes `invid-desktop-app.exe`, the sign-in entry, the uninstall key and the shortcuts that point at the app, waits for the original to exit, deletes `uninstall.exe` and then the folder if it is empty. `.invid-bridge-recovery` and the profile stay. A hidden command prompt deletes the copy a few seconds later. `/S` uninstalls without the window.
+
+### Tests
+
+The engine's rules, command line, file format and a whole install, update, rollback and uninstall against a stand-in registry run with `cargo test -p invid-setup` on Linux and Windows. `native/packaging/windows/test-installed.ps1` runs on GitHub's disposable Windows machines, in the pull-request check (`ci.yml`, with the debug app) and in **Windows x64 installer**: it refuses silent fresh installs, installs 1.0.0, upgrades it, opens the profile, reinstalls, refuses a damaged and a cut-short setup file and an install while the app runs, uninstalls silently, and installs again for the same profile. `scripts/release/windows.ps1` rehearses the real updates from 1.0.0 and 1.2.0.
+
+To build it on Windows:
 
 ```sh
-npm run build:setup
-INVID_SETUP_PAYLOAD="src-tauri/target/release/bundle/nsis/Invid Desktop_<version>_x64-setup.exe" \
-INVID_SETUP_INSTALLED_BYTES=<bytes> \
-cargo build --manifest-path setup/src-tauri/Cargo.toml --release --features tauri/custom-protocol
+cd native
+cargo build --release -p invid-shell --bin invid-shell
+cargo build --profile setup -p invid-setup
+cd ..
+pwsh native/packaging/windows/build-release.ps1 -Binary native/target/release/invid-shell.exe -Setup native/target/setup/invid-setup.exe
 ```
 
-To compile or test setup without a real installer, for example to work on its window on another system, point `INVID_SETUP_PAYLOAD` at any non-empty file named `<anything>_<version>_x64-setup.exe` (the version from `package.json`) and set `INVID_SETUP_INSTALLED_BYTES=1`. This is what the pull-request check does. Setup then shows its window, but Install is refused outside Windows. `npm run dev:setup` previews only the frontend.
+`build-release.ps1` puts the installer in `windows-artifact/` and the ZIP in `zip-artifact/`, each with its `.sha256`; it expects `RUNNER_TEMP` to name a scratch folder.
 
-### What the NSIS template does
+### Invid.au Setup (1.0.0)
 
-Setup relies on the Tauri 2 NSIS template in tauri-bundler 2.11.0, the version `@tauri-apps/cli` 2.13.0 (package-lock) ships (`crates/tauri-bundler/src/bundle/windows/nsis/` at tag `tauri-cli-v2.13.0`). Recheck these facts when the CLI is upgraded:
-
-| Behaviour | Source |
-| --- | --- |
-| `/S` silent is standard NSIS. The template reads `/P` passive, `/NS` no shortcuts and `/UPDATE`. | `installer.nsi` 311-324 |
-| `/D=` sets `$INSTDIR` and takes precedence over the previous install location in the registry. | `installer.nsi` 332-335, 690-700 |
-| The default folder for `currentUser` is `$LOCALAPPDATA\${PRODUCTNAME}`, or the previous install's folder from `HKCU\Software\${MANUFACTURER}\${PRODUCTNAME}`. | `installer.nsi` 350-354, 697-699 |
-| The uninstall key is `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCTNAME}`, with `DisplayVersion`, `InstallLocation` (quoted), `UninstallString`, `MainBinaryName` and `EstimatedSize`. | `installer.nsi` 77-80, 444, 453-475 |
-| The installed exe is `$INSTDIR\${MAINBINARYNAME}.exe`: the Cargo package name (`invid-desktop-app`) unless `mainBinaryName` is set. | `installer.nsi` 410, `mod.rs` 601-603 |
-| A silent install always creates the desktop shortcut and the Start menu shortcut. `/NS` skips both. | `installer.nsi` 484-493, `shortcuts.nsh` 42-46, 71-75 |
-| A running app is closed with the Restart Manager without asking in silent mode. The install aborts if the app can't be closed (for example when it runs elevated). | `installer.nsi` 407, `process.nsh` 41-62 |
-| The reinstall/uninstall page is not shown in silent mode, so a reinstall or update overwrites files in place. Downgrades only abort when `allowDowngrades` is false (the default is true). | `installer.nsi` 241-242, 362-387 |
-| A missing WebView2 runtime is downloaded and installed silently. A failure aborts the install. | `webview2.nsh` 47-67 |
-| The app starts after a silent install only with `/R`. Setup doesn't pass it and launches the app itself. | `installer.nsi` 509-520 |
-| Uninstalling (not updating) deletes the `HKCU\…\Run` value named `${PRODUCTNAME}`, the sign-in entry. It doesn't touch HKLM, which is why setup never writes there. | `installer.nsi` 639-645 |
-| Exit codes are NSIS's own: 0 finished, 1 cancelled by the user, 2 aborted by the script (any `Abort` above). | NSIS manual, "Error Levels" |
-
-### Installer artwork
-
-The NSIS installer uses `src-tauri/installer/header.bmp` (150x57) and `sidebar.bmp` (164x314): 24-bit bitmaps drawn from the brand mark on the panel colour with the accent rule. NSIS draws its own wizard, so the pages keep the Windows look; only these images, the icon and the per-user install mode are set in `tauri.conf.json`.
+1.0.0 shipped a second, Tauri-based setup (`setup/src-tauri`) that drove that version's NSIS installer. It is kept for the 1.0.0 bridge builds only; 1.2.1's installer replaces it.

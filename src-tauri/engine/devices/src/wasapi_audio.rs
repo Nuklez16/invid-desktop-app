@@ -137,7 +137,13 @@ pub(crate) fn run(id: &str, capture: bool, stereo: bool, audio: &Audio) -> Resul
     };
     let sample_bytes = channels * 4;
     let event = client.set_get_eventhandle()?;
-    let mut bytes = vec![0; client.get_buffer_size()? as usize * 8];
+    let frames = client.get_buffer_size()?;
+    audio.buffer.store((u64::from(frames) * 1000 / 48) as u32, Ordering::Relaxed);
+    if let Ok((period, _)) = client.get_device_period() {
+        // In units of 100 ns.
+        audio.period.store((period / 10) as u32, Ordering::Relaxed);
+    }
+    let mut bytes = vec![0; frames as usize * 8];
     let input = if capture {
         Some(client.get_audiocaptureclient()?)
     } else {

@@ -1,8 +1,8 @@
 """Isolated HTTPS origin for installed releases and their signed successor.
 
 Normally 1.0.0 is offered the candidate. With a directory holding the published
-1.1.0 package, 1.0.0 is offered that first, and the candidate once the
-"advance" marker exists: the path of everyone who already runs 1.1.0.
+1.2.0 package, 1.0.0 is offered that first, and the candidate once the
+"advance" marker exists: the path of everyone who already runs 1.2.0.
 """
 import hashlib
 import json
@@ -11,8 +11,8 @@ import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.2.0"
-PREVIOUS = "1.1.0"
+VERSION = "1.2.1"
+PREVIOUS = "1.2.0"
 ORIGIN = "https://updates.invid.au"
 # File name, feed platform, public object suffix, published 1.0.0 digest.
 PACKAGES = {
@@ -26,12 +26,12 @@ PACKAGES = {
             "96ba9acbc2556b3db27495428561d235189e4b876fc6033c586dee88a3436003"),
 }
 
-# The packages the stable feeds offered as 1.1.0.
+# The packages the stable feeds offered as 1.2.0.
 PREVIOUS_DIGESTS = {
-    "windows": "98c0a9d5d114714e70f00cc68ad92d383a560f9c7ba45bcd6039b65abf495d6a",
-    "appimage": "b635f065037cd4cc6cbe2b70a9eec260e67493a3b604e7566d3d3035c7c8cef7",
-    "deb": "3c19c76878e8b032e4c3fe704fae16f6edd0c3aac8f8537b9c4edcb64caebe8a",
-    "rpm": "bfda492e8df3ff2e64476493ac95fe46217e4fe0eb5886c3fd3817e68cc84d8b",
+    "windows": "9833f5f0b254d979d2c09e85ef2fc67e80da6fb9a6f076bb57fd8b80314ee853",
+    "appimage": "057fc36c8bd2d4032266452e7964d0f59044920c7f403a8b48d5e913d32dbf55",
+    "deb": "3bf62f6de1e6968696ff79500536e72635b7074fc2254429bc615d954bf0868c",
+    "rpm": "a06fa572b8ea66040d54436ed57e946cbd55d2f014d5da21fc52276109d0df35",
 }
 
 

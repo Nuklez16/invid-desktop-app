@@ -7,7 +7,9 @@ use crate::{
     assets, theme,
     ui::{Icon, Spinner, overline},
 };
-use gpui::{AnyElement, IntoElement, ParentElement, SharedString, Styled, div, img, prelude::*};
+use gpui::{
+    AnyElement, App, IntoElement, ParentElement, SharedString, Styled, div, img, prelude::*,
+};
 
 pub enum Indicator {
     Spinner,
@@ -18,8 +20,32 @@ pub enum Indicator {
     None,
 }
 
+/// The start-up card's window: the app's frame at its default size, centred.
+pub fn window_options(app_id: Option<String>, cx: &App) -> gpui::WindowOptions {
+    let (w, h) = theme::WINDOW_DEFAULT;
+    let bounds = gpui::Bounds::centered(None, gpui::size(gpui::px(w), gpui::px(h)), cx);
+    crate::root::window_options(gpui::WindowBounds::Windowed(bounds), app_id)
+}
+
 /// The card, centred in the space it is given.
 pub fn card(
+    title: impl Into<SharedString>,
+    sub: impl Into<SharedString>,
+    indicator: Indicator,
+    actions: Vec<AnyElement>,
+) -> impl IntoElement {
+    card_for(
+        concat!("v", env!("CARGO_PKG_VERSION")),
+        title,
+        sub,
+        indicator,
+        actions,
+    )
+}
+
+/// The card with another program's version under it (setup's).
+pub fn card_for(
+    version: impl Into<SharedString>,
     title: impl Into<SharedString>,
     sub: impl Into<SharedString>,
     indicator: Indicator,
@@ -32,6 +58,9 @@ pub fn card(
             .id("boot-progress")
             .role(gpui::Role::ProgressIndicator)
             .aria_label(title.clone())
+            .aria_min_numeric_value(0.)
+            .aria_max_numeric_value(100.)
+            .aria_numeric_value((done.clamp(0., 1.) * 100.).round() as f64)
             .w_full()
             .h(sp(8.))
             .rounded(theme::RADIUS_PILL)
@@ -123,7 +152,7 @@ pub fn card(
                         .text_size(sp(11.))
                         .font(theme::mono_font())
                         .text_color(theme::DISABLED)
-                        .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+                        .child(version.into()),
                 ),
         )
 }

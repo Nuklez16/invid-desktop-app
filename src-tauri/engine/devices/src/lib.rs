@@ -5,7 +5,7 @@ use crossbeam_queue::ArrayQueue;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -38,6 +38,18 @@ pub(crate) struct Audio {
     pub(crate) stop: AtomicBool,
     pub(crate) era: AtomicU64,
     queue: ArrayQueue<(u64, [f32; 480])>,
+    /// The device's buffer and how often it asks, in microseconds; 0 until open.
+    pub(crate) buffer: AtomicU32,
+    pub(crate) period: AtomicU32,
+}
+
+/// What a stream adds to latency, in milliseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Figures {
+    pub buffer: f64,
+    pub period: f64,
+    /// Sound waiting between the engine and the device.
+    pub queued: f64,
 }
 impl Default for Audio {
     fn default() -> Self {
@@ -45,6 +57,8 @@ impl Default for Audio {
             stop: AtomicBool::new(false),
             era: AtomicU64::new(0),
             queue: ArrayQueue::new(8),
+            buffer: AtomicU32::new(0),
+            period: AtomicU32::new(0),
         }
     }
 }
@@ -132,6 +146,14 @@ impl Stream {
             self.audio.take()
         } else {
             None
+        }
+    }
+    pub fn figures(&self) -> Figures {
+        let ms = |value: &AtomicU32| f64::from(value.load(Ordering::Relaxed)) / 1000.;
+        Figures {
+            buffer: ms(&self.audio.buffer),
+            period: ms(&self.audio.period),
+            queued: self.audio.queue.len() as f64 * 5.,
         }
     }
     pub fn stable(&self) -> bool {

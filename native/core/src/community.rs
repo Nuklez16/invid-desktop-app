@@ -483,7 +483,8 @@ pub struct Community {
     pub away_message: String,
     /// This app's own media figures, while in a channel.
     pub stats: Option<MediaStats>,
-    /// The engine's developer figures, when turned on: name and value.
+    /// The engine's latest figures while in voice: name and value. Copy
+    /// diagnostics has them; Settings shows them when `developer_on`.
     pub developer: Vec<(String, f64)>,
     pub developer_on: bool,
     /// The latest `member.info` answer.
@@ -835,9 +836,6 @@ impl Tracker {
             }
             Request::DeveloperStats(on) => {
                 view.developer_on = on;
-                if !on {
-                    view.developer.clear();
-                }
                 return None;
             }
             // Answered by the session from its pins.

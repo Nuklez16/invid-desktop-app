@@ -68,6 +68,10 @@ pub const SCENES: &[&str] = &[
     "voice-stress-scroll",
     "voice-settings-capture",
     "voice-settings-hotkeys",
+    // No 1.0.0 pictures yet: the Search and Threads panels.
+    "voice-search",
+    "voice-search-results",
+    "voice-threads",
 ];
 
 fn text_row(id: &str, category: Option<&str>) -> Row {
@@ -348,6 +352,11 @@ fn files(view: &mut View, list: Vec<ChannelFile>) {
 
 /// The session for a scene, or None for a state this module does not add.
 pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
+    let asked = state;
+    let state = match state {
+        "voice-search" | "voice-search-results" | "voice-threads" => "voice-log",
+        other => other,
+    };
     let fns = || {
         vec![
             saved("Friday Night Squad", "127.0.0.1:44531"),
@@ -919,6 +928,21 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
     };
     let mut live_now = live_now;
     if let Some(view) = live_now.as_mut().and_then(|l| l.view.as_mut()) {
+        view.text.can_create |= asked == "voice-threads";
+        if asked == "voice-threads" {
+            view.text.threads = Some(Default::default());
+        }
+        if asked == "voice-search-results" {
+            view.text.search = std::sync::Arc::new(invid_core::text::search::Status {
+                query: "scrim from:ana in:lobby before:2026-12-01".into(),
+                searched: 1240,
+                channels: 3,
+                done: true,
+                ..Default::default()
+            });
+        }
+    }
+    if let Some(view) = live_now.as_mut().and_then(|l| l.view.as_mut()) {
         // Whose signal bars the reference shows.
         let bars: &[u64] = match state {
             "voice-member-menu"
@@ -1092,6 +1116,16 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             s.drag.still = Some(Some(("ben".into(), point(px(62.), px(354.)))));
         }
         "voice-saved-servers" => s.switcher = true,
+        "voice-search" | "voice-search-results" | "voice-threads" => {
+            s.chat().update(cx, |c, cx| {
+                c.panel = Some(if state == "voice-threads" {
+                    super::screen::Panel::Threads
+                } else {
+                    super::screen::Panel::Search
+                });
+                cx.notify();
+            })
+        }
         "voice-bar-menu" => s.bar().update(cx, |b, cx| b.open_menu(cx)),
         "voice-share-picker" => {
             // Patch notes picked, at 1080p and 30 fps.

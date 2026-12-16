@@ -14,6 +14,8 @@ pub struct Checkbox {
     id: ElementId,
     checked: bool,
     label: SharedString,
+    /// Laid out as `.setup__option`, with this line under the label.
+    hint: Option<Option<SharedString>>,
     /// Drawn between the box and the label, such as a role's colour dot.
     lead: Option<AnyElement>,
     disabled: bool,
@@ -26,10 +28,18 @@ impl Checkbox {
             id: id.into(),
             checked,
             label: label.into(),
+            hint: None,
             lead: None,
             disabled: false,
             on_change: None,
         }
+    }
+
+    /// Lays the label out as setup's options (`.setup__option`): the box by
+    /// its first line, and any hint under it in small grey text.
+    pub fn hint(mut self, hint: Option<SharedString>) -> Self {
+        self.hint = Some(hint);
+        self
     }
 
     /// Something between the box and the label.
@@ -55,6 +65,23 @@ impl RenderOnce for Checkbox {
         let ring = focus::visible(&handle, window);
         let checked = self.checked;
         let change = self.on_change.filter(|_| !self.disabled);
+        let hinted = self.hint.is_some();
+        let label = match self.hint {
+            None => self.label.clone().into_any_element(),
+            Some(hint) => div()
+                .flex()
+                .flex_col()
+                .gap(sp(2.))
+                .line_height(gpui::relative(1.25))
+                .child(self.label.clone())
+                .children(hint.map(|hint| {
+                    div()
+                        .text_size(theme::TEXT_META)
+                        .text_color(theme::TEXT_3)
+                        .child(hint)
+                }))
+                .into_any_element(),
+        };
         div()
             .id(self.id)
             .track_focus(&handle)
@@ -66,7 +93,8 @@ impl RenderOnce for Checkbox {
                 gpui::Toggled::False
             })
             .flex()
-            .items_center()
+            .when(!hinted, |d| d.items_center())
+            .when(hinted, |d| d.items_start())
             .gap(sp(12.))
             .when(!self.disabled, |d| d.cursor_pointer())
             .when(self.disabled, |d| d.opacity(0.5))
@@ -78,6 +106,7 @@ impl RenderOnce for Checkbox {
                     .items_center()
                     .justify_center()
                     .size(sp(18.))
+                    .when(hinted, |d| d.mt(sp(1.)))
                     .border_1()
                     .border_color(if checked {
                         theme::ACCENT
@@ -96,7 +125,7 @@ impl RenderOnce for Checkbox {
                     .when(ring, |d| d.child(focus::ring(theme::RADIUS_CONTROL))),
             )
             .children(self.lead)
-            .child(self.label)
+            .child(label)
             .when_some(change, |d, change| {
                 d.on_click(move |_, window, cx| change(!checked, window, cx))
             })

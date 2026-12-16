@@ -307,7 +307,8 @@ impl Session<'_> {
         let mut config = json!({"op":"local.config","channelId":channel,
             "muted":voice.muted,"deafened":voice.deafened,"mayTalk":may_talk,
             "held":self.hold == Some(true),"pushMuted":voice.audio.activation == crate::audio_profile::Activation::Ptt && self.hold.is_none(),"profile":voice.profile,
-            "debug":self.view.community.developer_on});
+            // The figures stay on this computer, for Copy diagnostics.
+            "debug":true});
         if let (Some(base), Some(audio)) = (
             config.as_object_mut(),
             voice
@@ -1066,20 +1067,18 @@ impl Session<'_> {
         let now = std::time::Instant::now();
         let n = |key: &str| counters[key].as_u64().unwrap_or(0);
         let last = self.counters.replace((now, counters.clone()));
-        if self.view.community.developer_on {
-            self.view.community.developer = counters["diagnostics"]
-                .as_object()
-                .into_iter()
-                .flatten()
-                .filter_map(|(k, v)| {
-                    let value = v
-                        .as_f64()
-                        .or_else(|| v.as_bool().map(|b| f64::from(u8::from(b))))?;
-                    (k.len() <= 32 && value.is_finite()).then(|| (k.clone(), value))
-                })
-                .take(32)
-                .collect();
-        }
+        self.view.community.developer = counters["diagnostics"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(k, v)| {
+                let value = v
+                    .as_f64()
+                    .or_else(|| v.as_bool().map(|b| f64::from(u8::from(b))))?;
+                (k.len() <= 32 && value.is_finite()).then(|| (k.clone(), value))
+            })
+            .take(32)
+            .collect();
         let Some((at, last)) = last else {
             return Ok(());
         };

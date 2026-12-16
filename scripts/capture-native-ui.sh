@@ -5,34 +5,51 @@
 #   scripts/capture-native-ui.sh [WIDTHxHEIGHT] [state...]
 #
 # With no states it captures all of them; 1440x900 matches the 1.0.0
-# reference images in docs/native/reference.
+# reference images in docs/native/reference. With PREVIEW_PACKAGE=invid-setup
+# it captures setup's window instead, each state at its own size unless one
+# is given (640x700 matches 1.0.0's setup, 1280x800 the update card).
 set -euo pipefail
 cd "$(dirname "$0")/../native"
-size=${1:-1440x900}
-shift || true
-[[ $size =~ ^[0-9]+x[0-9]+$ ]] || { echo "size must be WIDTHxHEIGHT" >&2; exit 2; }
+package=${PREVIEW_PACKAGE:-invid-shell}
+size=
+if [[ ${1:-} =~ ^[0-9]+x[0-9]+$ ]]; then
+  size=$1
+  shift
+elif [[ $package == invid-shell ]]; then
+  size=1440x900
+  [[ -z ${1:-} || ${1:-} =~ ^[a-z] ]] || { echo "size must be WIDTHxHEIGHT" >&2; exit 2; }
+fi
 # PREVIEW_APP names an already built preview (a copy, when the target
 # folder is shared and another build may replace it meanwhile).
 if [[ -n ${PREVIEW_APP:-} ]]; then
   app=$PREVIEW_APP
 else
-  cargo build --locked -p invid-shell --example preview
+  cargo build --locked -p "$package" --example preview
   app=${CARGO_TARGET_DIR:-target}/debug/examples/preview
 fi
 if (( $# == 0 )); then
   mapfile -t states < <("$app" 2>&1 | awk '/^  [a-z]/ { print $1 }')
   set -- "${states[@]}"
 fi
+# Each state with its size; the screen fits the largest.
+pairs=() width=0 height=0
+for state in "$@"; do
+  at=${size:-$("$app" --size "$state")}
+  pairs+=("$state" "$at")
+  if (( ${at%x*} > width )); then width=${at%x*}; fi
+  if (( ${at#*x} > height )); then height=${at#*x}; fi
+done
 mkdir -p target/preview
 unset WAYLAND_DISPLAY
 # The fixtures' "Today at 7:01 AM" are UTC times.
 export TZ=UTC
 export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json
-width=${size%x*} height=${size#*x}
-xvfb-run -a -s "-screen 0 $((width + 64))x$((height + 64))x24" bash -eu -o pipefail -s "$app" "$size" "$@" <<'CAPTURE'
-app=$1 size=$2
-shift 2
-for state in "$@"; do
+xvfb-run -a -s "-screen 0 $((width + 64))x$((height + 64))x24" bash -eu -o pipefail -s "$app" "${pairs[@]}" <<'CAPTURE'
+app=$1
+shift
+while (( $# )); do
+  state=$1 size=$2
+  shift 2
   "$app" "$state" "$size" &
   pid=$!
   id=$(timeout 60 xdotool search --all --sync --onlyvisible --pid "$pid" --name "^Invid preview: $state\$" | head -1)

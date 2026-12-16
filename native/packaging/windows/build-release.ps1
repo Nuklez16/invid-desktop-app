@@ -1,40 +1,50 @@
-param([Parameter(Mandatory)][string]$Binary)
+param(
+    [Parameter(Mandatory)][string]$Binary,
+    [Parameter(Mandatory)][string]$Setup
+)
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot/../../..").Path
 Set-Location $root
 $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
 if ($version -notmatch '^\d+\.\d+\.\d+$' -or
-    !(Select-String -LiteralPath native/shell/Cargo.toml -SimpleMatch "version = `"$version`"")) {
-    throw 'The native shell and release versions must match.'
+    !(Select-String -LiteralPath native/shell/Cargo.toml -SimpleMatch "version = `"$version`"") -or
+    !(Select-String -LiteralPath native/setup/Cargo.toml -SimpleMatch "version = `"$version`"")) {
+    throw 'The native shell, setup and release versions must match.'
 }
 $app = (Resolve-Path $Binary).Path
-$stream = [IO.File]::OpenRead($app)
-$reader = [IO.BinaryReader]::new($stream)
-try {
-    $stream.Position = 0x3c
-    $stream.Position = $reader.ReadUInt32()
-    if ($reader.ReadUInt32() -ne 0x00004550 -or $reader.ReadUInt16() -ne 0x8664) {
-        throw 'The native app must be a Windows x64 executable.'
+$program = (Resolve-Path $Setup).Path
+$pack = Join-Path (Split-Path -Parent $program) 'invid-setup-pack.exe'
+$icons = Add-Type -PassThru -Name Icons -Namespace Invid -MemberDefinition '[DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern uint ExtractIconExW(string file, int index, IntPtr[] large, IntPtr[] small, uint count);'
+foreach ($exe in $app, $program) {
+    $stream = [IO.File]::OpenRead($exe)
+    $reader = [IO.BinaryReader]::new($stream)
+    try {
+        $stream.Position = 0x3c
+        $header = $reader.ReadUInt32()
+        $stream.Position = $header
+        if ($reader.ReadUInt32() -ne 0x00004550 -or $reader.ReadUInt16() -ne 0x8664) {
+            throw "$exe must be a Windows x64 executable."
+        }
+        # Subsystem 2 is a window; 3 opens a command window beside the program.
+        $stream.Position = $header + 92
+        if ($reader.ReadUInt16() -ne 2) { throw "$exe would open a console window." }
+    } finally {
+        $reader.Dispose()
     }
-} finally {
-    $reader.Dispose()
+    if ($icons::ExtractIconExW($exe, -1, $null, $null, 0) -lt 1) { throw "$exe has no icon." }
 }
 
-$tool = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ('nsis-' + [guid]::NewGuid()))
-$archive = Join-Path $tool.FullName 'nsis.zip'
-Invoke-WebRequest 'https://github.com/tauri-apps/binary-releases/releases/download/nsis-3.13/nsis-3.13.zip' -OutFile $archive
-if ((Get-FileHash -LiteralPath $archive).Hash -ne 'ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8') {
-    throw 'Unexpected NSIS compiler checksum.'
-}
-Expand-Archive -LiteralPath $archive -DestinationPath $tool.FullName
+$tool = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ('package-' + [guid]::NewGuid()))
 $installerDir = New-Item -ItemType Directory 'windows-artifact'
 $zipDir = New-Item -ItemType Directory 'zip-artifact'
 $installer = Join-Path $installerDir.FullName "Invid.Desktop_${version}_x64-setup.exe"
 $zip = Join-Path $zipDir.FullName "Invid.Desktop_${version}_x64.zip"
-& "$tool/nsis-3.13/makensis.exe" /V3 /WX "/DINVID_VERSION=$version" "/DINVID_EXE=$app" "/DINVID_OUTPUT=$installer" "$PSScriptRoot/installer.nsi"
+# Appends the compressed app to the setup program, then unpacks it to check.
+& $pack $program $app $installer
 if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $installer -PathType Leaf)) {
-    throw 'NSIS failed to build the Windows installer.'
+    throw 'Could not build the Windows installer.'
 }
+Write-Host "Installer: $((Get-Item -LiteralPath $installer).Length) bytes."
 
 # Compress-Archive accepts only the basename from its input. Preserve the installed name.
 $payload = Join-Path $tool.FullName 'invid-desktop-app.exe'

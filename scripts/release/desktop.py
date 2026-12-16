@@ -287,6 +287,8 @@ def main():
         print("Read-only check of the public feeds. Nothing was built or changed.")
         return
     os.umask(0o077)
+    # The publishing scripts expect the signature checker in native/target.
+    os.environ.pop("CARGO_TARGET_DIR", None)
     expected = baseline(DESKTOP)
     state = Path.home() / ".local/state/invid-release" / VERSION / expected
     state.mkdir(parents=True, exist_ok=True)

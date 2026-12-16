@@ -105,7 +105,13 @@ pub fn render(
                     div()
                         .text_size(theme::sp(14.))
                         .font_weight(FontWeight::BOLD)
-                        .child(title(panel)),
+                        .when(panel == Panel::Search, |d| d.min_w_0().truncate())
+                        .child(match view.text.search.query.as_str() {
+                            query if panel == Panel::Search && !query.is_empty() => {
+                                format!("Results for \u{201c}{query}\u{201d}")
+                            }
+                            _ => title(panel).to_owned(),
+                        }),
                 )
                 .when(panel == Panel::Users, |d| {
                     let groups = model::group_users(
@@ -127,6 +133,24 @@ pub fn render(
                 })
                 .when(panel != Panel::Users, |d| d.child(div().flex_1()))
                 .when(panel == Panel::Log, |d| d.children(log_options(chat, cx)))
+                .when_some(
+                    (panel == Panel::Threads && view.text.can_create)
+                        .then(|| view.text.channel.clone())
+                        .flatten(),
+                    |d, channel| {
+                        d.child(
+                            IconButton::new("vthread-new", "add", "Create thread").on_click(
+                                cx.listener(move |_, _, _, cx| {
+                                    cx.emit(super::chat::ChatEvent::CreateThread {
+                                        channel: channel.clone(),
+                                        message: None,
+                                        name: String::new(),
+                                    })
+                                }),
+                            ),
+                        )
+                    },
+                )
                 .child(
                     IconButton::new(
                         "vpanel-close",
@@ -260,14 +284,46 @@ fn card(m: &Message) -> AnyElement {
         .into_any_element()
 }
 
+/// What can be searched for, before anything was.
+fn search_help() -> AnyElement {
+    const FILTERS: [(&str, &str); 7] = [
+        ("from:", "a person"),
+        ("in:", "a channel or thread"),
+        ("has:", "image, video, sound, file or link"),
+        ("mentions:", "a person or role"),
+        ("before:", "a date, such as 2026-12-01"),
+        ("after:", "a date, such as 2026-11-01"),
+        ("pinned:true", "pinned messages"),
+    ];
+    div()
+        .flex()
+        .flex_col()
+        .gap(theme::sp(6.))
+        .mx(theme::sp(8.))
+        .text_size(theme::TEXT_CONTROL)
+        .text_color(theme::TEXT_3)
+        .child(div().pb(theme::sp(6.)).text_center().child("Search every channel you can see. Messages are decrypted on this computer and never leave it."))
+        .children(FILTERS.map(|(filter, hint)| {
+            div()
+                .flex()
+                .gap(theme::sp(6.))
+                .child(
+                    div()
+                        .flex_none()
+                        .font(style::mono_font())
+                        .text_size(theme::TEXT_META)
+                        .text_color(theme::TEXT)
+                        .child(filter),
+                )
+                .child(div().min_w_0().child(hint))
+        }))
+        .into_any_element()
+}
+
 fn search(view: &View, cx: &mut Context<Chat>) -> AnyElement {
     let status = &view.text.search;
     if status.query.is_empty() {
-        return empty(
-            "search",
-            "Search this server",
-            "Type in the search box above and press Enter.",
-        );
+        return search_help();
     }
     let mut out = div().flex().flex_col().gap(theme::sp(8.));
     let summary = model::search_summary(status);
@@ -278,7 +334,7 @@ fn search(view: &View, cx: &mut Context<Chat>) -> AnyElement {
             .justify_between()
             .text_size(theme::TEXT_META)
             .text_color(theme::TEXT_3)
-            .child(summary)
+            .child(div().flex_1().min_w_0().child(summary))
             .when(status.running, |d| {
                 d.child(
                     crate::ui::Button::new("vsearch-stop", "Stop")
@@ -393,32 +449,6 @@ fn pins(view: &View) -> AnyElement {
 }
 
 fn threads(view: &View, cx: &mut Context<Chat>) -> AnyElement {
-    let create = (view.text.can_create)
-        .then(|| view.text.channel.clone())
-        .flatten()
-        .map(|channel| {
-            crate::ui::Button::new("vthread-new", "New thread")
-                .small()
-                .icon("add")
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    cx.emit(super::chat::ChatEvent::CreateThread {
-                        channel: channel.clone(),
-                        message: None,
-                        name: String::new(),
-                    })
-                }))
-        });
-    let list = threads_list(view, cx);
-    div()
-        .flex()
-        .flex_col()
-        .gap(theme::sp(8.))
-        .children(create)
-        .child(list)
-        .into_any_element()
-}
-
-fn threads_list(view: &View, cx: &mut Context<Chat>) -> AnyElement {
     match &view.text.threads {
         None => empty("forum", "Loading threads…", ""),
         Some(t) if t.is_empty() => empty(

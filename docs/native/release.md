@@ -4,7 +4,7 @@
 
 ## Before
 
-1. Set the version in `package.json`, `package-lock.json`, `native/shell/Cargo.toml`, `native/Cargo.lock` and `VERSION` in `scripts/release/fixture.py`. Set `PREVIOUS` and `PREVIOUS_DIGESTS` there to the version and package hashes the stable feeds offer now.
+1. Set the version in `package.json`, `package-lock.json`, `native/shell/Cargo.toml`, `native/setup/Cargo.toml`, `native/Cargo.lock` and `VERSION` in `scripts/release/fixture.py`. Set `PREVIOUS` and `PREVIOUS_DIGESTS` there to the version and package hashes the stable feeds offer now.
 2. Write `docs/native/<version>-notes.md`. It becomes the GitHub release text, so list what was not tested.
 3. Open a pull request from `develop` to `master`. The owner merges it with a merge commit once its checks pass. The merge is the release authorisation.
 

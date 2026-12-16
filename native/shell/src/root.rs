@@ -239,7 +239,7 @@ fn resize_band(window: &Window) -> Option<impl IntoElement + use<>> {
     let Decorations::Client { tiling } = window.window_decorations() else {
         return None;
     };
-    if tiling.is_tiled() || window.is_maximized() || cfg!(windows) {
+    if tiling.is_tiled() || window.is_maximized() || !window.is_resizable() || cfg!(windows) {
         return None;
     }
     Some(
