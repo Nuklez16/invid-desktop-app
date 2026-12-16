@@ -1702,7 +1702,9 @@ impl Connected {
             .community
             .hello(&mut session.view.community, session.hello);
         if let Some(profile) = session.profile {
-            session.view.community.away_message = profile.voice_settings().away_message;
+            let saved = profile.voice_settings();
+            session.view.community.away_message = saved.away_message;
+            session.view.community.developer_on = saved.developer_stats;
         }
         session.view.channels = snapshot(session.hello, &[])?.into();
         if let Some(list) = session.hello.get("members") {

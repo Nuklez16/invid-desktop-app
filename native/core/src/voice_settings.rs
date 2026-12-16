@@ -59,6 +59,8 @@ pub struct ServerNotify {
     pub channels: BTreeMap<String, ChannelNotify>,
 }
 
+/// The most hotkey rows kept.
+const MAX_HOTKEYS: usize = 64;
 /// The most channels with their own settings kept for one server.
 const MAX_CHANNELS: usize = 1000;
 /// The most folded categories kept for one server.
@@ -231,6 +233,15 @@ pub struct Hotkey {
 
 /// Whether a stored key combination has the expected form.
 pub fn keys_ok(keys: &str) -> bool {
+    !keys.is_empty() && keys_form(keys)
+}
+
+/// A row's keys as stored: a combination, or empty while unset.
+fn row_keys_ok(keys: &str) -> bool {
+    keys.is_empty() || keys_form(keys)
+}
+
+fn keys_form(keys: &str) -> bool {
     keys.len() <= 64
         && keys
             .split('+')
@@ -241,7 +252,10 @@ pub fn keys_ok(keys: &str) -> bool {
 /// audio settings (`audio_profile`) do not already hold.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VoiceSettings {
-    /// At most one per action, in the order saved.
+    /// The Hotkeys list as 1.0.0 kept it, in its order: an action may have
+    /// several rows, rows may share keys (each action runs), and a row just
+    /// added has no keys yet. An older version keeps the first bound row of
+    /// each action and drops the rest when it saves.
     pub hotkeys: Vec<Hotkey>,
     /// Hotkeys work while another app has the focus.
     pub global_hotkeys: bool,
@@ -261,6 +275,9 @@ pub struct VoiceSettings {
     pub group_by_role: bool,
     /// The away message last used (up to 80 characters).
     pub away_message: String,
+    /// The voice engine's timing figures are shown in Voice audio and
+    /// added to Copy diagnostics (1.0.0's `developerStats`).
+    pub developer_stats: bool,
 }
 
 impl Default for VoiceSettings {
@@ -278,6 +295,7 @@ impl Default for VoiceSettings {
             show_users: false,
             group_by_role: false,
             away_message: String::new(),
+            developer_stats: false,
         }
     }
 }
@@ -287,19 +305,20 @@ impl VoiceSettings {
         let d = Self::default();
         let flag = |key: &str, fallback: bool| value[key].as_bool().unwrap_or(fallback);
         let mut hotkeys: Vec<Hotkey> = Vec::new();
-        for item in value["hotkeys"].as_array().into_iter().flatten().take(64) {
+        for item in value["hotkeys"].as_array().into_iter().flatten() {
             let (Some(action), Some(keys)) = (
                 item["action"].as_str().and_then(HotkeyAction::from_id),
-                item["keys"].as_str().filter(|k| keys_ok(k)),
+                item["keys"].as_str().filter(|k| row_keys_ok(k)),
             ) else {
                 continue;
             };
-            if !hotkeys.iter().any(|h| h.action == action) {
-                hotkeys.push(Hotkey {
-                    action,
-                    keys: keys.to_owned(),
-                });
+            if hotkeys.len() == MAX_HOTKEYS {
+                break;
             }
+            hotkeys.push(Hotkey {
+                action,
+                keys: keys.to_owned(),
+            });
         }
         let height = value["shareHeight"].as_u64().map(|h| h as u32);
         let fps = value["shareFps"].as_u64().map(|f| f as u32);
@@ -323,6 +342,7 @@ impl VoiceSettings {
                 .as_str()
                 .map(|t| crate::inbox::display_text(t.trim(), crate::community::AWAY_MAX))
                 .unwrap_or_default(),
+            developer_stats: flag("developerStats", false),
         }
     }
 
@@ -330,7 +350,7 @@ impl VoiceSettings {
         let hotkeys: Vec<Value> = self
             .hotkeys
             .iter()
-            .filter(|h| keys_ok(&h.keys))
+            .filter(|h| row_keys_ok(&h.keys))
             .map(|h| json!({"action": h.action.id(), "keys": h.keys}))
             .collect();
         let clean = Self::from_json(&json!({
@@ -339,7 +359,7 @@ impl VoiceSettings {
             "shareHeight": self.share_height, "shareFps": self.share_fps, "shareAudio": self.share_audio,
             "showLog": self.show_log, "showUsers": self.show_users,
             "membersGroup": if self.group_by_role { "role" } else { "status" },
-            "awayMessage": self.away_message,
+            "awayMessage": self.away_message, "developerStats": self.developer_stats,
         }));
         let hotkeys: Vec<Value> = clean
             .hotkeys
@@ -352,7 +372,7 @@ impl VoiceSettings {
             "shareHeight": clean.share_height, "shareFps": clean.share_fps, "shareAudio": clean.share_audio,
             "showLog": clean.show_log, "showUsers": clean.show_users,
             "membersGroup": if clean.group_by_role { "role" } else { "status" },
-            "awayMessage": clean.away_message,
+            "awayMessage": clean.away_message, "developerStats": clean.developer_stats,
         })
     }
 
@@ -362,6 +382,32 @@ impl VoiceSettings {
             .iter()
             .find(|h| h.action == action && !h.keys.is_empty())
             .map(|h| h.keys.as_str())
+    }
+
+    /// The rows the Hotkeys tab lists: the saved ones, after a push-to-talk
+    /// key the audio settings hold that no row has (one set before hotkeys
+    /// were a list), so saving the list keeps it.
+    pub fn rows(&self, ptt_key: &str) -> Vec<Hotkey> {
+        let mut rows = self.hotkeys.clone();
+        if keys_ok(ptt_key) && !rows.iter().any(|h| h.action == HotkeyAction::PushToTalk) {
+            rows.insert(
+                0,
+                Hotkey {
+                    action: HotkeyAction::PushToTalk,
+                    keys: ptt_key.to_owned(),
+                },
+            );
+        }
+        rows
+    }
+
+    /// The action a new row starts with: the first without a row, as
+    /// 1.0.0 chose it.
+    pub fn unused_action(rows: &[Hotkey]) -> HotkeyAction {
+        HotkeyAction::ALL
+            .into_iter()
+            .find(|a| !rows.iter().any(|h| h.action == *a))
+            .unwrap_or(HotkeyAction::PushToTalk)
     }
 
     /// Bind (or with empty keys, unbind) one action.
@@ -483,7 +529,9 @@ mod tests {
             {"action":"toggle_mute","keys":"Control+\n"},{"action":"volume_up"}],
             "rememberMute":false,"muted":true,"shareHeight":480,"shareFps":60,
             "membersGroup":"role","awayMessage":"  back\u{202e} soon "}));
-        assert_eq!(read.hotkeys.len(), 2);
+        // Both push-to-talk rows are kept; the first one binds.
+        assert_eq!(read.hotkeys.len(), 3);
+        assert_eq!(read.hotkeys[1].keys, "KeyX");
         assert_eq!(
             read.keys_for(HotkeyAction::PushToTalk),
             Some("Control+KeyT")
@@ -493,6 +541,8 @@ mod tests {
         assert_eq!((read.share_height, read.share_fps), (1080, 60));
         assert!(read.group_by_role && read.global_hotkeys);
         assert_eq!(read.away_message, "back soon");
+        assert!(!read.developer_stats);
+        assert!(VoiceSettings::from_json(&json!({"developerStats": true})).developer_stats);
         assert_eq!(VoiceSettings::from_json(&read.to_json()), read);
         let mut edit = read.clone();
         edit.bind(HotkeyAction::Disconnect, "");
@@ -505,6 +555,93 @@ mod tests {
         for action in HotkeyAction::ALL {
             assert_eq!(HotkeyAction::from_id(action.id()), Some(action));
         }
+    }
+
+    #[test]
+    fn hotkeys_are_1_0_0_s_list_and_older_versions_keep_what_they_knew() {
+        let saved = json!({"hotkeys":[
+            {"action":"toggle_mute","keys":"Control+KeyM"},
+            {"action":"ptt","keys":""},
+            {"action":"toggle_mute","keys":"F7"},
+            {"action":"disconnect","keys":"Control+KeyM"},
+            {"action":"ptt","keys":"F8"},
+            {"action":"launch","keys":"KeyL"},
+            {"action":"volume_up","keys":"Alt+ bad"}]});
+        let read = VoiceSettings::from_json(&saved);
+        let rows: Vec<(HotkeyAction, &str)> = read
+            .hotkeys
+            .iter()
+            .map(|h| (h.action, h.keys.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (HotkeyAction::ToggleMute, "Control+KeyM"),
+                (HotkeyAction::PushToTalk, ""),
+                (HotkeyAction::ToggleMute, "F7"),
+                (HotkeyAction::Disconnect, "Control+KeyM"),
+                (HotkeyAction::PushToTalk, "F8"),
+            ]
+        );
+        assert_eq!(VoiceSettings::from_json(&read.to_json()), read);
+        // The first bound row of each action is the binding an older
+        // version read (it skipped unset rows and later repeats).
+        assert_eq!(read.keys_for(HotkeyAction::PushToTalk), Some("F8"));
+        assert_eq!(
+            read.keys_for(HotkeyAction::ToggleMute),
+            Some("Control+KeyM")
+        );
+        let stored = read.to_json();
+        let first_bound = |id: &str| {
+            stored["hotkeys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|h| h["action"] == id && h["keys"] != "")
+                .map(|h| h["keys"].as_str().unwrap().to_owned())
+        };
+        assert_eq!(first_bound("ptt").as_deref(), Some("F8"));
+        assert_eq!(first_bound("toggle_mute").as_deref(), Some("Control+KeyM"));
+        assert_eq!(first_bound("disconnect").as_deref(), Some("Control+KeyM"));
+
+        assert_eq!(
+            VoiceSettings::unused_action(&read.hotkeys),
+            HotkeyAction::PushToMute
+        );
+        let every: Vec<Hotkey> = HotkeyAction::ALL
+            .into_iter()
+            .map(|action| Hotkey {
+                action,
+                keys: String::new(),
+            })
+            .collect();
+        assert_eq!(
+            VoiceSettings::unused_action(&every),
+            HotkeyAction::PushToTalk
+        );
+
+        // A push-to-talk key from the audio settings shows as a row until
+        // the list has one of its own.
+        let none = VoiceSettings::default();
+        let rows = none.rows("F9");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].action, rows[0].keys.as_str()),
+            (HotkeyAction::PushToTalk, "F9")
+        );
+        assert!(none.rows("").is_empty());
+        assert_eq!(read.rows("F9"), read.hotkeys);
+
+        // At most 64 rows are kept.
+        let many: Vec<Value> = (0..100)
+            .map(|_| json!({"action":"volume_up","keys":""}))
+            .collect();
+        assert_eq!(
+            VoiceSettings::from_json(&json!({ "hotkeys": many }))
+                .hotkeys
+                .len(),
+            64
+        );
     }
 
     #[test]
