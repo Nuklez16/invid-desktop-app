@@ -463,10 +463,9 @@ impl VideoPlayer {
         if self.player().is_none() {
             return;
         }
-        let own = self.focus.is_focused(window);
+        // Space (and Enter) on the focused player arrive as a click, which
+        // plays and pauses; on a focused button they press the button.
         match event.keystroke.key.as_str() {
-            // On a focused button, Space presses the button instead.
-            "space" if own => self.toggle(cx),
             "k" => self.toggle(cx),
             "left" => self.seek_by(-5., cx),
             "right" => self.seek_by(5., cx),
@@ -867,10 +866,13 @@ impl Render for VideoPlayer {
         } else {
             self.stage(w, h, false, window, cx)
         };
-        // `.vattach`: a bordered figure with the name and size under it.
+        // `.vattach`: a bordered figure with the name and size under it, as
+        // wide as the video (1.0.0's attachments sat in a wrapping row).
         div()
             .flex()
             .flex_col()
+            .flex_none()
+            .w(sp(w + 2.))
             .max_w_full()
             .border_1()
             .border_color(theme::BORDER)
