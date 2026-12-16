@@ -1954,6 +1954,8 @@ impl ThreadView {
                 )
                 .child(
                     div()
+                        .flex_none()
+                        .whitespace_nowrap()
                         .text_size(theme::TEXT_META)
                         .text_color(theme::TEXT_3)
                         .child(if entry.sending {

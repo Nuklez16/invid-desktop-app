@@ -1036,6 +1036,7 @@ impl VoiceScreen {
                         .text_size(theme::TEXT_META)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::TEXT_3)
+                        .whitespace_nowrap()
                         .child(format!("{}/{limit}", inside.len())),
                 )
             })

@@ -188,6 +188,7 @@ pub fn count(text: impl Into<SharedString>, mention: bool) -> impl IntoElement {
         .text_size(theme::sp(11.))
         .font_weight(FontWeight::BOLD)
         .line_height(theme::sp(20.))
+        .whitespace_nowrap()
         .child(text.into())
 }
 
