@@ -1519,3 +1519,21 @@ fn real_files() {
         assert!(from[0].time <= mid + 1e-6 && from.get(1).is_none_or(|f| f.time > mid));
     }
 }
+
+#[test]
+fn extreme_scaling_deltas_do_not_overflow() {
+    let mut w = BitWriter::default();
+    w.bits(8, 100);
+    w.bits(16, 30);
+    w.ue(0);
+    w.ue(1);
+    w.ue(0);
+    w.ue(0);
+    w.bit(false);
+    w.bit(true); // scaling matrix
+    w.bit(true); // first list
+    w.bits(31, 0); // the largest positive delta
+    w.bits(32, u32::MAX - 1);
+    w.trailing();
+    let _ = h264::parse_sps(&nal(0x67, &w.bytes));
+}

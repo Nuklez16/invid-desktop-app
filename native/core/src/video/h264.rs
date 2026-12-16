@@ -242,7 +242,7 @@ fn read_sps(b: &mut Bits) -> Option<Result<Sps, Refusal>> {
                     for _ in 0..size {
                         if next != 0 {
                             let delta = b.se()?;
-                            next = (last + delta + 256).rem_euclid(256);
+                            next = last.wrapping_add(delta).rem_euclid(256);
                         }
                         last = if next == 0 { last } else { next };
                     }

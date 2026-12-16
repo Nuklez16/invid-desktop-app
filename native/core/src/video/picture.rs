@@ -2,6 +2,7 @@
 //! when the player is drawn smaller than the video, converted with the
 //! stream's range and matrix, then turned upright.
 use super::h264::{Colour, Matrix};
+use super::limits::{MAX_HEIGHT, MAX_PIXELS, MAX_WIDTH};
 
 /// A frame to draw: `width` × `height` BGRA, and when it shows.
 #[derive(Clone, PartialEq)]
@@ -35,6 +36,15 @@ pub struct Planes<'a> {
 }
 
 impl Planes<'_> {
+    /// Whether the picture is one the player draws. The stream can change its
+    /// size after the header that was checked, so decoded pictures are held
+    /// to the same limits.
+    fn allowed(&self) -> bool {
+        self.width <= MAX_WIDTH as usize
+            && self.height <= MAX_HEIGHT as usize
+            && self.width * self.height <= MAX_PIXELS as usize
+    }
+
     /// Whether every row the size and strides name lies in the planes.
     fn fits(&self) -> bool {
         let (cw, ch) = (self.width.div_ceil(2), self.height.div_ceil(2));
@@ -88,7 +98,7 @@ impl Converter {
     /// The frame for a picture; None when its planes are not as large as
     /// it says.
     pub fn convert(&mut self, p: &Planes, shape: Shape, time: f64) -> Option<Frame> {
-        if !p.fits() {
+        if !p.allowed() || !p.fits() {
             return None;
         }
         let k = shape.shrink.clamp(1, 4);
@@ -203,6 +213,32 @@ fn rotate(src: &[u8], w: usize, h: usize, rotation: u16) -> (Vec<u8>, usize, usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_over_the_limit_are_not_converted() {
+        // The stream can grow after the header the player checked.
+        for (w, h) in [(3840usize, 2160usize), (1936, 16), (16, 1936), (1920, 1104)] {
+            let (y, u, v) = flat(w, h, 16, 128, 128);
+            let planes = Planes {
+                width: w,
+                height: h,
+                y: &y,
+                u: &u,
+                v: &v,
+                y_stride: w,
+                uv_stride: w.div_ceil(2),
+            };
+            let shape = Shape {
+                colour: Colour {
+                    full_range: false,
+                    matrix: Matrix::Bt709,
+                },
+                rotation: 0,
+                shrink: 1,
+            };
+            assert!(Converter::default().convert(&planes, shape, 0.).is_none());
+        }
+    }
 
     fn flat(width: usize, height: usize, y: u8, u: u8, v: u8) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));

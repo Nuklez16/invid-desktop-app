@@ -649,13 +649,15 @@ impl<'a> Tables<'a> {
         let (mut delta_run, mut delta_left) = (0, deltas.first().map_or(0, |d| d.0));
         let (mut ct_run, mut ct_left) = (0, offsets_ct.first().map_or(0, |c| c.0));
         let mut index = 0;
+        let mut run = 0;
         'chunks: for (c, &chunk_offset) in offsets.iter().enumerate() {
             let number = c as u32 + 1;
-            let per = stsc
-                .iter()
-                .rev()
-                .find(|(first, _)| *first <= number)
-                .map_or(0, |(_, per)| *per) as usize;
+            // Runs are in order of their first chunk, so one walk over both
+            // tables is enough, however long a file makes them.
+            while stsc.get(run).is_some_and(|(first, _)| *first <= number) {
+                run += 1;
+            }
+            let per = run.checked_sub(1).map_or(0, |r| stsc[r].1) as usize;
             if per > n {
                 return Err(Refusal::Damaged);
             }
@@ -854,4 +856,65 @@ fn aac_config(esds: &[u8]) -> Result<Option<Vec<u8>>, Refusal> {
         return Ok(None);
     }
     Ok(Some(r.take(len)?.to_vec()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table(values: impl IntoIterator<Item = u32>) -> Vec<u8> {
+        let mut out = vec![0; 4];
+        for v in values {
+            out.extend(v.to_be_bytes());
+        }
+        out
+    }
+
+    fn sizes(n: u32) -> Vec<u8> {
+        table([1, n])
+    }
+
+    /// A file may name as many chunks and runs as a track may have samples.
+    /// Looking each chunk up among all runs would take hours of work.
+    #[test]
+    fn huge_chunk_tables_are_read_in_one_walk() {
+        let n = MAX_SAMPLES as u32;
+        let stsz = sizes(n);
+        let stco = table(std::iter::once(n).chain((0..n).map(|_| 0)));
+        // Every run holds no samples, so no chunk ends the walk early.
+        let stsc = table(std::iter::once(n).chain((1..=n).flat_map(|c| [c, 0, 1])));
+        let stts = table([1, n, 1]);
+        let tables = Tables {
+            stts: Some(&stts),
+            stsc: Some(&stsc),
+            stsz: Some((&stsz, false)),
+            stco: Some((&stco, false)),
+            ..Tables::default()
+        };
+        let started = std::time::Instant::now();
+        let (samples, _) = tables.samples(1 << 30, 1000).unwrap();
+        assert!(samples.is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// Chunks before the first run hold nothing; later ones follow the
+    /// latest run that has started.
+    #[test]
+    fn chunks_follow_their_run() {
+        let stsz = sizes(5);
+        let stco = table([4, 100, 200, 300, 400]);
+        let stsc = table([2, 2, 1, 1, 4, 3, 1]);
+        let stts = table([1, 5, 10]);
+        let tables = Tables {
+            stts: Some(&stts),
+            stsc: Some(&stsc),
+            stsz: Some((&stsz, false)),
+            stco: Some((&stco, false)),
+            ..Tables::default()
+        };
+        let (samples, span) = tables.samples(1000, 1000).unwrap();
+        let offsets: Vec<u64> = samples.iter().map(|s| s.offset).collect();
+        assert_eq!(offsets, [200, 300, 400, 401, 402]);
+        assert_eq!(span, 50);
+    }
 }
