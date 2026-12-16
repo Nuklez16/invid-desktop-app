@@ -265,6 +265,7 @@ fn refused_close(title: Option<SharedString>) -> gpui::Stateful<gpui::Div> {
 /// Minimise, maximise (only for a window that can be resized) and close.
 fn window_controls(
     refused: bool,
+    tray: bool,
     wait: Option<SharedString>,
     window: &Window,
     cx: &mut Context<TitleBar>,
@@ -280,9 +281,9 @@ fn window_controls(
             WindowControlArea::Close,
             true,
         )
-        .when(close_to_tray(cx), |d| d.tooltip(tooltip("Close to tray")))
+        .when(tray, |d| d.tooltip(tooltip("Close to tray")))
         .when(linux, |d| {
-            d.on_click(cx.listener(|bar, _, window, cx| {
+            d.on_click(cx.listener(move |bar, _, window, cx| {
                 let refused = bar
                     .state
                     .read(cx)
@@ -292,7 +293,7 @@ fn window_controls(
                 if refused {
                     return;
                 }
-                if close_to_tray(cx) {
+                if tray {
                     window.minimize_window();
                 } else {
                     window.remove_window();
@@ -413,6 +414,8 @@ impl Render for TitleBar {
         let state = self.state.read(cx);
         let refused = state.may_close.as_ref().is_some_and(|may| !may.get());
         let wait = state.close_wait.clone();
+        // A window with its own rule (the update card) closes for good.
+        let tray = state.may_close.is_none() && close_to_tray(cx);
         let tools = self.tools(window, cx);
         let tools = tools.map(|tools| {
             div()
@@ -462,7 +465,7 @@ impl Render for TitleBar {
             )
             .children(tools)
             .when(own_buttons, |d| {
-                d.child(window_controls(refused, wait, window, cx))
+                d.child(window_controls(refused, tray, wait, window, cx))
             })
             .when(!own_buttons, |d| d.pr(sp(14.)))
     }

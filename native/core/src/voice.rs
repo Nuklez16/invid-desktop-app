@@ -392,6 +392,7 @@ impl Session<'_> {
     fn silence(&mut self, notice: Option<String>) -> Result<(), Error> {
         self.roster = None;
         self.asked = None;
+        self.rejoining = None;
         self.hold = None;
         let voice = &mut self.view.voice;
         voice.channel = None;
@@ -567,6 +568,7 @@ impl Session<'_> {
                 self.view.voice.notice = None;
             }
             Command::Leave => {
+                self.rejoin = None;
                 if self.view.voice.channel.is_none() && self.asked.is_none() {
                     return Ok(());
                 }
@@ -1496,6 +1498,7 @@ impl Session<'_> {
                 Some(channel) => {
                     self.end_shares();
                     self.asked = None;
+                    self.rejoining = None;
                     self.view.voice.joining = false;
                     self.hold = None;
                     self.view.voice.channel = Some(channel.to_owned());

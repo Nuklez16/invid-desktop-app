@@ -156,6 +156,71 @@ function Wait-Uninstalled {
     Test-Profile
 }
 
+# The notification area reports a right click to this hidden window.
+$tray = Add-Type -PassThru -Name Tray -Namespace Invid -MemberDefinition @'
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string type, string title);
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+[DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr window, uint message, IntPtr w, IntPtr l);
+'@
+
+# Right-clicks the app's notification area icon and chooses from its menu.
+function Select-TrayItem($Process, [string]$Name) {
+    $icon = $tray::FindWindowW('tray_icon_app', [NullString]::Value)
+    $owner = [uint32]0
+    $null = $tray::GetWindowThreadProcessId($icon, [ref]$owner)
+    if ($owner -ne $Process.Id) { throw 'The notification area icon is missing.' }
+    foreach ($message in 0x0204, 0x0205) { $null = $tray::PostMessageW($icon, 6002, [IntPtr]::Zero, [IntPtr]$message) }
+    (Find-InProcess $Process $Name).GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+}
+
+# Finds something by name in any window of a process.
+function Find-InProcess($Process, [string]$Name) {
+    $automation = [System.Windows.Automation.AutomationElement]
+    $ours = [System.Windows.Automation.PropertyCondition]::new($automation::ProcessIdProperty, $Process.Id)
+    $named = [System.Windows.Automation.PropertyCondition]::new($automation::NameProperty, $Name)
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    do {
+        Start-Sleep -Milliseconds 250
+        if ($Process.HasExited) { throw "The app exited with $($Process.ExitCode) before it showed '$Name'." }
+        try {
+            foreach ($window in $automation::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, $ours)) {
+                $found = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $named)
+                if ($found) { return $found }
+            }
+        } catch [System.Windows.Automation.ElementNotAvailableException] { }
+    } while ([DateTime]::UtcNow -lt $deadline)
+    Save-Screen 'missing'
+    throw "The app never showed '$Name'."
+}
+
+# A launch at sign-in stays in the notification area, with no window. Choosing
+# Open there closes the menu, then the only window, and the app carries on.
+function Open-FromTray {
+    Write-Host 'Starting hidden, as at sign-in.'
+    $app = Start-Process -FilePath $exe -ArgumentList '--hidden' -PassThru
+    $null = $app.Handle
+    try {
+        $deadline = [DateTime]::UtcNow.AddSeconds(45)
+        while ($tray::FindWindowW('tray_icon_app', [NullString]::Value) -eq [IntPtr]::Zero) {
+            Start-Sleep -Milliseconds 250
+            if ($app.HasExited) { throw "The hidden launch exited with $($app.ExitCode)." }
+            if ([DateTime]::UtcNow -ge $deadline) { throw 'The hidden launch has no notification area icon.' }
+        }
+        Start-Sleep -Seconds 4
+        $app.Refresh()
+        if ($app.HasExited -or $app.MainWindowHandle -ne 0) { throw 'The hidden launch ended or showed a window.' }
+        Select-TrayItem $app 'Open Invid Desktop'
+        $null = Find-InProcess $app 'Username or email'
+        Save-Screen 'opened-from-tray'
+        Select-TrayItem $app 'Quit Invid Desktop'
+        if (!$app.WaitForExit(15000)) { throw 'The app did not quit from the notification area.' }
+        if ($app.ExitCode -ne 0) { throw "The app quit with $($app.ExitCode)." }
+        Test-Profile
+    } finally {
+        if (!$app.HasExited) { $app.Kill(); $app.WaitForExit() }
+    }
+}
+
 # A new profile needs a person: silent installs into an empty account are refused.
 Test-Refusal $native '/S' 26 'silent fresh install'
 Test-Refusal $native '/S /UPDATE' 25 'silent update without an installation'
@@ -185,6 +250,7 @@ if ((Get-FileHash -LiteralPath $recovery).Hash -ne $bridgeHash) {
 }
 
 Open-Desktop 'the upgrade'
+Open-FromTray
 Install-Package $native '/S /UPDATE' $version 'native reinstall'
 Install-Package $native '/S' $version 'silent reinstall'
 $state = Get-State
