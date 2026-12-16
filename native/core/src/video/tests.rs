@@ -1424,3 +1424,98 @@ pub(super) fn encoded_clip(width: usize, height: usize, frames: usize, sound: bo
     mux.prefixed = true;
     mux.build()
 }
+
+/// Real files, kept out of the repository (their licences are not ours):
+/// `INVID_TEST_VIDEO_FILES=a.mp4:b.mp4 cargo test -p invid-core --lib
+/// video::tests::real_files -- --ignored --nocapture`.
+#[test]
+#[ignore = "needs files named in INVID_TEST_VIDEO_FILES"]
+fn real_files() {
+    let library = need_codec!();
+    let Some(list) = std::env::var_os("INVID_TEST_VIDEO_FILES") else {
+        return;
+    };
+    for path in std::env::split_paths(&list) {
+        let data = std::fs::read(&path).unwrap();
+        let started = Instant::now();
+        let result = decode_all(&data, &library, 0.);
+        let name = path.file_name().unwrap().to_string_lossy();
+        let info = inspect(&data);
+        let frames = match result {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("{name}: refused, {e:?}");
+                continue;
+            }
+        };
+        let info = info.unwrap();
+        let ordered = frames.windows(2).all(|w| w[1].time > w[0].time);
+        let movie = mp4::read(&data).unwrap();
+        let mut level = 0f32;
+        let mut samples = 0usize;
+        if let Some(track) = movie.audio.as_ref()
+            && let Some(mut sound) = audio::Sound::new(track)
+        {
+            sound.seek(track, 0.);
+            let mut out = VecDeque::new();
+            while sound.next(track, &data, &mut out) {
+                samples += out.len();
+                level = out.iter().fold(level, |m, v| m.max(v.abs()));
+                out.clear();
+            }
+        }
+        // The same sound through symphonia's own MP4 reader, to compare.
+        let reference = {
+            use symphonia::core::{
+                formats::{TrackType, probe::Hint},
+                io::MediaSourceStream,
+            };
+            let input = MediaSourceStream::new(
+                Box::new(std::io::Cursor::new(data.clone())),
+                Default::default(),
+            );
+            let mut peak = 0f32;
+            if let Ok(mut reader) = symphonia::default::get_probe().probe(
+                &Hint::new(),
+                input,
+                Default::default(),
+                Default::default(),
+            ) && let Some(track) = reader.default_track(TrackType::Audio)
+                && let Some(params) = track.codec_params.as_ref().and_then(|p| p.audio()).cloned()
+                && let Ok(mut d) = symphonia::default::get_codecs()
+                    .make_audio_decoder(&params, &Default::default())
+            {
+                let id = track.id;
+                let mut buf = Vec::new();
+                while let Ok(Some(p)) = reader.next_packet() {
+                    if p.track_id != id {
+                        continue;
+                    }
+                    if let Ok(a) = d.decode(&p) {
+                        buf.resize(a.samples_interleaved(), 0.);
+                        a.copy_to_slice_interleaved(&mut buf);
+                        peak = buf.iter().fold(peak, |m, v: &f32| m.max(v.abs()));
+                    }
+                }
+            }
+            peak
+        };
+        eprintln!("{name}: symphonia's reader peak {reference:.3}, ours {level:.3}");
+        eprintln!(
+            "{name}: {}x{} {:.2} s {:?}; {} frames in {:.0} ms, first at {:.3} s, in order {ordered}; sound {:.2} s peak {level:.2}",
+            info.width,
+            info.height,
+            info.duration,
+            info.sound,
+            frames.len(),
+            started.elapsed().as_secs_f64() * 1000.,
+            frames.first().map_or(-1., |f| f.time),
+            samples as f64 / 96_000.
+        );
+        assert!(ordered && !frames.is_empty());
+        // Seeking to the middle starts at the frame showing then.
+        let mid = info.duration / 2.;
+        let from = decode_all(&data, &library, mid).unwrap();
+        assert!(from[0].time <= mid + 1e-6 && from.get(1).is_none_or(|f| f.time > mid));
+    }
+}

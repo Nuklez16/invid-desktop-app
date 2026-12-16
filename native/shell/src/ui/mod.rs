@@ -28,6 +28,7 @@ pub mod switch;
 pub mod text_field;
 pub mod toast;
 pub mod tooltip;
+pub mod video_player;
 
 pub use alert::Alert;
 pub use avatar::{Avatar, Presence};
@@ -55,6 +56,7 @@ pub use switch::Switch;
 pub use text_field::{FieldChrome, FieldEvent, FieldKey, TextField};
 pub use toast::Toast;
 pub use tooltip::tooltip;
+pub use video_player::{InlineVideo, VideoPlayer};
 
 use gpui::App;
 

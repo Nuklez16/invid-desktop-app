@@ -62,6 +62,12 @@ pub const SELECTION: Rgba = alpha(0xf22043, 0.35);
 /// The dialog backdrop, `rgb(0 0 0 / 60%)`. 1.0.0 also blurred it by 3px,
 /// which GPUI cannot do.
 pub const SCRIM: Rgba = alpha(0x000000, 0.6);
+/// Behind a video (`.vattach--video video { background: #000 }`).
+pub const VIDEO_BACKDROP: Rgba = hex(0x000000);
+/// The shade under a video's controls, as Chromium's player draws it.
+pub const VIDEO_SHADE: Rgba = alpha(0x000000, 0.6);
+/// Where that shade fades out, at the top of the controls.
+pub const VIDEO_SHADE_CLEAR: Rgba = alpha(0x000000, 0.);
 /// The log-in card's busy cover, `rgb(20 20 21 / 92%)`.
 pub const BUSY_COVER: Rgba = alpha(0x141415, 0.92);
 /// The drop zone over a conversation, `rgb(11 11 12 / 95%)`.

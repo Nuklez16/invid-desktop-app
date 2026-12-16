@@ -57,6 +57,7 @@ folder
 folder_open
 forum
 fullscreen
+fullscreen_exit
 gavel
 gpp_maybe
 graphic_eq
@@ -102,6 +103,7 @@ notifications_off
 open_in_full
 open_in_new
 password
+pause
 pending
 people
 perm_media
