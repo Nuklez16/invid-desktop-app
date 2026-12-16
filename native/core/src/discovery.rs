@@ -179,6 +179,12 @@ impl Discovery {
         });
     }
 
+    /// After `shutdown`, for the restart after an update: lets the new
+    /// process open the profile before this one has exited.
+    pub fn release_profile(&self) -> std::io::Result<()> {
+        self.profile.release()
+    }
+
     /// Call after the application event loop exits, outside the runtime.
     pub fn shutdown(&self) {
         self.stopping.send_replace(true);

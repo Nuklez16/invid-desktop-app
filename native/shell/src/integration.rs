@@ -132,7 +132,7 @@ pub fn open_on_launch<V: Render>(
     initially_muted: bool,
     open: impl FnOnce(&mut App) -> Task<gpui::Result<WindowHandle<V>>> + 'static,
     mut toggle_notifications: impl FnMut(Option<WindowHandle<V>>, &mut App) + 'static,
-    mut check_updates: Option<impl FnMut(WindowHandle<V>, &mut App) + 'static>,
+    mut check_updates: Option<impl FnMut(&mut App) + 'static>,
 ) {
     let executor = cx.background_executor().clone();
     let installed = installed_root().is_some_and(|installed| installed == root);
@@ -225,13 +225,9 @@ pub fn open_on_launch<V: Render>(
                         }
                     }
                     Some(Action::CheckUpdates) => {
-                        // Shown in the window: open it first if it is closed.
-                        match (window, check_updates.as_mut()) {
-                            (Some(handle), Some(check)) => {
-                                requested = true;
-                                cx.update(|app| check(handle, app));
-                            }
-                            _ => requested = true,
+                        // Without the window: it says what it found itself.
+                        if let Some(check) = check_updates.as_mut() {
+                            cx.update(|app| check(app));
                         }
                     }
                     Some(Action::Menu(x, y)) => {

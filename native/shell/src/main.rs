@@ -130,6 +130,7 @@ fn main() -> ExitCode {
         .run(move |cx: &mut App| {
             cx.set_app_identity(integration::APP_ID, "Invid");
             invid_shell::ui::init(cx);
+            cx.set_global(update::Updates(gate.clone()));
             cx.on_window_closed(|cx, _| {
                 // With the tray icon showing, the app goes on without a window.
                 if cx.windows().is_empty() && !invid_shell::state::close_to_tray(cx) {
@@ -143,20 +144,25 @@ fn main() -> ExitCode {
                 startup::show(slot, fresh, gate, cx);
             }
         });
-    if let Some(worker) = worker.take() {
+    // The session ends properly first. After an update from the tray, the
+    // profile is then let go so the restarted app can open it at once.
+    let ran = worker.take().inspect(|worker| {
         worker.offline();
         worker.shutdown();
-        ExitCode::SUCCESS
-    } else if let Some(restart) = updates.finish() {
-        match restart {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("Invid could not restart after updating: {error}");
-                ExitCode::FAILURE
-            }
+        if updates.restarting()
+            && let Err(error) = worker.release_profile()
+        {
+            eprintln!("Invid could not let go of the profile for the restart: {error}");
         }
-    } else {
-        ExitCode::FAILURE
+    });
+    match updates.finish() {
+        Some(Ok(())) => ExitCode::SUCCESS,
+        Some(Err(error)) => {
+            eprintln!("Invid could not restart after updating: {error}");
+            ExitCode::FAILURE
+        }
+        None if ran.is_some() => ExitCode::SUCCESS,
+        None => ExitCode::FAILURE,
     }
 }
 
@@ -206,7 +212,6 @@ fn run_session(
     })
     .detach();
     alerts::listen(cx);
-    cx.set_global(LegacyList(list.downgrade()));
     advanced::register(list, cx);
     Running {
         state,
@@ -295,30 +300,6 @@ fn wire_messages(
     titles.detach();
     bars.detach();
     root
-}
-
-/// The old server list, kept for Settings' Advanced tab and update checks
-/// until those move out of it; voice mode is `screens::voice`.
-struct LegacyList(gpui::WeakEntity<ServerList>);
-
-impl gpui::Global for LegacyList {}
-
-/// The tray's Check for updates: run the check and show its result in
-/// Settings' Advanced tab.
-fn check_updates(handle: gpui::WindowHandle<invid_shell::root::Root>, cx: &mut App) {
-    let _ = handle.update(cx, |root, window, cx| {
-        let _ = root;
-        if let Some(list) = cx.try_global::<LegacyList>().and_then(|l| l.0.upgrade()) {
-            list.update(cx, |v, cx| v.check_updates(cx));
-        }
-        if let Ok(screen) = root
-            .messages()
-            .clone()
-            .downcast::<invid_shell::screens::messages::screen::MessagesScreen>()
-        {
-            screen.update(cx, |s, cx| s.open_settings("advanced", window, cx));
-        }
-    });
 }
 
 /// Mute or unmute every notification from the tray menu.
@@ -448,6 +429,6 @@ fn launch(
                 }
             }
         },
-        checks.then_some(check_updates),
+        checks.then_some(update::check_from_tray),
     );
 }
