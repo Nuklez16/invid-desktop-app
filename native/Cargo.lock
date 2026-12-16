@@ -3329,6 +3329,7 @@ dependencies = [
  "invid-engine",
  "jiff",
  "libcrux-ml-kem",
+ "openh264",
  "opus",
  "rustix",
  "rustls",
@@ -3341,6 +3342,7 @@ dependencies = [
  "webpki-roots",
  "windows 0.62.2",
  "x25519-dalek",
+ "yuv",
  "zeroize",
 ]
 
