@@ -15,8 +15,8 @@ use crate::{
     theme,
     ui::{
         Avatar, Button, FieldChrome, FieldEvent, FieldKey, Icon, IconButton, Lightbox, MenuRow,
-        Popover, Scrollbar, TextField, Toast, context_menu::Item, menu_rule, popover::Placement,
-        popover_surface, toast,
+        Popover, Scrollbar, Selection, TextField, Toast, context_menu::Item, menu_rule,
+        popover::Placement, popover_surface, toast,
     },
 };
 use gpui::{
@@ -63,6 +63,10 @@ struct Audio {
 
 pub struct Chat {
     pub(super) session: Entity<VoiceSession>,
+    /// Text selected with the pointer across messages (`ui::selectable`).
+    selection: Selection,
+    /// Focused by a press that starts a selection, so Ctrl+C reaches it.
+    text_focus: gpui::FocusHandle,
     composer: Entity<TextField>,
     search: Entity<TextField>,
     /// The Members panel's search and grouping (`MembersPanel`).
@@ -148,6 +152,8 @@ impl Chat {
             }),
         ];
         let mut this = Self {
+            selection: Selection::new(),
+            text_focus: cx.focus_handle(),
             session,
             composer,
             search,
@@ -519,7 +525,16 @@ impl Chat {
                 .icon("edit"),
             );
         }
-        if let Content::Text { body, .. } = &m.content {
+        if !self.selection.is_empty() {
+            let selection = self.selection.clone();
+            items.push(
+                Item::action("Copy", move |_, cx| {
+                    selection.copy(cx);
+                })
+                .icon("content_copy")
+                .hint("Ctrl+C"),
+            );
+        } else if let Content::Text { body, .. } = &m.content {
             let body = body.clone();
             items.push(
                 Item::action("Copy text", move |_, cx| {
@@ -1360,13 +1375,24 @@ impl Chat {
         let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
         let mention = HighlightStyle {
             color: Some(theme::colour(theme::ACCENT_TEXT)),
-            background_color: Some(style::with_alpha(theme::ACCENT, 0.15).into()),
             font_weight: Some(FontWeight::SEMIBOLD),
             ..Default::default()
         };
+        // `.mention` has 3px of padding each side: a thin space inside the
+        // tint stands in for it, and copies leave it out.
+        const PAD: &str = "\u{2009}";
+        let mut hidden: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut tints: Vec<(std::ops::Range<usize>, gpui::Hsla)> = Vec::new();
         let mut links: Vec<(std::ops::Range<usize>, String)> = Vec::new();
         for p in pieces {
-            let start = text.len();
+            let mut start = text.len();
+            if matches!(
+                p,
+                Piece::User(_) | Piece::Role(_) | Piece::Everyone | Piece::Here
+            ) {
+                text.push_str(PAD);
+                hidden.push(start..text.len());
+            }
             match p {
                 Piece::Text(t) => {
                     for (r, url) in lines::links(t) {
@@ -1406,6 +1432,7 @@ impl Chat {
                 Piece::Everyone => text.push_str("@everyone"),
                 Piece::Here => text.push_str("@here"),
                 Piece::Emoji { name, glyph } => {
+                    start = text.len();
                     match glyph {
                         Some(g) => text.push_str(g),
                         None => {
@@ -1427,6 +1454,13 @@ impl Chat {
                     continue;
                 }
             }
+            let pad = text.len();
+            text.push_str(PAD);
+            hidden.push(pad..text.len());
+            tints.push((
+                start..text.len(),
+                style::with_alpha(theme::ACCENT, 0.15).into(),
+            ));
             highlights.push((start..text.len(), mention));
         }
         for (r, _) in &links {
@@ -1444,7 +1478,8 @@ impl Chat {
             ));
         }
         highlights.sort_by_key(|(r, _)| r.start);
-        let styled = StyledText::new(text).with_highlights(highlights);
+        let styled = StyledText::new(text.clone()).with_highlights(highlights);
+        let layout = styled.layout().clone();
         let ranges: Vec<_> = links.iter().map(|(r, _)| r.clone()).collect();
         let urls: Vec<String> = links.into_iter().map(|(_, u)| u).collect();
         let content = if ranges.is_empty() {
@@ -1454,6 +1489,8 @@ impl Chat {
                 .on_click(ranges, move |n, _, cx| cx.open_url(&urls[n]))
                 .into_any_element()
         };
+        let content = crate::ui::selectable(m.id, layout, content, text, hidden, &self.selection)
+            .tints(tints);
         div()
             .text_size(if big { theme::sp(44.) } else { theme::sp(14.) })
             .line_height(if big { theme::sp(52.) } else { theme::sp(21.) })
@@ -2350,6 +2387,27 @@ impl Render for Chat {
                             .relative()
                             .flex_1()
                             .min_h_0()
+                            .track_focus(&self.text_focus)
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    match this.selection.press_elsewhere() {
+                                        None => window.focus(&this.text_focus, cx),
+                                        Some(true) => cx.notify(),
+                                        Some(false) => {}
+                                    }
+                                }),
+                            )
+                            .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
+                                let k = &e.keystroke;
+                                if k.key == "c"
+                                    && (k.modifiers.control || k.modifiers.platform)
+                                    && this.text_focus.is_focused(window)
+                                    && this.selection.copy(cx)
+                                {
+                                    cx.stop_propagation();
+                                }
+                            }))
                             .child(messages)
                             .when(empty, |d| {
                                 d.child(
