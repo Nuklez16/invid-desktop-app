@@ -4,34 +4,94 @@ $ErrorActionPreference = 'Stop'
 $root = Join-Path $env:RUNNER_TEMP ("gpui-" + [guid]::NewGuid())
 $exe = (Resolve-Path "target/debug/invid-shell.exe").Path
 $seed = (Resolve-Path "target/debug/examples/seed_profile.exe").Path
-# Closing the window minimizes it when the notification area is available.
-# Exercise the explicit Quit action through the same UI Automation provider
-# a screen reader uses. Restrict all searches to the synthetic profile window.
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-function Invoke-InvidButton([IntPtr]$Handle, [string]$Name, [string]$Action = 'Invoke') {
-    $window = [System.Windows.Automation.AutomationElement]::FromHandle($Handle)
+# Use the same UI Automation provider a screen reader uses, restricted to the
+# windows of the process under test.
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class InvidWindows {
+    public delegate bool Visit(IntPtr window, IntPtr extra);
+    [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] static extern bool EnumWindows(Visit visit, IntPtr extra);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder name, int size);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr window);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out Rect rect);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
+    public static string ClassOf(IntPtr window) {
+        var name = new StringBuilder(256);
+        GetClassName(window, name, name.Capacity);
+        return name.ToString();
+    }
+    public static IntPtr[] Of(int process) {
+        var found = new List<IntPtr>();
+        EnumWindows((window, extra) => {
+            uint owner;
+            GetWindowThreadProcessId(window, out owner);
+            if (owner == (uint)process) found.Add(window);
+            return true;
+        }, IntPtr.Zero);
+        return found.ToArray();
+    }
+}
+'@
+[void][InvidWindows]::SetProcessDPIAware()
+$shots = Join-Path $env:RUNNER_TEMP 'invid-ui'
+[void](New-Item -ItemType Directory -Force -Path $shots)
+
+function Find-InvidElement([int]$ProcessId, [string]$Name, [int]$Seconds = 20) {
     $match = [System.Windows.Automation.PropertyCondition]::new(
         [System.Windows.Automation.AutomationElement]::NameProperty, $Name)
-    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
     do {
-        $element = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $match)
-        if ($element) {
-            if ($Action -eq 'Invoke') {
-                $element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-            } else {
-                $pattern = $element.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
-                if ($Action -eq 'Expand') { $pattern.Expand() } else { $pattern.Collapse() }
-                $expected = if ($Action -eq 'Expand') { 'Expanded' } else { 'Collapsed' }
-                while ($pattern.Current.ExpandCollapseState.ToString() -ne $expected) {
-                    if ([DateTime]::UtcNow -gt $deadline) { throw "$Name did not become $expected" }
-                    Start-Sleep -Milliseconds 100
-                }
-            }
-            return
+        foreach ($handle in [InvidWindows]::Of($ProcessId)) {
+            if (![InvidWindows]::IsWindowVisible($handle)) { continue }
+            try {
+                $window = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
+                $element = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $match)
+                if ($element) { return $element }
+            } catch [System.Windows.Automation.ElementNotAvailableException] { }
         }
         Start-Sleep -Milliseconds 200
     } while ([DateTime]::UtcNow -lt $deadline)
-    throw "Missing Invid action: $Name"
+    throw "Missing accessible name: $Name"
+}
+
+function Save-Window([IntPtr]$Handle, [string]$Name) {
+    [void][InvidWindows]::SetForegroundWindow($Handle)
+    Start-Sleep -Milliseconds 700
+    $rect = [InvidWindows+Rect]::new()
+    if (![InvidWindows]::GetWindowRect($Handle, [ref]$rect)) { throw "No window to capture for $Name." }
+    $width = $rect.Right - $rect.Left; $height = $rect.Bottom - $rect.Top
+    $image = [System.Drawing.Bitmap]::new($width, $height)
+    $graphics = [System.Drawing.Graphics]::FromImage($image)
+    try {
+        $graphics.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $image.Size)
+        $image.Save((Join-Path $shots "$Name.png"), [System.Drawing.Imaging.ImageFormat]::Png)
+        $colours = [System.Collections.Generic.HashSet[int]]::new()
+        for ($y = 5; $y -lt $height; $y += 11) {
+            for ($x = 5; $x -lt $width; $x += 11) { [void]$colours.Add($image.GetPixel($x, $y).ToArgb()) }
+        }
+        if ($colours.Count -lt 4) { throw "$Name drew a blank window." }
+    } finally { $graphics.Dispose(); $image.Dispose() }
+}
+
+# The notification area reports a right click to tray-icon's hidden window.
+# Sending that message opens the app's own menu without hunting for the icon.
+function Open-TrayMenu([int]$ProcessId) {
+    $tray = [InvidWindows]::Of($ProcessId) | Where-Object { [InvidWindows]::ClassOf($_) -eq 'tray_icon_app' }
+    if (!$tray) { throw 'The notification area icon is missing.' }
+    foreach ($message in 0x0204, 0x0205) {
+        if (![InvidWindows]::PostMessage(@($tray)[0], 6002, [IntPtr]::Zero, [IntPtr]$message)) {
+            throw 'Could not reach the notification area icon.'
+        }
+    }
 }
 
 $proc = $null
@@ -61,10 +121,24 @@ try {
         if ((Get-FileHash (Join-Path $root 'native-profile-v1.sealed')).Hash -ne $original) {
             throw 'Profile changed during import or restart.'
         }
-        Invoke-InvidButton $proc.MainWindowHandle 'Account' 'Expand'
-        Invoke-InvidButton $proc.MainWindowHandle 'Account' 'Collapse'
-        Invoke-InvidButton $proc.MainWindowHandle 'Account' 'Expand'
-        Invoke-InvidButton $proc.MainWindowHandle 'Quit Invid'
+        # No account is in the fixture, so the sign-in card is shown.
+        foreach ($name in 'Username or email', 'Password', 'Log in') {
+            [void](Find-InvidElement $proc.Id $name)
+        }
+        $main = $proc.MainWindowHandle
+        Save-Window $main "app-$phase"
+        # Closing keeps the app in the notification area.
+        [void]$proc.CloseMainWindow()
+        $deadline = [DateTime]::UtcNow.AddSeconds(10)
+        while (![InvidWindows]::IsIconic($main)) {
+            if ($proc.HasExited) { throw "Closing ended the app during $phase." }
+            if ([DateTime]::UtcNow -gt $deadline) { throw "Closing did not minimise the window during $phase." }
+            Start-Sleep -Milliseconds 200
+        }
+        Open-TrayMenu $proc.Id
+        [void](Find-InvidElement $proc.Id 'Open Invid Desktop')
+        $quit = Find-InvidElement $proc.Id 'Quit Invid Desktop'
+        $quit.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
         if (!$proc.WaitForExit(10000)) { throw "GPUI still running ten seconds after Quit during $phase." }
         if ($null -eq $proc.ExitCode) { throw "Missing exit code after $phase." }
         if ($proc.ExitCode -ne 0) { throw "GPUI exited after $phase with code $($proc.ExitCode)." }
@@ -72,6 +146,26 @@ try {
         $proc = $null
         if ($phase -eq 'import') { Remove-Item -LiteralPath (Join-Path $root 'handoff-v1.sealed') }
         Write-Host "GPUI $phase window and shutdown passed."
+    }
+
+    # Draw the main screens with sample data: fonts and the window frame use
+    # different code on Windows. No account, network or profile is involved.
+    $preview = 'target/debug/examples/preview.exe'
+    if (Test-Path $preview) {
+        $preview = (Resolve-Path $preview).Path
+        foreach ($state in $env:INVID_PREVIEW_STATES -split '\s+' | Where-Object { $_ }) {
+            $proc = Start-Process -FilePath $preview -ArgumentList $state, '1000x700' -PassThru
+            $deadline = [DateTime]::UtcNow.AddSeconds(45)
+            do {
+                Start-Sleep -Milliseconds 250
+                $proc.Refresh()
+                if ($proc.HasExited) { throw "Preview $state exited with code $($proc.ExitCode)." }
+                if ([DateTime]::UtcNow -gt $deadline) { throw "No preview window for $state." }
+            } until ($proc.MainWindowHandle -ne 0)
+            Start-Sleep -Seconds 2
+            Save-Window $proc.MainWindowHandle "preview-$state"
+            $proc.Kill(); $proc.WaitForExit(); $proc.Dispose(); $proc = $null
+        }
     }
 } finally {
     if ($proc -and !$proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }

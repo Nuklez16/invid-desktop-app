@@ -62,8 +62,17 @@ jobs:
           persist-credentials: false
       - run: cargo build --locked -p invid-shell --bin invid-shell
       - run: cargo build --locked -p invid-core --example seed_profile
+      - run: cargo build --locked -p invid-shell --example preview
       - run: ../scripts/test-gpui-windows.ps1
         shell: powershell
+        env:
+          INVID_PREVIEW_STATES: login thread friends compose notifications emoji-picker settings-messages video-paused video-card
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: invid-windows-ui
+          path: ${{ runner.temp }}/invid-ui/
+          if-no-files-found: warn
       - run: cargo test --locked --workspace
       - run: cargo test --locked -p invid-core --lib -- --ignored --test-threads=1
 
