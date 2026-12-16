@@ -162,5 +162,5 @@ size; the JSON next to each reference gives element boxes to check against.
   system draws the frame.
 - Text in text fields sits on GPUI's line box; Chromium's default input
   padding (1px 2px) is not reproduced unless a screen adds it.
-- Causten (the wordmark) has no licence file in `src/assets/fonts`; its
-  terms need confirming before release.
+- Causten (the wordmark) has no licence file in `src/assets/fonts`. The
+  project owner confirmed on 16 December 2026 that Invid is licensed to use it.
