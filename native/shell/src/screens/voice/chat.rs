@@ -81,6 +81,7 @@ pub struct Chat {
     /// The Members panel's list, drawing only the rows in sight, and what
     /// each of its lines was when last measured.
     pub(super) members_list: ListState,
+    pub send_lit: bool,
     pub(super) members_shape: std::cell::RefCell<Vec<u64>>,
     /// The channel and messages the list was last told about.
     shown: Option<String>,
@@ -181,6 +182,7 @@ impl Chat {
             audio_unmuted: 1.,
             list,
             members_list: ListState::new(0, ListAlignment::Top, gpui::px(600.)),
+            send_lit: false,
             members_shape: Default::default(),
             shown: None,
             messages: Arc::new(Vec::new()),
@@ -2610,8 +2612,10 @@ impl Chat {
                                     .medium()
                                     .icon_size(theme::sp(20.))
                                     .on_click(cx.listener(|this, _, w, cx| this.send(w, cx)));
-                                // `.chat__box:focus-within .send` is raised.
-                                if focused {
+                                // Previews: the pointer had just clicked it
+                                // (21), lit as hovered, without the tooltip
+                                // a resting pointer would bring.
+                                if self.send_lit {
                                     send.background(theme::RAISED)
                                 } else {
                                     send

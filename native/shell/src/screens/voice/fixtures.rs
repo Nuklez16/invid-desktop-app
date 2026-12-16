@@ -329,10 +329,17 @@ pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
             let mut view = server_view();
             view.voice.share.sharers = vec![BEN];
             view.voice.share.watching = Some(BEN);
-            // 22 is ana's own view: nobody talking, four log entries unseen.
-            view.voice.speaking = Vec::new();
+            // 22 is ana's own view: ana talking, four log entries unseen.
+            view.voice.speaking = vec![ANA];
             view.board.standing.me = ANA;
-            view.community.quality.clear();
+            // Both show full signal bars.
+            view.community.quality.insert(
+                BEN,
+                Quality {
+                    ping: Some(24),
+                    loss: Some(0.),
+                },
+            );
             super::scenes::log_badge(&mut view, 4);
             let mut messages = (*view.text.messages).clone();
             for m in &mut messages {

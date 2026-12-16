@@ -91,10 +91,14 @@ pub fn build(
         if name == "voice-switcher" {
             s.switcher = true;
         }
-        if name == "voice-server" {
-            // Ben had just sent "in 5": the box keeps the focus.
+        if name == "voice-server" || name == "voice-share" {
+            // Ben had just sent "in 5" (22: ana was about to answer): the
+            // box keeps the focus.
             let chat = s.chat().clone();
-            chat.update(cx, |c, cx| c.focus_composer(window, cx));
+            chat.update(cx, |c, cx| {
+                c.focus_composer(window, cx);
+                c.send_lit = name == "voice-server";
+            });
         }
         if name == "voice-members" {
             s.chat().update(cx, |c, cx| {
