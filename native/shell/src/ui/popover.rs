@@ -49,6 +49,9 @@ type Dismiss = Rc<dyn Fn(&mut Window, &mut App)>;
 struct State {
     trigger: Bounds<Pixels>,
     layer: Option<Layer>,
+    /// Paint priority, worked out when it opened: its own kind's, or just
+    /// above the highest layer already open (a dialog it sits in).
+    priority: usize,
 }
 
 #[derive(IntoElement)]
@@ -130,18 +133,25 @@ impl RenderOnce for Popover {
         let state = window.use_keyed_state(self.id.clone(), cx, |_, _| State {
             trigger: Bounds::default(),
             layer: None,
+            priority: 0,
         });
         let has_layer = state.read(cx).layer.is_some();
         if self.open && !has_layer {
             let dismiss = self.on_dismiss.clone();
+            let under = crate::ui::layers::highest(window, cx);
+            let priority = under.map_or(0, |z| z.priority() + 1).max(self.z.priority());
             let layer = Layer::open(self.z, None, window, cx, move |w, cx| dismiss(w, cx));
-            state.update(cx, |s, _| s.layer = Some(layer));
+            state.update(cx, |s, _| {
+                s.layer = Some(layer);
+                s.priority = priority;
+            });
         } else if !self.open
             && has_layer
             && let Some(layer) = state.update(cx, |s, _| s.layer.take())
         {
             layer.close(window, cx);
         }
+        let priority = state.read(cx).priority.max(self.z.priority());
         let recorder = state.clone();
         let outside = state.clone();
         let dismiss = self.on_dismiss.clone();
@@ -199,7 +209,7 @@ impl RenderOnce for Popover {
                                             .child(content),
                                     ),
                             )
-                            .priority(self.z.priority()),
+                            .priority(priority),
                         ),
                 )
             })
@@ -224,6 +234,7 @@ pub struct MenuRow {
     gap: Option<Rems>,
     text_colour: Option<Rgba>,
     icon_colour: Option<Rgba>,
+    icon_size: Option<Rems>,
     on_click: Option<Click>,
 }
 
@@ -241,6 +252,7 @@ impl MenuRow {
             gap: None,
             text_colour: None,
             icon_colour: None,
+            icon_size: None,
             checked: false,
             on_click: None,
         }
@@ -299,6 +311,12 @@ impl MenuRow {
     /// The icon's colour, when it differs from the label's.
     pub fn icon_colour(mut self, colour: Rgba) -> Self {
         self.icon_colour = Some(colour);
+        self
+    }
+
+    /// The icon's size (20px by default; most of 1.0.0's menus give 18).
+    pub fn icon_size(mut self, size: Rems) -> Self {
+        self.icon_size = Some(size);
         self
     }
 
@@ -364,6 +382,7 @@ impl RenderOnce for MenuRow {
                 d.child(
                     Icon::new(name)
                         .fill(fill)
+                        .when_some(self.icon_size, |i, size| i.size(size))
                         .color(self.icon_colour.unwrap_or(rest))
                         .when(self.icon_colour.is_none(), |i| i.hover_color(group, hover)),
                 )

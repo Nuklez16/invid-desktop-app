@@ -380,10 +380,8 @@ impl VoiceBar {
             })
             .into_dismiss(),
         )
-        // 1.0.0 placed the menu 6px above the bar itself; the button sits
-        // 7.5px below the bar's border.
         .placement(Placement::AboveEnd)
-        .gap(theme::sp(13.5));
+        .gap(theme::sp(VOICEBAR_POPOVER_GAP));
         if let Some(menu) = menu {
             more = more.content(menu);
         }
@@ -400,7 +398,7 @@ impl VoiceBar {
                 .into_dismiss(),
             )
             .placement(Placement::AboveEnd)
-            .gap(theme::sp(13.5))
+            .gap(theme::sp(VOICEBAR_POPOVER_GAP))
             .content(panel)
             .into_any_element(),
             None => more.into_any_element(),
@@ -437,6 +435,11 @@ impl VoiceBar {
             .child(more)
     }
 }
+
+/// How far above the More button the bar's popovers end. 1.0.0 put them
+/// 6px above the bar's padding box (`bottom: calc(100% + 6px)`), at 687 in
+/// an 800px window; the 36px button's top lands at 700 there.
+const VOICEBAR_POPOVER_GAP: f32 = 13.;
 
 /// A dismiss callback from a listener taking `()`.
 trait IntoDismiss {

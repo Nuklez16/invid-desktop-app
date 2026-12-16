@@ -14,6 +14,7 @@ pub struct Switch {
     checked: bool,
     label: SharedString,
     hint: Option<SharedString>,
+    hint_font: Option<gpui::Font>,
     disabled: bool,
     on_change: Option<Change>,
 }
@@ -25,6 +26,7 @@ impl Switch {
             checked,
             label: label.into(),
             hint: None,
+            hint_font: None,
             disabled: false,
             on_change: None,
         }
@@ -32,6 +34,12 @@ impl Switch {
 
     pub fn hint(mut self, hint: impl Into<SharedString>) -> Self {
         self.hint = Some(hint.into());
+        self
+    }
+
+    /// The hint's face: monospace for a `<code>` hint (a sound's id).
+    pub fn hint_font(mut self, font: gpui::Font) -> Self {
+        self.hint_font = Some(font);
         self
     }
 
@@ -106,6 +114,7 @@ impl RenderOnce for Switch {
                             div()
                                 .text_size(theme::TEXT_META)
                                 .text_color(theme::TEXT_3)
+                                .when_some(self.hint_font, |d, font| d.font(font))
                                 .child(hint),
                         )
                     }),

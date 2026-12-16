@@ -27,11 +27,12 @@ const LIVE_REFRESH: Duration = Duration::from_secs(10);
 pub const HEIGHTS: [u32; 2] = [720, 1080];
 pub const RATES: [u32; 3] = [15, 30, 60];
 
+/// A source's picture: 16:9 of the 110.5px inside a 124.5px column,
+/// 62.16px, which Chrome drew 62 high.
+const THUMB_HEIGHT: f32 = 62.;
+
 /// Whether the share menu item shows: in a channel that allows sharing,
 /// with the permission to share there.
-/// A source card's width: half the popover's 256px, less half the gap.
-const SOURCE_WIDTH: f32 = 124.;
-
 pub fn can_share(view: &View) -> bool {
     let Some(id) = view.voice.channel.as_deref() else {
         return false;
@@ -359,7 +360,8 @@ impl Render for SharePanel {
                     ["Screens", "Windows"],
                     usize::from(kind == Kind::Window),
                 )
-                .compact()
+                // `.vsegmented`: 28px buttons here; only the options
+                // below are 24px (`.vshare__option .vsegmented`).
                 .on_change(style::owned(cx.listener(|this, i: &usize, _, cx| {
                     this.kind = if *i == 0 { Kind::Screen } else { Kind::Window };
                     this.picked = None;
@@ -397,9 +399,10 @@ impl Render for SharePanel {
                                 }),
                         );
                     }
-                    // `.vshare__sources`: two columns 8px apart; `.vsource`:
-                    // a 16:9 picture over the name and its detail.
-                    let mut grid = div().flex().flex_wrap().gap(theme::sp(8.));
+                    // `.vshare__sources`: two equal columns 8px apart
+                    // (`1fr 1fr`); `.vsource`: a 16:9 picture over the name
+                    // and its detail.
+                    let mut tiles = Vec::new();
                     for (i, s) in shown.iter().enumerate() {
                         let picture = list
                             .thumbnails
@@ -407,13 +410,14 @@ impl Render for SharePanel {
                             .and_then(|j| self.thumbnail(&s.id, j));
                         let on = chosen.as_deref() == Some(s.id.as_str());
                         let id = s.id.clone();
-                        grid = grid.child(
+                        tiles.push(
                             div()
                                 .id(("vshare-source", i))
                                 .flex()
                                 .flex_col()
                                 .gap(theme::sp(6.))
-                                .w(theme::sp(SOURCE_WIDTH))
+                                .flex_1()
+                                .flex_basis(gpui::relative(0.))
                                 .min_w_0()
                                 .p(theme::sp(6.))
                                 .rounded(theme::RADIUS_CONTROL)
@@ -440,7 +444,7 @@ impl Render for SharePanel {
                                 .child(
                                     div()
                                         .w_full()
-                                        .h(theme::sp((SOURCE_WIDTH - 14.) * 9. / 16.))
+                                        .h(theme::sp(THUMB_HEIGHT))
                                         .rounded(theme::sp(3.))
                                         .bg(theme::MUTED_FILL)
                                         .flex()
@@ -489,6 +493,21 @@ impl Render for SharePanel {
                                 ),
                         );
                     }
+                    let mut grid = div().flex().flex_col().gap(theme::sp(8.));
+                    let mut tiles = tiles.into_iter().peekable();
+                    while tiles.peek().is_some() {
+                        let mut row = div().flex().gap(theme::sp(8.));
+                        for _ in 0..2 {
+                            row = row.child(match tiles.next() {
+                                Some(tile) => tile.into_any_element(),
+                                None => div()
+                                    .flex_1()
+                                    .flex_basis(gpui::relative(0.))
+                                    .into_any_element(),
+                            });
+                        }
+                        grid = grid.child(row);
+                    }
                     body = body.child(grid);
                     if self.picked.is_some() && chosen.is_none() {
                         let what = if kind == Kind::Screen {
@@ -519,7 +538,10 @@ impl Render for SharePanel {
                 .flex_col()
                 .flex_1()
                 .min_w_0()
-                .gap(theme::sp(4.))
+                // 4px in 1.0.0, under a 15.39px overline after 116.66px
+                // sources: Chrome drew the control at a whole 20px; GPUI
+                // rounds both fractions down, so 1px more puts it there.
+                .gap(theme::sp(5.))
                 .child(overline(label))
                 .child(control)
         };

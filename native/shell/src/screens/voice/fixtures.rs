@@ -148,13 +148,14 @@ pub fn server_view() -> View {
         ..Default::default()
     };
     let mut entries = VecDeque::new();
-    for (seq, text) in [(1, "ana joined Lobby"), (2, "ben joined Lobby")] {
-        entries.push_back(LogEntry {
+    for (seq, who) in [(1, (ANA, "ana")), (2, (BEN, "ben"))] {
+        entries.push_back(log_entry(
             seq,
-            at: super::session::now_ms(),
-            kind: LogKind::People,
-            text: text.into(),
-        });
+            LogKind::Moves,
+            "swap_horiz",
+            Some(who),
+            "joined Lobby",
+        ));
     }
     let board = Board {
         standing: Standing {
@@ -455,6 +456,8 @@ fn outage_view() -> View {
 pub fn pointer(state: &str) -> Option<(u32, u32)> {
     match state {
         "voice-member-menu" => Some((100, 323)),
+        // 97-voice-log-filters had the pointer on Status.
+        "voice-log" => Some((1128, 281)),
         _ => None,
     }
 }
@@ -486,3 +489,26 @@ pub const STATES: [&str; 16] = [
     "vstate-password",
     "vstate-certificate",
 ];
+
+/// A Server log line at 7:48 AM (UTC, as captures run), as the 1.0.0
+/// pictures show their log.
+pub fn log_entry(
+    seq: u64,
+    kind: LogKind,
+    icon: &'static str,
+    who: Option<(u64, &str)>,
+    text: &str,
+) -> LogEntry {
+    LogEntry {
+        seq,
+        // 16 December 2026, 07:48 UTC.
+        at: 1_797_407_280_000,
+        kind,
+        icon,
+        who: who.map(|(id, name)| invid_core::moderation::LogWho {
+            id,
+            name: name.into(),
+        }),
+        text: text.into(),
+    }
+}

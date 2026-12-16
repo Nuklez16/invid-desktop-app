@@ -14,6 +14,8 @@ mod messages;
 mod overlays;
 #[path = "preview/screens.rs"]
 mod screens;
+#[path = "preview/settings_store.rs"]
+mod settings_store;
 #[path = "preview/video.rs"]
 mod video;
 #[path = "preview/voice.rs"]
@@ -121,6 +123,21 @@ const STATES: &[(&str, &str, Build)] = &[
         "voice-settings-hotkeys",
         "29-voice-settings-hotkeys.png",
         screens::voice_settings_hotkeys,
+    ),
+    (
+        "voice-settings-sounds",
+        "30-voice-settings-sounds.png",
+        screens::voice_settings_sounds,
+    ),
+    (
+        "voice-settings-playback",
+        "31-voice-settings-playback.png",
+        screens::voice_settings_playback,
+    ),
+    (
+        "voice-settings-sounds-off",
+        "33-voice-settings-sounds-off.png",
+        screens::voice_settings_sounds_off,
     ),
     (
         "voice-bar-in-messages",

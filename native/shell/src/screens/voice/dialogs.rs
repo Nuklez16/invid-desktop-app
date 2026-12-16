@@ -160,7 +160,7 @@ fn info_row(label: &'static str, value: AnyElement, n: usize, last: bool) -> imp
 }
 
 /// A `.vcode` section's head: a 16px icon and 13px bold title.
-fn code_title(icon: &'static str, title: impl Into<SharedString>) -> impl IntoElement {
+pub(super) fn code_title(icon: &'static str, title: impl Into<SharedString>) -> impl IntoElement {
     div()
         .flex()
         .items_center()
@@ -172,7 +172,7 @@ fn code_title(icon: &'static str, title: impl Into<SharedString>) -> impl IntoEl
 }
 
 /// `small.vcode__hint`: 12px.
-fn code_hint(text: impl Into<SharedString>) -> impl IntoElement {
+pub(super) fn code_hint(text: impl Into<SharedString>) -> impl IntoElement {
     div()
         .text_size(theme::sp(12.))
         .line_height(theme::sp(18.))
@@ -180,7 +180,7 @@ fn code_hint(text: impl Into<SharedString>) -> impl IntoElement {
         .child(text.into())
 }
 
-fn muted(text: impl Into<SharedString>) -> impl IntoElement {
+pub(super) fn muted(text: impl Into<SharedString>) -> impl IntoElement {
     div()
         .text_size(theme::sp(14.))
         .text_color(theme::TEXT_3)
@@ -189,7 +189,7 @@ fn muted(text: impl Into<SharedString>) -> impl IntoElement {
 
 /// `.vcode__digits`: the full width, four auto-sized columns at the start.
 /// The groups are equally wide digits, so rows of four line up as columns.
-fn code_digits(code: &str) -> impl IntoElement {
+pub(super) fn code_digits(code: &str) -> impl IntoElement {
     let groups: Vec<&str> = code.split(' ').collect();
     let mut grid = div()
         .w_full()

@@ -1427,14 +1427,14 @@ impl Render for VoiceScreen {
                 if e.is_held {
                     return;
                 }
-                let action = this.session.read(cx).hotkeys.key(&e.keystroke);
-                if let Some(action) = action {
+                let actions = this.session.read(cx).hotkeys.key(&e.keystroke);
+                for action in actions {
                     this.session.update(cx, |s, cx| s.hotkey(action, true, cx));
                 }
             }))
             .on_key_up(cx.listener(|this, e: &gpui::KeyUpEvent, _, cx| {
-                let action = this.session.read(cx).hotkeys.key(&e.keystroke);
-                if let Some(action) = action.filter(|a| a.held()) {
+                let actions = this.session.read(cx).hotkeys.key(&e.keystroke);
+                for action in actions.into_iter().filter(|a| a.held()) {
                     this.session.update(cx, |s, cx| s.hotkey(action, false, cx));
                 }
             }))

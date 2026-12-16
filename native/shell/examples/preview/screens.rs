@@ -185,9 +185,12 @@ fn settings_voice(
     window: &mut Window,
     cx: &mut App,
 ) -> Built {
+    use invid_shell::screens::voice::settings as voice_settings;
     let (screen, _) = messages::screen(state, None, window, cx);
     let session = invid_shell::screens::voice::fixtures::session("voice-empty", cx);
-    for t in invid_shell::screens::voice::settings::tabs(session, cx) {
+    let store = crate::settings_store::sample(|_| {});
+    let prefs = cx.new(|cx| voice_settings::VoicePrefs::new(session, cx).with_store(store));
+    for t in voice_settings::tabs_of(prefs) {
         settings::register(t.id, t.panel, cx);
     }
     screen.update(cx, |s, cx| s.open_settings(tab, window, cx));
@@ -202,10 +205,30 @@ fn settings_over_voice(
     window: &mut Window,
     cx: &mut App,
 ) -> Built {
+    settings_over_voice_with(name, tab, |_| {}, None, state, window, cx)
+}
+
+/// As [`settings_over_voice`], with the settings `tweak` makes and the
+/// panel scrolled down by `scroll` pixels.
+fn settings_over_voice_with(
+    name: &str,
+    tab: &'static str,
+    tweak: impl FnOnce(&mut crate::settings_store::Sample),
+    scroll: Option<f32>,
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
     use invid_shell::screens::voice::settings as voice_settings;
     let (screen, _) = messages::screen(state, None, window, cx);
     let session = invid_shell::screens::voice::fixtures::session(name, cx);
-    let prefs = cx.new(|cx| voice_settings::VoicePrefs::new(session, cx));
+    let store = crate::settings_store::sample(|s| {
+        if tab == "hotkeys" {
+            s.hotkeys();
+        }
+        tweak(s);
+    });
+    let prefs = cx.new(|cx| voice_settings::VoicePrefs::new(session, cx).with_store(store));
     if tab == "audio" {
         // 28: the test running, and transmitting.
         prefs.update(cx, |p, _| p.show_test(-70., true));
@@ -215,17 +238,68 @@ fn settings_over_voice(
     }
     screen.update(cx, |s, cx| s.open_settings(tab, window, cx));
     let mut built = Built::view(view(&screen));
-    if tab == "audio" {
-        // 28 had scrolled to the test.
+    // 28 had scrolled to the test.
+    let scroll = scroll.or((tab == "audio").then_some(308.));
+    if let Some(down) = scroll {
         built.after = Some(Box::new(move |window: &mut Window, cx: &mut App| {
             if let Some(settings) = screen.read(cx).settings_dialog() {
                 let scroll = settings.read(cx).scroll().clone();
-                scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(-308.)));
+                scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(-down)));
             }
             window.refresh();
         }));
     }
     built
+}
+
+/// 30: an added sound pack chosen.
+pub fn voice_settings_sounds(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    settings_over_voice_with(
+        "voice-settings-capture",
+        "sounds",
+        |s| s.tournament_pack(),
+        None,
+        state,
+        window,
+        cx,
+    )
+}
+
+/// 31: Voice audio scrolled to Playback and Troubleshooting.
+pub fn voice_settings_playback(
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    settings_over_voice_with(
+        "voice-empty",
+        "audio",
+        |s| s.playback(),
+        Some(PLAYBACK_SCROLL),
+        state,
+        window,
+        cx,
+    )
+}
+
+/// How far 31 had scrolled.
+const PLAYBACK_SCROLL: f32 = 589.;
+
+/// 33: No sounds.
+pub fn voice_settings_sounds_off(
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    settings_over_voice_with(
+        "voice-settings-capture",
+        "sounds",
+        |s| s.sounds_off(),
+        None,
+        state,
+        window,
+        cx,
+    )
 }
 
 pub fn voice_settings_capture(

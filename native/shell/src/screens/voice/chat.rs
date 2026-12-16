@@ -795,15 +795,22 @@ impl Chat {
             }
         };
         let menu = self.menu.then(|| {
+            // `.popover.menu.voice__channel-menu`: rows 2px apart, the
+            // icons 18px and muted (the danger row's too).
             popover_surface()
                 .w(theme::sp(220.))
-                .p(theme::sp(4.))
+                .flex()
+                .flex_col()
+                .gap(theme::sp(2.))
+                .p(theme::sp(6.))
                 .id("vrole-7-639")
                 .role(gpui::Role::Menu)
                 .aria_label("Channel actions")
                 .child(
                     MenuRow::new("vch-threads", "Threads")
                         .icon("forum")
+                        .icon_size(theme::sp(18.))
+                        .icon_colour(theme::TEXT_3)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.menu = false;
                             this.open_panel(Panel::Threads, cx);
@@ -812,6 +819,8 @@ impl Chat {
                 .child(
                     MenuRow::new("vch-pins", "Pinned messages")
                         .icon("push_pin")
+                        .icon_size(theme::sp(18.))
+                        .icon_colour(theme::TEXT_3)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.menu = false;
                             this.open_panel(Panel::Pins, cx);
@@ -820,6 +829,8 @@ impl Chat {
                 .child(
                     MenuRow::new("vch-log", "Server log")
                         .icon("history")
+                        .icon_size(theme::sp(18.))
+                        .icon_colour(theme::TEXT_3)
                         .when(new_in_log > 0, |r| {
                             r.trailing(style::count(new_count.clone(), false))
                         })
@@ -832,6 +843,8 @@ impl Chat {
                     d.child(menu_rule()).child(
                         MenuRow::new("vch-leave", "Leave server")
                             .icon("logout")
+                            .icon_size(theme::sp(18.))
+                            .icon_colour(theme::TEXT_3)
                             .danger(true)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.menu = false;
@@ -852,13 +865,15 @@ impl Chat {
         .outlined()
         .expanded(self.menu)
         .when(new_in_log > 0, |b| {
-            b.child(
+            b.badge(
                 // `.vbadge`: 16px, centred on the button's corner, parted
-                // from the button by a 2px ring in the pane's colour.
+                // from the button by a 2px ring in the pane's colour, drawn
+                // over the button's border.
                 div()
                     .absolute()
                     .top(theme::sp(-8.))
                     .right(theme::sp(-8.))
+                    .flex()
                     .p(theme::sp(2.))
                     .rounded(theme::RADIUS_PILL)
                     .bg(theme::CANVAS)
@@ -876,6 +891,8 @@ impl Chat {
                             .text_size(theme::sp(10.))
                             .font_weight(FontWeight::BOLD)
                             .line_height(theme::sp(16.))
+                            .whitespace_nowrap()
+                            .font_features(theme::tabular_nums())
                             .child(new_count.clone()),
                     ),
             )
@@ -895,7 +912,8 @@ impl Chat {
             .into_dismiss(),
         )
         .placement(Placement::BelowEnd)
-        .gap(theme::sp(6.));
+        // `.voice__channel-menu`: 8px under the button.
+        .gap(theme::sp(8.));
         if let Some(menu) = menu {
             more = more.content(menu);
         }
@@ -938,7 +956,9 @@ impl Chat {
                             .gap(theme::sp(6.))
                             .min_w_0()
                             .mt(theme::sp(2.))
-                            .h(theme::sp(18.))
+                            // As tall as what it holds: 13px for the lock
+                            // alone, the text's 18px line with a topic.
+                            .line_height(theme::sp(18.))
                             .text_size(theme::TEXT_META)
                             .text_color(theme::TEXT_3)
                             .child(
@@ -984,11 +1004,15 @@ impl Chat {
                     ),
             )
             .child(
-                // `.voice__channel-tools`: 2px apart.
+                // `.voice__channel-tools`: 2px apart. Centred in the head's
+                // 71px, Chrome put this 32px row at 19.5px and drew it at
+                // 20; GPUI rounds the half toward zero. The 1px margin makes
+                // the centring land on 20.
                 div()
                     .flex()
                     .flex_none()
                     .items_center()
+                    .mt(theme::sp(1.))
                     .gap(theme::sp(2.))
                     .child(
                         // `.vsearch`: 200px, 280px with the soft ring while
@@ -1031,41 +1055,41 @@ impl Chat {
                     .child(div().ml(theme::sp(2.)).child(more)),
             )
             .when(channel.voice && (mine || !locked), |d| {
-                d.child(div().flex().items_center().pl(theme::sp(12.)).border_l_1().border_color(theme::BORDER).child(if mine {
+                // `.voice__channel-voice`: 28px, 10px apart, behind a
+                // divider; 1px down as the tools are.
+                d.child(div().flex().flex_none().items_center().gap(theme::sp(10.)).h(theme::sp(28.)).mt(theme::sp(1.)).pl(theme::sp(12.)).border_l_1().border_color(theme::BORDER).child(if mine {
                     let securing = !view.voice.secured || view.voice.joining;
                     div()
                         .flex()
                         .items_center()
-                        .gap(theme::sp(8.))
+                        .gap(theme::sp(10.))
                         .when(securing, |d| {
+                            // `.voice-status--connecting`: a warning dot
+                            // before the label in the muted colour.
                             d.child(
                                 div()
+                                    .id("vch-voice-status")
+                                    .role(gpui::Role::Status)
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(theme::sp(6.))
                                     .text_size(theme::TEXT_META)
-                                    .text_color(theme::WARN)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::TEXT_3)
+                                    .child(div().size(theme::sp(8.)).rounded_full().bg(theme::WARN))
                                     .child(model::voice_status_label(&view.voice)),
                             )
                         })
                         .child(
-                            div()
-                                .id("vch-leave-voice")
-                                .flex()
-                                .items_center()
-                                .gap(theme::sp(6.))
-                                .h(theme::sp(28.))
-                                .px(theme::sp(11.))
-                                .rounded(theme::RADIUS_CONTROL)
-                                .bg(theme::RAISED)
-                                .hover(|s| s.bg(theme::OVERLAY))
-                                .cursor_pointer()
-                                .role(gpui::Role::Button)
-                                .aria_label("Leave voice")
-                                .text_size(theme::sp(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
+                            Button::new("vch-leave-voice", "Leave voice")
+                                .small()
+                                .icon("call_end")
+                                .icon_size(theme::sp(16.))
+                                .icon_colour(theme::DANGER_TEXT)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.session.read(cx).send(Command::Leave)
-                                }))
-                                .child(Icon::new("call_end").size(theme::sp(16.)).color(theme::DANGER_TEXT))
-                                .child("Leave voice"),
+                                })),
                         )
                         .into_any_element()
                 } else {
@@ -1472,16 +1496,22 @@ impl Chat {
                     .flex()
                     .gap(theme::sp(12.))
                     .child(
+                        // `.line__gutter`: the time on one line, right
+                        // aligned, running out to the left if wider.
                         div()
+                            .flex()
                             .flex_none()
+                            .justify_end()
                             .w(theme::sp(32.))
                             .when(!grouped, |d| d.child(avatar))
                             .when(grouped && hovered, |d| {
                                 d.child(
                                     div()
+                                        .flex_none()
                                         .pt(theme::sp(3.))
                                         .text_size(theme::sp(10.))
                                         .text_color(theme::TEXT_3)
+                                        .whitespace_nowrap()
                                         .child(clock.clone()),
                                 )
                             }),
@@ -1509,6 +1539,8 @@ impl Chat {
                                         )
                                         .child(
                                             div()
+                                                .flex_none()
+                                                .whitespace_nowrap()
                                                 .text_size(theme::TEXT_META)
                                                 .text_color(theme::TEXT_3)
                                                 .child(time.clone()),
@@ -1766,6 +1798,27 @@ impl Chat {
                     ..Default::default()
                 },
             ));
+        }
+        // Right-to-left text wraps at hard breaks (`ui::selectable::Breaks`).
+        let remap = self.selection.breaks_for(m.id, &text);
+        if !remap.is_empty() {
+            text = remap.text(&text);
+            for (r, _) in &mut highlights {
+                *r = remap.range(r.clone());
+            }
+            for (r, _) in &mut tints {
+                *r = remap.range(r.clone());
+            }
+            for (r, _) in &mut links {
+                *r = remap.range(r.clone());
+            }
+            for r in &mut hidden {
+                *r = remap.range(r.clone());
+            }
+            for p in &mut pictures {
+                p.range = remap.range(p.range.clone());
+            }
+            hidden.extend(remap.inserted());
         }
         highlights.sort_by_key(|(r, _)| r.start);
         let styled = StyledText::new(text.clone()).with_highlights(highlights);

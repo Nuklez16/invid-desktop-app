@@ -472,11 +472,15 @@ impl Sidebar {
                                 )
                             })
                             .child(
-                                div().flex_none().text_size(theme::TEXT_META).child(
-                                    row.last_message_at
-                                        .map(invid_core::local_time::short_time)
-                                        .unwrap_or_default(),
-                                ),
+                                div()
+                                    .flex_none()
+                                    .whitespace_nowrap()
+                                    .text_size(theme::TEXT_META)
+                                    .child(
+                                        row.last_message_at
+                                            .map(invid_core::local_time::short_time)
+                                            .unwrap_or_default(),
+                                    ),
                             ),
                     )
                     .child(

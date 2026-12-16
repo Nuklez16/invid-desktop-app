@@ -42,6 +42,19 @@ pub fn register(id: &'static str, panel: Panel, cx: &mut App) {
     tabs.0.push((id, panel));
 }
 
+/// A tab asked for by a tab's own control (Voice audio's "Change in
+/// Hotkeys"): the open dialog switches to it when it next draws.
+#[derive(Default)]
+struct Requested(Option<&'static str>);
+
+impl Global for Requested {}
+
+/// Switches the open Settings dialog to tab `id`.
+pub fn request_tab(id: &'static str, cx: &mut App) {
+    cx.set_global(Requested(Some(id)));
+    cx.refresh_windows();
+}
+
 pub fn unregister(id: &'static str, cx: &mut App) {
     cx.default_global::<Tabs>().0.retain(|(t, _)| *t != id);
 }
@@ -119,6 +132,14 @@ impl Settings {
 impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let shown = shown(cx);
+        if let Some(id) = cx.try_global::<Requested>().and_then(|r| r.0) {
+            cx.set_global(Requested(None));
+            if shown.iter().any(|(t, ..)| *t == id) {
+                self.tab = id;
+                self.scroll
+                    .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
+            }
+        }
         while self.tabs.len() < shown.len() {
             self.tabs.push(cx.focus_handle().tab_stop(true));
         }

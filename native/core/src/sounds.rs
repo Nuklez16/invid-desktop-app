@@ -164,6 +164,16 @@ impl Preferences {
         }
         matches!(id, "message" | "ptt_on" | "ptt_off") == self.sounds_off.contains(id)
     }
+    /// Every event on or off (1.0.0's `everyEvent`): what differs from
+    /// each event's default is listed. The mention sound has its own switch.
+    pub fn set_all(&mut self, on: bool) {
+        self.sounds_off = EVENTS
+            .iter()
+            .map(|e| e.id)
+            .filter(|id| *id != "mention" && matches!(*id, "message" | "ptt_on" | "ptt_off") == on)
+            .map(str::to_owned)
+            .collect();
+    }
     pub fn toggle(&mut self, id: &str) {
         if id == "mention" {
             self.mention_sound = !self.mention_sound;
@@ -561,5 +571,18 @@ mod tests {
         assert!(p.enabled("message"));
         assert_eq!(p.sound_volume, 0.3);
         assert_eq!(EVENTS.len(), 19);
+    }
+
+    #[test]
+    fn every_event_switches_on_and_off_leaving_the_mention_sound() {
+        let mut p = Preferences::default();
+        let events = || EVENTS.iter().filter(|e| e.id != "mention");
+        p.set_all(true);
+        assert!(events().all(|e| p.enabled(e.id)));
+        p.set_all(false);
+        assert!(events().all(|e| !p.enabled(e.id)));
+        assert!(p.mention_sound);
+        // As saved, the quiet-by-default events are left out when off.
+        assert!(!p.sounds_off.contains("message") && p.sounds_off.contains("connected"));
     }
 }

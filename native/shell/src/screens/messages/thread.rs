@@ -1954,6 +1954,8 @@ impl ThreadView {
                 )
                 .child(
                     div()
+                        .flex_none()
+                        .whitespace_nowrap()
                         .text_size(theme::TEXT_META)
                         .text_color(theme::TEXT_3)
                         .child(if entry.sending {
@@ -3079,6 +3081,24 @@ fn body(
                 ..Default::default()
             },
         ));
+    }
+    // Right-to-left text wraps at hard breaks (`ui::selectable::Breaks`).
+    let remap = selection.breaks_for(key, &shown);
+    if !remap.is_empty() {
+        shown = remap.text(&shown);
+        for (r, _) in &mut highlights {
+            *r = remap.range(r.clone());
+        }
+        for (r, _) in &mut tints {
+            *r = remap.range(r.clone());
+        }
+        for (r, _) in &mut links {
+            *r = remap.range(r.clone());
+        }
+        for r in &mut hidden {
+            *r = remap.range(r.clone());
+        }
+        hidden.extend(remap.inserted());
     }
     let styled = StyledText::new(shown.clone()).with_highlights(highlights);
     let layout = styled.layout().clone();

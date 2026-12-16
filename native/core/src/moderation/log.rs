@@ -53,7 +53,58 @@ pub struct LogEntry {
     /// Time this client received the event, in milliseconds since the epoch.
     pub at: u64,
     pub kind: LogKind,
+    /// The Material Symbol 1.0.0 showed for this event (`entry.icon`).
+    pub icon: &'static str,
+    /// Who it is about, shown in bold before `text` ("You" for oneself).
+    pub who: Option<LogWho>,
+    /// The rest of the line: "joined Lobby" after a name, or the whole line.
     pub text: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LogWho {
+    pub id: u64,
+    pub name: String,
+}
+
+impl LogEntry {
+    /// The line as one string, as 1.0.0 read it: "ben joined Lobby",
+    /// "You are away" for oneself ("is" and "was" read "are" and "were").
+    pub fn line(&self, me: u64) -> String {
+        match &self.who {
+            None => self.text.clone(),
+            Some(who) => {
+                let (name, text) = if who.id == me {
+                    ("You", you_verb(&self.text))
+                } else {
+                    (who.name.as_str(), self.text.clone())
+                };
+                // "'s security keys changed" follows the name directly.
+                let space = if text.starts_with('\'') { "" } else { " " };
+                format!("{name}{space}{text}")
+            }
+        }
+    }
+
+    /// The name as shown ("You" for oneself) and the text after it.
+    pub fn parts(&self, me: u64) -> (Option<String>, String) {
+        match &self.who {
+            None => (None, self.text.clone()),
+            Some(who) if who.id == me => (Some("You".into()), you_verb(&self.text)),
+            Some(who) => (Some(who.name.clone()), self.text.clone()),
+        }
+    }
+}
+
+/// "is away" reads "are away" after "You" (`youVerb`).
+fn you_verb(text: &str) -> String {
+    if let Some(rest) = text.strip_prefix("is ") {
+        format!("are {rest}")
+    } else if let Some(rest) = text.strip_prefix("was ") {
+        format!("were {rest}")
+    } else {
+        text.to_owned()
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -64,7 +115,11 @@ pub struct ServerLog {
 }
 
 impl ServerLog {
-    fn push(&mut self, kind: LogKind, text: String) {
+    fn push(&mut self, kind: LogKind, icon: &'static str, text: String) {
+        self.push_about(kind, icon, None, text);
+    }
+
+    fn push_about(&mut self, kind: LogKind, icon: &'static str, who: Option<LogWho>, text: String) {
         let at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |now| now.as_millis() as u64);
@@ -77,6 +132,8 @@ impl ServerLog {
             seq,
             at,
             kind,
+            icon,
+            who,
             text,
         });
     }
@@ -121,7 +178,7 @@ impl Moderation {
         let name = if name.is_empty() { "the server" } else { &name };
         view.board
             .log
-            .push(LogKind::People, format!("Connected to {name}"));
+            .push(LogKind::People, "link", format!("Connected to {name}"));
     }
 
     pub(crate) fn log_presence(&mut self, view: &mut View, next: Arc<Vec<Member>>, event: &Value) {
@@ -138,19 +195,23 @@ impl Moderation {
             .iter()
             .zip(event["members"].as_array().into_iter().flatten())
         {
-            let new = clean(&member.username);
-            let (kind, change) = match before.get(&member.id) {
-                None => (LogKind::People, "connected".into()),
+            let who = LogWho {
+                id: member.id,
+                name: clean(&member.username),
+            };
+            let (kind, icon, change) = match before.get(&member.id) {
+                None => (LogKind::People, "person_add", "connected".into()),
                 Some(old) if old.channel_id != member.channel_id => {
-                    let movement = match (&member.channel_id, &old.channel_id) {
-                        (Some(channel), _) => format!("joined {}", name(channel)),
-                        (None, Some(channel)) => format!("left {}", name(channel)),
+                    let (icon, movement) = match (&member.channel_id, &old.channel_id) {
+                        (Some(channel), _) => ("swap_horiz", format!("joined {}", name(channel))),
+                        (None, Some(channel)) => ("logout", format!("left {}", name(channel))),
                         (None, None) => continue,
                     };
-                    (LogKind::Moves, movement)
+                    (LogKind::Moves, icon, movement)
                 }
                 Some(old) if old.away != member.away => (
                     LogKind::Status,
+                    "schedule",
                     if member.away {
                         format!("is away{}", detail(&raw["awayMessage"]))
                     } else {
@@ -159,6 +220,7 @@ impl Moderation {
                 ),
                 Some(old) if old.server_muted != member.server_muted => (
                     LogKind::Status,
+                    "mic",
                     if member.server_muted {
                         "was muted by an admin"
                     } else {
@@ -168,16 +230,21 @@ impl Moderation {
                 ),
                 _ => continue,
             };
-            view.board.log.push(kind, format!("{new} {change}"));
+            view.board.log.push_about(kind, icon, Some(who), change);
         }
         for member in view
             .members
             .iter()
             .filter(|member| !after.contains(&member.id))
         {
-            view.board.log.push(
+            view.board.log.push_about(
                 LogKind::People,
-                format!("{} disconnected", clean(&member.username)),
+                "person_remove",
+                Some(LogWho {
+                    id: member.id,
+                    name: clean(&member.username),
+                }),
+                "disconnected".into(),
             );
         }
         view.members = next;
@@ -190,7 +257,7 @@ impl Moderation {
         event: &Value,
         visible_channels: bool,
     ) -> bool {
-        let (kind, change) = match event["event"].as_str() {
+        let (kind, icon, change) = match event["event"].as_str() {
             Some("files") if visible_channels => {
                 let Some(name) = event["channelId"]
                     .as_str()
@@ -198,7 +265,11 @@ impl Moderation {
                 else {
                     return false;
                 };
-                (LogKind::Files, format!("Files changed in {}", clean(name)))
+                (
+                    LogKind::Files,
+                    "folder",
+                    format!("Files changed in {}", clean(name)),
+                )
             }
             Some("moved") => {
                 let change = if let Some(channel) = event["channelId"].as_str() {
@@ -213,41 +284,58 @@ impl Moderation {
                 };
                 (
                     LogKind::Moves,
+                    "swap_horiz",
                     format!("{change}{}", detail(&event["reason"])),
                 )
             }
-            Some("voice.elsewhere") => (LogKind::Moves, "Voice moved to your other device".into()),
+            Some("voice.elsewhere") => (
+                LogKind::Moves,
+                "devices",
+                "Voice moved to your other device".into(),
+            ),
             Some("closing") => (
                 LogKind::People,
+                "link_off",
                 format!("The server is closing{}", detail(&event["reason"])),
             ),
             // Service changes are sent by older Protocol 2 servers.
-            Some("voice") if event["voice"] == "stopped" => {
-                (LogKind::Status, "The server's voice service stopped".into())
-            }
+            Some("voice") if event["voice"] == "stopped" => (
+                LogKind::Status,
+                "volume_off",
+                "The server's voice service stopped. Text chat still works.".into(),
+            ),
             _ => return false,
         };
-        view.board.log.push(kind, change);
+        view.board.log.push(kind, icon, change);
         true
     }
 
     pub(crate) fn log_security(&mut self, view: &mut View, users: &[u64]) {
         for id in users {
-            let name = view
+            let who = view
                 .members
                 .iter()
                 .find(|member| member.id == *id)
-                .map_or_else(|| "Someone".into(), |member| clean(&member.username));
-            view.board.log.push(
-                LogKind::People,
-                format!("{name}'s devices changed. Check their security code."),
-            );
+                .map(|member| LogWho {
+                    id: member.id,
+                    name: clean(&member.username),
+                });
+            let text = if who.is_some() {
+                "'s security keys changed. Check their security code."
+            } else {
+                "Someone's security keys changed. Check their security code."
+            };
+            view.board
+                .log
+                .push_about(LogKind::People, "warning", who, text.into());
         }
     }
 
     pub(super) fn log_poke(&mut self, view: &mut View) {
         if let Some(poke) = view.board.pokes.last() {
-            view.board.log.push(LogKind::People, clean(&poke.text()));
+            view.board
+                .log
+                .push(LogKind::People, "notifications_active", clean(&poke.text()));
         }
     }
 }
@@ -382,19 +470,29 @@ mod tests {
             .log
             .entries
             .iter()
-            .map(|entry| (entry.kind, entry.text.as_str()))
+            .map(|entry| (entry.kind, entry.icon, entry.line(0)))
             .collect::<Vec<_>>();
+        let expected = [
+            (LogKind::People, "link", "Connected to Test"),
+            (LogKind::People, "person_add", "Sam connected"),
+            (LogKind::Moves, "swap_horiz", "Sam joined a channel"),
+            (LogKind::Status, "schedule", "Sam is away"),
+            (LogKind::Status, "mic", "Sam was muted by an admin"),
+            (LogKind::People, "person_remove", "Sam disconnected"),
+            (LogKind::Files, "folder", "Files changed in Lobby"),
+        ];
         assert_eq!(
             items,
-            [
-                (LogKind::People, "Connected to Test"),
-                (LogKind::People, "Sam connected"),
-                (LogKind::Moves, "Sam joined a channel"),
-                (LogKind::Status, "Sam is away"),
-                (LogKind::Status, "Sam was muted by an admin"),
-                (LogKind::People, "Sam disconnected"),
-                (LogKind::Files, "Files changed in Lobby"),
-            ]
+            expected.map(|(kind, icon, text)| (kind, icon, text.to_owned()))
+        );
+        // Sam's own view reads "You", with "is" and "was" as "are", "were".
+        let sam = view.board.log.entries[1].who.as_ref().unwrap().id;
+        let own: Vec<_> = view.board.log.entries.iter().map(|e| e.line(sam)).collect();
+        assert_eq!(own[3], "You are away");
+        assert_eq!(own[4], "You were muted by an admin");
+        assert_eq!(
+            view.board.log.entries[2].parts(sam),
+            (Some("You".into()), "joined a channel".into())
         );
         for _ in 0..205 {
             mod_actions.log_event(&mut view, &file_changed("lobby"), true);

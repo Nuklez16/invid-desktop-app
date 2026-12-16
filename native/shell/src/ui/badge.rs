@@ -53,6 +53,7 @@ impl RenderOnce for Count {
             .text_size(theme::TEXT_OVERLINE)
             .font_weight(FontWeight::BOLD)
             .line_height(sp(18.))
+            .whitespace_nowrap()
             .child(count_text(self.count))
     }
 }
@@ -93,6 +94,7 @@ impl RenderOnce for ToolBadge {
                     .text_size(theme::TEXT_OVERLINE)
                     .font_weight(FontWeight::BOLD)
                     .line_height(sp(14.))
+                    .whitespace_nowrap()
                     .child(count_text(self.count)),
             )
     }

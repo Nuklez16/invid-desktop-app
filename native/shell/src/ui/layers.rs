@@ -147,6 +147,19 @@ pub fn escape(window: &mut Window, cx: &mut App) -> bool {
     }
 }
 
+/// The highest kind among the live layers open in `window`, leaving out
+/// the right-click menu: a popover opened now must paint above it (a
+/// select's list inside a dialog).
+pub fn highest(window: &Window, cx: &App) -> Option<Z> {
+    let id = window.window_handle().window_id();
+    cx.try_global::<Stack>()?
+        .entries
+        .iter()
+        .filter(|e| e.window == id && e.alive.strong_count() > 0 && e.kind != Z::Menu)
+        .map(|e| e.kind)
+        .max_by_key(|z| z.priority())
+}
+
 /// Whether any layer is open in `window` (a modal one blocks the page).
 pub fn any_open(window: &Window, cx: &App) -> bool {
     top(window, cx).is_some()

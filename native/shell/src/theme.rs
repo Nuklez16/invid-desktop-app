@@ -165,6 +165,12 @@ pub fn colour(value: Rgba) -> Hsla {
     value.into()
 }
 
+/// `font-variant-numeric: tabular-nums`: every digit as wide, and Inter's
+/// "1" with its foot, for counts and times.
+pub fn tabular_nums() -> FontFeatures {
+    FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
+}
+
 fn font(family: &'static str, weight: FontWeight) -> Font {
     Font {
         family: family.into(),

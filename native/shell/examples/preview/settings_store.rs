@@ -1,0 +1,116 @@
+//! Settings for the voice tabs' previews: plain values in memory, in place
+//! of a signed-in profile (the preview has none). Nothing here reaches the
+//! app; it is only built into the `preview` example.
+use invid_core::{
+    audio_profile::AudioPrefs,
+    away, sounds,
+    voice_settings::{Hotkey, HotkeyAction, ServerNotify, VoiceSettings},
+};
+use invid_shell::screens::voice::settings::Store;
+use std::{cell::RefCell, path::PathBuf, rc::Rc};
+
+pub struct Sample {
+    audio: RefCell<AudioPrefs>,
+    sounds: RefCell<sounds::Preferences>,
+    packs: Vec<(String, String)>,
+    voice: RefCell<VoiceSettings>,
+    away: RefCell<away::Preferences>,
+}
+
+/// What 1.0.0's pictures were taken with: its defaults, and for some a
+/// list of hotkeys or an added sound pack.
+pub fn sample(tweak: impl FnOnce(&mut Sample)) -> Rc<dyn Store> {
+    let mut s = Sample {
+        audio: RefCell::new(AudioPrefs::default()),
+        sounds: RefCell::new(sounds::Preferences::default()),
+        packs: vec![
+            ("tones".into(), "Tones".into()),
+            ("spoken".into(), "Spoken (tones if unavailable)".into()),
+            ("off".into(), "Off".into()),
+        ],
+        voice: RefCell::new(VoiceSettings::default()),
+        away: RefCell::new(away::Preferences {
+            minutes: 10,
+            mute: false,
+        }),
+    };
+    tweak(&mut s);
+    Rc::new(s)
+}
+
+impl Sample {
+    /// 29: push to talk on F8, mute on Ctrl + Shift + M.
+    pub fn hotkeys(&mut self) {
+        self.voice.get_mut().hotkeys = vec![
+            Hotkey {
+                action: HotkeyAction::PushToTalk,
+                keys: "F8".into(),
+            },
+            Hotkey {
+                action: HotkeyAction::ToggleMute,
+                keys: "Control+Shift+KeyM".into(),
+            },
+        ];
+    }
+
+    /// 30: an added pack, chosen.
+    pub fn tournament_pack(&mut self) {
+        self.packs
+            .push(("custom:tournament".into(), "Tournament pack".into()));
+        self.sounds.get_mut().sound_pack = "custom:tournament".into();
+    }
+
+    /// 31: echo cancellation and automatic gain off, voices at half.
+    pub fn playback(&mut self) {
+        let a = self.audio.get_mut();
+        a.activation = invid_core::audio_profile::Activation::Continuous;
+        a.echo_cancellation = false;
+        a.auto_gain_control = false;
+        a.output_volume = 0.5;
+        self.voice.get_mut().developer_stats = true;
+    }
+
+    /// 33: no sounds.
+    pub fn sounds_off(&mut self) {
+        self.sounds.get_mut().sound_pack = "off".into();
+    }
+}
+
+impl Store for Sample {
+    fn audio(&self) -> AudioPrefs {
+        self.audio.borrow().clone()
+    }
+    fn save_audio(&self, audio: &AudioPrefs) {
+        *self.audio.borrow_mut() = audio.clone();
+    }
+    fn sounds(&self) -> sounds::Preferences {
+        self.sounds.borrow().clone()
+    }
+    fn save_sounds(&self, prefs: &sounds::Preferences) {
+        *self.sounds.borrow_mut() = prefs.clone();
+    }
+    fn sound_packs(&self) -> Vec<(String, String)> {
+        self.packs.clone()
+    }
+    fn import_pack(&self, _: Vec<PathBuf>) -> Result<String, &'static str> {
+        Err("Previews don't add packs.")
+    }
+    fn remove_pack(&self, _: &str) -> Result<(), &'static str> {
+        Err("Previews don't remove packs.")
+    }
+    fn voice(&self) -> VoiceSettings {
+        self.voice.borrow().clone()
+    }
+    fn save_voice(&self, settings: &VoiceSettings) {
+        *self.voice.borrow_mut() = settings.clone();
+    }
+    fn away(&self) -> away::Preferences {
+        *self.away.borrow()
+    }
+    fn save_away(&self, prefs: away::Preferences) {
+        *self.away.borrow_mut() = prefs;
+    }
+    fn notify(&self, _: &str) -> ServerNotify {
+        ServerNotify::default()
+    }
+}
