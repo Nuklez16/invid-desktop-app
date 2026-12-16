@@ -117,6 +117,11 @@ impl Install {
                             Some(existing) => existing.dir.clone(),
                             None => info.default_dir.clone(),
                         };
+                        // Start again keeps what the person chose.
+                        if view.info.is_none() {
+                            view.startup = info.startup;
+                            view.shortcut = info.shortcut;
+                        }
                         view.info = Some(info);
                         if view.step == Step::Preparing {
                             view.step = Step::Options;

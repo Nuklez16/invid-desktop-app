@@ -102,6 +102,8 @@ fn info(existing: Option<(&str, Relation)>, returning: bool) -> Info {
             relation,
         }),
         returning,
+        startup: true,
+        shortcut: true,
     }
 }
 

@@ -11,7 +11,7 @@ root = Path(__file__).resolve().parent.parent
 parser = argparse.ArgumentParser(description=__doc__)
 inputs = parser.add_mutually_exclusive_group()
 inputs.add_argument("--native-dir", type=Path, help="directory with the three native development builds")
-inputs.add_argument("--windows-setup", type=Path, help="native development NSIS installer")
+inputs.add_argument("--windows-setup", type=Path, help="native development Windows installer")
 args = parser.parse_args()
 native = args.native_dir
 setup = args.windows_setup

@@ -45,6 +45,10 @@ pub struct Info {
     /// This account already has an Invid profile from an earlier install,
     /// which the new install opens instead of starting afresh.
     pub returning: bool,
+    /// What the sign-in and desktop shortcut boxes start as: on for a new
+    /// install, as they are now for an installed one.
+    pub startup: bool,
+    pub shortcut: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

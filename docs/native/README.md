@@ -234,7 +234,7 @@ A private PipeWire sink recorded a signed-out preview with peak amplitude 3539 o
 
 ### Windows development installer
 
-Run `bash native/packaging/windows/test-compile.sh` on Linux with NSIS. NSIS 3.11 compiled the per-user installer using a synthetic MinGW executable, and rejected an omitted version. No installer was run. The source stages replacements alongside the installed files and retains bridge recovery files. It only checks the handoff file's presence and size. The app must authenticate the contents with DPAPI. Test a fresh interactive installation, bridge upgrade, missing or damaged handoff, locked executable, interrupted replacement, downgrade, reinstall and uninstall in a disposable Windows VM with the real GPUI binary. Confirm profile preservation and recovery before signing.
+The NSIS installer and its compile check (`test-compile.sh`) were replaced in 1.2.1 by the native setup program, `native/setup`. Its rules carry over from the NSIS source, and `native/packaging/windows/test-installed.ps1` exercises it on disposable Windows guests. See [Installers](../deployment/windows-updates.md#installers).
 
 ### Linux development packages
 

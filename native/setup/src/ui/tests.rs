@@ -62,6 +62,8 @@ impl Engine for Fake {
                 relation: Relation::Older,
             }),
             returning: false,
+            startup: !self.existing,
+            shortcut: true,
         })
     }
 

@@ -105,7 +105,7 @@ src-tauri/
   src/capture/               Native screen capture: Windows capture and sources, the Linux portal and app sound, encoding (publish.rs)
 setup/
   index.html, vite.config.ts Second Vite entry for the setup window, built to dist-setup/
-  src-tauri/                 Setup's native crate: embeds and runs the NSIS installer
+  src-tauri/                 1.0.0 setup's native crate: embeds and runs that NSIS installer
 tests/e2e/                   Browser workflows against a mocked Invid API, the setup states,
                              and the voice suite against a real voice server
 ```
@@ -132,7 +132,7 @@ tests/e2e/                   Browser workflows against a mocked Invid API, the s
 - **Screen capture** uses Windows Graphics Capture and process loopback on Windows. On Linux the ScreenCast portal asks what to share and sends it through PipeWire (`src/capture/portal.rs`), and the sound comes from one app through PulseAudio's per-stream monitor (`app_audio.rs`). Bounded queues feed the H.264 encoder (Media Foundation on Windows, Cisco's OpenH264 downloaded at run time on Linux) and Opus. Native viewers receive only authenticated frames. The WebView supplies surface geometry and displays the picker.
 - **Session:** the access token stays in memory. With "Remember me", the rotating refresh token and the account name are kept in the WebView's local storage and exchanged for a new session on the next launch.
 
-- **First install:** `Invid.au-Setup-<version>.exe` is a second, small Tauri app (`setup/src-tauri`, UI in `src/setup/`) that embeds the NSIS installer from the same build and runs it silently with the options picked in the designed setup window. The NSIS installer stays the update payload. See [Installers](deployment/windows-updates.md#installers).
+- **First install:** in 1.0.0, `Invid.au-Setup-<version>.exe` was a second, small Tauri app (`setup/src-tauri`, UI in `src/setup/`) that embedded that version's NSIS installer and ran it silently with the options picked in the designed setup window. From 1.2.1 the native app installs, updates and uninstalls with its own setup program, `native/setup`, which replaced both. See [Installers](deployment/windows-updates.md#installers).
 
 Every Cargo command in CI uses `--locked`, so a new Rust dependency needs the crate's `Cargo.lock` (`src-tauri/` or `setup/src-tauri/`) updated on a machine with Rust installed. The pull-request check (`ci.yml`) type-checks and tests both crates on Windows when either changed. `windows-update.yml` builds only the app crate. `windows-release.yml` builds both. The [README](../README.md#tests) lists which tests run where.
 
