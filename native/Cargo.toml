@@ -8,3 +8,7 @@ publish = false
 
 [profile.dev]
 debug = 0
+
+# Packing a debug build in CI compresses the app with xz; keep that quick.
+[profile.dev.package.liblzma-sys]
+opt-level = 3
