@@ -58,6 +58,8 @@ jobs:
         if: matrix.os == 'windows-2025' && matrix.check == 'installed'
         working-directory: native
         shell: pwsh
+        env:
+          INVID_TEST_REQUIRE_CODEC: '1'
         run: |
           cargo test --locked -p invid-core --lib -- --include-ignored
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -121,6 +123,8 @@ jobs:
         run: scripts/check-native-runtime.sh
       - name: Test the native workspace
         working-directory: native
+        env:
+          INVID_TEST_REQUIRE_CODEC: '1'
         run: cargo test --locked --workspace --target x86_64-pc-windows-msvc
       - name: Build the GPUI release and the protected-profile fixture
         working-directory: native
