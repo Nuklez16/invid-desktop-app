@@ -202,6 +202,15 @@ impl Stream264 {
 
     /// One coded picture: `kind` 'I' (IDR), 'P' or 'B' (not a reference).
     pub fn slice(&self, kind: char, frame_num: u32, poc: u32, p: Picture) -> Vec<u8> {
+        self.coded(kind, frame_num, poc, Some(p))
+    }
+
+    /// A P picture that repeats the last one: every macroblock skipped.
+    pub fn skipped(&self, frame_num: u32, poc: u32) -> Vec<u8> {
+        self.coded('P', frame_num, poc, None)
+    }
+
+    fn coded(&self, kind: char, frame_num: u32, poc: u32, p: Option<Picture>) -> Vec<u8> {
         let (nal_type, ref_idc) = match kind {
             'I' => (5, 3),
             'P' => (1, 2),
@@ -244,6 +253,11 @@ impl Stream264 {
             'I' => 25,
             'P' => 30,
             _ => 48,
+        };
+        let Some(p) = p else {
+            w.ue(self.mbs_w * self.mbs_h); // mb_skip_run: all of them
+            w.trailing();
+            return nal((ref_idc << 5) | nal_type, &w.bytes);
         };
         for _y in 0..self.mbs_h {
             for x in 0..self.mbs_w {
@@ -626,25 +640,58 @@ fn pictures(n: usize) -> Vec<Picture> {
 
 // ---- The codec ---------------------------------------------------------------
 
-/// Cisco's library, when the tests are given it (Linux only).
+/// Linux: Cisco's library, when the tests are given it. Windows: an empty
+/// path when Media Foundation's H.264 decoder can be created (Windows
+/// Server may lack it). Elsewhere: none.
 fn codec() -> Option<PathBuf> {
-    if !cfg!(target_os = "linux") {
-        return None;
+    #[cfg(target_os = "linux")]
+    {
+        let path = std::env::var_os("INVID_TEST_OPENH264").map(PathBuf::from)?;
+        path.is_file().then_some(path)
     }
-    let path = std::env::var_os("INVID_TEST_OPENH264").map(PathBuf::from)?;
-    path.is_file().then_some(path)
+    #[cfg(windows)]
+    {
+        static FOUND: OnceLock<bool> = OnceLock::new();
+        let found = *FOUND.get_or_init(|| super::decoder::Decoder::new(None, 64, 64, 30).is_ok());
+        found.then(PathBuf::new)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    None
 }
 
+/// Why decoding tests are skipped here.
+const NO_CODEC: &str = if cfg!(windows) {
+    "no Media Foundation H.264 decoder on this machine"
+} else {
+    "set INVID_TEST_OPENH264 to Cisco's OpenH264 2.7.0"
+};
+
+/// The codec, or the test is skipped with a line saying so. With
+/// INVID_TEST_REQUIRE_CODEC set, a missing codec fails the test instead.
 macro_rules! need_codec {
     () => {
         match codec() {
             Some(c) => c,
             None => {
-                eprintln!("skipped: set INVID_TEST_OPENH264 to Cisco's OpenH264 2.7.0");
+                assert!(
+                    std::env::var_os("INVID_TEST_REQUIRE_CODEC").is_none(),
+                    "no codec: {NO_CODEC}"
+                );
+                eprintln!("SKIPPED (decoding): {NO_CODEC}");
                 return;
             }
         }
     };
+}
+
+/// The smallest clip every decoder takes: Media Foundation's minimum is
+/// 48 × 48.
+fn decodable() -> Stream264 {
+    Stream264 {
+        mbs_w: 3,
+        mbs_h: 3,
+        ..Default::default()
+    }
 }
 
 /// A folder laid out as a profile's, with the codec kept in it, so
@@ -1055,13 +1102,36 @@ fn silent_aac_decodes_on_time() {
 #[test]
 fn b_frames_come_out_in_display_order() {
     let library = need_codec!();
-    let s = Stream264::default();
+    let s = decodable();
     let clip = pcm_clip(&s, &pictures(20), 0.);
     let frames = decode_all(&clip, &library, 0.).unwrap();
     assert_eq!(frames.len(), 20);
     for (d, f) in frames.iter().enumerate() {
         assert!((f.time - d as f64 / 30.).abs() < 1e-6, "{d}: {}", f.time);
         assert_eq!(grey(f, 5, 5), expected_grey(luma(d)), "frame {d}");
+    }
+}
+
+#[test]
+fn skipped_pictures_repeat_the_last() {
+    let library = need_codec!();
+    let s = decodable();
+    let mut mux = Mux::new(3000);
+    mux.sps = s.sps();
+    mux.pps = s.pps();
+    for i in 0..5u32 {
+        let unit = if i == 0 {
+            s.slice('I', 0, 0, Picture::flat(luma(4)))
+        } else {
+            s.skipped(i, 2 * i)
+        };
+        mux.video
+            .push((unit, i64::from(i) * 100, i64::from(i) * 100, i == 0));
+    }
+    let frames = decode_all(&mux.build(), &library, 0.).unwrap();
+    assert_eq!(frames.len(), 5);
+    for f in &frames {
+        assert_eq!(grey(f, 20, 20), expected_grey(luma(4)));
     }
 }
 
@@ -1104,11 +1174,11 @@ fn colour_range_and_matrix_follow_the_stream() {
         let f = decode_all(&clip, &library, 0.).unwrap().remove(0);
         (f.bgra[2], f.bgra[1], f.bgra[0])
     };
-    let (r, g, b) = decode(Stream264::default());
+    let (r, g, b) = decode(decodable());
     assert!(r > 240 && g < 20 && b < 20, "709 limited: {r} {g} {b}");
     let as601 = decode(Stream264 {
         matrix: Some(6),
-        ..Default::default()
+        ..decodable()
     });
     assert_ne!(as601, (r, g, b));
     // BT.601 reads the same numbers as R 233, G below zero, B 3.
@@ -1118,7 +1188,7 @@ fn colour_range_and_matrix_follow_the_stream() {
     );
     let full = decode(Stream264 {
         full_range: true,
-        ..Default::default()
+        ..decodable()
     });
     // Full range reads the same numbers as a darker, less clipped red.
     assert!(full.0 < r, "full {full:?}");
@@ -1127,10 +1197,10 @@ fn colour_range_and_matrix_follow_the_stream() {
 #[test]
 fn rotated_video_stands_upright() {
     let library = need_codec!();
-    // Left half dark, right half light; 64 × 32.
+    // Left half dark, right half light; 64 × 48.
     let s = Stream264 {
         mbs_w: 4,
-        mbs_h: 2,
+        mbs_h: 3,
         ..Default::default()
     };
     let p = Picture {
@@ -1144,9 +1214,9 @@ fn rotated_video_stands_upright() {
     mux.rotation = 90;
     let clip = mux.build();
     let info = inspect(&clip).unwrap();
-    assert_eq!((info.width, info.height), (32, 64));
+    assert_eq!((info.width, info.height), (48, 64));
     let f = decode_all(&clip, &library, 0.).unwrap().remove(0);
-    assert_eq!((f.width, f.height), (32, 64));
+    assert_eq!((f.width, f.height), (48, 64));
     // Turned clockwise: the left half is now on top.
     assert_eq!(grey(&f, 16, 5), expected_grey(30));
     assert_eq!(grey(&f, 16, 60), expected_grey(200));
@@ -1155,7 +1225,7 @@ fn rotated_video_stands_upright() {
 #[test]
 fn seeking_lands_on_the_frame_showing_then() {
     let library = need_codec!();
-    let s = Stream264::default();
+    let s = decodable();
     let clip = pcm_clip(&s, &pictures(30), 0.);
     // Keyframe only at the start: seeking decodes forward from it.
     for (seconds, first) in [(0.5, 15), (0.51, 15), (0.99, 29), (0.0, 0), (2.0, 29)] {
@@ -1172,7 +1242,7 @@ fn seeking_lands_on_the_frame_showing_then() {
 #[test]
 fn damaged_pictures_are_skipped_not_shown() {
     let library = need_codec!();
-    let s = Stream264::default();
+    let s = decodable();
     let clip = pcm_clip(&s, &pictures(12), 0.);
     let mut rng = Lcg(3);
     for _ in 0..200 {
@@ -1435,9 +1505,34 @@ pub(super) fn encoded_clip(width: usize, height: usize, frames: usize, sound: bo
     mux.build()
 }
 
+/// Without OpenH264's encoder: hand-written pictures, a keyframe each
+/// second (its grey changing) and skipped P pictures between, at least
+/// 48 × 48 for Media Foundation, with silent AAC when `sound`.
 #[cfg(not(target_os = "linux"))]
-pub(super) fn encoded_clip(_: usize, _: usize, _: usize, _: bool) -> Vec<u8> {
-    unreachable!("codec() is None here, so no test encodes")
+pub(super) fn encoded_clip(width: usize, height: usize, frames: usize, sound: bool) -> Vec<u8> {
+    let s = Stream264 {
+        mbs_w: width.div_ceil(16).max(3) as u32,
+        mbs_h: height.div_ceil(16).max(3) as u32,
+        ..Default::default()
+    };
+    let mut mux = Mux::new(3000);
+    mux.sps = s.sps();
+    mux.pps = s.pps();
+    for i in 0..frames {
+        let k = (i % 30) as u32;
+        let unit = if k == 0 {
+            s.slice('I', 0, 0, Picture::flat(luma(i / 30)))
+        } else {
+            s.skipped(k, 2 * k)
+        };
+        mux.video
+            .push((unit, i as i64 * 100, i as i64 * 100, k == 0));
+    }
+    if sound {
+        let n = (frames as f64 / 30. * 48_000. / 1024.).ceil() as usize;
+        mux.audio = vec![silent_aac(); n];
+    }
+    mux.build()
 }
 
 /// Real files, kept out of the repository (their licences are not ours):

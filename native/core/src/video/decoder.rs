@@ -1,7 +1,8 @@
 //! H.264 decoding as screen share does it: on Linux Cisco's OpenH264,
 //! downloaded from Cisco and checked by video_codec.rs (the openh264 crate
 //! checks its SHA-256 again on load); on Windows the system's Media
-//! Foundation decoder through the engine's `Codec`.
+//! Foundation decoder through the engine's `FileDecoder` (share's `Codec`
+//! set up for recorded files: display order, draining, coded size).
 //!
 //! The engine's own Linux decoder is private to its share viewer (it draws
 //! through the share presenter, assumes BT.709 limited range and has no
@@ -100,61 +101,93 @@ impl Decoder {
                 }
             }
         }
-        // Media Foundation's transform keeps no more than the engine's
-        // `Codec` hands back; the last reordered pictures are not drained.
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        self.inner.drain(out);
+        #[cfg(not(any(target_os = "linux", windows)))]
         let _ = out;
+    }
+
+    /// Readies the decoder for a new start (a seek or a replay), dropping
+    /// what it holds. False when it cannot, and a new one is needed: always
+    /// on Linux, where a new decoder is cheap.
+    pub fn restart(&mut self) -> bool {
+        #[cfg(windows)]
+        {
+            self.inner.flush()
+        }
+        #[cfg(not(windows))]
+        false
     }
 }
 
-/// Windows: the engine's Media Foundation H.264 transform, as screen share
-/// uses it. NOT COMPILED OR RUN on the Linux machine this was written on.
+/// Windows: the engine's Media Foundation H.264 decoder for files. Written
+/// on Linux; compiled and run on the Windows test machine.
 #[cfg(windows)]
 mod mf {
     use super::{Planes, Refusal};
+    use crate::video::limits::{MAX_HEIGHT, MAX_PIXELS, MAX_WIDTH};
+    use invid_devices::video::{FileDecoder, FileLimits, Picture};
 
     pub struct Codec {
-        codec: invid_devices::video::Codec,
-        width: u32,
-        height: u32,
-        time: u32,
+        decoder: FileDecoder,
+        /// The size the stream's SPS shows, for decoders that give no
+        /// display aperture: anything past it is cropped off.
+        shown: (u32, u32),
     }
 
     impl Codec {
         pub fn new(width: u32, height: u32, fps: u32) -> Result<Self, Refusal> {
-            let codec = invid_devices::video::Codec::new(false, width, height, fps.clamp(1, 60), 0)
-                .map_err(|_| Refusal::Decoder)?;
+            let limits = FileLimits {
+                max_width: MAX_WIDTH,
+                max_height: MAX_HEIGHT,
+                max_pixels: u64::from(MAX_PIXELS),
+            };
+            // Below the decoder's minimum (48 × 48), too large, or no
+            // decoder on this machine: the Save card.
+            let decoder =
+                FileDecoder::new(width, height, fps, limits).map_err(|_| Refusal::Decoder)?;
             Ok(Self {
-                codec,
-                width,
-                height,
-                time: 0,
+                decoder,
+                shown: (width, height),
             })
         }
 
         pub fn push(&mut self, unit: &[u8], out: &mut dyn FnMut(&Planes)) -> Result<(), ()> {
-            // Sample times only need to rise; the picture's place comes
-            // from the sample table.
-            self.time = self.time.wrapping_add(3000);
-            let Some(frame) = self.codec.push(unit, self.time).map_err(|_| ())? else {
-                return Ok(());
-            };
-            // The engine checked the length: I420, width × height × 3/2.
-            let (w, h) = (self.width as usize, self.height as usize);
-            let luma = w * h;
-            let chroma = luma / 4;
-            let bytes = &frame.bytes;
-            if bytes.len() < luma + 2 * chroma {
-                return Err(());
+            let pictures = self.decoder.push(unit).map_err(|_| ())?;
+            for picture in &pictures {
+                self.emit(picture, out)?;
             }
+            Ok(())
+        }
+
+        pub fn drain(&mut self, out: &mut dyn FnMut(&Planes)) {
+            if let Ok(pictures) = self.decoder.drain() {
+                for picture in &pictures {
+                    if self.emit(picture, out).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        pub fn flush(&mut self) -> bool {
+            self.decoder.flush().is_ok()
+        }
+
+        fn emit(&self, p: &Picture, out: &mut dyn FnMut(&Planes)) -> Result<(), ()> {
+            let width = p.width.min(self.shown.0) as usize;
+            let height = p.height.min(self.shown.1) as usize;
+            // The engine checked each plane lies inside the buffer; slicing
+            // checks the starts again, and the converter the lengths.
+            let plane = |start: usize| p.bytes.get(start..).ok_or(());
             out(&Planes {
-                width: w,
-                height: h,
-                y: &bytes[..luma],
-                u: &bytes[luma..luma + chroma],
-                v: &bytes[luma + chroma..luma + 2 * chroma],
-                y_stride: w,
-                uv_stride: w / 2,
+                width,
+                height,
+                y: plane(p.y)?,
+                u: plane(p.u)?,
+                v: plane(p.v)?,
+                y_stride: p.y_stride,
+                uv_stride: p.uv_stride,
             });
             Ok(())
         }
