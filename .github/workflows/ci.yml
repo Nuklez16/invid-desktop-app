@@ -52,7 +52,7 @@ jobs:
 
   native:
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 60
     defaults:
       run:
         working-directory: native
@@ -78,6 +78,7 @@ jobs:
       - run: cargo build --locked -p invid-shell --bin invid-shell
       - run: cargo build --locked -p invid-core --example seed_profile
       - run: cargo build --locked -p invid-shell --example preview
+      - run: cargo build --locked -p invid-setup
       - run: ../scripts/test-gpui-windows.ps1
         shell: powershell
         env:
@@ -90,6 +91,15 @@ jobs:
           if-no-files-found: warn
       - run: cargo test --locked --workspace
       - run: cargo test --locked -p invid-core --lib -- --ignored --test-threads=1
+      # Last: it leaves an installed app and a profile on this disposable guest.
+      # Packs the debug app into setup, installs over 1.0.0, reinstalls,
+      # uninstalls and installs again.
+      - name: Test the installer with the debug app
+        working-directory: .
+        shell: pwsh
+        run: |
+          ./native/packaging/windows/build-release.ps1 -Binary native/target/debug/invid-shell.exe -Setup native/target/debug/invid-setup.exe
+          ./native/packaging/windows/test-installed.ps1 -Binary native/target/debug/invid-shell.exe -Seed native/target/debug/examples/seed_profile.exe
 
   native-linux:
     runs-on: ubuntu-24.04
@@ -98,9 +108,8 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y libpulse-dev libopus-dev nsis libdbus-1-dev libpipewire-0.3-dev libclang-dev
+      - run: sudo apt-get update && sudo apt-get install -y libpulse-dev libopus-dev libdbus-1-dev libpipewire-0.3-dev libclang-dev
       - run: cargo test --locked --manifest-path src-tauri/engine/Cargo.toml
-      - run: bash native/packaging/windows/test-compile.sh
 
   session-policy:
     # Public pull requests stay on disposable hosted infrastructure.
@@ -115,7 +124,7 @@ jobs:
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y libpulse-dev libopus-dev gnome-keyring dbus-x11 libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libfontconfig1-dev libfreetype-dev libpipewire-0.3-dev libclang-dev
       # Format workspace members, leaving the external legacy engine under its own checks.
-      - run: cargo fmt -p invid-core -p invid-shell -p invid-update --check
+      - run: cargo fmt -p invid-core -p invid-shell -p invid-update -p invid-setup --check
       - run: bash ../scripts/check-native-runtime.sh
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --workspace --locked
