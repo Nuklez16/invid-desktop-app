@@ -3082,6 +3082,24 @@ fn body(
             },
         ));
     }
+    // Right-to-left text wraps at hard breaks (`ui::selectable::Breaks`).
+    let remap = selection.breaks_for(key, &shown);
+    if !remap.is_empty() {
+        shown = remap.text(&shown);
+        for (r, _) in &mut highlights {
+            *r = remap.range(r.clone());
+        }
+        for (r, _) in &mut tints {
+            *r = remap.range(r.clone());
+        }
+        for (r, _) in &mut links {
+            *r = remap.range(r.clone());
+        }
+        for r in &mut hidden {
+            *r = remap.range(r.clone());
+        }
+        hidden.extend(remap.inserted());
+    }
     let styled = StyledText::new(shown.clone()).with_highlights(highlights);
     let layout = styled.layout().clone();
     let ranges: Vec<_> = links.iter().map(|(r, _)| r.clone()).collect();

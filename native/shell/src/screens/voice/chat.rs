@@ -1799,6 +1799,27 @@ impl Chat {
                 },
             ));
         }
+        // Right-to-left text wraps at hard breaks (`ui::selectable::Breaks`).
+        let remap = self.selection.breaks_for(m.id, &text);
+        if !remap.is_empty() {
+            text = remap.text(&text);
+            for (r, _) in &mut highlights {
+                *r = remap.range(r.clone());
+            }
+            for (r, _) in &mut tints {
+                *r = remap.range(r.clone());
+            }
+            for (r, _) in &mut links {
+                *r = remap.range(r.clone());
+            }
+            for r in &mut hidden {
+                *r = remap.range(r.clone());
+            }
+            for p in &mut pictures {
+                p.range = remap.range(p.range.clone());
+            }
+            hidden.extend(remap.inserted());
+        }
         highlights.sort_by_key(|(r, _)| r.start);
         let styled = StyledText::new(text.clone()).with_highlights(highlights);
         let layout = styled.layout().clone();

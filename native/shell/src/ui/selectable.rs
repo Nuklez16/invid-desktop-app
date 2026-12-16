@@ -16,7 +16,12 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, TextLayout, Window, canvas, div,
     fill, point, prelude::*, size,
 };
-use std::{cell::RefCell, collections::BTreeMap, ops::Range, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashMap},
+    ops::Range,
+    rc::Rc,
+};
 
 /// A point in the shared text: which text and the byte offset in it.
 pub type Mark = (u64, usize);
@@ -31,6 +36,82 @@ struct State {
     pressed_text: bool,
     /// The copy text of every text drawn so far, by key.
     texts: BTreeMap<u64, Copyable>,
+    /// Hard line breaks for right-to-left texts, by key (see [`Breaks`]).
+    breaks: HashMap<u64, Breaks>,
+}
+
+/// Where a text holding right-to-left script breaks. GPUI wraps a line by
+/// cutting its glyphs in paint order and draws each row at the glyphs'
+/// unwrapped positions less the cut's. Within a right-to-left run that cut
+/// is not where a reader's next line starts, and rows came out drawn past
+/// the column's left edge. Each `\n`-separated line is shaped and placed on
+/// its own, so such a text is wrapped here, in reading order with GPUI's
+/// own [`gpui::LineWrapper`], and laid out with hard breaks; copies leave
+/// them out.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Breaks {
+    /// The text as built, before the breaks.
+    text: String,
+    /// The width the breaks were worked out for (zero before that).
+    width: Pixels,
+    /// Byte offsets in `text` where a new line starts.
+    at: Vec<usize>,
+}
+
+/// The hard breaks for one text: [`Selection::breaks_for`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Remap {
+    at: Vec<usize>,
+}
+
+impl Remap {
+    pub fn is_empty(&self) -> bool {
+        self.at.is_empty()
+    }
+
+    /// The text with its breaks.
+    pub fn text(&self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len() + self.at.len());
+        let mut from = 0;
+        for &at in &self.at {
+            let at = at.min(text.len());
+            out.push_str(&text[from..at]);
+            out.push('\n');
+            from = at;
+        }
+        out.push_str(&text[from..]);
+        out
+    }
+
+    /// Where an offset in the text as built is once the breaks are in. An
+    /// offset at a break stays before it, so ranges ending there end on the
+    /// line before.
+    pub fn index(&self, i: usize) -> usize {
+        i + self.at.iter().filter(|&&at| at < i).count()
+    }
+
+    pub fn range(&self, r: Range<usize>) -> Range<usize> {
+        self.index(r.start)..self.index(r.end)
+    }
+
+    /// The breaks' own bytes, for the ranges copies leave out.
+    pub fn inserted(&self) -> Vec<Range<usize>> {
+        self.at
+            .iter()
+            .enumerate()
+            .map(|(k, &at)| at + k..at + k + 1)
+            .collect()
+    }
+}
+
+/// Whether `text` holds right-to-left script (Hebrew, Arabic, Syriac,
+/// Thaana, N'Ko and their presentation forms, and the RTL blocks past the
+/// BMP).
+pub fn has_rtl(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(c as u32,
+            0x0590..=0x08ff | 0xfb1d..=0xfdff | 0xfe70..=0xfeff | 0x10800..=0x10fff | 0x1e800..=0x1efff)
+    })
 }
 
 #[derive(Clone)]
@@ -145,6 +226,60 @@ impl Selection {
         Some(had)
     }
 
+    /// The hard breaks `key`'s text needs, from the last time it was drawn
+    /// (see [`Breaks`]). Empty for a text without right-to-left script, and
+    /// on the first frame (the text draws again with them). Apply them with
+    /// [`Remap::text`], map every range with [`Remap::range`] before laying
+    /// the text out, and add [`Remap::inserted`] to the ranges copies leave
+    /// out.
+    pub fn breaks_for(&self, key: u64, text: &str) -> Remap {
+        let mut s = self.0.borrow_mut();
+        if !has_rtl(text) {
+            s.breaks.remove(&key);
+            return Remap::default();
+        }
+        let entry = s.breaks.entry(key).or_default();
+        if entry.text != text {
+            *entry = Breaks {
+                text: text.to_string(),
+                ..Breaks::default()
+            };
+        }
+        Remap {
+            at: entry.at.clone(),
+        }
+    }
+
+    /// When `key`'s text holds right-to-left script, works out its breaks
+    /// for `width` in the current text style. True when they changed and
+    /// the text should be drawn again.
+    fn fit(&self, key: u64, width: Pixels, window: &Window, cx: &App) -> bool {
+        let mut s = self.0.borrow_mut();
+        let Some(entry) = s.breaks.get_mut(&key) else {
+            return false;
+        };
+        if entry.width == width {
+            return false;
+        }
+        let style = window.text_style();
+        let size = style.font_size.to_pixels(window.rem_size());
+        let mut wrapper = cx.text_system().line_wrapper(style.font(), size);
+        let at = breaks_in(&entry.text, |line| {
+            wrapper
+                .wrap_line(
+                    &[gpui::LineFragment::text(line)],
+                    width,
+                    gpui::IndentAdjustment::NoIndent,
+                )
+                .map(|b| b.ix)
+                .collect()
+        });
+        entry.width = width;
+        let changed = entry.at != at;
+        entry.at = at;
+        changed
+    }
+
     /// Whether `key` holds part of the selection.
     pub fn touches(&self, key: u64) -> bool {
         self.range()
@@ -158,6 +293,23 @@ impl Selection {
         s.anchor = Some((key, 0));
         s.head = Some((key, len));
     }
+}
+
+/// The offsets where `text`'s lines wrap, `wrap` giving them for one line
+/// without its line break (offsets in that line).
+fn breaks_in(text: &str, mut wrap: impl FnMut(&str) -> Vec<usize>) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for line in text.split('\n') {
+        out.extend(
+            wrap(line)
+                .into_iter()
+                .filter(|&ix| ix > 0 && ix < line.len())
+                .map(|ix| start + ix),
+        );
+        start += line.len() + 1;
+    }
+    out
 }
 
 /// The byte offset nearest `position` in a laid-out text.
@@ -290,7 +442,16 @@ impl IntoElement for Selectable {
             .cursor(gpui::CursorStyle::IBeam)
             .child(
                 canvas(
-                    |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                    {
+                        let selection = selection.clone();
+                        move |bounds, window, cx| {
+                            if selection.fit(key, bounds.size.width, window, cx) {
+                                // A refresh while drawing is dropped.
+                                window.on_next_frame(|window, _| window.refresh());
+                            }
+                            window.insert_hitbox(bounds, HitboxBehavior::Normal)
+                        }
+                    },
                     move |_, hitbox: Hitbox, window, _| {
                         paint_tints(&layout, &tints, window);
                         paint(key, &layout, &hitbox, &selection, window);
@@ -485,5 +646,53 @@ mod tests {
         // Part of its room still copies the whole name.
         selection.0.borrow_mut().anchor = Some((1, 6));
         assert_eq!(selection.text().as_deref(), Some(":party: all"));
+    }
+
+    #[test]
+    fn right_to_left_text_breaks_in_reading_order_and_copies_whole() {
+        assert!(has_rtl("שלום") && has_rtl("mixed عربي") && !has_rtl("Zoë-Ångström"));
+        let text = "مرحبا بالجميع هذه رسالة\nسطر ثان";
+        // Every line wraps on its own; offsets are back in the whole text.
+        let first = "مرحبا بالجميع ".len();
+        let at = breaks_in(text, |line| {
+            if line.starts_with("مرحبا") {
+                vec![0, "مرحبا بالجميع ".len(), line.len()]
+            } else {
+                vec!["سطر ".len()]
+            }
+        });
+        let second = text.find('\n').unwrap() + 1 + "سطر ".len();
+        assert_eq!(at, vec![first, second]);
+
+        let selection = Selection::new();
+        // Not drawn yet: no breaks.
+        assert!(selection.breaks_for(7, text).is_empty());
+        selection.0.borrow_mut().breaks.get_mut(&7).unwrap().at = at.clone();
+        let remap = selection.breaks_for(7, text);
+        let shown = remap.text(text);
+        assert_eq!(shown.matches('\n').count(), 3);
+        assert_eq!(&shown[first..first + 1], "\n");
+        // A range ending at a break stays on its line; one after moves on.
+        assert_eq!(remap.range(0..first), 0..first);
+        assert_eq!(remap.index(first + 2), first + 3);
+        assert_eq!(
+            remap.inserted(),
+            vec![first..first + 1, second + 1..second + 2]
+        );
+        selection.0.borrow_mut().texts.insert(
+            7,
+            Copyable {
+                shown,
+                hidden: remap.inserted(),
+                replaced: Vec::new(),
+            },
+        );
+        selection.select_all_of(7);
+        assert_eq!(selection.text().as_deref(), Some(text));
+
+        // A new text starts again; a left-to-right one keeps no breaks.
+        assert!(selection.breaks_for(7, "שלום עולם").is_empty());
+        assert!(selection.breaks_for(7, "hello").is_empty());
+        assert!(!selection.0.borrow().breaks.contains_key(&7));
     }
 }
