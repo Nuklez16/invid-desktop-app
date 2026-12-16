@@ -49,6 +49,9 @@ type Dismiss = Rc<dyn Fn(&mut Window, &mut App)>;
 struct State {
     trigger: Bounds<Pixels>,
     layer: Option<Layer>,
+    /// Paint priority, worked out when it opened: its own kind's, or just
+    /// above the highest layer already open (a dialog it sits in).
+    priority: usize,
 }
 
 #[derive(IntoElement)]
@@ -130,18 +133,25 @@ impl RenderOnce for Popover {
         let state = window.use_keyed_state(self.id.clone(), cx, |_, _| State {
             trigger: Bounds::default(),
             layer: None,
+            priority: 0,
         });
         let has_layer = state.read(cx).layer.is_some();
         if self.open && !has_layer {
             let dismiss = self.on_dismiss.clone();
+            let under = crate::ui::layers::highest(window, cx);
+            let priority = under.map_or(0, |z| z.priority() + 1).max(self.z.priority());
             let layer = Layer::open(self.z, None, window, cx, move |w, cx| dismiss(w, cx));
-            state.update(cx, |s, _| s.layer = Some(layer));
+            state.update(cx, |s, _| {
+                s.layer = Some(layer);
+                s.priority = priority;
+            });
         } else if !self.open
             && has_layer
             && let Some(layer) = state.update(cx, |s, _| s.layer.take())
         {
             layer.close(window, cx);
         }
+        let priority = state.read(cx).priority.max(self.z.priority());
         let recorder = state.clone();
         let outside = state.clone();
         let dismiss = self.on_dismiss.clone();
@@ -199,7 +209,7 @@ impl RenderOnce for Popover {
                                             .child(content),
                                     ),
                             )
-                            .priority(self.z.priority()),
+                            .priority(priority),
                         ),
                 )
             })
