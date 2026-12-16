@@ -46,7 +46,9 @@ $hostsFile = "$env:windir\System32\drivers\etc\hosts"
 $original = [IO.File]::ReadAllBytes($hostsFile)
 try {
     $env:NO_PROXY = 'updates.invid.au'
-    $server = Start-Process python -WorkingDirectory $work.FullName -ArgumentList "`"$serverScript`" `"$payload`" windows$(if ($previous) { " `"$previous`"" })" -PassThru -NoNewWindow
+    $serverArgs = @("`"$serverScript`"", "`"$payload`"", 'windows')
+    if ($previous) { $serverArgs += "`"$previous`"" }
+    $server = Start-Process python -WorkingDirectory $work.FullName -ArgumentList $serverArgs -PassThru -NoNewWindow
     Wait-Marker ready
     $cert = Import-Certificate -FilePath "$PWD\ca.cer" -CertStoreLocation Cert:\LocalMachine\Root
     [IO.File]::AppendAllText($hostsFile, "`r`n127.0.0.1 updates.invid.au`r`n")

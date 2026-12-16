@@ -60,6 +60,21 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
+      # The release scripts run only after a merge: catch a syntax error here.
+      - name: Parse every PowerShell script
+        working-directory: .
+        shell: pwsh
+        run: |
+          $failed = $false
+          foreach ($file in git ls-files '*.ps1') {
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file), [ref]$null, [ref]$errors)
+            foreach ($problem in $errors) {
+              Write-Host "${file}:$($problem.Extent.StartLineNumber) $($problem.Message)"
+              $failed = $true
+            }
+          }
+          if ($failed) { exit 1 }
       - run: cargo build --locked -p invid-shell --bin invid-shell
       - run: cargo build --locked -p invid-core --example seed_profile
       - run: cargo build --locked -p invid-shell --example preview
