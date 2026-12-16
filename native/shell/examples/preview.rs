@@ -14,6 +14,8 @@ mod messages;
 mod overlays;
 #[path = "preview/screens.rs"]
 mod screens;
+#[path = "preview/video.rs"]
+mod video;
 
 use gpui::{AnyView, App, AppContext, Bounds, Entity, WindowBounds, point, px, size};
 use invid_shell::{
@@ -165,6 +167,31 @@ const STATES: &[(&str, &str, Build)] = &[
         "photo-colours",
         "Solid PNG, JPEG and half-transparent PNG photos, for colour checks",
         screens::photo_colours,
+    ),
+    (
+        "video-poster",
+        "An inline video's poster, before it plays",
+        |_, w, cx| Built::view(video::poster(w, cx)),
+    ),
+    (
+        "video-playing",
+        "An inline video playing, its controls showing",
+        |_, w, cx| Built::view(video::playing(w, cx)),
+    ),
+    (
+        "video-paused",
+        "An inline video paused part way",
+        |_, w, cx| Built::view(video::paused(w, cx)),
+    ),
+    (
+        "video-card",
+        "The Save card for a video the app does not play",
+        |_, w, cx| Built::view(video::card(w, cx)),
+    ),
+    (
+        "video-live",
+        "Plays INVID_PREVIEW_VIDEO (codec from INVID_PREVIEW_CODEC_HOME)",
+        |_, w, cx| Built::view(video::live(w, cx)),
     ),
 ];
 

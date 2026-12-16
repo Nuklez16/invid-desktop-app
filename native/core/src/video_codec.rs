@@ -31,6 +31,12 @@ pub(crate) fn folder(profile: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
+/// Where `prepare` keeps the checked library in `folder` (Linux).
+#[cfg(target_os = "linux")]
+pub(crate) fn library(folder: &Path) -> PathBuf {
+    folder.join(FILE)
+}
+
 /// Whether the engine can encode and decode share video now.
 pub fn ready() -> bool {
     #[cfg(target_os = "linux")]

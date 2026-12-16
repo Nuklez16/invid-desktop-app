@@ -162,9 +162,14 @@ def svg(view: str, body: str) -> str:
     return f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{view}">{body}</svg>\n'
 
 
+# Symbols only the native shell draws (1.0.0's player, file list and full
+# screen used the browser's own), kept beside those 1.0.0 names.
+NATIVE_ONLY = {"pause", "draft", "fullscreen_exit"}
+
+
 def used_names() -> set[str]:
     """Every string literal under src/, as candidates for an icon name."""
-    found = set()
+    found = set(NATIVE_ONLY)
     for path in (ROOT / "src").rglob("*.ts*"):
         found.update(re.findall(r'"([a-z0-9_]+)"', path.read_text(encoding="utf-8")))
     return found

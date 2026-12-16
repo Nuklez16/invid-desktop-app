@@ -22,6 +22,7 @@ pub mod share;
 pub mod sidebar;
 pub mod sounds;
 pub mod text;
+pub mod video;
 mod video_codec;
 pub mod voice;
 pub mod voice_settings;
