@@ -3,7 +3,7 @@
 //! items in the desktop's own menu (see the app's tray module).
 use crate::theme::sp;
 use crate::{
-    assets, theme,
+    theme,
     ui::{Icon, Spaced, focus, menu_rule},
 };
 use gpui::{
@@ -259,7 +259,7 @@ impl Render for TrayMenu {
                     .pt(sp(6.))
                     .px(sp(10.))
                     .pb(sp(4.))
-                    .child(img(assets::LOGO).size(sp(20.)))
+                    .child(img(crate::ui::images::logo(20.)).size(sp(20.)))
                     .child(
                         div().flex_1().child(
                             Spaced::new("Invid Desktop")

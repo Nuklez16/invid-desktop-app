@@ -1,9 +1,9 @@
 //! `Avatar` from ui.tsx: the account's picture (the site's default until it
 //! loads), square in lists and round for message authors and the account,
 //! with an optional presence dot ringed in the surface it sits on.
+use crate::theme;
 use crate::theme::sp;
 use crate::ui::icon::Icon;
-use crate::{assets, theme};
 use gpui::{
     AbsoluteLength, App, ImageSource, IntoElement, ObjectFit, RenderOnce, Rgba, SharedString,
     Window, div, img, prelude::*,
@@ -75,7 +75,7 @@ impl Avatar {
 }
 
 impl RenderOnce for Avatar {
-    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let size = self.size.to_pixels(window.rem_size());
         let radius = if self.round {
             theme::RADIUS_PILL
@@ -99,14 +99,12 @@ impl RenderOnce for Avatar {
                         .color(theme::TEXT_2),
                 ),
                 None => face.child(
-                    img(self
-                        .picture
-                        .unwrap_or_else(|| ImageSource::from(assets::DEFAULT_AVATAR)))
-                    .absolute()
-                    .inset_0()
-                    .size_full()
-                    .rounded(radius)
-                    .object_fit(ObjectFit::Cover),
+                    img(super::images::avatar(self.picture, size, window, cx))
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .rounded(radius)
+                        .object_fit(ObjectFit::Cover),
                 ),
             });
         let dot = self.presence.map(|presence| {

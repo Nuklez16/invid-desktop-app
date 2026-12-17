@@ -69,6 +69,18 @@ start() {
   echo "Timed out waiting for stable content in $label" >&2
   return 1
 }
+# Reopened windows must still match every pixel. The focused username caret
+# blinks, so wait for the reference phase instead of comparing arbitrary phases.
+match_restart() {
+  local reference="$1" current="$2"
+  for _ in {1..30}; do
+    if compare -metric AE "$reference" "$current" null: 2>/dev/null; then return 0; fi
+    sleep 0.1
+    kill -0 "$pid"
+    import -window "$id" "$current"
+  done
+  compare -metric AE "$reference" "$current" null:
+}
 stop_shell() {
   if [[ -n ${pid:-} ]]; then
     kill "$pid" 2>/dev/null || true
@@ -97,7 +109,7 @@ unset pid
 if timeout 10 "$app" --first-install 2>"$HOME/refused"; then exit 1; fi
 grep -q 'Existing data detected' "$HOME/refused"
 start returning
-compare -metric AE target/profile-fresh.png target/profile-returning.png null:
+match_restart target/profile-fresh.png target/profile-returning.png
 paint() {
   sleep 0.5
   import -window "$id" "target/profile-$1.png"
@@ -194,7 +206,7 @@ unset pid
 mv "$profile/handoff-v1.sealed" "$HOME/original"
 start reopened
 cmp "$HOME/original" "$profile/native-profile-v1.sealed"
-compare -metric AE target/profile-first.png target/profile-reopened.png null:
+match_restart target/profile-first.png target/profile-reopened.png
 if [[ -n ${INVID_TEST_LOOPBACK_PIN:-} ]]; then
   xdotool windowfocus "$id" key Tab
   sleep 0.4

@@ -4,7 +4,7 @@
 use super::model::{Account, Attempt, open_site};
 use crate::theme::sp;
 use crate::{
-    assets, theme,
+    theme,
     ui::{
         Alert, Busy, Button, Checkbox, FieldChrome, FieldEvent, Icon, IconButton, Link, Spaced,
         TextField, alert::AlertKind,
@@ -204,7 +204,11 @@ impl Render for Login {
             .px(sp(36.))
             .pb(sp(8.))
             .text_center()
-            .child(img(assets::LOGO).h(sp(52.)).w(sp(52. * 900. / 903.)))
+            .child(
+                img(crate::ui::images::logo(52.))
+                    .h(sp(52.))
+                    .w(sp(52. * 900. / 903.)),
+            )
             .child(
                 Spaced::new(title)
                     .uppercase()
