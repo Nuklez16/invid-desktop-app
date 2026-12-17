@@ -7,7 +7,6 @@
 //! `window_control_area`. On Linux the app moves the window itself and draws
 //! its own buttons, unless GPUI reports the system's own frame (X11 without
 //! a compositor), where the buttons are left to that frame.
-use crate::assets;
 use crate::state::{AppState, Mode, StateEvent, VoiceSignal, close_to_tray};
 use crate::theme;
 use crate::theme::sp;
@@ -311,7 +310,11 @@ fn window_controls(
             window_button(
                 "minimise",
                 "window_minimise",
-                "Minimise",
+                if cfg!(windows) && tray {
+                    "Minimise to tray"
+                } else {
+                    "Minimise"
+                },
                 WindowControlArea::Min,
                 false,
             )
@@ -341,7 +344,11 @@ pub fn brand() -> impl IntoElement {
         .flex_none()
         .items_center()
         .gap(sp(12.))
-        .child(img(assets::LOGO).h(sp(36.)).w(sp(36. * 900. / 903.)))
+        .child(
+            img(crate::ui::images::logo(36.))
+                .h(sp(36.))
+                .w(sp(36. * 900. / 903.)),
+        )
         .child(
             Spaced::new("Invid.au")
                 .uppercase()

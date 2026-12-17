@@ -4,7 +4,7 @@
 //! profile window both draw it; their logic stays in the app.
 use crate::theme::sp;
 use crate::{
-    assets, theme,
+    theme,
     ui::{Icon, Spinner, overline},
 };
 use gpui::{
@@ -108,7 +108,11 @@ pub fn card_for(
                 .rounded(theme::RADIUS_PANEL)
                 .bg(theme::SURFACE)
                 .shadow(theme::shadow_dialog())
-                .child(img(assets::LOGO).h(sp(64.)).w(sp(64. * 900. / 903.)))
+                .child(
+                    img(crate::ui::images::logo(64.))
+                        .h(sp(64.))
+                        .w(sp(64. * 900. / 903.)),
+                )
                 .child(
                     div()
                         .flex()

@@ -6,7 +6,6 @@ use gpui::{
     div, img, prelude::*, relative,
 };
 use invid_shell::{
-    assets,
     theme::{self, sp},
     ui::{Icon, Spaced, Spinner, display_title, overline},
 };
@@ -91,7 +90,11 @@ pub fn head(title: impl Into<SharedString>, meta: Option<String>) -> impl IntoEl
         .pb(sp(20.))
         .border_b_1()
         .border_color(theme::BORDER)
-        .child(img(assets::LOGO).h(sp(44.)).w(sp(44. * 900. / 903.)))
+        .child(
+            img(invid_shell::ui::images::logo(44.))
+                .h(sp(44.))
+                .w(sp(44. * 900. / 903.)),
+        )
         .child(
             div()
                 .flex()

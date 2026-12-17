@@ -8,11 +8,51 @@ use windows::{
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
         UI::{
             Shell::{ITaskbarList3, TaskbarList},
-            WindowsAndMessaging::{CreateIcon, DestroyIcon, HICON},
+            WindowsAndMessaging::{
+                CreateIcon, DestroyIcon, HICON, IsIconic, IsWindowVisible, SW_HIDE, SW_RESTORE,
+                SW_SHOW, ShowWindowAsync,
+            },
         },
     },
     core::{HSTRING, Result},
 };
+
+/// Hide the existing window, preserving its session and restore placement.
+#[cfg(windows)]
+pub fn hide_to_tray(window: WindowHandle<'_>, only_if_minimized: bool) -> bool {
+    let RawWindowHandle::Win32(raw) = window.as_raw() else {
+        return false;
+    };
+    let hwnd = HWND(raw.hwnd.get() as *mut _);
+    // SAFETY: the borrowed handle is live while these UI-thread commands are queued.
+    unsafe {
+        if only_if_minimized && !IsIconic(hwnd).as_bool() {
+            return false;
+        }
+        if !IsWindowVisible(hwnd).as_bool() {
+            return true;
+        }
+        ShowWindowAsync(hwnd, SW_HIDE).as_bool()
+    }
+}
+
+/// Make a hidden/minimized window visible before GPUI activates it.
+#[cfg(windows)]
+pub fn show_from_tray(window: WindowHandle<'_>) {
+    let RawWindowHandle::Win32(raw) = window.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(raw.hwnd.get() as *mut _);
+    // SAFETY: the borrowed handle is live while these UI-thread commands are queued.
+    unsafe {
+        let mode = if IsIconic(hwnd).as_bool() {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        };
+        let _ = ShowWindowAsync(hwnd, mode);
+    }
+}
 
 #[cfg(any(windows, test))]
 fn bitmap() -> ([u8; 32], [u8; 1024]) {

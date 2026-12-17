@@ -28,6 +28,9 @@ public static class InvidWindows {
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out Rect rect);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] public static extern IntPtr GetWindowLongPtr(IntPtr window, int index);
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr window, uint attribute, out Rect rect, int size);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll", SetLastError = true)] public static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
     public static string ClassOf(IntPtr window) {
@@ -51,7 +54,7 @@ public static class InvidWindows {
 $shots = Join-Path $env:RUNNER_TEMP 'invid-ui'
 [void](New-Item -ItemType Directory -Force -Path $shots)
 
-function Find-InvidElement([int]$ProcessId, [string]$Name, [int]$Seconds = 20) {
+function Find-InvidElement([int]$ProcessId, [string]$Name, [int]$Seconds = 20, [switch]$WindowHandle) {
     $match = [System.Windows.Automation.PropertyCondition]::new(
         [System.Windows.Automation.AutomationElement]::NameProperty, $Name)
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
@@ -61,7 +64,10 @@ function Find-InvidElement([int]$ProcessId, [string]$Name, [int]$Seconds = 20) {
             try {
                 $window = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
                 $element = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $match)
-                if ($element) { return $element }
+                if ($element) {
+                    if ($WindowHandle) { return $handle }
+                    return $element
+                }
             } catch [System.Windows.Automation.ElementNotAvailableException] { }
         }
         Start-Sleep -Milliseconds 200
@@ -71,9 +77,19 @@ function Find-InvidElement([int]$ProcessId, [string]$Name, [int]$Seconds = 20) {
 
 function Save-Window([IntPtr]$Handle, [string]$Name) {
     [void][InvidWindows]::SetForegroundWindow($Handle)
+    # A synthetic tray notification is not a real input event, so Windows can
+    # refuse foreground activation. Temporarily raise the window for capture
+    # without changing focus, then restore its original topmost state.
+    $wasTopmost = ([InvidWindows]::GetWindowLongPtr($Handle, -20).ToInt64() -band 8) -ne 0
+    if (![InvidWindows]::SetWindowPos($Handle, [IntPtr](-1), 0, 0, 0, 0, 0x13)) {
+        throw "Could not raise $Name for its screenshot."
+    }
     Start-Sleep -Milliseconds 700
     $rect = [InvidWindows+Rect]::new()
     if (![InvidWindows]::GetWindowRect($Handle, [ref]$rect)) { throw "No window to capture for $Name." }
+    # Exclude the invisible resize border, which can contain another window's pixels.
+    $visible = [InvidWindows+Rect]::new()
+    if ([InvidWindows]::DwmGetWindowAttribute($Handle, 9, [ref]$visible, 16) -eq 0) { $rect = $visible }
     $width = $rect.Right - $rect.Left; $height = $rect.Bottom - $rect.Top
     $image = [System.Drawing.Bitmap]::new($width, $height)
     $graphics = [System.Drawing.Graphics]::FromImage($image)
@@ -85,7 +101,14 @@ function Save-Window([IntPtr]$Handle, [string]$Name) {
             for ($x = 5; $x -lt $width; $x += 11) { [void]$colours.Add($image.GetPixel($x, $y).ToArgb()) }
         }
         if ($colours.Count -lt 4) { throw "$Name drew a blank window." }
-    } finally { $graphics.Dispose(); $image.Dispose() }
+    } finally {
+        $graphics.Dispose(); $image.Dispose()
+        if (!$wasTopmost) {
+            if (![InvidWindows]::SetWindowPos($Handle, [IntPtr](-2), 0, 0, 0, 0, 0x13)) {
+                throw "Could not restore $Name after its screenshot."
+            }
+        }
+    }
 }
 
 # The notification area reports a right click to tray-icon's hidden window.
@@ -133,16 +156,44 @@ try {
         }
         $main = $proc.MainWindowHandle
         Save-Window $main "app-$phase"
-        # Closing keeps the app in the notification area.
-        [void]$proc.CloseMainWindow()
-        $deadline = [DateTime]::UtcNow.AddSeconds(10)
-        while (![InvidWindows]::IsIconic($main)) {
-            if ($proc.HasExited) { throw "Closing ended the app during $phase." }
-            if ([DateTime]::UtcNow -gt $deadline) { throw "Closing did not minimise the window during $phase." }
-            Start-Sleep -Milliseconds 200
+        # Both the native minimize command and close hide the main window,
+        # leaving the same process/profile available through the tray menu.
+        foreach ($action in 'minimize', 'close') {
+            if ($action -eq 'minimize') {
+                # WM_SYSCOMMAND / SC_MINIMIZE is the native title-bar action.
+                if (![InvidWindows]::PostMessage($main, 0x0112, [IntPtr]0xF020, [IntPtr]::Zero)) {
+                    throw 'Could not minimize the app.'
+                }
+            } else {
+                if (![InvidWindows]::PostMessage($main, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)) {
+                    throw 'Could not close the app to the tray.'
+                }
+            }
+            $deadline = [DateTime]::UtcNow.AddSeconds(10)
+            while ([InvidWindows]::IsWindowVisible($main)) {
+                if ($proc.HasExited) { throw "$action ended the app during $phase." }
+                if ([DateTime]::UtcNow -gt $deadline) { throw "$action left the window on the taskbar during $phase." }
+                Start-Sleep -Milliseconds 200
+            }
+            if ($proc.HasExited) { throw "$action ended the app during $phase." }
+            Open-TrayMenu $proc.Id
+            $open = Find-InvidElement $proc.Id 'Open Invid Desktop'
+            $menu = Find-InvidElement $proc.Id 'Open Invid Desktop' -WindowHandle
+            Save-Window $menu "tray-$phase-$action"
+            $open.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+            $deadline = [DateTime]::UtcNow.AddSeconds(10)
+            while (![InvidWindows]::IsWindowVisible($main) -or [InvidWindows]::IsIconic($main)) {
+                if ($proc.HasExited) { throw 'Restoring the window ended the app.' }
+                if ([DateTime]::UtcNow -gt $deadline) { throw 'Tray Open did not restore the original window.' }
+                Start-Sleep -Milliseconds 200
+            }
+            [void](Find-InvidElement $proc.Id 'Log in')
+            Save-Window $main "restored-$phase-$action"
+            if ((Get-FileHash (Join-Path $root 'native-profile-v1.sealed')).Hash -ne $original) {
+                throw 'Profile changed while hiding/restoring the window.'
+            }
         }
         Open-TrayMenu $proc.Id
-        [void](Find-InvidElement $proc.Id 'Open Invid Desktop')
         $quit = Find-InvidElement $proc.Id 'Quit Invid Desktop'
         $quit.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
         if (!$proc.WaitForExit(10000)) { throw "GPUI still running ten seconds after Quit during $phase." }
@@ -159,8 +210,17 @@ try {
     $preview = 'target/debug/examples/preview.exe'
     if (Test-Path $preview) {
         $preview = (Resolve-Path $preview).Path
-        foreach ($state in $env:INVID_PREVIEW_STATES -split '\s+' | Where-Object { $_ }) {
-            $proc = Start-Process -FilePath $preview -ArgumentList $state, '1000x700' -PassThru
+        $cases = @($env:INVID_PREVIEW_STATES -split '\s+' | Where-Object { $_ } | ForEach-Object {
+            @{ State = $_; Scale = '100'; Name = "preview-$_" }
+        }) + @(
+            @{ State = 'thread'; Scale = '150'; Name = 'preview-thread-scale150' },
+            @{ State = 'thread'; Scale = '200'; Name = 'preview-thread-scale200' }
+        )
+        foreach ($case in $cases) {
+            $state = $case.State
+            $env:INVID_PREVIEW_SCALE = $case.Scale
+            # The preview is a console executable; keep its console from covering the UI.
+            $proc = Start-Process -FilePath $preview -ArgumentList $state, '1000x700' -NoNewWindow -PassThru
             $deadline = [DateTime]::UtcNow.AddSeconds(45)
             do {
                 Start-Sleep -Milliseconds 250
@@ -169,7 +229,7 @@ try {
                 if ([DateTime]::UtcNow -gt $deadline) { throw "No preview window for $state." }
             } until ($proc.MainWindowHandle -ne 0)
             Start-Sleep -Seconds 2
-            Save-Window $proc.MainWindowHandle "preview-$state"
+            Save-Window $proc.MainWindowHandle $case.Name
             $proc.Kill(); $proc.WaitForExit(); $proc.Dispose(); $proc = $null
         }
     }
