@@ -106,14 +106,11 @@ cargo build --manifest-path setup/src-tauri/Cargo.toml --release --features taur
 
 ## Releases
 
-Version bumps, the signed update feed at `updates.invid.au`, and the two release workflows are described in the [Windows updates guide](docs/deployment/windows-updates.md#publish):
+Follow the [desktop release guide](docs/native/release.md): bump the version, open the release PR, build unsigned candidates on `develop`, merge as the owner, approve signing, rehearse the installed upgrades, then publish from the release host.
 
-- **Windows x64 update** publishes to installed apps.
-- **Windows x64 installer** builds Invid.au Setup for first installs.
+**Windows x64 installer** and **Linux x64 packages** are dispatch-only. They build unsigned candidates on `develop`; an owner-dispatched signing run on `master` reuses those exact bytes after verifying identical git trees and receiving the owner's `production-signing` approval. Linux packages build on Ubuntu 22.04 and are installed and checked on Ubuntu and Fedora. GitHub Actions never publishes the release or update feeds.
 
-Both run the unit and Rust tests before building and signing.
-
-- **Linux x64 packages** (`linux-release.yml`) builds on Ubuntu 22.04, so the binary runs on newer distributions too: an AppImage, a `.deb` for Debian and Ubuntu, and an `.rpm` for Fedora, each with a `.sha256`. It then installs the `.rpm` on the latest Fedora and the `.deb` on Ubuntu 24.04, fails if a library the app links to is missing, and runs the emoji, voice, share tile and screen sharing smoke tests on them (and on the AppImage on Fedora). It runs on every push to master and by hand. Linux has no update feed: the packages go on the GitHub release.
+Both platforms use `stable-v1.json` for native updates. The legacy `latest.json` bridge feeds remain unchanged.
 
 ## Installing on Linux
 

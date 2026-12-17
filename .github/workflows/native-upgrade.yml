@@ -18,7 +18,15 @@ jobs:
       (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/develop') && github.actor == github.repository_owner &&
       github.triggering_actor == github.repository_owner
     runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Read the previous release and rehearsal matrix
+        id: matrix
+        run: python3 scripts/release/matrix.py >> "$GITHUB_OUTPUT"
       - name: Require successful builds of this exact master revision
         env:
           GH_TOKEN: ${{ github.token }}
@@ -43,14 +51,7 @@ jobs:
     needs: provenance
     strategy:
       fail-fast: false
-      matrix:
-        from: ['1.0.0', '1.2.2']
-        target:
-          - { os: windows-2025, kind: windows }
-          - { os: windows-2022, kind: windows }
-          - { os: ubuntu-24.04, kind: appimage }
-          - { os: ubuntu-24.04, kind: deb }
-          - { os: ubuntu-24.04, kind: rpm }
+      matrix: ${{ fromJSON(needs.provenance.outputs.matrix) }}
     runs-on: ${{ matrix.target.os }}
     timeout-minutes: 30
     steps:

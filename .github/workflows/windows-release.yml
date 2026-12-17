@@ -11,17 +11,19 @@ on:
         description: Sign the tested master candidate after production-signing approval
         type: boolean
         default: false
-  workflow_call:
-    inputs:
-      signed_candidate:
-        required: true
-        type: boolean
+      candidate_run:
+        description: Successful unsigned develop run with exactly the same git tree
+        type: string
+        default: ''
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   installed-bridge:
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld.exe
     if: >-
       inputs.test_installed_bridge && github.ref == 'refs/heads/develop' &&
       github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
@@ -65,6 +67,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
   native-desktop:
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld.exe
     if: >-
       inputs.test_installed_bridge && github.ref == 'refs/heads/develop' &&
       github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
@@ -104,11 +108,13 @@ jobs:
           ./native/packaging/windows/test-installed.ps1 -Binary native/target/debug/invid-shell.exe -Seed native/target/debug/examples/seed_profile.exe
 
   windows-x64:
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld.exe
     if: >-
       inputs.test_installed_bridge != true && github.event_name == 'workflow_dispatch' &&
       github.actor == github.repository_owner && github.triggering_actor == github.repository_owner &&
       ((github.ref == 'refs/heads/develop' && !inputs.signed_candidate) ||
-      (github.ref == 'refs/heads/master' && inputs.signed_candidate))
+      (github.ref == 'refs/heads/master' && inputs.signed_candidate)) && inputs.candidate_run == ''
     runs-on: windows-2025
     timeout-minutes: 90
     steps:
@@ -122,7 +128,13 @@ jobs:
       - name: Check the native runtime dependency graph
         shell: bash
         run: scripts/check-native-runtime.sh
+      - name: Find successful CI for this tree
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/release/provenance.py ci
       - name: Test the native workspace
+        if: steps.ci.outputs.matched != 'true'
         working-directory: native
         env:
           INVID_TEST_REQUIRE_CODEC: '1'
@@ -147,10 +159,40 @@ jobs:
           ./native/packaging/windows/test-installed.ps1
           -Binary native/target/x86_64-pc-windows-msvc/release/invid-shell.exe
           -Seed native/target/x86_64-pc-windows-msvc/debug/examples/seed_profile.exe
+      - name: Record unsigned candidate provenance
+        run: python scripts/release/provenance.py create windows
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: invid-candidate-windows
+          path: candidate/
+          if-no-files-found: error
+
+  provenance:
+    needs: windows-x64
+    if: >-
+      always() && !cancelled() && github.event_name == 'workflow_dispatch' &&
+      github.actor == github.repository_owner && github.triggering_actor == github.repository_owner &&
+      ((inputs.candidate_run == '' && needs.windows-x64.result == 'success') ||
+       (inputs.candidate_run != '' && github.ref == 'refs/heads/master' && inputs.signed_candidate))
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Verify run, tree and every candidate byte
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_RUN: ${{ inputs.candidate_run || github.run_id }}
+        run: python3 scripts/release/provenance.py promote windows "$CANDIDATE_RUN"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ${{ inputs.signed_candidate && 'invid-desktop-windows-x64-unsigned' || 'invid-desktop-windows-x64' }}
           path: windows-artifact/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: invid-desktop-windows-x64-profile-fixture
+          path: profile-fixture/
           if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -160,9 +202,12 @@ jobs:
 
   sign:
     if: >-
+      !cancelled() && needs.provenance.result == 'success' &&
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.signed_candidate &&
       github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
-    needs: windows-x64
+    needs: provenance
+    env:
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
     environment: production-signing
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -174,6 +219,11 @@ jobs:
         with:
           node-version-file: .nvmrc
       - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: sudo apt-get update && sudo apt-get install -y mold
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: native
+          key: sign-windows-invid-update
       - run: cargo build --locked --release -p invid-update
         working-directory: native
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
