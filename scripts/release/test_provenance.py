@@ -57,3 +57,34 @@ class Provenance(unittest.TestCase):
     @patch.object(p, 'api', return_value={'workflow_runs': []})
     def test_no_ci_evidence_requires_tests(self, api):
         self.assertIsNone(p.matching_ci('head', 'tree'))
+
+    def test_signatures_and_symlinks_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            signature = root / 'package.sig'
+            signature.write_text('signed')
+            with self.assertRaises(RuntimeError):
+                p.inventory(root)
+            signature.unlink()
+            (root / 'link').symlink_to('/etc/hosts')
+            with self.assertRaises(RuntimeError):
+                p.inventory(root)
+
+    @patch.dict(p.os.environ, {'GITHUB_RUN_ID': '2'})
+    @patch.object(p, 'git', return_value='master-tree')
+    @patch.object(p, 'api')
+    @patch.object(p, 'check_run')
+    @patch.object(p, 'download')
+    def test_different_tree_never_downloads(self, download, check, api, git):
+        api.side_effect = [{'head_sha': 'candidate'}, {'tree': {'sha': 'other-tree'}}]
+        with self.assertRaisesRegex(RuntimeError, 'trees differ'):
+            p.promote('linux', '1')
+        download.assert_not_called()
+
+    @patch.object(p, 'download')
+    def test_missing_or_wrong_ci_tree_cannot_skip_tests(self, download):
+        self.assertFalse(p.ci_tree_matches(1, 'tree'))
+        def write(number, name, target):
+            (Path(target) / 'tree.json').write_text(json.dumps({'tree_sha': 'other'}))
+        download.side_effect = write
+        self.assertFalse(p.ci_tree_matches(1, 'tree'))

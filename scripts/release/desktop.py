@@ -125,9 +125,15 @@ def signing_gate(repo):
     environment = api(repo, "environments/production-signing")
     require(not environment.get("can_admins_bypass", True), "Signing approval must not allow admin bypass")
     require(any(rule["type"] == "required_reviewers" and
-                any(r["type"] == "User" and r["reviewer"]["login"] == OWNER
-                    for r in rule["reviewers"]) for rule in environment["protection_rules"]),
-            "production-signing must require the owner's approval")
+                [(r["type"], r["reviewer"].get("login")) for r in rule["reviewers"]] == [("User", OWNER)]
+                for rule in environment["protection_rules"]),
+            "production-signing must require only the owner's approval")
+    policy = environment["deployment_branch_policy"]
+    require(policy and policy["custom_branch_policies"] and not policy["protected_branches"],
+            "Signing environment must restrict deployments to master")
+    branches = api(repo, "environments/production-signing/deployment-branch-policies")["branch_policies"]
+    require([(b["name"], b["type"]) for b in branches] == [("master", "branch")],
+            "Signing environment must permit only the master branch")
 
 
 def contains(repo, head, base):
@@ -158,8 +164,8 @@ def ready(repo, number, expected, wait):
         require(len(commit["parents"]) == 2, "A merge commit is required")
         contains(repo, expected, commit["parents"][0]["sha"])
         protected(repo)
-        if pr_ci(repo, number, expected):
-            return sha
+        wait_until(lambda: pr_ci(repo, number, expected), timeout=7200 if wait else 0)
+        return sha
     return wait_until(check, timeout=86400 if wait else 0, interval=60)
 
 
@@ -196,7 +202,7 @@ def bind_artifacts(state, directories):
     if receipt.exists():
         require(json.loads(receipt.read_text()) == hashes, "Candidate artifacts changed")
     else:
-        receipt.write_text(json.dumps(hashes, sort_keys=True))
+        atomic(receipt, json.dumps(hashes, sort_keys=True))
 
 
 def validate_desktop(files):
@@ -299,7 +305,9 @@ def local_check(state, revision, name):
     env["LD_LIBRARY_PATH"] = str(DESKTOP / "native/target/local-lib")
     with log.open("w") as output:
         result = subprocess.run(command, cwd=DESKTOP, stdout=output, stderr=subprocess.STDOUT, env=env)
-    require(result.returncode == 0, f"{name} failed; see {log}")
+    if result.returncode != 0:
+        print(f"{name} failed; see {log}", flush=True)
+        raise RuntimeError(f"{name} failed; see {log}")
     saved = {"revision": revision}
     if name == "invid-update":
         shutil.copy2(binary, saved_binary)
@@ -340,14 +348,15 @@ def approve_signing(number, expected, state):
         ids = [d["environment"]["id"] for d in deployments
                if d["environment"]["name"] == "production-signing" and d["current_user_can_approve"]]
         if ids:
-            pending[run_id] = ids
+            pending[run_id] = (platform, ids)
             print(f"https://github.com/{OWNER}/{DESKTOP.name}/actions/runs/{run_id}")
     require(pending, "No signing runs await owner approval")
     confirmation = " ".join(map(str, sorted(pending)))
     require(input(f"Type these run IDs to approve signing ({confirmation}): ").strip() == confirmation,
             "Signing approval cancelled")
     require(ready(DESKTOP, number, expected, False) == revision, "Release changed")
-    for run_id, ids in pending.items():
+    for run_id, (platform, ids) in pending.items():
+        verify_run(DESKTOP, revision, platform + "-release", run_id, "workflow_dispatch")
         deployments = api(DESKTOP, f"actions/runs/{run_id}/pending_deployments")
         require(ids == [d["environment"]["id"] for d in deployments
                        if d["environment"]["name"] == "production-signing" and d["current_user_can_approve"]],

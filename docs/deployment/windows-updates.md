@@ -1,6 +1,6 @@
 # Windows x64 updates
 
-Invid Desktop 0.1.1 adds a signed startup updater. The Windows app checks `https://updates.invid.au/windows-x64/latest.json` before opening the login pane. When a newer version is available, it downloads and verifies the installer, shows progress, and reopens after installation. If the check fails or the feed is unavailable, the installed app opens normally. Users on 0.1.0 need to install an updater-enabled version manually once.
+Invid Desktop 0.1.1 adds a signed startup updater. That legacy Windows app checks `https://updates.invid.au/windows-x64/latest.json` before opening the login pane. Native releases use `stable-v1.json`; the legacy feed stays unchanged. When a newer version is available, it downloads and verifies the installer, shows progress, and reopens after installation. If the check fails or the feed is unavailable, the installed app opens normally. Users on 0.1.0 need to install an updater-enabled version manually once.
 
 ## Connect the update domain
 
@@ -10,14 +10,9 @@ The feed lives at `windows-x64/latest.json`. Each installer uses a versioned pat
 
 ## Configure GitHub Actions
 
-Create an R2 S3 API token with **Object Read & Write** access to this bucket only. Set these values in the desktop repository’s GitHub Actions settings.
+Store `TAURI_SIGNING_PRIVATE_KEY` only as a secret in the `production-signing` environment. Allow only the master branch, require Nuklez16 as the sole reviewer, permit owner self-review, and disable administrator bypass. Both signing jobs remain on hosted runners; unsigned candidate jobs have no signing credentials.
 
-| Kind | Name | Value |
-| --- | --- | --- |
-| Variable or secret | `UPDATE_R2_ACCOUNT_ID` | Cloudflare account ID for the bucket |
-| Secret | `UPDATE_R2_ACCESS_KEY_ID` | Bucket-scoped S3 access key ID |
-| Secret | `UPDATE_R2_SECRET_ACCESS_KEY` | Bucket-scoped S3 secret access key |
-| Secret | `TAURI_SIGNING_PRIVATE_KEY` | Tauri updater signing key, already configured |
+Keep the bucket-scoped R2 read/write credentials on the release host, as described under [Workflows and feeds](#workflows-and-feeds). GitHub Actions does not publish and does not need R2 credentials.
 
 The workflows set no `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, so the configured key has no password. If the key is ever replaced with a password-protected one, add that secret and pass it as `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` next to `TAURI_SIGNING_PRIVATE_KEY` in the **Sign and verify the tested installer** step of `windows-release.yml`. Otherwise signing fails in CI.
 

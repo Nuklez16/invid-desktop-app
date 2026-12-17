@@ -191,3 +191,99 @@ class ResumeAndControls(unittest.TestCase):
     def test_owner_credentials(self, cmd):
         with self.assertRaises(RuntimeError):
             desktop.owner()
+
+
+class ReleaseFlow(unittest.TestCase):
+    @patch.object(desktop, 'cmd', return_value='tree')
+    @patch.object(desktop, 'api')
+    @patch.object(desktop, 'pr_ci', return_value=42)
+    def test_ready_uses_pr_ci_and_merge_parent(self, ci, api, cmd):
+        repo = {'full_name': desktop.OWNER + '/' + desktop.DESKTOP.name}
+        pr = {'head': {'repo': repo, 'ref': 'develop', 'sha': 'head'},
+              'base': {'repo': repo, 'ref': 'master'}, 'merged': True,
+              'merged_by': {'login': desktop.OWNER}, 'merge_commit_sha': 'merged'}
+        api.side_effect = [pr, {'object': {'sha': 'merged'}},
+                           {'tree': {'sha': 'tree'}, 'parents': [{'sha': 'old-master'}, {'sha': 'head'}]},
+                           {'status': 'ahead'},
+                           {'required_status_checks': {'strict': True, 'contexts': list(desktop.CI)}}]
+        self.assertEqual(desktop.ready(desktop.DESKTOP, 8, 'head', False), 'merged')
+        self.assertTrue(any(c.args[1] == 'compare/old-master...head' for c in api.call_args_list))
+        self.assertFalse(any('event=push' in c.args[1] for c in api.call_args_list))
+        ci.assert_called_once_with(desktop.DESKTOP, 8, 'head')
+
+    @patch.object(desktop, 'verify_run', return_value=42)
+    @patch.object(desktop, 'api')
+    def test_candidate_receipt_does_not_dispatch_again(self, api, verify):
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp)
+            (state / 'windows-candidate').write_text('42')
+            self.assertEqual(desktop.dispatch(desktop.DESKTOP, 'head', 'windows-release',
+                             {'signed_candidate': False}, {'windows-x64'}, state,
+                             'windows-candidate', 'develop'), 42)
+            api.assert_not_called()
+            self.assertEqual(verify.call_args.args[-1], 'develop')
+
+    @patch.object(desktop, 'verify_run', return_value=43)
+    @patch.object(desktop, 'api')
+    def test_candidate_dispatch_uses_develop_and_receipt(self, api, verify):
+        api.side_effect = [{'object': {'sha': 'head'}}, {'workflow_runs': []}, None,
+                           {'workflow_runs': [{'id': 43, 'actor': {'login': desktop.OWNER}}]}]
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp)
+            desktop.dispatch(desktop.DESKTOP, 'head', 'linux-release', {'signed_candidate': False},
+                             {'linux-x64'}, state, 'linux-candidate', 'develop')
+            self.assertEqual((state / 'linux-candidate').read_text(), '43')
+        self.assertEqual(api.call_args_list[2].args[2], {'ref': 'develop', 'inputs': {'signed_candidate': False}})
+
+    @patch.object(desktop, 'owner')
+    @patch.object(desktop, 'protected')
+    @patch.object(desktop, 'contains')
+    @patch.object(desktop, 'pr_ci', return_value=42)
+    @patch.object(desktop, 'cmd')
+    @patch.object(desktop, 'api')
+    @patch('builtins.input', return_value='wrong')
+    def test_merge_never_puts_without_confirmation(self, input_, api, cmd, ci, contains, protected, owner):
+        repo = {'full_name': desktop.OWNER + '/' + desktop.DESKTOP.name}
+        pr = {'head': {'repo': repo, 'ref': 'develop', 'sha': 'head'},
+              'base': {'repo': repo, 'ref': 'master'}, 'merged': False, 'state': 'open', 'html_url': 'url'}
+        api.side_effect = [pr, {'object': {'sha': 'master'}}]
+        with self.assertRaisesRegex(RuntimeError, 'cancelled'):
+            desktop.merge_pr(8, 'head')
+        self.assertTrue(all(len(c.args) == 2 for c in api.call_args_list))
+
+    @patch.object(desktop, 'cmd', return_value='tree')
+    @patch.object(desktop, 'ci_tree_matches', return_value=False)
+    @patch.object(desktop, 'verify_run', return_value=42)
+    @patch.object(desktop, 'api')
+    def test_pr_ci_requires_the_actual_tested_tree(self, api, verify, tree, cmd):
+        api.return_value = {'workflow_runs': [{'id': 42, 'head_branch': 'develop', 'conclusion': 'success'}]}
+        self.assertIsNone(desktop.pr_ci(desktop.DESKTOP, 8, 'head'))
+        tree.return_value = True
+        self.assertEqual(desktop.pr_ci(desktop.DESKTOP, 8, 'head'), 42)
+
+    @patch.object(desktop, 'owner')
+    @patch.object(desktop, 'signing_gate')
+    @patch.object(desktop, 'ready', return_value='merged')
+    @patch.object(desktop, 'verify_run')
+    @patch.object(desktop, 'api')
+    @patch('builtins.input', return_value='42')
+    def test_confirmed_approval_rechecks_and_posts_exact_environment(self, input_, api, verify, ready, gate, owner):
+        deployment = [{'environment': {'name': 'production-signing', 'id': 9}, 'current_user_can_approve': True}]
+        api.side_effect = [deployment, deployment, None]
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp)
+            (state / 'windows').write_text('42')
+            desktop.approve_signing(8, 'head', state)
+        self.assertEqual(ready.call_count, 2)
+        self.assertEqual(verify.call_count, 2)
+        self.assertEqual(api.call_args.args[2]['environment_ids'], [9])
+        self.assertEqual(api.call_args.args[2]['state'], 'approved')
+
+    @patch.object(desktop, 'api')
+    def test_additional_reviewer_cannot_replace_owner_approval(self, api):
+        api.return_value = {'can_admins_bypass': False, 'protection_rules': [{
+            'type': 'required_reviewers', 'reviewers': [
+                {'type': 'User', 'reviewer': {'login': desktop.OWNER}},
+                {'type': 'User', 'reviewer': {'login': 'someone-else'}}]}]}
+        with self.assertRaises(RuntimeError):
+            desktop.signing_gate(desktop.DESKTOP)
