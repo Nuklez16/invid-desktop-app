@@ -5,7 +5,6 @@ import json
 from pathlib import Path
 import re
 import subprocess
-import urllib.request
 
 from fixture import ORIGIN, PACKAGES
 
@@ -31,8 +30,9 @@ def fixture_values(text):
 def live_previous(fetch=None):
     if fetch is None:
         def fetch(url):
-            with urllib.request.urlopen(url, timeout=30) as response:
-                return json.load(response)
+            return json.loads(subprocess.check_output([
+                "curl", "--proto", "=https", "--fail", "--silent", "--show-error",
+                "--max-time", "30", "--retry", "2", url]))
     feeds = {prefix: fetch(f"{ORIGIN}/{prefix}/stable-v1.json")
              for prefix in ("windows-x64", "linux-x64")}
     previous = feeds["windows-x64"]["version"]

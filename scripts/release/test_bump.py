@@ -97,3 +97,16 @@ class Bump(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bump.check(self.root, self.current)
             path.write_text(original)
+
+    @patch.object(bump.subprocess, 'check_output')
+    def test_default_feed_fetch_uses_release_http_client(self, command):
+        urls = [f'{ORIGIN}/{platform}-x64/stable-v1.json' for platform in ('windows', 'linux')]
+        command.side_effect = [json.dumps(self.feed(url)).encode() for url in urls]
+        previous, digests = bump.live_previous()
+        self.assertEqual(previous, self.current)
+        self.assertEqual(set(digests.values()), {'a' * 64})
+        self.assertEqual([c.args[0][-1] for c in command.call_args_list], urls)
+        for call in command.call_args_list:
+            self.assertEqual(call.args[0][0], 'curl')
+            self.assertIn('--fail', call.args[0])
+            self.assertIn('--max-time', call.args[0])
