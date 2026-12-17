@@ -134,7 +134,7 @@ tests/e2e/                   Browser workflows against a mocked Invid API, the s
 
 - **First install:** in 1.0.0, `Invid.au-Setup-<version>.exe` was a second, small Tauri app (`setup/src-tauri`, UI in `src/setup/`) that embedded that version's NSIS installer and ran it silently with the options picked in the designed setup window. From 1.2.1 the native app installs, updates and uninstalls with its own setup program, `native/setup`, which replaced both. See [Installers](deployment/windows-updates.md#installers).
 
-Every Cargo command in CI uses `--locked`, so a new Rust dependency needs the crate's `Cargo.lock` (`src-tauri/` or `setup/src-tauri/`) updated on a machine with Rust installed. The pull-request check (`ci.yml`) type-checks and tests both crates on Windows when either changed. `windows-update.yml` builds only the app crate. `windows-release.yml` builds both. The [README](../README.md#tests) lists which tests run where.
+Every Cargo command in CI uses `--locked`, so a new Rust dependency needs the crate's `Cargo.lock` (`src-tauri/` or `setup/src-tauri/`) updated on a machine with Rust installed. The pull-request check (`ci.yml`) type-checks and tests both crates on Windows when either changed. The dispatch-only `windows-release.yml` builds native desktop candidates; see [the release guide](native/release.md). The [README](../README.md#tests) lists which tests run where.
 
 ## Adding a feature
 

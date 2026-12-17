@@ -1,6 +1,6 @@
 # Windows x64 updates
 
-Invid Desktop 0.1.1 adds a signed startup updater. The Windows app checks `https://updates.invid.au/windows-x64/latest.json` before opening the login pane. When a newer version is available, it downloads and verifies the installer, shows progress, and reopens after installation. If the check fails or the feed is unavailable, the installed app opens normally. Users on 0.1.0 need to install an updater-enabled version manually once.
+Invid Desktop 0.1.1 adds a signed startup updater. That legacy Windows app checks `https://updates.invid.au/windows-x64/latest.json` before opening the login pane. Native releases use `stable-v1.json`; the legacy feed stays unchanged. When a newer version is available, it downloads and verifies the installer, shows progress, and reopens after installation. If the check fails or the feed is unavailable, the installed app opens normally. Users on 0.1.0 need to install an updater-enabled version manually once.
 
 ## Connect the update domain
 
@@ -10,16 +10,11 @@ The feed lives at `windows-x64/latest.json`. Each installer uses a versioned pat
 
 ## Configure GitHub Actions
 
-Create an R2 S3 API token with **Object Read & Write** access to this bucket only. Set these values in the private desktop repository’s GitHub Actions settings.
+Store `TAURI_SIGNING_PRIVATE_KEY` only as a secret in the `production-signing` environment. Allow only the master branch, require Nuklez16 as the sole reviewer, permit owner self-review, and disable administrator bypass. Both signing jobs remain on hosted runners; unsigned candidate jobs have no signing credentials.
 
-| Kind | Name | Value |
-| --- | --- | --- |
-| Variable or secret | `UPDATE_R2_ACCOUNT_ID` | Cloudflare account ID for the bucket |
-| Secret | `UPDATE_R2_ACCESS_KEY_ID` | Bucket-scoped S3 access key ID |
-| Secret | `UPDATE_R2_SECRET_ACCESS_KEY` | Bucket-scoped S3 secret access key |
-| Secret | `TAURI_SIGNING_PRIVATE_KEY` | Tauri updater signing key, already configured |
+Keep the bucket-scoped R2 read/write credentials on the release host, as described under [Workflows and feeds](#workflows-and-feeds). GitHub Actions does not publish and does not need R2 credentials.
 
-The workflows set no `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, so the configured key has no password. If the key is ever replaced with a password-protected one, add that secret and pass it as `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` next to `TAURI_SIGNING_PRIVATE_KEY` in the **Sign and verify the tested installer** step of `windows-release.yml` (`windows-update.yml` calls it). Otherwise signing fails in CI.
+The workflows set no `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, so the configured key has no password. If the key is ever replaced with a password-protected one, add that secret and pass it as `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` next to `TAURI_SIGNING_PRIVATE_KEY` in the **Sign and verify the tested installer** step of `windows-release.yml`. Otherwise signing fails in CI.
 
 Keep a secure backup of the updater signing key. The public verification key is embedded in the Windows configuration. Future updates must be signed with the matching private key to reach existing installations. Updater signing verifies the downloaded package in the app. Windows Authenticode publisher signing is a separate setup. See [Tauri updater signing](https://v2.tauri.app/plugin/updater/#signing-updates).
 
@@ -35,25 +30,23 @@ The updater downloads over HTTPS with rustls. The app installs aws-lc-rs as the 
 
 ## Publish
 
-1. Bump the versions together (`package.json`, `native/shell/Cargo.toml` and `native/setup/Cargo.toml`; `build-release.ps1` refuses a mismatch) and update the lockfiles. Merge the release to `master`.
-2. Run **Windows x64 update** (`windows-update.yml`) from `master`. Before signing anything, it runs the unit tests (`npm run test:unit`) and the app crate's Rust tests on that commit. It then builds and signs the installer and publishes it to the feed. It does nothing when started from another branch. Builds triggered by a push to `master` also produce a signed artifact for review. **Windows x64 installer** runs the same tests before its build. The browser suite (`npm run test:e2e`) and the setup crate's tests run on every pull request (`ci.yml`), not in these workflows.
-3. The publishing job verifies the installer checksum, uploads the installer, then publishes the manifest, reading each back through the R2 API. It then requests the public feed and raises a warning, without failing, if the hostname refuses the runner (bot protection can answer 403 to CI addresses). Publication rejects older versions and any different installer for an already published version.
-4. The same `Invid.Desktop_<version>_x64-setup.exe` is the download for new users (see [Installers](#installers)). Verify the first rollout on Windows with an older updater-enabled version installed.
+Use [Releasing the desktop](../native/release.md) for the authoritative commands and required checks.
 
-### Linux
+1. Run `python3 -B scripts/release/bump.py X.Y.Z`, review the generated notes, and open the `develop` to `master` release PR.
+2. Run `python3 -B scripts/release/desktop.py --pr N --watch` on the Linux release host. It dispatches unsigned Windows and Linux candidates on `develop`, retains their run IDs, and waits for the owner's merge.
+3. In another terminal, run `python3 -B scripts/release/desktop.py --pr N --merge`. Inspect the displayed head and checks and type the PR number.
+4. The signing workflows on `master` receive `candidate_run`. Their provenance jobs require successful owner-dispatched candidates and exact git tree equality before passing the same package bytes to signing. Linux install checks still run. Use `--approve-signing` with the PR number and type the displayed run IDs to approve the `production-signing` environment.
+5. After the signed installed-upgrade rehearsals and all host checks pass, run `python3 -B scripts/release/desktop.py --pr N --publish`.
 
-The Linux app updates the same way, from `linux-x64/latest.json` in the same bucket (`src-tauri/tauri.linux.conf.json`). **Linux x64 packages** signs the AppImage, .deb and .rpm with the same Tauri key (`TAURI_SIGNING_PRIVATE_KEY`). Its artifact carries a `.sig` beside each package. The feed lists them as `linux-x86_64-appimage`, `linux-x86_64-deb` and `linux-x86_64-rpm`, and the updater picks the kind it was installed as. There is no plain `linux-x86_64` entry, so a build that can't tell how it was installed gets no update rather than the wrong kind. A .deb or .rpm update runs `pkexec dpkg -i` or `pkexec rpm -U`, which asks for an administrator password. Then the app restarts into the new version (`restart_after_update`), which on Windows the installer does instead. Only `scripts/publish-local.sh` publishes this feed: no workflow does.
+### Workflows and feeds
 
-### Publish from this machine
+**Windows x64 installer** (`windows-release.yml`) produces the native installer and ZIP. **Linux x64 packages** (`linux-release.yml`) produces AppImage, DEB and RPM packages. Both are dispatch-only and neither publishes. A push to `master` runs CI; it does not start a release build.
 
-The release machine publishes the feed itself, so GitHub only builds and signs. It needs the AWS CLI and the release env file, by default `/root/.config/invid/release.env` (or `INVID_RELEASE_ENV`), readable only by its owner, with `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`, the keys of an R2 API token limited to the bucket. R2 takes the S3 protocol, so the upload goes through the AWS CLI pointed at R2; nothing goes to Amazon. The same file holds the Invid Voice Server update key, which publishes to `voice-server/` in the same bucket.
+Native clients use `windows-x64/stable-v1.json` and `linux-x64/stable-v1.json`. Linux entries are `linux-x86_64-appimage`, `linux-x86_64-deb` and `linux-x86_64-rpm`. The three legacy `latest.json` bridge feeds are checked byte-for-byte and preserved.
 
-1. Run **Windows x64 installer** from `master` with publishing off. A push to `master` already starts one.
-2. `scripts/publish-local.sh <run id>`, once for the Windows run and once for the Linux run (**Linux x64 packages** on `master`, which goes to `linux-x64/`). It accepts only a successful run of the commit `master` is on now. It checks that commit out into a scratch worktree, so your checkout stays as it is, downloads the signed installer and runs `publish-windows-update.sh` with the keys from the env file, with all of that script's checks and read-backs.
+The release host needs the AWS CLI and an owner-readable release env file (`INVID_RELEASE_ENV`, default `/root/.config/invid/release.env`) containing `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`. The file is parsed as data, never sourced. R2 credentials remain on the host; the updater signing key belongs only to `production-signing`.
 
-The env file is read, never sourced. The workflow's own publish job still works when the `UPDATE_R2_*` secrets are set.
-
-The feed publication and the GitHub release are separate. The feed can serve signed updates to installed apps without exposing the private source repository.
+`desktop.py --publish` invokes `scripts/publish-local.sh <run-id> <verified-directory>` after every gate passes. This low-level helper accepts only successful signing runs on the current master revision and compares downloaded artifacts to the rehearsed files. The GitHub release is published first, followed by Linux and Windows feeds. Public files are downloaded and verified again. No workflow has a publishing job.
 
 ## Installers
 
@@ -127,7 +120,7 @@ If a step from 3 to 5 fails, setup undoes the steps already done, newest first, 
 
 ### Tests
 
-The engine's rules, command line, file format and a whole install, update, rollback and uninstall against a stand-in registry run with `cargo test -p invid-setup` on Linux and Windows. `native/packaging/windows/test-installed.ps1` runs on GitHub's disposable Windows machines, in the pull-request check (`ci.yml`, with the debug app) and in **Windows x64 installer**: it refuses silent fresh installs, installs 1.0.0, upgrades it, opens the profile, reinstalls, refuses a damaged and a cut-short setup file and an install while the app runs, uninstalls silently, and installs again for the same profile. `scripts/release/windows.ps1` rehearses the real updates from 1.0.0 and 1.2.0.
+The engine's rules, command line, file format and a whole install, update, rollback and uninstall against a stand-in registry run with `cargo test -p invid-setup` on Linux and Windows. `native/packaging/windows/test-installed.ps1` runs on GitHub's disposable Windows machines, in the pull-request check (`ci.yml`, with the debug app) and in **Windows x64 installer**: it refuses silent fresh installs, installs 1.0.0, upgrades it, opens the profile, reinstalls, refuses a damaged and a cut-short setup file and an install while the app runs, uninstalls silently, and installs again for the same profile. `scripts/release/windows.ps1` rehearses the real updates from 1.0.0 and the previous stable release.
 
 To build it on Windows:
 

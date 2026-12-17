@@ -1,7 +1,7 @@
 name: CI
 
 # Validate the bridge frontend and the shipping native workspace on PRs
-# and repeat on the exact master commit before signing.
+# and repeat on master; release promotion accepts equivalent-tree PR evidence.
 on:
   pull_request:
   push:
@@ -45,12 +45,34 @@ jobs:
       - run: npm run test:unit
       - run: bash scripts/test-upgrade-feed.sh
       - run: python3 -B -m unittest discover -s scripts/release
-      - run: npx playwright install --with-deps chromium
+      - run: python3 -B scripts/release/bump.py --check
+      - name: Installed Playwright version
+        id: playwright
+        run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        id: chromium
+        with:
+          path: ~/.cache/ms-playwright
+          key: chromium-${{ runner.os }}-${{ steps.playwright.outputs.version }}
+      - run: npx playwright install-deps chromium
+      - run: npx playwright install chromium
+        if: steps.chromium.outputs.cache-hit != 'true'
+      - name: Record the actual tested checkout tree
+        run: |
+          python3 -c 'import json, subprocess; print(json.dumps({"tree_sha": subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()}))' > tree.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ci-tree
+          path: tree.json
+          if-no-files-found: error
       # Type-checks and builds both frontends, then runs the browser suite.
       # tests/e2e/voice.spec.ts skips itself: it needs a voice server checkout.
       - run: npm run test:e2e
 
   native:
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld.exe
+      INVID_TEST_REQUIRE_CODEC: '1'
     runs-on: windows-2025
     timeout-minutes: 60
     defaults:
@@ -61,6 +83,10 @@ jobs:
         with:
           persist-credentials: false
       # The release scripts run only after a merge: catch a syntax error here.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: native
+          key: ci-native
       - name: Parse every PowerShell script
         working-directory: .
         shell: pwsh
@@ -108,16 +134,24 @@ jobs:
           if-no-files-found: warn
 
   native-linux:
+    env:
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y libpulse-dev libopus-dev libdbus-1-dev libpipewire-0.3-dev libclang-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: src-tauri/engine
+          key: ci-native-linux
+      - run: sudo apt-get update && sudo apt-get install -y libpulse-dev libopus-dev libdbus-1-dev libpipewire-0.3-dev libclang-dev mold
       - run: cargo test --locked --manifest-path src-tauri/engine/Cargo.toml
 
   session-policy:
+    env:
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
     # Public pull requests stay on disposable hosted infrastructure.
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -128,7 +162,11 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y libpulse-dev libopus-dev gnome-keyring dbus-x11 libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libfontconfig1-dev libfreetype-dev libpipewire-0.3-dev libclang-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: native
+          key: ci-session-policy
+      - run: sudo apt-get update && sudo apt-get install -y libpulse-dev libopus-dev gnome-keyring dbus-x11 libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libfontconfig1-dev libfreetype-dev libpipewire-0.3-dev libclang-dev mold
       # Format workspace members, leaving the external legacy engine under its own checks.
       - run: cargo fmt -p invid-core -p invid-shell -p invid-update -p invid-setup --check
       - run: bash ../scripts/check-native-runtime.sh
@@ -156,6 +194,8 @@ jobs:
 
   # Keep legacy bridge checks for changes affecting the migration source.
   bridge-windows:
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld.exe
     needs: frontend
     if: needs.frontend.outputs.native == 'true'
     runs-on: windows-2025
@@ -206,6 +246,8 @@ jobs:
   # The Linux packages (linux-release.yml) build on the same runner. Invid.au
   # Setup is Windows-only, so it is not built here.
   bridge-linux:
+    env:
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
     needs: frontend
     if: needs.frontend.outputs.native == 'true'
     runs-on: ubuntu-22.04
@@ -215,7 +257,7 @@ jobs:
       - name: Install the system libraries Tauri builds against
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev libpulse-dev libdbus-1-dev libpipewire-0.3-dev libclang-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev libpulse-dev libdbus-1-dev libpipewire-0.3-dev libclang-dev mold
       - name: Install Rust
         run: |
           rustup update stable --no-self-update

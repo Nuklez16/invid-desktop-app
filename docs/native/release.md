@@ -1,34 +1,42 @@
 # Releasing the desktop
 
-`scripts/release/desktop.py` builds, rehearses and publishes a desktop release from the Linux release host. It does not build or change the voice server. (1.1.0 was released together with the server; see [paired-release.md](paired-release.md).)
+The Linux release host orchestrates a desktop release. The voice server has its own release; it is not published here.
 
-## Before
+## Prepare and run
 
-1. Set the version in `package.json`, `package-lock.json`, `native/shell/Cargo.toml`, `native/setup/Cargo.toml`, `native/Cargo.lock` and `VERSION` in `scripts/release/fixture.py`. Set `PREVIOUS` and `PREVIOUS_DIGESTS` there to the version and package hashes the stable feeds offer now.
-2. Write `docs/native/<version>-notes.md`. It becomes the GitHub release text, so list what was not tested.
-3. Open a pull request from `develop` to `master`. The owner merges it with a merge commit once its checks pass. The merge is the release authorisation.
+1. On clean `develop`, run `python3 -B scripts/release/bump.py X.Y.Z`. It updates the native and npm versions, reads both live stable feeds for `PREVIOUS` and package digests, and creates missing notes from commits since the last reachable tag. Review the notes, record validation and untested behavior, then commit and push.
+2. Open the release PR from `develop` to `master`. Master must require `frontend`, `native`, `native-linux`, and `session-policy`, with **Require branches to be up to date** enabled. Bring master into develop before the final candidate if necessary.
+3. Run `python3 -B scripts/release/desktop.py --pr N --watch`. It starts the unsigned Windows/Linux builds for the PR head and local host checks concurrently. It publishes nothing.
+4. In another terminal run `python3 -B scripts/release/desktop.py --pr N --merge`. Inspect the PR, head SHA and checks; type the PR number. Only the owner's token is accepted. The owner's merge commit remains the release authorization.
+5. The watcher dispatches signing on master with the unsigned `candidate_run` receipts. Run `python3 -B scripts/release/desktop.py --pr N --approve-signing` when signing is waiting. Inspect and type the displayed run IDs. This approves only those runs' `production-signing` deployments.
+6. Wait for rehearsals and host checks, then run `python3 -B scripts/release/desktop.py --pr N --publish`.
 
-## Commands
+`python3 -B scripts/release/bump.py --check` validates all tracked version fields, previous-release metadata and release notes offline without writing. Bumping reads live feeds; CI deliberately does not depend on a feed that changes after release.
 
-```sh
-python3 -B -m unittest discover -s scripts/release
-python3 -B scripts/release/desktop.py                       # reads the public feeds only
-python3 -B scripts/release/desktop.py --pr N --watch        # builds, signs and rehearses; publishes nothing
-python3 -B scripts/release/desktop.py --pr N --publish      # the same checks, then publishes
-```
-
-Builds and rehearsals that already passed for the same revision are not repeated. Their run IDs and package hashes are kept in `~/.local/state/invid-release/<version>/`.
+Without `--pr`, `desktop.py` only reads the public bridge and previous stable feeds.
 
 ## What must pass before anything is published
 
-- The merge is the owner's, its contents are exactly the reviewed `develop`, and `master`'s own checks passed.
-- The Windows and Linux packages are built and signed from that commit, and their signatures and hashes are right.
-- The installed app updates itself on disposable Windows and Linux machines, from 1.0.0 and from the previous release. Each refuses a damaged download first, then installs the signed one and reopens the same protected profile.
-- `test-native-desktop.sh`, `test-native-profile.sh` and `test-native-accessibility.sh` pass on the release host.
-- The three 1.0.0 `latest.json` feeds have not changed, and each stable feed offers the expected previous release.
+- The PR is from this repository's develop to master, the owner's merge is current master, and its git tree is exactly the reviewed head's tree. The head must contain master's previous commit. Strict branch protection and all successful PR CI jobs are required. Master push CI continues but is not a second release gate for identical contents.
+- Both unsigned candidate workflows were dispatched on develop by the owner, triggered by the owner, and succeeded. Each manifest records version, head SHA, tree SHA, and hashes of packages and fixtures. Provenance checks compare full git tree SHAs, with no excluded paths, and verify every carried file.
+- Signing runs are owner-started and owner-triggered dispatches on master. They use hosted runners and the `production-signing` environment, with Nuklez16 as its only required reviewer, owner self-review enabled and administrator bypass disabled. The environment permits only master. The signing key exists only there. The owner must explicitly approve; no script approves automatically.
+- Windows package/installer checks, Linux payload/upgrade checks, and Ubuntu/Fedora install checks pass. Reusing a candidate skips its build job, not the checks it already passed. Linux install checks run again on the promoted artifact. Workspace tests are skipped only with successful CI evidence of the actual identical checkout tree; missing evidence runs them.
+- Signed updates are rehearsed from PREVIOUS on all five targets, and from 1.0.0 on Windows 2022 plus all three Linux package kinds: nine installed jobs. Only the redundant 1.0.0/Windows 2025 cell is removed; PREVIOUS still covers Windows 2025. Every cell refuses a damaged download before installing valid bytes and reopening the same protected profile.
+- `test-native-desktop.sh`, `test-native-profile.sh`, and `test-native-accessibility.sh` pass on the release host. They run concurrently with GitHub work, each with isolated test profiles and a log.
+- The package signatures and checksums match; the three legacy 1.0.0 `latest.json` feeds remain unchanged; stable feeds still offer the rehearsed previous release (or this exact release on a retry).
 
-The GitHub release goes up first, then the Linux and Windows `stable-v1.json` feeds. Every public file is downloaded again and compared.
+All host futures must succeed. Immediately before publication the bridge checks and owner-merge approval checks run again. GitHub release assets are read back before publishing the release, then Linux and Windows feeds are published and every public file is downloaded and compared.
 
-## If it stops part-way
+## Receipts and recovery
 
-Find out which of the GitHub release and the two feeds are public before doing anything else. Run the same command again for a passing fault such as a network error. Never replace a published version with different files; fix the fault and release a new version. Do not downgrade installed apps.
+State is private to the owner at `~/.local/state/invid-release/<version>/<head-sha>/`. It contains candidate/signing/rehearsal run IDs, bound artifact hashes, local-check success receipts and logs, and a checksum-bound copy of the verifier. Successful builds and local checks are reused. A changed revision uses separate state. Run status is polled every 15 seconds; merge status every 60 seconds.
+
+A failed script prints its log path and receives no success receipt. Fix the cause and rerun the command. For a failed workflow, rerun only failed jobs through GitHub, preserving successful builds and the existing run ID. Changed or expired artifacts stop promotion; do not silently rebuild a passing candidate or replace its receipt. A changed source tree needs a newly reviewed candidate. Never change a published version's bytes.
+
+The orchestration lock prevents simultaneous promotions. Merge and signing approval commands are independent control operations, so they work while another terminal watches. They revalidate provenance after typed confirmation. If publication stops part-way, inspect the GitHub release and both feeds before retrying the same command; every retry must use the same files.
+
+## Performance and audit
+
+The source audit found no explicit git SHA, branch, or build-time injection in tracked build.rs files, Rust env!/option_env! uses, or packaging scripts. Versions come from tracked manifests. This is not a claim of reproducible package archives: the optimization signs the same stored package bytes, rather than rebuilding them.
+
+Rust caches are separate per CI/signing job. Linux workflow builds use mold; local linker configuration is unchanged. Windows rust-lld must pass the existing GPUI and installer checks. Chromium is cached by the installed Playwright version; system dependencies are installed every run. Session-policy stays together because the measured Windows job dominates elapsed CI time.
