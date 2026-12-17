@@ -43,7 +43,7 @@ export AWS_DEFAULT_REGION=auto AWS_REQUEST_CHECKSUM_CALCULATION=WHEN_REQUIRED AW
 read -r branch conclusion sha workflow < <(gh run view "$run_id" --repo "$repo" --json headBranch,conclusion,headSha,workflowName \
   -q '"\(.headBranch) \(.conclusion) \(.headSha) \(.workflowName | gsub(" "; "_"))"')
 case $workflow in
-  Windows_x64_installer | Windows_x64_update) artifact=invid-desktop-windows-x64 publish=scripts/publish-windows-update.sh ;;
+  Windows_x64_installer) artifact=invid-desktop-windows-x64 publish=scripts/publish-windows-update.sh ;;
   Linux_x64_packages) artifact=invid-desktop-linux-x64 publish=scripts/publish-linux-update.sh ;;
   *) printf 'Run %s is "%s", not a Windows or Linux build.\n' "$run_id" "${workflow//_/ }" >&2; exit 1 ;;
 esac

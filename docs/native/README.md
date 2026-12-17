@@ -42,7 +42,7 @@ Windows 10/11, Ubuntu and Fedora KDE Wayland remain unvalidated. Distribution ve
 
 ## 0.7.0 source index
 
-* **.github/workflows** — ci.yml, linux-release.yml, windows-release.yml, windows-update.yml
+* **.github/workflows** — ci.yml, linux-release.yml, windows-release.yml
 * **scripts** — install-colrv1-emoji.sh, publish-linux-update.sh, publish-local.sh, publish-windows-update.sh, smoke-linux-share.sh, smoke-linux-video.sh, smoke-linux-voice.sh, smoke-linux.sh, tray-icons.py
 * **src** — main.tsx, vite-env.d.ts
 * **src-tauri** — build.rs

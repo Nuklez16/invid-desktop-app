@@ -7,13 +7,14 @@ on:
         description: Sign the tested master candidate after production-signing approval
         type: boolean
         default: false
-      smoke_run:
-        description: Reuse an unsigned develop build with the same package sources for install checks
+      candidate_run:
+        description: Successful unsigned develop run with exactly the same git tree
         type: string
         default: ''
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: linux-release-${{ github.ref }}
@@ -21,10 +22,12 @@ concurrency:
 
 jobs:
   linux-x64:
+    env:
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
     if: >-
       github.actor == github.repository_owner && github.triggering_actor == github.repository_owner &&
       ((github.ref == 'refs/heads/develop' && !inputs.signed_candidate) ||
-      (github.ref == 'refs/heads/master' && inputs.signed_candidate && inputs.smoke_run == ''))
+      (github.ref == 'refs/heads/master' && inputs.signed_candidate)) && inputs.candidate_run == ''
     permissions:
       actions: read
       contents: read
@@ -35,74 +38,69 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
-      - name: Reuse an earlier unsigned develop build for install checks
-        if: inputs.smoke_run != ''
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SMOKE_RUN: ${{ inputs.smoke_run }}
-        run: |
-          [[ $SMOKE_RUN =~ ^[1-9][0-9]*$ ]]
-          source=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SMOKE_RUN" --jq '
-            select(.head_branch == "develop" and .event == "workflow_dispatch" and .status == "completed" and
-              .path == ".github/workflows/linux-release.yml" and .actor.login == .repository.owner.login and
-              .triggering_actor.login == .repository.owner.login) | .head_sha')
-          [[ $source =~ ^[0-9a-f]{40}$ ]]
-          test "$(gh run view "$SMOKE_RUN" --repo "$GITHUB_REPOSITORY" --json jobs \
-            --jq '.jobs[] | select(.name == "linux-x64") | .conclusion')" = success
-          git fetch --no-tags --depth=1 origin "$source"
-          if ! git diff --quiet "$source" HEAD -- . ':(exclude).github/workflows/linux-release.yml' ':(exclude)native/packaging/linux/test-installed.sh'; then
-            echo 'The source tree changed outside the Linux install tests. Build a new candidate.' >&2
-            exit 1
-          fi
-          gh run download "$SMOKE_RUN" --repo "$GITHUB_REPOSITORY" --name invid-desktop-linux-x64 --dir linux-artifact
-          gh run download "$SMOKE_RUN" --repo "$GITHUB_REPOSITORY" --name invid-desktop-linux-x64-profile-fixture \
-            --dir native/target/x86_64-unknown-linux-gnu/debug/examples
-          shopt -s nullglob
-          signatures=(linux-artifact/*.sig)
-          [[ ${#signatures[@]} == 0 ]]
-          (cd linux-artifact && sha256sum --strict --check ./*.sha256)
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
-        if: inputs.smoke_run == ''
         with:
           node-version-file: .nvmrc
       - name: Install the native build and packaging dependencies
-        if: inputs.smoke_run == ''
         run: |
           sudo apt-get update
-          sudo apt-get install -y libpulse-dev libopus-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libfontconfig1-dev libfreetype-dev libpipewire-0.3-dev libclang-dev rpm dpkg-dev cpio
+          sudo apt-get install -y libpulse-dev libopus-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libfontconfig1-dev libfreetype-dev libpipewire-0.3-dev libclang-dev mold rpm dpkg-dev cpio
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        if: inputs.smoke_run == ''
         with:
           workspaces: native
           key: release-x86_64-unknown-linux-gnu
       - name: Check the native runtime dependency graph
-        if: inputs.smoke_run == ''
         run: scripts/check-native-runtime.sh
+      - name: Find successful CI for this tree
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/release/provenance.py ci
       - name: Test the native workspace
-        if: inputs.smoke_run == ''
+        if: steps.ci.outputs.matched != 'true'
         working-directory: native
         run: cargo test --locked --workspace --target x86_64-unknown-linux-gnu
       - name: Build the GPUI release and the protected-profile fixture
-        if: inputs.smoke_run == ''
         working-directory: native
         run: |
           cargo build --locked --release --target x86_64-unknown-linux-gnu -p invid-shell --bin invid-shell
           cargo build --locked --target x86_64-unknown-linux-gnu -p invid-core --example seed_profile
       - name: Package the DEB, RPM and AppImage
-        if: inputs.smoke_run == ''
         run: native/packaging/linux/build-release.sh native/target/x86_64-unknown-linux-gnu/release/invid-shell linux-artifact
       - name: Check the extracted native payloads and upgrade guards
-        if: inputs.smoke_run == ''
         run: native/packaging/test-linux.sh native/target/x86_64-unknown-linux-gnu/release/invid-shell linux-artifact
       - name: Exercise dpkg's 1.0.0 upgrade, rollback, reinstall and removal
-        if: inputs.smoke_run == ''
         run: |
           bridge="$RUNNER_TEMP/Invid.Desktop_1.0.0_amd64.deb"
           curl --fail --silent --show-error --location --retry 3 --max-time 120 \
             https://github.com/Nuklez16/invid-desktop-app/releases/download/v1.0.0/Invid.Desktop_1.0.0_amd64.deb --output "$bridge"
           printf '69b38983dc243b7938805ffb9ff3f2ffdebbfaa3bf26537ee78b070a53b3d0c6  %s\n' "$bridge" | sha256sum --strict --check
           sudo native/packaging/linux/test-upgrade.sh "$bridge" linux-artifact/*.deb "$(node -p "require('./package.json').version")"
+      - name: Record unsigned candidate provenance
+        run: python scripts/release/provenance.py create linux
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: invid-candidate-linux
+          path: candidate/
+          if-no-files-found: error
+
+  provenance:
+    needs: linux-x64
+    if: >-
+      always() && !cancelled() && github.event_name == 'workflow_dispatch' &&
+      github.actor == github.repository_owner && github.triggering_actor == github.repository_owner &&
+      ((inputs.candidate_run == '' && needs.linux-x64.result == 'success') ||
+       (inputs.candidate_run != '' && github.ref == 'refs/heads/master' && inputs.signed_candidate))
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Verify run, tree and every candidate byte
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_RUN: ${{ inputs.candidate_run || github.run_id }}
+        run: python3 scripts/release/provenance.py promote linux "$CANDIDATE_RUN"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ${{ inputs.signed_candidate && 'invid-desktop-linux-x64-unsigned' || 'invid-desktop-linux-x64' }}
@@ -111,11 +109,12 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: invid-desktop-linux-x64-profile-fixture
-          path: native/target/x86_64-unknown-linux-gnu/debug/examples/seed_profile
+          path: profile-fixture/
           if-no-files-found: error
 
   ubuntu:
-    needs: linux-x64
+    needs: provenance
+    if: ${{ !cancelled() && needs.provenance.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -148,7 +147,8 @@ jobs:
           sudo apt-get remove -y invid-desktop
 
   fedora:
-    needs: linux-x64
+    needs: provenance
+    if: ${{ !cancelled() && needs.provenance.result == 'success' }}
     runs-on: ubuntu-24.04
     container: registry.fedoraproject.org/fedora@sha256:540a478fc25d266a6c63f13050b6dfd6232e9937c8af9025e7eb3c4e6e7d8a51
     timeout-minutes: 20
@@ -182,9 +182,13 @@ jobs:
 
   sign:
     if: >-
-      github.ref == 'refs/heads/master' && inputs.signed_candidate && inputs.smoke_run == '' &&
+      !cancelled() && needs.provenance.result == 'success' &&
+      needs.ubuntu.result == 'success' && needs.fedora.result == 'success' &&
+      github.ref == 'refs/heads/master' && inputs.signed_candidate &&
       github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
-    needs: [linux-x64, ubuntu, fedora]
+    needs: [provenance, ubuntu, fedora]
+    env:
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
     environment: production-signing
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -196,6 +200,11 @@ jobs:
         with:
           node-version-file: .nvmrc
       - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: sudo apt-get update && sudo apt-get install -y mold
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: native
+          key: sign-linux-invid-update
       - run: cargo build --locked --release -p invid-update
         working-directory: native
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093

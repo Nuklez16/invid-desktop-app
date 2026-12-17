@@ -132,3 +132,62 @@ class Gates(unittest.TestCase):
             Path(marker).touch()
             self.assertEqual(stage.answer(stage.feed)[1], mark + "restarted")
             self.assertIsNone(stage.answer("/other"))
+
+
+class ResumeAndControls(unittest.TestCase):
+    @patch.object(desktop.subprocess, 'run')
+    def test_passed_local_check_is_not_repeated(self, run):
+        run.return_value.returncode = 0
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp)
+            desktop.local_check(state, 'revision', 'test-native-profile.sh')
+            desktop.local_check(state, 'revision', 'test-native-profile.sh')
+            self.assertEqual(run.call_count, 1)
+            with self.assertRaises(RuntimeError):
+                desktop.local_check(state, 'other', 'test-native-profile.sh')
+
+    @patch.object(desktop.subprocess, 'run')
+    def test_failure_has_log_and_no_receipt(self, run):
+        run.return_value.returncode = 1
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp)
+            with self.assertRaisesRegex(RuntimeError, 'test-native-profile.sh.log'):
+                desktop.local_check(state, 'revision', 'test-native-profile.sh')
+            self.assertFalse((state / 'test-native-profile.sh.json').exists())
+            self.assertTrue((state / 'test-native-profile.sh.log').exists())
+
+    @patch.object(desktop, 'api')
+    def test_ancestry(self, api):
+        api.return_value = {'status': 'ahead'}
+        desktop.contains(desktop.DESKTOP, 'head', 'base')
+        api.return_value = {'status': 'diverged'}
+        with self.assertRaises(RuntimeError):
+            desktop.contains(desktop.DESKTOP, 'head', 'base')
+
+    @patch.object(desktop, 'api')
+    def test_strict_checks_required(self, api):
+        api.return_value = {'required_status_checks': {'strict': True, 'contexts': list(desktop.CI)}}
+        desktop.protected(desktop.DESKTOP)
+        api.return_value['required_status_checks']['strict'] = False
+        with self.assertRaises(RuntimeError):
+            desktop.protected(desktop.DESKTOP)
+
+    @patch.object(desktop, 'owner')
+    @patch.object(desktop, 'signing_gate')
+    @patch.object(desktop, 'ready', return_value='merged')
+    @patch.object(desktop, 'verify_run')
+    @patch.object(desktop, 'api')
+    @patch('builtins.input', return_value='wrong')
+    def test_approval_never_posts_without_confirmation(self, input_, api, verify, ready, gate, owner):
+        api.return_value = [{'environment': {'name': 'production-signing', 'id': 9}, 'current_user_can_approve': True}]
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp)
+            (state / 'windows').write_text('42')
+            with self.assertRaisesRegex(RuntimeError, 'cancelled'):
+                desktop.approve_signing(1, 'head', state)
+        self.assertTrue(all(len(call.args) == 2 for call in api.call_args_list))
+
+    @patch.object(desktop, 'cmd', return_value='not-owner')
+    def test_owner_credentials(self, cmd):
+        with self.assertRaises(RuntimeError):
+            desktop.owner()

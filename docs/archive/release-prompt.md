@@ -1,3 +1,5 @@
+> Archived: use [the desktop release guide](../native/release.md).
+
 # Release prompt: Invid Desktop (Windows and Linux)
 
 For 1.1.0 use the [paired release procedure](../native/paired-release.md). The historical bridge instructions below apply only to earlier releases.

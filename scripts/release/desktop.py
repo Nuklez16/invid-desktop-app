@@ -9,12 +9,15 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 
 sys.dont_write_bytecode = True
+from matrix import combinations
+from provenance import ci_tree_matches
 from fixture import ORIGIN, PACKAGES, PREVIOUS, PREVIOUS_DIGESTS, VERSION, candidate, digest
 
 DESKTOP = Path(__file__).resolve().parents[2]
@@ -27,8 +30,9 @@ LEGACY = {
     "voice-server": "ffd9ae21244ccfc4da9bad9af66d1bb3d9facab1c051c226994145153207b309",
 }
 CI = {"frontend", "native", "native-linux", "session-policy"}
-REHEARSALS = {"provenance"} | {f"installed ({target}, from {old})" for old in ("1.0.0", PREVIOUS) for target in (
-    "windows-2025, windows", "windows-2022, windows", "ubuntu-24.04, deb", "ubuntu-24.04, rpm", "ubuntu-24.04, appimage")}
+REHEARSALS = {"provenance"} | {
+    f"installed ({c['target']['os']}, {c['target']['kind']}, from {c['from']})" for c in combinations()}
+
 
 
 def require(ok, message):
@@ -43,10 +47,10 @@ def cmd(repo, *args, capture=True, data=None):
         return p.stdout.strip()
 
 
-def api(repo, path, body=None):
+def api(repo, path, body=None, method="POST"):
     args = ["gh", "api", f"repos/{OWNER}/{repo.name}/{path}"]
     if body is not None:
-        args += ["--method", "POST", "--input", "-"]
+        args += ["--method", method, "--input", "-"]
     return json.loads(cmd(repo, *args, data=None if body is None else json.dumps(body)) or "null")
 
 
@@ -74,7 +78,7 @@ def check_pr(repo, pr, expected):
     return pr["merge_commit_sha"]
 
 
-def wait_until(check, timeout=7200, interval=30):
+def wait_until(check, timeout=7200, interval=15):
     end = time.monotonic() + timeout
     while True:
         result = check()
@@ -89,11 +93,14 @@ def verify_job_set(jobs, names):
     require(names.issubset(passed), "Missing successful jobs: " + str(names - passed))
 
 
-def verify_run(repo, sha, workflow, number, event, names=()):
+def verify_run(repo, sha, workflow, number, event, names=(), branch="master"):
     run = api(repo, f"actions/runs/{number}")
-    require(run["head_sha"] == sha and run["head_branch"] == "master" and
+    require(run["head_sha"] == sha and run["head_branch"] == branch and
             run["event"] == event and run["path"] == f".github/workflows/{workflow}.yml",
             f"Incorrect build provenance for {number}")
+    if event == "workflow_dispatch":
+        require(run["actor"]["login"] == OWNER and run["triggering_actor"]["login"] == OWNER,
+                "Owner must start and trigger the run")
     if run["status"] != "completed":
         return None
     require(run["conclusion"] == "success", f"Failed run {run['html_url']}")
@@ -103,37 +110,77 @@ def verify_run(repo, sha, workflow, number, event, names=()):
     return number
 
 
+def protected(repo):
+    protection = api(repo, "branches/master/protection")
+    checks = protection["required_status_checks"]
+    require(checks and checks["strict"] and CI <= set(checks["contexts"]),
+            "Master must require all CI checks and up-to-date branches")
+
+
+def owner():
+    require(cmd(DESKTOP, "gh", "api", "user", "--jq", ".login") == OWNER, "Owner credentials required")
+
+
+def signing_gate(repo):
+    environment = api(repo, "environments/production-signing")
+    require(not environment.get("can_admins_bypass", True), "Signing approval must not allow admin bypass")
+    require(any(rule["type"] == "required_reviewers" and
+                any(r["type"] == "User" and r["reviewer"]["login"] == OWNER
+                    for r in rule["reviewers"]) for rule in environment["protection_rules"]),
+            "production-signing must require the owner's approval")
+
+
+def contains(repo, head, base):
+    comparison = api(repo, f"compare/{base}...{head}")
+    require(comparison["status"] in {"ahead", "identical"}, "PR head must contain master's previous commit")
+
+
+def pr_ci(repo, number, expected):
+    runs = api(repo, f"actions/workflows/ci.yml/runs?event=pull_request&head_sha={expected}&per_page=100")["workflow_runs"]
+    for run in runs:
+        if (run["head_branch"] == "develop" and
+                run["conclusion"] == "success"):
+            result = verify_run(repo, expected, "ci", run["id"], "pull_request", CI, "develop")
+            if ci_tree_matches(result, cmd(repo, "git", "rev-parse", expected + "^{tree}")):
+                return result
+    return None
+
+
 def ready(repo, number, expected, wait):
     def check():
         sha = check_pr(repo, api(repo, f"pulls/{number}"), expected)
         if not sha:
             return None
         require(api(repo, "git/ref/heads/master")["object"]["sha"] == sha, "Master changed")
-        require(api(repo, f"git/commits/{sha}")["tree"]["sha"] ==
-                cmd(repo, "git", "rev-parse", expected + "^{tree}"), "Unreviewed merge changes")
-        runs = api(repo, f"actions/workflows/ci.yml/runs?branch=master&event=push&head_sha={sha}")["workflow_runs"]
-        if runs and verify_run(repo, sha, "ci", runs[0]["id"], "push", CI):
+        commit = api(repo, f"git/commits/{sha}")
+        require(commit["tree"]["sha"] == cmd(repo, "git", "rev-parse", expected + "^{tree}"),
+                "Unreviewed merge changes")
+        require(len(commit["parents"]) == 2, "A merge commit is required")
+        contains(repo, expected, commit["parents"][0]["sha"])
+        protected(repo)
+        if pr_ci(repo, number, expected):
             return sha
     return wait_until(check, timeout=86400 if wait else 0, interval=60)
 
 
-def dispatch(repo, sha, workflow, inputs, names, state, key):
+def dispatch(repo, sha, workflow, inputs, names, state, key, branch="master"):
     def runs():
-        return api(repo, f"actions/workflows/{workflow}.yml/runs?head_sha={sha}&branch=master&event=workflow_dispatch")["workflow_runs"]
+        return api(repo, f"actions/workflows/{workflow}.yml/runs?head_sha={sha}&branch={branch}&event=workflow_dispatch")["workflow_runs"]
     receipt = state / key
     if receipt.exists():
         number = int(receipt.read_text())
     else:
+        require(api(repo, "git/ref/heads/" + branch)["object"]["sha"] == sha, "Dispatch branch changed")
         previous = {r["id"] for r in runs()}
-        api(repo, f"actions/workflows/{workflow}.yml/dispatches", {"ref": "master", "inputs": inputs})
+        api(repo, f"actions/workflows/{workflow}.yml/dispatches", {"ref": branch, "inputs": inputs})
         def new_run():
             found = [r["id"] for r in runs() if r["id"] not in previous and r["actor"]["login"] == OWNER]
             require(len(found) < 2, "Concurrent release dispatches")
             return found[0] if found else None
         number = wait_until(new_run, timeout=180, interval=5)
-        receipt.write_text(str(number))
+        atomic(receipt, str(number))
     print(key, number, flush=True)
-    return wait_until(lambda: verify_run(repo, sha, workflow, number, "workflow_dispatch", names))
+    return wait_until(lambda: verify_run(repo, sha, workflow, number, "workflow_dispatch", names, branch))
 
 
 def download(repo, number, name, target):
@@ -225,35 +272,132 @@ def previous_feed(prefix):
                     f"Unexpected {PREVIOUS} package for {kind}")
 
 
+def atomic(path, text):
+    temp = path.with_suffix(path.suffix + ".tmp")
+    temp.write_text(text)
+    temp.replace(path)
+
+
+def local_check(state, revision, name):
+    receipt = state / (name + ".json")
+    saved_binary = state / "invid-update"
+    binary = DESKTOP / "native/target/release/invid-update"
+    if receipt.exists():
+        saved = json.loads(receipt.read_text())
+        require(saved["revision"] == revision, "Local receipt revision mismatch")
+        if name == "invid-update":
+            require(saved_binary.is_file() and digest(saved_binary) == saved["sha256"],
+                    "Saved verifier changed or disappeared")
+            binary.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(saved_binary, binary)
+        return
+    command = (["cargo", "build", "--manifest-path", "native/Cargo.toml", "--locked", "--release",
+                "-p", "invid-update"] if name == "invid-update" else ["bash", "scripts/" + name])
+    log = state / (name + ".log")
+    env = dict(os.environ)
+    env["RUSTFLAGS"] = "-L " + str(DESKTOP / "native/target/local-lib")
+    env["LD_LIBRARY_PATH"] = str(DESKTOP / "native/target/local-lib")
+    with log.open("w") as output:
+        result = subprocess.run(command, cwd=DESKTOP, stdout=output, stderr=subprocess.STDOUT, env=env)
+    require(result.returncode == 0, f"{name} failed; see {log}")
+    saved = {"revision": revision}
+    if name == "invid-update":
+        shutil.copy2(binary, saved_binary)
+        saved["sha256"] = digest(saved_binary)
+    atomic(receipt, json.dumps(saved))
+
+
+def merge_pr(number, expected):
+    owner()
+    protected(DESKTOP)
+    pr = api(DESKTOP, f"pulls/{number}")
+    require(check_pr(DESKTOP, pr, expected) is None, "PR is already merged")
+    master = api(DESKTOP, "git/ref/heads/master")["object"]["sha"]
+    contains(DESKTOP, expected, master)
+    require(pr_ci(DESKTOP, number, expected), "Release PR CI must pass")
+    print(pr["html_url"], "head", expected, flush=True)
+    cmd(DESKTOP, "gh", "pr", "checks", str(number), capture=False)
+    require(input("Type the PR number to merge: ").strip() == str(number), "Merge cancelled")
+    require(check_pr(DESKTOP, api(DESKTOP, f"pulls/{number}"), expected) is None, "PR changed")
+    require(api(DESKTOP, "git/ref/heads/master")["object"]["sha"] == master, "Master changed")
+    require(pr_ci(DESKTOP, number, expected), "Release PR CI changed")
+    result = api(DESKTOP, f"pulls/{number}/merge", {"merge_method": "merge", "sha": expected}, method="PUT")
+    require(result["merged"], "GitHub refused the merge")
+
+
+def approve_signing(number, expected, state):
+    owner()
+    revision = ready(DESKTOP, number, expected, False)
+    signing_gate(DESKTOP)
+    pending = {}
+    for platform in ("windows", "linux"):
+        receipt = state / platform
+        if not receipt.exists():
+            continue
+        run_id = int(receipt.read_text())
+        verify_run(DESKTOP, revision, platform + "-release", run_id, "workflow_dispatch")
+        deployments = api(DESKTOP, f"actions/runs/{run_id}/pending_deployments")
+        ids = [d["environment"]["id"] for d in deployments
+               if d["environment"]["name"] == "production-signing" and d["current_user_can_approve"]]
+        if ids:
+            pending[run_id] = ids
+            print(f"https://github.com/{OWNER}/{DESKTOP.name}/actions/runs/{run_id}")
+    require(pending, "No signing runs await owner approval")
+    confirmation = " ".join(map(str, sorted(pending)))
+    require(input(f"Type these run IDs to approve signing ({confirmation}): ").strip() == confirmation,
+            "Signing approval cancelled")
+    require(ready(DESKTOP, number, expected, False) == revision, "Release changed")
+    for run_id, ids in pending.items():
+        deployments = api(DESKTOP, f"actions/runs/{run_id}/pending_deployments")
+        require(ids == [d["environment"]["id"] for d in deployments
+                       if d["environment"]["name"] == "production-signing" and d["current_user_can_approve"]],
+                "Pending deployment changed")
+        api(DESKTOP, f"actions/runs/{run_id}/pending_deployments",
+            {"environment_ids": ids, "state": "approved", "comment": "Owner confirmed signing of reviewed release"})
+
+
 def promote(args, state, scratch, expected):
     def approval(wait=False):
         require(baseline(DESKTOP) == expected, "Local revision changed")
         return ready(DESKTOP, args.pr, expected, wait)
 
-    revision = approval(args.watch)
-    require(cmd(DESKTOP, "gh", "api", "user", "--jq", ".login") == OWNER, "Owner credentials required")
+    owner()
+    signing_gate(DESKTOP)
     require(NOTES.is_file(), "Write the release notes first")
+    pr = api(DESKTOP, f"pulls/{args.pr}")
+    merged = check_pr(DESKTOP, pr, expected)
+    require(merged or args.watch, "PR is not merged; use --watch to prepare candidates")
+    protected(DESKTOP)
     bridges()
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        local = {script: pool.submit(local_check, state, expected, script)
+                 for script in ("invid-update", "test-native-desktop.sh", "test-native-profile.sh",
+                                "test-native-accessibility.sh")}
+        candidates = {p: pool.submit(dispatch, DESKTOP, expected, p + "-release",
+                      {"signed_candidate": False}, {p + "-x64", "provenance"} |
+                      ({"ubuntu", "fedora"} if p == "linux" else set()), state,
+                      p + "-candidate", "develop") for p in ("windows", "linux")}
+        candidate_runs = {p: job.result() for p, job in candidates.items()}
+        revision = approval(args.watch)
         jobs = {p: pool.submit(dispatch, DESKTOP, revision, p + "-release",
-                {"signed_candidate": True}, {"sign"}, state, p) for p in ("windows", "linux")}
+                {"signed_candidate": True, "candidate_run": str(candidate_runs[p])},
+                {"provenance", "sign"} | ({"ubuntu", "fedora"} if p == "linux" else set()),
+                state, p) for p in ("windows", "linux")}
         runs = {p: job.result() for p, job in jobs.items()}
-    files = scratch / "desktop"
-    for p, number in runs.items():
-        download(DESKTOP, number, f"invid-desktop-{p}-x64", files)
+        files = scratch / "desktop"
+        for p, number in runs.items():
+            download(DESKTOP, number, f"invid-desktop-{p}-x64", files)
+        bind_artifacts(state, [files])
+        local["invid-update"].result()
+        feeds, assets = validate_desktop(files)
+        for prefix, feed in feeds.items():
+            if json.loads(public(prefix + "/stable-v1.json")) != feed:
+                previous_feed(prefix)
+        dispatch(DESKTOP, revision, "native-upgrade", {k + "_run": str(v) for k, v in runs.items()},
+                 REHEARSALS, state, "installed")
+        for job in local.values():
+            job.result()
     bind_artifacts(state, [files])
-    cmd(DESKTOP, "cargo", "build", "--manifest-path", "native/Cargo.toml", "--locked", "--release",
-        "-p", "invid-update", capture=False)
-    feeds, assets = validate_desktop(files)
-    for prefix, feed in feeds.items():
-        # A retry may find this release already in one of the feeds.
-        if json.loads(public(prefix + "/stable-v1.json")) != feed:
-            previous_feed(prefix)
-    dispatch(DESKTOP, revision, "native-upgrade", {k + "_run": str(v) for k, v in runs.items()},
-             REHEARSALS, state, "installed")
-    bind_artifacts(state, [files])
-    for script in ("test-native-desktop.sh", "test-native-profile.sh", "test-native-accessibility.sh"):
-        cmd(DESKTOP, "bash", "scripts/" + script, capture=False)
     bridges()
     require(approval() == revision, "Release target changed")
     if not args.publish:
@@ -276,11 +420,16 @@ def promote(args, state, scratch, expected):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pr", type=int, help="The merged develop to master pull request")
-    parser.add_argument("--watch", action="store_true", help="Wait up to 24h for the merge and master's CI")
+    parser.add_argument("--watch", action="store_true", help="Prepare unsigned candidates and wait up to 24h for the owner merge")
     parser.add_argument("--publish", action="store_true", help="Publish once every check has passed")
+    controls = parser.add_mutually_exclusive_group()
+    controls.add_argument("--merge", action="store_true", help="Interactively merge with owner credentials")
+    controls.add_argument("--approve-signing", action="store_true", help="Interactively approve pending signing runs")
     args = parser.parse_args()
+    require(not ((args.merge or args.approve_signing) and (args.watch or args.publish)),
+            "Run merge/approval separately from watch/publish")
     if not args.pr:
-        require(not args.publish, "Name the release PR")
+        require(not (args.publish or args.merge or args.approve_signing), "Name the release PR")
         bridges()
         for prefix in ("linux-x64", "windows-x64"):
             previous_feed(prefix)
@@ -291,6 +440,12 @@ def main():
     os.environ.pop("CARGO_TARGET_DIR", None)
     expected = baseline(DESKTOP)
     state = Path.home() / ".local/state/invid-release" / VERSION / expected
+    if args.merge:
+        merge_pr(args.pr, expected)
+        return
+    if args.approve_signing:
+        approve_signing(args.pr, expected, state)
+        return
     state.mkdir(parents=True, exist_ok=True)
     with (state.parent / "lock").open("a") as lock, tempfile.TemporaryDirectory() as tmp:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
