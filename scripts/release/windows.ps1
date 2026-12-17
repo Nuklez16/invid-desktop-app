@@ -1,6 +1,12 @@
-param([ValidateSet('1.0.0','1.2.2')][string]$From = '1.0.0')
+param([string]$From = '1.0.0', [switch]$PlanOnly)
 # Disposable Actions guest only. Never touch an existing profile.
 $ErrorActionPreference = 'Stop'
+$metadata = & python (Join-Path $PSScriptRoot 'rehearsal.py') windows $From
+if ($LASTEXITCODE) { throw 'Unknown upgrade source.' }
+if ($PlanOnly) { $metadata; return }
+$release = $metadata | ConvertFrom-Json
+$version = $release.version
+$previousVersion = $release.previous
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REPOSITORY -ne 'Nuklez16/invid-desktop-app' -or
     $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -or $env:GITHUB_REF -notin @('refs/heads/master','refs/heads/develop')) { throw 'Expected a hosted signed upgrade rehearsal.' }
 $reg = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Invid Desktop'
@@ -13,15 +19,14 @@ Set-Location $work.FullName
 $bridge = 'Invid.Desktop_1.0.0_x64-setup.exe'
 Invoke-WebRequest "https://github.com/Nuklez16/invid-desktop-app/releases/download/v1.0.0/$bridge" -OutFile $bridge
 if ((Get-FileHash $bridge).Hash -ne 'f99c8145d9a6e736cd8f8e023ba29188b7348ec7566384da2bae01a266df891b') { throw 'Bridge hash mismatch.' }
-$version = & python -c "import sys; sys.path.insert(0, sys.argv[1]); from fixture import VERSION; print(VERSION)" $PSScriptRoot
-if ($LASTEXITCODE -or $version -notmatch '^\d+\.\d+\.\d+$') { throw 'Unknown release version.' }
+if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Unknown release version.' }
 $previous = ''
-if ($From -eq '1.2.2') {
+if ($From -eq $previousVersion) {
     # The published package, reached from 1.0.0 as its users reached it.
     $previous = (New-Item -Type Directory previous).FullName
     foreach ($part in '', '.sig', '.sha256') {
-        $name = "Invid.Desktop_1.2.2_x64-setup.exe$part"
-        Invoke-WebRequest "https://github.com/Nuklez16/invid-desktop-app/releases/download/v1.2.2/$name" -OutFile (Join-Path $previous $name)
+        $name = $release.previous_name + $part
+        Invoke-WebRequest ($release.previous_url + $part) -OutFile (Join-Path $previous $name)
     }
 }
 function Wait-Marker($name) {
@@ -67,16 +72,16 @@ try {
         }
         throw 'Expected one responsive native window.'
     }
-    if ($From -eq '1.2.2') {
+    if ($From -eq $previousVersion) {
         New-Item first-retry -Type File | Out-Null
         Start-Process $exe
         Wait-Marker first-valid
         Wait-Marker first-restarted
         $app = Wait-Window
-        if ((Get-ItemProperty $reg).DisplayVersion -ne '1.2.2') { throw '1.2.2 was not installed.' }
+        if ((Get-ItemProperty $reg).DisplayVersion -ne $previousVersion) { throw "$previousVersion was not installed." }
         $identity = (Get-FileHash "$profile\native-profile-v1.sealed").Hash
         $app.Kill()
-        if (!$app.WaitForExit(10000)) { throw '1.2.2 did not stop.' }
+        if (!$app.WaitForExit(10000)) { throw "$previousVersion did not stop." }
         New-Item advance -Type File | Out-Null
     }
     $before = (Get-FileHash $exe).Hash
