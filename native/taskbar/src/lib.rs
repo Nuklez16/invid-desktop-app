@@ -8,11 +8,52 @@ use windows::{
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
         UI::{
             Shell::{ITaskbarList3, TaskbarList},
-            WindowsAndMessaging::{CreateIcon, DestroyIcon, HICON},
+            WindowsAndMessaging::{
+                CreateIcon, DestroyIcon, HICON, IsIconic, IsWindowVisible, SW_HIDE, SW_RESTORE,
+                SW_SHOW, ShowWindow,
+            },
         },
     },
     core::{HSTRING, Result},
 };
+
+/// Hide the existing window, preserving its session and restore placement.
+#[cfg(windows)]
+pub fn hide_to_tray(window: WindowHandle<'_>, only_if_minimized: bool) -> bool {
+    let RawWindowHandle::Win32(raw) = window.as_raw() else {
+        return false;
+    };
+    let hwnd = HWND(raw.hwnd.get() as *mut _);
+    // SAFETY: the borrowed handle is live for these synchronous UI-thread calls.
+    unsafe {
+        if only_if_minimized && !IsIconic(hwnd).as_bool() {
+            return false;
+        }
+        if !IsWindowVisible(hwnd).as_bool() {
+            return true;
+        }
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        !IsWindowVisible(hwnd).as_bool()
+    }
+}
+
+/// Make a hidden/minimized window visible before GPUI activates it.
+#[cfg(windows)]
+pub fn show_from_tray(window: WindowHandle<'_>) {
+    let RawWindowHandle::Win32(raw) = window.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(raw.hwnd.get() as *mut _);
+    // SAFETY: the borrowed handle is live for these synchronous UI-thread calls.
+    unsafe {
+        let mode = if IsIconic(hwnd).as_bool() {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        };
+        let _ = ShowWindow(hwnd, mode);
+    }
+}
 
 #[cfg(any(windows, test))]
 fn bitmap() -> ([u8; 32], [u8; 1024]) {

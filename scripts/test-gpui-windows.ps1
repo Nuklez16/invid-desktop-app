@@ -133,16 +133,47 @@ try {
         }
         $main = $proc.MainWindowHandle
         Save-Window $main "app-$phase"
-        # Closing keeps the app in the notification area.
-        [void]$proc.CloseMainWindow()
-        $deadline = [DateTime]::UtcNow.AddSeconds(10)
-        while (![InvidWindows]::IsIconic($main)) {
-            if ($proc.HasExited) { throw "Closing ended the app during $phase." }
-            if ([DateTime]::UtcNow -gt $deadline) { throw "Closing did not minimise the window during $phase." }
-            Start-Sleep -Milliseconds 200
+        # Both the native minimize command and close hide the main window,
+        # leaving the same process/profile available through the tray menu.
+        foreach ($action in 'minimize', 'close') {
+            if ($action -eq 'minimize') {
+                # WM_SYSCOMMAND / SC_MINIMIZE is the native title-bar action.
+                if (![InvidWindows]::PostMessage($main, 0x0112, [IntPtr]0xF020, [IntPtr]::Zero)) {
+                    throw 'Could not minimize the app.'
+                }
+            } else {
+                if (![InvidWindows]::PostMessage($main, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)) {
+                    throw 'Could not close the app to the tray.'
+                }
+            }
+            $deadline = [DateTime]::UtcNow.AddSeconds(10)
+            while ([InvidWindows]::IsWindowVisible($main)) {
+                if ($proc.HasExited) { throw "$action ended the app during $phase." }
+                if ([DateTime]::UtcNow -gt $deadline) { throw "$action left the window on the taskbar during $phase." }
+                Start-Sleep -Milliseconds 200
+            }
+            if ($proc.HasExited) { throw "$action ended the app during $phase." }
+            Open-TrayMenu $proc.Id
+            $open = Find-InvidElement $proc.Id 'Open Invid Desktop'
+            $menu = [InvidWindows]::Of($proc.Id) | Where-Object {
+                $_ -ne $main -and [InvidWindows]::IsWindowVisible($_)
+            } | Select-Object -First 1
+            if (!$menu) { throw 'No visible tray menu.' }
+            Save-Window $menu "tray-$phase-$action"
+            $open.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+            $deadline = [DateTime]::UtcNow.AddSeconds(10)
+            while (![InvidWindows]::IsWindowVisible($main) -or [InvidWindows]::IsIconic($main)) {
+                if ($proc.HasExited) { throw 'Restoring the window ended the app.' }
+                if ([DateTime]::UtcNow -gt $deadline) { throw 'Tray Open did not restore the original window.' }
+                Start-Sleep -Milliseconds 200
+            }
+            [void](Find-InvidElement $proc.Id 'Log in')
+            Save-Window $main "restored-$phase-$action"
+            if ((Get-FileHash (Join-Path $root 'native-profile-v1.sealed')).Hash -ne $original) {
+                throw 'Profile changed while hiding/restoring the window.'
+            }
         }
         Open-TrayMenu $proc.Id
-        [void](Find-InvidElement $proc.Id 'Open Invid Desktop')
         $quit = Find-InvidElement $proc.Id 'Quit Invid Desktop'
         $quit.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
         if (!$proc.WaitForExit(10000)) { throw "GPUI still running ten seconds after Quit during $phase." }
@@ -159,7 +190,15 @@ try {
     $preview = 'target/debug/examples/preview.exe'
     if (Test-Path $preview) {
         $preview = (Resolve-Path $preview).Path
-        foreach ($state in $env:INVID_PREVIEW_STATES -split '\s+' | Where-Object { $_ }) {
+        $cases = @($env:INVID_PREVIEW_STATES -split '\s+' | Where-Object { $_ } | ForEach-Object {
+            @{ State = $_; Scale = '100'; Name = "preview-$_" }
+        }) + @(
+            @{ State = 'thread'; Scale = '150'; Name = 'preview-thread-scale150' },
+            @{ State = 'thread'; Scale = '200'; Name = 'preview-thread-scale200' }
+        )
+        foreach ($case in $cases) {
+            $state = $case.State
+            $env:INVID_PREVIEW_SCALE = $case.Scale
             $proc = Start-Process -FilePath $preview -ArgumentList $state, '1000x700' -PassThru
             $deadline = [DateTime]::UtcNow.AddSeconds(45)
             do {
@@ -169,7 +208,7 @@ try {
                 if ([DateTime]::UtcNow -gt $deadline) { throw "No preview window for $state." }
             } until ($proc.MainWindowHandle -ne 0)
             Start-Sleep -Seconds 2
-            Save-Window $proc.MainWindowHandle "preview-$state"
+            Save-Window $proc.MainWindowHandle $case.Name
             $proc.Kill(); $proc.WaitForExit(); $proc.Dispose(); $proc = $null
         }
     }

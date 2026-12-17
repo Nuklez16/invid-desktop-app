@@ -162,6 +162,15 @@ pub fn open_on_launch<V: Render>(
                             handle.update(app, |_, win, cx| {
                                 win.on_window_should_close(cx, move |win, _| {
                                     if available.get() {
+                                        #[cfg(windows)]
+                                        {
+                                            use raw_window_handle::HasWindowHandle;
+                                            if HasWindowHandle::window_handle(&*win).is_ok_and(
+                                                |hwnd| invid_taskbar::hide_to_tray(hwnd, false),
+                                            ) {
+                                                return false;
+                                            }
+                                        }
                                         win.minimize_window();
                                         false
                                     } else {
@@ -189,6 +198,17 @@ pub fn open_on_launch<V: Render>(
             #[cfg(windows)]
             if let Some(handle) = window {
                 use raw_window_handle::HasWindowHandle;
+                // Native minimize controls and keyboard shortcuts all reach this
+                // path. Never hide a window without a working notification icon.
+                cx.update(|app| {
+                    let _ = handle.update(app, |_, win, _| {
+                        if available.get()
+                            && let Ok(hwnd) = HasWindowHandle::window_handle(&*win)
+                        {
+                            invid_taskbar::hide_to_tray(hwnd, true);
+                        }
+                    });
+                });
                 let text = tray.overlay_description();
                 if overlay.0 != text || overlay.1.is_some_and(|due| Instant::now() >= due) {
                     let applied = cx.update(|app| {
@@ -286,7 +306,18 @@ pub fn open_on_launch<V: Render>(
             if requested {
                 if let Some(handle) = window {
                     if cx
-                        .update(|app| handle.update(app, |_, w, _| w.activate_window()))
+                        .update(|app| {
+                            handle.update(app, |_, w, _| {
+                                #[cfg(windows)]
+                                {
+                                    use raw_window_handle::HasWindowHandle;
+                                    if let Ok(hwnd) = HasWindowHandle::window_handle(&*w) {
+                                        invid_taskbar::show_from_tray(hwnd);
+                                    }
+                                }
+                                w.activate_window();
+                            })
+                        })
                         .is_err()
                     {
                         return;

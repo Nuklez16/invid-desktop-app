@@ -14,6 +14,7 @@ pub mod empty;
 pub mod focus;
 pub mod icon;
 pub mod icon_button;
+pub mod images;
 pub mod label;
 pub mod layers;
 pub mod lightbox;
