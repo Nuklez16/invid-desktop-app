@@ -28,6 +28,8 @@ public static class InvidWindows {
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out Rect rect);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr window, uint attribute, out Rect rect, int size);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll", SetLastError = true)] public static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
     public static string ClassOf(IntPtr window) {
@@ -70,10 +72,18 @@ function Find-InvidElement([int]$ProcessId, [string]$Name, [int]$Seconds = 20) {
 }
 
 function Save-Window([IntPtr]$Handle, [string]$Name) {
-    [void][InvidWindows]::SetForegroundWindow($Handle)
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    do {
+        [void][InvidWindows]::SetForegroundWindow($Handle)
+        Start-Sleep -Milliseconds 200
+        if ([DateTime]::UtcNow -gt $deadline) { throw "$Name could not come to the foreground for its screenshot." }
+    } until ([InvidWindows]::GetForegroundWindow() -eq $Handle)
     Start-Sleep -Milliseconds 700
     $rect = [InvidWindows+Rect]::new()
     if (![InvidWindows]::GetWindowRect($Handle, [ref]$rect)) { throw "No window to capture for $Name." }
+    # Exclude the invisible resize border, which can contain another window's pixels.
+    $visible = [InvidWindows+Rect]::new()
+    if ([InvidWindows]::DwmGetWindowAttribute($Handle, 9, [ref]$visible, 16) -eq 0) { $rect = $visible }
     $width = $rect.Right - $rect.Left; $height = $rect.Bottom - $rect.Top
     $image = [System.Drawing.Bitmap]::new($width, $height)
     $graphics = [System.Drawing.Graphics]::FromImage($image)
@@ -199,7 +209,8 @@ try {
         foreach ($case in $cases) {
             $state = $case.State
             $env:INVID_PREVIEW_SCALE = $case.Scale
-            $proc = Start-Process -FilePath $preview -ArgumentList $state, '1000x700' -PassThru
+            # The preview is a console executable; keep its console from covering the UI.
+            $proc = Start-Process -FilePath $preview -ArgumentList $state, '1000x700' -NoNewWindow -PassThru
             $deadline = [DateTime]::UtcNow.AddSeconds(45)
             do {
                 Start-Sleep -Milliseconds 250
