@@ -28,7 +28,8 @@ public static class InvidWindows {
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out Rect rect);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
-    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] public static extern IntPtr GetWindowLongPtr(IntPtr window, int index);
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
     [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr window, uint attribute, out Rect rect, int size);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll", SetLastError = true)] public static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
@@ -53,7 +54,7 @@ public static class InvidWindows {
 $shots = Join-Path $env:RUNNER_TEMP 'invid-ui'
 [void](New-Item -ItemType Directory -Force -Path $shots)
 
-function Find-InvidElement([int]$ProcessId, [string]$Name, [int]$Seconds = 20) {
+function Find-InvidElement([int]$ProcessId, [string]$Name, [int]$Seconds = 20, [switch]$WindowHandle) {
     $match = [System.Windows.Automation.PropertyCondition]::new(
         [System.Windows.Automation.AutomationElement]::NameProperty, $Name)
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
@@ -63,7 +64,10 @@ function Find-InvidElement([int]$ProcessId, [string]$Name, [int]$Seconds = 20) {
             try {
                 $window = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
                 $element = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $match)
-                if ($element) { return $element }
+                if ($element) {
+                    if ($WindowHandle) { return $handle }
+                    return $element
+                }
             } catch [System.Windows.Automation.ElementNotAvailableException] { }
         }
         Start-Sleep -Milliseconds 200
@@ -72,12 +76,14 @@ function Find-InvidElement([int]$ProcessId, [string]$Name, [int]$Seconds = 20) {
 }
 
 function Save-Window([IntPtr]$Handle, [string]$Name) {
-    $deadline = [DateTime]::UtcNow.AddSeconds(5)
-    do {
-        [void][InvidWindows]::SetForegroundWindow($Handle)
-        Start-Sleep -Milliseconds 200
-        if ([DateTime]::UtcNow -gt $deadline) { throw "$Name could not come to the foreground for its screenshot." }
-    } until ([InvidWindows]::GetForegroundWindow() -eq $Handle)
+    [void][InvidWindows]::SetForegroundWindow($Handle)
+    # A synthetic tray notification is not a real input event, so Windows can
+    # refuse foreground activation. Temporarily raise the window for capture
+    # without changing focus, then restore its original topmost state.
+    $wasTopmost = ([InvidWindows]::GetWindowLongPtr($Handle, -20).ToInt64() -band 8) -ne 0
+    if (![InvidWindows]::SetWindowPos($Handle, [IntPtr](-1), 0, 0, 0, 0, 0x13)) {
+        throw "Could not raise $Name for its screenshot."
+    }
     Start-Sleep -Milliseconds 700
     $rect = [InvidWindows+Rect]::new()
     if (![InvidWindows]::GetWindowRect($Handle, [ref]$rect)) { throw "No window to capture for $Name." }
@@ -95,7 +101,14 @@ function Save-Window([IntPtr]$Handle, [string]$Name) {
             for ($x = 5; $x -lt $width; $x += 11) { [void]$colours.Add($image.GetPixel($x, $y).ToArgb()) }
         }
         if ($colours.Count -lt 4) { throw "$Name drew a blank window." }
-    } finally { $graphics.Dispose(); $image.Dispose() }
+    } finally {
+        $graphics.Dispose(); $image.Dispose()
+        if (!$wasTopmost) {
+            if (![InvidWindows]::SetWindowPos($Handle, [IntPtr](-2), 0, 0, 0, 0, 0x13)) {
+                throw "Could not restore $Name after its screenshot."
+            }
+        }
+    }
 }
 
 # The notification area reports a right click to tray-icon's hidden window.
@@ -165,10 +178,7 @@ try {
             if ($proc.HasExited) { throw "$action ended the app during $phase." }
             Open-TrayMenu $proc.Id
             $open = Find-InvidElement $proc.Id 'Open Invid Desktop'
-            $menu = [InvidWindows]::Of($proc.Id) | Where-Object {
-                $_ -ne $main -and [InvidWindows]::IsWindowVisible($_)
-            } | Select-Object -First 1
-            if (!$menu) { throw 'No visible tray menu.' }
+            $menu = Find-InvidElement $proc.Id 'Open Invid Desktop' -WindowHandle
             Save-Window $menu "tray-$phase-$action"
             $open.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
             $deadline = [DateTime]::UtcNow.AddSeconds(10)
