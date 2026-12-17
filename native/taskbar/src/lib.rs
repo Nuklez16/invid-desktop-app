@@ -10,7 +10,7 @@ use windows::{
             Shell::{ITaskbarList3, TaskbarList},
             WindowsAndMessaging::{
                 CreateIcon, DestroyIcon, HICON, IsIconic, IsWindowVisible, SW_HIDE, SW_RESTORE,
-                SW_SHOW, ShowWindow,
+                SW_SHOW, ShowWindowAsync,
             },
         },
     },
@@ -24,7 +24,7 @@ pub fn hide_to_tray(window: WindowHandle<'_>, only_if_minimized: bool) -> bool {
         return false;
     };
     let hwnd = HWND(raw.hwnd.get() as *mut _);
-    // SAFETY: the borrowed handle is live for these synchronous UI-thread calls.
+    // SAFETY: the borrowed handle is live while these UI-thread commands are queued.
     unsafe {
         if only_if_minimized && !IsIconic(hwnd).as_bool() {
             return false;
@@ -32,8 +32,7 @@ pub fn hide_to_tray(window: WindowHandle<'_>, only_if_minimized: bool) -> bool {
         if !IsWindowVisible(hwnd).as_bool() {
             return true;
         }
-        let _ = ShowWindow(hwnd, SW_HIDE);
-        !IsWindowVisible(hwnd).as_bool()
+        ShowWindowAsync(hwnd, SW_HIDE).as_bool()
     }
 }
 
@@ -44,14 +43,14 @@ pub fn show_from_tray(window: WindowHandle<'_>) {
         return;
     };
     let hwnd = HWND(raw.hwnd.get() as *mut _);
-    // SAFETY: the borrowed handle is live for these synchronous UI-thread calls.
+    // SAFETY: the borrowed handle is live while these UI-thread commands are queued.
     unsafe {
         let mode = if IsIconic(hwnd).as_bool() {
             SW_RESTORE
         } else {
             SW_SHOW
         };
-        let _ = ShowWindow(hwnd, mode);
+        let _ = ShowWindowAsync(hwnd, mode);
     }
 }
 
