@@ -1,8 +1,8 @@
 """Isolated HTTPS origin for installed releases and their signed successor.
 
 Normally 1.0.0 is offered the candidate. With a directory holding the published
-1.2.2 package, 1.0.0 is offered that first, and the candidate once the
-"advance" marker exists: the path of everyone who already runs 1.2.2.
+PREVIOUS package, 1.0.0 is offered that first, and the candidate once the
+"advance" marker exists: the path of everyone who already runs PREVIOUS.
 """
 import hashlib
 import json
@@ -26,7 +26,7 @@ PACKAGES = {
             "96ba9acbc2556b3db27495428561d235189e4b876fc6033c586dee88a3436003"),
 }
 
-# The packages the stable feeds offered as 1.2.2.
+# The packages the stable feeds offered as PREVIOUS.
 PREVIOUS_DIGESTS = {
     "windows": "68dd3acdb32f01b754c7f7f87d12cde8ee6046705f713f814f321145fbdbbe45",
     "appimage": "b1a28c22de47eac55affd26b5faa96051007e1844e96b1bc713c00aaa7236c94",

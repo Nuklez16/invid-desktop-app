@@ -2,6 +2,13 @@
 # Only run on disposable Actions guests. A separate display, bus and keyring
 # belong to the test account. TLS traffic never leaves the guest.
 set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+# Resolve inputs without touching the host, also exercised by CI regression tests.
+if [[ ${1:-} == --plan ]]; then
+    shift
+    case ${1:-} in deb|appimage|rpm) ;; *) exit 2 ;; esac
+    exec python3 "$here/rehearsal.py" "$1" "${2:-1.0.0}"
+fi
 [[ $EUID == 0 && ${RUNNER_ENVIRONMENT:-} == github-hosted &&
    ${GITHUB_REPOSITORY:-} == Nuklez16/invid-desktop-app ]]
 case ${GITHUB_REF:-} in
@@ -9,19 +16,20 @@ case ${GITHUB_REF:-} in
     *) exit 1 ;;
 esac
 kind=$1
-# The release the desktop is on when it meets the candidate. 1.2.2 is reached
+# The release the desktop is on when it meets the candidate. PREVIOUS is reached
 # as its users reached it: 1.0.0 updates itself to the published package.
 from=${2:-1.0.0}
 case "$kind" in
     deb|appimage|rpm) ;;
     *) exit 2 ;;
 esac
-case "$from" in
-    1.0.0|1.2.2) ;;
-    *) exit 2 ;;
-esac
+metadata=$(python3 "$here/rehearsal.py" "$kind" "$from" --lines)
+mapfile -t release <<< "$metadata"
+version=${release[0]}
+previous_version=${release[1]}
+previous_name=${release[2]}
+previous_url=${release[3]}
 payload=$(realpath candidate)
-here=$(cd "$(dirname "$0")" && pwd)
 root=$(mktemp -d)
 chmod 755 "$root"
 cp "$here/fixture.py" "$root/"
@@ -34,14 +42,12 @@ from fixture import PACKAGES, Path, digest, sys
 if digest(Path(sys.argv[2])) != PACKAGES[sys.argv[1]][3]:
     raise SystemExit("Bridge digest mismatch")
 PY
-version=$(python3 -c 'from fixture import VERSION; print(VERSION)')
 previous=()
-if [[ $from == 1.2.2 ]]; then
+if [[ $from == "$previous_version" ]]; then
     mkdir previous
-    name=$(python3 -c 'from fixture import PACKAGES, PREVIOUS; import sys; print(PACKAGES[sys.argv[1]][0].format(PREVIOUS))' "$kind")
     for part in "" .sig .sha256; do
         curl --fail --location --silent --show-error --retry 3 --max-time 180 \
-            "https://github.com/Nuklez16/invid-desktop-app/releases/download/v1.2.2/$name$part" -o "previous/$name$part"
+            "$previous_url$part" -o "previous/$previous_name$part"
     done
     previous=("$root/previous")
 fi
@@ -94,13 +100,14 @@ for name in retry first-retry advance; do ln -s "markers/$name" "$name"; done
 runuser -u upgrade -- env HOME=/home/upgrade PATH="$root/bin:$PATH" NO_PROXY=updates.invid.au \
     XDG_RUNTIME_DIR=/home/upgrade/run XDG_DATA_HOME=/home/upgrade/data \
     APPIMAGE_EXTRACT_AND_RUN=1 WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 \
-    bash -ec 'mkdir -m700 "$XDG_RUNTIME_DIR"; exec xvfb-run -a dbus-run-session -- bash -euo pipefail -s -- "$@"' bash "$binary" "$root" "$from" <<'TEST'
+    bash -ec 'mkdir -m700 "$XDG_RUNTIME_DIR"; exec xvfb-run -a dbus-run-session -- bash -euo pipefail -s -- "$@"' bash "$binary" "$root" "$from" "$previous_version" <<'TEST'
 cd "$HOME"
 # Exercise the group-writable directory produced by the bridge with this umask.
 umask 002
 app=$1
 work=$2
 from=$3
+previous_version=$4
 head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --foreground --unlock --components=secrets >/dev/null &
 keyring=$!
 gdbus wait --session --timeout 15 org.freedesktop.secrets
@@ -114,7 +121,7 @@ wait_marker() {
 }
 profile="$XDG_DATA_HOME/au.invid.desktop"
 window() { timeout 45 xdotool search --onlyvisible --sync --name '^Invid$' | head -n1; }
-if [[ $from == 1.2.2 ]]; then
+if [[ $from == "$previous_version" ]]; then
     touch "$work/markers/first-retry"
     setsid "$app" &
     wait_marker first-valid
@@ -124,7 +131,7 @@ if [[ $from == 1.2.2 ]]; then
     identity=$(sha256sum "$profile/native-profile-v1.sealed")
     kill "$pid"
     for _ in {1..60}; do kill -0 "$pid" 2>/dev/null || break; sleep .5; done
-    if kill -0 "$pid" 2>/dev/null; then echo "1.2.2 did not stop" >&2; exit 1; fi
+    if kill -0 "$pid" 2>/dev/null; then echo "$previous_version did not stop" >&2; exit 1; fi
     touch "$work/markers/advance"
 fi
 before=$(sha256sum "$app")
@@ -134,7 +141,7 @@ wait_marker corrupt
 sleep 4
 kill -0 "$old"
 [[ $(sha256sum "$app") == "$before" ]]
-[[ $from == 1.2.2 || ! -e "$profile/handoff-v1.sealed" ]]
+[[ $from == "$previous_version" || ! -e "$profile/handoff-v1.sealed" ]]
 kill -- "-$old"
 wait "$old" || true
 if [[ $from == 1.0.0 ]]; then
@@ -148,7 +155,7 @@ wait_marker restarted
 [[ $(sha256sum "$app") != "$before" ]]
 [[ $(stat -c %a "$profile") == 755 ]]
 cmp "$profile/handoff-v1.sealed" "$profile/native-profile-v1.sealed"
-[[ $from != 1.2.2 || $(sha256sum "$profile/native-profile-v1.sealed") == "$identity" ]]
+[[ $from != "$previous_version" || $(sha256sum "$profile/native-profile-v1.sealed") == "$identity" ]]
 [[ -n $(window) ]]
 kill -0 "$keyring"
 echo "Invid $from refused tampering and reopened the native profile after upgrade."
