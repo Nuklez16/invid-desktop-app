@@ -20,6 +20,7 @@ struct ServerList {
     discovery: std::sync::Arc<Discovery>,
     /// Whether saved servers sync with the account; None before it is chosen.
     sync: Option<bool>,
+    sync_error: Option<invid_core::bookmarks_sync::SyncError>,
     updates: Option<invid_update::Package>,
     manual_update: update::Manual,
     profile: std::sync::Arc<NativeProfile>,
@@ -53,7 +54,14 @@ impl ServerList {
                 {
                     view.sync = Some(on);
                 }
+                // A background sync is deferred while a voice session is open;
+                // Discovery reports that as Network. Do not present it as a
+                // connection failure or hide a previously reported conflict.
+                if choice.is_some() || !matches!(result, Err(SyncError::Network)) {
+                    view.sync_error = result.err();
+                }
                 cx.notify();
+                cx.refresh_windows();
             });
         })
         .detach();
@@ -384,6 +392,7 @@ fn launch(
             alerts: alerts::Alerts::new(&profile),
             discovery: discovery.clone(),
             sync: None,
+            sync_error: None,
             updates,
             manual_update: Default::default(),
             profile: profile.clone(),

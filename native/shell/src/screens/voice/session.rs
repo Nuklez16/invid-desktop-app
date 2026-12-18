@@ -158,6 +158,8 @@ pub struct VoiceSession {
     /// The messages a fixture's screens asked the core to send.
     #[cfg(test)]
     pub asked: std::cell::RefCell<Vec<(String, invid_core::text::Write)>>,
+    #[cfg(test)]
+    pub thread_lists: std::cell::RefCell<Vec<(String, bool)>>,
 }
 
 impl EventEmitter<SessionEvent> for VoiceSession {}
@@ -208,6 +210,8 @@ impl VoiceSession {
             hotkeys: Default::default(),
             #[cfg(test)]
             asked: Default::default(),
+            #[cfg(test)]
+            thread_lists: Default::default(),
         }
     }
 
@@ -431,6 +435,12 @@ impl VoiceSession {
 
     /// Sends a command over the live session; nothing happens without one.
     pub fn send(&self, command: Command) {
+        #[cfg(test)]
+        if let Command::Threads(channel, invid_core::text::Threads::List(archived)) = &command {
+            self.thread_lists
+                .borrow_mut()
+                .push((channel.clone(), *archived));
+        }
         #[cfg(test)]
         if let Command::WriteText(_, body, mode) = &command {
             self.asked.borrow_mut().push((body.clone(), *mode));

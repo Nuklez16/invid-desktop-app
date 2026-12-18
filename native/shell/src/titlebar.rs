@@ -122,7 +122,6 @@ impl TitleBar {
                 .into(),
                 _ => format!("Voice (Ctrl+2){status}").into(),
             };
-            let live = signal != VoiceSignal::Idle;
             let dot: Option<Rgba> = match signal {
                 VoiceSignal::Connected => Some(theme::ONLINE),
                 VoiceSignal::Waiting => Some(theme::WARN),
@@ -135,7 +134,7 @@ impl TitleBar {
                 "lan",
                 "Voice",
                 title,
-                mode == Mode::Voice || live,
+                mode == Mode::Voice,
                 window,
                 cx,
             )
@@ -353,6 +352,7 @@ pub fn brand() -> impl IntoElement {
             Spaced::new("Invid.au")
                 .uppercase()
                 .font(theme::brand_font())
+                .brand_subpixel()
                 .size(sp(18.))
                 .line_height(sp(18.))
                 .tracking(0.1),

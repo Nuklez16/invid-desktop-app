@@ -3122,6 +3122,70 @@ mod tests {
     }
 
     #[gpui::test]
+    fn thread_filters_request_the_selected_list_and_keep_the_draft(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        cx.simulate_input("unfinished message");
+        chat.update(cx, |c, cx| c.open_panel(Panel::Threads, cx));
+        cx.run_until_parked();
+        let archived = cx
+            .debug_bounds("vthreads-archived")
+            .expect("Archived button");
+        cx.simulate_click(archived.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        let requests = chat.read_with(cx, |c, cx| c.session.read(cx).thread_lists.borrow().clone());
+        let channel = chat.read_with(cx, |c, _| c.shown.clone().unwrap());
+        assert_eq!(
+            requests,
+            [(channel.clone(), false), (channel.clone(), true)]
+        );
+        // The filter only changes when the core supplies a successful response.
+        assert!(!chat.read_with(cx, |c, cx| {
+            c.session.read(cx).connected_view().unwrap().text.archived
+        }));
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, cx| {
+                s.live
+                    .as_mut()
+                    .unwrap()
+                    .view
+                    .as_mut()
+                    .unwrap()
+                    .text
+                    .archived = true;
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        let open = cx.debug_bounds("vthreads-open").expect("Open button");
+        cx.simulate_click(open.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            chat.read_with(cx, |c, cx| c
+                .session
+                .read(cx)
+                .thread_lists
+                .borrow()
+                .last()
+                .cloned()),
+            Some((channel, false))
+        );
+        // This harness mounts Chat alone. Use the same focus traversal that
+        // Root's Tab handler supplies in the app, then activate with Enter.
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        // GPUI's button click fires on key release; simulate_keystrokes sends
+        // only key-down events (unlike the text field's Enter handler).
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        assert!(chat.read_with(cx, |c, cx| {
+            c.session.read(cx).thread_lists.borrow().last().unwrap().1
+        }));
+        assert_eq!(text(&chat, cx), "unfinished message");
+    }
+
+    #[gpui::test]
     fn enter_sends_and_the_text_stays_until_it_went(cx: &mut TestAppContext) {
         let (chat, cx) = open(cx);
         cx.simulate_input("hello there");
