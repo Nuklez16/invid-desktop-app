@@ -471,6 +471,36 @@ struct Open {
     write_ok: bool,
 }
 
+/// Only unpin may use the separately loaded pins list: other actions must
+/// target a message in the current channel's loaded history.
+fn action_record(open: &Open, id: u64, action: Action, me: u64) -> Option<Value> {
+    let message = open.raw.get(&id).or_else(|| {
+        matches!(action, Action::Pin(false))
+            .then(|| {
+                open.pins
+                    .as_ref()?
+                    .iter()
+                    .find(|m| m["id"].as_u64() == Some(id) && !m["pinnedAt"].is_null())
+            })
+            .flatten()
+    })?;
+    if message["deleted"] == true {
+        return None;
+    }
+    match action {
+        Action::Delete if message["author"]["id"] == me => {
+            Some(json!({"op":"text.delete","messageId":id}))
+        }
+        Action::Delete => None,
+        Action::Pin(on) => {
+            Some(json!({"op":if on {"message.pin"} else {"message.unpin"},"messageId":id}))
+        }
+        Action::Reaction { emoji, add } => Some(
+            json!({"op":if add {"reaction.add"} else {"reaction.remove"},"messageId":id,"emoji":emoji}),
+        ),
+    }
+}
+
 #[derive(Default)]
 struct State {
     activity: activity::Activity,
@@ -1019,27 +1049,13 @@ impl Text {
             Request::Act(channel, id, action) => {
                 let record = {
                     let state = shared.lock();
-                    let Some(m) = state
-                        .open
-                        .as_ref()
-                        .filter(|o| o.channel == channel)
-                        .and_then(|o| o.raw.get(&id))
-                        .filter(|m| m["deleted"] != true)
-                    else {
+                    let Some(open) = state.open.as_ref().filter(|o| o.channel == channel) else {
                         return;
                     };
-                    match action {
-                        Action::Delete if m["author"]["id"] == shared.me => {
-                            json!({"op":"text.delete","messageId":id})
-                        }
-                        Action::Delete => return,
-                        Action::Pin(on) => {
-                            json!({"op":if on{"message.pin"}else{"message.unpin"},"messageId":id})
-                        }
-                        Action::Reaction { emoji, add } => {
-                            json!({"op":if add{"reaction.add"}else{"reaction.remove"},"messageId":id,"emoji":emoji})
-                        }
-                    }
+                    let Some(record) = action_record(open, id, action, shared.me) else {
+                        return;
+                    };
+                    record
                 };
                 self.spawn(async move {
                     let error = match shared.ask(record).await {
@@ -2351,6 +2367,40 @@ fn merge(into: &mut Value, from: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unpin_accepts_a_pinned_message_outside_loaded_history_only() {
+        let pin = json!({"id": 42, "pinnedAt": "2026-12-01", "author": {"id": 7}});
+        let mut open = Open {
+            saving: false,
+            thread: None,
+            parent: None,
+            threads: None,
+            archived: false,
+            listing: None,
+            pins: Some(vec![pin]),
+            pin_request: None,
+            owner: Arc::new(()),
+            before: None,
+            channel: "channel".into(),
+            raw: BTreeMap::new(),
+            live: HashMap::new(),
+            notice: None,
+            loading: false,
+            sending: false,
+            completed: 0,
+            write_ok: false,
+        };
+        assert_eq!(
+            action_record(&open, 42, Action::Pin(false), 7),
+            Some(json!({"op":"message.unpin", "messageId":42}))
+        );
+        assert!(action_record(&open, 42, Action::Pin(true), 7).is_none());
+        assert!(action_record(&open, 42, Action::Delete, 7).is_none());
+        assert!(action_record(&open, 43, Action::Pin(false), 7).is_none());
+        open.pins.as_mut().unwrap()[0]["deleted"] = json!(true);
+        assert!(action_record(&open, 42, Action::Pin(false), 7).is_none());
+    }
 
     #[test]
     fn a_send_follows_the_group_that_replaces_the_one_it_waited_for() {

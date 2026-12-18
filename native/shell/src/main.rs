@@ -46,18 +46,20 @@ impl ServerList {
             return;
         }
         let job = self.discovery.sync(choice);
+        let discovery = self.discovery.clone();
         cx.spawn(async move |this, cx| {
             let result = job.await;
+            let saved = if choice.is_some() {
+                discovery.sync_choice().await
+            } else {
+                None
+            };
             let _ = this.update(cx, |view, cx| {
-                if let Some(on) = choice
-                    && !matches!(result, Err(SyncError::Storage | SyncError::SignedOut))
-                {
+                if let Some(on) = saved {
                     view.sync = Some(on);
                 }
-                // A background sync is deferred while a voice session is open;
-                // Discovery reports that as Network. Do not present it as a
-                // connection failure or hide a previously reported conflict.
-                if choice.is_some() || !matches!(result, Err(SyncError::Network)) {
+                // Preserve an earlier error when a background sync is deferred.
+                if choice.is_some() || !matches!(result, Err(SyncError::Deferred)) {
                     view.sync_error = result.err();
                 }
                 cx.notify();

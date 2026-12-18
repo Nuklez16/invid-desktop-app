@@ -54,7 +54,7 @@ pub fn render(
 ) -> AnyElement {
     let body = match panel {
         Panel::Search => search(view, cx),
-        Panel::Pins => pins(view),
+        Panel::Pins => pins(view, cx),
         Panel::Threads => threads(view, cx),
         Panel::Log => log(chat, view),
         Panel::Users => users(chat, view, cx),
@@ -242,7 +242,9 @@ fn empty(icon: &'static str, title: &'static str, sub: &'static str) -> AnyEleme
         .into_any_element()
 }
 
-fn card(m: &Message) -> AnyElement {
+fn card(m: &Message, channel: &str, can_manage: bool, cx: &mut Context<Chat>) -> AnyElement {
+    let channel = channel.to_owned();
+    let id = m.id;
     let body = match &m.content {
         Content::Text {
             body, attachments, ..
@@ -296,6 +298,27 @@ fn card(m: &Message) -> AnyElement {
                 .text_color(theme::TEXT_2)
                 .child(body),
         )
+        .when(can_manage, |d| {
+            d.child(
+                div().flex().justify_end().child(
+                    div()
+                        .id(("vpin-actions", id))
+                        .debug_selector(move || format!("vpin-unpin-{id}"))
+                        .child(
+                            crate::ui::Button::new(("vpin-unpin", id), "Unpin")
+                                .small()
+                                .ghost()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.session.read(cx).send(Command::ActText(
+                                        channel.clone(),
+                                        id,
+                                        invid_core::text::Action::Pin(false),
+                                    ));
+                                })),
+                        ),
+                ),
+            )
+        })
         .into_any_element()
 }
 
@@ -455,7 +478,7 @@ fn search(view: &View, cx: &mut Context<Chat>) -> AnyElement {
     out.into_any_element()
 }
 
-fn pins(view: &View) -> AnyElement {
+fn pins(view: &View, cx: &mut Context<Chat>) -> AnyElement {
     match &view.text.pins {
         None => empty("push_pin", "Loading pins…", ""),
         Some(p) if p.is_empty() => empty(
@@ -467,7 +490,14 @@ fn pins(view: &View) -> AnyElement {
             .flex()
             .flex_col()
             .gap(theme::sp(8.))
-            .children(p.iter().map(card))
+            .children(p.iter().map(|m| {
+                card(
+                    m,
+                    view.text.channel.as_deref().unwrap_or_default(),
+                    view.text.can_manage && view.text.channel.is_some(),
+                    cx,
+                )
+            }))
             .into_any_element(),
     }
 }

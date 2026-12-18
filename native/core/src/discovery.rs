@@ -369,7 +369,8 @@ impl Discovery {
     }
 
     /// Record the choice, then sync once when it was turned on. Returns
-    /// whether the saved list changed. Refused while a session is open.
+    /// whether the saved list changed. The choice is saved even while a
+    /// session is open; changing the list is deferred until it ends.
     pub fn sync(
         &self,
         choice: Option<bool>,
@@ -378,12 +379,16 @@ impl Discovery {
         let profile = self.profile.clone();
         let (slot, edits) = (self.slot.clone(), self.edits.clone());
         let job = self.runtime.spawn(async move {
-            // The window shows an open session by its server's position.
-            let _guard = slot.try_lock_owned().map_err(|_| SyncError::Network)?;
-            let _edit = edits.lock_owned().await;
             if let Some(enabled) = choice {
+                let _edit = edits.clone().lock_owned().await;
                 profile.set_sync(enabled).await?;
+                if !enabled {
+                    return Ok(false);
+                }
             }
+            // The window shows an open session by its server's position.
+            let _guard = slot.try_lock_owned().map_err(|_| SyncError::Deferred)?;
+            let _edit = edits.lock_owned().await;
             profile.sync_servers(&crate::account::Site).await
         });
         async move { job.await.map_err(|_| SyncError::Network)? }

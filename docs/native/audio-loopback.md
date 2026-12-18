@@ -2,7 +2,13 @@
 
 This is an analysis aid for [issue #39](https://github.com/Nuklez16/invid-desktop-app/issues/39). Hardware measurements and the TeamSpeak comparison are still outstanding.
 
-Play a series of distinct clicks, more than one second apart, into the first computer's microphone input. On the second computer record both the original click signal (left channel) and the received speaker output (right channel) simultaneously using a stereo recorder or audio interface. The two channels must share one recording clock. Use suitable loopback cables or virtual audio routing; prevent feedback, disable extra monitoring, and ensure neither signal clips. Record the baseline routing delay with the same setup and report it separately. Export uncompressed 16-bit stereo PCM WAV.
+Generate a repeatable mono WAV containing ten clicks two seconds apart:
+
+```sh
+python3 scripts/audio/generate_clicks.py clicks.wav
+```
+
+The generator refuses to overwrite an existing file. `--count`, `--interval` and `--rate` can adjust the number, spacing and sample rate. Play this file into the first computer's microphone input. On the second computer record both the original click signal (left channel) and the received speaker output (right channel) simultaneously using a stereo recorder or audio interface. The two channels must share one recording clock. Use suitable loopback cables or virtual audio routing; prevent feedback, disable extra monitoring, and ensure neither signal clips. Record the baseline routing delay with the same setup and report it separately. Export uncompressed 16-bit stereo PCM WAV.
 
 Run:
 

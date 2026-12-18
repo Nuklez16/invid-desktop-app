@@ -3122,6 +3122,52 @@ mod tests {
     }
 
     #[gpui::test]
+    fn pin_panel_only_offers_unpin_to_managers_and_keeps_draft(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        cx.simulate_input("unfinished message");
+        chat.update(cx, |c, cx| {
+            c.open_panel(Panel::Pins, cx);
+            c.session.update(cx, |s, cx| {
+                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                text.pins = Some(std::sync::Arc::new(vec![super::super::fixtures::message(
+                    42,
+                    (1, "ana"),
+                    "pinned",
+                    1,
+                    false,
+                )]));
+                text.can_manage = false;
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("vpin-unpin-42").is_none());
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, cx| {
+                s.live
+                    .as_mut()
+                    .unwrap()
+                    .view
+                    .as_mut()
+                    .unwrap()
+                    .text
+                    .can_manage = true;
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        let button = cx.debug_bounds("vpin-unpin-42").expect("Unpin button");
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        let channel = chat.read_with(cx, |c, _| c.shown.clone().unwrap());
+        assert_eq!(
+            chat.read_with(cx, |c, cx| c.session.read(cx).unpins.borrow().clone()),
+            vec![(channel, 42)]
+        );
+        assert_eq!(text(&chat, cx), "unfinished message");
+    }
+
+    #[gpui::test]
     fn thread_filters_request_the_selected_list_and_keep_the_draft(cx: &mut TestAppContext) {
         let (chat, cx) = open(cx);
         cx.simulate_input("unfinished message");
