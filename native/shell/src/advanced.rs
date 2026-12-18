@@ -186,6 +186,7 @@ fn sync_error_message(error: invid_core::bookmarks_sync::SyncError) -> &'static 
             "Saved servers changed on another device. Review the saved lists before trying again."
         }
         SyncError::SignedOut => "Sign in to sync saved servers.",
+        SyncError::Deferred => "Sync will resume after you leave voice.",
         SyncError::Network => "Couldn't sync saved servers. Check your connection and try again.",
         SyncError::Storage => "Couldn't save the sync setting on this device.",
         SyncError::Invalid => {

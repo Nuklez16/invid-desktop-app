@@ -160,6 +160,8 @@ pub struct VoiceSession {
     pub asked: std::cell::RefCell<Vec<(String, invid_core::text::Write)>>,
     #[cfg(test)]
     pub thread_lists: std::cell::RefCell<Vec<(String, bool)>>,
+    #[cfg(test)]
+    pub unpins: std::cell::RefCell<Vec<(String, u64)>>,
 }
 
 impl EventEmitter<SessionEvent> for VoiceSession {}
@@ -212,6 +214,8 @@ impl VoiceSession {
             asked: Default::default(),
             #[cfg(test)]
             thread_lists: Default::default(),
+            #[cfg(test)]
+            unpins: Default::default(),
         }
     }
 
@@ -435,6 +439,10 @@ impl VoiceSession {
 
     /// Sends a command over the live session; nothing happens without one.
     pub fn send(&self, command: Command) {
+        #[cfg(test)]
+        if let Command::ActText(channel, id, invid_core::text::Action::Pin(false)) = &command {
+            self.unpins.borrow_mut().push((channel.clone(), *id));
+        }
         #[cfg(test)]
         if let Command::Threads(channel, invid_core::text::Threads::List(archived)) = &command {
             self.thread_lists
