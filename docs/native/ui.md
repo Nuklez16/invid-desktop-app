@@ -140,6 +140,20 @@ dialog 60, viewer 65, overlay 75, menu 80, toast 90.
 
 ## Previews and captures
 
+The thread list offers Open and Archived filters and labels locked threads.
+Search results with no text show an attachment count or explain that the message
+cannot be read on this device. Capture these cases with:
+
+    scripts/capture-native-ui.sh 1280x800 voice-search-matches voice-threads-open voice-threads-archived voice-threads-archived-empty
+
+The Windows CI preview list includes these states and `voice-bar-in-messages`,
+which shows DM navigation selected while voice stays connected. A GPUI test
+clicks both thread filters, checks the requested channel and archive flag, and
+verifies that the current draft survives. These are focused additions to
+[#64](https://github.com/Nuklez16/invid-desktop-app/issues/64) and
+[#76](https://github.com/Nuklez16/invid-desktop-app/issues/76); they do not complete
+the full session-boundary suite or the remaining 1.0.0 screenshot comparisons.
+
 `examples/preview.rs` opens a named state from fixture data with no account,
 keyring or server, with reduced motion so captures are stable:
 

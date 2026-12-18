@@ -166,6 +166,12 @@ pub fn render(
                     })),
                 ),
         )
+        .when_some(
+            (panel == Panel::Threads)
+                .then(|| view.text.channel.clone())
+                .flatten(),
+            |d, channel| d.child(thread_filters(&channel, view.text.archived, cx)),
+        )
         .when(
             panel == Panel::Log && !chat.log_prefs.hidden.is_empty(),
             |d| {
@@ -423,7 +429,16 @@ fn search(view: &View, cx: &mut Context<Chat>) -> AnyElement {
                         .text_size(theme::TEXT_CONTROL)
                         .text_color(theme::TEXT_2)
                         .child(
-                            gpui::StyledText::new(hit.snippet.clone()).with_highlights(highlights),
+                            gpui::StyledText::new(if hit.snippet.is_empty() {
+                                match hit.attachments {
+                                    1 => "An attachment".into(),
+                                    n if n > 1 => format!("{n} attachments"),
+                                    _ => "Can't be read on this device".into(),
+                                }
+                            } else {
+                                hit.snippet.clone()
+                            })
+                            .with_highlights(highlights),
                         ),
                 ),
         );
@@ -448,13 +463,84 @@ fn pins(view: &View) -> AnyElement {
     }
 }
 
+/// The 1.0.0 `.vside__tabs` / `.vchip` controls. The core owns the selected
+/// filter, so a failed request keeps the last successfully loaded list.
+fn thread_filters(channel: &str, archived: bool, cx: &mut Context<Chat>) -> AnyElement {
+    div()
+        .id("vthreads-filters")
+        .flex()
+        .flex_none()
+        .gap(theme::sp(6.))
+        .py(theme::sp(10.))
+        .px(theme::sp(12.))
+        .border_b_1()
+        .border_color(theme::BORDER)
+        .role(gpui::Role::Group)
+        .aria_label("Show threads")
+        .children([(false, "Open"), (true, "Archived")].map(|(value, label)| {
+            let channel = channel.to_owned();
+            let selected = archived == value;
+            let id = if value {
+                "vthreads-archived"
+            } else {
+                "vthreads-open"
+            };
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .keyboard()
+                .role(gpui::Role::Button)
+                .aria_label(label)
+                .aria_toggled(if selected {
+                    gpui::Toggled::True
+                } else {
+                    gpui::Toggled::False
+                })
+                .flex()
+                .items_center()
+                .gap(theme::sp(4.))
+                .h(theme::sp(24.))
+                .px(theme::sp(8.))
+                .border_1()
+                .border_color(if selected {
+                    theme::ACCENT_LINE
+                } else {
+                    theme::BORDER
+                })
+                .rounded(theme::sp(12.))
+                .text_size(theme::TEXT_META)
+                .text_color(if selected { theme::TEXT } else { theme::TEXT_3 })
+                .when(selected, |d| d.bg(style::with_alpha(theme::ACCENT, 0.14)))
+                .cursor_pointer()
+                .when(value, |d| {
+                    d.child(Icon::new("archive").size(theme::sp(14.)))
+                })
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.session.read(cx).send(Command::Threads(
+                        channel.clone(),
+                        invid_core::text::Threads::List(value),
+                    ));
+                }))
+        }))
+        .into_any_element()
+}
+
 fn threads(view: &View, cx: &mut Context<Chat>) -> AnyElement {
     match &view.text.threads {
         None => empty("forum", "Loading threads…", ""),
         Some(t) if t.is_empty() => empty(
             "forum",
-            "No threads yet",
-            "Start one from a message's menu.",
+            if view.text.archived {
+                "No archived threads"
+            } else {
+                "No open threads"
+            },
+            if view.text.archived || !view.text.can_create {
+                ""
+            } else {
+                "Create one here or from a message's menu."
+            },
         ),
         Some(t) => div()
             .flex()
@@ -484,6 +570,17 @@ fn threads(view: &View, cx: &mut Context<Chat>) -> AnyElement {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(thread.name.clone()),
                     )
+                    .when(thread.locked, |d| {
+                        d.child(
+                            div()
+                                .id(("vthread-lock", i))
+                                .flex_none()
+                                .role(gpui::Role::Image)
+                                .aria_label("Locked thread")
+                                .tooltip(crate::ui::tooltip("Locked thread"))
+                                .child(Icon::new("lock").size(theme::sp(14.)).color(theme::TEXT_3)),
+                        )
+                    })
                     .child(
                         div()
                             .text_size(theme::TEXT_META)

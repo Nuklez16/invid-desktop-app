@@ -71,7 +71,11 @@ pub const SCENES: &[&str] = &[
     // No 1.0.0 pictures yet: the Search and Threads panels.
     "voice-search",
     "voice-search-results",
+    "voice-search-matches",
     "voice-threads",
+    "voice-threads-open",
+    "voice-threads-archived",
+    "voice-threads-archived-empty",
 ];
 
 fn text_row(id: &str, category: Option<&str>) -> Row {
@@ -355,7 +359,13 @@ fn files(view: &mut View, list: Vec<ChannelFile>) {
 pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
     let asked = state;
     let state = match state {
-        "voice-search" | "voice-search-results" | "voice-threads" => "voice-log",
+        "voice-search"
+        | "voice-search-results"
+        | "voice-search-matches"
+        | "voice-threads"
+        | "voice-threads-open"
+        | "voice-threads-archived"
+        | "voice-threads-archived-empty" => "voice-log",
         other => other,
     };
     let fns = || {
@@ -929,16 +939,69 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
     };
     let mut live_now = live_now;
     if let Some(view) = live_now.as_mut().and_then(|l| l.view.as_mut()) {
-        view.text.can_create |= asked == "voice-threads";
-        if asked == "voice-threads" {
+        view.text.can_create |= asked.starts_with("voice-threads");
+        if asked.starts_with("voice-threads") {
             view.text.threads = Some(Default::default());
+            view.text.archived = asked.starts_with("voice-threads-archived");
+            if matches!(asked, "voice-threads-open" | "voice-threads-archived") {
+                view.text.threads = Some(Arc::new(
+                    [("Raid plans", false, 1), ("Match results", true, 12)]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (name, locked, count))| {
+                            serde_json::from_value(serde_json::json!({
+                                "id": format!("thread-{i}"), "name": name, "kind": "thread",
+                                "parentId": view.text.channel, "originId": null,
+                                "creatorId": ANA, "count": count, "locked": locked,
+                                "archived": view.text.archived
+                            }))
+                            .expect("valid preview thread")
+                        })
+                        .collect(),
+                ));
+            }
         }
-        if asked == "voice-search-results" {
+        if matches!(asked, "voice-search-results" | "voice-search-matches") {
             view.text.search = std::sync::Arc::new(invid_core::text::search::Status {
-                query: "scrim from:ana in:lobby before:2026-12-01".into(),
+                query: if asked == "voice-search-matches" {
+                    "in:lobby"
+                } else {
+                    "scrim from:ana in:lobby before:2026-12-01"
+                }
+                .into(),
                 searched: 1240,
                 channels: 3,
                 done: true,
+                results: if asked == "voice-search-matches" {
+                    [
+                        ("Meet in Lobby at 8", true, 0),
+                        ("", true, 1),
+                        ("", true, 3),
+                        ("", false, 0),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(
+                        |(i, (snippet, readable, attachments))| invid_core::text::search::Hit {
+                            id: i as u64 + 1,
+                            channel_id: "lobby".into(),
+                            channel_name: "Lobby".into(),
+                            thread: None,
+                            author: "ana".into(),
+                            author_id: ANA,
+                            author_avatar: None,
+                            created_at: 1_797_663_660_000,
+                            pinned: false,
+                            snippet: snippet.into(),
+                            ranges: if i == 0 { vec![(8, 13)] } else { Vec::new() },
+                            readable,
+                            attachments,
+                        },
+                    )
+                    .collect()
+                } else {
+                    Vec::new()
+                },
                 ..Default::default()
             });
         }
@@ -1117,16 +1180,20 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             s.drag.still = Some(Some(("ben".into(), point(px(62.), px(354.)))));
         }
         "voice-saved-servers" => s.switcher = true,
-        "voice-search" | "voice-search-results" | "voice-threads" => {
-            s.chat().update(cx, |c, cx| {
-                c.panel = Some(if state == "voice-threads" {
-                    super::screen::Panel::Threads
-                } else {
-                    super::screen::Panel::Search
-                });
-                cx.notify();
-            })
-        }
+        "voice-search"
+        | "voice-search-results"
+        | "voice-search-matches"
+        | "voice-threads"
+        | "voice-threads-open"
+        | "voice-threads-archived"
+        | "voice-threads-archived-empty" => s.chat().update(cx, |c, cx| {
+            c.panel = Some(if state.starts_with("voice-threads") {
+                super::screen::Panel::Threads
+            } else {
+                super::screen::Panel::Search
+            });
+            cx.notify();
+        }),
         "voice-bar-menu" => s.bar().update(cx, |b, cx| b.open_menu(cx)),
         "voice-share-picker" => {
             // Patch notes picked, at 1080p and 30 fps.

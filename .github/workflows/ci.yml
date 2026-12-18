@@ -108,7 +108,7 @@ jobs:
       - run: ../scripts/test-gpui-windows.ps1
         shell: powershell
         env:
-          INVID_PREVIEW_STATES: login thread friends compose notifications emoji-picker settings-messages settings-voice-audio video-paused video-card voice-server voice-members voice-share voice-roles vstate-banned
+          INVID_PREVIEW_STATES: login thread friends compose notifications emoji-picker settings-messages settings-voice-audio video-paused video-card voice-server voice-members voice-share voice-roles vstate-banned voice-bar-in-messages voice-search-matches voice-threads-open voice-threads-archived voice-threads-archived-empty
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
