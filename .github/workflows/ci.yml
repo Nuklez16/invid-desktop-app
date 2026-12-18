@@ -116,8 +116,8 @@ jobs:
           $edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
           $reference = ([System.Uri](Resolve-Path scripts/review/website-brand.html).Path).AbsoluteUri
           $screenshot = Join-Path $env:RUNNER_TEMP 'invid-ui/website-brand-100.png'
-          & $edge --headless --disable-gpu --hide-scrollbars --allow-file-access-from-files --force-device-scale-factor=1 --window-size=1000,700 --virtual-time-budget=3000 "--screenshot=$screenshot" $reference
-          if ($LASTEXITCODE -ne 0 -or !(Test-Path $screenshot)) { throw 'Website brand reference capture failed.' }
+          $process = Start-Process -FilePath $edge -ArgumentList @('--headless', '--disable-gpu', '--hide-scrollbars', '--allow-file-access-from-files', '--force-device-scale-factor=1', '--window-size=1000,700', '--virtual-time-budget=3000', "--screenshot=`"$screenshot`"", "`"$reference`"") -Wait -PassThru
+          if ($process.ExitCode -ne 0 -or !(Test-Path $screenshot)) { throw 'Website brand reference capture failed.' }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
