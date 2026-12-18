@@ -184,6 +184,8 @@ pub enum SyncError {
     SignedOut,
     /// A saved server changed here and on another device.
     Conflict,
+    /// The setting was saved, but syncing waits for the voice session to end.
+    Deferred,
     Network,
     Storage,
     /// The website's answer was not a valid list.
@@ -548,6 +550,26 @@ mod tests {
         )
         .unwrap();
         let profile = Arc::new(NativeProfile::open(root).unwrap());
+        // A live session may hold the server-list position while the person
+        // changes their choice. Persist both choices without rearranging it.
+        let discovery = profile.discovery().unwrap();
+        let held = discovery.hold();
+        let before = profile.servers();
+        assert_eq!(discovery.sync(Some(true)).await, Err(SyncError::Deferred));
+        assert_eq!(profile.sync_choice().await, Ok(Some(true)));
+        assert_eq!(discovery.sync(Some(false)).await, Ok(false));
+        assert_eq!(profile.sync_choice().await, Ok(Some(false)));
+        assert!(Arc::ptr_eq(&before, &profile.servers()));
+        drop(held);
+        tokio::task::spawn_blocking(move || drop(discovery))
+            .await
+            .unwrap();
+        // Reset the choice so the rest of this test exercises first sync.
+        let sync_root = profile.root.clone();
+        tokio::task::spawn_blocking(move || std::fs::remove_file(sync_root.join(FILE)))
+            .await
+            .unwrap()
+            .unwrap();
         let site = Site {
             rows: vec![entry(
                 "work-server-id-0001",

@@ -942,10 +942,12 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
     let mut live_now = live_now;
     if let Some(view) = live_now.as_mut().and_then(|l| l.view.as_mut()) {
         if asked == "voice-pins-captions" {
+            view.text.can_manage = true;
             let mut messages = super::fixtures::reply_messages(false);
             messages.retain(|m| m.id == 21);
             let mut multiple = messages[0].clone();
             multiple.id = 30;
+            multiple.attachments = vec![multiple.attachments[0].clone(); 3];
             if let Content::Text { attachments, .. } = &mut multiple.content {
                 *attachments = 3;
             }
