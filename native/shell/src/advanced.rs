@@ -30,6 +30,7 @@ pub fn register(list: Entity<ServerList>, cx: &mut App) {
         let at = Profile::ALL.iter().position(|p| *p == current).unwrap_or(1);
         let display = v.display;
         let sync = v.sync;
+        let sync_error = v.sync_error;
         let updates = v.updates.is_some();
         let checking = matches!(v.manual_update, crate::update::Manual::Checking);
         let update_note = v.manual_update.label();
@@ -116,7 +117,9 @@ pub fn register(list: Entity<ServerList>, cx: &mut App) {
                 .on_change(move |on, _, cx| {
                     sync_list.update(cx, |v, cx| v.sync_servers(Some(on), cx))
                 })
-                .into_any_element()],
+                .into_any_element()]
+                .into_iter()
+                .chain(sync_error.map(|error| note(sync_error_message(error).into()))),
             ),
             group(
                 "Keyboard shortcuts",
@@ -174,6 +177,21 @@ pub fn register(list: Entity<ServerList>, cx: &mut App) {
             .into_any_element()
     });
     settings::register("advanced", panel, cx);
+}
+
+fn sync_error_message(error: invid_core::bookmarks_sync::SyncError) -> &'static str {
+    use invid_core::bookmarks_sync::SyncError;
+    match error {
+        SyncError::Conflict => {
+            "Saved servers changed on another device. Review the saved lists before trying again."
+        }
+        SyncError::SignedOut => "Sign in to sync saved servers.",
+        SyncError::Network => "Couldn't sync saved servers. Check your connection and try again.",
+        SyncError::Storage => "Couldn't save the sync setting on this device.",
+        SyncError::Invalid => {
+            "Couldn't sync saved servers because the account returned invalid data."
+        }
+    }
 }
 
 impl ServerList {

@@ -72,6 +72,7 @@ pub const SCENES: &[&str] = &[
     "voice-search",
     "voice-search-results",
     "voice-search-matches",
+    "voice-pins-captions",
     "voice-threads",
     "voice-threads-open",
     "voice-threads-archived",
@@ -362,6 +363,7 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         "voice-search"
         | "voice-search-results"
         | "voice-search-matches"
+        | "voice-pins-captions"
         | "voice-threads"
         | "voice-threads-open"
         | "voice-threads-archived"
@@ -939,6 +941,17 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
     };
     let mut live_now = live_now;
     if let Some(view) = live_now.as_mut().and_then(|l| l.view.as_mut()) {
+        if asked == "voice-pins-captions" {
+            let mut messages = super::fixtures::reply_messages(false);
+            messages.retain(|m| m.id == 21);
+            let mut multiple = messages[0].clone();
+            multiple.id = 30;
+            if let Content::Text { attachments, .. } = &mut multiple.content {
+                *attachments = 3;
+            }
+            messages.push(multiple);
+            view.text.pins = Some(Arc::new(messages));
+        }
         view.text.can_create |= asked.starts_with("voice-threads");
         if asked.starts_with("voice-threads") {
             view.text.threads = Some(Default::default());
@@ -1183,11 +1196,14 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         "voice-search"
         | "voice-search-results"
         | "voice-search-matches"
+        | "voice-pins-captions"
         | "voice-threads"
         | "voice-threads-open"
         | "voice-threads-archived"
         | "voice-threads-archived-empty" => s.chat().update(cx, |c, cx| {
-            c.panel = Some(if state.starts_with("voice-threads") {
+            c.panel = Some(if state == "voice-pins-captions" {
+                super::screen::Panel::Pins
+            } else if state.starts_with("voice-threads") {
                 super::screen::Panel::Threads
             } else {
                 super::screen::Panel::Search

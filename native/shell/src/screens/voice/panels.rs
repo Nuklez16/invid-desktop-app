@@ -244,6 +244,15 @@ fn empty(icon: &'static str, title: &'static str, sub: &'static str) -> AnyEleme
 
 fn card(m: &Message) -> AnyElement {
     let body = match &m.content {
+        Content::Text {
+            body, attachments, ..
+        } if body.is_empty() && *attachments > 0 => {
+            if *attachments == 1 {
+                "An attachment".into()
+            } else {
+                format!("{attachments} attachments")
+            }
+        }
         Content::Text { body, .. } | Content::Unencrypted(body) => body.clone(),
         Content::Waiting => super::lines::WAITING_TEXT.into(),
         Content::Unreadable => super::lines::FAILED_TEXT.into(),
