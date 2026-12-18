@@ -17,6 +17,8 @@ pub struct Spaced {
     colour: Hsla,
     /// Extra space after each character, in em.
     tracking: f32,
+    /// Match the website's Windows wordmark rasterization on opaque windows.
+    brand_subpixel: bool,
 }
 
 impl Spaced {
@@ -28,6 +30,7 @@ impl Spaced {
             line_height: Rems(theme::TEXT_BODY.0 * theme::LINE_HEIGHT),
             colour: theme::colour(theme::TEXT),
             tracking: 0.,
+            brand_subpixel: false,
         }
     }
 
@@ -66,6 +69,11 @@ impl Spaced {
 
     pub fn tracking(mut self, em: f32) -> Self {
         self.tracking = em;
+        self
+    }
+
+    pub fn brand_subpixel(mut self) -> Self {
+        self.brand_subpixel = true;
         self
     }
 
@@ -178,12 +186,16 @@ impl Element for Spaced {
         line: &mut ShapedLine,
         _: &mut (),
         window: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) {
         let rem = window.rem_size();
         let size = self.size.to_pixels(rem);
         let padding = (self.line_height.to_pixels(rem) - line.ascent - line.descent) / 2.;
         let baseline = bounds.origin.y + padding + line.ascent;
+        let previous_mode = cx.text_rendering_mode();
+        if cfg!(windows) && self.brand_subpixel {
+            cx.set_text_rendering_mode(gpui::TextRenderingMode::Subpixel);
+        }
         let mut offsets = self.layout(line, rem).0.into_iter();
         for run in &line.runs {
             for glyph in run.glyphs.iter() {
@@ -195,6 +207,9 @@ impl Element for Spaced {
                     window.paint_glyph(origin, run.font_id, glyph.id, size, self.colour)
                 };
             }
+        }
+        if cfg!(windows) && self.brand_subpixel {
+            cx.set_text_rendering_mode(previous_mode);
         }
     }
 }

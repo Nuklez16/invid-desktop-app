@@ -352,6 +352,7 @@ pub fn brand() -> impl IntoElement {
             Spaced::new("Invid.au")
                 .uppercase()
                 .font(theme::brand_font())
+                .brand_subpixel()
                 .size(sp(18.))
                 .line_height(sp(18.))
                 .tracking(0.1),
