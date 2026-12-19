@@ -149,10 +149,33 @@ impl VoiceBar {
             channel.as_deref(),
             elsewhere.is_some(),
         );
-        let status = voice
+        let mut audio_label = None;
+        let mut pending_mode = false;
+        let mut status = voice
             .filter(|_| in_voice)
             .map(model::voice_status_label)
             .unwrap_or_default();
+        if let Some(v) = view
+            && let Some(active) = v.voice.audio_mode
+            && let Some(channel) = v
+                .voice
+                .channel
+                .as_deref()
+                .and_then(|id| model::find_channel(&v.channels, id))
+        {
+            let label = |mode| match mode {
+                invid_core::sidebar::ChannelAudio::Voice => "Voice",
+                invid_core::sidebar::ChannelAudio::Music => "Music",
+            };
+            audio_label = Some(label(active));
+            status.push_str(&format!(" · {} audio", label(active)));
+            if let Some(next) = channel.details.audio_mode
+                && next != active
+            {
+                pending_mode = true;
+                status.push_str(&format!(" · Rejoin for {} audio", label(next)));
+            }
+        }
         let muted = voice.is_some_and(|v| v.muted);
         let server_muted = voice.is_some_and(|v| v.server_muted);
         let deafened = voice.is_some_and(|v| v.deafened);
@@ -222,7 +245,13 @@ impl VoiceBar {
                     .line_height(theme::sp(21.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::TEXT)
-                    .child(where_),
+                    .child(if pending_mode {
+                        format!("{where_} · Rejoin for new audio mode")
+                    } else if let Some(mode) = audio_label {
+                        format!("{where_} · {mode} audio")
+                    } else {
+                        where_
+                    }),
             )
             .when(sharing, |d| {
                 d.child(

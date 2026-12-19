@@ -2,7 +2,7 @@
 //! diagnostics as 1.0.0 had it): a fixed list of known values. Names,
 //! addresses, device labels, keys, notices and messages never enter it.
 use invid_core::{
-    audio_profile::{AudioDevice, AudioPrefs, Profile},
+    audio_profile::{AudioDevice, AudioPrefs},
     voice::Voice,
 };
 
@@ -27,7 +27,6 @@ fn voice_state(voice: &Voice) -> &'static str {
 pub fn report(
     session: bool,
     voice: &Voice,
-    current: Profile,
     audio: &AudioPrefs,
     devices: &[AudioDevice],
 ) -> Vec<(&'static str, String)> {
@@ -42,7 +41,6 @@ pub fn report(
             if session { "Open" } else { "Closed" }.into(),
         ),
         ("Voice", voice_state(voice).into()),
-        ("Selected audio profile", current.label().into()),
         ("Microphone mode", audio.activation.label().into()),
         ("Microphones listed", capture.to_string()),
         ("Speakers listed", (devices.len() - capture).to_string()),
@@ -57,7 +55,6 @@ pub fn report(
 pub fn voice_diagnostics(
     session: bool,
     voice: &Voice,
-    current: Profile,
     audio: &AudioPrefs,
     devices: &[AudioDevice],
 ) -> String {
@@ -65,7 +62,7 @@ pub fn voice_diagnostics(
         "Invid desktop diagnostics\nApp version: {}\n",
         env!("CARGO_PKG_VERSION")
     );
-    for (label, value) in report(session, voice, current, audio, devices) {
+    for (label, value) in report(session, voice, audio, devices) {
         text.push_str(&format!("{label}: {value}\n"));
     }
     text
@@ -92,7 +89,7 @@ mod tests {
             label: "private device label".into(),
             capture: true,
         }];
-        let rows = report(true, &voice, Profile::Balanced, &audio, &devices);
+        let rows = report(true, &voice, &audio, &devices);
         assert!(rows.contains(&("Voice", "End-to-end encryption active".into())));
         assert!(rows.contains(&("Microphones listed", "1".into())));
         assert!(rows.contains(&("Speakers listed", "0".into())));

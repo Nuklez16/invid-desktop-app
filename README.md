@@ -7,6 +7,8 @@ Invid Desktop is the desktop client for Invid.au, for Windows and Linux. It is b
 
 Releases target Windows x64 and Linux x64, with voice and screen sharing on both. On Linux, voice needs PulseAudio or PipeWire and a keyring (GNOME Keyring or KWallet) for the voice key; without a keyring voice is refused, never stored unprotected. Screen sharing goes through the desktop's ScreenCast portal and PipeWire, and its sound comes from one app picked in the share menu. H.264 is Cisco's OpenH264, downloaded and checked on first use. Voice requires a matching protocol 2 server. The hybrid MLS suite comes from pinned release candidates of a draft specification. It ships without an independent cryptographic audit; that audit is still pending. See [ADR 0008](docs/adr/0008-native-communications.md).
 
+Voice channel managers can select **Voice** (mono speech) or **Music** (stereo) and a channel bitrate. A mode change takes effect for each person when they rejoin. Older servers default to Voice, and older clients may not follow the channel setting; the server cannot enforce a mode on end-to-end encrypted audio. Microphone and playback devices and processing remain personal settings.
+
 Further reading:
 
 - [Architecture guide](docs/architecture.md): how the app maps to Invid.au and the voice server, the native boundary, encryption and the repository layout.

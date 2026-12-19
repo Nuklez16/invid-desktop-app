@@ -8,6 +8,7 @@ pub use manage::{
 };
 
 use crate::session::{Connected, Error};
+pub use invid_engine::audio::ChannelAudio;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -31,6 +32,8 @@ struct Channel {
     bitrate: u32,
     #[serde(default)]
     screenshare: bool,
+    #[serde(default)]
+    audio_mode: Option<ChannelAudio>,
 }
 #[derive(Deserialize)]
 struct Category {
@@ -49,6 +52,7 @@ pub struct Details {
     pub slowmode: u32,
     pub bitrate: u32,
     pub screenshare: bool,
+    pub audio_mode: Option<ChannelAudio>,
     pub can_manage_files: bool,
     pub can_upload_files: bool,
     pub overrides: Vec<Override>,
@@ -140,6 +144,7 @@ pub(crate) fn snapshot(hello: &Value, events: &[Value]) -> Result<Vec<Row>, Erro
             slowmode: ch.slowmode,
             bitrate: ch.bitrate,
             screenshare: ch.screenshare,
+            audio_mode: ch.audio_mode,
             can_manage_files: keys.contains("text.manage"),
             can_upload_files: keys.contains("text.attach"),
             overrides: overrides.remove(&ch.id).unwrap_or_default(),

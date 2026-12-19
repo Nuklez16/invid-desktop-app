@@ -1037,19 +1037,10 @@ impl VoicePrefs {
         let session = self.session.read(cx);
         let view = session.connected_view();
         let voice = view.map(|v| v.voice.clone()).unwrap_or_default();
-        let profile = session
-            .profile()
-            .map(|p| p.voice_profile())
-            .unwrap_or_default();
         let audio = self.audio(cx);
         let devices = self.devices(cx);
-        let mut text = crate::diagnostics::voice_diagnostics(
-            view.is_some(),
-            &voice,
-            profile,
-            &audio,
-            &devices,
-        );
+        let mut text =
+            crate::diagnostics::voice_diagnostics(view.is_some(), &voice, &audio, &devices);
         if let Some(v) = view.filter(|v| !v.community.developer.is_empty()) {
             text.push_str("Voice engine figures:\n");
             for (k, value) in &v.community.developer {
