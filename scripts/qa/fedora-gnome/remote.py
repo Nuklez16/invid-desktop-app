@@ -60,7 +60,7 @@ def serve(ssh, scp, vm):
                 raise RuntimeError("Remote desktop authentication failed")
         for extra, expected_status in [({"Authorization": "Basic " + base64.b64encode(b"qa:incorrect").decode()}, 401),
             ({"Authorization": "Basic " + header, "Upgrade": "websocket", "Connection": "Upgrade",
-              "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": base64.b64encode(b"fedora-qa-probe!!").decode(),
+              "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": base64.b64encode(b"fedora-qa-probe!").decode(),
               "Origin": "https://example.invalid"}, 403)]:
             try:
                 urllib.request.urlopen(urllib.request.Request(local, headers=extra), timeout=10).close()
@@ -83,7 +83,9 @@ def serve(ssh, scp, vm):
         else:
             raise RuntimeError("Remote desktop tunnel did not become ready")
         expires = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=35)
-        configuration.write_text(json.dumps({"password": password, "origin": match.group()}))
+        replacement = configuration.with_suffix(".new")
+        replacement.write_text(json.dumps({"password": password, "origin": match.group()}))
+        replacement.replace(configuration)
         READY.write_text(json.dumps({"url": match.group() + "/vnc.html?autoconnect=1&resize=scale",
                                     "username": "qa", "expires_utc": expires.isoformat(),
                                     "authentication": "HTTP Basic over HTTPS; password delivered privately"}, indent=2))
