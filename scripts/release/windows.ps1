@@ -8,7 +8,7 @@ $release = $metadata | ConvertFrom-Json
 $version = $release.version
 $previousVersion = $release.previous
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REPOSITORY -ne 'Nuklez16/invid-desktop-app' -or
-    $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -or $env:GITHUB_REF -notin @('refs/heads/master','refs/heads/develop')) { throw 'Expected a hosted signed upgrade rehearsal.' }
+    $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -or $env:GITHUB_REF -notin @('refs/heads/master','refs/heads/develop','refs/heads/release-sequence-1.2.8-1.2.9')) { throw 'Expected a hosted signed upgrade rehearsal.' }
 $reg = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Invid Desktop'
 $profile = Join-Path $env:APPDATA 'au.invid.desktop'
 if ((Test-Path $reg) -or (Test-Path $profile)) { throw 'Existing installation or profile.' }

@@ -12,7 +12,7 @@ fi
 [[ $EUID == 0 && ${RUNNER_ENVIRONMENT:-} == github-hosted &&
    ${GITHUB_REPOSITORY:-} == Nuklez16/invid-desktop-app ]]
 case ${GITHUB_REF:-} in
-    refs/heads/master|refs/heads/develop) ;;
+    refs/heads/master|refs/heads/develop|refs/heads/release-sequence-1.2.8-1.2.9) ;;
     *) exit 1 ;;
 esac
 kind=$1

@@ -1,7 +1,11 @@
-name: Signed desktop upgrade
+name: Signed desktop upgrade sequence
 on:
   workflow_dispatch:
     inputs:
+      release_version:
+        required: true
+        type: choice
+        options: ["1.2.8", "1.2.9"]
       windows_run:
         required: true
         type: string
@@ -15,7 +19,7 @@ permissions:
 jobs:
   provenance:
     if: >-
-      (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/develop') && github.actor == github.repository_owner &&
+      github.ref == 'refs/heads/release-sequence-1.2.8-1.2.9' && github.actor == github.repository_owner &&
       github.triggering_actor == github.repository_owner
     runs-on: ubuntu-24.04
     outputs:
@@ -24,28 +28,21 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
-      - name: Read the previous release and rehearsal matrix
+          fetch-depth: 0
+      - name: Verify reviewed release and signed build provenance
         id: matrix
-        run: python3 scripts/release/matrix.py >> "$GITHUB_OUTPUT"
-      - name: Require successful builds of this exact master revision
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
           WINDOWS: ${{ inputs.windows_run }}
           LINUX: ${{ inputs.linux_run }}
         run: |
-          set -euo pipefail
-          master=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/master" --jq .object.sha)
-          [[ $master =~ ^[0-9a-f]{40}$ ]]
-          if [[ $GITHUB_REF_NAME == master ]]; then [[ $master == "$GITHUB_SHA" ]]; fi
-          for target in windows linux; do
-            var=${target^^}
-            id=${!var}
-            [[ $id =~ ^[0-9]+$ ]]
-            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id" | jq -e \
-              --arg path ".github/workflows/$target-release.yml" --arg sha "$master" \
-              '.path==$path and .head_sha==$sha and .head_branch=="master" and
-               .event=="workflow_dispatch" and .conclusion=="success"'
-          done
+          python3 -B scripts/release/sequence.py verify "$RELEASE_VERSION" --windows "$WINDOWS" --linux "$LINUX" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sequence-proof
+          path: sequence-proof.json
+          if-no-files-found: error
   installed:
     name: installed (${{ matrix.target.os }}, ${{ matrix.target.kind }}, from ${{ matrix.from }})
     needs: provenance
@@ -58,6 +55,13 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Load the exact release's upgrade metadata
+        env:
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          SOURCE_VERSION: ${{ matrix.from }}
+        shell: bash
+        run: python -B scripts/release/sequence.py prepare "$RELEASE_VERSION" --source "$SOURCE_VERSION"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: ${{ matrix.target.kind == 'windows' && 'invid-desktop-windows-x64' || 'invid-desktop-linux-x64' }}
