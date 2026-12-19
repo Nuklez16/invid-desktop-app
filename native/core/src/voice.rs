@@ -112,10 +112,10 @@ pub enum Command {
         user: Option<u64>,
         area: Option<Area>,
     },
-    /// Show one more person's share at once in its own area (Some), move
-    /// it, or stop showing it (None). Up to `share::MAX_TILES`.
+    /// Show or hide an additional share. Its area can arrive after layout.
     Tile {
         user: u64,
+        shown: bool,
         area: Option<Area>,
     },
     /// Roles, members, bans, keys, leaving, typing, away message, developer
@@ -426,6 +426,27 @@ impl Session<'_> {
             self.sharing.stop(share);
         }
         share.sharers.clear();
+        share.watching = None;
+        share.tiles.clear();
+        self.area = None;
+        self.tiles.clear();
+    }
+
+    fn end_remote_share(&mut self, user: u64) -> Result<(), Error> {
+        let share = &mut self.view.voice.share;
+        share.sharers.retain(|id| *id != user);
+        let watching = share.watching == Some(user);
+        let tiled = share.tiles.contains(&user);
+        if watching {
+            share.watching = None;
+            self.area = None;
+        }
+        share.tiles.retain(|id| *id != user);
+        self.tiles.remove(&user);
+        if watching || tiled {
+            self.surface(user, false)?;
+        }
+        Ok(())
     }
 
     /// Whether this device may share now, from the grant and the channel.
@@ -464,17 +485,28 @@ impl Session<'_> {
     fn surface(&self, user: u64, shown: bool) -> Result<(), Error> {
         #[cfg(any(windows, target_os = "linux"))]
         {
-            let tile = (self.view.voice.share.watching != Some(user))
-                .then(|| self.tiles.get(&user).copied())
-                .flatten();
-            let area = tile.or(self.area).unwrap_or(Area {
+            let area = if self.view.voice.share.watching == Some(user) {
+                self.area
+            } else {
+                self.tiles.get(&user).copied()
+            };
+            let area = area.unwrap_or(Area {
                 width: 1280,
                 height: 720,
                 ..Default::default()
             });
+            // A Windows viewer needs a real parent HWND. The stage reports it
+            // after the tile is laid out.
+            #[cfg(windows)]
+            let native_window = !invid_engine::video::has_frame_sink();
+            #[cfg(not(windows))]
+            let native_window = false;
+            if native_window && shown && area.parent == 0 {
+                return Ok(());
+            }
             // Only Windows takes a parent window. Elsewhere the presenter
             // learns whose share a tile shows from it.
-            let parent = if cfg!(windows) {
+            let parent = if native_window {
                 area.parent
             } else {
                 user as isize
@@ -938,7 +970,7 @@ impl Session<'_> {
                 let share = &mut self.view.voice.share;
                 let previous = share.watching.filter(|old| Some(*old) != user);
                 share.watching = user;
-                if area.is_some() {
+                if previous.is_some() || area.is_some() {
                     self.area = area;
                 }
                 if let Some(old) = previous.filter(|old| !share.tiles.contains(old)) {
@@ -946,10 +978,10 @@ impl Session<'_> {
                 }
                 self.show()?;
             }
-            Command::Tile { user, area } => {
+            Command::Tile { user, shown, area } => {
                 let share = &mut self.view.voice.share;
-                match area {
-                    Some(area) => {
+                match shown {
+                    true => {
                         if !share.tiles.contains(&user) {
                             if share.tiles.len() >= crate::share::MAX_TILES {
                                 share.notice = Some(format!(
@@ -960,10 +992,12 @@ impl Session<'_> {
                             }
                             share.tiles.push(user);
                         }
-                        self.tiles.insert(user, area);
+                        if let Some(area) = area {
+                            self.tiles.insert(user, area);
+                        }
                         self.show()?;
                     }
-                    None => {
+                    false => {
                         share.tiles.retain(|id| *id != user);
                         self.tiles.remove(&user);
                         if share.watching != Some(user) {
@@ -1399,6 +1433,26 @@ impl Session<'_> {
         match event["event"].as_str().unwrap_or("") {
             "presence" => {
                 let next = members(&event["members"])?;
+                if let Some(channel) = &self.view.voice.channel {
+                    let ended: Vec<_> =
+                        self.view
+                            .voice
+                            .share
+                            .sharers
+                            .iter()
+                            .copied()
+                            .filter(|user| {
+                                self.view.members.iter().any(|m| {
+                                    m.id == *user && m.channel_id.as_ref() == Some(channel)
+                                }) && !next.iter().any(|m| {
+                                    m.id == *user && m.channel_id.as_ref() == Some(channel)
+                                })
+                            })
+                            .collect();
+                    for user in ended {
+                        self.end_remote_share(user)?;
+                    }
+                }
                 let now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_millis() as u64);
@@ -1580,6 +1634,8 @@ impl Session<'_> {
                     if share.watching == Some(user) || share.tiles.contains(&user) {
                         self.show()?;
                     }
+                } else {
+                    self.end_remote_share(user)?;
                 }
             }
             "native.failure" => {

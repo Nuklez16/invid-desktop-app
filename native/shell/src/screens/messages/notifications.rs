@@ -11,12 +11,12 @@ use gpui::{
     Context, Entity, FocusHandle, FontWeight, IntoElement, KeyDownEvent, Render, SharedString,
     Task, Window, div, prelude::*, relative,
 };
-use invid_core::inbox::{Notification, site_path};
+use invid_core::inbox::{Error, Notification, site_path};
 
 pub struct Notifications {
     messenger: Entity<Messenger>,
     items: Option<Vec<Notification>>,
-    error: bool,
+    error: Option<Error>,
     loaded_for: Option<(bool, u32)>,
     load: Option<Task<()>>,
     rows: Vec<FocusHandle>,
@@ -31,7 +31,7 @@ impl Notifications {
         Self {
             messenger,
             items: None,
-            error: false,
+            error: None,
             loaded_for: None,
             load: None,
             rows: Vec::new(),
@@ -43,7 +43,7 @@ impl Notifications {
         Self {
             messenger,
             items: Some(items),
-            error: false,
+            error: None,
             loaded_for: Some((true, 0)),
             load: None,
             rows: Vec::new(),
@@ -63,7 +63,7 @@ impl Notifications {
             return;
         }
         self.loaded_for = Some(key);
-        self.error = false;
+        self.error = None;
         let Some(job) = m.inbox().map(|i| i.notifications()) else {
             return;
         };
@@ -72,7 +72,7 @@ impl Notifications {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(items) => this.items = Some(items),
-                    Err(_) => this.error = true,
+                    Err(error) => this.error = Some(error),
                 }
                 cx.notify();
             });
@@ -125,14 +125,14 @@ impl Notifications {
         .detach();
     }
 
-    fn note(text: &'static str) -> impl IntoElement {
+    fn note(text: impl Into<SharedString>) -> impl IntoElement {
         div()
             .py(sp(24.))
             .px(sp(10.))
             .text_color(theme::TEXT_3)
             .text_size(theme::TEXT_CONTROL)
             .text_center()
-            .child(text)
+            .child(text.into())
     }
 }
 
@@ -237,8 +237,13 @@ impl Render for Notifications {
                     .into_any_element()
             })
             .collect();
-        let body = if self.error {
-            Self::note("Notifications could not be loaded.").into_any_element()
+        let body = if let Some(error) = self.error {
+            Self::note(crate::debug::error(
+                cx,
+                "Notifications could not be loaded.",
+                format_args!("Inbox::Notifications: {error:?}"),
+            ))
+            .into_any_element()
         } else if self.items.is_none() {
             Self::note("Loading…").into_any_element()
         } else if count == 0 {

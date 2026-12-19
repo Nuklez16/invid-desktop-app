@@ -92,7 +92,7 @@ pub struct Chat {
     /// The message being sent: the box as it was, and the core's count of
     /// finished sends then. The box keeps its text until the server has it.
     outgoing: Option<(String, u64)>,
-    hovered: Option<u64>,
+    hovered: crate::ui::context_menu::MessageHover<u64>,
     pub panel: Option<Panel>,
     menu: bool,
     pictures: HashMap<Key, Picture>,
@@ -133,6 +133,7 @@ impl Chat {
     }
 
     pub fn new(session: Entity<VoiceSession>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        crate::ui::context_menu::observe_messages(cx);
         let composer = cx.new(|cx| {
             TextField::new(cx)
                 .multiline(theme::sp(200.))
@@ -207,7 +208,7 @@ impl Chat {
             write: Write::New,
             files: Vec::new(),
             outgoing: None,
-            hovered: None,
+            hovered: Default::default(),
             panel: None,
             menu: false,
             pictures: HashMap::new(),
@@ -724,7 +725,7 @@ impl Chat {
                 .danger(true),
             );
         }
-        crate::ui::context_menu::open(at, items, window, cx);
+        crate::ui::context_menu::open_message(at, items, false, cx.entity_id(), id, window, cx);
     }
 
     // ---- Attachments -------------------------------------------------------
@@ -1386,7 +1387,8 @@ impl Chat {
         );
         let emoji_pictures = self.emoji_pictures(&pieces, &view, cx);
         let text = self.rich(m, &pieces, sealed, &view, emoji_pictures);
-        let hovered = self.hovered == Some(m.id);
+        let selected = crate::ui::context_menu::message_selected(cx.entity_id(), m.id, cx);
+        let hovered = self.hovered.contains(&m.id) || selected;
         let id = m.id;
         let picture = if grouped {
             None
@@ -1396,9 +1398,16 @@ impl Chat {
         let mut avatar = Avatar::new(m.author.clone())
             .size(theme::sp(32.))
             .round(true);
-        if let Some(p) = picture {
+        if let Some(p) = picture.clone() {
             avatar = avatar.picture(p);
         }
+        let author_id = m.author_id;
+        let author_name = m.author.clone();
+        let author_status = view
+            .members
+            .iter()
+            .find(|m| m.id == author_id)
+            .map(super::sidebar::member_profile_status);
         let time = invid_core::local_time::clock_time((m.created_at / 1000) as i64);
         let day = invid_core::local_time::day_label((m.created_at / 1000) as i64);
         let new_day = prev.is_none_or(|p| {
@@ -1564,12 +1573,14 @@ impl Chat {
         });
         let attachments = self.attachments(m, cx);
         let reactions = self.reactions(m, &view, cx);
-        let tools =
-            (hovered && !matches!(m.content, Content::Deleted)).then(|| self.tools(m, &view, cx));
+        let actionable = !matches!(m.content, Content::Deleted);
+        let tools = (hovered && actionable).then(|| self.tools(m, &view, cx));
         let message = m.clone();
         let line = div()
             .id(("vline", id))
             .relative()
+            .w_full()
+            .when(actionable, |d| d.min_h(theme::sp(34.)))
             .flex()
             .flex_col()
             .pl(theme::sp(8.))
@@ -1586,17 +1597,16 @@ impl Chat {
             })
             .when(for_me, |d| d.bg(theme::ACCENT_TINT).border_l_2().border_color(theme::ACCENT))
             .when(hovered && !mentioned && !for_me, |d| d.bg(theme::SUNKEN))
+            .when(selected, |d| d.bg(theme::ACCENT_TINT).border_color(theme::ACCENT))
             .on_hover(cx.listener(move |this, on: &bool, _, cx| {
-                if *on {
-                    this.hovered = Some(id);
-                } else if this.hovered == Some(id) {
-                    this.hovered = None;
-                }
-                cx.notify();
+                crate::ui::context_menu::MessageHover::changed(
+                    this, |this| &mut this.hovered, id, *on, cx,
+                );
             }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, e: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
                     this.more_menu(&message, e.position, window, cx)
                 }),
             )
@@ -1643,8 +1653,22 @@ impl Chat {
                                         .line_height(theme::sp(21.))
                                         .child(
                                             div()
+                                                .id(("channel-author", id))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(colour.unwrap_or(theme::TEXT))
+                                                .when(author_id != 0, |d| {
+                                                    d.keyboard()
+                                                        .role(gpui::Role::Button)
+                                                        .aria_label(format!("Show profile for {author_name}"))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.underline())
+                                                        .on_click(move |event, window, cx| {
+                                                            crate::screens::messages::profile_card::show(
+                                                                author_id, author_name.clone(), author_status.clone(),
+                                                                picture.clone(), event.position(), window, cx,
+                                                            );
+                                                        })
+                                                })
                                                 .child(m.author.clone()),
                                         )
                                         .child(
@@ -2390,22 +2414,7 @@ impl Chat {
 
     /// The tools on a hovered message (`MessageTools`).
     fn tools(&mut self, m: &Message, view: &View, cx: &mut Context<Self>) -> AnyElement {
-        let mut bar = div()
-            .absolute()
-            .top(theme::sp(-14.))
-            .right(theme::sp(16.))
-            .flex()
-            .items_center()
-            .gap(theme::sp(2.))
-            .p(theme::sp(2.))
-            .rounded(theme::RADIUS_CONTROL)
-            .border_1()
-            .border_color(theme::BORDER)
-            .bg(theme::RAISED)
-            .shadow(theme::shadow_pop())
-            .id("vrole-5-1445")
-            .role(gpui::Role::Toolbar)
-            .aria_label("Message actions");
+        let mut bar = crate::ui::context_menu::message_toolbar();
         let id = m.id as usize;
         if view.text.can_react {
             for (i, emoji) in lines::QUICK_REACTIONS.iter().enumerate() {
@@ -2435,6 +2444,7 @@ impl Chat {
         let reply_id = m.id;
         bar = bar.child(
             IconButton::new(("vtool-reply", id), "reply", "Reply")
+                .size(crate::ui::IconButtonSize::Small)
                 .icon_size(theme::sp(18.))
                 .on_click(cx.listener(move |this, _, w, cx| this.reply(reply_id, w, cx))),
         );
@@ -2442,13 +2452,15 @@ impl Chat {
             let message = m.clone();
             bar = bar.child(
                 IconButton::new(("vtool-edit", id), "edit", "Edit")
+                    .size(crate::ui::IconButtonSize::Small)
                     .icon_size(theme::sp(18.))
                     .on_click(cx.listener(move |this, _, w, cx| this.edit(&message, w, cx))),
             );
         }
         let message = m.clone();
         bar.child(
-            IconButton::new(("vtool-more", id), "more_horiz", "More")
+            IconButton::new(("vtool-more", id), "more_horiz", "More message actions")
+                .size(crate::ui::IconButtonSize::Small)
                 .icon_size(theme::sp(18.))
                 .on_click(cx.listener(move |this, e: &ClickEvent, w, cx| {
                     this.more_menu(&message, e.position(), w, cx)

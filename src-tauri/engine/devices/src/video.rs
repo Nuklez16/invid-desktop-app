@@ -276,38 +276,9 @@ impl Display {
             }
         }
     }
-    pub fn draw(&mut self, width: u32, height: u32, planes: &[u8]) -> Result<()> {
-        if width == 0
-            || height == 0
-            || width > 3840
-            || height > 2160
-            || width % 2 != 0
-            || height % 2 != 0
-        {
-            return Err("invalid dimensions".into());
-        }
-        let len = (width * height) as usize;
-        if planes.len() != len * 3 / 2 {
-            return Err("invalid frame".into());
-        }
-        let image = yuv::YuvPlanarImage {
-            width,
-            height,
-            y_plane: &planes[..len],
-            y_stride: width,
-            u_plane: &planes[len..len + len / 4],
-            u_stride: width / 2,
-            v_plane: &planes[len + len / 4..],
-            v_stride: width / 2,
-        };
-        self.pixels.resize(len * 4, 0);
-        yuv::yuv420_to_bgra(
-            &image,
-            &mut self.pixels,
-            width * 4,
-            yuv::YuvRange::Limited,
-            yuv::YuvStandardMatrix::Bt709,
-        )?;
+    fn draw(&mut self, picture: &Picture) -> Result<()> {
+        let (width, height) = (picture.width, picture.height);
+        picture.to_bgra(&mut self.pixels)?;
         let mut info = BITMAPINFO::default();
         info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
         info.bmiHeader.biWidth = width as i32;
@@ -365,22 +336,54 @@ use std::{
 /// starting point. A sequence gap forces the same recovery.
 enum Work {
     Place(Surface),
-    Frame(u64, u32, bool, Vec<u8>),
+    Frame(u64, bool, Vec<u8>),
 }
 pub struct Viewer(SyncSender<Work>);
+
+type FrameSink = dyn Fn(u64, u32, u32, Vec<u8>) + Send + Sync;
+static FRAME_SINK: std::sync::OnceLock<Box<FrameSink>> = std::sync::OnceLock::new();
+
+/// Install the native shell's renderer. In that process, the surface's
+/// parent identifies the person whose frame goes to the shell.
+pub fn set_frame_sink(sink: impl Fn(u64, u32, u32, Vec<u8>) + Send + Sync + 'static) {
+    let _ = FRAME_SINK.set(Box::new(sink));
+}
+
+pub fn has_frame_sink() -> bool {
+    FRAME_SINK.get().is_some()
+}
+
 impl Viewer {
     pub fn open(rect: Surface) -> Result<Self> {
         let (tx, rx) = sync_channel(3);
+        let trace = cfg!(debug_assertions) && std::env::var_os("INVID_TRACE_VIEWER").is_some();
         std::thread::Builder::new()
             .name("invid-display".into())
             .spawn(move || {
-                let Ok(mut display) = Display::new(rect) else {
-                    return;
+                let sink = FRAME_SINK.get();
+                let mut display = if sink.is_some() {
+                    None
+                } else {
+                    match Display::new(rect) {
+                        Ok(display) => Some(display),
+                        Err(error) => {
+                            if trace {
+                                eprintln!("share viewer: display creation failed: {error}");
+                            }
+                            return;
+                        }
+                    }
                 };
-                let mut decoder: Option<((u32, u32, u32), Codec)> = None;
+                if trace {
+                    eprintln!("share viewer: display created");
+                }
+                let mut drew_frame = false;
+                let mut decoder: Option<((u32, u32, u32), FileDecoder)> = None;
                 let mut next = None;
                 loop {
-                    display.pump();
+                    if let Some(display) = &display {
+                        display.pump();
+                    }
                     let item = match rx.try_recv() {
                         Ok(work) => work,
                         Err(TryRecvError::Empty) => {
@@ -391,9 +394,11 @@ impl Viewer {
                     };
                     match item {
                         Work::Place(rect) => {
-                            let _ = display.place(rect);
+                            if let Some(display) = &mut display {
+                                let _ = display.place(rect);
+                            }
                         }
-                        Work::Frame(sequence, time, keyframe, bytes) => {
+                        Work::Frame(sequence, keyframe, bytes) => {
                             if bytes.len() <= 5 {
                                 continue;
                             }
@@ -412,19 +417,52 @@ impl Viewer {
                             }
                             next = sequence.checked_add(1);
                             if decoder.is_none() && keyframe {
-                                decoder = Codec::new(false, w, h, fps, 0)
-                                    .ok()
-                                    .map(|codec| ((w, h, fps), codec));
+                                let limits = FileLimits {
+                                    max_width: 3840,
+                                    max_height: 2160,
+                                    max_pixels: 3840 * 2160,
+                                };
+                                match FileDecoder::new(w, h, fps, limits) {
+                                    Ok(codec) => decoder = Some(((w, h, fps), codec)),
+                                    Err(error) if trace => {
+                                        eprintln!("share viewer: decoder creation failed: {error}");
+                                    }
+                                    Err(_) => {}
+                                }
                             }
                             let Some((_, codec)) = &mut decoder else {
                                 continue;
                             };
-                            match codec.push(&bytes[5..], time) {
-                                Ok(Some(frame)) => {
-                                    let _ = display.draw(w, h, &frame.bytes);
+                            match codec.push(&bytes[5..]) {
+                                Ok(pictures) => {
+                                    for picture in pictures {
+                                        let result = if let Some(sink) = sink {
+                                            let mut pixels = Vec::new();
+                                            picture.to_bgra(&mut pixels).map(|()| {
+                                                sink(
+                                                    rect.parent as u64,
+                                                    picture.width,
+                                                    picture.height,
+                                                    pixels,
+                                                );
+                                            })
+                                        } else if let Some(display) = &mut display {
+                                            display.draw(&picture)
+                                        } else {
+                                            continue;
+                                        };
+                                        if trace && !drew_frame {
+                                            eprintln!("share viewer: first draw: {result:?}");
+                                            drew_frame = true;
+                                        }
+                                    }
                                 }
-                                Ok(None) => {}
-                                Err(_) => decoder = None,
+                                Err(error) => {
+                                    if trace {
+                                        eprintln!("share viewer: decode failed: {error}");
+                                    }
+                                    decoder = None;
+                                }
                             }
                         }
                     }
@@ -435,8 +473,8 @@ impl Viewer {
     pub fn place(&self, rect: Surface) {
         let _ = self.0.try_send(Work::Place(rect));
     }
-    pub fn frame(&self, seq: u64, time: u32, key: bool, data: Vec<u8>) {
-        let _ = self.0.try_send(Work::Frame(seq, time, key, data));
+    pub fn frame(&self, seq: u64, _time: u32, key: bool, data: Vec<u8>) {
+        let _ = self.0.try_send(Work::Frame(seq, key, data));
     }
 }
 
@@ -523,6 +561,30 @@ pub struct Picture {
     pub v: usize,
     pub y_stride: usize,
     pub uv_stride: usize,
+}
+
+impl Picture {
+    fn to_bgra(&self, pixels: &mut Vec<u8>) -> Result<()> {
+        let image = yuv::YuvPlanarImage {
+            width: self.width,
+            height: self.height,
+            y_plane: &self.bytes[self.y..],
+            y_stride: self.y_stride as u32,
+            u_plane: &self.bytes[self.u..],
+            u_stride: self.uv_stride as u32,
+            v_plane: &self.bytes[self.v..],
+            v_stride: self.uv_stride as u32,
+        };
+        pixels.resize((self.width * self.height * 4) as usize, 0);
+        yuv::yuv420_to_bgra(
+            &image,
+            pixels,
+            self.width * 4,
+            yuv::YuvRange::Limited,
+            yuv::YuvStandardMatrix::Bt709,
+        )?;
+        Ok(())
+    }
 }
 
 /// Where the shown picture sits in the decoder's output buffers.

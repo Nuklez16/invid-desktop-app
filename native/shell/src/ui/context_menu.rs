@@ -150,13 +150,42 @@ struct Open {
     focus: FocusHandle,
     return_to: Option<FocusHandle>,
     position: Point<Pixels>,
+    message: Option<(gpui::EntityId, u64)>,
 }
 
 impl Global for Host {}
 
-/// Opens a menu at a window position (the pointer).
+/// A message's hover actions stay inside its row so the pointer can reach them.
+pub fn message_toolbar() -> gpui::Stateful<gpui::Div> {
+    div()
+        .id("message-actions")
+        .role(gpui::Role::Toolbar)
+        .aria_label("Message actions")
+        .absolute()
+        .top_0()
+        .right(sp(16.))
+        .flex()
+        .items_center()
+        .gap(sp(2.))
+        .p(sp(2.))
+        .border_1()
+        .border_color(theme::CONTROL_BORDER)
+        .rounded(theme::RADIUS_CONTROL)
+        .bg(theme::RAISED)
+        .shadow(theme::shadow_pop())
+}
+
 pub fn open(position: Point<Pixels>, items: Vec<Item>, window: &mut Window, cx: &mut App) {
-    show(position, items, false, window, cx);
+    show(position, items, false, None, window, cx);
+}
+
+pub fn open_card(
+    position: Point<Pixels>,
+    items: Vec<Item>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<ContextMenu> {
+    show(position, items, false, None, window, cx)
 }
 
 /// Opens a menu from the keyboard, at a control's corner, with its first item active.
@@ -166,16 +195,94 @@ pub fn open_from_keyboard(
     window: &mut Window,
     cx: &mut App,
 ) {
-    show(position, items, true, window, cx);
+    show(position, items, true, None, window, cx);
+}
+
+pub fn open_message(
+    position: Point<Pixels>,
+    items: Vec<Item>,
+    keyboard: bool,
+    owner: gpui::EntityId,
+    message: u64,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    show(
+        position,
+        items,
+        keyboard,
+        Some((owner, message)),
+        window,
+        cx,
+    );
+}
+
+pub fn message_selected(owner: gpui::EntityId, message: u64, cx: &App) -> bool {
+    cx.try_global::<Host>()
+        .and_then(|h| h.open.as_ref())
+        .is_some_and(|open| open.message == Some((owner, message)))
+}
+
+pub struct MessageHover<K> {
+    row: Option<K>,
+    release: Option<gpui::Task<()>>,
+}
+
+impl<K> Default for MessageHover<K> {
+    fn default() -> Self {
+        Self {
+            row: None,
+            release: None,
+        }
+    }
+}
+
+impl<K: PartialEq + 'static> MessageHover<K> {
+    pub fn contains(&self, key: &K) -> bool {
+        self.row.as_ref() == Some(key)
+    }
+
+    pub fn changed<T: 'static>(
+        view: &mut T,
+        access: fn(&mut T) -> &mut Self,
+        row: K,
+        entered: bool,
+        cx: &mut Context<T>,
+    ) {
+        let hover = access(view);
+        if entered {
+            hover.release = None;
+            if !hover.contains(&row) {
+                hover.row = Some(row);
+                cx.notify();
+            }
+        } else if hover.contains(&row) {
+            hover.release = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(180))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    access(view).row = None;
+                    cx.notify();
+                });
+            }));
+        }
+    }
+}
+
+pub fn observe_messages<T: 'static>(cx: &mut Context<T>) {
+    cx.default_global::<Host>();
+    cx.observe_global::<Host>(|_, cx| cx.notify()).detach();
 }
 
 fn show(
     position: Point<Pixels>,
     items: Vec<Item>,
     keyboard: bool,
+    message: Option<(gpui::EntityId, u64)>,
     window: &mut Window,
     cx: &mut App,
-) {
+) -> Entity<ContextMenu> {
     let return_to = window.focused(cx);
     let active = if keyboard {
         items.iter().position(Item::enabled)
@@ -191,12 +298,22 @@ fn show(
     window.focus(&focus, cx);
     cx.default_global::<Host>().open = Some(Open {
         window: window.window_handle().window_id(),
-        menu,
+        menu: menu.clone(),
         focus,
         return_to,
         position,
+        message,
     });
     window.refresh();
+    menu
+}
+
+impl ContextMenu {
+    pub fn replace_items(&mut self, items: Vec<Item>, cx: &mut Context<Self>) {
+        self.items = items;
+        self.active = None;
+        cx.notify();
+    }
 }
 
 /// Closes the open menu, giving focus back.

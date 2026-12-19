@@ -11,6 +11,8 @@ use tokio::sync::{mpsc, watch};
 #[cfg(feature = "test-source")]
 pub use invid_capture::TEST_SOURCE;
 pub use invid_capture::{Kind, Source, Sources};
+#[cfg(windows)]
+pub use invid_engine::video::set_frame_sink;
 /// The window's side of watching on Linux: the engine's viewers decode
 /// on their own threads and hand BGRA pictures to the installed presenter.
 #[cfg(target_os = "linux")]

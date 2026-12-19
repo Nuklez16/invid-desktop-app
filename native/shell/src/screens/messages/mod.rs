@@ -9,6 +9,7 @@ pub mod login;
 pub mod model;
 pub mod notifications;
 pub mod photo;
+pub mod profile_card;
 pub mod screen;
 pub mod spelling;
 pub mod thread;

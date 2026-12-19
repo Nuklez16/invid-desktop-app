@@ -2,10 +2,12 @@
 //! reduced motion, saved-server sync, the keyboard shortcuts and
 //! diagnostics). Each control calls the same code as the voice panel.
 use super::ServerList;
-use gpui::{App, ClipboardItem, Entity, FontWeight, IntoElement, ParentElement, Styled, div};
+use gpui::{App, ClipboardItem, Entity, FontWeight, IntoElement, div, prelude::*};
 use invid_shell::theme::sp;
 use invid_shell::{
+    debug,
     screens::settings::{self, group},
+    screens::voice::session::VoiceSession,
     theme,
     ui::{Button, Segmented, Switch, Toast, toast},
 };
@@ -22,15 +24,15 @@ pub const SHORTCUTS: [(&str, &str); 7] = [
     ("Shift+Enter", "Insert a line break in a message"),
 ];
 
-pub fn register(list: Entity<ServerList>, cx: &mut App) {
+pub fn register(list: Entity<ServerList>, voice: &Entity<VoiceSession>, cx: &mut App) {
+    let voice = voice.downgrade();
     let panel: settings::Panel = Rc::new(move |_, cx| {
         let v = list.read(cx);
         let display = v.display;
-        let sync = v.sync;
         let sync_error = v.sync_error;
         let updates = v.updates.is_some();
         let checking = matches!(v.manual_update, crate::update::Manual::Checking);
-        let update_note = v.manual_update.label();
+        let update_note = v.manual_update.label(cx);
         let note = |text: String| {
             div()
                 .text_size(sp(12.))
@@ -44,8 +46,7 @@ pub fn register(list: Entity<ServerList>, cx: &mut App) {
             .iter()
             .position(|s| *s == display.scale())
             .unwrap_or(2);
-        let (motion_list, sync_list, update_list, copy_list) =
-            (list.clone(), list.clone(), list.clone(), list.clone());
+        let (motion_list, update_list, copy_list) = (list.clone(), list.clone(), list.clone());
         let mut groups = vec![
             group(
                 "Display",
@@ -74,27 +75,11 @@ pub fn register(list: Entity<ServerList>, cx: &mut App) {
                         )
                         .into_any_element(),
                     Switch::new("advanced-motion", display.reduce_motion(), "Reduce motion")
-                        .hint("Pause animated images and reduce interface animations")
                         .on_change(move |on, _, cx| {
                             motion_list.update(cx, |v, cx| v.set_reduce_motion(on, cx))
                         })
                         .into_any_element(),
                 ],
-            ),
-            group(
-                "Saved servers",
-                [Switch::new(
-                    "advanced-sync",
-                    sync == Some(true),
-                    "Sync saved servers with my account",
-                )
-                .hint("Names and addresses only")
-                .on_change(move |on, _, cx| {
-                    sync_list.update(cx, |v, cx| v.sync_servers(Some(on), cx))
-                })
-                .into_any_element()]
-                .into_iter()
-                .chain(sync_error.map(|error| note(sync_error_message(error).into()))),
             ),
             group(
                 "Keyboard shortcuts",
@@ -115,6 +100,16 @@ pub fn register(list: Entity<ServerList>, cx: &mut App) {
                 }),
             ),
         ];
+        if let Some(error) = sync_error {
+            groups.push(group(
+                "Saved servers",
+                [note(debug::error(
+                    cx,
+                    sync_error_message(error),
+                    format_args!("SavedServerSync::{error:?}"),
+                ))],
+            ));
+        }
         let mut diagnostics = Vec::new();
         if updates {
             diagnostics.push(
@@ -127,13 +122,16 @@ pub fn register(list: Entity<ServerList>, cx: &mut App) {
                 diagnostics.push(note(label.to_string()));
             }
         }
-        diagnostics.push(note(
-            "Copy this snapshot when reporting a connection or audio problem.".into(),
-        ));
+        let voice = voice.clone();
         diagnostics.push(
             Button::new("advanced-diagnostics", "Copy diagnostics")
                 .on_click(move |_, _, cx| {
-                    let text = copy_list.read(cx).diagnostics();
+                    let list = copy_list.read(cx);
+                    let text = if debug::enabled(cx) {
+                        debug_diagnostics(list, &voice, cx)
+                    } else {
+                        list.diagnostics()
+                    };
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                     toast::show(
                         Toast::done("Copied", "Diagnostics copied to the clipboard"),
@@ -142,6 +140,28 @@ pub fn register(list: Entity<ServerList>, cx: &mut App) {
                 })
                 .into_any_element(),
         );
+        diagnostics.push(
+            Button::new(
+                "advanced-version",
+                format!("Version {}", env!("CARGO_PKG_VERSION")),
+            )
+            .small()
+            .on_click(|_, _, cx| {
+                if let Some(enabled) = debug::version_clicked(cx) {
+                    let label = if enabled {
+                        "Debug mode on"
+                    } else {
+                        "Debug mode off"
+                    };
+                    toast::show(Toast::done(label, ""), cx);
+                    cx.refresh_windows();
+                }
+            })
+            .into_any_element(),
+        );
+        if debug::enabled(cx) {
+            diagnostics.push(note("Debug mode on".into()));
+        }
         groups.push(group("Diagnostics", diagnostics));
         div()
             .flex()
@@ -154,6 +174,41 @@ pub fn register(list: Entity<ServerList>, cx: &mut App) {
     settings::register("advanced", panel, cx);
 }
 
+fn debug_diagnostics(
+    servers: &ServerList,
+    voice: &gpui::WeakEntity<VoiceSession>,
+    cx: &App,
+) -> String {
+    let sync = match servers.sync_error {
+        Some(error) => format!("{error:?}"),
+        None if servers.sync_ok => "Up to date".into(),
+        None => "Waiting for a signed-in account".into(),
+    };
+    let mut text = format!(
+        "Invid Desktop {}\nSaved servers: {}\nServer sync: {sync}\n",
+        env!("CARGO_PKG_VERSION"),
+        servers.discovery.names().len()
+    );
+    let voice = voice.upgrade();
+    let Some(view) = voice
+        .as_ref()
+        .and_then(|voice| voice.read(cx).connected_view())
+    else {
+        text.push_str(&servers.diagnostics());
+        return text;
+    };
+    let devices = view.voice.devices.as_deref().unwrap_or_default();
+    for (label, value) in
+        invid_shell::diagnostics::report(true, &view.voice, &view.voice.audio, devices)
+    {
+        text.push_str(&format!("{label}: {value}\n"));
+    }
+    if let Some(stats) = view.community.stats {
+        text.push_str(&format!("\nTransport\nBytes sent: {}\nBytes received: {}\nSend rate: {:.0} B/s\nReceive rate: {:.0} B/s\nSend loss: {:.2}%\nReceive loss: {:.2}%\nVoice bitrate: {} bps\n", stats.bytes_sent, stats.bytes_received, stats.rate_sent, stats.rate_received, stats.loss_sent, stats.loss_received, stats.voice_bitrate));
+    }
+    text
+}
+
 fn sync_error_message(error: invid_core::bookmarks_sync::SyncError) -> &'static str {
     use invid_core::bookmarks_sync::SyncError;
     match error {
@@ -161,9 +216,8 @@ fn sync_error_message(error: invid_core::bookmarks_sync::SyncError) -> &'static 
             "Saved servers changed on another device. Review the saved lists before trying again."
         }
         SyncError::SignedOut => "Sign in to sync saved servers.",
-        SyncError::Deferred => "Sync will resume after you leave voice.",
         SyncError::Network => "Couldn't sync saved servers. Check your connection and try again.",
-        SyncError::Storage => "Couldn't save the sync setting on this device.",
+        SyncError::Storage => "Couldn't save synced servers on this device.",
         SyncError::Invalid => {
             "Couldn't sync saved servers because the account returned invalid data."
         }
@@ -173,11 +227,16 @@ fn sync_error_message(error: invid_core::bookmarks_sync::SyncError) -> &'static 
 impl ServerList {
     fn set_scale(&mut self, scale: u16, cx: &mut gpui::Context<Self>) {
         let next = self.display.with_scale(scale);
-        if next.save(self.profile.folder()).is_err() {
+        if let Err(error) = next.save(self.profile.folder()) {
             toast::show(
                 Toast::danger(
                     "Couldn't save the setting",
-                    "Something went wrong. Try again.",
+                    debug::io_error(
+                        cx,
+                        "Something went wrong. Try again.",
+                        "DisplayPreferences::save_scale",
+                        &error,
+                    ),
                 ),
                 cx,
             );
@@ -190,11 +249,16 @@ impl ServerList {
 
     fn set_reduce_motion(&mut self, on: bool, cx: &mut gpui::Context<Self>) {
         let next = self.display.with_reduce_motion(on);
-        if next.save(self.profile.folder()).is_err() {
+        if let Err(error) = next.save(self.profile.folder()) {
             toast::show(
                 Toast::danger(
                     "Couldn't save the setting",
-                    "Something went wrong. Try again.",
+                    debug::io_error(
+                        cx,
+                        "Something went wrong. Try again.",
+                        "DisplayPreferences::save_reduce_motion",
+                        &error,
+                    ),
                 ),
                 cx,
             );

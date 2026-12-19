@@ -184,8 +184,6 @@ pub enum SyncError {
     SignedOut,
     /// A saved server changed here and on another device.
     Conflict,
-    /// The setting was saved, but syncing waits for the voice session to end.
-    Deferred,
     Network,
     Storage,
     /// The website's answer was not a valid list.
@@ -236,45 +234,12 @@ fn valid(remote: &[Public]) -> bool {
 }
 
 impl NativeProfile {
-    /// Whether the signed-in account syncs its saved servers. None before
-    /// the person has chosen, or with nobody signed in.
-    pub(crate) async fn sync_choice(&self) -> Result<Option<bool>, SyncError> {
-        let Some(user) = self.remembered().await? else {
-            return Ok(None);
-        };
-        let root = self.root.clone();
-        let stored = tokio::task::spawn_blocking(move || load(&root))
-            .await
-            .map_err(|_| SyncError::Storage)?
-            .map_err(|_| SyncError::Storage)?;
-        Ok((stored.account == user.id).then_some(stored.enabled))
-    }
-
-    /// Record the choice for the signed-in account. Turning it on for a
-    /// different account starts from an empty base: nothing is assumed
-    /// removed.
-    pub(crate) async fn set_sync(&self, enabled: bool) -> Result<(), SyncError> {
-        let user = self.remembered().await?.ok_or(SyncError::SignedOut)?;
-        let root = self.root.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut stored = load(&root)?;
-            if stored.account != user.id {
-                stored = Stored {
-                    account: user.id,
-                    ..Default::default()
-                };
-            }
-            stored.enabled = enabled;
-            save(&root, &stored)
-        })
-        .await
-        .map_err(|_| SyncError::Storage)?
-        .map_err(|_| SyncError::Storage)
-    }
-
-    /// One round. Returns whether the saved list changed. Call only while no
-    /// session is open: a session addresses its server by position.
-    pub(crate) async fn sync_servers(self: &Arc<Self>, api: &impl Api) -> Result<bool, SyncError> {
+    /// One round. Keep a remotely removed active bookmark until its session ends.
+    pub(crate) async fn sync_servers(
+        self: &Arc<Self>,
+        api: &impl Api,
+        active_address: impl FnOnce() -> Option<Arc<String>>,
+    ) -> Result<bool, SyncError> {
         let user = self.remembered().await?.ok_or(SyncError::SignedOut)?;
         let root = self.root.clone();
         let mut stored = tokio::task::spawn_blocking(move || load(&root))
@@ -282,7 +247,12 @@ impl NativeProfile {
             .map_err(|_| SyncError::Storage)?
             .map_err(|_| SyncError::Storage)?;
         if stored.account != user.id || !stored.enabled {
-            return Ok(false);
+            // Merge both copies on first sync or after the old opt-out.
+            stored = Stored {
+                account: user.id,
+                enabled: true,
+                base: Vec::new(),
+            };
         }
         let servers = self.servers();
         let reply = self
@@ -335,6 +305,17 @@ impl NativeProfile {
         // Changed here while the website was asked: the next round settles it.
         if !Arc::ptr_eq(&servers, &self.servers()) {
             return Ok(false);
+        }
+        if let Some(address) = active_address()
+            && let Some(bookmark) = servers
+                .at(&address)
+                .and_then(|i| servers.bookmarks().get(i))
+            && let Some(id) = &bookmark.server_id
+            && !result.iter().any(|server| server.server_id == *id)
+            && let Some(previous) = stored.base.iter().find(|server| server.server_id == *id)
+        {
+            // Keep the old sync base too, so the next pass doesn't re-upload it.
+            result.push(previous.clone());
         }
         let next = servers
             .synced(result.iter().map(|x| {
@@ -550,23 +531,12 @@ mod tests {
         )
         .unwrap();
         let profile = Arc::new(NativeProfile::open(root).unwrap());
-        // A live session may hold the server-list position while the person
-        // changes their choice. Persist both choices without rearranging it.
+        // A voice session can hold its slot throughout bookmark sync.
         let discovery = profile.discovery().unwrap();
         let held = discovery.hold();
-        let before = profile.servers();
-        assert_eq!(discovery.sync(Some(true)).await, Err(SyncError::Deferred));
-        assert_eq!(profile.sync_choice().await, Ok(Some(true)));
-        assert_eq!(discovery.sync(Some(false)).await, Ok(false));
-        assert_eq!(profile.sync_choice().await, Ok(Some(false)));
-        assert!(Arc::ptr_eq(&before, &profile.servers()));
-        drop(held);
-        tokio::task::spawn_blocking(move || drop(discovery))
-            .await
-            .unwrap();
-        // Reset the choice so the rest of this test exercises first sync.
+        // An old opt-out must merge on upgrade without treating entries as deleted.
         let sync_root = profile.root.clone();
-        tokio::task::spawn_blocking(move || std::fs::remove_file(sync_root.join(FILE)))
+        tokio::task::spawn_blocking(move || save(&sync_root, &Stored::default()))
             .await
             .unwrap()
             .unwrap();
@@ -580,12 +550,7 @@ mod tests {
             .into(),
             log: Default::default(),
         };
-        // Nothing is sent before the person chooses.
-        assert_eq!(profile.sync_choice().await, Ok(None));
-        assert_eq!(profile.sync_servers(&site).await, Ok(false));
-        assert!(site.log.lock().unwrap().is_empty());
-        profile.set_sync(true).await.unwrap();
-        assert_eq!(profile.sync_servers(&site).await, Ok(true));
+        assert_eq!(profile.sync_servers(&site, || None).await, Ok(true));
         assert_eq!(*site.log.lock().unwrap(), ["PUT home-server-id-0001"]);
         assert_eq!(profile.server_names(), ["Home", "No identity yet", "Work"]);
         let servers = profile.servers();
@@ -593,7 +558,7 @@ mod tests {
         assert!(servers.bookmarks()[0].startup);
         assert!(servers.bookmarks()[2].pin.is_none());
         // Settled: another round changes nothing.
-        assert_eq!(profile.sync_servers(&site).await, Ok(false));
+        assert_eq!(profile.sync_servers(&site, || None).await, Ok(false));
         assert_eq!(site.log.lock().unwrap().len(), 1);
         // A removal here reaches the account; one made there reaches here.
         profile
@@ -603,14 +568,29 @@ mod tests {
             .lock()
             .unwrap()
             .retain(|x| x.server_id != "work-server-id-0001");
-        assert_eq!(profile.sync_servers(&site).await, Ok(true));
+        let active = Arc::new("work.example:9987".to_string());
+        assert_eq!(
+            profile.sync_servers(&site, || Some(active.clone())).await,
+            Ok(false)
+        );
         assert_eq!(site.log.lock().unwrap()[1], "DELETE home-server-id-0001");
         assert!(site.rows.lock().unwrap().is_empty());
+        assert_eq!(profile.server_names(), ["No identity yet", "Work"]);
+        assert_eq!(
+            profile.sync_servers(&site, || Some(active)).await,
+            Ok(false)
+        );
+        assert_eq!(site.log.lock().unwrap().len(), 2);
+        drop(held);
+        tokio::task::spawn_blocking(move || drop(discovery))
+            .await
+            .unwrap();
+        assert_eq!(profile.sync_servers(&site, || None).await, Ok(true));
         assert_eq!(profile.server_names(), ["No identity yet"]);
         // A server added here has no identity, so it waits; once its first
         // connection is trusted it is uploaded like any other new server.
         profile.add_server("new.example:9000", "New").unwrap();
-        assert_eq!(profile.sync_servers(&site).await, Ok(false));
+        assert_eq!(profile.sync_servers(&site, || None).await, Ok(false));
         assert_eq!(site.log.lock().unwrap().len(), 2);
         let index = profile.server_names().len() - 1;
         profile
@@ -621,13 +601,12 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
-        assert_eq!(profile.sync_servers(&site).await, Ok(false));
+        assert_eq!(profile.sync_servers(&site, || None).await, Ok(false));
         assert_eq!(site.log.lock().unwrap()[2], "PUT new-server-id-00001");
         drop(profile);
-        // The choice and the last synced list survive a restart.
+        // The last synced list survives a restart.
         let profile = Arc::new(NativeProfile::open(root).unwrap());
-        assert_eq!(profile.sync_choice().await, Ok(Some(true)));
-        assert_eq!(profile.sync_servers(&site).await, Ok(false));
+        assert_eq!(profile.sync_servers(&site, || None).await, Ok(false));
         assert_eq!(site.log.lock().unwrap().len(), 3);
     }
 }

@@ -12,8 +12,7 @@ use invid_core::{
     voice_settings::{HotkeyAction, VoiceSettings},
 };
 
-/// A keystroke as stored ("Control+Shift+KeyT", "F8"); None for a key that
-/// would take ordinary typing (a letter without Control, Alt or Super).
+/// A keystroke as stored ("Control+Shift+KeyT", "F8", "Space").
 pub fn shortcut(k: &Keystroke) -> Option<String> {
     let key = k.key.as_str();
     let mut s = String::new();
@@ -27,26 +26,26 @@ pub fn shortcut(k: &Keystroke) -> Option<String> {
             s.push_str(name);
         }
     }
-    let typed = k.modifiers.control || k.modifiers.alt || k.modifiers.platform;
-    // Linux/XKB uses underscored names; accept the compact spelling too.
-    let lock = match key.to_ascii_lowercase().as_str() {
+    // Linux/XKB uses underscored names for lock keys.
+    let named = match key.to_ascii_lowercase().as_str() {
         "caps_lock" | "capslock" => Some("CapsLock"),
         "scroll_lock" | "scrolllock" => Some("ScrollLock"),
         "num_lock" | "numlock" => Some("NumLock"),
+        "space" | " " => Some("Space"),
         _ => None,
     };
-    if let Some(lock) = lock {
-        s.push_str(lock);
+    if let Some(name) = named {
+        s.push_str(name);
     } else if key
         .strip_prefix('f')
         .and_then(|n| n.parse::<u8>().ok())
         .is_some_and(|n| (1..=24).contains(&n))
     {
         s.push_str(&key.to_ascii_uppercase());
-    } else if key.len() == 1 && key.as_bytes()[0].is_ascii_alphabetic() && typed {
+    } else if key.len() == 1 && key.as_bytes()[0].is_ascii_alphabetic() {
         s.push_str("Key");
         s.push_str(&key.to_ascii_uppercase());
-    } else if key.len() == 1 && key.as_bytes()[0].is_ascii_digit() && typed {
+    } else if key.len() == 1 && key.as_bytes()[0].is_ascii_digit() {
         s.push_str("Digit");
         s.push_str(key);
     } else {
@@ -608,13 +607,24 @@ mod tests {
     }
 
     #[test]
-    fn shortcuts_round_trip_without_grabbing_plain_letters() {
-        for key in ["f8", "ctrl-shift-t", "alt-x", "ctrl-5"] {
+    fn shortcuts_round_trip_for_single_keys_and_combinations() {
+        for (key, expected) in [
+            ("f8", "F8"),
+            ("ctrl-shift-t", "Control+Shift+KeyT"),
+            ("alt-x", "Alt+KeyX"),
+            ("ctrl-5", "Control+Digit5"),
+            ("x", "KeyX"),
+            ("5", "Digit5"),
+            ("shift-x", "Shift+KeyX"),
+            ("space", "Space"),
+            ("ctrl-space", "Control+Space"),
+        ] {
             let name = shortcut(&Keystroke::parse(key).unwrap()).unwrap();
+            assert_eq!(name, expected);
             assert!(name.parse::<HotKey>().is_ok(), "{name}");
             assert!(invid_core::voice_settings::keys_ok(&name));
         }
-        assert!(shortcut(&Keystroke::parse("x").unwrap()).is_none());
+        assert!(shortcut(&Keystroke::parse("shift").unwrap()).is_none());
     }
 
     #[test]

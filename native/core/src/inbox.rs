@@ -828,7 +828,7 @@ async fn heartbeat(client: &impl Client, active: bool) -> Result<(), Error> {
 }
 
 /// Percent-encoding for a query value.
-fn encode(text: &str) -> String {
+pub(crate) fn encode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for b in text.bytes() {
         if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {

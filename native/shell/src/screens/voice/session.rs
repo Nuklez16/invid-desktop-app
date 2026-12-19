@@ -254,18 +254,48 @@ impl VoiceSession {
 
     fn refresh_saved(&mut self) {
         let Some(b) = &self.backend else { return };
-        let startup = b.profile.startup_index();
-        self.saved = b
-            .profile
-            .server_names()
+        let mut saved: Vec<_> = b
+            .discovery
+            .saved_servers()
             .into_iter()
-            .enumerate()
-            .map(|(i, name)| Saved {
+            .map(|(name, address, startup)| Saved {
                 name,
-                address: b.discovery.address(i).unwrap_or_default(),
-                startup: startup == Some(i),
+                address,
+                startup,
             })
             .collect();
+        let old = std::mem::take(&mut self.saved);
+        if let Some(live) = &self.live
+            && let Some(row) = old.get(live.index)
+            && !saved.iter().any(|server| server.address == row.address)
+        {
+            saved.push(row.clone());
+        }
+        let by_address = |address: &str| saved.iter().position(|s| s.address == address);
+        let moved = |i| old.get(i).and_then(|s: &Saved| by_address(&s.address));
+        self.viewed = self.viewed.and_then(moved);
+        if let Some(live) = &mut self.live
+            && let Some(i) = moved(live.index)
+        {
+            live.index = i;
+        }
+        self.ended = self.ended.take().and_then(|mut ended| {
+            ended.index = by_address(&ended.address)?;
+            Some(ended)
+        });
+        if let Some(flow) = &mut self.flow {
+            flow.index = by_address(&flow.address);
+        }
+        self.remembered = self
+            .remembered
+            .take()
+            .and_then(|(i, channel)| Some((moved(i)?, channel)));
+        self.saved = saved;
+    }
+
+    pub fn saved_servers_changed(&mut self, cx: &mut Context<Self>) {
+        self.refresh_saved();
+        cx.notify();
     }
 
     // ---- What is on screen ------------------------------------------------
@@ -473,7 +503,12 @@ impl VoiceSession {
     ) {
         let Some(backend) = &self.backend else { return };
         let land = channel.is_none();
-        let feed = backend.discovery.connect_to(index, password, channel);
+        let Some(saved) = self.saved.get(index) else {
+            return;
+        };
+        let feed = backend
+            .discovery
+            .connect_address(saved.address.clone(), password, channel);
         // Off to another server: the last one is no longer where to go
         // back to (1.0.0 disconnected first). This one is saved once open.
         if self.remembered.as_ref().is_none_or(|(at, _)| *at != index) {
@@ -654,9 +689,16 @@ impl VoiceSession {
             && *seq > self.results.0
         {
             self.results.0 = *seq;
-            if !outcome.ok && !outcome.message.is_empty() {
+            if !outcome.ok && (!outcome.message.is_empty() || crate::debug::enabled(cx)) {
                 toast::show(
-                    Toast::danger("Couldn't do that", outcome.message.clone()),
+                    Toast::danger(
+                        "Couldn't do that",
+                        crate::debug::error(
+                            cx,
+                            outcome.message.clone(),
+                            format_args!("Community::{:?}: refused", outcome.kind),
+                        ),
+                    ),
                     cx,
                 );
             }
@@ -666,7 +708,13 @@ impl VoiceSession {
         {
             self.results.1 = *seq;
             if let invid_core::moderation::Outcome::Refused(why) = outcome {
-                toast::show(Toast::danger("Couldn't do that", why.clone()), cx);
+                toast::show(
+                    Toast::danger(
+                        "Couldn't do that",
+                        crate::debug::error(cx, why.clone(), format_args!("Moderation::Refused")),
+                    ),
+                    cx,
+                );
             }
         }
         if let Some(poke) = view.board.pokes.last()
@@ -732,9 +780,11 @@ impl VoiceSession {
             .map(|c| c.name.to_owned());
         // Without a profile (previews and tests) it is only noted.
         let saved = self.backend.as_ref().is_none_or(|b| {
-            (b.profile)
-                .save_resume(Some((place.0, place.1.as_deref(), name.as_deref())))
-                .is_ok()
+            self.saved.get(place.0).is_some_and(|server| {
+                b.profile
+                    .save_resume_at(&server.address, place.1.as_deref(), name.as_deref())
+                    .is_ok()
+            })
         });
         if saved {
             self.remembered = Some(place);
@@ -798,7 +848,10 @@ impl VoiceSession {
                 other => error_words(other),
             };
             toast::show(
-                Toast::info(format!("Couldn't reconnect to {server}"), why),
+                Toast::info(
+                    format!("Couldn't reconnect to {server}"),
+                    voice_error(cx, why, &error),
+                ),
                 cx,
             );
         }
@@ -831,12 +884,16 @@ impl VoiceSession {
                 Error::WrongPassword => {
                     flow.step = Step::Address;
                     flow.needs_password = true;
-                    flow.error = Some("That password is wrong.".into());
+                    flow.error = Some(voice_error(
+                        cx,
+                        "That password is wrong.",
+                        &Error::WrongPassword,
+                    ));
                 }
                 other => {
                     flow.step = Step::Address;
                     flow.keys_failed = matches!(other, Error::Credential);
-                    flow.error = Some(error_words(&other));
+                    flow.error = Some(voice_error(cx, error_words(&other), &other));
                 }
             }
             cx.notify();
@@ -849,11 +906,15 @@ impl VoiceSession {
             Error::Discovery(Failure::Changed(f) | Failure::Untrusted(f)) => Ended::Certificate(f),
             Error::PasswordRequired => Ended::Password { wrong: false },
             Error::WrongPassword => Ended::Password { wrong: true },
-            Error::Credential => Ended::DeviceKeys(error_words(&Error::Credential)),
+            Error::Credential => Ended::DeviceKeys(voice_error(
+                cx,
+                error_words(&Error::Credential),
+                &Error::Credential,
+            )),
             Error::Closing(_) | Error::Transport | Error::Timeout if opened => {
-                Ended::GaveUp(String::new())
+                Ended::GaveUp(voice_error(cx, "", &error))
             }
-            other => Ended::GaveUp(error_words(&other)),
+            other => Ended::GaveUp(voice_error(cx, error_words(&other), &other)),
         };
         self.ended = Some(EndedAt {
             index,
@@ -937,17 +998,31 @@ impl VoiceSession {
             cx.notify();
             return;
         };
-        if b.profile
-            .set_connect_on_startup(on.then_some(index))
-            .is_err()
-        {
-            toast::show(
-                Toast::danger("Couldn't save", "Cannot save to the protected profile."),
-                cx,
-            );
-        }
-        self.refresh_saved();
-        cx.notify();
+        let Some(server) = self.saved.get(index) else {
+            return;
+        };
+        let job = b.discovery.set_startup(on.then(|| server.address.clone()));
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |session, cx| {
+                if let Err(failure) = result {
+                    toast::show(
+                        Toast::danger(
+                            "Couldn't save",
+                            discovery_error(
+                                cx,
+                                "Cannot save to the protected profile.",
+                                "set_startup",
+                                failure,
+                            ),
+                        ),
+                        cx,
+                    );
+                }
+                session.saved_servers_changed(cx);
+            });
+        })
+        .detach();
     }
 
     // ---- The connect dialog ---------------------------------------------------
@@ -1033,7 +1108,11 @@ impl VoiceSession {
                     Err(e) => {
                         if let Some(flow) = session.flow.as_mut() {
                             flow.busy = false;
-                            flow.error = Some(add_words(e));
+                            flow.error = Some(crate::debug::error(
+                                cx,
+                                add_words(e),
+                                format_args!("Discovery::add: {e:?}"),
+                            ));
                         }
                     }
                 }
@@ -1053,6 +1132,9 @@ impl VoiceSession {
         cx: &mut Context<Self>,
     ) {
         let Some(b) = &self.backend else { return };
+        let Some(address) = self.saved.get(index).map(|s| s.address.clone()) else {
+            return;
+        };
         if let Some(flow) = self.flow.as_mut() {
             flow.busy = true;
             flow.error = None;
@@ -1064,14 +1146,17 @@ impl VoiceSession {
             self.live = None;
         }
         self.ended = None;
-        let job = b.discovery.trust(index, fingerprint);
+        let job = b.discovery.trust(&address, fingerprint);
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |session, cx| {
                 match result {
                     Ok(_) => {
                         session.refresh_saved();
-                        session.connect(index, password, None, cx);
+                        if let Some(index) = session.saved.iter().position(|s| s.address == address)
+                        {
+                            session.connect(index, password, None, cx);
+                        }
                     }
                     Err(failure) => {
                         let words = match failure {
@@ -1085,10 +1170,11 @@ impl VoiceSession {
                             Failure::Storage => "Cannot save to the protected profile.",
                             _ => "Unable to reach this server. Nothing was saved.",
                         };
+                        let words = discovery_error(cx, words, "trust", failure);
                         match session.flow.as_mut() {
                             Some(flow) => {
                                 flow.busy = false;
-                                flow.error = Some(words.into());
+                                flow.error = Some(words);
                             }
                             None => toast::show(Toast::danger("Couldn't connect", words), cx),
                         }
@@ -1104,6 +1190,12 @@ impl VoiceSession {
     /// Gives this computer a new device on a server: disconnect, forget the
     /// old keys, connect, then remove the old device.
     pub fn reset_keys(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(address) = self.saved.get(index).map(|saved| saved.address.clone()) {
+            self.reset_keys_at(address, cx);
+        }
+    }
+
+    pub fn reset_keys_at(&mut self, address: String, cx: &mut Context<Self>) {
         let Some(profile) = self.backend.as_ref().map(|b| b.profile.clone()) else {
             return;
         };
@@ -1119,16 +1211,27 @@ impl VoiceSession {
         };
         self.disconnect(cx);
         self.ended = None;
-        match profile.reset_keys(index, user) {
+        match profile.reset_keys_at(&address, user) {
             Ok(old) => {
-                self.connect(index, None, None, cx);
+                self.refresh_saved();
+                if let Some(index) = self.saved.iter().position(|s| s.address == address) {
+                    self.connect(index, None, None, cx);
+                }
                 if let Some(old) = old {
                     // Removed once connected again, by the server's own check.
                     self.pending_removal = Some(old);
                 }
             }
-            Err(_) => toast::show(
-                Toast::danger("Couldn't reset keys", "Cannot open the protected profile."),
+            Err(error) => toast::show(
+                Toast::danger(
+                    "Couldn't reset keys",
+                    crate::debug::io_error(
+                        cx,
+                        "Cannot open the protected profile.",
+                        "NativeProfile::reset_keys_at",
+                        &error,
+                    ),
+                ),
                 cx,
             ),
         }
@@ -1169,16 +1272,23 @@ impl VoiceSession {
                 match result {
                     Ok(()) => {
                         session.refresh_saved();
-                        session.closed_up(index);
+                        session.viewed = None;
                     }
                     Err(failure) => toast::show(
                         Toast::danger(
                             "Couldn't remove the server",
-                            match failure {
-                                Failure::Busy => "It's still disconnecting. Try again in a moment.",
-                                Failure::Storage => "Cannot save to the protected profile.",
-                                _ => "Unable to remove this server.",
-                            },
+                            discovery_error(
+                                cx,
+                                match failure {
+                                    Failure::Busy => {
+                                        "It's still disconnecting. Try again in a moment."
+                                    }
+                                    Failure::Storage => "Cannot save to the protected profile.",
+                                    _ => "Unable to remove this server.",
+                                },
+                                "remove",
+                                failure,
+                            ),
                         ),
                         cx,
                     ),
@@ -1186,15 +1296,9 @@ impl VoiceSession {
                 cx.notify();
             });
             // Tell the account's other devices, if its servers are synced.
-            // With a session open this waits for the next start.
-            if removed && !elsewhere && discovery.sync(None).await == Ok(true) {
+            if removed && discovery.sync().await == Ok(true) {
                 let _ = this.update(cx, |session, cx| {
-                    // A connection begun meanwhile holds its place.
-                    if session.live.is_none() {
-                        session.refresh_saved();
-                        session.viewed = None;
-                        cx.notify();
-                    }
+                    session.saved_servers_changed(cx);
                 });
             }
         })
@@ -1239,6 +1343,44 @@ impl VoiceSession {
 /// launch that fails, for whatever reason, keeps it for the next.
 pub fn forgets(error: &Error, opened: bool) -> bool {
     matches!(error, Error::Left) || (opened && !error.retryable())
+}
+
+fn discovery_error(
+    cx: &App,
+    friendly: impl Into<String>,
+    operation: &str,
+    failure: Failure,
+) -> String {
+    use crate::debug::error;
+    match failure {
+        Failure::Changed(_) => error(
+            cx,
+            friendly,
+            format_args!("Discovery::{operation}: Changed"),
+        ),
+        Failure::Untrusted(_) => error(
+            cx,
+            friendly,
+            format_args!("Discovery::{operation}: Untrusted"),
+        ),
+        other => error(
+            cx,
+            friendly,
+            format_args!("Discovery::{operation}: {other:?}"),
+        ),
+    }
+}
+
+fn voice_error(cx: &App, friendly: impl Into<String>, failure: &Error) -> String {
+    use crate::debug::error;
+    match failure {
+        Error::Discovery(failure) => discovery_error(cx, friendly, "connect", *failure),
+        Error::Kicked(_) => error(cx, friendly, format_args!("Voice::Kicked")),
+        Error::Banned(_) => error(cx, friendly, format_args!("Voice::Banned")),
+        Error::Closing(_) => error(cx, friendly, format_args!("Voice::Closing")),
+        Error::TooManyDevices(_) => error(cx, friendly, format_args!("Voice::TooManyDevices")),
+        other => error(cx, friendly, format_args!("Voice::{other:?}")),
+    }
 }
 
 /// A refusal or failure, in words for the person.

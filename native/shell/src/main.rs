@@ -18,39 +18,29 @@ struct ServerList {
     display: settings::DisplayPreferences,
     alerts: alerts::Alerts,
     discovery: std::sync::Arc<Discovery>,
-    /// Whether saved servers sync with the account; None before it is chosen.
-    sync: Option<bool>,
     sync_error: Option<invid_core::bookmarks_sync::SyncError>,
+    sync_ok: bool,
+    voice: Option<gpui::WeakEntity<invid_shell::screens::voice::session::VoiceSession>>,
     updates: Option<invid_update::Package>,
     manual_update: update::Manual,
     profile: std::sync::Arc<NativeProfile>,
 }
 
 impl ServerList {
-    /// Bring the saved servers in line with the account's other devices,
-    /// first recording a new choice.
-    fn sync_servers(&mut self, choice: Option<bool>, cx: &mut Context<Self>) {
+    /// Bring the saved servers in line with the account's other devices.
+    fn sync_servers(&mut self, cx: &mut Context<Self>) {
         use invid_core::bookmarks_sync::SyncError;
-        if choice.is_none() && self.sync != Some(true) {
-            return;
-        }
-        let job = self.discovery.sync(choice);
-        let discovery = self.discovery.clone();
+        let job = self.discovery.sync();
         cx.spawn(async move |this, cx| {
             let result = job.await;
-            let saved = if choice.is_some() {
-                discovery.sync_choice().await
-            } else {
-                None
-            };
             let _ = this.update(cx, |view, cx| {
-                if let Some(on) = saved {
-                    view.sync = Some(on);
+                if result == Ok(true)
+                    && let Some(voice) = view.voice.as_ref().and_then(|voice| voice.upgrade())
+                {
+                    voice.update(cx, |voice, cx| voice.saved_servers_changed(cx));
                 }
-                // Preserve an earlier error when a background sync is deferred.
-                if choice.is_some() || !matches!(result, Err(SyncError::Deferred)) {
-                    view.sync_error = result.err();
-                }
+                view.sync_error = result.err().filter(|e| *e != SyncError::SignedOut);
+                view.sync_ok = result.is_ok();
                 cx.notify();
                 cx.refresh_windows();
             });
@@ -190,7 +180,21 @@ fn run_session(
     });
     let account =
         cx.new(|cx| model::Account::new(discovery.clone(), profile.clone(), state.clone(), cx));
+    cx.set_global(invid_shell::screens::messages::profile_card::Directory {
+        discovery: discovery.clone(),
+        account: account.downgrade(),
+    });
+    let sync_list = list.downgrade();
+    cx.subscribe(&account, move |_, event, cx| {
+        if *event == model::AccountEvent::SignedIn
+            && let Some(list) = sync_list.upgrade()
+        {
+            list.update(cx, |list, cx| list.sync_servers(cx));
+        }
+    })
+    .detach();
     let voice = invid_shell::screens::voice::session(profile, discovery, &state, cx);
+    list.update(cx, |list, _| list.voice = Some(voice.downgrade()));
     // Settings and the tray share one mute.
     let quiet = list.downgrade();
     cx.set_global(model::PrefsHook(std::rc::Rc::new(move |prefs, cx| {
@@ -222,7 +226,7 @@ fn run_session(
     })
     .detach();
     alerts::listen(cx);
-    advanced::register(list, cx);
+    advanced::register(list, &voice, cx);
     Running {
         state,
         account,
@@ -305,7 +309,10 @@ fn wire_messages(
         root
     });
     let titlebar = root.read(cx).titlebar().clone();
-    screen.update(cx, |s, cx| s.attach(titlebar, cx));
+    screen.update(cx, |s, cx| {
+        s.attach(titlebar, cx);
+        s.attach_voice(running.voice.clone());
+    });
     quit.detach();
     titles.detach();
     bars.detach();
@@ -357,19 +364,11 @@ fn launch(
     let list = cx.new(|cx| {
         // The choice is read from the protected profile, then the list is
         // kept in step about once a minute.
-        let choice = discovery.sync_choice();
         let timer = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let choice = choice.await;
-            if this
-                .update(cx, |view: &mut ServerList, _| view.sync = choice)
-                .is_err()
-            {
-                return;
-            }
             loop {
                 if this
-                    .update(cx, |view, cx| view.sync_servers(None, cx))
+                    .update(cx, |view: &mut ServerList, cx| view.sync_servers(cx))
                     .is_err()
                 {
                     return;
@@ -382,8 +381,9 @@ fn launch(
             display,
             alerts: alerts::Alerts::new(&profile),
             discovery: discovery.clone(),
-            sync: None,
             sync_error: None,
+            sync_ok: false,
+            voice: None,
             updates,
             manual_update: Default::default(),
             profile: profile.clone(),

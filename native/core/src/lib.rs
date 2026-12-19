@@ -16,6 +16,7 @@ pub mod migration;
 pub mod moderation;
 pub mod network;
 mod pins;
+pub mod profile_preview;
 pub mod reconnect;
 pub mod session;
 pub mod settings;
