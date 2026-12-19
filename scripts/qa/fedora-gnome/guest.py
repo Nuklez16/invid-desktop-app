@@ -214,6 +214,8 @@ def main():
     record("Fedora GNOME session with native Wayland socket", "PASS")
     test("Installed RPM payload integrity", lambda: cmd(["rpm", "-V", "invid-desktop"]))
     def virtual_audio():
+        cmd(["pactl", "load-module", "module-null-sink", "sink_name=invid_test_speakers", "rate=48000"])
+        cmd(["pactl", "set-default-sink", "invid_test_speakers"])
         cmd(["pactl", "load-module", "module-null-sink", "sink_name=invid_test_input", "rate=48000"])
         cmd(["pactl", "load-module", "module-remap-source", "master=invid_test_input.monitor", "source_name=invid_test_microphone"])
         cmd(["pactl", "set-default-source", "invid_test_microphone"])
@@ -225,6 +227,13 @@ def main():
     # Autologin has no PAM password; unlock this disposable user's fresh keyring.
     subprocess.run(["gnome-keyring-daemon", "--unlock", "--components=secrets"],
                    input=secrets.token_urlsafe(32).encode(), stdout=subprocess.DEVNULL, check=True)
+    service = dbus.SessionBus().get_object("org.freedesktop.secrets", "/org/freedesktop/secrets")
+    collection = service.ReadAlias("default", dbus_interface="org.freedesktop.Secret.Service")
+    REPORT["keyring"] = {"has_default_collection": collection != "/"}
+    if collection != "/":
+        locked = dbus.SessionBus().get_object("org.freedesktop.secrets", collection).Get(
+            "org.freedesktop.Secret.Collection", "Locked", dbus_interface="org.freedesktop.DBus.Properties")
+        REPORT["keyring"]["locked"] = bool(locked)
     # GNOME's initial overview must not consume app keyboard input.
     Q.key("esc")
     launch()
@@ -239,6 +248,7 @@ def main():
     Q.screenshot("setup")
     if not test("Create a protected profile and show login", lambda: (click("Create profile"), find("Username or email", 40), find("Password"), find("Log in"))):
         Q.screenshot("profile-failure")
+        REPORT["profile_failure_controls"] = [{"role": n.getRoleName(), "name": n.name} for n in nodes(True)]
         return
     Q.screenshot("login")
 

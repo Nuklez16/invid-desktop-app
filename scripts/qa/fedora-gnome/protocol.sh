@@ -6,8 +6,8 @@ export PATH="$root/bin:$PATH" INVID_VOICE_SERVER_DIR="$root/server"
 export INVID_TEST_PROTECTED=1 INVID_OPENH264="$root/codec"
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
-mkdir -m700 "$scratch/data" "$scratch/config"
-export XDG_DATA_HOME="$scratch/data" XDG_CONFIG_HOME="$scratch/config"
+mkdir -m700 "$scratch/data" "$scratch/config" "$scratch/run"
+export XDG_DATA_HOME="$scratch/data" XDG_CONFIG_HOME="$scratch/config" XDG_RUNTIME_DIR="$scratch/run"
 unset DBUS_SESSION_BUS_ADDRESS GNOME_KEYRING_CONTROL
 export root
 dbus-run-session -- bash -euo pipefail <<'TEST'

@@ -33,4 +33,6 @@ runuser -u qa -- env XDG_RUNTIME_DIR="$qa_runtime" DBUS_SESSION_BUS_ADDRESS="uni
   gsettings set org.gnome.desktop.screensaver lock-enabled false
 runuser -u qa -- env XDG_RUNTIME_DIR="$qa_runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$qa_runtime/bus" \
   gsettings set org.gnome.desktop.interface toolkit-accessibility true
+runuser -u qa -- env XDG_RUNTIME_DIR="$qa_runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$qa_runtime/bus" \
+  systemctl --user enable --now pipewire.socket pipewire-pulse.socket wireplumber.service
 echo 'GNOME Wayland guest ready'
