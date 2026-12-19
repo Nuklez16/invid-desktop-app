@@ -13,6 +13,7 @@ IMAGE = "https://download.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x
 IMAGE_SHA = "50bdc5e70f6a24f540932d15411c1c6ae9fcfa40fb990d876d83c5cc823b2ad0"
 RPM_SHA = "11f06d5275e04d6d05a1f1feb5b96388781eedced60956dd4ea3ad41da1e7d8a"
 RPM = f"https://updates.invid.au/linux-x64/1.2.9/InvidDesktop-{RPM_SHA}-x86_64.rpm"
+RPM_MIRROR = "https://github.com/Nuklez16/invid-desktop-app/releases/download/v1.2.9/Invid.Desktop-1.2.9-1.x86_64.rpm"
 ROOT = Path(__file__).resolve().parent
 TMP = Path(os.environ["RUNNER_TEMP"]) / "fedora-gnome-private"
 REPORT = Path(os.environ["RUNNER_TEMP"]) / "fedora-gnome-report"
@@ -23,7 +24,8 @@ def run(args, **kwargs):
 
 
 def download(url, path, digest):
-    run(["curl", "--fail", "--location", "--retry", "3", "--silent", "--show-error", url, "-o", path])
+    run(["curl", "--fail", "--location", "--retry", "3", "--silent", "--show-error",
+         "--user-agent", "Invid Desktop native updater", url, "-o", path])
     with path.open("rb") as stream:
         actual = hashlib.file_digest(stream, "sha256").hexdigest()
     if actual != digest:
@@ -41,7 +43,13 @@ def main():
            "-o", f"UserKnownHostsFile={TMP}/known_hosts"]
     try:
         download(IMAGE, TMP / "disk.qcow2", IMAGE_SHA)
-        download(RPM, TMP / "invid.rpm", RPM_SHA)
+        source = RPM
+        try:
+            download(RPM, TMP / "invid.rpm", RPM_SHA)
+        except subprocess.CalledProcessError:
+            source = RPM_MIRROR
+            print("R2 download failed from CI; checking the identical GitHub release asset", flush=True)
+            download(RPM_MIRROR, TMP / "invid.rpm", RPM_SHA)
         run(["qemu-img", "resize", TMP / "disk.qcow2", "24G"])
         run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", TMP / "key"])
         public_key = (TMP / "key.pub").read_text().strip()
@@ -58,7 +66,8 @@ def main():
         accel = "kvm" if kvm else "tcg"
         (REPORT / "provenance.json").write_text(json.dumps({
             "fedora_image": IMAGE, "image_sha256": IMAGE_SHA, "rpm_sha256": RPM_SHA,
-            "release": "1.2.9", "accelerator": accel, "commit": os.environ.get("GITHUB_SHA"),
+            "release": "1.2.9", "rpm_source": source, "r2_download_passed": source == RPM,
+            "accelerator": accel, "commit": os.environ.get("GITHUB_SHA"),
         }, indent=2))
         print(f"Starting Fedora 45 with {accel}, virtual GPU and audio", flush=True)
         log = (TMP / "qemu.log").open("w")
