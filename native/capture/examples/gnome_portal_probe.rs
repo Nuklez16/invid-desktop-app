@@ -14,7 +14,9 @@ async fn main() {
         .expect("portal request failed")
         .expect("portal cancelled");
     let (width, height) = media.size;
-    assert_eq!((width, height), (640, 360));
+    // The guest's 1280x800 display is 16:10. Capture fits within the
+    // requested bounds without stretching it into a 16:9 picture.
+    assert_eq!((width, height), (576, 360));
     let first = tokio::time::timeout(Duration::from_secs(30), async {
         frames.changed().await.expect("capture stopped");
         frames.borrow_and_update().as_ref().unwrap().clone()
@@ -38,7 +40,7 @@ async fn main() {
     .await
     .expect("capture never changed");
     media.stop();
-    println!("GNOME portal delivered changing 640x360 I420 frames and stopped cleanly");
+    println!("GNOME portal delivered changing 576x360 I420 frames and stopped cleanly");
 }
 
 #[cfg(not(target_os = "linux"))]

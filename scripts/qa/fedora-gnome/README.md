@@ -52,6 +52,13 @@ Ubuntu builder. They cover protected profiles, admission, sessions, text, files,
 history, search, moderation, community administration, voice, share transport,
 and reconnect/restart. Protocol success is not reported as GUI success.
 
+`fixtures/` contains tiny synthetic payloads signed by the established Tauri
+signer with a disposable key and version `1.2.9`. These are verifier test data,
+not installable packages. Only the public key is retained; the private key was
+deleted after fixture generation. The existing updater integration test checks
+these fixtures using its supplied test key and confirms the production verifier
+does not accept that key.
+
 The headless guest cannot validate physical microphones, Bluetooth devices,
 hardware GPU encoders, real monitor layouts, or physical suspend/resume. Live
 message exchanges and destructive moderation are confined to synthetic peers;
