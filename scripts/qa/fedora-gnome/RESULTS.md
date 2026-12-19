@@ -5,7 +5,7 @@ blocked; this is not a full feature pass.**
 
 ## Environment and inputs
 
-The [final automated run](https://github.com/Nuklez16/invid-desktop-app/actions/runs/50461454713)
+The [latest automated rerun](https://github.com/Nuklez16/invid-desktop-app/actions/runs/50464377585)
 used a fresh Fedora 45 guest under QEMU/KVM, GNOME/Mutter 51.2, kernel
 7.2.11-300.fc45, PipeWire 1.6.12, and xdg-desktop-portal-gnome 51.0. SELinux
 remained Enforcing. The app used the real Wayland session with `DISPLAY` unset.
@@ -50,9 +50,20 @@ without changing production app code.
 The supplied account's live login returned “Could not reach Invid. Check your
 connection and try again.” An unauthenticated request inside the same Fedora
 guest confirmed HTTP 403 with `cf-mitigated: challenge` at
-`https://invid.au/mobile/auth/login` (Ray ID `a6c4ac1bd99dc285-IAD`). The same
+`https://invid.au/mobile/auth/login` (Ray ID `a6c500e14d8facf4-MSP`). The same
 empty request from the development host returned the expected JSON HTTP 400.
-The final runner's updater-download Ray ID was `a6c4a6928ef527eb-IAD`.
+The latest runner's updater-download Ray ID was `a6c4fa463c04acf4-MSP`.
+
+After the owner solved the browser challenge in the interactive VM, the full
+suite was rerun in a fresh guest with the same passing counts above. A separate
+check in the original interactive VM at 08:28 UTC still received HTTP 403 with
+`cf-mitigated: challenge` from both the account API (Ray ID
+`a6c508312a1d8015-IAD`) and update feed (Ray ID `a6c50831a8ad826c-IAD`).
+That check used ordinary native HTTP requests without browser cookies. Its UI
+login attempt did not complete because the app-activation helper timed out;
+the fresh guest's UI login failure is the completed UI result. No screenshots
+were captured during the interactive recheck. Temporary GitHub account secrets
+were removed after the automated rerun.
 
 No signed-in screenshots, account data, or tokens
 were exported. Account-dependent checks remain unexecuted: inbox and friends,
