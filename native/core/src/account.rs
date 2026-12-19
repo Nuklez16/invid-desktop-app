@@ -14,7 +14,7 @@ use std::{io::Write, path::Path, sync::Arc, time::Duration};
 use tokio::time::timeout;
 use zeroize::{Zeroize, Zeroizing};
 
-const HOST: &str = "invid.au";
+pub(crate) const HOST: &str = "invid.au";
 const ACCOUNT: &str = "native-session-v1.sealed";
 const DOMAIN: &[u8] = b"au.invid.desktop:account-session:v1";
 /// The longest sign-out waits for the website to show the person offline.
@@ -261,22 +261,7 @@ impl Site {
         access: Option<&str>,
     ) -> Result<Option<Bytes>, Error> {
         timeout(deadline, async {
-            let roots =
-                rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::aws_lc_rs::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .map_err(|_| Error::Network)?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-            let tcp = tokio::net::TcpStream::connect((HOST, 443))
-                .await
-                .map_err(|_| Error::Network)?;
-            let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
-                .connect(HOST.try_into().map_err(|_| Error::Network)?, tcp)
-                .await
-                .map_err(|_| Error::Network)?;
+            let tls = site_tls().await?;
             let mut request = Request::builder()
                 .method(method)
                 .uri(uri)
@@ -650,6 +635,38 @@ impl NativeProfile {
         Err(Error::Refused)
     }
 
+    /// The access token for the website's live connection (inbox/live.rs),
+    /// rotated first when there is none or it is `failed`, the one the
+    /// website just treated as signed out. The lock is released before the
+    /// token is used, so the connection never holds up other requests; a
+    /// rotation that starts finishes even if the connection goes away.
+    pub(crate) async fn live_token(
+        self: &Arc<Self>,
+        user: u64,
+        failed: Option<Zeroizing<String>>,
+    ) -> Result<Zeroizing<String>, Error> {
+        let profile = self.clone();
+        tokio::spawn(async move {
+            let mut state = profile.account.lock().await;
+            profile.restore(&mut state).await?;
+            let active = state
+                .active
+                .as_ref()
+                .filter(|a| a.stored.user.id == user)
+                .ok_or(Error::Expired)?;
+            if active.access.is_empty()
+                || failed
+                    .as_ref()
+                    .is_some_and(|f| f.as_str() == active.access.as_str())
+            {
+                profile.rotate(&mut state, &Site).await?;
+            }
+            Ok(state.active.as_ref().ok_or(Error::Expired)?.access.clone())
+        })
+        .await
+        .map_err(|_| Error::Cancelled)?
+    }
+
     /// Transfers use the same fixed origin and refresh policy as the inbox.
     /// Release the account lock during the bounded exchange so files cannot
     /// postpone sign-out, and stop the transfer as soon as sign-out completes.
@@ -785,6 +802,27 @@ impl NativeProfile {
         .await
         .map_err(|_| Error::Cancelled)?
     }
+}
+
+/// A TLS connection to the website (webpki roots, aws-lc-rs), for its HTTPS
+/// and its live connection (inbox/live.rs).
+pub(crate) async fn site_tls()
+-> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, Error> {
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|_| Error::Network)?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let tcp = tokio::net::TcpStream::connect((HOST, 443))
+        .await
+        .map_err(|_| Error::Network)?;
+    tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(HOST.try_into().map_err(|_| Error::Network)?, tcp)
+        .await
+        .map_err(|_| Error::Network)
 }
 
 #[cfg(test)]

@@ -14,7 +14,10 @@ use invid_core::{
     account::{Challenge, Error as AccountError, Login, User},
     avatars::Avatars,
     discovery::{AccountRequest, Discovery},
-    inbox::{Change, Conversation, Error, Filter, Inbox, People, Person, Request, Summary},
+    inbox::{
+        Change, Conversation, Error, Filter, Inbox, LiveHandle, LiveUpdate, People, Person,
+        Request, Summary,
+    },
     migration::NativeProfile,
     settings::MessagePrefs,
 };
@@ -378,6 +381,8 @@ pub enum MessengerEvent {
     Opened(String),
     /// The list's search and filter were reset (the brand or Messages tool).
     Home,
+    /// The website said something changed in this conversation: fetch it.
+    Changed(String),
 }
 
 /// The website and the profile behind the inbox; absent in the preview.
@@ -435,7 +440,22 @@ pub struct Messenger {
     /// The window is in front: open conversations are marked read.
     pub reading: Arc<AtomicBool>,
     window: Option<gpui::AnyWindowHandle>,
+    /// The website's live connection, while signed in (core inbox/live.rs).
+    live: Option<LiveHandle>,
+    live_task: Option<Task<()>>,
+    /// The conversation followed on it, and whether it was viewed.
+    followed: Option<(String, bool)>,
+    /// A refresh asked for by the website, waiting a moment for more.
+    refresh_soon: Option<Task<()>>,
+    /// Who is typing in each conversation, by name, and when that was said.
+    pub typing: HashMap<String, (Vec<String>, Instant)>,
 }
+
+/// A typing list the website did not renew is dropped after this long
+/// (it renews or clears it every 4 seconds while someone types).
+const TYPING_KEPT: Duration = Duration::from_secs(8);
+/// Changes the website reports together are fetched once.
+const REFRESH_AFTER: Duration = Duration::from_millis(250);
 
 impl EventEmitter<MessengerEvent> for Messenger {}
 
@@ -459,6 +479,7 @@ impl Messenger {
         this.watch_list(cx);
         this.watch_people(cx);
         this.watch_summary(cx);
+        this.watch_live(cx);
         this
     }
 
@@ -517,6 +538,11 @@ impl Messenger {
             ready: false,
             reading: Arc::new(AtomicBool::new(true)),
             window,
+            live: None,
+            live_task: None,
+            followed: None,
+            refresh_soon: None,
+            typing: HashMap::new(),
         }
     }
 
@@ -618,6 +644,130 @@ impl Messenger {
         }));
     }
 
+    /// Listen to the website's live connection: the list and the open
+    /// conversation are fetched as soon as they change, and who is typing is
+    /// shown. The polls stay as they were, for when it is down.
+    fn watch_live(&mut self, cx: &mut Context<Self>) {
+        let Some(inbox) = self.inbox() else { return };
+        let (mut live, handle) = inbox.live();
+        self.live = Some(handle);
+        self.followed = None;
+        self.sync_live();
+        self.live_task = Some(cx.spawn(async move |this, cx| {
+            while let Some(update) = live.next().await {
+                if this.update(cx, |m, cx| m.live_update(update, cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn live_update(&mut self, update: LiveUpdate, cx: &mut Context<Self>) {
+        match update {
+            // Anything missed while it was down.
+            LiveUpdate::Connected => {
+                self.refresh_soon(cx);
+                if let Some((id, _)) = &self.followed {
+                    cx.emit(MessengerEvent::Changed(id.clone()));
+                }
+            }
+            LiveUpdate::Lost => {
+                if !self.typing.is_empty() {
+                    self.typing.clear();
+                    cx.notify();
+                }
+            }
+            LiveUpdate::Inbox => self.refresh_soon(cx),
+            LiveUpdate::Conversation(id) => cx.emit(MessengerEvent::Changed(id)),
+            LiveUpdate::Attachment => {
+                if let Some((id, _)) = &self.followed {
+                    cx.emit(MessengerEvent::Changed(id.clone()));
+                }
+            }
+            LiveUpdate::Typing {
+                conversation,
+                names,
+            } => {
+                if names.is_empty() {
+                    self.typing.remove(&conversation);
+                } else {
+                    let at = Instant::now();
+                    self.typing.insert(conversation.clone(), (names, at));
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(TYPING_KEPT).await;
+                        let _ = this.update(cx, |m, cx| {
+                            if m.typing.get(&conversation).is_some_and(|(_, t)| *t == at) {
+                                m.typing.remove(&conversation);
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// Fetch the list and the summary shortly, once for a burst of changes.
+    fn refresh_soon(&mut self, cx: &mut Context<Self>) {
+        if self.refresh_soon.is_some() {
+            return;
+        }
+        self.refresh_soon = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(REFRESH_AFTER).await;
+            let _ = this.update(cx, |m, cx| {
+                m.refresh_soon = None;
+                m.changed(cx);
+            });
+        }));
+    }
+
+    /// Follow the conversation on screen on the live connection, viewed
+    /// while the window is in front.
+    fn sync_live(&mut self) {
+        let Some(live) = &self.live else { return };
+        let want = self
+            .active
+            .clone()
+            .filter(|_| self.view == View::Messages)
+            .map(|id| (id, self.reading.load(Ordering::Relaxed)));
+        if want == self.followed {
+            return;
+        }
+        if let Some((old, _)) = &self.followed
+            && want.as_ref().is_none_or(|(id, _)| id != old)
+        {
+            live.close(old.clone());
+        }
+        if let Some((id, viewing)) = &want {
+            live.open(id.clone(), *viewing);
+        }
+        self.followed = want;
+    }
+
+    /// A keystroke in the open conversation's message box.
+    pub fn typing(&self, id: &str) {
+        if let Some(live) = &self.live
+            && self.followed.as_ref().is_some_and(|(f, _)| f == id)
+        {
+            live.typing(id.to_owned());
+        }
+    }
+
+    /// The message went, or the box emptied.
+    pub fn stop_typing(&self) {
+        if let Some(live) = &self.live {
+            live.stop_typing();
+        }
+    }
+
+    /// Who is typing in a conversation, as a line to show.
+    pub fn typing_line(&self, id: &str) -> Option<String> {
+        let (names, _) = self.typing.get(id)?;
+        crate::screens::voice::lines::typing_text(names)
+    }
+
     /// Ask for the summary again now (after something read or answered).
     pub fn refresh_summary(&mut self, cx: &mut Context<Self>) {
         self.watch_summary(cx);
@@ -707,6 +857,10 @@ impl Messenger {
         self.list = None;
         self.people = None;
         self.summary_poll = None;
+        self.live = None;
+        self.live_task = None;
+        self.followed = None;
+        self.typing.clear();
         cx.emit(MessengerEvent::Home);
     }
 
@@ -753,6 +907,7 @@ impl Messenger {
 
     pub fn go_home(&mut self, cx: &mut Context<Self>) {
         self.view = View::Messages;
+        self.sync_live();
         let reset = self.filter != Filter::All || !self.query.is_empty();
         self.filter = Filter::All;
         self.query.clear();
@@ -767,6 +922,7 @@ impl Messenger {
 
     pub fn show(&mut self, view: View, cx: &mut Context<Self>) {
         self.view = view;
+        self.sync_live();
         cx.notify();
     }
 
@@ -783,6 +939,7 @@ impl Messenger {
         }
         self.active = Some(id.clone());
         self.view = View::Messages;
+        self.sync_live();
         cx.emit(MessengerEvent::Opened(id));
         cx.notify();
     }
@@ -918,6 +1075,7 @@ impl Messenger {
                 if result.is_ok() {
                     if m.active.as_deref() == Some(id.as_str()) {
                         m.active = None;
+                        m.sync_live();
                     }
                     m.changed(cx);
                     cx.notify();
@@ -974,8 +1132,9 @@ impl Messenger {
     }
 
     /// Mark the window in front or behind: open conversations are read only in front.
-    pub fn set_reading(&self, reading: bool) {
+    pub fn set_reading(&mut self, reading: bool) {
         self.reading.store(reading, Ordering::Relaxed);
+        self.sync_live();
     }
 }
 

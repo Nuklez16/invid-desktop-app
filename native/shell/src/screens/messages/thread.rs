@@ -5,7 +5,7 @@ use super::{
     details,
     logic::{self, Entry, Line, MessageAction, MessageMenuContext, ThreadAction, ThreadFacts},
     menu_items, menu_key,
-    model::{Messenger, View, fail, open_site, profile_path},
+    model::{Messenger, MessengerEvent, View, fail, open_site, profile_path},
     photo, presence,
     spelling::Speller,
 };
@@ -271,6 +271,16 @@ impl ThreadView {
         })
         .detach();
         cx.observe(&messenger, |_, _, cx| cx.notify()).detach();
+        // The website said this conversation changed: fetch it now.
+        cx.subscribe(&messenger, |this, _, event: &MessengerEvent, cx| {
+            if let MessengerEvent::Changed(id) = event
+                && *id == this.id
+                && this.poll.is_some()
+            {
+                this.watch(cx);
+            }
+        })
+        .detach();
         let mut view = Self {
             id,
             messenger,
@@ -722,6 +732,12 @@ impl ThreadView {
                 m.drafts.insert(id, text.clone());
             });
         }
+        let m = self.messenger.read(cx);
+        if text.trim().is_empty() {
+            m.stop_typing();
+        } else {
+            m.typing(&self.id);
+        }
         self.check_spelling(cx);
         self.update_mention(cx);
     }
@@ -978,6 +994,7 @@ impl ThreadView {
         let Some(inbox) = self.messenger.read(cx).inbox().cloned() else {
             return;
         };
+        self.messenger.read(cx).stop_typing();
         let current = self.banner.clone();
         if let Some(banner) = current.clone().filter(|b| b.edit) {
             self.banner = None;
@@ -2844,12 +2861,30 @@ impl ThreadView {
                         .children(rows),
                 )
         });
+        // Who is typing sits in the space under the box, so it moves nothing.
+        let typing = self.messenger.read(cx).typing_line(&self.id).map(|line| {
+            div()
+                .id("dm-typing")
+                .role(gpui::Role::Status)
+                .absolute()
+                .bottom_0()
+                .left(sp(20.))
+                .right(sp(20.))
+                .h(sp(16.))
+                .flex()
+                .items_center()
+                .truncate()
+                .text_size(theme::TEXT_META)
+                .text_color(theme::TEXT_2)
+                .child(line)
+        });
         div()
             .relative()
             .flex_none()
             .px(sp(16.))
             .pb(sp(16.))
             .children(mentions)
+            .children(typing)
             .child(
                 div()
                     .overflow_hidden()
