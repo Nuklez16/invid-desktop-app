@@ -16,11 +16,11 @@ Keep the bucket-scoped R2 read/write credentials on the release host, as describ
 
 The workflows set no `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, so the configured key has no password. If the key is ever replaced with a password-protected one, add that secret and pass it as `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` next to `TAURI_SIGNING_PRIVATE_KEY` in the **Sign and verify the tested installer** step of `windows-release.yml`. Otherwise signing fails in CI.
 
-Keep a secure backup of the updater signing key. The public verification key is embedded in the Windows configuration. Future updates must be signed with the matching private key to reach existing installations. Updater signing verifies the downloaded package in the app. Windows Authenticode publisher signing is a separate setup. See [Tauri updater signing](https://v2.tauri.app/plugin/updater/#signing-updates).
+Keep a secure backup of the updater signing key. The public verification key is pinned in the app (`native/update/src/lib.rs`); 1.0.0 carried the same key in its Tauri configuration. Future updates must be signed with the matching private key to reach existing installations. Updater signing verifies the downloaded package in the app. Windows Authenticode publisher signing is a separate setup. See [Tauri updater signing](https://v2.tauri.app/plugin/updater/#signing-updates).
 
 ### Signed versions
 
-`src-tauri/tauri.windows.conf.json` sets `requireSignedVersion: true`. The updater then reads the version recorded in the signature's trusted comment, which the signature covers, and refuses any update where it doesn't match the `version` in `latest.json`. A signature without a recorded version is refused too. Signatures made before the Tauri CLI started recording the version have none. In practice:
+1.0.0's Tauri updater (`requireSignedVersion: true`) and the native updater (`invid-update`) both read the version recorded in the signature's trusted comment, which the signature covers, and refuse any update where it doesn't match the `version` in the feed. A signature without a recorded version is refused too. Signatures made before the Tauri CLI started recording the version have none. In practice:
 
 - A signed installer can't be served under a different version number. That rules out a rollback that publishes an old build as a new version: rebuild and re-sign it at the new version instead.
 - An installer signed by an older CLI, before signed versions existed, can't be re-published. Rebuild it with the current CLI.
@@ -136,4 +136,4 @@ pwsh native/packaging/windows/build-release.ps1 -Binary native/target/release/in
 
 ### Invid.au Setup (1.0.0)
 
-1.0.0 shipped a second, Tauri-based setup (`setup/src-tauri`) that drove that version's NSIS installer. It is kept for the 1.0.0 bridge builds only; 1.2.1's installer replaces it.
+1.0.0 shipped a second, Tauri-based setup (`setup/src-tauri`) that drove that version's NSIS installer. It was removed with the bridge (its source is at git tag `v1.0.0`); 1.2.1's installer replaced it.

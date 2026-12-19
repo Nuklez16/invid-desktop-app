@@ -1,6 +1,6 @@
-"""Exercise detached Tauri signatures on local builds using a disposable key."""
+"""Exercise detached update signatures (the Tauri CLI's signer) on local native
+builds using a disposable key."""
 import argparse
-import json
 import os
 from pathlib import Path
 import shutil
@@ -9,18 +9,13 @@ import tempfile
 
 root = Path(__file__).resolve().parent.parent
 parser = argparse.ArgumentParser(description=__doc__)
-inputs = parser.add_mutually_exclusive_group()
+inputs = parser.add_mutually_exclusive_group(required=True)
 inputs.add_argument("--native-dir", type=Path, help="directory with the three native development builds")
 inputs.add_argument("--windows-setup", type=Path, help="native development Windows installer")
 args = parser.parse_args()
 native = args.native_dir
 setup = args.windows_setup
-version = json.loads((root / "package.json").read_text())["version"]
-if native:
-    version = "1.1.0-dev.1"
-if setup:
-    version = "1.1.0-dev"
-bundles = root / "src-tauri/target/release/bundle"
+version = "1.1.0-dev.1" if native else "1.1.0-dev"
 env = {k: v for k, v in os.environ.items() if not k.startswith("TAURI_SIGNING")}
 
 
@@ -36,7 +31,7 @@ if setup:
     env["INVID_TEST_WINDOWS_SETUP"] = "1"
     packages = [("windows", "_x64-setup.exe")]
 
-with tempfile.TemporaryDirectory(dir=None if native or setup else bundles) as tmp:
+with tempfile.TemporaryDirectory() as tmp:
     key = Path(tmp) / "key"
     signer("generate", "--ci", "-p", "", "-w", key)
     for kind, suffix in packages:
@@ -44,10 +39,8 @@ with tempfile.TemporaryDirectory(dir=None if native or setup else bundles) as tm
             if not setup.name.endswith(suffix):
                 parser.error(f"expected a file ending with {suffix}")
             source = setup
-        elif native:
-            source, = native.glob(f"*{suffix}")
         else:
-            source, = (bundles / kind).glob(f"*{version}*{suffix}")
+            source, = native.glob(f"*{suffix}")
         dest = Path(tmp) / ("fixture" + suffix)
         shutil.copyfile(source, dest)
         signer("sign", "-f", key, "-p", "", "--app-version", version, dest)

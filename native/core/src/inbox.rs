@@ -1,6 +1,5 @@
 //! Direct messages and friends on Invid.au, through the fixed website origin
-//! the account signs in to. Shapes follow `src/services/api/messages.ts` and
-//! `social.ts` in the 1.0 app.
+//! the account signs in to. Shapes follow the 1.0 app's API client.
 //!
 //! Ids, counts, times and message text are validated before displaying a
 //! reply. Attachment metadata and avatars can fall back to placeholders.
@@ -1774,7 +1773,7 @@ mod tests {
         Box<dyn Fn(&Method, &str, Option<&Value>) -> Result<Value, AccountError> + Send + Sync>;
 
     /// A local stand-in for the website: records each request and answers
-    /// from `reply`. Shapes follow the Playwright mock in tests/e2e/desktop.spec.ts.
+    /// from `reply`. Shapes follow the 1.0 app's browser-test mock.
     struct Fixture {
         log: Mutex<Vec<(Method, String, Option<Value>)>>,
         reply: Reply,

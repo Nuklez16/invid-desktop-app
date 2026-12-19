@@ -20,7 +20,7 @@ each answer.
 | Presence offline on sign-out/quit | done inside `account` sign-out (waits at most 3 s) |
 | Message preferences | `NativeProfile::message_prefs` / `save_message_prefs` (`settings::MessagePrefs`) |
 | Details panel open | `NativeProfile::details_open` / `save_details_open` |
-| Time formats (`time.ts`) | `local_time::{short_time, day_label, clock_time, message_time, relative_time, relative_time_inline, same_day}` |
+| Time formats (`time.ts`) | `local_time::{short_time, day_label, clock_time, message_time, relative_time, same_day}` |
 | Drafts | 1.0.0 kept them in memory only; the window keeps them |
 
 ## Voice servers: people and administration

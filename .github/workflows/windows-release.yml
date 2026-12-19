@@ -3,8 +3,8 @@ name: Windows x64 installer
 on:
   workflow_dispatch:
     inputs:
-      test_installed_bridge:
-        description: Test the signed 1.0.0 bridge and unsigned native development build on disposable guests
+      test_development_build:
+        description: Test the unsigned native development build on disposable guests
         type: boolean
         default: false
       signed_candidate:
@@ -21,56 +21,11 @@ permissions:
   actions: read
 
 jobs:
-  installed-bridge:
-    env:
-      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld.exe
-    if: >-
-      inputs.test_installed_bridge && github.ref == 'refs/heads/develop' &&
-      github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-2022, windows-2025]
-        check: [installed, profile]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
-        with:
-          persist-credentials: false
-      - name: Fetch the published bridge and its pinned detached signature
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release download v1.0.0 --repo "$GITHUB_REPOSITORY" --dir candidate --pattern 'Invid.Desktop_1.0.0_x64-setup.exe'
-          cp scripts/fixtures/windows-1.0.0.exe.sig candidate/Invid.Desktop_1.0.0_x64-setup.exe.sig
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
-        if: matrix.check == 'profile'
-        with:
-          node-version-file: .nvmrc
-      - run: npm ci --ignore-scripts --no-audit --no-fund
-        if: matrix.check == 'profile'
-      - run: ./scripts/test-installed-windows.ps1 -Check '${{ matrix.check }}'
-        shell: pwsh
-
-      - name: Exercise protected profile import with current-user DPAPI
-        if: matrix.os == 'windows-2025' && matrix.check == 'installed'
-        working-directory: native
-        shell: pwsh
-        env:
-          INVID_TEST_REQUIRE_CODEC: '1'
-        run: |
-          cargo test --locked -p invid-core --lib -- --include-ignored
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-
   native-desktop:
     env:
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld.exe
     if: >-
-      inputs.test_installed_bridge && github.ref == 'refs/heads/develop' &&
+      inputs.test_development_build && github.ref == 'refs/heads/develop' &&
       github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
     runs-on: windows-2025
     timeout-minutes: 45
@@ -111,7 +66,7 @@ jobs:
     env:
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld.exe
     if: >-
-      inputs.test_installed_bridge != true && github.event_name == 'workflow_dispatch' &&
+      inputs.test_development_build != true && github.event_name == 'workflow_dispatch' &&
       github.actor == github.repository_owner && github.triggering_actor == github.repository_owner &&
       ((github.ref == 'refs/heads/develop' && !inputs.signed_candidate) ||
       (github.ref == 'refs/heads/master' && inputs.signed_candidate)) && inputs.candidate_run == ''
