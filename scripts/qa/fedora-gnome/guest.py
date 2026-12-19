@@ -29,7 +29,7 @@ REPORT = {"checks": [], "environment": {}}
 SIGNED_IN = False
 ACCOUNT_ATTEMPTED = False
 APP = None
-TRACE_CLIPBOARD = True
+TRACE_CLIPBOARD = os.environ.get("INVID_QA_TRACE_CLIPBOARD") == "1"
 
 
 def record(name, status, detail=""):
@@ -61,7 +61,10 @@ class QMP:
 
     def key(self, *keys):
         self.call("send-key", {"keys": [{"type": "qcode", "data": k} for k in keys], "hold-time": 80})
-        time.sleep(0.22)
+        # QMP acknowledges queued input before the guest has received every
+        # press/release. Chords take longer than a single key. Wait for the
+        # full sequence before inspecting UI state or replacing the clipboard.
+        time.sleep(0.2 * len(keys) + 0.15)
 
     def text(self, value):
         # Used only for the supplied demo account and ASCII synthetic fixtures.
@@ -312,12 +315,13 @@ def main():
             raise RuntimeError("Copy of physically typed text failed")
         Q.key("backspace")
     test("Copy physically typed text to the Wayland clipboard", typed_clipboard)
-    # Protocol metadata only; tracing ends before any live credentials are typed.
-    trace = Path("app-private.log").read_text(errors="replace")
-    REPORT["clipboard_protocol"] = [line for line in trace.splitlines()
-        if any(marker in line for marker in [".set_selection(", "wl_keyboard", "wl_data_source", "clipboard ownership"])]
-    TRACE_CLIPBOARD = False
-    restart("Username or email")
+    if TRACE_CLIPBOARD:
+        # Protocol metadata only; tracing ends before any live credentials are typed.
+        trace = Path("app-private.log").read_text(errors="replace")
+        REPORT["clipboard_protocol"] = [line for line in trace.splitlines()
+            if any(marker in line for marker in [".set_selection(", "wl_keyboard", "wl_data_source", "clipboard ownership"])]
+        TRACE_CLIPBOARD = False
+        restart("Username or email")
 
     def modes():
         Q.key("ctrl", "2")
