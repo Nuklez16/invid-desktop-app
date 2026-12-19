@@ -1,6 +1,6 @@
 [package]
 name = "invid-shell"
-version = "1.2.8"
+version = "1.2.9"
 edition.workspace = true
 publish.workspace = true
 
