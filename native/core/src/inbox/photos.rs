@@ -274,7 +274,12 @@ impl Inbox {
             if media.kind != MediaKind::Image {
                 return Err(Error::Rejected);
             }
-            let path = media_path(&media.path).ok_or(Error::Rejected)?.to_owned();
+            let path = media
+                .path
+                .as_deref()
+                .and_then(media_path)
+                .ok_or(Error::Rejected)?
+                .to_owned();
             let data = c
                 .profile
                 .transfer(

@@ -187,10 +187,13 @@ fn version(entry: &Entry) -> u64 {
     h.finish()
 }
 
-fn media_key(media: &Media) -> String {
-    media
-        .attachment_id
-        .map_or_else(|| media.path.clone(), |id| format!("a{id}"))
+fn media_key(media: &Media) -> Option<String> {
+    let path = media.path.as_ref()?;
+    Some(
+        media
+            .attachment_id
+            .map_or_else(|| path.clone(), |id| format!("a{id}")),
+    )
 }
 
 impl ThreadView {
@@ -324,8 +327,9 @@ impl ThreadView {
 
     /// A photo for the preview, as if fetched.
     pub fn fixture_picture(&mut self, media: &Media, image: Arc<RenderImage>, photo: Photo) {
-        self.pictures
-            .insert(media_key(media), Picture::Ready(image, photo));
+        if let Some(key) = media_key(media) {
+            self.pictures.insert(key, Picture::Ready(image, photo));
+        }
     }
 
     /// The right-click menu of a message, at `at` (the preview's 11-menu-message).
@@ -506,16 +510,17 @@ impl ThreadView {
         let Some(inbox) = self.messenger.read(cx).inbox().cloned() else {
             return;
         };
-        let wanted: Vec<Media> = self
+        let wanted: Vec<_> = self
             .entries
             .iter()
             .filter(|e| !e.message.deleted && !e.sending)
             .flat_map(|e| e.message.media.iter())
-            .filter(|m| m.kind == MediaKind::Image && !self.pictures.contains_key(&media_key(m)))
-            .cloned()
+            .filter_map(|m| {
+                let key = media_key(m)?;
+                (!self.pictures.contains_key(&key)).then(|| (key, m.clone()))
+            })
             .collect();
-        for media in wanted {
-            let key = media_key(&media);
+        for (key, media) in wanted {
             self.pictures.insert(key.clone(), Picture::Loading);
             let job = inbox.fetch_photo(me, media);
             cx.spawn(async move |this, cx| {
@@ -1287,10 +1292,6 @@ impl ThreadView {
             self.add_paths(paths, cx);
         }
         true
-    }
-
-    fn picture(&self, media: &Media) -> Option<&Picture> {
-        self.pictures.get(&media_key(media))
     }
 
     fn open_viewer(
@@ -2289,10 +2290,14 @@ impl ThreadView {
         for (n, media) in m.media.iter().enumerate() {
             let id = i * 16 + n;
             if media.kind == MediaKind::Image {
-                match self.picture(media).cloned() {
+                let Some(key) = media_key(media) else {
+                    children
+                        .push(attachment("image", "Photo unavailable", None).into_any_element());
+                    continue;
+                };
+                match self.pictures.get(&key).cloned() {
                     Some(Picture::Ready(image, photo)) => {
                         let (w, h) = photo::fitted(&image, 320., 280.);
-                        let key = media_key(media);
                         let (k1, i1, p1) = (key.clone(), image.clone(), photo.clone());
                         let (k2, i2, p2) = (key, image.clone(), photo);
                         children.push(
@@ -2341,19 +2346,12 @@ impl ThreadView {
                     ),
                 }
             } else {
-                let audio = media.kind == MediaKind::Audio;
-                children.push(
-                    attachment(
-                        if audio { "mic" } else { "perm_media" },
-                        if audio {
-                            "Voice note · open on invid.au"
-                        } else {
-                            "Video · open on invid.au"
-                        },
-                        Some(("file", id)),
-                    )
-                    .into_any_element(),
-                );
+                let (icon, label) = match media.kind {
+                    MediaKind::Audio => ("mic", "Voice note · open on invid.au"),
+                    MediaKind::Video => ("perm_media", "Video · open on invid.au"),
+                    _ => ("perm_media", "Attachment · open on invid.au"),
+                };
+                children.push(attachment(icon, label, Some(("file", id))).into_any_element());
             }
         }
         if m.pending_attachments > 0 {
@@ -3290,8 +3288,7 @@ impl Render for ThreadView {
                 .iter()
                 .filter(|e| !e.message.deleted)
                 .flat_map(|e| e.message.media.iter())
-                .filter(|m| m.kind == MediaKind::Image)
-                .map(media_key)
+                .filter_map(media_key)
                 .collect();
             let facts = self.facts(cx);
             details::panel(self, &thread, photos, &facts, narrow, window, cx)

@@ -231,7 +231,7 @@ pub fn photo() -> (invid_core::inbox::Photo, std::sync::Arc<gpui::RenderImage>) 
 pub fn group_thread_with_photo() -> (Thread, invid_core::inbox::Media) {
     let mut thread = group_thread();
     let media = invid_core::inbox::Media {
-        path: "/mobile/messages/media/fixture.png".into(),
+        path: Some("/mobile/messages/media/fixture.png".into()),
         attachment_id: Some(1),
         kind: invid_core::inbox::MediaKind::Image,
     };
