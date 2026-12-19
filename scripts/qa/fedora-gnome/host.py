@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import shutil
+import secrets
+import socket
 import subprocess
 import time
 import urllib.request
@@ -53,8 +55,11 @@ def main():
         run(["qemu-img", "resize", TMP / "disk.qcow2", "24G"])
         run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", TMP / "key"])
         public_key = (TMP / "key.pub").read_text().strip()
+        desktop_password = secrets.token_hex(16)
+        password_hash = subprocess.check_output(["openssl", "passwd", "-6", "-stdin"], input=desktop_password + "\n", text=True).strip()
         (TMP / "user-data").write_text("#cloud-config\n" + json.dumps({
-            "users": [{"name": "qa", "groups": "wheel", "shell": "/bin/bash", "lock_passwd": True,
+            "users": [{"name": "qa", "groups": "wheel", "shell": "/bin/bash", "lock_passwd": False,
+                       "hashed_passwd": password_hash,
                        "sudo": "ALL=(ALL) NOPASSWD:ALL", "ssh_authorized_keys": [public_key]}],
             "ssh_pwauth": False,
         }))
@@ -95,8 +100,38 @@ def main():
         (REPORT / "cloud-init.json").write_text(initialized.stdout)
         if initialized.returncode not in (0, 2):
             raise RuntimeError("Cloud-init failed")
-        run(scp + [TMP / "invid.rpm", ROOT / "bootstrap.sh", ROOT / "guest.py", "qa@127.0.0.1:"])
+        run(scp + [TMP / "invid.rpm", ROOT / "bootstrap.sh", ROOT / "session.sh", ROOT / "guest.py", "qa@127.0.0.1:"])
         run(ssh + ["sudo bash /home/qa/bootstrap.sh"])
+        # A normal GDM password login lets PAM unlock the persistent desktop keyring.
+        with socket.create_connection(("127.0.0.1", 4444), timeout=15) as control:
+            stream = control.makefile("rwb", buffering=0)
+            json.loads(stream.readline())
+            def qmp(command, arguments=None):
+                stream.write((json.dumps({"execute": command, "arguments": arguments or {}}) + "\n").encode())
+                while True:
+                    reply = json.loads(stream.readline())
+                    if "error" in reply:
+                        raise RuntimeError("Virtual display control failed")
+                    if "return" in reply:
+                        return reply["return"]
+            def key(code):
+                qmp("send-key", {"keys": [{"type": "qcode", "data": code}], "hold-time": 60})
+                time.sleep(0.12)
+            qmp("qmp_capabilities")
+            time.sleep(8)
+            key("ret")
+            time.sleep(2)
+            for char in desktop_password:
+                key(char)
+            key("ret")
+            for _ in range(60):
+                if subprocess.run(ssh + ["test -S /run/user/1000/wayland-0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                    break
+                time.sleep(2)
+            else:
+                qmp("screendump", {"filename": str(REPORT / "gdm-login-failure.png"), "format": "png"})
+                raise RuntimeError("GDM did not start the QA Wayland session")
+        run(ssh + ["bash /home/qa/session.sh"])
         if Path("fedora-fixtures.tar.gz").exists():
             run(scp + ["fedora-fixtures.tar.gz", "qa@127.0.0.1:"])
             run(ssh + ["tar -xzf fedora-fixtures.tar.gz"])

@@ -9,8 +9,7 @@ mkdir -p /etc/gdm
 cat >/etc/gdm/custom.conf <<'EOF'
 [daemon]
 WaylandEnable=true
-AutomaticLoginEnable=true
-AutomaticLogin=qa
+AutomaticLoginEnable=false
 EOF
 mkdir -p /var/lib/AccountsService/users
 cat >/var/lib/AccountsService/users/qa <<'EOF'
@@ -21,18 +20,4 @@ SystemAccount=false
 EOF
 systemctl set-default graphical.target
 systemctl enable --now gdm
-qa_runtime="/run/user/$(id -u qa)"
-for i in {1..120}; do
-  if test -n "$(find "$qa_runtime" -maxdepth 1 -type s -name 'wayland-*' -print -quit 2>/dev/null)"; then break; fi
-  sleep 2
-done
-test -n "$(find "$qa_runtime" -maxdepth 1 -type s -name 'wayland-*' -print -quit)"
-runuser -u qa -- env XDG_RUNTIME_DIR="$qa_runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$qa_runtime/bus" \
-  gsettings set org.gnome.desktop.session idle-delay 0
-runuser -u qa -- env XDG_RUNTIME_DIR="$qa_runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$qa_runtime/bus" \
-  gsettings set org.gnome.desktop.screensaver lock-enabled false
-runuser -u qa -- env XDG_RUNTIME_DIR="$qa_runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$qa_runtime/bus" \
-  gsettings set org.gnome.desktop.interface toolkit-accessibility true
-runuser -u qa -- env XDG_RUNTIME_DIR="$qa_runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$qa_runtime/bus" \
-  systemctl --user enable --now pipewire.socket pipewire-pulse.socket wireplumber.service
-echo 'GNOME Wayland guest ready'
+echo 'GDM ready for the disposable QA user'

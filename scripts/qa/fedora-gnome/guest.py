@@ -5,7 +5,6 @@ import array
 import math
 import os
 from pathlib import Path
-import secrets
 import socket
 import subprocess
 import sys
@@ -224,9 +223,7 @@ def main():
             tone.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
             tone.writeframes(array.array("h", (int(9000 * math.sin(2 * math.pi * 440 * i / 48000)) for i in range(48000 * 5))).tobytes())
     test("PipeWire virtual microphone and speakers", virtual_audio)
-    # Autologin has no PAM password; unlock this disposable user's fresh keyring.
-    subprocess.run(["gnome-keyring-daemon", "--unlock", "--components=secrets"],
-                   input=secrets.token_urlsafe(32).encode(), stdout=subprocess.DEVNULL, check=True)
+    # A real GDM password login unlocks this user's fresh keyring through PAM.
     service = dbus.SessionBus().get_object("org.freedesktop.secrets", "/org/freedesktop/secrets")
     collection = service.ReadAlias("default", dbus_interface="org.freedesktop.Secret.Service")
     REPORT["keyring"] = {"has_default_collection": collection != "/"}
