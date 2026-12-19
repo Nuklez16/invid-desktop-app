@@ -28,6 +28,7 @@ pub const SCENES: &[&str] = &[
     "voice-files",
     "voice-client-info",
     "voice-create-category",
+    "voice-audio-mode",
     "voice-category-member",
     "voice-category-folded",
     "voice-channel-info",
@@ -528,6 +529,7 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
             (fns(), Some(live(view, None)), None)
         }
         "voice-create-category"
+        | "voice-audio-mode"
         | "voice-category-member"
         | "voice-category-folded"
         | "voice-channel-drag"
@@ -547,7 +549,7 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         | "voice-share-ended"
         | "voice-old-server" => {
             let (me, stage) = match state {
-                "voice-create-category" => (ANA, 90),
+                "voice-create-category" | "voice-audio-mode" => (ANA, 90),
                 "voice-category-member" => (BEN, 91),
                 "voice-category-folded" => (ANA, 92),
                 "voice-channel-drag" | "polish-drag-line-up" => (ANA, 93),
@@ -562,6 +564,13 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
             };
             let mut view = modes_view(me, stage);
             match state {
+                "voice-audio-mode" => {
+                    let mut lobby = voice_row("lobby", "Lobby", true);
+                    if let Row::Voice { details, .. } = &mut lobby {
+                        details.audio_mode = Some(invid_core::sidebar::ChannelAudio::Voice);
+                    }
+                    view.channels = Arc::new(vec![lobby]);
+                }
                 "voice-category-member" => {
                     // The text channels came later; raid-chat is in Raids.
                     view.channels = Arc::new(vec![
@@ -1102,6 +1111,9 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         "voice-client-info" => {
             s.open_ask(Ask::Info(BEN), window, cx);
             toast::show(Toast::done("Downloaded tuesday demo.txt", ""), cx);
+        }
+        "voice-audio-mode" => {
+            s.open_ask(Ask::NewChannel(NewKind::Voice, None), window, cx);
         }
         "voice-create-category" => {
             s.open_ask(Ask::NewChannel(NewKind::Category, None), window, cx);
