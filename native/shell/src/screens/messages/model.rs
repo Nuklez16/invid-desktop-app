@@ -967,12 +967,6 @@ impl Messenger {
         cx.notify();
     }
 
-    /// The tray menu changed the mute: show it without saving again.
-    pub fn prefs_changed(&mut self, prefs: MessagePrefs, cx: &mut Context<Self>) {
-        self.prefs = prefs;
-        cx.notify();
-    }
-
     /// The window showing this inbox, once there is one: a notification
     /// flashes it.
     pub fn set_window(&mut self, window: gpui::AnyWindowHandle) {

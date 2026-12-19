@@ -312,26 +312,6 @@ impl Buffer {
         self.marked.is_some()
     }
 
-    pub fn spelling_caret(&self) -> Option<usize> {
-        if self.selected.is_empty() {
-            byte(&self.value, self.selected.end)
-        } else {
-            None
-        }
-    }
-
-    pub fn replace_spelling(&mut self, range: Range<usize>, replacement: &str) {
-        let Some(prefix) = self.value.get(..range.start) else {
-            return;
-        };
-        let Some(word) = self.value.get(range) else {
-            return;
-        };
-        let start = prefix.encode_utf16().count();
-        let end = start + word.encode_utf16().count();
-        self.edit(Some(start..end), replacement, false, None);
-    }
-
     pub fn select_all(&mut self) {
         self.selected = 0..self.len();
         self.reversed = false;
@@ -490,11 +470,6 @@ impl std::ops::DerefMut for Prompt {
 }
 
 impl Prompt {
-    /// The step and what was typed, for submitting.
-    pub fn into_parts(self) -> (Step, Zeroizing<String>) {
-        (self.step, self.buffer.value)
-    }
-
     pub fn mention(&self) -> Option<(Range<usize>, String)> {
         self.buffer.mention()
     }
@@ -550,9 +525,6 @@ impl Prompt {
                 | Step::Name(_)
                 | Step::Ask(_)
         )
-    }
-    pub fn allows_spelling(&self) -> bool {
-        matches!(self.step, Step::Message | Step::Inbox)
     }
 }
 

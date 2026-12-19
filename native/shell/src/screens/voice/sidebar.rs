@@ -6,8 +6,7 @@ use super::{
     menus,
     model::{self, Channel, DropRow, Edge, Mark},
     screen::{Ask, NewKind, TextAsk, TextRun, VoiceScreen},
-    session::{self, VoiceSession},
-    style,
+    session, style,
 };
 use crate::ui::Keyboard as _;
 use crate::{
@@ -18,9 +17,9 @@ use crate::{
     },
 };
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, AppContext, Context, Entity, FontWeight,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Render, RenderOnce, SharedString,
-    Styled, Window, div, prelude::*,
+    Animation, AnimationExt, AnyElement, App, AppContext, Context, FontWeight, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, Render, RenderOnce, SharedString, Styled, Window, div,
+    prelude::*,
 };
 use invid_core::{
     session::{Member, View},
@@ -1554,9 +1553,6 @@ impl<F: Fn(&(), &mut Window, &mut App) + 'static> IntoDismiss for F {
         move |w, cx| self(&(), w, cx)
     }
 }
-
-#[allow(dead_code)]
-fn _entity(_: Entity<VoiceSession>) {}
 
 pub(super) fn member_profile_status(member: &Member) -> String {
     if member.away && !member.away_message.is_empty() {

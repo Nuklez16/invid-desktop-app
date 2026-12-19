@@ -16,8 +16,8 @@ use crate::{
     },
 };
 use gpui::{
-    AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, IntoElement, Render,
-    SharedString, Task, Window, div, prelude::*, relative,
+    AppContext, Context, Entity, Focusable, FontWeight, IntoElement, Render, SharedString, Task,
+    Window, div, prelude::*, relative,
 };
 use invid_core::inbox::Person;
 use std::time::Duration;
@@ -89,10 +89,6 @@ impl Compose {
     pub fn set_message(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.text.update(cx, |f, cx| f.set_value(text, cx));
         window.focus(&self.text.focus_handle(cx), cx);
-    }
-
-    pub fn to_focus(&self, cx: &gpui::App) -> FocusHandle {
-        self.to.focus_handle(cx)
     }
 
     fn term(&self, cx: &gpui::App) -> String {

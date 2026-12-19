@@ -79,16 +79,6 @@ impl Root {
         cx.notify();
     }
 
-    pub fn set_messages(&mut self, view: AnyView, cx: &mut Context<Self>) {
-        Self::follow_settings(&view, cx);
-        self.messages = view;
-        cx.notify();
-    }
-
-    pub fn voice_view(&self) -> Option<AnyView> {
-        self.voice.clone()
-    }
-
     pub fn messages(&self) -> &AnyView {
         &self.messages
     }
