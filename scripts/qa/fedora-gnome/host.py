@@ -144,6 +144,7 @@ def main():
             run(scp + ["fedora-fixtures.tar.gz", "qa@127.0.0.1:"])
             run(ssh + ["tar -xzf fedora-fixtures.tar.gz"])
             run(scp + [ROOT / "protocol.sh", ROOT / "protocol.py", ROOT / "signature-fixtures.py", "qa@127.0.0.1:fedora-fixtures/"])
+            run(scp + ["-r", ROOT / "fixtures", "qa@127.0.0.1:fedora-fixtures/"])
             with (REPORT / "isolated-functional-tests.log").open("w") as output:
                 protocol = subprocess.run(ssh + ["bash fedora-fixtures/protocol.sh"], stdout=output, stderr=subprocess.STDOUT)
             (REPORT / "isolated-functional-tests.json").write_text(json.dumps({"passed": protocol.returncode == 0}))
@@ -153,7 +154,7 @@ def main():
         (TMP / "account.json").write_text(json.dumps(credentials))
         run(scp + [TMP / "account.json", "qa@127.0.0.1:.qa-account.json"])
         # The guest script never prints account data or signed-in accessibility trees.
-        result = subprocess.run(ssh + [f"python3 /home/qa/guest.py {REPORT}"])
+        result = subprocess.run(ssh + [f"timeout --signal=INT --kill-after=15s 900s python3 /home/qa/guest.py {REPORT}"])
         run(scp + ["qa@127.0.0.1:report.json", REPORT / "features.json"])
         if result.returncode or (Path("fedora-fixtures.tar.gz").exists() and protocol.returncode):
             raise RuntimeError("Fedora feature checks failed; see sanitized report")

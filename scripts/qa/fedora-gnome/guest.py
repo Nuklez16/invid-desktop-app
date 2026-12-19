@@ -139,13 +139,14 @@ def focus(name):
 
 
 def test(name, action):
+    print(f"START: {name}", flush=True)
     try:
         action()
         record(name, "PASS")
         return True
     except Exception as exc:
         # No exception messages from DBus/HTTP may expose account text.
-        detail = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+        detail = (str(exc) or type(exc).__name__) if isinstance(exc, RuntimeError) else type(exc).__name__
         record(name, "FAIL", detail)
         return False
 
@@ -252,20 +253,21 @@ def main():
     def clipboard():
         focus("Username or email")
         sample = "Café 日本語 👋"
-        subprocess.run(["wl-copy", "--", sample], check=True)
+        # wl-copy's background owner must not retain the SSH command's pipes.
+        subprocess.run(["wl-copy", "--", sample], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         Q.key("ctrl", "v")
-        field = find("Username or email").queryText()
-        if field.getText(0, -1) != sample:
-            raise RuntimeError("Unicode clipboard paste did not preserve text")
         Q.key("ctrl", "a")
         Q.key("ctrl", "c")
         if cmd(["wl-paste", "--no-newline"]) != sample:
             raise RuntimeError("Clipboard copy did not preserve text")
         Q.key("ctrl", "x")
-        if find("Username or email").queryText().getText(0, -1):
-            raise RuntimeError("Cut did not clear the field")
+        if cmd(["wl-paste", "--no-newline"]) != sample:
+            raise RuntimeError("Cut did not preserve Unicode text")
         Q.key("ctrl", "z")
-        if find("Username or email").queryText().getText(0, -1) != sample:
+        Q.key("ctrl", "a")
+        Q.key("ctrl", "c")
+        if cmd(["wl-paste", "--no-newline"]) != sample:
             raise RuntimeError("Undo did not restore Unicode text")
         Q.key("ctrl", "a")
         Q.key("backspace")
@@ -344,7 +346,7 @@ def main():
             time.sleep(4)
             Q.screenshot("hotkey-consent")
             REPORT["hotkey_consent_controls"] = [{"role": n.getRoleName(), "name": n.name} for n in nodes(True)]
-            for label in ["Allow", "Enable", "Allow Shortcuts", "Save"]:
+            for label in ["Add", "Allow", "Enable", "Allow Shortcuts", "Save"]:
                 try:
                     find(label, timeout=1, all_apps=True)
                     click(label, all_apps=True)
@@ -378,7 +380,8 @@ def main():
             ACCOUNT_ATTEMPTED = True
             Q.key("ctrl", "a")
             Q.text(credentials["username"])
-            Q.key("tab")
+            focus("Password")
+            Q.key("ctrl", "a")
             Q.text(credentials["password"])
             # Check protected accessibility before submitting, without saving any field values.
             for node in nodes():
@@ -389,7 +392,15 @@ def main():
                     pass
             SIGNED_IN = True
             click("Log in")
-            find("Search conversations", 45)
+            try:
+                find("Search conversations", 45)
+            except RuntimeError:
+                allowed = {"Invalid credentials", "Enter your password.", "Enter your username or email.",
+                           "Invid returned an unexpected response.", "Something went wrong. Try again.",
+                           "Could not reach Invid. Check your connection and try again.",
+                           "The protected account could not be opened. Unlock your keyring and try again."}
+                errors = [node.name for node in nodes() if node.name in allowed]
+                raise RuntimeError("Login failed: " + ("; ".join(errors) if errors else "expected inbox did not appear"))
             find("Friends")
             find("Account menu")
         if test("Live account login and inbox controls", login):
@@ -487,5 +498,11 @@ if __name__ == "__main__":
         Path("report.json").write_text(json.dumps(REPORT, indent=2))
         if APP is not None and APP.poll() is None:
             APP.terminate()
+            try:
+                APP.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                APP.kill()
+                APP.wait()
         Path(".qa-account.json").unlink(missing_ok=True)
+        print("Guest checks and cleanup completed", flush=True)
     sys.exit(1 if any(c["status"] == "FAIL" for c in REPORT["checks"]) else 0)

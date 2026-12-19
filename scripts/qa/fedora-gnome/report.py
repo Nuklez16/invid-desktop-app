@@ -32,8 +32,32 @@ if environment:
 lines += [f"R2 RPM download: **{'PASS' if provenance.get('r2_download_passed') else 'NOT PASSED'}**.",
           f"RPM source: {provenance.get('rpm_source', 'unavailable')}", "",
           "## Installed app", "", "| Check | Result | Detail |", "| --- | --- | --- |"]
-for check in features.get("checks", []):
+checks = features.get("checks", [])
+for check in checks:
     lines.append(f"| {cell(check['feature'])} | {cell(check['status'])} | {cell(check.get('detail', ''))} |")
+expected = [
+    "Create a protected profile and show login",
+    "Wayland Unicode clipboard, cut, copy and undo",
+    "Keyboard switches Messages and Voice modes",
+    "Second launch activates the existing process",
+    "GNOME screen-sharing consent and changing PipeWire frames",
+    "GNOME global shortcut consent and background press/release",
+    "Live account login and inbox controls",
+    "All eight settings panels open",
+    "Remembered login, appearance persistence and diagnostics",
+    "Autostart preference creates and removes desktop entry",
+    "App test sound reaches PipeWire speakers",
+    "App microphone test loops virtual input to output",
+    "Installed app checks the live update feed",
+    "Live friends screen opens",
+    "New message composer opens and cancels",
+    "Sign out returns to login",
+    "Signed-out state persists after restart",
+]
+observed = {check["feature"] for check in checks}
+for name in expected:
+    if name not in observed:
+        lines.append(f"| {name} | NOT RUN | An earlier prerequisite did not complete |")
 if not features:
     lines.append("| VM/bootstrap | INCOMPLETE | App checks were not reached |")
 lines += ["", "## Native functional fixtures", "", "| Suite | Result | Seconds |", "| --- | --- | --- |"]
