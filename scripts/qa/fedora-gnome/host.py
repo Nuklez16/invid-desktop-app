@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import secrets
 import socket
+import signal
 import subprocess
 import time
 
@@ -18,6 +19,7 @@ RPM_MIRROR = "https://github.com/Nuklez16/invid-desktop-app/releases/download/v1
 ROOT = Path(__file__).resolve().parent
 TMP = Path(os.environ["RUNNER_TEMP"]) / "fedora-gnome-private"
 REPORT = Path(os.environ["RUNNER_TEMP"]) / "fedora-gnome-report"
+INTERACTIVE = os.environ.get("INVID_QA_INTERACTIVE") == "1"
 
 
 def run(args, **kwargs):
@@ -52,9 +54,9 @@ def main():
            "-o", f"UserKnownHostsFile={TMP}/known_hosts"]
     try:
         download(IMAGE, TMP / "disk.qcow2", IMAGE_SHA)
-        source = RPM
+        source = RPM_MIRROR if INTERACTIVE else RPM
         try:
-            download(RPM, TMP / "invid.rpm", RPM_SHA)
+            download(source, TMP / "invid.rpm", RPM_SHA)
         except subprocess.CalledProcessError:
             source = RPM_MIRROR
             print("R2 download failed from CI; checking the identical GitHub release asset", flush=True)
@@ -93,6 +95,7 @@ def main():
             "-netdev", "user,id=net0,hostfwd=tcp:127.0.0.1:22222-:22",
             "-device", "virtio-net-pci,netdev=net0", "-qmp", "tcp:127.0.0.1:4444,server=on,wait=off",
             "-serial", f"file:{TMP}/serial.log", "-monitor", "none",
+            *(["-vnc", "127.0.0.1:1"] if INTERACTIVE else []),
         ], stdout=log, stderr=subprocess.STDOUT)
         for _ in range(180):
             if vm.poll() is not None:
@@ -140,6 +143,10 @@ def main():
                 raise RuntimeError("GDM did not start the QA Wayland session")
             stream.close()
         run(ssh + ["bash /home/qa/session.sh"])
+        if INTERACTIVE:
+            from remote import serve
+            serve(ssh, scp, vm)
+            return
         if Path("fedora-fixtures.tar.gz").exists():
             run(scp + ["fedora-fixtures.tar.gz", "qa@127.0.0.1:"])
             run(ssh + ["tar -xzf fedora-fixtures.tar.gz"])
@@ -169,7 +176,12 @@ def main():
         # Includes credentials, SSH keys, private app logs, and the entire guest profile.
         shutil.rmtree(TMP)
         subprocess.run(["python3", str(ROOT / "report.py"), str(REPORT)], check=True)
+        if INTERACTIVE:
+            (Path(os.environ["RUNNER_TEMP"]) / "fedora-remote-finished").touch()
 
 
 if __name__ == "__main__":
+    def stop(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, stop)
     main()

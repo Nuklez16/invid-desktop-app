@@ -11,6 +11,10 @@ on:
         description: Run just the released RPM UI baseline while diagnosing the VM
         type: boolean
         default: false
+      qa_interactive:
+        description: Open a password-protected Fedora remote desktop for 35 minutes
+        type: boolean
+        default: false
       qa_fixture_run:
         description: Optional earlier run containing Fedora functional fixtures
         type: string
@@ -35,7 +39,7 @@ concurrency:
 jobs:
   fedora-qa-fixtures:
     if: >-
-      inputs.fedora_gnome_qa && !inputs.qa_ui_only && inputs.qa_fixture_run == '' && github.actor == github.repository_owner &&
+      inputs.fedora_gnome_qa && !inputs.qa_ui_only && !inputs.qa_interactive && inputs.qa_fixture_run == '' && github.actor == github.repository_owner &&
       github.triggering_actor == github.repository_owner
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -76,7 +80,7 @@ jobs:
     if: >-
       always() && !cancelled() && inputs.fedora_gnome_qa && github.actor == github.repository_owner &&
       github.triggering_actor == github.repository_owner &&
-      (inputs.qa_ui_only || inputs.qa_fixture_run != '' || needs.fedora-qa-fixtures.result == 'success')
+      (inputs.qa_ui_only || inputs.qa_interactive || inputs.qa_fixture_run != '' || needs.fedora-qa-fixtures.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 80
     steps:
@@ -87,17 +91,40 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-remove qemu-system-x86 qemu-utils cloud-image-utils
+          if [ '${{ inputs.qa_interactive }}' = true ]; then
+            sudo apt-get install -y --no-remove novnc websockify
+          fi
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        if: ${{ !inputs.qa_ui_only }}
+        if: ${{ !inputs.qa_ui_only && !inputs.qa_interactive }}
         with:
           name: fedora-functional-fixtures
           run-id: ${{ inputs.qa_fixture_run || github.run_id }}
           github-token: ${{ github.token }}
       - name: Run the Fedora GNOME guest
+        if: ${{ !inputs.qa_interactive }}
         env:
           INVID_FEDORA_QA_USERNAME: ${{ secrets.INVID_FEDORA_QA_USERNAME }}
           INVID_FEDORA_QA_PASSWORD: ${{ secrets.INVID_FEDORA_QA_PASSWORD }}
         run: python3 scripts/qa/fedora-gnome/host.py
+      - name: Start the temporary remote desktop
+        if: inputs.qa_interactive
+        env:
+          INVID_QA_INTERACTIVE: '1'
+          INVID_QA_REMOTE_PASSWORD: ${{ secrets.INVID_FEDORA_REMOTE_PASSWORD }}
+        run: python3 scripts/qa/fedora-gnome/remote.py start
+      - name: Publish the remote connection address
+        if: inputs.qa_interactive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: fedora-remote-connection
+          path: ${{ runner.temp }}/fedora-gnome-report/remote-desktop.json
+          retention-days: 1
+      - name: Keep the remote desktop available
+        if: inputs.qa_interactive
+        run: python3 scripts/qa/fedora-gnome/remote.py wait
+      - name: Close the remote desktop
+        if: always() && inputs.qa_interactive
+        run: python3 scripts/qa/fedora-gnome/remote.py stop
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

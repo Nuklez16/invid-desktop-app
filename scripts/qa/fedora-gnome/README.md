@@ -26,6 +26,21 @@ publish packages.
 artifact. Rebuild fixtures whenever production source changes; reuse is intended
 only for changes to the VM or Python automation. The default builds fresh fixtures.
 
+## Temporary remote control
+
+Owner-requested interactive sessions use `qa_interactive=true`. Set a temporary
+`INVID_FEDORA_REMOTE_PASSWORD` secret to a random alphanumeric value of at least
+32 characters and deliver it privately to the user. The workflow opens Firefox
+and Invid in a fresh guest and publishes only the connection URL and expiry in
+`fedora-remote-connection`. It installs the RPM directly from GitHub Releases.
+
+VNC and its web proxy bind to runner loopback. The public HTTPS tunnel requires
+the password for HTTP and WebSocket access; WebSockets also require the session's
+origin. The tunnel and VM close after 35 minutes or workflow cancellation. No
+automated input, screenshots, browser logs, or account logs are exported during
+the interactive session. Remove the temporary secret after the session ends.
+Solving a challenge in Firefox does not transfer its cookies to the native app.
+
 ## Evidence and scope
 
 The `fedora-gnome-wayland-report` artifact contains:
