@@ -29,6 +29,7 @@ REPORT = {"checks": [], "environment": {}}
 SIGNED_IN = False
 ACCOUNT_ATTEMPTED = False
 APP = None
+TRACE_CLIPBOARD = True
 
 
 def record(name, status, detail=""):
@@ -156,7 +157,11 @@ def test(name, action):
 
 def launch():
     global APP
-    APP = subprocess.Popen(["/usr/bin/invid-desktop-app"], stdout=open("app-private.log", "a"), stderr=subprocess.STDOUT)
+    app_env = dict(os.environ)
+    if TRACE_CLIPBOARD:
+        app_env["WAYLAND_DEBUG"] = "client"
+    APP = subprocess.Popen(["/usr/bin/invid-desktop-app"], env=app_env,
+                           stdout=open("app-private.log", "a"), stderr=subprocess.STDOUT)
     time.sleep(2)
     Q.key("esc")
     Q.key("alt", "tab")
@@ -194,7 +199,7 @@ def audio_capture(action):
 
 
 def main():
-    global Q, SIGNED_IN, ACCOUNT_ATTEMPTED
+    global Q, SIGNED_IN, ACCOUNT_ATTEMPTED, TRACE_CLIPBOARD
     Q = QMP()
     accessibility = dbus.SessionBus().get_object("org.a11y.Bus", "/org/a11y/bus")
     accessibility.Set("org.a11y.Status", "IsEnabled", dbus.Boolean(True), dbus_interface="org.freedesktop.DBus.Properties")
@@ -307,6 +312,12 @@ def main():
             raise RuntimeError("Copy of physically typed text failed")
         Q.key("backspace")
     test("Copy physically typed text to the Wayland clipboard", typed_clipboard)
+    # Protocol metadata only; tracing ends before any live credentials are typed.
+    trace = Path("app-private.log").read_text(errors="replace")
+    REPORT["clipboard_protocol"] = [line for line in trace.splitlines()
+        if any(marker in line for marker in [".set_selection(", "wl_keyboard", "wl_data_source", "clipboard ownership"])]
+    TRACE_CLIPBOARD = False
+    restart("Username or email")
 
     def modes():
         Q.key("ctrl", "2")
