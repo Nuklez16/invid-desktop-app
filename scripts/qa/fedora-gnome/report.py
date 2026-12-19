@@ -30,8 +30,12 @@ if environment:
     lines += [f"{environment.get('os', '')}; kernel {environment.get('kernel', '')}; SELinux {environment.get('selinux', '')}.", "",
               "```text", environment.get("versions", ""), "```", ""]
 lines += [f"R2 RPM download: **{'PASS' if provenance.get('r2_download_passed') else 'NOT PASSED'}**.",
-          f"RPM source: {provenance.get('rpm_source', 'unavailable')}", "",
-          "## Installed app", "", "| Check | Result | Detail |", "| --- | --- | --- |"]
+          f"RPM source: {provenance.get('rpm_source', 'unavailable')}", ""]
+reachability = features.get("account_api_reachability")
+if reachability:
+    lines += ["Unauthenticated account API reachability:", "", "```json",
+              json.dumps(reachability, indent=2), "```", ""]
+lines += ["## Installed app", "", "| Check | Result | Detail |", "| --- | --- | --- |"]
 checks = features.get("checks", [])
 for check in checks:
     lines.append(f"| {cell(check['feature'])} | {cell(check['status'])} | {cell(check.get('detail', ''))} |")

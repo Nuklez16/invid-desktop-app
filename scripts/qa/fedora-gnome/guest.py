@@ -262,10 +262,14 @@ def main():
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         seed(sample)
         Q.key("ctrl", "v")
+        Q.screenshot("clipboard-pasted")
         seed("clipboard sentinel")
         Q.key("ctrl", "a")
         Q.key("ctrl", "c")
-        if cmd(["wl-paste", "--no-newline"]) != sample:
+        copied = cmd(["wl-paste", "--no-newline"])
+        REPORT["synthetic_clipboard_copy"] = copied[:100]
+        Q.screenshot("clipboard-copied")
+        if copied != sample:
             raise RuntimeError("Clipboard copy did not preserve text")
         seed("clipboard sentinel")
         Q.key("ctrl", "x")
@@ -288,6 +292,21 @@ def main():
         Q.key("ctrl", "a")
         Q.key("backspace")
     test("Wayland Unicode clipboard, cut, copy and undo", clipboard)
+
+    def typed_clipboard():
+        focus("Username or email")
+        Q.key("ctrl", "a")
+        Q.key("backspace")
+        Q.text("ClipboardQA")
+        Q.key("ctrl", "a")
+        Q.key("ctrl", "c")
+        copied = cmd(["wl-paste", "--no-newline"])
+        REPORT["synthetic_typed_clipboard_copy"] = copied[:100]
+        Q.screenshot("clipboard-typed")
+        if copied != "ClipboardQA":
+            raise RuntimeError("Copy of physically typed text failed")
+        Q.key("backspace")
+    test("Copy physically typed text to the Wayland clipboard", typed_clipboard)
 
     def modes():
         Q.key("ctrl", "2")
