@@ -25,7 +25,46 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  fedora-qa-fixtures:
+    if: >-
+      inputs.fedora_gnome_qa && github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: Nuklez16/invid-voice-server
+          ref: 0981bc1b9e7973550c99c13eccbbaf6f8e179a5d
+          path: qa-server
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version: 24
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: |
+            native
+            qa-server/native
+          key: fedora-gnome-fixtures
+      - name: Build native functional test fixtures
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-remove libpulse-dev libopus-dev libpipewire-0.3-dev libclang-dev mold
+          bash scripts/qa/fedora-gnome/build-fixtures.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: fedora-functional-fixtures
+          path: fedora-fixtures.tar.gz
+          retention-days: 7
+
   fedora-gnome-qa:
+    needs: fedora-qa-fixtures
     if: >-
       inputs.fedora_gnome_qa && github.actor == github.repository_owner &&
       github.triggering_actor == github.repository_owner
@@ -39,6 +78,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-remove qemu-system-x86 qemu-utils cloud-image-utils
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: fedora-functional-fixtures
       - name: Run the Fedora GNOME guest
         env:
           INVID_FEDORA_QA_USERNAME: ${{ secrets.INVID_FEDORA_QA_USERNAME }}

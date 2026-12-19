@@ -91,9 +91,18 @@ def main():
             time.sleep(3)
         else:
             raise RuntimeError("Guest SSH did not become ready")
-        run(ssh + ["sudo cloud-init status --wait"])
+        initialized = subprocess.run(ssh + ["sudo cloud-init status --wait --format json"], capture_output=True, text=True)
+        (REPORT / "cloud-init.json").write_text(initialized.stdout)
+        if initialized.returncode not in (0, 2):
+            raise RuntimeError("Cloud-init failed")
         run(scp + [TMP / "invid.rpm", ROOT / "bootstrap.sh", ROOT / "guest.py", "qa@127.0.0.1:"])
         run(ssh + ["sudo bash /home/qa/bootstrap.sh"])
+        if Path("fedora-fixtures.tar.gz").exists():
+            run(scp + ["fedora-fixtures.tar.gz", "qa@127.0.0.1:"])
+            run(ssh + ["tar -xzf fedora-fixtures.tar.gz"])
+            with (REPORT / "isolated-functional-tests.log").open("w") as output:
+                protocol = subprocess.run(ssh + ["bash fedora-fixtures/protocol.sh"], stdout=output, stderr=subprocess.STDOUT)
+            (REPORT / "isolated-functional-tests.json").write_text(json.dumps({"passed": protocol.returncode == 0}))
         credentials = {"username": os.environ.get("INVID_FEDORA_QA_USERNAME", ""),
                        "password": os.environ.get("INVID_FEDORA_QA_PASSWORD", "")}
         (TMP / "account.json").write_text(json.dumps(credentials))
@@ -101,7 +110,7 @@ def main():
         # The guest script never prints account data or signed-in accessibility trees.
         result = subprocess.run(ssh + [f"python3 /home/qa/guest.py {REPORT}"])
         run(scp + ["qa@127.0.0.1:report.json", REPORT / "features.json"])
-        if result.returncode:
+        if result.returncode or (Path("fedora-fixtures.tar.gz").exists() and protocol.returncode):
             raise RuntimeError("Fedora feature checks failed; see sanitized report")
     finally:
         if vm is not None:

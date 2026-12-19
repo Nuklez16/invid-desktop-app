@@ -3,7 +3,7 @@ set -euo pipefail
 dnf -y install gdm gnome-shell gnome-session gnome-settings-daemon gnome-control-center \
   gnome-keyring gnome-keyring-pam xdg-desktop-portal-gnome pipewire pipewire-pulseaudio \
   wireplumber mesa-dri-drivers mesa-vulkan-drivers python3-pyatspi python3-gobject \
-  python3-dbus wl-clipboard dbus-tools alsa-utils /home/qa/invid.rpm
+  python3-dbus wl-clipboard dbus-tools alsa-utils pulseaudio-utils /home/qa/invid.rpm
 mkdir -p /etc/gdm
 cat >/etc/gdm/custom.conf <<'EOF'
 [daemon]
