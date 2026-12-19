@@ -63,7 +63,7 @@ jobs:
       - name: Build native functional test fixtures
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-remove libpulse-dev libopus-dev libpipewire-0.3-dev libclang-dev mold
+          sudo apt-get install -y --no-remove libpulse-dev libopus-dev libpipewire-0.3-dev libclang-dev mold libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libfontconfig1-dev libfreetype-dev
           bash scripts/qa/fedora-gnome/build-fixtures.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

@@ -7,12 +7,14 @@ bundle="$RUNNER_TEMP/fedora-fixtures"
 mkdir -p "$bundle/bin" "$bundle/server/native/control" "$bundle/desktop/native/core" "$bundle/tests"
 cargo build --locked --manifest-path native/Cargo.toml -p invid-core --examples --features test-source
 cargo build --locked --manifest-path native/Cargo.toml -p invid-capture --example gnome_portal_probe
-cargo test --locked --manifest-path native/Cargo.toml -p invid-core --lib --no-run --message-format=json > "$bundle/test-build.json"
+cargo build --locked --manifest-path native/Cargo.toml -p invid-shell --example gnome_hotkey_probe
+cargo test --locked --manifest-path native/Cargo.toml --workspace --no-run --message-format=json > "$bundle/test-build.json"
 cargo build --locked --manifest-path qa-server/native/Cargo.toml --workspace --all-targets
 for probe in session_probe voice_probe text_probe moderation_probe community_probe share_probe two_clients; do
   install -m755 "native/target/debug/examples/$probe" "$bundle/bin/"
 done
 install -m755 native/target/debug/examples/gnome_portal_probe "$bundle/bin/"
+install -m755 native/target/debug/examples/gnome_hotkey_probe "$bundle/bin/"
 install -m755 qa-server/native/target/debug/invid-control qa-server/native/target/debug/examples/peer "$bundle/bin/"
 python3 - "$bundle" <<'PY'
 import json, pathlib, shutil, sys

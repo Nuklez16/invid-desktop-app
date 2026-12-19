@@ -329,6 +329,39 @@ def main():
     else:
         record("GNOME screen-sharing consent and changing PipeWire frames", "NOT_RUN", "UI baseline without compiled fixtures")
 
+    def global_shortcuts():
+        probe = Path("fedora-fixtures/bin/gnome_hotkey_probe").resolve()
+        process = subprocess.Popen([str(probe)], env={**os.environ, "INVID_GNOME_QA": "1"},
+                                   stdout=open("hotkeys.log", "w"), stderr=subprocess.STDOUT)
+        try:
+            time.sleep(4)
+            Q.screenshot("hotkey-consent")
+            REPORT["hotkey_consent_controls"] = [{"role": n.getRoleName(), "name": n.name} for n in nodes(True)]
+            for label in ["Allow", "Enable", "Allow Shortcuts", "Save"]:
+                try:
+                    find(label, timeout=1, all_apps=True)
+                    click(label, all_apps=True)
+                    break
+                except RuntimeError:
+                    pass
+            for _ in range(15):
+                Q.key("ctrl", "shift", "f12")
+                time.sleep(1)
+                if process.poll() is not None:
+                    break
+            if process.wait(timeout=25):
+                raise RuntimeError("Global shortcut probe did not receive press and release")
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=5)
+            Q.key("esc")
+            REPORT["hotkey_probe_log"] = Path("hotkeys.log").read_text(errors="replace")[-3000:]
+    if Path("fedora-fixtures/bin/gnome_hotkey_probe").exists():
+        test("GNOME global shortcut consent and background press/release", global_shortcuts)
+    else:
+        record("GNOME global shortcut consent and background press/release", "NOT_RUN", "Fixture unavailable")
+
     credentials = json.loads(Path(".qa-account.json").read_text())
     if credentials["username"] and credentials["password"]:
         def login():
@@ -431,8 +464,7 @@ def main():
             test("Signed-out state persists after restart", lambda: restart("Username or email"))
     else:
         record("Live account login", "BLOCKED", "No QA account secrets provided")
-    for feature in ["GNOME global shortcut consent and background hotkeys",
-                    "Notification delivery, lock/unlock and suspend",
+    for feature in ["Notification delivery, lock/unlock and suspend",
                     "Physical microphone, GPU, Bluetooth and multi-monitor hardware"]:
         record(feature, "NOT_RUN", "Pending the baseline VM checks")
 
