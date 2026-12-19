@@ -1,9 +1,8 @@
 //! Settings' Advanced tab: what the native app adds to 1.0.0 (audio
-//! profiles, reduced motion, saved-server sync, the keyboard shortcuts and
+//! reduced motion, saved-server sync, the keyboard shortcuts and
 //! diagnostics). Each control calls the same code as the voice panel.
 use super::ServerList;
 use gpui::{App, ClipboardItem, Entity, FontWeight, IntoElement, ParentElement, Styled, div};
-use invid_core::audio_profile::Profile;
 use invid_shell::theme::sp;
 use invid_shell::{
     screens::settings::{self, group},
@@ -26,8 +25,6 @@ pub const SHORTCUTS: [(&str, &str); 7] = [
 pub fn register(list: Entity<ServerList>, cx: &mut App) {
     let panel: settings::Panel = Rc::new(move |_, cx| {
         let v = list.read(cx);
-        let current = v.profile.voice_profile();
-        let at = Profile::ALL.iter().position(|p| *p == current).unwrap_or(1);
         let display = v.display;
         let sync = v.sync;
         let sync_error = v.sync_error;
@@ -47,31 +44,9 @@ pub fn register(list: Entity<ServerList>, cx: &mut App) {
             .iter()
             .position(|s| *s == display.scale())
             .unwrap_or(2);
-        let (profile_list, motion_list, sync_list, update_list, copy_list) = (
-            list.clone(),
-            list.clone(),
-            list.clone(),
-            list.clone(),
-            list.clone(),
-        );
+        let (motion_list, sync_list, update_list, copy_list) =
+            (list.clone(), list.clone(), list.clone(), list.clone());
         let mut groups = vec![
-            group(
-                "Voice audio profile",
-                [
-                    Segmented::new("advanced-profile", Profile::ALL.map(Profile::label), at)
-                        .on_change(move |i, _, cx| {
-                            if let Some(p) = Profile::ALL.get(i).copied() {
-                                profile_list.update(cx, |v, cx| v.choose_profile(p, cx));
-                            }
-                        })
-                        .into_any_element(),
-                    note(format!(
-                        "{} kbps, {} ms jitter buffer. Applies to the next voice channel you join, or now if you are in one.",
-                        current.preferred_bitrate() / 1000,
-                        current.jitter_target().as_millis()
-                    )),
-                ],
-            ),
             group(
                 "Display",
                 [

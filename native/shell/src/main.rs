@@ -27,17 +27,6 @@ struct ServerList {
 }
 
 impl ServerList {
-    /// Choose the voice profile the next voice session starts with.
-    fn choose_profile(
-        &mut self,
-        profile: invid_core::audio_profile::Profile,
-        cx: &mut Context<Self>,
-    ) {
-        // Nothing shows a failure here; the tab reads the saved profile back.
-        let _ = self.profile.save_voice_profile(profile);
-        cx.notify();
-    }
-
     /// Bring the saved servers in line with the account's other devices,
     /// first recording a new choice.
     fn sync_servers(&mut self, choice: Option<bool>, cx: &mut Context<Self>) {

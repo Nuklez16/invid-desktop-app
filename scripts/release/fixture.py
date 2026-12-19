@@ -11,8 +11,8 @@ import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = '1.2.6'
-PREVIOUS = '1.2.5'
+VERSION = '1.2.7'
+PREVIOUS = '1.2.6'
 ORIGIN = "https://updates.invid.au"
 # File name, feed platform, public object suffix, published 1.0.0 digest.
 PACKAGES = {
@@ -28,10 +28,10 @@ PACKAGES = {
 
 # The packages the stable feeds offered as PREVIOUS.
 PREVIOUS_DIGESTS = {
-    "windows": "da72540c775904c9793ad97686aceca052356a095a71d132a597c1da4c190f7e",
-    "appimage": "8202d72c549c1977aa931d933f9bb279ad0c5bca7c095a8bdfde7192ada4db8c",
-    "deb": "e1a113be356c00b4cc9eeed9d9abaf2931fc39ad26d9f53dc7d2cc38f497bb51",
-    "rpm": "293c76a119e60a34737f70132386c32923d15b7bb4656945bb480dce54c7638c"
+    "windows": "dbd752789829becae2eca5d62d1c2bf91c8db510dc605c4d17fedff1202b1ec5",
+    "appimage": "e8e7849e4d7a8e0338aa62c52d024e2633b671a60a9efcbc63ddb5659e6fd0ea",
+    "deb": "e213644c864c952ec4aaf6aa3db8bffed85dd43e68f197cfc1b154c9be0d66b0",
+    "rpm": "0c3e0d5f6a8261795fee6f995a9f03b04c4a501659b57596c78d8ead48662c19"
 }
 
 

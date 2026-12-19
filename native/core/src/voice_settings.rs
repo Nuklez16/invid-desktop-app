@@ -500,6 +500,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lock_hotkeys_survive_settings_round_trip() {
+        for key in ["CapsLock", "ScrollLock", "NumLock", "Control+NumLock"] {
+            let settings = VoiceSettings::from_json(
+                &json!({"hotkeys": [{"action": "toggle_mute", "keys": key}]}),
+            );
+            let read = VoiceSettings::from_json(&settings.to_json());
+            assert_eq!(read.keys_for(HotkeyAction::ToggleMute), Some(key));
+        }
+    }
+
+    #[test]
     fn notification_settings_read_as_1_0_0_cleaned_them() {
         let read = ServerNotify::from_json(&json!({"level":"all","suppressEveryone":true,
             "suppressRoles":"yes","muted":false,"channels":{

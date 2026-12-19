@@ -275,6 +275,7 @@ pub struct Mixer {
     active: Weak<()>,
     streams: HashMap<(u64, u8), Incoming>,
     size: FrameSize,
+    mono_voice: bool,
 }
 impl Mixer {
     pub fn new(group: &mut Group, device: &Device, peers: &[u64], size: FrameSize) -> Result<Self> {
@@ -308,7 +309,13 @@ impl Mixer {
             active: group.lease()?,
             streams,
             size,
+            mono_voice: false,
         })
+    }
+    /// Voice mode also centers legacy stereo senders. Screen-share audio
+    /// remains stereo in either mode.
+    pub fn mono_voice(&mut self, enabled: bool) {
+        self.mono_voice = enabled;
     }
     pub fn volume(&mut self, peer: u64, share: bool, gain: f32) {
         if let Some(stream) = self.streams.get_mut(&(peer, if share { 2 } else { 1 })) {
@@ -385,6 +392,13 @@ impl Mixer {
                 }
                 pcm[..480].try_into().unwrap()
             });
+            if kind == 1 && self.mono_voice {
+                for frame in block.chunks_exact_mut(2) {
+                    let sample = (frame[0] + frame[1]) * 0.5;
+                    frame[0] = sample;
+                    frame[1] = sample;
+                }
+            }
             for (out, sample) in out.iter_mut().zip(block) {
                 *out += sample * stream.volume
             }

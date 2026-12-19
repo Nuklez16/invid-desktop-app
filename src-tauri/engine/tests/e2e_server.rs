@@ -409,6 +409,49 @@ async fn two_engines_secure_voice_and_hear_each_other() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn channel_audio_mode_changes_on_next_join() {
+    if std::env::var_os("INVID_VOICE_NATIVE").is_none() {
+        return;
+    }
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let (mut ana, lobby) = connected(&server, 1, "ana", Voice::Honest).await;
+    let redeemed = ana
+        .ask(json!({"op":"key.redeem","key":server.initial_key}))
+        .await;
+    assert_eq!(redeemed["ok"], true, "{redeemed}");
+    let updated = ana
+        .ask(json!({"op":"channel.update","channelId":lobby,"audioMode":"music"}))
+        .await;
+    assert_eq!(updated["channel"]["audioMode"], "music", "{updated}");
+    ana.join(&lobby).await;
+    ana.secured().await;
+    ana.next(|f| f["event"] == "native.stats" && f["counters"]["audioMode"] == "music")
+        .await;
+    let updated = ana
+        .ask(json!({"op":"channel.update","channelId":lobby,"audioMode":"voice"}))
+        .await;
+    assert_eq!(updated["channel"]["audioMode"], "voice", "{updated}");
+    ana.next(|f| f["event"] == "voice.grant" && f["audioMode"] == "voice" && f["epoch"] == 1)
+        .await;
+    ana.seen.retain(|f| f["event"] != "native.stats");
+    ana.next(|f| f["event"] == "native.stats" && f["counters"]["audioMode"] == "music")
+        .await;
+    assert_eq!(ana.ask(json!({"op":"channel.leave"})).await["ok"], true);
+    ana.local
+        .send(Input::Local(json!({"op":"local.leave"}).to_string()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    ana.seen.clear();
+    ana.join(&lobby).await;
+    ana.secured().await;
+    ana.next(|f| f["event"] == "native.stats" && f["counters"]["audioMode"] == "voice")
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_text_round_trips_through_the_mls_group_and_is_authenticated() {
     let Some(server) = Server::start() else { return };
     let (mut ana, lobby) = connected(&server, 1, "ana", Voice::Honest).await;

@@ -3,7 +3,7 @@
 //! may form a group: only in a channel the server admitted this device to,
 //! and only with devices whose signing keys are pinned here.
 use crate::{
-    audio_profile::{AudioDevice, AudioPrefs, Profile},
+    audio_profile::{AudioDevice, AudioPrefs},
     pins::Verdict,
     session::{Connected, Error, Update, View, apply_event, members},
     share::{Area, Choice, Event as ShareEvent, Permit, ShareView, Sharing},
@@ -52,8 +52,6 @@ pub enum Command {
     /// The push-to-mute key is held: the microphone stays closed meanwhile,
     /// without changing the mute others see (1.0.0's `setMuteKey`).
     PushMute(bool),
-    /// The voice profile, saved for later sessions and applied at once.
-    Profile(Profile),
     /// The audio choices (devices, volumes, filters, activation), saved and
     /// applied at once.
     Audio(AudioPrefs),
@@ -194,6 +192,8 @@ pub struct Voice {
     pub away: crate::away::Status,
     /// The channel this device is in, once the server has admitted it.
     pub channel: Option<String>,
+    /// Mode actually in use by the audio engine.
+    pub audio_mode: Option<crate::sidebar::ChannelAudio>,
     /// A join request is waiting for the server's answer.
     pub joining: bool,
     /// Every member confirmed the same group and media keys are in use.
@@ -209,9 +209,6 @@ pub struct Voice {
     pub notice: Option<String>,
     /// Going back to the voice channel this device was in.
     pub back: Box<Return>,
-    /// The chosen voice profile sets the bitrate under the channel's cap,
-    /// the capture channel count, and the playout delay.
-    pub profile: Profile,
     /// The audio choices in effect.
     pub audio: Box<AudioPrefs>,
     /// The last device list given, if any.
@@ -378,7 +375,7 @@ impl Session<'_> {
             && !voice.server_muted;
         let mut config = json!({"op":"local.config","channelId":channel,
             "muted":voice.muted,"deafened":voice.deafened,"mayTalk":may_talk,
-            "held":self.hold == Some(true),"pushMuted":self.push_mute || (voice.audio.activation == crate::audio_profile::Activation::Ptt && self.hold.is_none()),"profile":voice.profile,
+            "held":self.hold == Some(true),"pushMuted":self.push_mute || (voice.audio.activation == crate::audio_profile::Activation::Ptt && self.hold.is_none()),
             // The figures stay on this computer, for Copy diagnostics.
             "debug":true});
         if let (Some(base), Some(audio)) = (
@@ -401,6 +398,7 @@ impl Session<'_> {
         self.hold = None;
         let voice = &mut self.view.voice;
         voice.channel = None;
+        voice.audio_mode = None;
         voice.joining = false;
         voice.secured = false;
         voice.talking = false;
@@ -1005,24 +1003,6 @@ impl Session<'_> {
                     .try_send(Input::DevicesChanged)
                     .map_err(|_| Error::Transport)?;
             }
-            Command::Profile(profile) => {
-                if self.view.voice.profile == profile {
-                    return Ok(());
-                }
-                self.view.voice.profile = profile;
-                if let Some(saved) = self.profile
-                    && saved.save_voice_profile(profile).is_err()
-                {
-                    self.view.voice.notice =
-                        Some("The audio profile applies until Invid closes.".into());
-                }
-                // A join waiting for its answer already has the old settings.
-                let channel = (self.view.voice.channel.clone())
-                    .or_else(|| self.asked.as_ref().map(|(_, c)| c.clone()));
-                if let Some(channel) = channel {
-                    self.configure(&channel)?;
-                }
-            }
         }
         self.publish()
     }
@@ -1144,6 +1124,7 @@ impl Session<'_> {
     /// The engine's media counters: report them to the server as 1.0.0's
     /// StatsReporter did, and keep the developer figures when asked.
     fn stats(&mut self, counters: &Value) -> Result<(), Error> {
+        self.view.voice.audio_mode = serde_json::from_value(counters["audioMode"].clone()).ok();
         let now = std::time::Instant::now();
         let n = |key: &str| counters[key].as_u64().unwrap_or(0);
         let last = self.counters.replace((now, counters.clone()));
@@ -1512,6 +1493,7 @@ impl Session<'_> {
                     self.rejoining = None;
                     self.view.voice.joining = false;
                     self.hold = None;
+                    self.view.voice.audio_mode = None;
                     self.view.voice.channel = Some(channel.to_owned());
                     self.view.voice.secured = false;
                     self.view.voice.notice = Some("You were moved to another channel.".into());
@@ -1752,8 +1734,6 @@ impl Connected {
         let (muted, deafened) = self.kept.take().unwrap_or_else(|| {
             (self.profile.as_deref()).map_or((false, false), |p| p.starts_muted())
         });
-        let profile =
-            (self.profile.as_deref()).map_or_else(Profile::default, |p| p.voice_profile());
         let audio = (self.profile.as_deref()).map_or_else(AudioPrefs::default, |p| p.audio_prefs());
         let (control, control_rx) = mpsc::channel(256);
         let (text_tx, text_rx) = mpsc::channel(256);
@@ -1803,7 +1783,6 @@ impl Connected {
                 voice: Voice {
                     muted,
                     deafened,
-                    profile,
                     audio: Box::new(audio),
                     ..Default::default()
                 },

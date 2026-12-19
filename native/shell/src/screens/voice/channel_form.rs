@@ -20,7 +20,7 @@ use gpui::{
 use invid_core::{
     community::ServerInfo,
     sidebar::{
-        CATEGORY_ICONS, Change, ChannelEdit, Details, Kind, NumberField, Row, Setup,
+        CATEGORY_ICONS, Change, ChannelAudio, ChannelEdit, Details, Kind, NumberField, Row, Setup,
         TextField as Field,
     },
 };
@@ -51,6 +51,7 @@ pub struct ChannelForm {
     pub slowmode: u32,
     pub kbps: u32,
     pub screenshare: bool,
+    pub audio_mode: Option<ChannelAudio>,
     pub name: Entity<TextField>,
     pub topic: Entity<TextField>,
     pub description: Entity<TextField>,
@@ -102,6 +103,7 @@ pub struct Values<'a> {
     pub kbps: u32,
     pub limit: Option<u32>,
     pub screenshare: bool,
+    pub audio_mode: Option<ChannelAudio>,
 }
 
 pub fn edits(name: &str, was: &Details, now: &Values) -> Vec<ChannelEdit> {
@@ -126,6 +128,11 @@ pub fn edits(name: &str, was: &Details, now: &Values) -> Vec<ChannelEdit> {
         out.push(ChannelEdit::Number(NumberField::SlowMode, now.slowmode));
     }
     if now.voice {
+        if let (Some(old), Some(new)) = (was.audio_mode, now.audio_mode)
+            && old != new
+        {
+            out.push(ChannelEdit::AudioMode(new));
+        }
         if now.kbps * 1000 != was.bitrate {
             out.push(ChannelEdit::Number(NumberField::Bitrate, now.kbps));
         }
@@ -203,6 +210,10 @@ impl ChannelForm {
             slowmode: 0,
             kbps: 64,
             screenshare: true,
+            audio_mode: rows
+                .iter()
+                .any(|r| matches!(r, Row::Voice { details, .. } if details.audio_mode.is_some()))
+                .then_some(ChannelAudio::Voice),
             name,
             topic,
             description,
@@ -220,6 +231,7 @@ impl ChannelForm {
                         form.kbps = 64;
                     }
                     form.screenshare = d.screenshare;
+                    form.audio_mode = d.audio_mode;
                     let (name, topic, description) =
                         (name.to_owned(), d.topic.clone(), d.description.clone());
                     let limit = if d.user_limit > 0 && !d.is_default {
@@ -330,6 +342,7 @@ impl ChannelForm {
                     slowmode: Some(self.slowmode),
                     bitrate: voice.then_some(self.kbps),
                     screenshare: voice.then_some(self.screenshare),
+                    audio_mode: if voice { self.audio_mode } else { None },
                 },
             }],
             Target::Channel(id) => {
@@ -348,6 +361,7 @@ impl ChannelForm {
                     kbps: self.kbps,
                     limit: (supports(server, "channel.limit") && !was.is_default).then_some(limit),
                     screenshare: self.screenshare,
+                    audio_mode: self.audio_mode,
                 };
                 edits(was_name, was, &values)
                     .into_iter()
@@ -690,6 +704,22 @@ pub fn render(
             )),
         );
         if voiced {
+            if let Some(mode) = form.audio_mode {
+                let entity = cx.entity().downgrade();
+                body = body.child(labelled(
+                    "Audio mode",
+                    Select::new("vform-audio-mode", vec!["Voice".to_owned(), "Music".to_owned()], usize::from(mode == ChannelAudio::Music))
+                        .large().label("Audio mode")
+                        .on_change(move |i, _, cx| {
+                            let _ = entity.update(cx, |this, cx| {
+                                if let Some(f) = this.channel_form.as_mut() {
+                                    f.audio_mode = Some(if i == 1 { ChannelAudio::Music } else { ChannelAudio::Voice });
+                                }
+                                cx.notify();
+                            });
+                        }),
+                ).child(hint("Voice is mono; Music is stereo. Changes apply when each person next joins. Older apps may not follow this setting.")));
+            }
             let kbps = form.kbps;
             let entity = cx.entity().downgrade();
             body = body.child(
@@ -790,6 +820,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mode_changes_are_sent_only_when_supported() {
+        let mut was = Details {
+            audio_mode: Some(ChannelAudio::Voice),
+            ..Default::default()
+        };
+        let now = Values {
+            voice: true,
+            name: "Lobby",
+            topic: "",
+            description: None,
+            category: None,
+            slowmode: 0,
+            kbps: 0,
+            limit: None,
+            screenshare: false,
+            audio_mode: Some(ChannelAudio::Music),
+        };
+        assert_eq!(
+            edits("Lobby", &was, &now),
+            vec![ChannelEdit::AudioMode(ChannelAudio::Music)]
+        );
+        was.audio_mode = None;
+        assert!(edits("Lobby", &was, &now).is_empty());
+    }
+
+    #[test]
     fn edits_only_what_changed() {
         let was = Details {
             topic: "Old".into(),
@@ -808,6 +864,7 @@ mod tests {
             kbps: 64,
             limit: None,
             screenshare: true,
+            audio_mode: None,
         };
         assert!(edits("Lobby", &was, &same).is_empty());
         let changed = Values {

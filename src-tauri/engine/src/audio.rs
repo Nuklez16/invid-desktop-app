@@ -6,6 +6,15 @@ use std::{
 };
 
 pub const RATE: u32 = 48000;
+/// The channel's audio policy, sent in a voice grant. Missing on older
+/// servers means mono voice; unknown advertised values are rejected.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChannelAudio {
+    #[default]
+    Voice,
+    Music,
+}
 const WINDOW: usize = 256;
 const VISUAL: usize = 7200;
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -260,13 +269,21 @@ impl VoiceEncoder {
         } else {
             Channels::Mono
         };
-        let mut encoder = Encoder::new(RATE, channels, Application::Voip)?;
+        let mut encoder = Encoder::new(
+            RATE,
+            channels,
+            if stereo {
+                Application::Audio
+            } else {
+                Application::Voip
+            },
+        )?;
         if stereo {
             encoder.set_force_channels(Some(channels))?;
         }
         // Best quality at every bitrate; negligible on a desktop CPU.
         encoder.set_complexity(10)?;
-        encoder.set_signal(Signal::Voice)?;
+        encoder.set_signal(if stereo { Signal::Music } else { Signal::Voice })?;
         // Constant bitrate: packet sizes that follow speech can reveal what
         // is said even though the packets are encrypted.
         encoder.set_vbr(false)?;
@@ -546,7 +563,11 @@ mod playout_tests {
             let now = start + Duration::from_millis(seq * 15);
             playout.push(seq, seq as u32 * 480, packet(), now);
         }
-        assert!(playout.target() > Duration::from_millis(35), "{:?}", playout.target());
+        assert!(
+            playout.target() > Duration::from_millis(35),
+            "{:?}",
+            playout.target()
+        );
         assert!(playout.target() <= Duration::from_millis(120));
         Ok(())
     }
@@ -626,7 +647,11 @@ mod gate_tests {
     /// Gain on a steady quiet signal, `ms` after the gate stopped hearing speech.
     fn gain_after(release_ms: u16, ms: usize) -> f32 {
         let mut gate = Gate::default();
-        gate.configure(Settings { release_ms, db: -60, ..Settings::default() });
+        gate.configure(Settings {
+            release_ms,
+            db: -60,
+            ..Settings::default()
+        });
         gate.authorise(true, false);
         let mut speech = vec![0.1f32; 4800];
         gate.process(&mut speech);

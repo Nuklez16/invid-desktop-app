@@ -58,6 +58,9 @@ export function keysOf(event: KeyboardEvent): string {
 export function keysLabel(keys: string): string {
   if (!keys) return "Not set";
   return keys.split("+").map((part) => {
+    if (part === "CapsLock") return "Caps Lock";
+    if (part === "ScrollLock") return "Scroll Lock";
+    if (part === "NumLock") return "Num Lock";
     if (part === "Control") return "Ctrl";
     if (part === "Super") return "Win";
     return part
@@ -96,7 +99,11 @@ export class Hotkeys {
   private portal = false;
   private unlistenPortal?: () => void;
 
-  constructor(private readonly handler: Handler) {}
+  private readonly handler: Handler;
+
+  constructor(handler: Handler) {
+    this.handler = handler;
+  }
 
   /** Binds and releases run one after another, so two never interleave. */
   private queue: Promise<void> = Promise.resolve();

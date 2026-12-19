@@ -24,6 +24,29 @@ struct Fixture {
     secondary: bool,
 }
 
+fn assert_sidebar_value(
+    actual: &serde_json::Value,
+    expected: &serde_json::Value,
+    key: &str,
+    source: &str,
+) {
+    let normalize = |value: &serde_json::Value| {
+        let mut value = value.clone();
+        if key == "channels" {
+            // Older servers and the legacy fixture omit the default voice mode.
+            for channel in value.as_array_mut().unwrap() {
+                channel
+                    .as_object_mut()
+                    .unwrap()
+                    .entry("audioMode")
+                    .or_insert(json!("voice"));
+            }
+        }
+        value
+    };
+    assert_eq!(normalize(actual), normalize(expected), "{source} {key}");
+}
+
 async fn run(mut fixture: Fixture) -> Result<(), Error> {
     let pass = Zeroizing::new(std::mem::take(&mut fixture.pass));
     let password = fixture.password.take().map(Zeroizing::new);
@@ -98,12 +121,12 @@ async fn run(mut fixture: Fixture) -> Result<(), Error> {
                     if let Some(value) = peer.hello.get(key)
                         && !(key == "channels" && value.as_array().is_some_and(Vec::is_empty))
                     {
-                        assert_eq!(value, &expected[key], "hello {key}");
+                        assert_sidebar_value(value, &expected[key], key, "hello");
                         present = true;
                     }
                     for record in &peer.initial_events {
                         if record["event"] == event {
-                            assert_eq!(record[field], expected[key], "event {event}");
+                            assert_sidebar_value(&record[field], &expected[key], key, "event");
                             present = true;
                         }
                     }

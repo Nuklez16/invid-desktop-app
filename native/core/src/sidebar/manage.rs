@@ -1,4 +1,4 @@
-use super::Row;
+use super::{ChannelAudio, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -73,6 +73,7 @@ pub enum ChannelEdit {
     Category(Option<String>),
     Number(NumberField, u32),
     Screenshare(bool),
+    AudioMode(ChannelAudio),
     Default,
 }
 
@@ -256,6 +257,7 @@ pub struct Setup {
     /// Voice quality in kbps (16 to 128).
     pub bitrate: Option<u32>,
     pub screenshare: Option<bool>,
+    pub audio_mode: Option<ChannelAudio>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -315,6 +317,12 @@ impl Change {
                     let (key, value) = NumberField::Bitrate.setting(kbps, voice, false)?;
                     request[key] = json!(value);
                 }
+                if let Some(mode) = setup.audio_mode {
+                    if !voice {
+                        return Err("Only voice channels have an audio mode.");
+                    }
+                    request["audioMode"] = json!(mode);
+                }
                 match setup.screenshare {
                     Some(on) if voice => request["screenshare"] = json!(on),
                     Some(_) => return Err("Only voice channels can share screens."),
@@ -338,6 +346,12 @@ impl Change {
                     ChannelEdit::Number(field, value) => {
                         let (key, number) = field.setting(*value, voice, details.is_default)?;
                         request[key] = json!(number);
+                    }
+                    ChannelEdit::AudioMode(mode) if voice && details.audio_mode.is_some() => {
+                        request["audioMode"] = json!(mode);
+                    }
+                    ChannelEdit::AudioMode(_) => {
+                        return Err("Audio mode is not supported for this channel.");
                     }
                     ChannelEdit::Screenshare(enabled) if voice => {
                         request["screenshare"] = json!(enabled)
@@ -505,6 +519,7 @@ mod tests {
                 slowmode: Some(30),
                 bitrate: Some(96),
                 screenshare: Some(false),
+                ..Setup::default()
             },
         };
         assert_eq!(

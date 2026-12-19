@@ -40,3 +40,6 @@ dist-ssr
 skills-lock.json
 /native/target/
 __pycache__/
+
+# Private Windows test-host instructions and provisioning files
+/docs/local/windows-test-environment/

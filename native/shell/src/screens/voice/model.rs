@@ -1291,6 +1291,9 @@ pub fn hotkey_conflicts(keys: &[(usize, &str)]) -> Vec<usize> {
 pub fn hotkey_label(keys: &str) -> String {
     keys.split('+')
         .map(|p| match p {
+            "CapsLock" => "Caps Lock".into(),
+            "ScrollLock" => "Scroll Lock".into(),
+            "NumLock" => "Num Lock".into(),
             "Control" => "Ctrl".to_string(),
             "Super" | "Meta" => "Super".into(),
             p if p.starts_with("Key") && p.len() == 4 => p[3..].into(),

@@ -28,7 +28,16 @@ pub fn shortcut(k: &Keystroke) -> Option<String> {
         }
     }
     let typed = k.modifiers.control || k.modifiers.alt || k.modifiers.platform;
-    if key
+    // Linux/XKB uses underscored names; accept the compact spelling too.
+    let lock = match key.to_ascii_lowercase().as_str() {
+        "caps_lock" | "capslock" => Some("CapsLock"),
+        "scroll_lock" | "scrolllock" => Some("ScrollLock"),
+        "num_lock" | "numlock" => Some("NumLock"),
+        _ => None,
+    };
+    if let Some(lock) = lock {
+        s.push_str(lock);
+    } else if key
         .strip_prefix('f')
         .and_then(|n| n.parse::<u8>().ok())
         .is_some_and(|n| (1..=24).contains(&n))
@@ -308,7 +317,7 @@ impl Hotkeys {
                         .hotkeys
                         .bound
                         .iter()
-                        .filter(|(k, a)| *k == keys && (pressed || a.held()))
+                        .filter(|(k, _)| *k == keys)
                         .map(|(_, a)| *a)
                         .collect();
                     for action in actions {
@@ -355,6 +364,26 @@ impl Hotkeys {
             .iter()
             .filter(|(keys, _)| *keys == s)
             .map(|(_, a)| *a)
+            .collect()
+    }
+
+    /// Release the physical key even if its modifiers were released first.
+    pub fn key_up(&self, k: &Keystroke) -> Vec<HotkeyAction> {
+        let Some(key) = shortcut(&Keystroke {
+            modifiers: Default::default(),
+            ..k.clone()
+        }) else {
+            return self.key(k);
+        };
+        self.bound
+            .iter()
+            .filter(|(keys, action)| {
+                keys.rsplit('+').next() == Some(key.as_str())
+                    && self.down.contains(action)
+                    && !self.portal_keys.contains(keys)
+                    && (self.grab.is_none() || self.failed.contains(keys))
+            })
+            .map(|(_, action)| *action)
             .collect()
     }
 
@@ -516,6 +545,67 @@ impl VoiceSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_hotkeys_capture_match_and_release() {
+        for (key, stored, label) in [
+            ("caps_lock", "CapsLock", "Caps Lock"),
+            ("scroll_lock", "ScrollLock", "Scroll Lock"),
+            ("num_lock", "NumLock", "Num Lock"),
+        ] {
+            for (prefix, modifiers) in [
+                ("", ""),
+                ("ctrl-", "Control+"),
+                ("alt-", "Alt+"),
+                ("shift-", "Shift+"),
+                ("super-", "Super+"),
+            ] {
+                let stroke = Keystroke::parse_with_os(
+                    &format!("{prefix}{key}"),
+                    gpui::OperatingSystem::Linux,
+                )
+                .unwrap();
+                let name = format!("{modifiers}{stored}");
+                assert_eq!(shortcut(&stroke), Some(name.clone()));
+                assert!(name.parse::<HotKey>().is_ok());
+                assert!(invid_core::voice_settings::keys_ok(&name));
+                let mut hotkeys = Hotkeys {
+                    bound: vec![
+                        (name, HotkeyAction::ToggleMute),
+                        (format!("{modifiers}{stored}"), HotkeyAction::PushToTalk),
+                    ],
+                    ..Default::default()
+                };
+                for _ in 0..2 {
+                    let actions = hotkeys.key(&stroke);
+                    assert_eq!(
+                        actions,
+                        [HotkeyAction::ToggleMute, HotkeyAction::PushToTalk]
+                    );
+                    for action in actions {
+                        assert!(hotkeys.mark(action, true));
+                        assert!(!hotkeys.mark(action, true));
+                        assert!(
+                            hotkeys
+                                .key_up(&Keystroke::parse(key).unwrap())
+                                .contains(&action)
+                        );
+                        assert!(hotkeys.mark(action, false));
+                    }
+                }
+                assert!(hotkeys.release().is_empty());
+            }
+            assert_eq!(super::super::model::hotkey_label(stored), label);
+            assert_eq!(
+                shortcut(
+                    &Keystroke::parse_with_os(&key.replace('_', ""), gpui::OperatingSystem::Linux)
+                        .unwrap()
+                )
+                .as_deref(),
+                Some(stored)
+            );
+        }
+    }
 
     #[test]
     fn shortcuts_round_trip_without_grabbing_plain_letters() {
