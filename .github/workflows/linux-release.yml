@@ -29,7 +29,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: linux-release-${{ github.ref }}
+  group: linux-release-${{ inputs.fedora_gnome_qa && github.run_id || github.ref }}
   cancel-in-progress: false
 
 jobs:
