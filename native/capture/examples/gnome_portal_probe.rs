@@ -22,7 +22,10 @@ async fn main() {
     .await
     .expect("no first frame");
     assert_eq!(&first[..VIDEO_HEADER], &video_header(width, height));
-    assert_eq!(first.len(), VIDEO_HEADER + (width * height * 3 / 2) as usize);
+    assert_eq!(
+        first.len(),
+        VIDEO_HEADER + (width * height * 3 / 2) as usize
+    );
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             frames.changed().await.expect("capture stopped");

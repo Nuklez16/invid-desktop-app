@@ -7,6 +7,14 @@ on:
         description: Test the published RPM in a disposable Fedora GNOME Wayland VM
         type: boolean
         default: false
+      qa_ui_only:
+        description: Run just the released RPM UI baseline while diagnosing the VM
+        type: boolean
+        default: false
+      qa_fixture_run:
+        description: Optional earlier run containing Fedora functional fixtures
+        type: string
+        default: ''
       signed_candidate:
         description: Sign the tested master candidate after production-signing approval
         type: boolean
@@ -27,7 +35,7 @@ concurrency:
 jobs:
   fedora-qa-fixtures:
     if: >-
-      inputs.fedora_gnome_qa && github.actor == github.repository_owner &&
+      inputs.fedora_gnome_qa && !inputs.qa_ui_only && inputs.qa_fixture_run == '' && github.actor == github.repository_owner &&
       github.triggering_actor == github.repository_owner
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -66,8 +74,9 @@ jobs:
   fedora-gnome-qa:
     needs: fedora-qa-fixtures
     if: >-
-      inputs.fedora_gnome_qa && github.actor == github.repository_owner &&
-      github.triggering_actor == github.repository_owner
+      always() && !cancelled() && inputs.fedora_gnome_qa && github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      (inputs.qa_ui_only || inputs.qa_fixture_run != '' || needs.fedora-qa-fixtures.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 80
     steps:
@@ -79,8 +88,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-remove qemu-system-x86 qemu-utils cloud-image-utils
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: ${{ !inputs.qa_ui_only }}
         with:
           name: fedora-functional-fixtures
+          run-id: ${{ inputs.qa_fixture_run || github.run_id }}
+          github-token: ${{ github.token }}
       - name: Run the Fedora GNOME guest
         env:
           INVID_FEDORA_QA_USERNAME: ${{ secrets.INVID_FEDORA_QA_USERNAME }}
@@ -160,7 +172,7 @@ jobs:
   provenance:
     needs: linux-x64
     if: >-
-      always() && !cancelled() && github.event_name == 'workflow_dispatch' &&
+      always() && !cancelled() && !inputs.fedora_gnome_qa && github.event_name == 'workflow_dispatch' &&
       github.actor == github.repository_owner && github.triggering_actor == github.repository_owner &&
       ((inputs.candidate_run == '' && needs.linux-x64.result == 'success') ||
        (inputs.candidate_run != '' && github.ref == 'refs/heads/master' && inputs.signed_candidate))

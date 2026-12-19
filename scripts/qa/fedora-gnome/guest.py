@@ -17,6 +17,7 @@ import pyatspi  # noqa: E402
 
 REPORT = {"checks": [], "environment": {}}
 SIGNED_IN = False
+ACCOUNT_ATTEMPTED = False
 APP = None
 
 
@@ -59,7 +60,7 @@ class QMP:
                 raise RuntimeError("Test input requires an unsupported virtual key")
 
     def screenshot(self, name):
-        if SIGNED_IN:
+        if ACCOUNT_ATTEMPTED:
             raise RuntimeError("Screenshots are forbidden while an account is signed in")
         self.call("screendump", {"filename": str(Path(sys.argv[1]) / f"{name}.png"), "format": "png"})
 
@@ -67,7 +68,7 @@ class QMP:
 Q = None
 
 
-def nodes():
+def nodes(all_apps=False):
     root = pyatspi.Registry.getDesktop(0)
     found = []
 
@@ -83,25 +84,25 @@ def nodes():
 
     for application in root:
         try:
-            if APP is not None and application.get_process_id() == APP.pid:
+            if all_apps or (APP is not None and application.get_process_id() == APP.pid):
                 visit(application)
         except Exception:
             pass
     return found
 
 
-def find(name, timeout=15):
+def find(name, timeout=15, all_apps=False):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
-        for node in nodes():
+        for node in nodes(all_apps):
             if node.name == name:
                 return node
         time.sleep(0.3)
     raise RuntimeError(f"Missing expected control: {name}")
 
 
-def click(name):
-    node = find(name)
+def click(name, all_apps=False):
+    node = find(name, all_apps=all_apps)
     try:
         action = node.queryAction()
         if action.nActions and action.doAction(0):
@@ -140,7 +141,7 @@ def launch():
 
 
 def main():
-    global Q, SIGNED_IN
+    global Q, SIGNED_IN, ACCOUNT_ATTEMPTED
     Q = QMP()
     REPORT["environment"] = {
         "os": cmd(["cat", "/etc/fedora-release"]),
@@ -169,6 +170,28 @@ def main():
         return
     Q.screenshot("login")
 
+    def clipboard():
+        focus("Username or email")
+        sample = "Café 日本語 👋"
+        subprocess.run(["wl-copy", "--", sample], check=True)
+        Q.key("ctrl", "v")
+        field = find("Username or email").queryText()
+        if field.getText(0, -1) != sample:
+            raise RuntimeError("Unicode clipboard paste did not preserve text")
+        Q.key("ctrl", "a")
+        Q.key("ctrl", "c")
+        if cmd(["wl-paste", "--no-newline"]) != sample:
+            raise RuntimeError("Clipboard copy did not preserve text")
+        Q.key("ctrl", "x")
+        if find("Username or email").queryText().getText(0, -1):
+            raise RuntimeError("Cut did not clear the field")
+        Q.key("ctrl", "z")
+        if find("Username or email").queryText().getText(0, -1) != sample:
+            raise RuntimeError("Undo did not restore Unicode text")
+        Q.key("ctrl", "a")
+        Q.key("backspace")
+    test("Wayland Unicode clipboard, cut, copy and undo", clipboard)
+
     def modes():
         Q.key("ctrl", "2")
         find("Switch server")
@@ -178,12 +201,11 @@ def main():
     test("Keyboard switches Messages and Voice modes", modes)
 
     def settings():
-        Q.key("ctrl", "comma")
+        click("Account menu")
+        click("Settings")
         for name in ["Messages", "Voice audio", "Voice sounds", "Hotkeys", "Away", "Notifications", "Security", "Advanced"]:
             click(name)
-            Q.screenshot("settings-" + name.lower().replace(" ", "-"))
         Q.key("esc")
-    test("All eight settings panels open", settings)
     Q.key("esc")
     Q.key("ctrl", "1")
 
@@ -196,12 +218,50 @@ def main():
         find("Username or email")
     test("Second launch activates the existing process", singleton)
 
+    def portal():
+        probe = Path("fedora-fixtures/bin/gnome_portal_probe")
+        if not probe.exists():
+            raise RuntimeError("Capture fixture unavailable")
+        process = subprocess.Popen([str(probe.resolve())], env={**os.environ, "INVID_GNOME_QA": "1"},
+                                   stdout=open("portal.log", "w"), stderr=subprocess.STDOUT)
+        try:
+            time.sleep(5)
+            Q.screenshot("portal-consent")
+            REPORT["portal_controls"] = [{"role": n.getRoleName(), "name": n.name} for n in nodes(True)]
+            for candidate in ["Entire Screen", "Entire screen", "Built-in display", "Virtual-1"]:
+                try:
+                    find(candidate, timeout=1, all_apps=True)
+                    click(candidate, all_apps=True)
+                    break
+                except RuntimeError:
+                    pass
+            click("Share", all_apps=True)
+            for _ in range(10):
+                Q.key("meta_l")
+                time.sleep(1)
+                Q.key("esc")
+                if process.poll() is not None:
+                    break
+            if process.wait(timeout=45):
+                raise RuntimeError("Capture fixture did not receive changing frames")
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=5)
+            Q.key("esc")
+            REPORT["portal_probe_log"] = Path("portal.log").read_text(errors="replace")[-3000:]
+    if Path("fedora-fixtures/bin/gnome_portal_probe").exists():
+        test("GNOME screen-sharing consent and changing PipeWire frames", portal)
+    else:
+        record("GNOME screen-sharing consent and changing PipeWire frames", "NOT_RUN", "UI baseline without compiled fixtures")
+
     credentials = json.loads(Path(".qa-account.json").read_text())
     if credentials["username"] and credentials["password"]:
         def login():
-            global SIGNED_IN
+            global SIGNED_IN, ACCOUNT_ATTEMPTED
             Q.key("ctrl", "1")
             focus("Username or email")
+            ACCOUNT_ATTEMPTED = True
             Q.key("ctrl", "a")
             Q.text(credentials["username"])
             Q.key("tab")
@@ -219,6 +279,8 @@ def main():
             find("Friends")
             find("Account menu")
         if test("Live account login and inbox controls", login):
+            test("All eight settings panels open", settings)
+            Q.key("esc")
             test("Live friends screen opens", lambda: click("Friends"))
             def logout():
                 global SIGNED_IN
@@ -231,7 +293,6 @@ def main():
         record("Live account login", "BLOCKED", "No QA account secrets provided")
     for feature in ["Messaging, files, search and moderation against isolated peers",
                     "Voice loopback, mute/deafen, reconnect and stream audio",
-                    "GNOME screen-sharing consent and capture",
                     "GNOME global shortcut consent and background hotkeys",
                     "Notifications, autostart, lock/unlock and suspend",
                     "Physical microphone, GPU, Bluetooth and multi-monitor hardware"]:
@@ -244,6 +305,8 @@ if __name__ == "__main__":
     except Exception as exc:
         record("Guest harness", "FAIL", type(exc).__name__)
     finally:
+        if not ACCOUNT_ATTEMPTED and Path("app-private.log").exists():
+            REPORT["signed_out_startup_log"] = Path("app-private.log").read_text(errors="replace")[-12000:]
         Path("report.json").write_text(json.dumps(REPORT, indent=2))
         if APP is not None and APP.poll() is None:
             APP.terminate()

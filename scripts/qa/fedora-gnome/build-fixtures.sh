@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root=$PWD
+export RUSTUP_TOOLCHAIN=1.100.1
+rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
 bundle="$RUNNER_TEMP/fedora-fixtures"
 mkdir -p "$bundle/bin" "$bundle/server/native/control" "$bundle/desktop/native/core" "$bundle/tests"
 cargo build --locked --manifest-path native/Cargo.toml -p invid-core --examples --features test-source
