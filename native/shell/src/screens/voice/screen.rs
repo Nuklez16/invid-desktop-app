@@ -1445,8 +1445,8 @@ impl Render for VoiceScreen {
                 }
             }))
             .on_key_up(cx.listener(|this, e: &gpui::KeyUpEvent, _, cx| {
-                let actions = this.session.read(cx).hotkeys.key(&e.keystroke);
-                for action in actions.into_iter().filter(|a| a.held()) {
+                let actions = this.session.read(cx).hotkeys.key_up(&e.keystroke);
+                for action in actions {
                     this.session.update(cx, |s, cx| s.hotkey(action, false, cx));
                 }
             }))

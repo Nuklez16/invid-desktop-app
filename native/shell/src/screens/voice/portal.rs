@@ -181,6 +181,7 @@ fn key_name(code: &str) -> Option<String> {
         "Insert" | "Delete" | "Home" | "End" | "Pause" | "Tab" | "Escape" => code,
         "ScrollLock" => "Scroll_Lock",
         "CapsLock" => "Caps_Lock",
+        "NumLock" => "Num_Lock",
         "Enter" => "Return",
         "Backspace" => "BackSpace",
         _ => return None,
@@ -191,6 +192,21 @@ fn key_name(code: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::trigger;
+
+    #[test]
+    fn lock_key_triggers() {
+        for (key, xkb) in [
+            ("CapsLock", "Caps_Lock"),
+            ("ScrollLock", "Scroll_Lock"),
+            ("NumLock", "Num_Lock"),
+        ] {
+            assert_eq!(trigger(key).as_deref(), Some(xkb));
+            assert_eq!(
+                trigger(&format!("Control+Shift+{key}")),
+                Some(format!("CTRL+SHIFT+{xkb}"))
+            );
+        }
+    }
 
     #[test]
     fn combinations_in_the_specification_form() {
