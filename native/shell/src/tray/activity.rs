@@ -8,15 +8,14 @@ use invid_shell::state::TrayVoice;
 
 type Pixels = [u8; 32 * 32 * 4];
 
-const APP: &Pixels = include_bytes!("../../../../src-tauri/icons/tray-app.rgba");
-const APP_UNREAD: &Pixels = include_bytes!("../../../../src-tauri/icons/tray-app-unread.rgba");
-const VOICE: &Pixels = include_bytes!("../../../../src-tauri/icons/tray-voice.rgba");
-const SPEAKING: &Pixels = include_bytes!("../../../../src-tauri/icons/tray-speaking.rgba");
-const MUTED: &Pixels = include_bytes!("../../../../src-tauri/icons/tray-muted.rgba");
-const MUTED_UNREAD: &Pixels = include_bytes!("../../../../src-tauri/icons/tray-muted-unread.rgba");
-const DEAFENED: &Pixels = include_bytes!("../../../../src-tauri/icons/tray-deafened.rgba");
-const DEAFENED_UNREAD: &Pixels =
-    include_bytes!("../../../../src-tauri/icons/tray-deafened-unread.rgba");
+const APP: &Pixels = include_bytes!("../../../icons/tray-app.rgba");
+const APP_UNREAD: &Pixels = include_bytes!("../../../icons/tray-app-unread.rgba");
+const VOICE: &Pixels = include_bytes!("../../../icons/tray-voice.rgba");
+const SPEAKING: &Pixels = include_bytes!("../../../icons/tray-speaking.rgba");
+const MUTED: &Pixels = include_bytes!("../../../icons/tray-muted.rgba");
+const MUTED_UNREAD: &Pixels = include_bytes!("../../../icons/tray-muted-unread.rgba");
+const DEAFENED: &Pixels = include_bytes!("../../../icons/tray-deafened.rgba");
+const DEAFENED_UNREAD: &Pixels = include_bytes!("../../../icons/tray-deafened-unread.rgba");
 
 /// What the tray shows: the unread count and the voice state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -39,6 +39,7 @@ dist-ssr
 .claude/skills/
 skills-lock.json
 /native/target/
+/native/engine/target/
 __pycache__/
 
 # Private Windows test-host instructions and provisioning files

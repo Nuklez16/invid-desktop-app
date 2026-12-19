@@ -610,7 +610,7 @@ impl gpui::Render for PhotoColours {
 
 /// The panther logo as an attached photo (13-attach used the app icon).
 fn logo_photo() -> (String, invid_core::inbox::Photo) {
-    let bytes = include_bytes!("../../../../src-tauri/icons/128x128.png").to_vec();
+    let bytes = include_bytes!("../../../icons/128x128.png").to_vec();
     (
         "icon.png".into(),
         invid_core::inbox::Photo::from_bytes(bytes).expect("logo"),

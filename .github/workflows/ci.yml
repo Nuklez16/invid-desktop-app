@@ -154,10 +154,10 @@ jobs:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          workspaces: src-tauri/engine
+          workspaces: native/engine
           key: ci-native-linux
       - run: sudo apt-get update && sudo apt-get install -y libpulse-dev libopus-dev libdbus-1-dev libpipewire-0.3-dev libclang-dev mold
-      - run: cargo test --locked --manifest-path src-tauri/engine/Cargo.toml
+      - run: cargo test --locked --manifest-path native/engine/Cargo.toml
 
   session-policy:
     env:
@@ -243,7 +243,7 @@ jobs:
         working-directory: src-tauri
         run: cargo check --locked --target x86_64-pc-windows-msvc
       - name: Test native voice, text and device protection
-        working-directory: src-tauri/engine
+        working-directory: native/engine
         run: cargo test --locked --target x86_64-pc-windows-msvc
       - name: Test the app crate
         working-directory: src-tauri
@@ -282,7 +282,7 @@ jobs:
         working-directory: src-tauri
         run: cargo check --locked
       - name: Test native voice, text and device protection
-        working-directory: src-tauri/engine
+        working-directory: native/engine
         run: cargo test --locked
       - name: Test the app crate
         working-directory: src-tauri

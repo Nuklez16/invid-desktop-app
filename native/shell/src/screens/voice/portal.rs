@@ -1,6 +1,5 @@
 //! System-wide hotkeys on Wayland through the desktop's GlobalShortcuts
-//! portal, as 1.0.0 bound them (src-tauri/src/portal_shortcuts.rs and
-//! services/voice/hotkeys.ts): X11 grabs never fire while a Wayland app has
+//! portal, as 1.0.0 bound them: X11 grabs never fire while a Wayland app has
 //! the focus. Every bound combination is offered with its trigger
 //! suggested; the desktop may ask the person to confirm or change each one.
 //! Press and release come back, so push to talk can be held.

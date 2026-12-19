@@ -14,8 +14,8 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs","
 hyper = { version = "1", features = ["client","http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
-invid-engine = { path = "../../src-tauri/engine" }
-invid-devices = { path = "../../src-tauri/engine/devices" }
+invid-engine = { path = "../engine" }
+invid-devices = { path = "../engine/devices" }
 invid-capture = { path = "../capture" }
 dirs = "6"
 tempfile = "3"

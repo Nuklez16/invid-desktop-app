@@ -20,7 +20,7 @@ scratch=$(mktemp -d)
 trap 'find "$scratch" -depth -delete' EXIT
 install -Dm755 "$1" "$scratch/SOURCES/invid-shell"
 install -m644 "$here/../linux/au.invid.desktop.desktop" "$scratch/SOURCES/"
-install -m644 "$here/../../../src-tauri/icons/128x128@2x.png" "$scratch/SOURCES/invid-desktop-app.png"
+install -m644 "$here/../../icons/128x128@2x.png" "$scratch/SOURCES/invid-desktop-app.png"
 rpmbuild -bb --define "_topdir $scratch" --define "invid_version $version" "$here/invid.spec" >&2
 packages=("$scratch"/RPMS/x86_64/*.rpm)
 [[ ${#packages[@]} == 1 && -f ${packages[0]} ]]

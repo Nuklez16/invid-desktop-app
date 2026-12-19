@@ -5,8 +5,7 @@
 use std::{env, fs, path::Path};
 
 fn main() {
-    let icon =
-        Path::new(&env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../src-tauri/icons/icon.ico");
+    let icon = Path::new(&env::var("CARGO_MANIFEST_DIR").unwrap()).join("../icons/icon.ico");
     println!("cargo:rerun-if-changed={}", icon.display());
     let version = env::var("CARGO_PKG_VERSION").unwrap();
     let mut numbers = version.split('.').map(|part| part.parse::<u16>().unwrap());
