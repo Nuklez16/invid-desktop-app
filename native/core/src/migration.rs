@@ -450,6 +450,13 @@ impl NativeProfile {
             .get(index)
             .ok_or(ErrorKind::InvalidInput)?;
         let address = format!("{}:{}", bookmark.host.to_ascii_lowercase(), bookmark.port);
+        self.reset_keys_at(&address, user)
+    }
+
+    pub fn reset_keys_at(&self, address: &str, user: u64) -> io::Result<Option<String>> {
+        if self.servers().at(address).is_none() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
         let slot = format!("{address}\0{user}");
         let id_of = |value: &serde_json::Value| {
             (value["bundle"]["userId"].as_u64() == Some(user))
@@ -472,7 +479,7 @@ impl NativeProfile {
                     id_of(&serde_json::from_slice(&data).ok()?)
                 }),
         };
-        self.forget_account(&address, user)?;
+        self.forget_account(address, user)?;
         Ok(old)
     }
 
@@ -570,6 +577,26 @@ impl NativeProfile {
             }
         };
         self.save_setting("resume", value)
+    }
+
+    pub fn save_resume_at(
+        &self,
+        address: &str,
+        channel: Option<&str>,
+        name: Option<&str>,
+    ) -> io::Result<()> {
+        let servers = self.servers();
+        let bookmark = servers
+            .at(address)
+            .and_then(|i| servers.bookmarks().get(i))
+            .ok_or(ErrorKind::InvalidInput)?;
+        self.save_setting(
+            "resume",
+            serde_json::json!({
+                "host": bookmark.host, "port": bookmark.port.get(),
+                "channelId": channel, "channelName": channel.and(name)
+            }),
+        )
     }
 
     pub fn server_names(&self) -> Vec<String> {

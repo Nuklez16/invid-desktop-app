@@ -178,6 +178,14 @@ pub(super) fn check_from_tray(cx: &mut App) {
                 other => {
                     cx.set_global(TrayCheck::Idle);
                     let (title, body) = tray_notice(other.is_ok());
+                    let body = match other {
+                        Err(error) => invid_shell::debug::error(
+                            cx,
+                            body,
+                            format_args!("Update::check: {error:?}"),
+                        ),
+                        _ => body,
+                    };
                     cx.show_system_notification(gpui::SystemNotification {
                         tag: NOTIFICATION_TAG.into(),
                         title: title.into(),
@@ -193,12 +201,11 @@ pub(super) fn check_from_tray(cx: &mut App) {
     .detach();
 }
 
-#[derive(Clone, Copy)]
 enum Failed {
-    Check,
-    Download,
-    Verify,
-    Install,
+    Check(desktop::Failure),
+    Download(desktop::Failure),
+    Verify(desktop::Failure),
+    Install(io::Error),
     Restart,
 }
 
@@ -210,7 +217,7 @@ enum Phase {
 }
 
 impl Phase {
-    fn message(&self) -> (&'static str, String) {
+    fn message(&self, cx: &App) -> (&'static str, String) {
         match self {
             Self::Checking => ("Checking for updates", String::new()),
             Self::Downloading(received, total) => {
@@ -225,19 +232,19 @@ impl Phase {
             Self::Installing(version) => ("Installing update", format!("v{VERSION} → v{version}")),
             Self::Failed(failure) => {
                 let (title, detail) = match failure {
-                    Failed::Check => (
+                    Failed::Check(_) => (
                         "Couldn’t check for updates",
                         "Check your connection and try again.",
                     ),
-                    Failed::Download => (
+                    Failed::Download(_) => (
                         "Couldn’t download the update",
                         "Check your connection and available disk space, then try again.",
                     ),
-                    Failed::Verify => (
+                    Failed::Verify(_) => (
                         "Couldn’t verify the update",
                         "Try again or continue with this version.",
                     ),
-                    Failed::Install => (
+                    Failed::Install(_) => (
                         "Couldn’t install the update",
                         "Check that you can install updates and try again.",
                     ),
@@ -246,7 +253,22 @@ impl Phase {
                         "Invid restored the previous version.",
                     ),
                 };
-                (title, detail.into())
+                use invid_shell::debug;
+                let detail = match failure {
+                    Failed::Check(error) => {
+                        debug::error(cx, detail, format_args!("Update::check: {error:?}"))
+                    }
+                    Failed::Download(error) | Failed::Verify(error) => {
+                        debug::error(cx, detail, format_args!("Update::download: {error:?}"))
+                    }
+                    Failed::Install(error) => debug::io_error(cx, detail, "Update::install", error),
+                    Failed::Restart => debug::error(
+                        cx,
+                        detail,
+                        format_args!("Update::restart: previous AppImage restored"),
+                    ),
+                };
+                (title, detail)
             }
         }
     }
@@ -342,7 +364,7 @@ impl Startup {
         let work = cx.background_executor().spawn(async move {
             let release = match found {
                 Some(release) => Some(release),
-                None => desktop::check(VERSION, installation.package).map_err(|_| Failed::Check)?,
+                None => desktop::check(VERSION, installation.package).map_err(Failed::Check)?,
             };
             let Some(release) = release else {
                 return Ok(None);
@@ -362,13 +384,13 @@ impl Startup {
                     }
                 })
                 .map_err(|failure| match failure {
-                    desktop::Failure::Signature => Failed::Verify,
-                    _ => Failed::Download,
+                    desktop::Failure::Signature => Failed::Verify(failure),
+                    _ => Failed::Download(failure),
                 })?;
             let _ = sender.unbounded_send(Phase::Installing(version));
             installation.install(staged).map(Some).map_err(|error| {
                 eprintln!("Invid could not install the update: {error}");
-                Failed::Install
+                Failed::Install(error)
             })
         });
         cx.spawn(async move |this, cx| {
@@ -428,7 +450,7 @@ impl Startup {
 
 impl Render for Startup {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (title, detail) = self.phase.message();
+        let (title, detail) = self.phase.message(cx);
         let failed = matches!(self.phase, Phase::Failed(_));
         let indicator = match &self.phase {
             Phase::Failed(_) => Indicator::Failed("wifi_off"),
@@ -496,11 +518,11 @@ pub(super) enum Manual {
     Checking,
     Current,
     Available(String),
-    Failed,
+    Failed(desktop::Failure),
 }
 
 impl Manual {
-    pub(super) fn label(&self) -> Option<String> {
+    pub(super) fn label(&self, cx: &App) -> Option<String> {
         match self {
             Self::Idle => None,
             Self::Checking => Some("Checking for updates…".into()),
@@ -508,7 +530,11 @@ impl Manual {
             Self::Available(version) => Some(format!(
                 "Invid {version} is available. Quit and reopen Invid to install it."
             )),
-            Self::Failed => Some("Couldn’t check for updates. Try again.".into()),
+            Self::Failed(error) => Some(invid_shell::debug::error(
+                cx,
+                "Couldn’t check for updates. Try again.",
+                format_args!("Update::check: {error:?}"),
+            )),
         }
     }
 }
@@ -528,7 +554,7 @@ impl ServerList {
             let result = match check.await {
                 Ok(Some(release)) => Manual::Available(release.version().to_owned()),
                 Ok(None) => Manual::Current,
-                Err(_) => Manual::Failed,
+                Err(error) => Manual::Failed(error),
             };
             let _ = this.update(cx, |view, cx| {
                 view.manual_update = result;

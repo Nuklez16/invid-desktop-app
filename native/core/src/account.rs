@@ -214,6 +214,41 @@ impl Site {
         .await
     }
 
+    pub(crate) async fn public_profile_bytes(
+        path: &str,
+        image: bool,
+        limit: usize,
+    ) -> Result<Option<Bytes>, Error> {
+        let uri: hyper::Uri = path.parse().map_err(|_| Error::Invalid)?;
+        if uri.scheme().is_some() || uri.authority().is_some() || uri.query().is_some() {
+            return Err(Error::Invalid);
+        }
+        if image {
+            if !uri.path().starts_with("/uploads/banners/")
+                && !uri.path().starts_with("/uploads/team_banners/")
+            {
+                return Err(Error::Invalid);
+            }
+        } else if !uri.path().starts_with("/profile/") {
+            return Err(Error::Invalid);
+        }
+        Self::send(
+            uri,
+            hyper::Method::GET,
+            if image {
+                "image/png,image/jpeg,image/webp,image/gif"
+            } else {
+                "text/html"
+            },
+            "application/octet-stream".into(),
+            Bytes::new(),
+            limit,
+            Duration::from_secs(6),
+            None,
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn send(
         uri: hyper::Uri,

@@ -92,7 +92,7 @@ pub enum ConfirmRun {
     LeaveServer,
     DeleteChannel(String),
     DeleteCategory(String),
-    ResetKeys(usize),
+    ResetKeys(String),
     DeleteMessage(String, u64),
     RemoveDevice(String),
     DeleteRole(String),
@@ -485,8 +485,14 @@ impl VoiceScreen {
     }
 
     pub(super) fn ask_reset(&mut self, index: usize, cx: &mut Context<Self>) {
-        let name = self.session.read(cx).viewed_name();
-        self.open_confirm(reset_confirm(&name), ConfirmRun::ResetKeys(index), cx);
+        let Some(saved) = self.session.read(cx).saved.get(index) else {
+            return;
+        };
+        self.open_confirm(
+            reset_confirm(&saved.name),
+            ConfirmRun::ResetKeys(saved.address.clone()),
+            cx,
+        );
     }
 
     fn run_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -524,7 +530,9 @@ impl VoiceScreen {
             ConfirmRun::DeleteCategory(id) => session.update(cx, |s, _| {
                 super::channels::delete_category(s, id);
             }),
-            ConfirmRun::ResetKeys(index) => session.update(cx, |s, cx| s.reset_keys(index, cx)),
+            ConfirmRun::ResetKeys(address) => {
+                session.update(cx, |s, cx| s.reset_keys_at(address, cx))
+            }
             ConfirmRun::DeleteMessage(channel, id) => session.update(cx, |s, _| {
                 s.send(Command::ActText(
                     channel,
@@ -1425,9 +1433,20 @@ impl Render for VoiceScreen {
                 if e.is_held {
                     return;
                 }
+                let m = e.keystroke.modifiers;
+                if !m.control
+                    && !m.alt
+                    && !m.platform
+                    && e.keystroke.key_char.is_some()
+                    && window
+                        .context_stack()
+                        .iter()
+                        .any(|c| c.contains(crate::ui::text_field::CONTEXT))
+                {
+                    return;
+                }
                 let actions = this.session.read(cx).hotkeys.key(&e.keystroke);
                 // Ctrl+F searches, while a channel is on screen.
-                let m = e.keystroke.modifiers;
                 if actions.is_empty()
                     && e.keystroke.key == "f"
                     && (m.control || m.platform)

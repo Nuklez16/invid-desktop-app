@@ -175,6 +175,8 @@ impl RenderOnce for Popover {
                     |_, _, _, _| {},
                 )
                 .absolute()
+                .top_0()
+                .left_0()
                 .size_full(),
             )
             .when_some(self.content.filter(|_| self.open), |d, content| {

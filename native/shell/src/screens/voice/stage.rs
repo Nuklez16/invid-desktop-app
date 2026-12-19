@@ -1,10 +1,8 @@
 //! The screen shares in the channel you are in, above its chat (`Stage` in
 //! `ChannelHeader.tsx`): one tile per share watched, each with its own
 //! sound mute and full screen. The core and the engine do all media work.
-//! On Linux the engine's viewer decodes authenticated frames on its own
-//! thread and hands each picture to the presenter here, which keeps only
-//! the newest for the tile to draw. On Windows the engine draws into a child
-//! of this window placed over each tile.
+//! The viewer decodes on its own thread. The stage keeps the newest picture
+//! for each tile to draw.
 use super::session::VoiceSession;
 use crate::{
     theme,
@@ -14,8 +12,6 @@ use gpui::{
     Context, Entity, FontWeight, IntoElement, ObjectFit, Render, RenderImage, SharedString,
     Subscription, Task, Window, div, img, prelude::*,
 };
-#[cfg(windows)]
-use invid_core::share::Area;
 use invid_core::voice::Command;
 use std::{
     collections::HashMap,
@@ -28,10 +24,10 @@ type Frame = (u32, u32, Vec<u8>);
 
 /// The newest picture of each share shown, from the engine's viewer threads.
 #[derive(Default)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct Pictures {
     /// Tile → whose share it shows (the core names the person as the
     /// tile's parent on Linux).
+    #[cfg(target_os = "linux")]
     tiles: Mutex<HashMap<u64, u64>>,
     newest: Mutex<HashMap<u64, Frame>>,
 }
@@ -75,6 +71,15 @@ fn pictures() -> Arc<Pictures> {
         let pictures = Arc::new(Pictures::default());
         #[cfg(target_os = "linux")]
         invid_core::share::set_presenter(pictures.clone());
+        #[cfg(windows)]
+        {
+            let pictures = pictures.clone();
+            invid_core::share::set_frame_sink(move |user, width, height, pixels| {
+                if let Ok(mut newest) = pictures.newest.lock() {
+                    newest.insert(user, (width, height, pixels));
+                }
+            });
+        }
         pictures
     })
     .clone()
@@ -89,10 +94,6 @@ pub struct Stage {
     /// The tile under the pointer, which shows its Stop watching button.
     hovered: Option<u64>,
     poll: Option<Task<()>>,
-    #[cfg(windows)]
-    areas: HashMap<u64, std::rc::Rc<std::cell::Cell<Option<Area>>>>,
-    #[cfg(windows)]
-    placed: HashMap<u64, Area>,
     _observe: Subscription,
 }
 
@@ -107,10 +108,6 @@ impl Stage {
             full: None,
             hovered: None,
             poll: None,
-            #[cfg(windows)]
-            areas: HashMap::new(),
-            #[cfg(windows)]
-            placed: HashMap::new(),
             _observe: observe,
         }
     }
@@ -173,9 +170,12 @@ impl Stage {
                 area: None,
             }
         } else {
-            Command::Tile { user, area: None }
+            Command::Tile {
+                user,
+                shown: on,
+                area: None,
+            }
         });
-        let _ = on;
     }
 }
 
@@ -186,6 +186,9 @@ impl Render for Stage {
         }
         let Some(view) = self.session.read(cx).connected_view().cloned() else {
             self.poll = None;
+            if self.full.take().is_some() && window.is_fullscreen() {
+                window.defer(cx, |window, _| window.toggle_fullscreen());
+            }
             return div().into_any_element();
         };
         let share = &view.voice.share;
@@ -202,6 +205,20 @@ impl Render for Stage {
         // the shares arriving from others.
         let me = view.board.standing.me;
         watched.retain(|u| *u != me);
+        if self.full.is_some_and(|user| !watched.contains(&user)) {
+            self.full = None;
+            if window.is_fullscreen() {
+                window.defer(cx, |window, _| window.toggle_fullscreen());
+            }
+        }
+        self.shown.retain(|user, image| {
+            if watched.contains(user) {
+                true
+            } else {
+                self.retired.push(image.clone());
+                false
+            }
+        });
         let sharers: Vec<(u64, String)> = share
             .sharers
             .iter()
@@ -254,7 +271,7 @@ impl Render for Stage {
             .id("vrole-2-197")
             .role(gpui::Role::Region)
             .aria_label("Screen shares");
-        let first = watched.first().copied();
+        let first = share.watching;
         let full = self.full;
         let hovered = self.hovered;
         for user in watched.iter().copied() {
@@ -410,28 +427,6 @@ impl Render for Stage {
                                 ),
                         )
                     });
-            #[cfg(windows)]
-            let tile = {
-                let cell = self.areas.entry(user).or_default().clone();
-                if let Some(area) = cell.get()
-                    && self.placed.get(&user) != Some(&area)
-                {
-                    self.placed.insert(user, area);
-                    let session = self.session.read(cx);
-                    session.send(if is_first {
-                        Command::Watch {
-                            user: Some(user),
-                            area: Some(area),
-                        }
-                    } else {
-                        Command::Tile {
-                            user,
-                            area: Some(area),
-                        }
-                    });
-                }
-                tile.child(place(cell).absolute().inset_0())
-            };
             row = row.child(tile);
         }
         // Shares not watched yet.
@@ -464,32 +459,4 @@ impl Render for Stage {
         let _ = SharedString::default();
         row.into_any_element()
     }
-}
-
-/// Windows: records where a tile is, in device pixels of this window, for
-/// the engine's child window.
-#[cfg(windows)]
-fn place(cell: std::rc::Rc<std::cell::Cell<Option<Area>>>) -> impl IntoElement + gpui::Styled {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    gpui::canvas(
-        move |bounds, window: &mut Window, _| {
-            let parent = match HasWindowHandle::window_handle(&*window).map(|h| h.as_raw()) {
-                Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
-                _ => return,
-            };
-            let scale = window.scale_factor();
-            let at = |value: gpui::Pixels| (f32::from(value) * scale).round() as i32;
-            let area = Some(Area {
-                parent,
-                x: at(bounds.origin.x),
-                y: at(bounds.origin.y),
-                width: at(bounds.size.width),
-                height: at(bounds.size.height),
-            });
-            if cell.replace(area) != area {
-                window.refresh();
-            }
-        },
-        |_, _, _, _| {},
-    )
 }

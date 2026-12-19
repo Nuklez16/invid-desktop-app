@@ -25,6 +25,7 @@ pub struct Avatar {
     presence: Option<Presence>,
     icon: Option<SharedString>,
     surface: Rgba,
+    hover_surface: Option<(SharedString, Rgba)>,
 }
 
 impl Avatar {
@@ -37,6 +38,7 @@ impl Avatar {
             presence: None,
             icon: None,
             surface: theme::CANVAS,
+            hover_surface: None,
         }
     }
 
@@ -70,6 +72,11 @@ impl Avatar {
     /// The colour behind the avatar, which rings the presence dot (`--surface`).
     pub fn surface(mut self, colour: Rgba) -> Self {
         self.surface = colour;
+        self
+    }
+
+    pub fn hover_surface(mut self, group: impl Into<SharedString>, colour: Rgba) -> Self {
+        self.hover_surface = Some((group.into(), colour));
         self
     }
 }
@@ -109,7 +116,18 @@ impl RenderOnce for Avatar {
             });
         let dot = self.presence.map(|presence| {
             let side = (size * 0.3).clamp(theme::scaled(8., window), theme::scaled(14., window));
+            let spread = theme::scaled(3., window);
+            let ring = move |colour| {
+                vec![gpui::BoxShadow {
+                    color: theme::colour(colour),
+                    offset: gpui::point(gpui::px(0.), gpui::px(0.)),
+                    blur_radius: gpui::px(0.),
+                    spread_radius: spread,
+                    inset: false,
+                }]
+            };
             div()
+                .id("presence-dot")
                 .absolute()
                 .right(sp(-4.))
                 .bottom(sp(-4.))
@@ -120,13 +138,10 @@ impl RenderOnce for Avatar {
                     Presence::Idle => theme::WARN,
                     Presence::Offline => theme::DISABLED,
                 })
-                .shadow(vec![gpui::BoxShadow {
-                    color: theme::colour(self.surface),
-                    offset: gpui::point(gpui::px(0.), gpui::px(0.)),
-                    blur_radius: gpui::px(0.),
-                    spread_radius: theme::scaled(3., window),
-                    inset: false,
-                }])
+                .shadow(ring(self.surface))
+                .when_some(self.hover_surface, |d, (group, colour)| {
+                    d.group_hover(group, move |s| s.shadow(ring(colour)))
+                })
         });
         div()
             .id(SharedString::from(format!("avatar-{}", self.name)))

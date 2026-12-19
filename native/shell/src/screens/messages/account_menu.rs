@@ -238,12 +238,14 @@ impl Render for AccountFooter {
             .size(sp(32.))
             .round(true)
             .presence(Some(Presence::Online))
-            .surface(theme::CANVAS);
+            .surface(if open { theme::RAISED } else { theme::CANVAS })
+            .hover_surface("account-trigger", theme::RAISED);
         if let Some(p) = picture {
             small = small.picture(p);
         }
         let trigger = div()
             .id("account")
+            .group("account-trigger")
             .track_focus(&button)
             .role(gpui::Role::Button)
             .aria_label("Account menu")

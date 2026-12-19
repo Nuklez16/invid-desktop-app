@@ -241,7 +241,7 @@ fn settings_row(
 #[derive(Clone)]
 enum Ask {
     RemoveDevice(String),
-    ResetKeys(usize),
+    ResetKeys(String),
 }
 
 /// `.vsettings__group`: a legend, then its rows 12px apart.
@@ -509,7 +509,14 @@ impl VoicePrefs {
                     _tick: Some(tick),
                 });
             }
-            Err(_) => self.test_error = Some(MIC_FAILED.into()),
+            Err(error) => {
+                self.test_error = Some(crate::debug::io_error(
+                    cx,
+                    MIC_FAILED,
+                    "Meter::test",
+                    &error,
+                ))
+            }
         }
         cx.notify();
     }
@@ -521,7 +528,11 @@ impl VoicePrefs {
         };
         if test.run.as_ref().is_some_and(|r| r.ended()) {
             self.test = None;
-            self.test_error = Some(MIC_FAILED.into());
+            self.test_error = Some(crate::debug::error(
+                cx,
+                MIC_FAILED,
+                format_args!("Meter::test: audio stream stopped"),
+            ));
             cx.notify();
             return false;
         }
@@ -880,7 +891,6 @@ impl VoicePrefs {
 
         let mut processing = vec![
             Switch::new("vs-studio", audio.studio(), "Studio microphone")
-                .hint("For a good microphone and headphones: turns background noise removal, echo cancellation and automatic gain off together. Turn it off to bring all three back.")
                 .on_change(toggle(|a, on| a.set_studio(on)))
                 .into_any_element(),
             Switch::new(
@@ -888,25 +898,21 @@ impl VoicePrefs {
                 audio.noise_suppression,
                 "Remove background noise",
             )
-            .hint("Uses RNNoise to filter out keyboards, fans and other background noise.")
             .on_change(toggle(|a, on| a.noise_suppression = on))
             .into_any_element(),
             Switch::new("vs-echo", audio.echo_cancellation, "Echo cancellation")
-                .hint("Stops your speakers feeding back into your microphone.")
                 .on_change(toggle(|a, on| a.echo_cancellation = on))
                 .into_any_element(),
         ];
         if audio.activation == Activation::Voice {
             processing.push(
                 Switch::new("vs-auto", audio.auto_sensitivity, "Automatic sensitivity")
-                    .hint("Raise the activation level above steady background noise. The slider sets the lowest level.")
                     .on_change(toggle(|a, on| a.auto_sensitivity = on))
                     .into_any_element(),
             );
         }
         processing.push(
             Switch::new("vs-gain", audio.auto_gain_control, "Automatic gain")
-                .hint("Evens out your volume as you move closer to or further from the microphone.")
                 .on_change(toggle(|a, on| a.auto_gain_control = on))
                 .into_any_element(),
         );
@@ -1000,7 +1006,7 @@ impl VoicePrefs {
             None => self.store(cx).is_some_and(|s| s.voice().developer_stats),
         };
         let mut rows = vec![settings_row(
-            "Copy a report of the app, the connection, your audio devices and recent errors, to paste into a bug report. It leaves out messages, people's names, keys and file names.",
+            "Copy app and connection details for a bug report.",
             [Button::new("vs-diagnostics", "Copy diagnostics")
                 .small()
                 .icon("content_copy")
@@ -1017,7 +1023,6 @@ impl VoicePrefs {
         )];
         rows.push(
             Switch::new("vs-dev", on, "Developer statistics")
-                .hint("Timing and connection figures from the voice engine, shown here while you're in voice. Copy diagnostics includes them either way. They stay on this computer until you paste the report.")
                 .on_change(style::owned(cx.listener(|this, on: &bool, _, cx| {
                     this.change_voice(|s| s.developer_stats = *on, cx);
                     this.session
@@ -1173,8 +1178,6 @@ impl VoicePrefs {
                     .child(
                         div().flex_1().min_w_0().child(
                             Switch::new(("vs-sound", i), prefs.enabled(id) && !off, e.label)
-                                .hint(id)
-                                .hint_font(style::mono_font())
                                 .disabled(off)
                                 .on_change(style::owned(cx.listener(
                                     move |this, _: &bool, _, cx| {
@@ -1229,7 +1232,6 @@ impl VoicePrefs {
                 "Mention sound",
                 [
                     Switch::new("vs-mention", mention, "Mention sound")
-                        .hint("Played when someone mentions you, whatever the sound pack.")
                         .on_change(style::owned(cx.listener(|this, on: &bool, _, cx| {
                             this.change_sounds(|p| p.mention_sound = *on, cx);
                         })))
@@ -1517,7 +1519,6 @@ impl VoicePrefs {
         );
         let mut other = vec![
             Switch::new("vs-global", global, "Work while another app has the focus")
-                .hint("Hotkeys are active only while you are connected to a server. Mouse buttons cannot be bound.")
                 .on_change(style::owned(cx.listener(|this, on: &bool, _, cx| {
                     this.change_voice(|s| s.global_hotkeys = *on, cx);
                 })))
@@ -1537,8 +1538,9 @@ impl VoicePrefs {
 
     /// A key pressed while a row records: Escape cancels; a combination
     /// sets the row's keys. Lone modifiers wait for the key.
-    fn record(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn record(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(index) = self.capturing else { return };
+        window.prevent_default();
         cx.stop_propagation();
         if event.is_held {
             return;
@@ -1633,7 +1635,6 @@ impl VoicePrefs {
                 "Away",
                 [
                     Switch::new("vs-remember-mute", voice.remember_mute, "Remember mute and deafen")
-                        .hint("Connect muted or deafened if you were when you last left.")
                         .on_change(style::owned(cx.listener(|this, on: &bool, _, cx| {
                             this.change_voice(|s| s.remember_mute = *on, cx);
                         })))
@@ -1662,7 +1663,6 @@ impl VoicePrefs {
                     ),
                     field("Away message", field_entity),
                     Switch::new("vs-away-mute", prefs.mute, "Mute and deafen while away")
-                        .hint("Your microphone and speakers come back on when you return.")
                         .on_change(style::owned(cx.listener(|this, on: &bool, _, cx| {
                             this.change_away(|p| p.mute = *on, cx);
                         })))
@@ -1719,17 +1719,13 @@ impl VoicePrefs {
                 "No notifications from this server.",
             ),
         ];
-        let switch = |id: &'static str,
-                      on: bool,
-                      label: &'static str,
-                      hint: &'static str,
-                      f: fn(&mut ServerNotify, bool)| {
-            let (send, p) = (send.clone(), prefs.clone());
-            Switch::new(id, on, label)
-                .hint(hint)
-                .on_change(move |on: bool, _, cx| send(&|p| f(p, on), &p, cx))
-                .into_any_element()
-        };
+        let switch =
+            |id: &'static str, on: bool, label: &'static str, f: fn(&mut ServerNotify, bool)| {
+                let (send, p) = (send.clone(), prefs.clone());
+                Switch::new(id, on, label)
+                    .on_change(move |on: bool, _, cx| send(&|p| f(p, on), &p, cx))
+                    .into_any_element()
+            };
         paragraphs([
             group(
                 name.clone(),
@@ -1739,21 +1735,18 @@ impl VoicePrefs {
                         "vs-everyone",
                         prefs.suppress_everyone,
                         "Suppress @everyone and @here",
-                        "They no longer count as mentioning you.",
                         |p, on| p.suppress_everyone = on,
                     ),
                     switch(
                         "vs-roles",
                         prefs.suppress_roles,
                         "Suppress role mentions",
-                        "Mentions of your roles no longer count as mentioning you.",
                         |p, on| p.suppress_roles = on,
                     ),
                     switch(
                         "vs-mute-server",
                         prefs.muted,
                         "Mute this server",
-                        "No notifications and no unread highlights. Channels can be set apart from their right-click menu.",
                         |p, on| p.muted = on,
                     ),
                 ],
@@ -1778,7 +1771,11 @@ impl VoicePrefs {
                 .flatten(),
             );
         };
-        let index = session.live.as_ref().map(|l| l.index);
+        let address = session
+            .live
+            .as_ref()
+            .and_then(|l| session.saved.get(l.index))
+            .map(|server| server.address.clone());
         let server = view.community.server.name.clone();
         let label = session.viewed_name();
         let security = view.community.security.clone();
@@ -1843,9 +1840,9 @@ impl VoicePrefs {
             ))),
             Some(devices.into_any_element()),
         ];
-        if let Some(index) = index {
+        if let Some(address) = address {
             items.push(Some(
-                vcode("key", "Reset keys for this server")
+                vcode("lock_open", "Reset keys for this server")
                     .child(small(format!(
                         "If this computer's keys for {label} stop working (after {} or a reinstall), give it a new device here. You are reconnected.",
                         if cfg!(target_os = "linux") {
@@ -1859,7 +1856,7 @@ impl VoicePrefs {
                             Button::new("vs-reset-keys", "Reset keys for this server")
                                 .small()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.ask = Some(Ask::ResetKeys(index));
+                                    this.ask = Some(Ask::ResetKeys(address.clone()));
                                     cx.notify();
                                 })),
                         ),
@@ -1919,8 +1916,8 @@ impl VoicePrefs {
                             Some(Ask::RemoveDevice(id)) => v
                                 .session
                                 .update(cx, |s, _| s.request(Request::RemoveDevice(id))),
-                            Some(Ask::ResetKeys(index)) => {
-                                v.session.update(cx, |s, cx| s.reset_keys(index, cx))
+                            Some(Ask::ResetKeys(address)) => {
+                                v.session.update(cx, |s, cx| s.reset_keys_at(address, cx))
                             }
                             None => {}
                         }

@@ -18,8 +18,9 @@ use crate::{
     },
 };
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Render, SharedString, Styled, Window, div, prelude::*,
+    Animation, AnimationExt, AnyElement, App, AppContext, Context, Entity, FontWeight,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Render, RenderOnce, SharedString,
+    Styled, Window, div, prelude::*,
 };
 use invid_core::{
     session::{Member, View},
@@ -27,6 +28,43 @@ use invid_core::{
     voice::Command,
 };
 use std::collections::HashMap;
+use std::time::Duration;
+
+#[derive(IntoElement)]
+struct SpeakingRing {
+    in_channel: bool,
+    speaking: bool,
+}
+
+impl RenderOnce for SpeakingRing {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let seen_speech = window.use_keyed_state("speaking-ring", cx, |_, _| false);
+        if *seen_speech.read(cx) != self.in_channel && (self.speaking || !self.in_channel) {
+            seen_speech.update(cx, |seen, _| *seen = self.in_channel);
+        }
+        let ring = div()
+            .absolute()
+            .top(theme::sp(-4.))
+            .left(theme::sp(-4.))
+            .size(theme::sp(32.))
+            .rounded_full()
+            .border_2()
+            .border_color(theme::ONLINE);
+        if self.speaking {
+            ring.into_any_element()
+        } else if *seen_speech.read(cx) && !cx.reduce_motion() {
+            // Brief pauses keep the indicator steady. The release is visual only.
+            ring.with_animation(
+                "speaking-release",
+                Animation::new(Duration::from_millis(240)).with_max_fps(30.),
+                |ring, progress| ring.opacity((1.5 * (1. - progress)).min(1.)),
+            )
+            .into_any_element()
+        } else {
+            gpui::Empty.into_any_element()
+        }
+    }
+}
 
 /// A channel being dragged to a new place.
 #[derive(Clone)]
@@ -194,9 +232,20 @@ impl VoiceScreen {
             .when(open, |d| d.bg(theme::RAISED))
             .hover(|s| s.bg(theme::RAISED))
             .tooltip(crate::ui::tooltip("Switch server"))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.switcher = !this.switcher;
-                cx.notify();
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    // Outside dismissal also runs on mouse down. Use the state
+                    // from this frame so that one press can only toggle once.
+                    this.switcher = !open;
+                    cx.notify();
+                }),
+            )
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                if event.mouse_position().is_none() {
+                    this.switcher = !open;
+                    cx.notify();
+                }
             }))
             .child(
                 div()
@@ -1213,6 +1262,9 @@ impl VoiceScreen {
         let picture = self.avatar(m.avatar.as_deref(), cx);
         let id = m.id;
         let name = m.username.clone();
+        let profile_name = name.clone();
+        let profile_picture = picture.clone();
+        let profile_status = member_profile_status(m);
         let title = if elsewhere {
             Some(
                 "In voice on your other device. Use Take voice back in the voice bar to join here."
@@ -1263,10 +1315,17 @@ impl VoiceScreen {
             .role(gpui::Role::Button)
             .aria_label(SharedString::from(status))
             .when_some(title, |d, t| d.tooltip(crate::ui::tooltip(t)))
-            .on_click(cx.listener(move |this, e: &gpui::ClickEvent, window, cx| {
-                let at = e.position();
-                this.member_menu(id, false, at, window, cx)
-            }))
+            .on_click(move |event: &gpui::ClickEvent, window, cx| {
+                crate::screens::messages::profile_card::show(
+                    id,
+                    profile_name.clone(),
+                    Some(profile_status.clone()),
+                    profile_picture.clone(),
+                    event.position(),
+                    window,
+                    cx,
+                );
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, e: &gpui::MouseDownEvent, window, cx| {
@@ -1280,17 +1339,9 @@ impl VoiceScreen {
                     .size(theme::sp(24.))
                     .opacity(dim)
                     .child(avatar)
-                    .when(speaking, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .top(theme::sp(-4.))
-                                .left(theme::sp(-4.))
-                                .size(theme::sp(32.))
-                                .rounded_full()
-                                .border_2()
-                                .border_color(theme::ONLINE),
-                        )
+                    .child(SpeakingRing {
+                        in_channel: in_mine,
+                        speaking,
                     }),
             )
             .child(
@@ -1506,3 +1557,15 @@ impl<F: Fn(&(), &mut Window, &mut App) + 'static> IntoDismiss for F {
 
 #[allow(dead_code)]
 fn _entity(_: Entity<VoiceSession>) {}
+
+pub(super) fn member_profile_status(member: &Member) -> String {
+    if member.away && !member.away_message.is_empty() {
+        member.away_message.clone()
+    } else if member.away {
+        "Away".into()
+    } else if member.channel_id.is_some() {
+        "In voice".into()
+    } else {
+        "On this server".into()
+    }
+}

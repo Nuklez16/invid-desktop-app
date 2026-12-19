@@ -10,6 +10,7 @@ mod device;
 pub mod discovery;
 mod e2ee;
 pub mod inbox;
+pub mod profile_preview;
 pub mod local_time;
 mod mentions;
 pub mod migration;

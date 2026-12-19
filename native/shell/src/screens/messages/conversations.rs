@@ -633,7 +633,11 @@ impl Render for Sidebar {
         let requests = m.requests.len();
         let online = logic::online_count(&m.friends);
         let loaded = m.rows.as_ref().map(Vec::len);
-        let (list_error, searching) = (m.list_error.clone(), !m.query.is_empty());
+        let (list_error, searching) = (
+            m.list_error
+                .map(|error| super::model::inbox_error(cx, error)),
+            !m.query.is_empty(),
+        );
         let friends_link = {
             let handle = focus::handle("friends-link", window, cx);
             let ring = focus::visible(&handle, window);

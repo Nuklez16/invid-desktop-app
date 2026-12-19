@@ -124,7 +124,7 @@ pub struct ThreadView {
     thread: Option<Thread>,
     entries: Vec<Entry>,
     has_more: bool,
-    error: Option<String>,
+    error: Option<Error>,
     older: Option<Task<()>>,
     banner: Option<Banner>,
     kept_draft: Option<String>,
@@ -155,7 +155,7 @@ pub struct ThreadView {
     ask: Option<(Ask, bool)>,
     newest: u64,
     speller: Speller,
-    hovered: Option<String>,
+    hovered: context_menu::MessageHover<String>,
     focus: HashMap<String, FocusHandle>,
     first_load: bool,
     /// The emoji picker's inner width, measured as it is drawn.
@@ -201,6 +201,7 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        context_menu::observe_messages(cx);
         let m = messenger.read(cx);
         let row = m.row(&id).cloned();
         let unread_at_open = m.unread_at_open;
@@ -300,7 +301,7 @@ impl ThreadView {
             ask: None,
             newest: 0,
             speller,
-            hovered: None,
+            hovered: Default::default(),
             focus: HashMap::new(),
             first_load: true,
             picker_width: Rc::default(),
@@ -454,7 +455,7 @@ impl ThreadView {
             }
             Error::SignedOut => self.poll = None,
             _ if self.first_load => {
-                self.error = Some(logic::error_text(error).into());
+                self.error = Some(error);
                 self.poll = None;
                 cx.notify();
             }
@@ -1668,11 +1669,7 @@ impl ThreadView {
             }),
         );
         let items = menu_items(entries, run, Some(react));
-        if keyboard {
-            context_menu::open_from_keyboard(at, items, window, cx);
-        } else {
-            context_menu::open(at, items, window, cx);
-        }
+        context_menu::open_message(at, items, keyboard, cx.entity_id(), id, window, cx);
     }
 
     fn jump_to(&mut self, message: u64) {
@@ -1864,7 +1861,8 @@ impl ThreadView {
         let key = key_of(&entry);
         let handle = self.message_focus(&key, cx);
         let focused = handle.contains_focused(window, cx);
-        let hovered = self.hovered.as_deref() == Some(key.as_str()) || focused;
+        let selected = context_menu::message_selected(cx.entity_id(), m.id, cx);
+        let hovered = self.hovered.contains(&key) || focused || selected;
         let author = m
             .sender
             .clone()
@@ -1880,7 +1878,7 @@ impl ThreadView {
         let blocked = self.blocked();
         let lead: AnyElement = if head {
             let mut a = Avatar::new(author.clone()).size(theme::CONTROL).round(true);
-            if let Some(p) = avatar_picture {
+            if let Some(p) = avatar_picture.clone() {
                 a = a.picture(p);
             }
             a.into_any_element()
@@ -1942,6 +1940,12 @@ impl ThreadView {
                 }))
         });
         let meta = head.then(|| {
+            let profile_name = author.clone();
+            let status = self
+                .thread
+                .as_ref()
+                .and_then(|t| t.participants.iter().find(|p| Some(p.id) == m.sender_id))
+                .map(logic::presence_label);
             div()
                 .flex()
                 .flex_wrap()
@@ -1950,8 +1954,27 @@ impl ThreadView {
                 .gap_y(sp(4.))
                 .child(
                     div()
+                        .id(("dm-author", i))
                         .font_weight(FontWeight::BOLD)
                         .when(mine, |d| d.text_color(theme::ACCENT_TEXT))
+                        .when_some(m.sender_id.filter(|id| *id != 0), |d, id| {
+                            d.keyboard()
+                                .role(gpui::Role::Button)
+                                .aria_label(format!("Show profile for {profile_name}"))
+                                .cursor_pointer()
+                                .hover(|s| s.underline())
+                                .on_click(move |event, window, cx| {
+                                    super::profile_card::show(
+                                        id,
+                                        profile_name.clone(),
+                                        status.clone(),
+                                        avatar_picture.clone(),
+                                        event.position(),
+                                        window,
+                                        cx,
+                                    );
+                                })
+                        })
                         .child(author.clone()),
                 )
                 .child(
@@ -2046,13 +2069,15 @@ impl ThreadView {
                 }))
         });
         let toolbar = (hovered && usable && !blocked).then(|| self.toolbar(i, &entry, window, cx));
-        let (menu_key_id, hover_key) = (key.clone(), key.clone());
+        let hover_key = key.clone();
         div()
             .id(SharedString::from(format!("message-{key}")))
             .track_focus(&handle)
             .role(gpui::Role::ListItem)
             .aria_label(SharedString::from(format!("{author}: {}", m.text)))
             .relative()
+            .w_full()
+            .when(usable && !blocked, |d| d.min_h(sp(34.)))
             .flex()
             .items_start()
             .gap(sp(12.))
@@ -2064,22 +2089,23 @@ impl ThreadView {
                     .shadow(theme::inset_left(theme::WARN))
             })
             .when(!mention && hovered, |d| d.bg(theme::SUNKEN))
+            .when(selected, |d| {
+                d.bg(theme::ACCENT_TINT)
+                    .shadow(theme::inset_left(theme::ACCENT))
+            })
             .on_hover(cx.listener(move |t, on: &bool, _, cx| {
-                if *on {
-                    if t.hovered.as_deref() != Some(hover_key.as_str()) {
-                        t.hovered = Some(hover_key.clone());
-                        cx.notify();
-                    }
-                } else if t.hovered.as_deref() == Some(hover_key.as_str()) {
-                    t.hovered = None;
-                    cx.notify();
-                }
+                context_menu::MessageHover::changed(
+                    t,
+                    |t| &mut t.hovered,
+                    hover_key.clone(),
+                    *on,
+                    cx,
+                );
             }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |t, e: &gpui::MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    let _ = &menu_key_id;
                     t.message_menu(i, e.position, None, false, window, cx)
                 }),
             )
@@ -2142,23 +2168,7 @@ impl ThreadView {
             .unwrap_or_default();
         let id = m.id;
         let (reply, edit) = (m.clone(), m.clone());
-        div()
-            .id(("toolbar", i))
-            .role(gpui::Role::Toolbar)
-            .aria_label("Message actions")
-            .absolute()
-            .top(sp(-14.))
-            .right(sp(20.))
-            .flex()
-            .items_center()
-            .gap(sp(2.))
-            .p(sp(2.))
-            .border_1()
-            .border_color(theme::CONTROL_BORDER)
-            .rounded(theme::RADIUS_CONTROL)
-            .bg(theme::RAISED)
-            .shadow(theme::shadow_pop())
-            .occlude()
+        crate::ui::context_menu::message_toolbar()
             .children(reactions.into_iter().enumerate().map(|(r, emoji)| {
                 let pick = emoji.clone();
                 // Tab stops, as 1.0.0's buttons were (17-message-keyboard).
@@ -2235,7 +2245,7 @@ impl ThreadView {
                 )
             })
             .child(
-                IconButton::new(("tb-more", i), "more_horiz", "More")
+                IconButton::new(("tb-more", i), "more_horiz", "More message actions")
                     .size(IconButtonSize::Small)
                     .icon_size(sp(18.))
                     .on_click(cx.listener(move |t, e: &ClickEvent, window, cx| {
@@ -3138,7 +3148,7 @@ impl Render for ThreadView {
         let details_open = m.details_open && self.thread.is_some();
         let narrow = window.viewport_size().width < theme::scaled(1100., window);
         let head = self.head(window, cx);
-        let scroll: AnyElement = if let Some(error) = self.error.clone() {
+        let scroll: AnyElement = if let Some(error) = self.error {
             div()
                 .flex()
                 .flex_col()
@@ -3148,7 +3158,7 @@ impl Render for ThreadView {
                 .px(sp(24.))
                 .text_color(theme::TEXT_3)
                 .text_center()
-                .child(error)
+                .child(super::model::inbox_error(cx, error))
                 .child(
                     Button::new("thread-retry", "Try again")
                         .on_click(cx.listener(|t, _, _, cx| t.retry(cx))),

@@ -59,7 +59,7 @@ actions!(
     ]
 );
 
-const CONTEXT: &str = "TextField";
+pub(crate) const CONTEXT: &str = "TextField";
 
 pub fn bind_keys(cx: &mut App) {
     let context = Some(CONTEXT);

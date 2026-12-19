@@ -1,0 +1,209 @@
+use super::model::{Account, open_site, profile_path};
+use crate::{
+    theme::{self, sp},
+    ui::{
+        Avatar,
+        context_menu::{self, Item},
+    },
+};
+use gpui::{
+    App, FontWeight, Global, ObjectFit, Pixels, Point, RenderImage, WeakEntity, Window, div, img,
+    prelude::*,
+};
+use invid_core::{discovery::Discovery, profile_preview::Preview};
+use std::sync::Arc;
+
+pub struct Directory {
+    pub discovery: Arc<Discovery>,
+    pub account: WeakEntity<Account>,
+}
+
+impl Global for Directory {}
+
+struct Card {
+    id: u64,
+    name: String,
+    status: Option<String>,
+    avatar: Option<Arc<RenderImage>>,
+}
+
+pub fn show(
+    id: u64,
+    name: String,
+    status: Option<String>,
+    avatar: Option<Arc<RenderImage>>,
+    at: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let card = Arc::new(Card {
+        id,
+        name,
+        status,
+        avatar,
+    });
+    let lookup = cx.try_global::<Directory>().map(|dir| {
+        let job = dir
+            .discovery
+            .profile_preview(id, card.name.clone(), card.avatar.is_none());
+        (job, dir.account.clone())
+    });
+    let menu = context_menu::open_card(at, card.items(None, None), window, cx);
+    if let Some((job, account)) = lookup {
+        menu.update(cx, |_, cx| {
+            cx.spawn(async move |menu, cx| {
+                let Some(preview) = job.await else { return };
+                let _ = menu.update(cx, |menu, cx| {
+                    let friends = account.upgrade().and_then(|a| a.read(cx).messenger.clone());
+                    let mutual = friends.and_then(|m| {
+                        let messenger = m.read(cx);
+                        (messenger.me.id != card.id).then(|| {
+                            messenger
+                                .friends
+                                .iter()
+                                .filter(|person| preview.friends.binary_search(&person.id).is_ok())
+                                .map(|person| person.username.clone())
+                                .collect()
+                        })
+                    });
+                    menu.replace_items(card.items(Some(preview), mutual), cx);
+                });
+            })
+            .detach();
+        });
+    }
+}
+
+impl Card {
+    fn items(&self, preview: Option<Preview>, mutual: Option<Vec<String>>) -> Vec<Item> {
+        let cover = preview
+            .as_ref()
+            .and_then(|p| p.cover.as_ref())
+            .and_then(|image| crate::video_frame(image.width, image.height, image.bgra()));
+        let picture = self.avatar.clone().or_else(|| {
+            preview
+                .as_ref()
+                .and_then(|p| p.avatar.as_ref())
+                .and_then(|image| crate::video_frame(image.width, image.height, image.bgra()))
+        });
+        let (name, status) = (self.name.clone(), self.status.clone());
+        let mut items = vec![Item::custom(move |_, _| {
+            let mut avatar = Avatar::new(name.clone()).size(sp(56.)).round(true);
+            if let Some(picture) = &picture {
+                avatar = avatar.picture(picture.clone());
+            }
+            div()
+                .w(sp(252.))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .relative()
+                        .h(sp(88.))
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded(theme::RADIUS_CONTROL)
+                                .overflow_hidden()
+                                .bg(theme::ACCENT_TINT)
+                                .when_some(cover.clone(), |d, picture| {
+                                    d.child(img(picture).size_full().object_fit(ObjectFit::Cover))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left(sp(12.))
+                                .bottom(sp(-16.))
+                                .p(sp(3.))
+                                .rounded_full()
+                                .bg(theme::SURFACE)
+                                .child(avatar),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(sp(3.))
+                        .pt(sp(22.))
+                        .px(sp(12.))
+                        .pb(sp(8.))
+                        .child(
+                            div()
+                                .text_size(sp(18.))
+                                .font_weight(FontWeight::BOLD)
+                                .truncate()
+                                .child(name.clone()),
+                        )
+                        .when_some(status.clone(), |d, status| {
+                            d.child(
+                                div()
+                                    .text_size(theme::TEXT_META)
+                                    .text_color(theme::TEXT_3)
+                                    .truncate()
+                                    .child(status),
+                            )
+                        })
+                        .when_some(
+                            mutual.as_ref().filter(|friends| !friends.is_empty()),
+                            |d, friends| {
+                                let names = friends
+                                    .iter()
+                                    .take(3)
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                let more = friends.len().saturating_sub(3);
+                                let names = if more == 0 {
+                                    names
+                                } else {
+                                    format!("{names} +{more}")
+                                };
+                                d.child(
+                                    div()
+                                        .mt(sp(5.))
+                                        .text_size(theme::TEXT_META)
+                                        .text_color(theme::TEXT_2)
+                                        .child(if friends.len() == 1 {
+                                            "1 mutual friend".into()
+                                        } else {
+                                            format!("{} mutual friends", friends.len())
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme::TEXT_META)
+                                        .text_color(theme::TEXT_3)
+                                        .truncate()
+                                        .child(names),
+                                )
+                            },
+                        ),
+                )
+                .into_any_element()
+        })];
+        if let Some(preview) = preview.filter(|p| !p.connections.is_empty()) {
+            items.push(Item::Separator);
+            for connection in preview.connections {
+                items.push(
+                    Item::action(
+                        format!("{} · {}", connection.platform, connection.handle),
+                        move |_, cx| cx.open_url(&connection.url),
+                    )
+                    .icon("link"),
+                );
+            }
+        }
+        let id = self.id;
+        items.push(Item::Separator);
+        items.push(
+            Item::action("View profile", move |_, cx| {
+                open_site(&profile_path(id), cx)
+            })
+            .icon("open_in_new"),
+        );
+        items
+    }
+}

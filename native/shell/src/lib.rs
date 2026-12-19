@@ -2,6 +2,7 @@
 //! window frame and the screens, shared by the app and the `preview` example.
 #![forbid(unsafe_code)]
 pub mod assets;
+pub mod debug;
 pub mod diagnostics;
 pub mod prompt;
 pub mod root;

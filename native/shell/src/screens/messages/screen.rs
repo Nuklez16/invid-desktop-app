@@ -64,6 +64,8 @@ pub struct MessagesScreen {
     speller: Speller,
     settings: Option<Entity<Settings>>,
     leave: Option<(String, bool)>,
+    voice: Option<Entity<crate::screens::voice::session::VoiceSession>>,
+    confirm_sign_out: bool,
     window: Option<gpui::AnyWindowHandle>,
 }
 
@@ -114,6 +116,8 @@ impl MessagesScreen {
             speller: Speller::new(Some(folder)),
             settings: None,
             leave: None,
+            voice: None,
+            confirm_sign_out: false,
             window: Some(window.window_handle()),
         };
         match messenger {
@@ -139,6 +143,8 @@ impl MessagesScreen {
             speller: Speller::new(None),
             settings: None,
             leave: None,
+            voice: None,
+            confirm_sign_out: false,
             window: None,
         };
         this.attach_messenger(messenger, window, cx);
@@ -161,6 +167,8 @@ impl MessagesScreen {
             speller: Speller::new(None),
             settings: None,
             leave: None,
+            voice: None,
+            confirm_sign_out: false,
             window: None,
         }
     }
@@ -199,6 +207,25 @@ impl MessagesScreen {
     pub fn attach(&mut self, titlebar: Entity<TitleBar>, cx: &mut Context<Self>) {
         self.titlebar = Some(titlebar);
         self.give_notifications(cx);
+    }
+
+    pub fn attach_voice(&mut self, voice: Entity<crate::screens::voice::session::VoiceSession>) {
+        self.voice = Some(voice);
+    }
+
+    fn sign_out(&mut self, cx: &mut Context<Self>) {
+        self.confirm_sign_out = false;
+        if let Some(voice) = &self.voice {
+            voice.update(cx, |voice, cx| {
+                if voice.live.is_some() {
+                    voice.disconnect(cx);
+                }
+            });
+        }
+        if let Some(account) = &self.account {
+            account.update(cx, |account, cx| account.sign_out(cx));
+        }
+        cx.notify();
     }
 
     fn give_notifications(&mut self, cx: &mut Context<Self>) {
@@ -266,8 +293,17 @@ impl MessagesScreen {
                 }
                 SidebarEvent::Settings => this.open_settings("messages", window, cx),
                 SidebarEvent::SignOut => {
-                    if let Some(a) = &this.account {
-                        a.update(cx, |a, cx| a.sign_out(cx));
+                    if this
+                        .voice
+                        .as_ref()
+                        .is_some_and(|v| v.read(cx).live.is_some())
+                    {
+                        this.confirm_sign_out = true;
+                        this.state
+                            .update(cx, |s, cx| s.set_mode(crate::state::Mode::Messages, cx));
+                        cx.notify();
+                    } else {
+                        this.sign_out(cx);
                     }
                 }
                 SidebarEvent::Quit => cx.emit(ScreenEvent::Quit),
@@ -422,37 +458,25 @@ fn register_messages_tab(messenger: Entity<Messenger>, cx: &mut App) {
                 })
             }
         };
-        let row = |id: &'static str, on: bool, label: &'static str, hint: &'static str| {
-            Switch::new(id, on, label).hint(hint)
-        };
         let mut groups = vec![
             settings::group(
                 "Notifications",
-                [row(
-                    "pref-muted",
-                    prefs.muted,
-                    "Mute all notifications",
-                    "Silences sounds, desktop notifications and taskbar flashes. Also in the tray menu.",
-                )
-                .on_change(set(&messenger, |p, on| p.muted = on))
-                .into_any_element()],
+                [
+                    Switch::new("pref-muted", prefs.muted, "Mute all notifications")
+                        .on_change(set(&messenger, |p, on| p.muted = on))
+                        .into_any_element(),
+                ],
             ),
             settings::group(
                 "Sounds",
                 [
-                    row(
-                        "pref-sound",
-                        prefs.sound,
-                        "Message sounds",
-                        "Play a sound when a message arrives",
-                    )
-                    .on_change(set(&messenger, |p, on| p.sound = on))
-                    .into_any_element(),
-                    row(
+                    Switch::new("pref-sound", prefs.sound, "Message sounds")
+                        .on_change(set(&messenger, |p, on| p.sound = on))
+                        .into_any_element(),
+                    Switch::new(
                         "pref-sound-focused",
                         prefs.sound_focused,
                         "Play while Invid Desktop is in front",
-                        "Off means sounds only play when you are in another window",
                     )
                     .on_change(set(&messenger, |p, on| p.sound_focused = on))
                     .into_any_element(),
@@ -460,14 +484,11 @@ fn register_messages_tab(messenger: Entity<Messenger>, cx: &mut App) {
             ),
             settings::group(
                 "Typing",
-                [row(
-                    "pref-spellcheck",
-                    prefs.spellcheck,
-                    "Check spelling",
-                    "Underlines misspelt words in Australian English, in direct messages and channels. Right-click one for suggestions.",
-                )
-                .on_change(set(&messenger, |p, on| p.spellcheck = on))
-                .into_any_element()],
+                [
+                    Switch::new("pref-spellcheck", prefs.spellcheck, "Check spelling")
+                        .on_change(set(&messenger, |p, on| p.spellcheck = on))
+                        .into_any_element(),
+                ],
             ),
         ];
         if let Some(auto) = cx.try_global::<Autostart>().cloned() {
@@ -475,34 +496,28 @@ fn register_messages_tab(messenger: Entity<Messenger>, cx: &mut App) {
             groups.push(settings::group(
                 "Desktop",
                 [
-                    row(
-                        "pref-desktop",
-                        prefs.desktop,
-                        "Desktop notifications",
-                        "Show who wrote and what they said when Invid Desktop is not in front",
-                    )
-                    .on_change(set(&messenger, |p, on| p.desktop = on))
-                    .into_any_element(),
-                    row(
-                        "pref-flash",
-                        prefs.flash,
-                        "Flash the taskbar button",
-                        "Until you come back to the window",
-                    )
-                    .on_change(set(&messenger, |p, on| p.flash = on))
-                    .into_any_element(),
-                    row(
+                    Switch::new("pref-desktop", prefs.desktop, "Desktop notifications")
+                        .on_change(set(&messenger, |p, on| p.desktop = on))
+                        .into_any_element(),
+                    Switch::new("pref-flash", prefs.flash, "Flash the taskbar button")
+                        .on_change(set(&messenger, |p, on| p.flash = on))
+                        .into_any_element(),
+                    Switch::new(
                         "pref-autostart",
                         on,
                         "Open Invid Desktop when I sign in to my computer",
-                        "Starts in the tray so you don't miss messages",
                     )
                     .on_change(move |on, window, cx| {
-                        if (auto.set)(on).is_err() {
+                        if let Err(error) = (auto.set)(on) {
                             crate::ui::toast::show(
                                 crate::ui::Toast::danger(
                                     "Couldn't change the start-up setting",
-                                    "Something went wrong. Try again.",
+                                    crate::debug::io_error(
+                                        cx,
+                                        "Something went wrong. Try again.",
+                                        "Autostart::set",
+                                        &error,
+                                    ),
                                 ),
                                 cx,
                             );
@@ -527,6 +542,26 @@ fn register_messages_tab(messenger: Entity<Messenger>, cx: &mut App) {
 impl Render for MessagesScreen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = self.settings.clone();
+        let sign_out = self.confirm_sign_out.then(|| {
+            let (close, run) = (cx.weak_entity(), cx.weak_entity());
+            ConfirmDialog::new(
+                "sign-out-confirm",
+                Confirm {
+                    title: "Sign out?".into(),
+                    body: "Signing out will also disconnect you from this voice server.".into(),
+                    label: "Sign out".into(),
+                },
+                move |_, cx| {
+                    let _ = close.update(cx, |s, cx| {
+                        s.confirm_sign_out = false;
+                        cx.notify();
+                    });
+                },
+                move |_, cx| {
+                    let _ = run.update(cx, |s, cx| s.sign_out(cx));
+                },
+            )
+        });
         let leave = self.leave.clone().map(|(_, busy)| {
             let (close, run) = (cx.weak_entity(), cx.weak_entity());
             ConfirmDialog::new(
@@ -587,6 +622,7 @@ impl Render for MessagesScreen {
                     .child(nothing_open())
                     .children(settings)
                     .children(leave)
+                    .children(sign_out)
                     .into_any_element();
             }
         };
@@ -594,6 +630,7 @@ impl Render for MessagesScreen {
             .child(main)
             .children(settings)
             .children(leave)
+            .children(sign_out)
             .into_any_element()
     }
 }

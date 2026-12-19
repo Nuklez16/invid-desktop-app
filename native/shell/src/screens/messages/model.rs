@@ -107,6 +107,10 @@ fn login_error(error: AccountError) -> String {
     }
 }
 
+fn account_error(cx: &App, error: AccountError) -> String {
+    crate::debug::error(cx, login_error(error), format_args!("Account::{error:?}"))
+}
+
 pub struct Account {
     pub discovery: Arc<Discovery>,
     pub profile: Arc<NativeProfile>,
@@ -235,15 +239,14 @@ impl Account {
                     Attempt::SignedIn
                 }
                 Ok(Some(Login::TwoFactor(challenge))) => Attempt::TwoFactor(challenge),
-                Ok(None) => Attempt::Failed(login_error(AccountError::Invalid)),
-                Err(error) => Attempt::Failed(login_error(error)),
+                Ok(None) => Attempt::Failed(account_error(cx, AccountError::Invalid)),
+                Err(error) => Attempt::Failed(account_error(cx, error)),
             })
             .unwrap_or(Attempt::Failed(login_error(AccountError::Cancelled)))
         })
     }
 
-    /// Sign out: the website hears the person has gone, then the account is
-    /// forgotten. Voice is left first by whoever listens for `SignedOut`.
+    /// Sign out on the website, then forget the account locally.
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
         let job = self.discovery.account(AccountRequest::Logout);
         cx.spawn(async move |this, cx| {
@@ -257,10 +260,14 @@ impl Account {
                     cx.emit(AccountEvent::SignedOut);
                     cx.notify();
                 }
-                Err(_) => crate::ui::toast::show(
+                Err(error) => crate::ui::toast::show(
                     crate::ui::Toast::danger(
                         "Couldn't sign out",
-                        "Something went wrong. Try again.",
+                        crate::debug::error(
+                            cx,
+                            "Something went wrong. Try again.",
+                            format_args!("Account::Logout: {error:?}"),
+                        ),
                     ),
                     cx,
                 ),
@@ -398,7 +405,7 @@ pub struct Messenger {
     pub me: User,
     pub rows: Option<Vec<Conversation>>,
     pub has_more: bool,
-    pub list_error: Option<String>,
+    pub list_error: Option<Error>,
     /// Unread conversations in the unfiltered list, for the filter menu.
     pub unread_threads: usize,
     pub filter: Filter,
@@ -549,7 +556,7 @@ impl Messenger {
                             m.list_error = None;
                         }
                         Err(Error::SignedOut) => m.signed_out(cx),
-                        Err(error) => m.list_error = Some(logic::error_text(error).into()),
+                        Err(error) => m.list_error = Some(error),
                     }
                     if !m.ready {
                         m.ready = true;
@@ -936,15 +943,18 @@ impl Messenger {
     }
 
     pub fn set_prefs(&mut self, prefs: MessagePrefs, cx: &mut Context<Self>) {
-        if self
-            .backend
-            .as_ref()
-            .is_some_and(|b| b.profile.save_message_prefs(prefs).is_err())
+        if let Some(b) = &self.backend
+            && let Err(error) = b.profile.save_message_prefs(prefs)
         {
             crate::ui::toast::show(
                 crate::ui::Toast::danger(
                     "Couldn't save the setting",
-                    "Unlock your keyring and try again.",
+                    crate::debug::io_error(
+                        cx,
+                        "Unlock your keyring and try again.",
+                        "NativeProfile::save_message_prefs",
+                        &error,
+                    ),
                 ),
                 cx,
             );
@@ -982,10 +992,18 @@ pub type PrefsFn = dyn Fn(MessagePrefs, &mut App);
 pub struct PrefsHook(pub Rc<PrefsFn>);
 impl Global for PrefsHook {}
 
-/// A request failed: a toast with 1.0.0's wording.
+pub(super) fn inbox_error(cx: &App, error: Error) -> String {
+    crate::debug::error(
+        cx,
+        logic::error_text(error),
+        format_args!("Inbox::{error:?}"),
+    )
+}
+
+/// A request failed.
 pub fn fail(title: &str, error: Error, cx: &mut App) {
     crate::ui::toast::show(
-        crate::ui::Toast::danger(title.to_owned(), logic::error_text(error)),
+        crate::ui::Toast::danger(title.to_owned(), inbox_error(cx, error)),
         cx,
     );
 }

@@ -15,6 +15,8 @@ pub use invid_capture::{Kind, Source, Sources};
 /// on their own threads and hand BGRA pictures to the installed presenter.
 #[cfg(target_os = "linux")]
 pub use invid_engine::video::{Presenter, Surface, set_presenter};
+#[cfg(windows)]
+pub use invid_engine::video::set_frame_sink;
 
 /// How to share, as the WebView app's share popover offered it.
 #[derive(Clone, Debug, PartialEq, Eq)]
