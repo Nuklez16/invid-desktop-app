@@ -10,6 +10,8 @@ import subprocess
 import sys
 import time
 import wave
+import urllib.request
+import urllib.error
 
 os.environ.update(XDG_RUNTIME_DIR=f"/run/user/{os.getuid()}",
                   DBUS_SESSION_BUS_ADDRESS=f"unix:path=/run/user/{os.getuid()}/bus",
@@ -36,6 +38,7 @@ def record(name, status, detail=""):
 
 
 def cmd(args, **kw):
+    kw.setdefault("timeout", 30)
     return subprocess.check_output(args, text=True, **kw).strip()
 
 
@@ -254,17 +257,30 @@ def main():
         focus("Username or email")
         sample = "Café 日本語 👋"
         # wl-copy's background owner must not retain the SSH command's pipes.
-        subprocess.run(["wl-copy", "--", sample], check=True,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        def seed(value):
+            subprocess.run(["wl-copy", "--", value], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        seed(sample)
         Q.key("ctrl", "v")
+        seed("clipboard sentinel")
         Q.key("ctrl", "a")
         Q.key("ctrl", "c")
         if cmd(["wl-paste", "--no-newline"]) != sample:
             raise RuntimeError("Clipboard copy did not preserve text")
+        seed("clipboard sentinel")
         Q.key("ctrl", "x")
         if cmd(["wl-paste", "--no-newline"]) != sample:
             raise RuntimeError("Cut did not preserve Unicode text")
+        seed("cut-check")
+        Q.key("ctrl", "v")
+        seed("clipboard sentinel")
+        Q.key("ctrl", "a")
+        Q.key("ctrl", "c")
+        if cmd(["wl-paste", "--no-newline"]) != "cut-check":
+            raise RuntimeError("Cut did not clear the field")
         Q.key("ctrl", "z")
+        Q.key("ctrl", "z")
+        seed("clipboard sentinel")
         Q.key("ctrl", "a")
         Q.key("ctrl", "c")
         if cmd(["wl-paste", "--no-newline"]) != sample:
@@ -372,6 +388,23 @@ def main():
         record("GNOME global shortcut consent and background press/release", "NOT_RUN", "Fixture unavailable")
 
     credentials = json.loads(Path(".qa-account.json").read_text())
+    # Record only an unauthenticated reachability response, never account data.
+    request = urllib.request.Request("https://invid.au/mobile/auth/login", data=b"{}",
+                                     headers={"Content-Type": "application/json", "Accept": "application/json",
+                                              "User-Agent": "", "Connection": "close"})
+    try:
+        response = urllib.request.urlopen(request, timeout=20)
+    except urllib.error.HTTPError as error:
+        response = error
+    except Exception as error:
+        REPORT["account_api_reachability"] = {"error": type(error).__name__}
+    else:
+        REPORT["account_api_reachability"] = {"status": response.status}
+    if "response" in locals():
+        REPORT["account_api_reachability"] = {"status": response.status,
+            "headers": {name: response.headers[name] for name in ["server", "cf-mitigated", "cf-ray", "content-type"]
+                        if name in response.headers}}
+        response.close()
     if credentials["username"] and credentials["password"]:
         def login():
             global SIGNED_IN, ACCOUNT_ATTEMPTED
