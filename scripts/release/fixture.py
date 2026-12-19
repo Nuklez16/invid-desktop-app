@@ -11,7 +11,7 @@ import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = '1.2.8'
+VERSION = '1.2.9'
 PREVIOUS = '1.2.7'
 ORIGIN = "https://updates.invid.au"
 # File name, feed platform, public object suffix, published 1.0.0 digest.

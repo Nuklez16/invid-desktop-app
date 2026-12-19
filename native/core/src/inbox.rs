@@ -2,11 +2,9 @@
 //! the account signs in to. Shapes follow `src/services/api/messages.ts` and
 //! `social.ts` in the 1.0 app.
 //!
-//! Every answer is checked before anything is shown: lengths, counts, ids,
-//! enumerations and times are bounded, and a reply with a field of the wrong
-//! kind, an unknown value or too many rows is refused as a whole. Fields the
-//! website adds later are ignored, never shown. Message text is plain text;
-//! nothing here (or in the shell) interprets markup.
+//! Ids, counts, times and message text are validated before displaying a
+//! reply. Attachment metadata and avatars can fall back to placeholders.
+//! Message text is plain text.
 mod photos;
 pub use photos::{MAX_PHOTOS, Photo, PhotoKind};
 
@@ -178,8 +176,8 @@ pub enum MediaKind {
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Media {
-    /// The path on the website, under `/mobile/messages/media/`.
-    pub path: String,
+    /// Validated website path for an inline photo.
+    pub path: Option<String>,
     pub attachment_id: Option<u64>,
     pub kind: MediaKind,
 }
@@ -608,22 +606,32 @@ pub(crate) fn conversation(value: &Value) -> Result<Conversation, Error> {
     })
 }
 
-fn media(value: &Value) -> Result<Media, Error> {
-    let o = obj(value)?;
-    let url = o.text("url", 2048, false)?;
-    let path = photos::media_path(&url).ok_or(Error::Invalid)?;
-    let kind = match o.get("type")?.as_str() {
+fn media(value: &Value) -> Media {
+    let kind = match value.get("type").and_then(Value::as_str) {
         Some("image") => MediaKind::Image,
         Some("video") => MediaKind::Video,
         Some("audio") => MediaKind::Audio,
-        Some("file") => MediaKind::File,
-        _ => return Err(Error::Invalid),
+        _ => MediaKind::File,
     };
-    Ok(Media {
-        path: path.to_owned(),
-        attachment_id: o.opt_id("attachmentId")?,
+    // Voice notes and other attachments open on the website. Their URL
+    // does not need to be a route the desktop can use to fetch photos.
+    let path = if kind == MediaKind::Image {
+        value
+            .get("url")
+            .and_then(Value::as_str)
+            .and_then(photos::media_path)
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    Media {
+        path,
+        attachment_id: value
+            .get("attachmentId")
+            .and_then(Value::as_u64)
+            .filter(|id| (1..=MAX_ID).contains(id)),
         kind,
-    })
+    }
 }
 
 pub(crate) fn reactions(value: &Value) -> Result<Vec<Reaction>, Error> {
@@ -690,11 +698,7 @@ pub(crate) fn message(value: &Value) -> Result<Message, Error> {
         text: o.text("message", MAX_TEXT, true)?,
         deleted,
         edited_at: o.opt_time("editedAt")?,
-        media: o
-            .opt_list("media", MAX_MEDIA)?
-            .iter()
-            .map(media)
-            .collect::<Result<_, _>>()?,
+        media: o.opt_list("media", MAX_MEDIA)?.iter().map(media).collect(),
         sender_id,
         sender: o.opt_username("senderUsername")?,
         // Presentation only: an odd picture shows the default.
@@ -2088,7 +2092,7 @@ mod tests {
         assert_eq!(
             last.media,
             [Media {
-                path: "/mobile/messages/media/2026/12/07/up-0.png?sig=1".into(),
+                path: Some("/mobile/messages/media/2026/12/07/up-0.png?sig=1".into()),
                 attachment_id: Some(500),
                 kind: MediaKind::Image
             }]
@@ -2132,17 +2136,6 @@ mod tests {
         let cases = [
             with(&t, "/messages/1/id", Some(json!(9))),
             with(&t, "/messages/1/id", Some(json!(12))),
-            with(
-                &t,
-                "/messages/3/media/0/url",
-                Some(json!("https://evil.example/mobile/messages/media/x")),
-            ),
-            with(
-                &t,
-                "/messages/3/media/0/url",
-                Some(json!("/mobile/messages/media/../../auth")),
-            ),
-            with(&t, "/messages/3/media/0/type", Some(json!("exe"))),
             with(
                 &t,
                 "/messages/3/media",
@@ -2208,6 +2201,52 @@ mod tests {
                 "case {n}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn thread_opens_with_voice_notes_and_unavailable_attachments() {
+        let direct = with(
+            &thread_json("dm"),
+            "/conversationType",
+            Some(json!("direct")),
+        );
+        let reply = with(
+            &direct,
+            "/messages/3/media",
+            Some(json!([
+                {"type": "audio", "url": "/messages/media/voice.ogg", "attachmentId": 18},
+                {"type": "audio", "attachmentId": "legacy"},
+                {"type": "image", "url": "https://example.invalid/mobile/messages/media/p.png"},
+                {"type": "image", "url": "/mobile/messages/media/../../auth"},
+                {"type": "document", "url": "/messages/media/document"},
+                {"type": "image", "url": "/mobile/messages/media/photo.png?sig=test"}
+            ])),
+        );
+        let thread = open_thread(&Fixture::answering(reply), "dm", None, true)
+            .await
+            .unwrap();
+        assert_eq!(thread.kind, Kind::Direct);
+        assert_eq!(thread.messages.len(), 4);
+        assert_eq!(thread.messages[3].text, "Server is live,\njoin when ready.");
+        let attachments = &thread.messages[3].media;
+        assert_eq!(
+            attachments.iter().map(|m| m.kind).collect::<Vec<_>>(),
+            [
+                MediaKind::Audio,
+                MediaKind::Audio,
+                MediaKind::Image,
+                MediaKind::Image,
+                MediaKind::File,
+                MediaKind::Image
+            ]
+        );
+        assert_eq!(attachments[0].attachment_id, Some(18));
+        assert_eq!(attachments[1].attachment_id, None);
+        assert!(attachments[..5].iter().all(|m| m.path.is_none()));
+        assert_eq!(
+            attachments[5].path.as_deref(),
+            Some("/mobile/messages/media/photo.png?sig=test")
+        );
     }
 
     #[tokio::test]
