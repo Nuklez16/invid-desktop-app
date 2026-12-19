@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Exercise the installed native UI using AT-SPI and QEMU's virtual input devices."""
 import json
+import array
+import math
 import os
 from pathlib import Path
 import secrets
@@ -8,12 +10,19 @@ import socket
 import subprocess
 import sys
 import time
+import wave
 
 os.environ.update(XDG_RUNTIME_DIR=f"/run/user/{os.getuid()}",
                   DBUS_SESSION_BUS_ADDRESS=f"unix:path=/run/user/{os.getuid()}/bus",
                   WAYLAND_DISPLAY="wayland-0", XDG_SESSION_TYPE="wayland", XDG_CURRENT_DESKTOP="GNOME")
 os.environ.pop("DISPLAY", None)
+for candidate in Path(os.environ["XDG_RUNTIME_DIR"]).glob("wayland-*"):
+    if candidate.is_socket():
+        os.environ["WAYLAND_DISPLAY"] = candidate.name
+        break
 import pyatspi  # noqa: E402
+from gi.repository import GLib  # noqa: E402
+import dbus  # noqa: E402
 
 REPORT = {"checks": [], "environment": {}}
 SIGNED_IN = False
@@ -69,7 +78,13 @@ Q = None
 
 
 def nodes(all_apps=False):
+    context = GLib.MainContext.default()
+    for _ in range(100):
+        if not context.pending():
+            break
+        context.iteration(False)
     root = pyatspi.Registry.getDesktop(0)
+    root.clearCache()
     found = []
 
     def visit(node, depth=0):
@@ -85,24 +100,25 @@ def nodes(all_apps=False):
     for application in root:
         try:
             if all_apps or (APP is not None and application.get_process_id() == APP.pid):
+                application.clearCache()
                 visit(application)
         except Exception:
             pass
     return found
 
 
-def find(name, timeout=15, all_apps=False):
+def find(name, timeout=15, all_apps=False, role=None):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         for node in nodes(all_apps):
-            if node.name == name:
+            if node.name == name and (role is None or node.getRoleName() == role):
                 return node
         time.sleep(0.3)
     raise RuntimeError(f"Missing expected control: {name}")
 
 
-def click(name, all_apps=False):
-    node = find(name, all_apps=all_apps)
+def click(name, all_apps=False, role=None):
+    node = find(name, all_apps=all_apps, role=role)
     try:
         action = node.queryAction()
         if action.nActions and action.doAction(0):
@@ -138,21 +154,74 @@ def test(name, action):
 def launch():
     global APP
     APP = subprocess.Popen(["/usr/bin/invid-desktop-app"], stdout=open("app-private.log", "a"), stderr=subprocess.STDOUT)
+    time.sleep(2)
+    Q.key("esc")
+    Q.key("alt", "tab")
+
+
+def restart(expected):
+    APP.terminate()
+    APP.wait(timeout=15)
+    launch()
+    find(expected, 45)
+
+
+def open_settings(tab):
+    Q.key("ctrl", "1")
+    click("Account menu")
+    click("Settings")
+    click(tab, role="page tab")
+
+
+def audio_capture(action):
+    path = Path("speaker-samples.raw")
+    with path.open("wb") as output:
+        capture = subprocess.Popen(["parec", "--device=@DEFAULT_MONITOR@", "--format=s16le", "--rate=48000", "--channels=2"],
+                                   stdout=output, stderr=subprocess.DEVNULL)
+        try:
+            time.sleep(0.5)
+            action()
+            time.sleep(3)
+        finally:
+            capture.terminate()
+            capture.wait(timeout=5)
+    samples = array.array("h", path.read_bytes())
+    if not samples or max(abs(value) for value in samples) < 100:
+        raise RuntimeError("No audible samples reached the virtual speaker monitor")
 
 
 def main():
     global Q, SIGNED_IN, ACCOUNT_ATTEMPTED
     Q = QMP()
+    accessibility = dbus.SessionBus().get_object("org.a11y.Bus", "/org/a11y/bus")
+    accessibility.Set("org.a11y.Status", "IsEnabled", dbus.Boolean(True), dbus_interface="org.freedesktop.DBus.Properties")
+    if Path("protocol-results.json").exists():
+        REPORT["isolated_functional_checks"] = json.loads(Path("protocol-results.json").read_text())
+    session = cmd(["loginctl", "show-user", "qa", "-p", "Display", "--value"])
+    session_type = cmd(["loginctl", "show-session", session, "-p", "Type", "--value"])
     REPORT["environment"] = {
         "os": cmd(["cat", "/etc/fedora-release"]),
         "kernel": cmd(["uname", "-r"]),
         "versions": cmd(["rpm", "-q", "invid-desktop", "gnome-shell", "mutter", "xdg-desktop-portal-gnome", "pipewire"]),
         "selinux": cmd(["getenforce"]),
         "sessions": cmd(["loginctl", "list-sessions", "--no-legend"]),
-        "wayland_socket": Path(os.environ["XDG_RUNTIME_DIR"], "wayland-0").is_socket(),
+        "wayland_socket": Path(os.environ["XDG_RUNTIME_DIR"], os.environ["WAYLAND_DISPLAY"]).is_socket(),
+        "logind_session_type": session_type,
         "app_display": os.environ.get("DISPLAY", "unset"),
     }
-    record("Fedora GNOME session with native Wayland socket", "PASS" if REPORT["environment"]["wayland_socket"] else "FAIL")
+    if not REPORT["environment"]["wayland_socket"] or session_type != "wayland":
+        raise RuntimeError("The desktop session is not Wayland")
+    record("Fedora GNOME session with native Wayland socket", "PASS")
+    test("Installed RPM payload integrity", lambda: cmd(["rpm", "-V", "invid-desktop"]))
+    def virtual_audio():
+        cmd(["pactl", "load-module", "module-null-sink", "sink_name=invid_test_input", "rate=48000"])
+        cmd(["pactl", "load-module", "module-remap-source", "master=invid_test_input.monitor", "source_name=invid_test_microphone"])
+        cmd(["pactl", "set-default-source", "invid_test_microphone"])
+        cmd(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "0"])
+        with wave.open("test-tone.wav", "wb") as tone:
+            tone.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
+            tone.writeframes(array.array("h", (int(9000 * math.sin(2 * math.pi * 440 * i / 48000)) for i in range(48000 * 5))).tobytes())
+    test("PipeWire virtual microphone and speakers", virtual_audio)
     # Autologin has no PAM password; unlock this disposable user's fresh keyring.
     subprocess.run(["gnome-keyring-daemon", "--unlock", "--components=secrets"],
                    input=secrets.token_urlsafe(32).encode(), stdout=subprocess.DEVNULL, check=True)
@@ -161,7 +230,10 @@ def main():
     launch()
     if not test("First launch exposes named setup controls", lambda: (find("Create profile", 40), find("Quit"))):
         Q.screenshot("setup-failure")
-        REPORT["signed_out_accessibility"] = [{"role": n.getRoleName(), "name": n.name} for n in nodes()]
+        REPORT["signed_out_accessibility"] = [{"role": n.getRoleName(), "name": n.name} for n in nodes(True)]
+        REPORT["app_pid"] = APP.pid
+        REPORT["accessible_applications"] = [{"name": app.name, "pid": app.get_process_id()}
+                                             for app in pyatspi.Registry.getDesktop(0)]
         Path("report.json").write_text(json.dumps(REPORT, indent=2))
         return
     Q.screenshot("setup")
@@ -204,7 +276,9 @@ def main():
         click("Account menu")
         click("Settings")
         for name in ["Messages", "Voice audio", "Voice sounds", "Hotkeys", "Away", "Notifications", "Security", "Advanced"]:
-            click(name)
+            click(name, role="page tab")
+            if not find(name, role="page tab").getState().contains(pyatspi.STATE_SELECTED):
+                raise RuntimeError(f"Settings tab did not become selected: {name}")
         Q.key("esc")
     Q.key("esc")
     Q.key("ctrl", "1")
@@ -281,7 +355,72 @@ def main():
         if test("Live account login and inbox controls", login):
             test("All eight settings panels open", settings)
             Q.key("esc")
+            def preferences():
+                open_settings("Advanced")
+                click("125%", role="radio button")
+                click("Reduce motion")
+                Q.key("esc")
+                restart("Search conversations")
+                open_settings("Advanced")
+                if not find("125%", role="radio button").getState().contains(pyatspi.STATE_CHECKED):
+                    raise RuntimeError("Interface size was not restored after restart")
+                if not find("Reduce motion").getState().contains(pyatspi.STATE_CHECKED):
+                    raise RuntimeError("Reduced motion was not restored after restart")
+                click("100%", role="radio button")
+                click("Reduce motion")
+                click("Copy diagnostics")
+                if not cmd(["wl-paste", "--no-newline"]).startswith("Invid desktop diagnostics"):
+                    raise RuntimeError("Diagnostics were not copied")
+                Q.key("esc")
+            test("Remembered login, appearance persistence and diagnostics", preferences)
+            Q.key("esc")
+            def autostart():
+                open_settings("Messages")
+                label = "Open Invid Desktop when I sign in to my computer"
+                click(label)
+                entry = Path.home() / ".config/autostart/Invid Desktop.desktop"
+                if not entry.exists() or "--hidden" not in entry.read_text():
+                    raise RuntimeError("Autostart entry was not created")
+                click(label)
+                if entry.exists():
+                    raise RuntimeError("Autostart entry was not removed")
+                Q.key("esc")
+            test("Autostart preference creates and removes desktop entry", autostart)
+            Q.key("esc")
+            def speakers():
+                open_settings("Voice audio")
+                audio_capture(lambda: click("Play test sound"))
+                Q.key("esc")
+            test("App test sound reaches PipeWire speakers", speakers)
+            Q.key("esc")
+            def microphone():
+                open_settings("Voice audio")
+                click("Continuous", role="radio button")
+                click("Begin test")
+                find("Stop test")
+                player = None
+                def play():
+                    nonlocal player
+                    player = subprocess.Popen(["paplay", "--device=invid_test_input", "test-tone.wav"])
+                try:
+                    audio_capture(play)
+                finally:
+                    if player is not None:
+                        player.wait(timeout=10)
+                    click("Stop test")
+                    click("Voice activation", role="radio button")
+                    Q.key("esc")
+            test("App microphone test loops virtual input to output", microphone)
+            Q.key("esc")
+            def updates():
+                open_settings("Advanced")
+                click("Check for updates")
+                find("Invid is up to date.", 40)
+                Q.key("esc")
+            test("Installed app checks the live update feed", updates)
+            Q.key("esc")
             test("Live friends screen opens", lambda: click("Friends"))
+            test("New message composer opens and cancels", lambda: (click("New message"), find("To"), find("First message"), click("Cancel")))
             def logout():
                 global SIGNED_IN
                 click("Account menu")
@@ -289,12 +428,11 @@ def main():
                 find("Username or email", 30)
                 SIGNED_IN = False
             test("Sign out returns to login", logout)
+            test("Signed-out state persists after restart", lambda: restart("Username or email"))
     else:
         record("Live account login", "BLOCKED", "No QA account secrets provided")
-    for feature in ["Messaging, files, search and moderation against isolated peers",
-                    "Voice loopback, mute/deafen, reconnect and stream audio",
-                    "GNOME global shortcut consent and background hotkeys",
-                    "Notifications, autostart, lock/unlock and suspend",
+    for feature in ["GNOME global shortcut consent and background hotkeys",
+                    "Notification delivery, lock/unlock and suspend",
                     "Physical microphone, GPU, Bluetooth and multi-monitor hardware"]:
         record(feature, "NOT_RUN", "Pending the baseline VM checks")
 

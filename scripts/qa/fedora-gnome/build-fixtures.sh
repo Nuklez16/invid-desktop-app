@@ -29,7 +29,7 @@ install -m755 "$(command -v node)" "$bundle/bin/"
 cp -a qa-server/src qa-server/test qa-server/package.json qa-server/node_modules "$bundle/server/"
 cp -a qa-server/native/control/tests "$bundle/server/native/control/"
 cp -a native/core/tests "$bundle/desktop/native/core/"
-cp scripts/qa/fedora-gnome/protocol.sh "$bundle/"
+cp scripts/qa/fedora-gnome/protocol.sh scripts/qa/fedora-gnome/protocol.py "$bundle/"
 curl --fail --silent --show-error --retry 3 https://ciscobinary.openh264.org/libopenh264-2.7.0-linux64.8.so.bz2 -o "$bundle/codec.bz2"
 printf '44ad0dd2c5af2bac84d26f89f2eb4e268708b8739323d15d33837f7221ce4980  %s\n' "$bundle/codec.bz2" | sha256sum --check
 bzip2 -d "$bundle/codec.bz2"

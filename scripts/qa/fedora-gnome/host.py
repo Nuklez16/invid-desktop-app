@@ -100,9 +100,11 @@ def main():
         if Path("fedora-fixtures.tar.gz").exists():
             run(scp + ["fedora-fixtures.tar.gz", "qa@127.0.0.1:"])
             run(ssh + ["tar -xzf fedora-fixtures.tar.gz"])
+            run(scp + [ROOT / "protocol.sh", ROOT / "protocol.py", "qa@127.0.0.1:fedora-fixtures/"])
             with (REPORT / "isolated-functional-tests.log").open("w") as output:
                 protocol = subprocess.run(ssh + ["bash fedora-fixtures/protocol.sh"], stdout=output, stderr=subprocess.STDOUT)
             (REPORT / "isolated-functional-tests.json").write_text(json.dumps({"passed": protocol.returncode == 0}))
+            run(scp + ["qa@127.0.0.1:protocol-results.json", REPORT / "protocol-results.json"])
         credentials = {"username": os.environ.get("INVID_FEDORA_QA_USERNAME", ""),
                        "password": os.environ.get("INVID_FEDORA_QA_PASSWORD", "")}
         (TMP / "account.json").write_text(json.dumps(credentials))
