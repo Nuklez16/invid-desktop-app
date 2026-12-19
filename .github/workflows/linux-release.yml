@@ -3,6 +3,10 @@ name: Linux x64 packages
 on:
   workflow_dispatch:
     inputs:
+      fedora_gnome_qa:
+        description: Test the published RPM in a disposable Fedora GNOME Wayland VM
+        type: boolean
+        default: false
       signed_candidate:
         description: Sign the tested master candidate after production-signing approval
         type: boolean
@@ -21,11 +25,38 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  fedora-gnome-qa:
+    if: >-
+      inputs.fedora_gnome_qa && github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Install the VM tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-remove qemu-system-x86 qemu-utils cloud-image-utils
+      - name: Run the Fedora GNOME guest
+        env:
+          INVID_FEDORA_QA_USERNAME: ${{ secrets.INVID_FEDORA_QA_USERNAME }}
+          INVID_FEDORA_QA_PASSWORD: ${{ secrets.INVID_FEDORA_QA_PASSWORD }}
+        run: python3 scripts/qa/fedora-gnome/host.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: fedora-gnome-wayland-report
+          path: ${{ runner.temp }}/fedora-gnome-report/
+          if-no-files-found: warn
+          retention-days: 7
+
   linux-x64:
     env:
       RUSTFLAGS: -C link-arg=-fuse-ld=mold
     if: >-
-      github.actor == github.repository_owner && github.triggering_actor == github.repository_owner &&
+      !inputs.fedora_gnome_qa && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner &&
       ((github.ref == 'refs/heads/develop' && !inputs.signed_candidate) ||
       (github.ref == 'refs/heads/master' && inputs.signed_candidate)) && inputs.candidate_run == ''
     permissions:
