@@ -4,7 +4,7 @@ trap 'journalctl -b -u gdm --no-pager -n 80; journalctl -b _COMM=gnome-shell --n
 dnf -y install gdm gnome-shell gnome-session gnome-session-wayland-session gnome-settings-daemon gnome-control-center \
   gnome-keyring gnome-keyring-pam xdg-desktop-portal-gnome pipewire pipewire-pulseaudio \
   wireplumber mesa-dri-drivers mesa-vulkan-drivers python3-pyatspi python3-gobject \
-  python3-dbus wl-clipboard dbus-tools dbus-daemon alsa-utils pulseaudio-utils /home/qa/invid.rpm
+  python3-dbus wl-clipboard dbus-tools dbus-daemon alsa-utils pulseaudio-utils minisign /home/qa/invid.rpm
 mkdir -p /etc/gdm
 cat >/etc/gdm/custom.conf <<'EOF'
 [daemon]

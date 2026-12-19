@@ -9,7 +9,6 @@ import secrets
 import socket
 import subprocess
 import time
-import urllib.request
 
 IMAGE = "https://download.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2"
 IMAGE_SHA = "50bdc5e70f6a24f540932d15411c1c6ae9fcfa40fb990d876d83c5cc823b2ad0"
@@ -26,8 +25,16 @@ def run(args, **kwargs):
 
 
 def download(url, path, digest):
-    run(["curl", "--fail", "--location", "--retry", "3", "--silent", "--show-error",
-         "--user-agent", "Invid Desktop native updater", url, "-o", path])
+    headers = TMP / f"{path.name}.headers"
+    try:
+        run(["curl", "--fail", "--location", "--retry", "3", "--silent", "--show-error",
+             "--max-time", "180", "--dump-header", headers,
+             "--user-agent", "Invid Desktop native updater", url, "-o", path])
+    finally:
+        if url == RPM and headers.exists():
+            allowed = ("http/", "server:", "cf-mitigated:", "content-type:", "cf-ray:")
+            (REPORT / "r2-response.txt").write_text("\n".join(
+                line for line in headers.read_text().splitlines() if line.lower().startswith(allowed)))
     with path.open("rb") as stream:
         actual = hashlib.file_digest(stream, "sha256").hexdigest()
     if actual != digest:
@@ -131,11 +138,12 @@ def main():
             else:
                 qmp("screendump", {"filename": str(REPORT / "gdm-login-failure.png"), "format": "png"})
                 raise RuntimeError("GDM did not start the QA Wayland session")
+            stream.close()
         run(ssh + ["bash /home/qa/session.sh"])
         if Path("fedora-fixtures.tar.gz").exists():
             run(scp + ["fedora-fixtures.tar.gz", "qa@127.0.0.1:"])
             run(ssh + ["tar -xzf fedora-fixtures.tar.gz"])
-            run(scp + [ROOT / "protocol.sh", ROOT / "protocol.py", "qa@127.0.0.1:fedora-fixtures/"])
+            run(scp + [ROOT / "protocol.sh", ROOT / "protocol.py", ROOT / "signature-fixtures.py", "qa@127.0.0.1:fedora-fixtures/"])
             with (REPORT / "isolated-functional-tests.log").open("w") as output:
                 protocol = subprocess.run(ssh + ["bash fedora-fixtures/protocol.sh"], stdout=output, stderr=subprocess.STDOUT)
             (REPORT / "isolated-functional-tests.json").write_text(json.dumps({"passed": protocol.returncode == 0}))
@@ -159,6 +167,7 @@ def main():
                 vm.wait()
         # Includes credentials, SSH keys, private app logs, and the entire guest profile.
         shutil.rmtree(TMP)
+        subprocess.run(["python3", str(ROOT / "report.py"), str(REPORT)], check=True)
 
 
 if __name__ == "__main__":

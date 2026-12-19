@@ -14,8 +14,12 @@ server = root / "server/native/control/tests"
 desktop = root / "desktop/native/core/tests"
 suites = []
 for binary in sorted((root / "tests").iterdir()):
-    suites.extend([(f"{binary.name}: unit tests", [binary, "--test-threads=2"]),
-                   (f"{binary.name}: protected profile integration", [binary, "--ignored", "--test-threads=1"])])
+    listed = subprocess.check_output([str(binary), "--list"], text=True)
+    if any(line.endswith(": test") for line in listed.splitlines()):
+        suites.append((f"{binary.name}: unit tests", [binary, "--test-threads=2"]))
+    ignored = subprocess.check_output([str(binary), "--list", "--ignored"], text=True)
+    if any(line.endswith(": test") for line in ignored.splitlines()):
+        suites.append((f"{binary.name}: integration tests", [binary, "--ignored", "--test-threads=1"]))
 suites.extend([
     ("Admission, saved servers and session lifecycle", ["node", server / "session.mjs", root / "bin/session_probe", "--native", control, peer]),
     ("Voice transport, devices and peer state", ["node", server / "voice.mjs", control, peer, root / "bin/voice_probe"]),
