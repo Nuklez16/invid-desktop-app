@@ -3,7 +3,7 @@
 //! may form a group: only in a channel the server admitted this device to,
 //! and only with devices whose signing keys are pinned here.
 use crate::{
-    audio_profile::{AudioDevice, AudioPrefs, Profile},
+    audio_profile::{AudioDevice, AudioPrefs},
     pins::Verdict,
     session::{Connected, Error, Update, View, apply_event, members},
     share::{Area, Choice, Event as ShareEvent, Permit, ShareView, Sharing},
@@ -52,8 +52,6 @@ pub enum Command {
     /// The push-to-mute key is held: the microphone stays closed meanwhile,
     /// without changing the mute others see (1.0.0's `setMuteKey`).
     PushMute(bool),
-    /// Persist a legacy voice profile for compatibility with older versions.
-    Profile(Profile),
     /// The audio choices (devices, volumes, filters, activation), saved and
     /// applied at once.
     Audio(AudioPrefs),
@@ -211,10 +209,6 @@ pub struct Voice {
     pub notice: Option<String>,
     /// Going back to the voice channel this device was in.
     pub back: Box<Return>,
-    /// Legacy saved profile, retained for rollback; channel mode controls encoding.
-    /// The old profile set the bitrate under the channel's cap,
-    /// the capture channel count, and the playout delay.
-    pub profile: Profile,
     /// The audio choices in effect.
     pub audio: Box<AudioPrefs>,
     /// The last device list given, if any.
@@ -1009,24 +1003,6 @@ impl Session<'_> {
                     .try_send(Input::DevicesChanged)
                     .map_err(|_| Error::Transport)?;
             }
-            Command::Profile(profile) => {
-                if self.view.voice.profile == profile {
-                    return Ok(());
-                }
-                self.view.voice.profile = profile;
-                if let Some(saved) = self.profile
-                    && saved.save_voice_profile(profile).is_err()
-                {
-                    self.view.voice.notice =
-                        Some("The audio profile applies until Invid closes.".into());
-                }
-                // A join waiting for its answer already has the old settings.
-                let channel = (self.view.voice.channel.clone())
-                    .or_else(|| self.asked.as_ref().map(|(_, c)| c.clone()));
-                if let Some(channel) = channel {
-                    self.configure(&channel)?;
-                }
-            }
         }
         self.publish()
     }
@@ -1758,8 +1734,6 @@ impl Connected {
         let (muted, deafened) = self.kept.take().unwrap_or_else(|| {
             (self.profile.as_deref()).map_or((false, false), |p| p.starts_muted())
         });
-        let profile =
-            (self.profile.as_deref()).map_or_else(Profile::default, |p| p.voice_profile());
         let audio = (self.profile.as_deref()).map_or_else(AudioPrefs::default, |p| p.audio_prefs());
         let (control, control_rx) = mpsc::channel(256);
         let (text_tx, text_rx) = mpsc::channel(256);
@@ -1809,7 +1783,6 @@ impl Connected {
                 voice: Voice {
                     muted,
                     deafened,
-                    profile,
                     audio: Box::new(audio),
                     ..Default::default()
                 },
