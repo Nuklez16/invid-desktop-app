@@ -59,6 +59,9 @@ struct Config {
     /// Developer statistics: timing figures in native.stats in release builds too.
     #[serde(default)]
     debug: bool,
+    /// The voice profile: the playout delay voice starts from.
+    #[serde(default)]
+    profile: crate::profile::Profile,
 }
 struct Audio {
     shares: crate::share::Shares,
@@ -410,7 +413,7 @@ impl State {
             previous
                 .audio
                 .mixer
-                .jitter_target(Duration::from_millis(35));
+                .jitter_target(config.profile.jitter_target());
         }
         let config = self.config.as_ref();
         let (audio, room) = match (&mut self.audio, &self.room, &mut self.previous) {
@@ -452,7 +455,7 @@ impl State {
             self.channel_audio == Some(ChannelAudio::Music),
         )?;
         volumes(&mut audio.mixer, room, config);
-        audio.mixer.jitter_target(Duration::from_millis(35));
+        audio.mixer.jitter_target(config.profile.jitter_target());
         let _capture = match audio.mic.authorise(permission) {
             Ok(capture) => capture,
             Err(_) => {
@@ -968,7 +971,8 @@ impl State {
         audio.shares.adapt(
             sent,
             lost,
-            connection.datagram_send_buffer_space() < 512 * 1024,
+            crate::share::queued(connection.datagram_send_buffer_space())
+                > crate::share::VIDEO_QUEUE / 2,
         );
         if sent >= 20 {
             self.loss = smoothed_loss(self.loss, lost as f64 * 100. / sent as f64);
@@ -993,9 +997,9 @@ impl State {
         });
         // Developer statistics (or any debug build): local only, never sent on.
         if cfg!(debug_assertions) || self.config.as_ref().is_some_and(|c| c.debug) {
-            let (target, held, concealed) = audio.mixer.diagnostics();
+            let (target, held, concealed, late) = audio.mixer.diagnostics();
             counters["diagnostics"] = json!({"maxAudioTickUs":self.processing_us,"jitterTargetMs":target,
-                "concealmentRequests":concealed,"rttMs":totals.path.rtt.as_millis(),
+                "concealmentRequests":concealed,"latePackets":late,"rttMs":totals.path.rtt.as_millis(),
                 "lateTicks":self.late_ticks,"mostBlocksPerTick":self.most_blocks,
                 "fecLossPercent":(self.loss * 10.).round() / 10.,"frameMs":audio.mic.frame_ms(),
                 "audioMode":self.channel_audio,

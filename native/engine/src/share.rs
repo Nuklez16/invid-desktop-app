@@ -3,6 +3,7 @@
 use crate::{
     groups::{Device, Group, Result},
     media::{Receiver, Sender},
+    transport::SEND_BUFFER,
 };
 #[cfg(devices)]
 use invid_devices::video::{Surface, Viewer};
@@ -42,6 +43,25 @@ struct Remote {
     #[cfg(devices)]
     viewer: Option<Viewer>,
 }
+/// The most video may hold of the datagram send buffer, as the relay
+/// allows each receiver: voice queues behind no more than this.
+pub const VIDEO_QUEUE: usize = 256 * 1024;
+
+/// Bytes of datagrams waiting to leave.
+pub fn queued(space: usize) -> usize {
+    SEND_BUFFER.saturating_sub(space)
+}
+
+/// Whether a video frame of `len` bytes may join the send buffer with
+/// `space` free. Sealing and fragmenting add up to a tenth. A frame larger
+/// than the video allowance (a big keyframe) goes only into a near-empty
+/// buffer, so the next one waits for it to drain.
+fn video_fits(space: usize, len: usize) -> bool {
+    let size = len * 110 / 100;
+    let queued = queued(space);
+    size + 65536 < space && (queued + size <= VIDEO_QUEUE || queued < 16 * 1024)
+}
+
 pub struct Shares {
     video: Sender,
     sound: Sender,
@@ -125,7 +145,7 @@ impl Shares {
                 return Ok(());
             }
             if frame.data.len() < 2048 * 1120 - 64
-                && connection.datagram_send_buffer_space() > frame.data.len() * 110 / 100 + 65536
+                && video_fits(connection.datagram_send_buffer_space(), frame.data.len())
             {
                 self.need_keyframe = false;
                 self.video
@@ -228,5 +248,24 @@ impl Shares {
             (Some(viewer), Some(rect)) => viewer.place(rect),
             (None, Some(rect)) => *target = Viewer::open(rect).ok(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_leaves_the_send_buffer_to_voice() {
+        let empty = SEND_BUFFER;
+        assert!(video_fits(empty, 100_000));
+        // Up to the video allowance, then no more until it drains.
+        assert!(video_fits(empty - 100_000, 100_000));
+        assert!(!video_fits(empty - 200_000, 100_000));
+        // A keyframe beyond the allowance waits for a near-empty buffer.
+        assert!(video_fits(empty - 8_000, 600_000));
+        assert!(!video_fits(empty - 40_000, 600_000));
+        // Never beyond the buffer itself.
+        assert!(!video_fits(empty, 1_000_000));
     }
 }

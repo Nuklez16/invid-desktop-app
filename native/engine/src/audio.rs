@@ -321,22 +321,107 @@ impl VoiceEncoder {
     }
 }
 
+/// The most delay playout adds to absorb a path's jitter.
+pub const CEILING: Duration = Duration::from_millis(300);
+/// Seconds of arrivals the delay estimate remembers, one bucket each.
+const HISTORY: usize = 8;
+/// Concealment longer than this fades to silence; Opus's own fades by then.
+const CONCEAL: Duration = Duration::from_millis(40);
+/// Below this level (-45 dBFS) a frame can be dropped or repeated unheard.
+const QUIET: f32 = 0.0056;
+/// Further above the target than this, playout also catches up in sound,
+/// a frame at a time at most every `LOUD_GAP`.
+const LOUD_EXCESS: Duration = Duration::from_millis(20);
+const LOUD_GAP: Duration = Duration::from_millis(300);
+
+struct Queued {
+    stamp: u32,
+    /// The timestamp unwrapped, in samples.
+    media: i64,
+    packet: Vec<u8>,
+}
+
+/// Transit time of recent packets relative to the sender's clock, as the
+/// smallest and largest in each second of arrivals. Late and reordered
+/// packets count too, as they show how late the path can be.
+#[derive(Default)]
+struct Transit {
+    buckets: std::collections::VecDeque<(f64, f64)>,
+    count: usize,
+}
+impl Transit {
+    fn observe(&mut self, transit: f64, per_bucket: usize) {
+        match self.buckets.back_mut() {
+            Some((low, high)) if !self.count.is_multiple_of(per_bucket) => {
+                *low = low.min(transit);
+                *high = high.max(transit);
+            }
+            _ => {
+                self.buckets.push_back((transit, transit));
+                if self.buckets.len() > HISTORY {
+                    self.buckets.pop_front();
+                }
+            }
+        }
+        self.count += 1;
+    }
+    /// The fastest recent transit: the path's delay without jitter.
+    fn floor(&self) -> f64 {
+        self.buckets
+            .iter()
+            .map(|b| b.0)
+            .reduce(f64::min)
+            .unwrap_or(0.)
+    }
+    /// How much later than the fastest a recent packet arrived.
+    fn depth(&self) -> f64 {
+        self.buckets
+            .iter()
+            .map(|b| b.1)
+            .reduce(f64::max)
+            .unwrap_or(0.)
+            - self.floor()
+    }
+}
+
 /// One playout queue per authenticated audio stream. Run on a decode worker,
 /// ahead of the output callback. Only insert authenticated packets.
+///
+/// Packets play at their timestamp plus an offset. The offset is chosen at
+/// the start of each talk spurt so the delay over the fastest recent
+/// transit matches the target: the base plus the largest recent lateness.
+/// Within a spurt the delay grows by concealing while a late packet is
+/// awaited, never skipping it, and shrinks by merging two frames into one:
+/// in quiet sound where it can't be heard, or now and then if far behind.
 pub struct Playout {
     decoder: Decoder,
     size: FrameSize,
-    queued: BTreeMap<u64, (u32, Vec<u8>)>,
+    queued: BTreeMap<u64, Queued>,
     channels: usize,
     pub played: Option<(u32, Instant)>,
+    /// Frames synthesized in place of a missing packet.
     pub concealed: u64,
-    next: Option<u64>,
-    start: Option<Instant>,
-    last: Option<(u64, Instant, u32)>,
-    jitter: f64,
+    /// Received packets never played: they came after their turn.
+    pub discarded: u64,
+    /// Frames added to deepen the queue, and frames merged to shorten it.
+    pub stretched: u64,
+    pub dropped: u64,
     /// The delay playout starts from, before measured jitter is added.
     base: Duration,
+    origin: Option<Instant>,
+    /// The last packet's timestamp and its unwrapped position.
+    last: Option<(u32, i64)>,
+    transit: Transit,
+    /// The next packet to play and its expected position.
+    next: Option<u64>,
+    media: i64,
+    /// While playing: local time less media time, in seconds.
+    offset: Option<f64>,
+    /// Frames synthesized in a row.
     missing: usize,
+    /// Frames since the queue was last deepened or shortened.
+    since: usize,
+    quiet: bool,
 }
 impl Playout {
     /// Sound received and not yet played, in milliseconds.
@@ -356,96 +441,250 @@ impl Playout {
             channels: if stereo { 2 } else { 1 },
             played: None,
             concealed: 0,
+            discarded: 0,
+            stretched: 0,
+            dropped: 0,
             size,
             queued: BTreeMap::new(),
-            next: None,
-            start: None,
-            last: None,
-            jitter: 0.,
             base: Self::BASE,
+            origin: None,
+            last: None,
+            transit: Transit::default(),
+            next: None,
+            media: 0,
+            offset: None,
             missing: 0,
+            since: 0,
+            quiet: false,
         })
     }
     /// The starting delay without a voice profile.
     pub const BASE: Duration = Duration::from_millis(25);
     /// Set the delay playout starts from (a voice profile's jitter target).
-    /// It applies from the next talk spurt; one under way keeps its timing.
     pub fn set_base(&mut self, base: Duration) {
         self.base = base.clamp(Duration::from_millis(20), Duration::from_millis(120));
     }
+    /// The delay aimed for: the base plus the latest any packet arrived
+    /// in the last few seconds, up to the ceiling.
     pub fn target(&self) -> Duration {
-        Duration::from_secs_f64((self.base.as_secs_f64() + 4. * self.jitter).clamp(0.02, 0.12))
+        let base = self.base.as_secs_f64();
+        Duration::from_secs_f64((base + self.transit.depth()).clamp(base, CEILING.as_secs_f64()))
+    }
+    fn frame(&self) -> f64 {
+        self.size.duration().as_secs_f64()
+    }
+    /// The most a packet may lag the fastest transit and still play, with
+    /// a frame's slack, as pulls come a frame apart.
+    fn limit(&self) -> f64 {
+        CEILING.as_secs_f64() + self.frame()
+    }
+    fn seconds(&self, media: i64) -> f64 {
+        media as f64 / f64::from(RATE)
     }
     pub fn push(&mut self, seq: u64, timestamp: u32, packet: Vec<u8>, now: Instant) {
         if packet.is_empty() || packet.len() > 1120 {
             return;
         }
-        // The SFrame counter pauses during silence. A timestamp gap starts
-        // a new talk spurt even if concealment advanced past its first packet.
-        if let Some((prev, _, stamp)) = self.last
-            && seq > prev
-            && timestamp.wrapping_sub(stamp) as u64
-                > (seq - prev).saturating_mul(self.size.samples() as u64)
-        {
-            self.queued.clear();
-            self.next = None;
-            self.start = None;
-            self.missing = 0;
-            self.last = None;
+        let origin = *self.origin.get_or_insert(now);
+        let media = self.last.map_or(i64::from(timestamp), |(stamp, media)| {
+            media + i64::from(timestamp.wrapping_sub(stamp) as i32)
+        });
+        self.last = Some((timestamp, media));
+        let transit = now.saturating_duration_since(origin).as_secs_f64() - self.seconds(media);
+        let per_second = 1000 / self.size.duration().as_millis() as usize;
+        let late = self.next.is_some_and(|n| seq < n);
+        let limit = self.transit.floor() + self.limit();
+        if self.transit.buckets.is_empty() {
+            self.transit.observe(transit, per_second);
+        } else if transit > limit && !late {
+            // Later than playout ever waits, yet still to come: the path
+            // stalled for long, or the sender's clock paused (older
+            // clients pause it between pushes to talk). Measure afresh.
+            self.transit = Transit::default();
+            self.transit.observe(transit, per_second);
+            self.offset = None;
+        } else {
+            self.transit.observe(transit.min(limit), per_second);
         }
-        if self.next.is_some_and(|n| seq < n) || self.queued.contains_key(&seq) {
+        if late {
+            self.discarded += 1;
             return;
         }
-        if let Some((prev, time, _)) = self.last {
-            if seq > prev {
-                let transit = now.saturating_duration_since(time).as_secs_f64();
-                let expected = (seq - prev) as f64 * self.size.duration().as_secs_f64();
-                self.jitter += ((transit - expected).abs().min(0.2) - self.jitter) / 16.;
-            }
-        }
-        if self.last.is_none_or(|(prev, _, _)| seq > prev) {
-            self.last = Some((seq, now, timestamp));
-        }
-        if self.start.is_none() {
-            self.start = Some(now + self.target());
-        }
-        self.queued.insert(seq, (timestamp, packet));
-        while self.queued.len() > 32 {
+        self.queued.entry(seq).or_insert(Queued {
+            stamp: timestamp,
+            media,
+            packet,
+        });
+        // Only a sender far ahead of the clock fills this.
+        while self.queued.len()
+            > 4 * (CEILING.as_millis() / self.size.duration().as_millis()) as usize
+        {
             self.queued.pop_first();
+            self.discarded += 1;
         }
+    }
+    /// Start playing the oldest packet held once its time comes, past any
+    /// later than the ceiling allows.
+    fn begin(&mut self, now: f64) -> bool {
+        let floor = self.transit.floor();
+        let ceiling = self.limit();
+        while let Some((_, q)) = self.queued.first_key_value()
+            && now - self.seconds(q.media) - floor > ceiling
+        {
+            self.queued.pop_first();
+            self.discarded += 1;
+        }
+        let Some((&seq, q)) = self.queued.first_key_value() else {
+            return false;
+        };
+        let offset = floor + self.target().as_secs_f64();
+        let late = now - self.seconds(q.media);
+        if late + 1e-6 < offset {
+            return false;
+        }
+        self.offset = Some(offset.max(late));
+        self.next = Some(seq);
+        self.media = q.media;
+        true
+    }
+    /// The next packet held is not where the one playing leads: a new talk
+    /// spurt, or the sender's clock moved.
+    fn new_spurt(&self, next: u64) -> bool {
+        let samples = self.size.samples() as i64;
+        self.queued.range(next..).next().is_some_and(|(&seq, q)| {
+            let expected = self.media + (seq - next) as i64 * samples;
+            (q.media - expected).abs() > samples / 2
+        })
+    }
+    fn advance(&mut self, frames: u64) {
+        if let Some(next) = &mut self.next {
+            *next += frames;
+        }
+        self.media += frames as i64 * self.size.samples() as i64;
+    }
+    /// Concealment for one frame: from the next packet's redundancy where
+    /// there is one, fading to silence after `CONCEAL`. After quiet sound,
+    /// such as the end of a talk spurt, silence is concealment enough.
+    fn conceal(&mut self, out: &mut [f32], fec: Option<u64>) -> opus::Result<usize> {
+        self.missing += 1;
+        if (fec.is_none() && self.quiet)
+            || self.missing as f64 * self.frame() > CONCEAL.as_secs_f64()
+        {
+            return Ok(0);
+        }
+        self.concealed += 1;
+        match fec.and_then(|seq| self.queued.get(&seq)) {
+            Some(q) => self.decoder.decode_float(&q.packet, out, true),
+            None => self.decoder.decode_float(&[], out, false),
+        }
+    }
+    fn quiet(pcm: &[f32]) -> bool {
+        let energy: f32 = pcm.iter().map(|s| s * s).sum();
+        energy < QUIET * QUIET * pcm.len().max(1) as f32
     }
     pub fn pull(&mut self, now: Instant, out: &mut [f32]) -> opus::Result<usize> {
         out.fill(0.);
-        if out.len() != self.size.samples() * self.channels || self.start.is_none_or(|t| now < t) {
-            return Ok(0);
-        }
-        let target = (self.target().as_millis() / self.size.duration().as_millis()) as usize;
-        if self.queued.len() > target + 4 {
-            self.queued.pop_first();
-            self.next = self.queued.keys().next().copied();
-        }
-        let Some(seq) = self.next.or_else(|| self.queued.keys().next().copied()) else {
+        let Some(origin) = self.origin else {
             return Ok(0);
         };
-        self.next = seq.checked_add(1);
-        if let Some((stamp, packet)) = self.queued.remove(&seq) {
-            self.played = Some((stamp, now));
-            self.missing = 0;
-            return self.decoder.decode_float(&packet, out, false);
-        }
-        self.missing += 1;
-        self.concealed += 1;
-        if self.missing > 6 {
-            self.next = None;
-            self.start = self.queued.first_key_value().map(|_| now + self.target());
-            self.missing = 0;
-            self.decoder.reset_state()?;
+        if out.len() != self.size.samples() * self.channels {
             return Ok(0);
         }
-        if let Some((_, next)) = self.next.and_then(|n| self.queued.get(&n)) {
-            return self.decoder.decode_float(next, out, true);
+        let now_s = now.saturating_duration_since(origin).as_secs_f64();
+        // A new talk spurt, or faster packets than any before showing the
+        // delay is past the ceiling: start over on a new schedule.
+        if self
+            .offset
+            .is_some_and(|offset| offset - self.transit.floor() > self.limit())
+            || (self.offset.is_some() && self.next.is_some_and(|next| self.new_spurt(next)))
+        {
+            self.offset = None;
         }
-        self.decoder.decode_float(&[], out, false)
+        if self.offset.is_none() && !self.begin(now_s) {
+            return Ok(0);
+        }
+        let (Some(next), Some(offset)) = (self.next, self.offset) else {
+            return Ok(0);
+        };
+        let frame = self.frame();
+        let floor = self.transit.floor();
+        let delay = offset - floor;
+        let target = self.target().as_secs_f64();
+        let ceiling = CEILING.as_secs_f64();
+        self.since += 1;
+        if self.queued.contains_key(&next) {
+            // Deepen the queue toward the target in quiet sound.
+            if self.quiet && self.since > 2 && delay <= target - 1.5 * frame {
+                self.offset = Some(offset + frame);
+                self.stretched += 1;
+                self.since = 0;
+                return self.decoder.decode_float(&[], out, false);
+            }
+            let q = self.queued.remove(&next).unwrap();
+            let n = self.decoder.decode_float(&q.packet, out, false)?;
+            self.played = Some((q.stamp, now));
+            self.missing = 0;
+            self.advance(1);
+            self.quiet = Self::quiet(&out[..n * self.channels]);
+            // Shorten the queue toward the target: merge this frame into
+            // the next, in quiet sound, or now and then if far behind.
+            let excess = delay - target;
+            if excess >= 1.5 * frame
+                && self.since > 1
+                && (self.quiet
+                    || (excess >= LOUD_EXCESS.as_secs_f64()
+                        && self.since as f64 * frame >= LOUD_GAP.as_secs_f64()))
+                && !self.new_spurt(next + 1)
+                && let Some(q) = self.queued.remove(&(next + 1))
+            {
+                let mut second = [0.; 960];
+                let second = &mut second[..out.len()];
+                if self.decoder.decode_float(&q.packet, second, false)? == n {
+                    let len = out.len() as f32;
+                    for (i, (a, b)) in out.iter_mut().zip(second.iter()).enumerate() {
+                        let w = i as f32 / len;
+                        *a = *a * (1. - w) + b * w;
+                    }
+                }
+                self.played = Some((q.stamp, now));
+                self.quiet = self.quiet && Self::quiet(second);
+                self.advance(1);
+                self.offset = Some(offset - frame);
+                self.dropped += 1;
+                self.since = 0;
+            }
+            return Ok(n);
+        }
+        let later = self.queued.range(next..).next().map(|(&seq, _)| seq);
+        match later {
+            // Nothing held: the sender paused, or the path stalled. Wait
+            // for what may still come, up to the ceiling.
+            None if delay + frame > ceiling => {
+                self.offset = None;
+                Ok(0)
+            }
+            None => {
+                self.offset = Some(offset + frame);
+                self.stretched += 1;
+                self.since = 0;
+                self.conceal(out, None)
+            }
+            // Packets this late arrived recently: wait for this one too.
+            Some(_) if self.transit.depth() > delay && delay + frame <= ceiling => {
+                self.offset = Some(offset + frame);
+                self.stretched += 1;
+                self.since = 0;
+                self.conceal(out, None)
+            }
+            // Lost. Skip further lost packets while that leaves the target.
+            Some(seq) => {
+                let n = self.conceal(out, Some(next + 1).filter(|&s| s == seq))?;
+                let skip = (((delay - target) / frame).floor().max(0.) as u64).min(seq - next - 1);
+                self.advance(1 + skip);
+                self.offset = Some(offset - skip as f64 * frame);
+                Ok(n)
+            }
+        }
     }
 }
 
@@ -516,6 +755,9 @@ impl Duplex {
 }
 
 #[cfg(test)]
+mod playout_traces;
+
+#[cfg(test)]
 mod playout_tests {
     use super::{FrameSize, Playout, VoiceEncoder};
     use std::time::{Duration, Instant};
@@ -556,7 +798,7 @@ mod playout_tests {
             assert_eq!(playout.target(), Duration::from_millis(expected));
         }
         // Packets 10 ms apart that arrive 15 ms apart: jitter raises the
-        // target above the base, up to 120 ms.
+        // target above the base, up to the ceiling.
         playout.set_base(Duration::from_millis(35));
         let start = Instant::now();
         for seq in 0..20u64 {
@@ -568,7 +810,7 @@ mod playout_tests {
             "{:?}",
             playout.target()
         );
-        assert!(playout.target() <= Duration::from_millis(120));
+        assert!(playout.target() <= super::CEILING);
         Ok(())
     }
 
