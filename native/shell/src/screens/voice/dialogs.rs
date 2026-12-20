@@ -239,6 +239,11 @@ fn client_info(
         |m| m.username.clone(),
     );
     let info = view.community.info.as_ref().filter(|i| i.id == user);
+    // The answer's times keep counting from when it came.
+    let since = view
+        .community
+        .info_at
+        .map_or(0, |at| at.elapsed().as_millis() as u64);
     let me = view.board.standing.me == user;
     let code = view
         .community
@@ -293,11 +298,16 @@ fn client_info(
             let timeout = member
                 .and_then(|m| m.timeout_until)
                 .filter(|&t| t > super::session::now_ms());
-            let devices_n = i
-                .devices
-                .or(member.map(|m| u64::from(m.devices)))
+            // The live roster over the answer, which may be two seconds old.
+            let devices_n = member
+                .map(|m| u64::from(m.devices))
+                .or(i.devices)
                 .unwrap_or(1);
-            let channel = i.channel_id.as_ref().map(|id| {
+            let channel_id = match member {
+                Some(m) => m.channel_id.as_ref(),
+                None => i.channel_id.as_ref(),
+            };
+            let channel = channel_id.map(|id| {
                 view.channels
                     .iter()
                     .find_map(|row| match row {
@@ -311,12 +321,24 @@ fn client_info(
                     })
                     .unwrap_or_else(|| "A channel you can't see".into())
             });
-            let stats = i.stats;
+            // Your own figures are this app's, a second old at most.
+            let stats = if me {
+                view.community.stats.or(i.stats)
+            } else {
+                i.stats
+            };
+            let quality = view.community.quality.get(&user);
+            let ping = quality.and_then(|q| q.ping).map(u64::from).or(i.ping);
             let or_none = |f: &dyn Fn(&invid_core::community::MediaStats) -> String| {
                 stats.as_ref().map_or_else(|| none.to_owned(), f)
             };
             let mut rows: Vec<(&'static str, AnyElement)> = vec![
-                ("Username", i.username.clone().into_any_element()),
+                (
+                    "Username",
+                    member
+                        .map_or_else(|| i.username.clone(), |m| m.username.clone())
+                        .into_any_element(),
+                ),
                 ("Roles", roles_value),
             ];
             if let Some(t) = timeout {
@@ -341,24 +363,26 @@ fn client_info(
                 ),
                 (
                     "Connected for",
-                    model::duration(i.connected_ms).into_any_element(),
+                    model::duration(i.connected_ms + since).into_any_element(),
                 ),
-                ("Idle for", model::duration(i.idle_ms).into_any_element()),
+                ("Idle for", model::duration(i.idle_ms + since).into_any_element()),
                 (
                     "Ping",
-                    i.ping
-                        .map_or_else(|| "Measuring…".into(), |p| format!("{p} ms"))
+                    ping.map_or_else(|| "Measuring…".into(), |p| format!("{p} ms"))
                         .into_any_element(),
                 ),
                 (
                     "Packet loss",
-                    or_none(&|s| {
-                        format!(
-                            "{} sent · {} received",
-                            model::percent(s.loss_sent),
-                            model::percent(s.loss_received)
-                        )
-                    })
+                    match quality.and_then(|q| q.loss).filter(|_| !me) {
+                        Some(loss) => model::percent(f64::from(loss)),
+                        None => or_none(&|s| {
+                            format!(
+                                "{} sent · {} received",
+                                model::percent(s.loss_sent),
+                                model::percent(s.loss_received)
+                            )
+                        }),
+                    }
                     .into_any_element(),
                 ),
                 (

@@ -34,6 +34,19 @@ pub enum Panel {
     Info,
 }
 
+/// How often open client info redraws, and how many redraws between asking
+/// the server again.
+const INFO_TICK: Duration = Duration::from_secs(1);
+const INFO_REFRESH_TICKS: u64 = 2;
+
+/// Whose client info to keep live: the person in the open Client info.
+pub(super) fn info_poll_target(ask: Option<&Ask>) -> Option<u64> {
+    match ask {
+        Some(Ask::Info(user)) => Some(*user),
+        _ => None,
+    }
+}
+
 /// What a one-field dialog does with its text (`TextDialog`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TextRun {
@@ -126,6 +139,9 @@ pub struct VoiceScreen {
     pub(super) drag: super::sidebar::Drag,
     /// Redraws once a second while a countdown shows.
     ticker: Option<Task<()>>,
+    /// While someone's client info is open: whose, and the task that
+    /// redraws it each second and asks the server again every two.
+    info_poll: Option<(u64, Task<()>)>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -255,6 +271,7 @@ impl VoiceScreen {
             fields,
             drag: Default::default(),
             ticker: None,
+            info_poll: None,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
@@ -321,6 +338,37 @@ impl VoiceScreen {
         } else if !waiting {
             self.ticker = None;
         }
+    }
+
+    /// Keeps open client info live: its times tick each second and its
+    /// figures are asked for again every two, quietly, while the person is
+    /// connected. Stops when the dialog closes or shows someone else.
+    fn keep_info_live(&mut self, cx: &mut Context<Self>) {
+        let user = info_poll_target(self.ask.as_ref());
+        if self.info_poll.as_ref().map(|(u, _)| *u) == user {
+            return;
+        }
+        self.info_poll = user.map(|user| {
+            let task = cx.spawn(async move |this, cx| {
+                for tick in 1u64.. {
+                    cx.background_executor().timer(INFO_TICK).await;
+                    let alive = this.update(cx, |this, cx| {
+                        let session = this.session.read(cx);
+                        let connected = session
+                            .connected_view()
+                            .is_some_and(|v| v.members.iter().any(|m| m.id == user));
+                        if tick % INFO_REFRESH_TICKS == 0 && connected {
+                            session.request(invid_core::community::Request::RefreshInfo(user));
+                        }
+                        cx.notify();
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            });
+            (user, task)
+        });
     }
 
     fn session_event(&mut self, event: &SessionEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1424,6 +1472,7 @@ fn empty_pane_card(card: AnyElement, label: impl Into<SharedString>) -> AnyEleme
 impl Render for VoiceScreen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let sidebar = self.sidebar(window, cx);
+        self.keep_info_live(cx);
         let main = self.main(window, cx);
         let dialogs = self.dialogs(window, cx);
         div()
@@ -1489,5 +1538,20 @@ impl Render for VoiceScreen {
             .child(div().flex().flex_1().min_w_0().h_full().child(main))
             .children(dialogs)
             .children(self.drag.held(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_open_client_info_is_kept_live() {
+        assert_eq!(info_poll_target(Some(&Ask::Info(5))), Some(5));
+        // Another person's info starts again for them; anything else stops.
+        assert_eq!(info_poll_target(Some(&Ask::Info(6))), Some(6));
+        assert_eq!(info_poll_target(Some(&Ask::Volume(5))), None);
+        assert_eq!(info_poll_target(None), None);
+        assert_eq!(INFO_TICK * INFO_REFRESH_TICKS as u32, Duration::from_secs(2));
     }
 }
