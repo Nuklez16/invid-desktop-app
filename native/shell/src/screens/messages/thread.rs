@@ -42,6 +42,8 @@ use std::{
     sync::Arc,
 };
 
+mod voice;
+
 /// The quick emoji under the composer (`EMOJIS`).
 const PICKER: [&str; 16] = logic::EMOJIS;
 
@@ -160,6 +162,8 @@ pub struct ThreadView {
     first_load: bool,
     /// The emoji picker's inner width, measured as it is drawn.
     picker_width: Rc<std::cell::Cell<f32>>,
+    /// Voice notes playing, recording and not sent.
+    notes: voice::Notes,
 }
 
 fn key_of(entry: &Entry) -> String {
@@ -318,6 +322,7 @@ impl ThreadView {
             focus: HashMap::new(),
             first_load: true,
             picker_width: Rc::default(),
+            notes: Default::default(),
         };
         view.list.set_follow_mode(gpui::FollowMode::Tail);
         view.watch(cx);
@@ -2383,9 +2388,15 @@ impl ThreadView {
                             .into_any_element(),
                     ),
                 }
+            } else if media.kind == MediaKind::Audio {
+                let state = entry.sending.then(|| {
+                    let client = m.client_msg_id.clone().unwrap_or_default();
+                    (self.notes.unsent.contains_key(&client), client)
+                });
+                let element = self.voice_note((m.id, n), media, state, cx);
+                children.push(element);
             } else {
                 let (icon, label) = match media.kind {
-                    MediaKind::Audio => ("mic", "Voice note · open on invid.au"),
                     MediaKind::Video => ("perm_media", "Video · open on invid.au"),
                     _ => ("perm_media", "Attachment · open on invid.au"),
                 };
@@ -2889,6 +2900,8 @@ impl ThreadView {
                         .children(rows),
                 )
         });
+        let recording = self.recording_bar(cx);
+        let is_recording = recording.is_some();
         // Who is typing, as on the website: a slot above the box that is
         // always there, so nothing moves when it fills.
         let typing = self.messenger.read(cx).typing_line(&self.id);
@@ -2936,41 +2949,57 @@ impl ThreadView {
                     })
                     .children(banner)
                     .children(files)
-                    .child(
-                        div()
-                            .flex()
-                            .items_end()
-                            .gap(sp(4.))
-                            .p(sp(4.))
-                            .pl(sp(12.))
-                            .when(!editing, |d| {
-                                d.child(
-                                    IconButton::new(
-                                        "attach",
-                                        "add_photo_alternate",
-                                        "Attach photos",
+                    .children(recording)
+                    .when(!is_recording, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_end()
+                                .gap(sp(4.))
+                                .p(sp(4.))
+                                .pl(sp(12.))
+                                .when(!editing, |d| {
+                                    d.child(
+                                        IconButton::new(
+                                            "attach",
+                                            "add_photo_alternate",
+                                            "Attach photos",
+                                        )
+                                        .size(IconButtonSize::Medium)
+                                        .on_click(
+                                            cx.listener(|t, _, window, cx| {
+                                                t.pick_photos(window, cx)
+                                            }),
+                                        ),
                                     )
-                                    .size(IconButtonSize::Medium)
-                                    .on_click(
-                                        cx.listener(|t, _, window, cx| t.pick_photos(window, cx)),
-                                    ),
+                                })
+                                .child(div().flex_1().min_w_0().child(self.composer.clone()))
+                                .when(!editing, |d| {
+                                    d.child(
+                                        IconButton::new("record", "mic", "Record voice note")
+                                            .size(IconButtonSize::Medium)
+                                            .on_click(cx.listener(|t, _, window, cx| {
+                                                t.start_recording(window, cx)
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    IconButton::new("emoji", "mood", "Emoji")
+                                        .size(IconButtonSize::Medium)
+                                        .active(self.picker_open)
+                                        .on_click(cx.listener(|t, _, window, cx| {
+                                            t.set_picker(!t.picker_open, window, cx);
+                                        })),
                                 )
-                            })
-                            .child(div().flex_1().min_w_0().child(self.composer.clone()))
-                            .child(
-                                IconButton::new("emoji", "mood", "Emoji")
-                                    .size(IconButtonSize::Medium)
-                                    .active(self.picker_open)
-                                    .on_click(cx.listener(|t, _, window, cx| {
-                                        t.set_picker(!t.picker_open, window, cx);
-                                    })),
-                            )
-                            .child(
-                                IconButton::new("send", "send", "Send")
-                                    .size(IconButtonSize::Medium)
-                                    .on_click(cx.listener(|t, _, window, cx| t.send(window, cx))),
-                            ),
-                    )
+                                .child(
+                                    IconButton::new("send", "send", "Send")
+                                        .size(IconButtonSize::Medium)
+                                        .on_click(
+                                            cx.listener(|t, _, window, cx| t.send(window, cx)),
+                                        ),
+                                ),
+                        )
+                    })
                     .children(picker),
             )
             .into_any_element()

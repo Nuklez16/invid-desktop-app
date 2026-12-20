@@ -7,9 +7,11 @@
 //! Message text is plain text.
 mod live;
 mod photos;
+mod voice_notes;
 mod wire;
 pub use live::{Live, LiveHandle, Update as LiveUpdate};
 pub use photos::{MAX_PHOTOS, Photo, PhotoKind};
+pub use voice_notes::{MAX_BYTES as MAX_VOICE_NOTE_BYTES, VoiceNote};
 
 use crate::{
     account::{Api, Error as AccountError, Site, User},
@@ -183,6 +185,13 @@ pub struct Media {
     pub path: Option<String>,
     pub attachment_id: Option<u64>,
     pub kind: MediaKind,
+    /// A voice note's signed link (a website path or its file storage);
+    /// absent until the website has checked the file.
+    pub url: Option<String>,
+    /// A voice note's length as the sender's app measured it.
+    pub duration_ms: Option<u32>,
+    /// A voice note's loudness in up to 64 bars of 0 to 100.
+    pub waveform: Vec<u8>,
 }
 
 // The path can carry a signed query string.
@@ -616,8 +625,8 @@ fn media(value: &Value) -> Media {
         Some("audio") => MediaKind::Audio,
         _ => MediaKind::File,
     };
-    // Voice notes and other attachments open on the website. Their URL
-    // does not need to be a route the desktop can use to fetch photos.
+    // Videos and other files open on the website. Their URL does not need
+    // to be a route the desktop can use to fetch photos.
     let path = if kind == MediaKind::Image {
         value
             .get("url")
@@ -634,6 +643,27 @@ fn media(value: &Value) -> Media {
             .and_then(Value::as_u64)
             .filter(|id| (1..=MAX_ID).contains(id)),
         kind,
+        url: (kind == MediaKind::Audio)
+            .then(|| value.get("url").and_then(Value::as_str))
+            .flatten()
+            .filter(|url| voice_notes::fetchable(url))
+            .map(str::to_owned),
+        duration_ms: (kind == MediaKind::Audio)
+            .then(|| value.get("durationSeconds").and_then(Value::as_f64))
+            .flatten()
+            .filter(|s| s.is_finite() && *s > 0.)
+            .map(|s| (s.min(3600.) * 1000.) as u32),
+        waveform: (kind == MediaKind::Audio)
+            .then(|| value.get("waveform").and_then(Value::as_array))
+            .flatten()
+            // `isWaveform`: 1 to 64 whole numbers of 0 to 100, else none.
+            .filter(|bars| (1..=64).contains(&bars.len()))
+            .and_then(|bars| {
+                bars.iter()
+                    .map(|v| v.as_u64().filter(|v| *v <= 100).map(|v| v as u8))
+                    .collect::<Option<Vec<u8>>>()
+            })
+            .unwrap_or_default(),
     }
 }
 
@@ -2103,7 +2133,10 @@ mod tests {
             [Media {
                 path: Some("/mobile/messages/media/2026/12/07/up-0.png?sig=1".into()),
                 attachment_id: Some(500),
-                kind: MediaKind::Image
+                kind: MediaKind::Image,
+                url: None,
+                duration_ms: None,
+                waveform: vec![],
             }]
         );
 

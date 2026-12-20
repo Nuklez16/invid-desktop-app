@@ -18,7 +18,7 @@ pub const MAX_PHOTOS: usize = 4;
 const UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 const DOWNLOAD_BYTES: usize = 20 * 1024 * 1024;
 const ACCEPT_IMAGES: &str = "image/jpeg,image/png,image/webp,image/gif";
-const MEDIA_ROOT: &str = "/mobile/messages/media/";
+pub(super) const MEDIA_ROOT: &str = "/mobile/messages/media/";
 
 /// Converts a website URL to a fixed-origin HTTP request target without
 /// accepting other origins, ambiguous path separators or encoded traversal.
@@ -198,10 +198,10 @@ fn upload_urls(reply: &Value, count: usize) -> Result<Vec<String>, Error> {
         .collect()
 }
 
-struct Transfer {
-    profile: Arc<NativeProfile>,
-    user: u64,
-    ended: tokio::sync::watch::Receiver<u64>,
+pub(super) struct Transfer {
+    pub(super) profile: Arc<NativeProfile>,
+    pub(super) user: u64,
+    pub(super) ended: tokio::sync::watch::Receiver<u64>,
 }
 
 impl Transfer {
@@ -238,7 +238,7 @@ impl Client for Transfer {
 }
 
 impl Inbox {
-    fn transfer<T, F, Fut>(
+    pub(super) fn transfer<T, F, Fut>(
         &self,
         user: u64,
         work: F,

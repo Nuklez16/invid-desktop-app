@@ -234,10 +234,34 @@ pub fn group_thread_with_photo() -> (Thread, invid_core::inbox::Media) {
         path: Some("/mobile/messages/media/fixture.png".into()),
         attachment_id: Some(1),
         kind: invid_core::inbox::MediaKind::Image,
+        url: None,
+        duration_ms: None,
+        waveform: Vec::new(),
     };
     let mut look = message(18, &lockjaw(), today(7, 37), "Look at this");
     look.media = vec![media.clone()];
     thread.messages.push(look);
+    // A voice note with its bars, and one without (the website's
+    // placeholder shape).
+    for (id, waveform, seconds) in [
+        (
+            19,
+            (0..64).map(|i| ((i * 37) % 100) as u8).collect(),
+            14_200,
+        ),
+        (20, Vec::new(), 3_000),
+    ] {
+        let mut note = message(id, &lockjaw(), today(7, 38), "");
+        note.media = vec![invid_core::inbox::Media {
+            path: None,
+            attachment_id: Some(id),
+            kind: invid_core::inbox::MediaKind::Audio,
+            url: None,
+            duration_ms: Some(seconds),
+            waveform,
+        }];
+        thread.messages.push(note);
+    }
     (thread, media)
 }
 
