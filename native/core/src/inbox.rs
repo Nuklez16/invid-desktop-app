@@ -1735,6 +1735,18 @@ impl Inbox {
         self.run(move |c, _| async move { compose(&c, &to, &text, &client_id).await })
     }
 
+    /// The website's profile card for an account (profile_preview.rs).
+    pub(crate) fn profile_card(
+        &self,
+        id: u64,
+    ) -> impl Future<Output = Result<Value, Error>> + use<> {
+        self.run(move |c, _| async move {
+            let id = message_id(id)?;
+            Ok(c.request(Method::GET, format!("/user/{id}/card"), None)
+                .await?)
+        })
+    }
+
     pub fn search_people(
         &self,
         query: String,

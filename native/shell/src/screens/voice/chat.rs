@@ -1662,6 +1662,12 @@ impl Chat {
                                                         .aria_label(format!("Show profile for {author_name}"))
                                                         .cursor_pointer()
                                                         .hover(|s| s.underline())
+                                                        .on_hover({
+                                                            let name = author_name.clone();
+                                                            move |hovered, _, cx| {
+                                                                crate::screens::messages::profile_card::hover(author_id, &name, *hovered, cx)
+                                                            }
+                                                        })
                                                         .on_click(move |event, window, cx| {
                                                             crate::screens::messages::profile_card::show(
                                                                 author_id, author_name.clone(), author_status.clone(),

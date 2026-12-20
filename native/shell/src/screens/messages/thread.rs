@@ -2007,6 +2007,12 @@ impl ThreadView {
                                 .aria_label(format!("Show profile for {profile_name}"))
                                 .cursor_pointer()
                                 .hover(|s| s.underline())
+                                .on_hover({
+                                    let name = profile_name.clone();
+                                    move |hovered, _, cx| {
+                                        super::profile_card::hover(id, &name, *hovered, cx)
+                                    }
+                                })
                                 .on_click(move |event, window, cx| {
                                     super::profile_card::show(
                                         id,
