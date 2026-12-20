@@ -18,8 +18,8 @@ http-body-util = "0.1"
 # src/inbox/live.rs), over the same rustls connection as its HTTPS.
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
-invid-engine = { path = "../../src-tauri/engine" }
-invid-devices = { path = "../../src-tauri/engine/devices" }
+invid-engine = { path = "../engine" }
+invid-devices = { path = "../engine/devices" }
 invid-capture = { path = "../capture" }
 dirs = "6"
 tempfile = "3"

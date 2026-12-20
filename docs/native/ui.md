@@ -19,11 +19,8 @@ per-element measurements in JSON, are in `native/target/reference-100/`.
   buttons through `window_control_area`; on Linux the app does, and hides its
   buttons when GPUI reports server decorations. The notifications popover's
   content is a view handed to `TitleBar::set_notifications`.
-- `src/screens/messages/*` and `src/screens/voice/*`: one module per screen,
-  stubs for now. The messages side and the voice side never touch each
-  other's files. Until a screen exists, the legacy `ServerList` panel (in
-  the binary) is hosted as Root's messages view; replace it with
-  `Root::set_messages` / `Root::set_voice`.
+- `src/screens/messages/*` and `src/screens/voice/*`: one module per screen.
+  The messages side and the voice side never touch each other's files.
 - `src/theme.rs`: every token. Screens use these and never colour or size
   literals. `theme::Z` is the z-order table from `layers.ts`.
 - `src/ui/*`: the components, one per file, with base.css's hover, active,
