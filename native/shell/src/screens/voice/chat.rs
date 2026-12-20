@@ -284,6 +284,11 @@ impl Chat {
         if let Some(prefs) = this.session.read(cx).profile().map(|p| p.log_preferences()) {
             this.log_prefs = prefs;
         }
+        // A feed muted last time stays muted from here: nothing after this
+        // point is added, as when it is muted now.
+        if this.log_prefs.muted {
+            this.log_muted_at = Some(this.last_log(cx));
+        }
         // The grouping and open panel saved last time (`voicePrefs`).
         if let Some(saved) = this.session.read(cx).profile().map(|p| p.voice_settings()) {
             this.members_by_role = saved.group_by_role;
@@ -978,13 +983,17 @@ impl Chat {
         let id = channel.id.to_owned();
         let members_list = view.community.server.has("members.list");
         let leave = view.community.server.has("member.leave");
-        let new_in_log = view
-            .board
-            .log
-            .entries
-            .iter()
-            .filter(|e| e.seq as usize > self.log_seen && self.log_shows(e))
-            .count();
+        // A muted feed counts nothing, whenever it was muted.
+        let new_in_log = if self.log_prefs.muted {
+            0
+        } else {
+            view.board
+                .log
+                .entries
+                .iter()
+                .filter(|e| e.seq as usize > self.log_seen && self.log_shows(e))
+                .count()
+        };
         let new_count = if new_in_log > 99 {
             "99+".to_string()
         } else {
