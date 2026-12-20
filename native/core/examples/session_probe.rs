@@ -33,13 +33,12 @@ fn assert_sidebar_value(
     let normalize = |value: &serde_json::Value| {
         let mut value = value.clone();
         if key == "channels" {
-            // Older servers and the legacy fixture omit the default voice mode.
+            // Older servers and the legacy fixture omit the default voice
+            // mode, and say nothing of passwords where there are none.
             for channel in value.as_array_mut().unwrap() {
-                channel
-                    .as_object_mut()
-                    .unwrap()
-                    .entry("audioMode")
-                    .or_insert(json!("voice"));
+                let channel = channel.as_object_mut().unwrap();
+                channel.entry("audioMode").or_insert(json!("voice"));
+                channel.entry("hasPassword").or_insert(json!(false));
             }
         }
         value

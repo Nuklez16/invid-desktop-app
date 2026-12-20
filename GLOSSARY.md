@@ -60,6 +60,10 @@ _Avoid_: About, summary
 The most people a voice **Channel** holds at once. A full channel refuses newcomers, except people who may manage channels, such as **Admins**, and people moved in by someone who may move people. Needs the `channel.limit` **Feature**.
 _Avoid_: Capacity, slots, max users (that is the whole server's size)
 
+**Channel password**:
+A password a voice **Channel** asks for before letting someone in. People who may manage channels, people already inside and people moved in by someone who may move people don't need it. The app keeps it in memory only, to go back in after a lost **Connection**, and never shows what it is. Never on a **Text channel** or the **Default channel**. Needs the `channel.password` **Feature**.
+_Avoid_: Channel key, PIN, lock (a locked channel is one you may not join at all)
+
 **Channel info**:
 The panel beside a **Channel**'s chat with its details and **Description**.
 _Avoid_: Channel details, channel settings (that is the dialog an **Admin** edits it in)
@@ -83,6 +87,14 @@ _Avoid_: Lobby, home channel
 **Source**:
 The screen or window a person shares. Picked in the app on Windows, or by the system's picker where the app can't list them.
 _Avoid_: Display, monitor, capture target
+
+**Viewers**:
+The people watching a screen share now, in the sharer's **Channel**, each counted once however many **Devices** they watch on. Shown as an eye and a number on the share, with their names on hover, and to the sharer as "3 watching". Needs the `share.viewers` **Feature**.
+_Avoid_: Audience, spectators, watchers
+
+**Picture-in-picture**:
+A screen share in its own small window, apart from the app's window, so it can be watched over other apps. The share stays watched, and so counted among the **Viewers**. On Windows it stays above other windows.
+_Avoid_: Mini player, overlay (popping a share out is how it gets there)
 
 **Voice pass**:
 A short-lived statement from Invid.au of who a person is, made out to one **Voice server**. It is how the server knows the person's name without ever seeing their Invid session.

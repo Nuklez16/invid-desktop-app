@@ -10,6 +10,9 @@ use zeroize::Zeroizing;
 
 /// How long each step of opening a connection may take.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Datagrams waiting to leave, in bytes. Voice may use all of it; video
+/// is held to `share::VIDEO_QUEUE` so speech never waits behind a frame.
+pub const SEND_BUFFER: usize = 1024 * 1024;
 
 /// TLS alerts are carried as QUIC transport error codes 0x100 to 0x1ff.
 fn is_crypto(code: u64) -> bool {
@@ -105,7 +108,7 @@ impl Transport {
             // the desktop's ten-second loss detection budget on healthy paths.
             .keep_alive_interval(Some(Duration::from_secs(2)))
             .max_idle_timeout(Some(Duration::from_secs(7).try_into()?))
-            .datagram_send_buffer_size(1024 * 1024)
+            .datagram_send_buffer_size(SEND_BUFFER)
             .datagram_receive_buffer_size(Some(2 * 1024 * 1024));
         config.transport_config(Arc::new(transport));
         let mut endpoint = Endpoint::client(

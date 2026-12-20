@@ -74,7 +74,25 @@ pub enum ChannelEdit {
     Number(NumberField, u32),
     Screenshare(bool),
     AudioMode(ChannelAudio),
+    /// A new password for a voice channel, or `None` to remove it
+    /// (`channel.password`). Without this edit the password stays as it is.
+    Password(Option<String>),
     Default,
+}
+
+/// The longest channel password, in UTF-16 units as the server counts.
+pub const PASSWORD_MAX: usize = 128;
+
+/// A channel password as typed: kept exactly, at most `PASSWORD_MAX` long.
+/// An empty one means none.
+pub fn channel_password(text: &str) -> Result<Option<&str>, &'static str> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if text.encode_utf16().count() > PASSWORD_MAX {
+        return Err("Use 128 characters or fewer for the password.");
+    }
+    Ok(Some(text))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,6 +235,12 @@ pub enum Change {
         id: String,
         edit: ChannelEdit,
     },
+    /// Several edits of one channel in one request, so they succeed or
+    /// fail together.
+    UpdateChannel {
+        id: String,
+        edits: Vec<ChannelEdit>,
+    },
     Permissions {
         id: String,
         entry: Override,
@@ -258,6 +282,8 @@ pub struct Setup {
     pub bitrate: Option<u32>,
     pub screenshare: Option<bool>,
     pub audio_mode: Option<ChannelAudio>,
+    /// A voice channel's password (`channel.password`); never logged.
+    pub password: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -328,43 +354,36 @@ impl Change {
                     Some(_) => return Err("Only voice channels can share screens."),
                     None => {}
                 }
+                if let Some(password) = &setup.password {
+                    if !voice {
+                        return Err("Only voice channels can have a password.");
+                    }
+                    if let Some(password) = channel_password(password)? {
+                        request["password"] = json!(password);
+                    }
+                }
                 (request, "Channel created.")
             }
             Self::EditChannel { id, edit } => {
                 let (voice, details) = channel(id)?;
+                if let ChannelEdit::Category(Some(group)) = edit {
+                    category(group)?;
+                }
                 let mut request = json!({"op":"channel.update","channelId":id});
-                match edit {
-                    ChannelEdit::Text(field, text) => {
-                        request[field.key()] = json!(field.clean(text)?)
+                edit.apply(&mut request, voice, details)?;
+                (request, "Channel updated.")
+            }
+            Self::UpdateChannel { id, edits } => {
+                let (voice, details) = channel(id)?;
+                if edits.is_empty() {
+                    return Err("Nothing changed.");
+                }
+                let mut request = json!({"op":"channel.update","channelId":id});
+                for edit in edits {
+                    if let ChannelEdit::Category(Some(group)) = edit {
+                        category(group)?;
                     }
-                    ChannelEdit::Category(group) => {
-                        if let Some(category_id) = group {
-                            category(category_id)?;
-                        }
-                        request["categoryId"] = json!(group);
-                    }
-                    ChannelEdit::Number(field, value) => {
-                        let (key, number) = field.setting(*value, voice, details.is_default)?;
-                        request[key] = json!(number);
-                    }
-                    ChannelEdit::AudioMode(mode) if voice && details.audio_mode.is_some() => {
-                        request["audioMode"] = json!(mode);
-                    }
-                    ChannelEdit::AudioMode(_) => {
-                        return Err("Audio mode is not supported for this channel.");
-                    }
-                    ChannelEdit::Screenshare(enabled) if voice => {
-                        request["screenshare"] = json!(enabled)
-                    }
-                    ChannelEdit::Screenshare(_) => {
-                        return Err("Only voice channels can share screens.");
-                    }
-                    ChannelEdit::Default if voice && details.user_limit == 0 => {
-                        request["isDefault"] = json!(true)
-                    }
-                    ChannelEdit::Default => {
-                        return Err("Choose a voice channel with no user limit.");
-                    }
+                    edit.apply(&mut request, voice, details)?;
                 }
                 (request, "Channel updated.")
             }
@@ -446,6 +465,60 @@ impl Change {
                 )
             }
         })
+    }
+}
+
+impl ChannelEdit {
+    /// Adds this edit's field to a `channel.update` request.
+    fn apply(
+        &self,
+        request: &mut Value,
+        voice: bool,
+        details: &super::Details,
+    ) -> Result<(), &'static str> {
+        match self {
+            Self::Text(field, text) => request[field.key()] = json!(field.clean(text)?),
+            Self::Category(group) => request["categoryId"] = json!(group),
+            Self::Number(field, value) => {
+                let (key, number) = field.setting(*value, voice, details.is_default)?;
+                request[key] = json!(number);
+            }
+            Self::AudioMode(mode) if voice && details.audio_mode.is_some() => {
+                request["audioMode"] = json!(mode);
+            }
+            Self::AudioMode(_) => {
+                return Err("Audio mode is not supported for this channel.");
+            }
+            Self::Screenshare(enabled) if voice => request["screenshare"] = json!(enabled),
+            Self::Screenshare(_) => {
+                return Err("Only voice channels can share screens.");
+            }
+            Self::Password(_) if !voice => {
+                return Err("Only voice channels can have a password.");
+            }
+            Self::Password(_) if details.is_default => {
+                return Err(
+                    "The default channel can't have a password, as everyone arrives there.",
+                );
+            }
+            // `null` removes it; an empty one is no password too.
+            Self::Password(password) => {
+                request["password"] = json!(match password {
+                    Some(text) => channel_password(text)?,
+                    None => None,
+                });
+            }
+            Self::Default if voice && details.user_limit == 0 && !details.has_password => {
+                request["isDefault"] = json!(true)
+            }
+            Self::Default if details.has_password => {
+                return Err("Remove this channel's password before making it the default.");
+            }
+            Self::Default => {
+                return Err("Choose a voice channel with no user limit.");
+            }
+        }
+        Ok(())
     }
 }
 
@@ -558,5 +631,106 @@ mod tests {
         assert!(TextField::Name.clean(&"🏆".repeat(21)).is_err());
         assert!(TextField::Name.clean("A\u{202e}B").is_err());
         assert!(TextField::Description.clean("First\nSecond").is_ok());
+    }
+
+    #[test]
+    fn passwords_are_set_removed_or_left_alone() {
+        let voice = |id: &str, is_default: bool| Row::Voice {
+            id: id.into(),
+            name: id.into(),
+            details: Details {
+                is_default,
+                ..Details::default()
+            },
+            can_connect: true,
+            can_speak: true,
+        };
+        let rows = [
+            voice("lobby", true),
+            voice("den", false),
+            Row::Text {
+                id: "chat".into(),
+                name: "chat".into(),
+                details: Details::default(),
+                can_send: true,
+            },
+        ];
+        let edit = |id: &str, edits: Vec<ChannelEdit>| Change::UpdateChannel {
+            id: id.into(),
+            edits,
+        };
+        // Set: sent as typed, spaces and all, with the other changes.
+        assert_eq!(
+            edit(
+                "den",
+                vec![
+                    ChannelEdit::Text(TextField::Name, "Den".into()),
+                    ChannelEdit::Password(Some(" open sesame ".into())),
+                ]
+            )
+            .record(&rows)
+            .unwrap()
+            .0,
+            json!({"op":"channel.update","channelId":"den","name":"Den","password":" open sesame "})
+        );
+        // Removed: null, and an empty one is none as well.
+        for removed in [None, Some(String::new())] {
+            assert_eq!(
+                edit("den", vec![ChannelEdit::Password(removed)])
+                    .record(&rows)
+                    .unwrap()
+                    .0,
+                json!({"op":"channel.update","channelId":"den","password":null})
+            );
+        }
+        // Left alone: no field at all.
+        let name_only = edit(
+            "den",
+            vec![ChannelEdit::Text(TextField::Topic, "Hi".into())],
+        );
+        assert!(name_only.record(&rows).unwrap().0.get("password").is_none());
+        // Never on the default channel or a text channel, nor too long.
+        let set = |id: &str, text: String| edit(id, vec![ChannelEdit::Password(Some(text))]);
+        assert!(set("lobby", "pw".into()).record(&rows).is_err());
+        assert!(set("chat", "pw".into()).record(&rows).is_err());
+        assert!(set("den", "é".repeat(128)).record(&rows).is_ok());
+        assert!(set("den", "😀".repeat(65)).record(&rows).is_err());
+        assert!(edit("den", vec![]).record(&rows).is_err());
+        // On create: optional, voice only.
+        let create = |kind, password: Option<&str>| Change::CreateChannel {
+            name: "Den".into(),
+            kind,
+            category: None,
+            setup: Setup {
+                password: password.map(Into::into),
+                ..Setup::default()
+            },
+        };
+        assert_eq!(
+            create(Kind::Voice, Some("pw")).record(&rows).unwrap().0["password"],
+            json!("pw")
+        );
+        for none in [None, Some("")] {
+            let request = create(Kind::Voice, none).record(&rows).unwrap().0;
+            assert!(request.get("password").is_none());
+        }
+        assert!(create(Kind::Text, Some("pw")).record(&rows).is_err());
+        // A passworded channel can't become the default.
+        let locked = [Row::Voice {
+            id: "den".into(),
+            name: "Den".into(),
+            details: Details {
+                has_password: true,
+                ..Details::default()
+            },
+            can_connect: true,
+            can_speak: true,
+        }];
+        let default = Change::EditChannel {
+            id: "den".into(),
+            edit: ChannelEdit::Default,
+        };
+        assert!(default.record(&locked).is_err());
+        assert!(default.record(&rows[1..2]).is_ok());
     }
 }

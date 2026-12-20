@@ -34,6 +34,19 @@ pub enum Panel {
     Info,
 }
 
+/// How often open client info redraws, and how many redraws between asking
+/// the server again.
+const INFO_TICK: Duration = Duration::from_secs(1);
+const INFO_REFRESH_TICKS: u64 = 2;
+
+/// Whose client info to keep live: the person in the open Client info.
+pub(super) fn info_poll_target(ask: Option<&Ask>) -> Option<u64> {
+    match ask {
+        Some(Ask::Info(user)) => Some(*user),
+        _ => None,
+    }
+}
+
 /// What a one-field dialog does with its text (`TextDialog`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TextRun {
@@ -76,6 +89,12 @@ pub enum Ask {
     MemberRoles(u64),
     Permissions(String),
     Bans,
+    /// A voice channel's password, before joining it; `error` after the
+    /// server refused the one given, in its words.
+    Password {
+        channel: String,
+        error: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +145,9 @@ pub struct VoiceScreen {
     pub(super) drag: super::sidebar::Drag,
     /// Redraws once a second while a countdown shows.
     ticker: Option<Task<()>>,
+    /// While someone's client info is open: whose, and the task that
+    /// redraws it each second and asks the server again every two.
+    info_poll: Option<(u64, Task<()>)>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -137,6 +159,8 @@ pub struct Fields {
     pub password: Entity<TextField>,
     pub pane_password: Entity<TextField>,
     pub ask: Entity<TextField>,
+    /// The channel password prompt's field.
+    pub channel_password: Entity<TextField>,
 }
 
 impl Focusable for VoiceScreen {
@@ -167,6 +191,12 @@ impl VoiceScreen {
             password: field(cx, "", "Server password", true),
             pane_password: field(cx, "", "Server password", true),
             ask: cx.new(TextField::new),
+            channel_password: cx.new(|cx| {
+                TextField::new(cx)
+                    .chrome(FieldChrome::Large)
+                    .label("Channel password")
+                    .secret()
+            }),
         };
         let bar = cx.new(|cx| VoiceBar::new(session.clone(), cx));
         let chat = cx.new(|cx| Chat::new(session.clone(), window, cx));
@@ -186,6 +216,7 @@ impl VoiceScreen {
             &fields.password,
             &fields.pane_password,
             &fields.ask,
+            &fields.channel_password,
         ] {
             subscriptions.push(cx.subscribe_in(f, window, Self::field_event));
         }
@@ -255,6 +286,7 @@ impl VoiceScreen {
             fields,
             drag: Default::default(),
             ticker: None,
+            info_poll: None,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
@@ -323,6 +355,37 @@ impl VoiceScreen {
         }
     }
 
+    /// Keeps open client info live: its times tick each second and its
+    /// figures are asked for again every two, quietly, while the person is
+    /// connected. Stops when the dialog closes or shows someone else.
+    fn keep_info_live(&mut self, cx: &mut Context<Self>) {
+        let user = info_poll_target(self.ask.as_ref());
+        if self.info_poll.as_ref().map(|(u, _)| *u) == user {
+            return;
+        }
+        self.info_poll = user.map(|user| {
+            let task = cx.spawn(async move |this, cx| {
+                for tick in 1u64.. {
+                    cx.background_executor().timer(INFO_TICK).await;
+                    let alive = this.update(cx, |this, cx| {
+                        let session = this.session.read(cx);
+                        let connected = session
+                            .connected_view()
+                            .is_some_and(|v| v.members.iter().any(|m| m.id == user));
+                        if tick % INFO_REFRESH_TICKS == 0 && connected {
+                            session.request(invid_core::community::Request::RefreshInfo(user));
+                        }
+                        cx.notify();
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            });
+            (user, task)
+        });
+    }
+
     fn session_event(&mut self, event: &SessionEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             SessionEvent::Poked(from, note) => {
@@ -340,6 +403,13 @@ impl VoiceScreen {
             SessionEvent::Created(id) => {
                 let id = id.clone();
                 self.session.update(cx, |s, cx| s.select(id, cx));
+            }
+            SessionEvent::Password { channel, error } => {
+                let ask = Ask::Password {
+                    channel: channel.clone(),
+                    error: error.clone(),
+                };
+                self.open_ask(ask, window, cx);
             }
         }
     }
@@ -359,6 +429,8 @@ impl VoiceScreen {
                     self.pane_action(PaneAction::Connect, window, cx);
                 } else if field == &self.fields.ask {
                     self.submit_ask(window, cx);
+                } else if field == &self.fields.channel_password {
+                    self.submit_password(cx);
                 }
             }
             FieldEvent::Changed | FieldEvent::Focused | FieldEvent::Blurred => cx.notify(),
@@ -370,6 +442,12 @@ impl VoiceScreen {
     pub(super) fn open_ask(&mut self, ask: Ask, window: &mut Window, cx: &mut Context<Self>) {
         if self.ask.as_ref() != Some(&ask) {
             self.end_uploads();
+        }
+        if matches!(ask, Ask::Password { .. }) {
+            // Each prompt starts empty; a wrong password is typed again.
+            self.fields
+                .channel_password
+                .update(cx, |f, cx| f.set_value("", cx));
         }
         if let Ask::Text(t) = &ask {
             let value = t.value.clone();
@@ -610,6 +688,24 @@ impl VoiceScreen {
             }
         }
         let _ = window;
+        self.close_ask(cx);
+    }
+
+    /// Joins the channel the password prompt is for, with what was typed.
+    pub(super) fn submit_password(&mut self, cx: &mut Context<Self>) {
+        let Some(Ask::Password { channel, .. }) = self.ask.clone() else {
+            return;
+        };
+        let typed = Zeroizing::new(self.fields.channel_password.read(cx).value().to_owned());
+        if typed.is_empty() {
+            return;
+        }
+        self.fields
+            .channel_password
+            .update(cx, |f, cx| f.set_value("", cx));
+        self.session
+            .read(cx)
+            .send(invid_core::voice::Command::Join(channel, Some(typed)));
         self.close_ask(cx);
     }
 
@@ -1424,6 +1520,7 @@ fn empty_pane_card(card: AnyElement, label: impl Into<SharedString>) -> AnyEleme
 impl Render for VoiceScreen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let sidebar = self.sidebar(window, cx);
+        self.keep_info_live(cx);
         let main = self.main(window, cx);
         let dialogs = self.dialogs(window, cx);
         div()
@@ -1489,5 +1586,23 @@ impl Render for VoiceScreen {
             .child(div().flex().flex_1().min_w_0().h_full().child(main))
             .children(dialogs)
             .children(self.drag.held(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_open_client_info_is_kept_live() {
+        assert_eq!(info_poll_target(Some(&Ask::Info(5))), Some(5));
+        // Another person's info starts again for them; anything else stops.
+        assert_eq!(info_poll_target(Some(&Ask::Info(6))), Some(6));
+        assert_eq!(info_poll_target(Some(&Ask::Volume(5))), None);
+        assert_eq!(info_poll_target(None), None);
+        assert_eq!(
+            INFO_TICK * INFO_REFRESH_TICKS as u32,
+            Duration::from_secs(2)
+        );
     }
 }

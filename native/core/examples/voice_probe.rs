@@ -148,7 +148,7 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     let mut a = connect(&fixture, 0).await?;
     if fixture.resume {
         let joined = |v: &View| v.voice.secured && v.voice.channel.as_deref() == Some(&channel);
-        a.feed.voice(Command::Join(channel.clone()));
+        a.feed.voice(Command::Join(channel.clone(), None));
         a.until("a group of one", joined).await?;
         println!("Joined");
         // The server goes away. The next view is a new session's, which
@@ -160,13 +160,13 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     }
     let (first, second) = (fixture.clients[0].account, fixture.clients[1].account);
     // Alone, a device still forms and confirms a group of one.
-    a.feed.voice(Command::Join(channel.clone()));
+    a.feed.voice(Command::Join(channel.clone(), None));
     a.until("a group of one", |v| {
         v.voice.secured && v.voice.channel.as_deref() == Some(&channel)
     })
     .await?;
     let mut b = connect(&fixture, 1).await?;
-    b.feed.voice(Command::Join(channel.clone()));
+    b.feed.voice(Command::Join(channel.clone(), None));
     b.until("the joiner's group", |v| {
         v.voice.secured && inside(v, first, Some(&channel))
     })
@@ -208,7 +208,7 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     })
     .await?;
     // A channel that does not exist is refused without ending the session.
-    a.feed.voice(Command::Join("missing".into()));
+    a.feed.voice(Command::Join("missing".into(), None));
     a.until("a refusal", |v| {
         v.voice.notice.is_some() && v.voice.channel.is_none()
     })

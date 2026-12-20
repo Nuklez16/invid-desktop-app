@@ -105,6 +105,85 @@ pub struct ShareView {
     pub sources: Option<Sources>,
     /// The last thing that went wrong with sharing or watching.
     pub notice: Option<String>,
+    /// Who watches each share in the channel, this person's own included:
+    /// sharer to distinct user ids, sorted (`share.viewers`). Empty lists
+    /// are not kept.
+    pub viewers: std::collections::BTreeMap<u64, Vec<u64>>,
+}
+
+impl ShareView {
+    /// Who watches `sharer`'s share; empty when nobody or not known.
+    pub fn viewers_of(&self, sharer: u64) -> &[u64] {
+        self.viewers.get(&sharer).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn set_viewers(&mut self, sharer: u64, viewers: Vec<u64>) {
+        if viewers.is_empty() {
+            self.viewers.remove(&sharer);
+        } else {
+            self.viewers.insert(sharer, viewers);
+        }
+    }
+
+    /// Whose shares this device shows: watched, tiled or popped out.
+    fn shown(&self, me: u64) -> std::collections::BTreeSet<u64> {
+        (self.watching.iter().chain(&self.tiles))
+            .copied()
+            .filter(|user| *user != me)
+            .collect()
+    }
+}
+
+/// The most viewers kept for one share.
+const MAX_VIEWERS: usize = 1000;
+
+/// A `share.viewers` event: the sharer and who watches, sorted and distinct.
+pub(crate) fn viewers(event: &serde_json::Value) -> Option<(u64, Vec<u64>)> {
+    let sharer = event["userId"].as_u64().filter(|id| *id > 0)?;
+    let mut list: Vec<u64> = (event["viewers"].as_array()?.iter())
+        .filter_map(serde_json::Value::as_u64)
+        .filter(|id| *id > 0 && *id != sharer)
+        .take(MAX_VIEWERS)
+        .collect();
+    list.sort_unstable();
+    list.dedup();
+    Some((sharer, list))
+}
+
+/// Whose shares the server was told this device watches (`share.watch`).
+#[derive(Default)]
+pub(crate) struct Told {
+    channel: Option<String>,
+    users: std::collections::BTreeSet<u64>,
+}
+
+impl Told {
+    /// The `share.watch` records that bring the server in line with the
+    /// shares shown now. The server forgets a watcher who changes channel
+    /// or disconnects, so those need none.
+    pub(crate) fn sync(
+        &mut self,
+        enabled: bool,
+        channel: Option<&str>,
+        me: u64,
+        view: &ShareView,
+    ) -> Vec<serde_json::Value> {
+        if self.channel.as_deref() != channel || !enabled {
+            self.channel = channel.map(str::to_owned);
+            self.users.clear();
+        }
+        if !enabled || channel.is_none() {
+            return Vec::new();
+        }
+        let shown = view.shown(me);
+        let record = |user: &u64, watching: bool| serde_json::json!({"op":"share.watch","userId":user,"watching":watching});
+        let records = (self.users.difference(&shown))
+            .map(|user| record(user, false))
+            .chain(shown.difference(&self.users).map(|user| record(user, true)))
+            .collect();
+        self.users = shown;
+        records
+    }
 }
 
 /// Where voice stands, for whether this device may share.
@@ -424,6 +503,55 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn the_server_hears_whose_shares_are_watched() {
+        use serde_json::json;
+        let me = 1;
+        let watch = |user: u64, on: bool| json!({"op":"share.watch","userId":user,"watching":on});
+        let mut told = Told::default();
+        // Nothing for a server without the feature, or out of a channel.
+        let mut view = ShareView {
+            watching: Some(5),
+            ..Default::default()
+        };
+        assert!(told.sync(false, Some("a"), me, &view).is_empty());
+        assert!(told.sync(true, None, me, &view).is_empty());
+        // Watching, then a second tile (picture-in-picture is a tile too).
+        assert_eq!(told.sync(true, Some("a"), me, &view), [watch(5, true)]);
+        assert!(told.sync(true, Some("a"), me, &view).is_empty());
+        view.tiles = vec![5, 6];
+        assert_eq!(told.sync(true, Some("a"), me, &view), [watch(6, true)]);
+        // Your own preview is never counted.
+        view.tiles.push(me);
+        assert!(told.sync(true, Some("a"), me, &view).is_empty());
+        // Stopping one; the share ending takes it off the same way.
+        view.watching = None;
+        view.tiles = vec![6];
+        assert_eq!(told.sync(true, Some("a"), me, &view), [watch(5, false)]);
+        // Another channel: the server forgot, so only new watching is sent.
+        view.tiles = vec![7];
+        assert_eq!(told.sync(true, Some("b"), me, &view), [watch(7, true)]);
+        // A reconnect starts a new session with nothing told: the shares
+        // shown are sent again.
+        let mut again = Told::default();
+        assert_eq!(again.sync(true, Some("b"), me, &view), [watch(7, true)]);
+    }
+
+    #[test]
+    fn viewer_lists_are_read_and_cleared() {
+        use serde_json::json;
+        let event = json!({"event":"share.viewers","userId":5,"viewers":[9,3,3,5,"x",0]});
+        assert_eq!(viewers(&event), Some((5, vec![3, 9])));
+        assert_eq!(viewers(&json!({"userId":"5","viewers":[]})), None);
+        assert_eq!(viewers(&json!({"userId":5})), None);
+        let mut view = ShareView::default();
+        view.set_viewers(5, vec![3, 9]);
+        assert_eq!(view.viewers_of(5), [3, 9]);
+        assert!(view.viewers_of(6).is_empty());
+        view.set_viewers(5, Vec::new());
+        assert!(view.viewers.is_empty());
     }
 
     #[test]
