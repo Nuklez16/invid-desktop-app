@@ -223,8 +223,8 @@ async fn run(
     // Connect and join.
     let mut a = connect(&fixture, 0, None).await?;
     let mut b = connect(&fixture, 1, None).await?;
-    a.feed.voice(Command::Join(voice.clone()));
-    b.feed.voice(Command::Join(voice.clone()));
+    a.feed.voice(Command::Join(voice.clone(), None));
+    b.feed.voice(Command::Join(voice.clone(), None));
     a.until("b in the group", 30, together(second)).await?;
     b.until("a in the group", 30, together(first)).await?;
     println!("Joined");

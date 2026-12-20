@@ -236,6 +236,9 @@ impl Render for SharePanel {
             .unwrap_or_default();
         let sharing = matches!(share.local, Local::Sharing { .. });
         let me = session.connected_view().map_or(0, |v| v.board.standing.me);
+        let watchers = session
+            .connected_view()
+            .and_then(|v| super::viewers::watching(v, me));
         let heading = if self.pane == Pane::Live {
             "You're sharing"
         } else if sharing {
@@ -315,7 +318,19 @@ impl Render for SharePanel {
                                             .text_color(theme::TEXT_3)
                                             .truncate()
                                             .child(summary),
-                                    ),
+                                    )
+                                    .when_some(watchers, |d, names| {
+                                        d.child(
+                                            div().pt(theme::sp(2.)).child(
+                                                super::viewers::badge(
+                                                    "vshare-viewers",
+                                                    &names,
+                                                    theme::TEXT_2,
+                                                )
+                                                .child(div().child("watching")),
+                                            ),
+                                        )
+                                    }),
                             ),
                         )
                         .child(

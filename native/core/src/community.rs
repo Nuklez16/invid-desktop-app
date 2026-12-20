@@ -384,6 +384,9 @@ pub enum Request {
     RemoveDevice(String),
     /// Ask what the server knows of a connected person; answered in `info`.
     Info(u64),
+    /// Ask again while their client info is open: answered in `info` the
+    /// same way, but a refusal says nothing.
+    RefreshInfo(u64),
     /// Say that this person is typing in a channel (sent at most every 2 s).
     Typing(String),
     /// The away message sent with the away state (up to 80 characters).
@@ -484,6 +487,8 @@ pub struct Community {
     pub developer_on: bool,
     /// The latest `member.info` answer.
     pub info: Option<MemberInfo>,
+    /// When it came, so times in it can keep counting.
+    pub info_at: Option<Instant>,
     /// The latest outcome and its sequence number, which grows with each.
     pub result: Option<(u64, Outcome)>,
 }
@@ -613,6 +618,8 @@ pub(crate) enum Pending {
     /// Nothing is awaited (typing).
     None,
     Plain(Kind),
+    /// `RefreshInfo`: no outcome either way.
+    Refresh,
     Page {
         after: Option<u64>,
         page: u32,
@@ -812,6 +819,7 @@ impl Tracker {
                 }
             }
             Request::Info(user) => Ok((json!({"op":"member.info","userId":user}), plain(Kind::Info))),
+            Request::RefreshInfo(user) => Ok((json!({"op":"member.info","userId":user}), Pending::Refresh)),
             Request::Typing(channel) => {
                 let now = Instant::now();
                 if self
@@ -859,6 +867,13 @@ impl Tracker {
         let ok = reply["ok"] == true;
         match pending {
             Pending::None => Some(Follow::Nothing),
+            Pending::Refresh => {
+                if ok && let Some(info) = member_info(&reply["info"]) {
+                    view.info = Some(info);
+                    view.info_at = Some(Instant::now());
+                }
+                Some(Follow::Nothing)
+            }
             Pending::Page { after, page } => {
                 let Some(mut list) = self.paging.take() else {
                     return Some(Follow::Nothing);
@@ -913,7 +928,10 @@ impl Tracker {
                 }
                 match kind {
                     Kind::ListBans => view.bans = Some(bans(&reply["bans"])),
-                    Kind::Info => view.info = member_info(&reply["info"]),
+                    Kind::Info => {
+                        view.info = member_info(&reply["info"]);
+                        view.info_at = Some(Instant::now());
+                    }
                     _ => {}
                 }
                 let role = matches!(kind, Kind::CreateRole | Kind::UpdateRole)
@@ -1536,6 +1554,37 @@ mod tests {
         );
         assert_eq!(view.away_message.chars().count(), AWAY_MAX);
         assert!(view.away_message.starts_with("brb "));
+    }
+
+    #[test]
+    fn refreshing_client_info_is_quiet() {
+        let mut t = Tracker::default();
+        let mut view = Community::default();
+        let (record, pending) = t.prepare(&mut view, Request::RefreshInfo(5)).unwrap();
+        assert_eq!(record, json!({"op":"member.info","userId":5}));
+        t.sent(3, pending);
+        let body = json!({"ok":true,"info":{"id":5,"username":"Sam","connectedMs":4000}});
+        assert_eq!(reply(&mut t, &mut view, 3, body), Some(Follow::Nothing));
+        assert_eq!(view.info.as_ref().map(|i| i.connected_ms), Some(4000));
+        assert!(view.info_at.is_some());
+        // No outcome when it works, and none when it is refused either.
+        assert!(view.result.is_none());
+        let (_, pending) = t.prepare(&mut view, Request::RefreshInfo(5)).unwrap();
+        t.sent(4, pending);
+        let refused = json!({"ok":false,"error":"not_found"});
+        assert_eq!(reply(&mut t, &mut view, 4, refused), Some(Follow::Nothing));
+        assert!(view.result.is_none());
+        assert_eq!(view.info.as_ref().map(|i| i.id), Some(5));
+        // The first ask still says when it fails.
+        let (_, pending) = t.prepare(&mut view, Request::Info(6)).unwrap();
+        t.sent(5, pending);
+        reply(
+            &mut t,
+            &mut view,
+            5,
+            json!({"ok":false,"error":"not_found"}),
+        );
+        assert!(view.result.as_ref().is_some_and(|(_, o)| !o.ok));
     }
 
     #[test]

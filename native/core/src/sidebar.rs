@@ -3,8 +3,8 @@ mod manage;
 pub(crate) use manage::refusal;
 pub use manage::{
     CATEGORY_ICONS, CHANNEL_PERMISSIONS, Change, ChangeResult, ChannelEdit, ChannelFile,
-    ChannelFiles, FileLimit, FileTransfer, FileUploader, Kind, NumberField, Override, Setup,
-    TextField, UploadProgress, upload_progress,
+    ChannelFiles, FileLimit, FileTransfer, FileUploader, Kind, NumberField, Override, PASSWORD_MAX,
+    Setup, TextField, UploadProgress, channel_password, upload_progress,
 };
 
 use crate::session::{Connected, Error};
@@ -34,6 +34,9 @@ struct Channel {
     screenshare: bool,
     #[serde(default)]
     audio_mode: Option<ChannelAudio>,
+    /// The server never sends the password itself, only that there is one.
+    #[serde(default)]
+    has_password: bool,
 }
 #[derive(Deserialize)]
 struct Category {
@@ -53,6 +56,8 @@ pub struct Details {
     pub bitrate: u32,
     pub screenshare: bool,
     pub audio_mode: Option<ChannelAudio>,
+    /// A voice channel that asks for a password to join (`channel.password`).
+    pub has_password: bool,
     pub can_manage_files: bool,
     pub can_upload_files: bool,
     pub overrides: Vec<Override>,
@@ -145,6 +150,7 @@ pub(crate) fn snapshot(hello: &Value, events: &[Value]) -> Result<Vec<Row>, Erro
             bitrate: ch.bitrate,
             screenshare: ch.screenshare,
             audio_mode: ch.audio_mode,
+            has_password: ch.has_password && ch.kind == Kind::Voice,
             can_manage_files: keys.contains("text.manage"),
             can_upload_files: keys.contains("text.attach"),
             overrides: overrides.remove(&ch.id).unwrap_or_default(),
@@ -231,6 +237,12 @@ mod tests {
         ] {
             assert!(snapshot(&hello, &[event]).is_err());
         }
+        let mut locked = hello.clone();
+        locked["channels"][0]["hasPassword"] = json!(true);
+        let rows = snapshot(&locked, &[]).unwrap();
+        assert!(matches!(&rows[1], Row::Voice { details, .. } if details.has_password));
+        assert!(matches!(&snapshot(&hello, &[]).unwrap()[1],
+            Row::Voice { details, .. } if !details.has_password));
         let duplicate = hello["channels"][0].clone();
         hello["channels"].as_array_mut().unwrap().push(duplicate);
         assert!(snapshot(&hello, &[]).is_err());

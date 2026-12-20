@@ -18,7 +18,7 @@ use gpui::{
     App, Context, Entity, FontWeight, IntoElement, Render, SharedString, Subscription, Window, div,
     prelude::*,
 };
-use invid_core::{community::Service, share::Local, voice::Command};
+use invid_core::{community::Service, share::Local};
 
 pub enum BarEvent {
     /// The person asked to see the server (`onOpen`).
@@ -181,6 +181,11 @@ impl VoiceBar {
         let deafened = voice.is_some_and(|v| v.deafened);
         let sharing = voice.is_some_and(|v| matches!(v.share.local, Local::Sharing { .. }));
         let can_share = view.is_some_and(share::can_share);
+        // How many watch, beside your LIVE badge, where the server counts
+        // (the share popover says "3 watching" in full).
+        let watchers = view
+            .filter(|_| sharing)
+            .and_then(|v| super::viewers::watching(v, v.board.standing.me));
         let media_on = voice.is_some_and(|v| v.secured && v.channel.is_some());
         let icon_colour = if lost {
             theme::DANGER_TEXT
@@ -273,6 +278,13 @@ impl VoiceBar {
                                 .color(theme::WHITE),
                         ),
                 )
+            })
+            .when_some(watchers, |d, names| {
+                d.child(super::viewers::badge(
+                    "voicebar-viewers",
+                    &names,
+                    theme::TEXT_2,
+                ))
             });
         // `.voicebar .icon-button.is-off`: crossed out and red, hovered
         // too; disabled, grey (an admin's mute, or the connection lost).
@@ -439,7 +451,7 @@ impl VoiceBar {
                             "Join {name} here, taking voice from your other device"
                         ))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.session.read(cx).send(Command::Join(id.clone()))
+                            this.session.update(cx, |s, cx| s.join(id.clone(), cx))
                         })),
                 )
             })

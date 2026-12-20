@@ -16,6 +16,7 @@ pub mod model;
 pub mod mute;
 pub mod panels;
 pub mod pictures;
+pub mod pip;
 #[cfg(target_os = "linux")]
 pub mod portal;
 pub mod roles;
@@ -29,6 +30,7 @@ pub mod sounds;
 pub mod stage;
 pub mod style;
 pub mod video;
+pub mod viewers;
 pub mod voice_bar;
 
 pub use screen::VoiceScreen;
