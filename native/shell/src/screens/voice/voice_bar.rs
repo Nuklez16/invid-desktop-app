@@ -181,6 +181,11 @@ impl VoiceBar {
         let deafened = voice.is_some_and(|v| v.deafened);
         let sharing = voice.is_some_and(|v| matches!(v.share.local, Local::Sharing { .. }));
         let can_share = view.is_some_and(share::can_share);
+        // How many watch, beside your LIVE badge, where the server counts
+        // (the share popover says "3 watching" in full).
+        let watchers = view
+            .filter(|_| sharing)
+            .and_then(|v| super::viewers::watching(v, v.board.standing.me));
         let media_on = voice.is_some_and(|v| v.secured && v.channel.is_some());
         let icon_colour = if lost {
             theme::DANGER_TEXT
@@ -273,6 +278,13 @@ impl VoiceBar {
                                 .color(theme::WHITE),
                         ),
                 )
+            })
+            .when_some(watchers, |d, names| {
+                d.child(super::viewers::badge(
+                    "voicebar-viewers",
+                    &names,
+                    theme::TEXT_2,
+                ))
             });
         // `.voicebar .icon-button.is-off`: crossed out and red, hovered
         // too; disabled, grey (an admin's mute, or the connection lost).

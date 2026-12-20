@@ -88,6 +88,14 @@ _Avoid_: Lobby, home channel
 The screen or window a person shares. Picked in the app on Windows, or by the system's picker where the app can't list them.
 _Avoid_: Display, monitor, capture target
 
+**Viewers**:
+The people watching a screen share now, in the sharer's **Channel**, each counted once however many **Devices** they watch on. Shown as an eye and a number on the share, with their names on hover, and to the sharer as "3 watching". Needs the `share.viewers` **Feature**.
+_Avoid_: Audience, spectators, watchers
+
+**Picture-in-picture**:
+A screen share in its own small window, apart from the app's window, so it can be watched over other apps. The share stays watched, and so counted among the **Viewers**. On Windows it stays above other windows.
+_Avoid_: Mini player, overlay (popping a share out is how it gets there)
+
 **Voice pass**:
 A short-lived statement from Invid.au of who a person is, made out to one **Voice server**. It is how the server knows the person's name without ever seeing their Invid session.
 _Avoid_: Token, ticket, login

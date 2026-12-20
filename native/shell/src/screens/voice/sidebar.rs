@@ -959,7 +959,8 @@ impl VoiceScreen {
             Vec::new()
         };
         // A password doesn't stop a double-click: joining asks for it.
-        let keyed = c.voice && c.details.has_password && view.community.server.has("channel.password");
+        let keyed =
+            c.voice && c.details.has_password && view.community.server.has("channel.password");
         let limit = if c.voice && view.community.server.has("channel.limit") {
             c.details.user_limit
         } else {
@@ -1023,8 +1024,7 @@ impl VoiceScreen {
             .tooltip(crate::ui::tooltip(title))
             .on_click(cx.listener(move |this, e: &gpui::ClickEvent, _, cx| {
                 if voice && e.click_count() >= 2 && !mine && !locked {
-                    this.session
-                        .update(cx, |s, cx| s.join(dbl_id.clone(), cx));
+                    this.session.update(cx, |s, cx| s.join(dbl_id.clone(), cx));
                     return;
                 }
                 let id = click_id.clone();
@@ -1272,6 +1272,17 @@ impl VoiceScreen {
                 .and_then(style::hex_colour)
         };
         let status = model::member_status(m, elsewhere, timed_out, speaking, keys);
+        // Sharing their screen in your channel, and who watches.
+        let live = in_mine
+            && if me {
+                matches!(
+                    view.voice.share.local,
+                    invid_core::share::Local::Sharing { .. }
+                )
+            } else {
+                view.voice.share.sharers.contains(&m.id)
+            };
+        let watchers = live.then(|| super::viewers::watching(view, m.id)).flatten();
         let held = self.drag.member == Some(m.id);
         let picture = self.avatar(m.avatar.as_deref(), cx);
         let id = m.id;
@@ -1401,6 +1412,34 @@ impl VoiceScreen {
                         )
                         .child("Other device"),
                 )
+            })
+            .when(live, |d| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("vmember-live-{id}")))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .h(theme::sp(16.))
+                        .px(theme::sp(4.))
+                        .rounded(theme::RADIUS_CONTROL)
+                        .bg(theme::ACCENT)
+                        .tooltip(crate::ui::tooltip("Sharing their screen"))
+                        .child(
+                            crate::ui::Spaced::new("LIVE")
+                                .size(theme::sp(9.))
+                                .weight(FontWeight::BOLD)
+                                .tracking(0.1)
+                                .color(theme::WHITE),
+                        ),
+                )
+            })
+            .when_some(watchers, |d, names| {
+                d.child(super::viewers::badge(
+                    SharedString::from(format!("vmember-viewers-{id}")),
+                    &names,
+                    theme::TEXT_3,
+                ))
             })
             .when(timed_out, |d| {
                 d.child(Icon::new("timer").size(theme::sp(14.)).color(theme::WARN))
