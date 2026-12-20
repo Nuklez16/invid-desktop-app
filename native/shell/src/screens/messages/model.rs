@@ -450,6 +450,8 @@ pub struct Messenger {
     followed: Option<(String, bool)>,
     /// A refresh asked for by the website, waiting a moment for more.
     refresh_soon: Option<Task<()>>,
+    /// The newest message said to be seen, per conversation.
+    seen_sent: HashMap<String, u64>,
     /// Who is typing in each conversation, by name, and when that was said.
     pub typing: HashMap<String, (Vec<String>, Instant)>,
 }
@@ -550,6 +552,7 @@ impl Messenger {
             live_task: None,
             followed: None,
             refresh_soon: None,
+            seen_sent: HashMap::new(),
             typing: HashMap::new(),
         }
     }
@@ -765,6 +768,20 @@ impl Messenger {
         }
     }
 
+    /// The newest message from someone else in the open conversation, read
+    /// while it is showing: tell the website live, once per message.
+    pub fn seen(&mut self, id: &str, message: u64) {
+        let Some(live) = &self.live else { return };
+        if !self.reading.load(Ordering::Relaxed)
+            || self.followed.as_ref().is_none_or(|(f, _)| f != id)
+            || self.seen_sent.get(id).is_some_and(|sent| *sent >= message)
+        {
+            return;
+        }
+        self.seen_sent.insert(id.to_owned(), message);
+        live.seen(id.to_owned(), message);
+    }
+
     /// The message went, or the box emptied.
     pub fn stop_typing(&self) {
         if let Some(live) = &self.live {
@@ -775,7 +792,7 @@ impl Messenger {
     /// Who is typing in a conversation, as a line to show.
     pub fn typing_line(&self, id: &str) -> Option<String> {
         let (names, _) = self.typing.get(id)?;
-        crate::screens::voice::lines::typing_text(names)
+        logic::typing_text(names)
     }
 
     /// Ask for the summary again now (after something read or answered).

@@ -310,7 +310,8 @@ impl Sidebar {
                     .then(|| m.drafts.get(&id).map(|d| d.trim().to_owned()))
                     .flatten()
                     .filter(|d| !d.is_empty());
-                let typing = m.typing_line(&id);
+                // The open conversation shows it in its own header instead.
+                let typing = (!selected).then(|| m.typing_line(&id)).flatten();
                 let me = m.me.id;
                 let pictures = m.pictures.clone();
                 self.row(

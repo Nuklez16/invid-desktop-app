@@ -21,11 +21,11 @@ use crate::{
     },
 };
 use gpui::{
-    AnyElement, App, AppContext, ClickEvent, ClipboardEntry, ClipboardItem, Context, Entity,
-    ExternalPaths, FocusHandle, Focusable, FontStyle, FontWeight, HighlightStyle, ImageSource,
-    InteractiveText, IntoElement, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton,
-    Pixels, Point, Render, RenderImage, SharedString, StyledText, Task, UnderlineStyle, Window,
-    div, img, list, point, prelude::*, relative,
+    AnimationExt, AnyElement, App, AppContext, ClickEvent, ClipboardEntry, ClipboardItem, Context,
+    Entity, ExternalPaths, FocusHandle, Focusable, FontStyle, FontWeight, HighlightStyle,
+    ImageSource, InteractiveText, IntoElement, KeyDownEvent, ListAlignment, ListOffset, ListState,
+    MouseButton, Pixels, Point, Render, RenderImage, SharedString, StyledText, Task,
+    UnderlineStyle, Window, div, img, list, point, prelude::*, relative,
 };
 use invid_core::{
     inbox::{
@@ -509,6 +509,18 @@ impl ThreadView {
             self.messenger.update(cx, |m, cx| m.changed(cx));
         }
         self.newest = latest;
+        // Read with the window in front: say so live, as the website does,
+        // so the other person's "Seen" moves at once.
+        if let Some(theirs) = thread
+            .messages
+            .iter()
+            .rev()
+            .find(|m| !m.system && m.sender_id.is_some_and(|s| s != me))
+            .map(|m| m.id)
+        {
+            let id = self.id.clone();
+            self.messenger.update(cx, |m, _| m.seen(&id, theirs));
+        }
         self.thread = Some(thread);
         self.fetch_pictures(cx);
         self.relayout(cx);
@@ -564,13 +576,13 @@ impl ThreadView {
         !self.needle.trim().is_empty()
     }
 
-    fn others(&self, cx: &App) -> Vec<u64> {
+    fn others(&self, cx: &App) -> Vec<(u64, String)> {
         let me = self.me(cx);
         self.thread
             .iter()
             .flat_map(|t| t.participants.iter())
             .filter(|p| p.id != me && !p.is_me)
-            .map(|p| p.id)
+            .map(|p| (p.id, p.username.clone()))
             .collect()
     }
 
@@ -585,7 +597,7 @@ impl ThreadView {
         }
     }
 
-    fn seen(&self, cx: &App) -> Option<String> {
+    fn seen(&self, cx: &App) -> Option<(bool, String)> {
         let t = self.thread.as_ref()?;
         logic::seen_text(
             &self.entries,
@@ -1789,7 +1801,7 @@ impl ThreadView {
             }
             Line::Message(i, head) => self.message(i, head, window, cx),
             Line::Seen => {
-                let text = self.seen(cx).unwrap_or_default();
+                let (seen, text) = self.seen(cx).unwrap_or_default();
                 div()
                     .flex()
                     .items_center()
@@ -1800,7 +1812,11 @@ impl ThreadView {
                     .pl(sp(68.))
                     .text_size(theme::TEXT_META)
                     .text_color(theme::TEXT_3)
-                    .child(Icon::new("done_all").size(sp(14.)).color(theme::ONLINE))
+                    .child(
+                        Icon::new(if seen { "done_all" } else { "done" })
+                            .size(sp(14.))
+                            .color(if seen { theme::ONLINE } else { theme::TEXT_3 }),
+                    )
                     .child(text)
                     .into_any_element()
             }
@@ -1974,7 +1990,12 @@ impl ThreadView {
                     div()
                         .id(("dm-author", i))
                         .font_weight(FontWeight::BOLD)
-                        .when(mine, |d| d.text_color(theme::ACCENT_TEXT))
+                        // As on the website: red for you, white for them.
+                        .text_color(if mine {
+                            theme::ACCENT_TEXT
+                        } else {
+                            theme::TEXT
+                        })
                         .when_some(m.sender_id.filter(|id| *id != 0), |d, id| {
                             d.keyboard()
                                 .role(gpui::Role::Button)
@@ -2393,7 +2414,9 @@ impl ThreadView {
         let row = m.row(&self.id).cloned();
         let details_open = m.details_open;
         let pictures = m.pictures.clone();
+        let typing_sub = m.typing_line(&self.id);
         let sub = match &self.thread {
+            _ if typing_sub.is_some() => typing_sub.clone().unwrap_or_default(),
             None => String::new(),
             Some(t) if group => format!("{} members", t.participants.len()),
             Some(_) => other
@@ -2540,7 +2563,12 @@ impl ThreadView {
                     .child(
                         div()
                             .text_size(theme::TEXT_META)
-                            .text_color(theme::TEXT_3)
+                            // Red while someone types, as on the website.
+                            .text_color(if typing_sub.is_some() {
+                                theme::ACCENT_TEXT
+                            } else {
+                                theme::TEXT_3
+                            })
                             .truncate()
                             .child(sub),
                     ),
@@ -2861,30 +2889,33 @@ impl ThreadView {
                         .children(rows),
                 )
         });
-        // Who is typing sits in the space under the box, so it moves nothing.
-        let typing = self.messenger.read(cx).typing_line(&self.id).map(|line| {
-            div()
-                .id("dm-typing")
-                .role(gpui::Role::Status)
-                .absolute()
-                .bottom_0()
-                .left(sp(20.))
-                .right(sp(20.))
-                .h(sp(16.))
-                .flex()
-                .items_center()
-                .truncate()
-                .text_size(theme::TEXT_META)
-                .text_color(theme::TEXT_2)
-                .child(line)
-        });
+        // Who is typing, as on the website: a slot above the box that is
+        // always there, so nothing moves when it fills.
+        let typing = self.messenger.read(cx).typing_line(&self.id);
+        let still = cx.reduce_motion();
+        let typing = div()
+            .id("dm-typing")
+            .role(gpui::Role::Status)
+            .h(sp(24.))
+            // Lined up with message text (20 + 36 + 12 = 68 from the edge).
+            .pl(sp(52.))
+            .pr(sp(4.))
+            .flex()
+            .items_center()
+            .gap(sp(8.))
+            .text_size(theme::TEXT_META)
+            .text_color(theme::TEXT_3)
+            .when_some(typing, |d, line| {
+                d.child(typing_dots(still))
+                    .child(div().min_w_0().truncate().child(line))
+            });
         div()
             .relative()
             .flex_none()
             .px(sp(16.))
             .pb(sp(16.))
+            .child(typing)
             .children(mentions)
-            .children(typing)
             .child(
                 div()
                     .overflow_hidden()
@@ -3476,4 +3507,34 @@ impl ThreadView {
             Picture::Failed => None,
         }
     }
+}
+
+/// Three dots pulsing one after another, as the website's typing indicator
+/// (6 px, a second a cycle, each 0.2 s behind the last).
+fn typing_dots(still: bool) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(sp(3.))
+        .children((0..3usize).map(move |n| {
+            let dot = div().size(sp(6.)).rounded_full().bg(theme::TEXT_3);
+            if still {
+                return dot.opacity(0.7).into_any_element();
+            }
+            dot.with_animation(
+                ("typing-dot", n),
+                gpui::Animation::new(std::time::Duration::from_secs(1))
+                    .repeat()
+                    .with_max_fps(30.),
+                move |dot, progress| {
+                    let phase = (progress - n as f32 * 0.2).rem_euclid(1.);
+                    // 0.35 at the ends, 1 halfway, eased.
+                    let rise = 1. - (2. * phase - 1.).abs();
+                    let eased = rise * rise * (3. - 2. * rise);
+                    dot.opacity(0.35 + 0.65 * eased)
+                },
+            )
+            .into_any_element()
+        }))
 }
