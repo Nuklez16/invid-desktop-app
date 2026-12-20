@@ -282,6 +282,11 @@ struct Pending {
 pub(crate) struct Moderation {
     pending: HashMap<u64, Pending>,
     seq: u64,
+    /// Whether the server log knows who was already online on this
+    /// connection. A server whose hello lists nobody sends everyone in its
+    /// first `presence` instead, and that list is where the log starts, not
+    /// a list of arrivals.
+    log_known: bool,
 }
 
 impl Moderation {

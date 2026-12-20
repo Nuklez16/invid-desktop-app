@@ -179,9 +179,17 @@ impl Moderation {
         view.board
             .log
             .push(LogKind::People, "link", format!("Connected to {name}"));
+        self.log_known = hello["members"]
+            .as_array()
+            .is_some_and(|members| !members.is_empty());
     }
 
     pub(crate) fn log_presence(&mut self, view: &mut View, next: Arc<Vec<Member>>, event: &Value) {
+        if !std::mem::replace(&mut self.log_known, true) {
+            // Everyone here was already here: nobody connected or joined.
+            view.members = next;
+            return;
+        }
         let before: HashMap<_, _> = view
             .members
             .iter()
@@ -445,6 +453,12 @@ mod tests {
         };
         let mut mod_actions = Moderation::default();
         mod_actions.log_start(&mut view, &json!({"server":{"name":"Test"}}));
+        // The first list is who was already here, with nobody in it yet.
+        mod_actions.log_presence(
+            &mut view,
+            Arc::default(),
+            &json!({"event":"presence","members":[]}),
+        );
         let mut member = json!({"id":3, "username":"Sam", "devices":1, "muted":false,
             "deafened":false, "serverMuted":false, "away":false, "admin":false});
         for (key, value) in [
@@ -500,6 +514,74 @@ mod tests {
         assert_eq!(view.board.log.entries.len(), 200);
         assert_eq!(view.board.log.entries.front().unwrap().seq, 13);
         assert_eq!(view.board.log.entries.back().unwrap().seq, 212);
+    }
+
+    #[test]
+    fn people_already_online_when_you_connect_are_not_logged_as_arriving() {
+        let mut view = View {
+            channels: vec![Row::Voice {
+                id: "lobby".into(),
+                name: "Lobby".into(),
+                details: Default::default(),
+                can_connect: true,
+                can_speak: true,
+            }]
+            .into(),
+            members: Default::default(),
+            board: Default::default(),
+            text: Default::default(),
+            voice: Default::default(),
+            community: Default::default(),
+        };
+        let person = |id: u64, name: &str, channel: Option<&str>| {
+            json!({"id":id, "username":name, "channelId":channel, "devices":1,
+                "muted":false, "deafened":false, "serverMuted":false, "away":false,
+                "admin":false})
+        };
+        let mut log = Moderation::default();
+        let presence = |log: &mut Moderation, view: &mut View, members: Value| {
+            let event = json!({"event":"presence","members":members});
+            let next = crate::session::members(&event["members"]).unwrap();
+            log.log_presence(view, next, &event);
+        };
+        let lines = |view: &View| {
+            (view.board.log.entries.iter())
+                .map(|entry| entry.line(1))
+                .collect::<Vec<_>>()
+        };
+        // The native server's hello lists nobody; its first presence lists
+        // everyone, Ana and Ben already sitting in Lobby.
+        log.log_start(&mut view, &json!({"server":{"name":"Test"},"members":[]}));
+        let here = json!([
+            person(1, "Me", None),
+            person(2, "Ana", Some("lobby")),
+            person(3, "Ben", Some("lobby")),
+        ]);
+        presence(&mut log, &mut view, here.clone());
+        assert_eq!(lines(&view), ["Connected to Test"]);
+        assert_eq!(view.members.len(), 3);
+        // From then on, real changes are logged.
+        let mut moved = here.clone();
+        moved[0]["channelId"] = json!("lobby");
+        moved.as_array_mut().unwrap().push(person(4, "Cara", None));
+        presence(&mut log, &mut view, moved);
+        assert_eq!(
+            lines(&view),
+            ["Connected to Test", "You joined Lobby", "Cara connected"]
+        );
+        // A hello that lists everyone is already the starting point, and
+        // a reconnect starts again from its own hello (whose members the
+        // session takes as the list, before the log starts).
+        view.members = crate::session::members(&here).unwrap();
+        log.log_start(
+            &mut view,
+            &json!({"server":{"name":"Test"},"members":here.clone()}),
+        );
+        let before = view.board.log.entries.len();
+        let mut back = here.clone();
+        back.as_array_mut().unwrap().push(person(5, "Dee", None));
+        presence(&mut log, &mut view, back);
+        assert_eq!(lines(&view)[before..], ["Dee connected"]);
     }
 
     #[test]
