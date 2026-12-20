@@ -65,6 +65,7 @@ pub const SCENES: &[&str] = &[
     "voice-holding-member",
     "voice-share-picker",
     "voice-custom-emoji",
+    "voice-emoji-suggestions",
     "voice-stress",
     "voice-stress-scroll",
     "voice-settings-capture",
@@ -984,7 +985,7 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
             as_me(&mut view, 1);
             (fns(), Some(live(view, None)), None)
         }
-        "voice-custom-emoji" => {
+        "voice-custom-emoji" | "voice-emoji-suggestions" => {
             // No 1.0.0 reference: the server's own emoji in text, alone
             // (large), in a reaction and in the picker.
             let mut view = server_view();
@@ -1204,6 +1205,16 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         chat.update(cx, |c, cx| {
             c.emoji_menu(point(px(900.), px(420.)), window, cx)
         });
+    }
+    if state == "voice-emoji-suggestions" {
+        // `:pa` typed: the server's party, then standard emoji, as a list
+        // the width of the message box.
+        let pictures = screen.read(cx).session.read(cx).pictures.clone();
+        pictures.update(cx, |p, _| {
+            p.insert("emoji:e1".into(), solid(32, 32, [0x2b, 0xb3, 0xf4, 0xff]));
+        });
+        let chat = screen.read(cx).chat().clone();
+        chat.update(cx, |c, cx| c.type_for_test(":pa", cx));
     }
     if matches!(state, "polish-category-image" | "polish-category-edit") {
         // Iconic's own picture: a dark red square.

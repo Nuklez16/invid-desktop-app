@@ -110,6 +110,34 @@ struct Audio {
     _tick: Task<()>,
 }
 
+/// A match in the `@` or `:` picker: what it shows, what it types, and the
+/// picture before it.
+#[derive(Clone, Debug)]
+pub(super) struct Pick {
+    pub(super) label: String,
+    pub(super) insert: String,
+    pub(super) icon: PickIcon,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum PickIcon {
+    None,
+    /// A standard emoji.
+    Glyph(&'static str),
+    /// The server's own emoji, by ID.
+    Emoji(String),
+}
+
+impl Pick {
+    fn plain(label: String, insert: String) -> Self {
+        Self {
+            label,
+            insert,
+            icon: PickIcon::None,
+        }
+    }
+}
+
 pub struct Chat {
     pub(super) session: Entity<VoiceSession>,
     /// Text selected with the pointer across messages (`ui::selectable`).
@@ -147,7 +175,9 @@ pub struct Chat {
     lightbox: Option<(Vec<Key>, usize)>,
     audio: Option<Audio>,
     /// The `@` or `:` picker's matches and which is chosen.
-    picker: Option<(Vec<(String, String)>, usize)>,
+    picker: Option<(Vec<Pick>, usize)>,
+    /// The picker's heading: "Emoji matching :top".
+    picker_heading: Option<String>,
     typing_sent: Option<Instant>,
     /// New messages below while scrolled up.
     unseen: usize,
@@ -270,6 +300,7 @@ impl Chat {
             lightbox: None,
             audio: None,
             picker: None,
+            picker_heading: None,
             typing_sent: None,
             unseen: 0,
             stage,
@@ -510,23 +541,24 @@ impl Chat {
             return;
         };
         self.picker = None;
+        self.picker_heading = None;
         if let Some((_, word)) = lines::token_before(&text, caret, '@') {
             let word = word.to_lowercase();
-            let mut found: Vec<(String, String)> = view
+            let mut found: Vec<Pick> = view
                 .members
                 .iter()
                 .filter(|m| m.username.to_lowercase().starts_with(&word))
-                .map(|m| (m.username.clone(), format!("<@{}> ", m.id)))
+                .map(|m| Pick::plain(m.username.clone(), format!("<@{}> ", m.id)))
                 .take(8)
                 .collect();
             for r in &view.community.roles {
                 if r.mentionable && r.name.to_lowercase().starts_with(&word) && found.len() < 8 {
-                    found.push((r.name.clone(), format!("<@&{}> ", r.id)));
+                    found.push(Pick::plain(r.name.clone(), format!("<@&{}> ", r.id)));
                 }
             }
             for name in ["everyone", "here"] {
                 if name.starts_with(&word) && found.len() < 8 {
-                    found.push((name.into(), format!("@{name} ")));
+                    found.push(Pick::plain(name.into(), format!("@{name} ")));
                 }
             }
             if !found.is_empty() {
@@ -541,18 +573,28 @@ impl Chat {
                 .iter()
                 .map(|e| e.name.clone())
                 .collect();
-            let found: Vec<(String, String)> = lines::emoji_matches(word, &custom)
+            let found: Vec<Pick> = lines::emoji_matches(word, &custom)
                 .into_iter()
                 .map(|(name, glyph)| {
-                    let label = match glyph {
-                        Some(g) => format!("{g}  :{name}:"),
-                        None => format!(":{name}:"),
+                    let icon = match glyph {
+                        Some(g) => PickIcon::Glyph(g),
+                        None => view
+                            .community
+                            .emojis
+                            .iter()
+                            .find(|e| e.name == name)
+                            .map_or(PickIcon::None, |e| PickIcon::Emoji(e.id.clone())),
                     };
-                    (label, format!(":{name}: "))
+                    Pick {
+                        label: format!(":{name}:"),
+                        insert: format!(":{name}: "),
+                        icon,
+                    }
                 })
                 .collect();
             if !found.is_empty() {
                 self.picker = Some((found, 0));
+                self.picker_heading = Some(format!("Emoji matching :{word}"));
             }
         }
     }
@@ -561,7 +603,7 @@ impl Chat {
         let Some((found, _)) = self.picker.take() else {
             return;
         };
-        let Some((_, insert)) = found.get(index).cloned() else {
+        let Some(Pick { insert, .. }) = found.get(index).cloned() else {
             return;
         };
         let field = self.composer.read(cx);
@@ -2567,6 +2609,14 @@ impl Chat {
     /// The emoji picker: the server's own first, then the standard ones.
     /// Scrolls the Members panel by `delta` and the messages, which start
     /// at the newest, the other way (previews that measure scrolling).
+    /// Puts `text` in the message box as if typed, opening any picker
+    /// (previews).
+    pub(super) fn type_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.composer.update(cx, |f, cx| f.set_value(text, cx));
+        self.update_picker(cx);
+        cx.notify();
+    }
+
     pub(super) fn scroll_for_test(&mut self, delta: gpui::Pixels, cx: &mut Context<Self>) {
         self.list.scroll_by(delta);
         self.members_list.scroll_by(-delta);
@@ -2719,19 +2769,93 @@ impl Chat {
             })
             .collect();
         let typing = lines::typing_text(&typing);
+        // As Discord's: the width of the message box, a heading for emoji,
+        // and each match after its picture.
+        let session = self.session.clone();
+        let heading = self.picker_heading.clone();
         let picker = self.picker.clone().map(|(found, chosen)| {
+            // Just above the message box, over the typing line.
             let mut list = popover_surface()
                 .absolute()
-                .bottom(theme::sp(52.))
-                .left(theme::sp(16.))
-                .w(theme::sp(280.))
+                .bottom(gpui::relative(1.))
+                .mb(theme::sp(8.))
+                .left_0()
+                .right_0()
                 .p(theme::sp(4.))
                 .id("vrole-4-1525")
-                .role(gpui::Role::ListBox);
-            for (i, (label, _)) in found.iter().enumerate() {
+                .role(gpui::Role::ListBox)
+                .when_some(heading, |d, h| {
+                    d.child(
+                        div()
+                            .px(theme::sp(8.))
+                            .pt(theme::sp(6.))
+                            .pb(theme::sp(4.))
+                            .text_size(theme::TEXT_META)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::TEXT_3)
+                            .child(h),
+                    )
+                });
+            for (i, pick) in found.iter().enumerate() {
+                let icon = match &pick.icon {
+                    PickIcon::None => None,
+                    PickIcon::Glyph(g) => Some(
+                        div()
+                            .text_size(theme::sp(18.))
+                            .line_height(theme::sp(20.))
+                            .child(*g)
+                            .into_any_element(),
+                    ),
+                    PickIcon::Emoji(id) => Some(
+                        super::pictures::server_picture(
+                            &session,
+                            invid_core::text::ServerPicture::Emoji(id.clone()),
+                            &format!("emoji:{id}"),
+                            cx,
+                        )
+                        .map_or_else(
+                            || div().into_any_element(),
+                            |p| {
+                                img(p)
+                                    .size(theme::sp(20.))
+                                    .object_fit(gpui::ObjectFit::Contain)
+                                    .into_any_element()
+                            },
+                        ),
+                    ),
+                };
+                let active = i == chosen;
                 list = list.child(
-                    MenuRow::new(("vpick", i), label.clone())
-                        .active(i == chosen)
+                    div()
+                        .id(("vpick", i))
+                        .role(gpui::Role::ListBoxOption)
+                        .aria_label(SharedString::from(pick.label.clone()))
+                        .flex()
+                        .items_center()
+                        .gap(theme::sp(8.))
+                        .h(theme::sp(32.))
+                        .px(theme::sp(8.))
+                        .rounded(theme::RADIUS_CONTROL)
+                        .cursor_pointer()
+                        .text_size(theme::TEXT_CONTROL)
+                        .text_color(if active { theme::TEXT } else { theme::TEXT_2 })
+                        .when(active, |d| d.bg(theme::CONTROL_HOVER))
+                        .children(icon.map(|i| {
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .size(theme::sp(20.))
+                                .child(i)
+                        }))
+                        .child(div().min_w_0().truncate().child(pick.label.clone()))
+                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            if *hovered && let Some((_, chosen)) = &mut this.picker {
+                                *chosen = i;
+                                cx.notify();
+                            }
+                        }))
                         .on_click(cx.listener(move |this, _, _, cx| this.pick(i, cx))),
                 );
             }
@@ -2795,7 +2919,6 @@ impl Chat {
             .flex_none()
             .px(theme::sp(16.))
             .pb(theme::sp(16.))
-            .children(picker)
             .when_some(mode, |d, (_, words)| {
                 d.child(
                     div()
@@ -2834,6 +2957,7 @@ impl Chat {
             )
             .child(
                 div()
+                    .relative()
                     .flex()
                     .flex_col()
                     .rounded(theme::RADIUS_PANEL)
@@ -2846,6 +2970,7 @@ impl Chat {
                     })
                     // `.chat__box:focus-within`: the soft ring outside.
                     .when(focused, |d| d.shadow(theme::focus_ring()))
+                    .children(picker)
                     .children(tray)
                     .child(
                         div()
@@ -3410,7 +3535,7 @@ mod tests {
         let found = chat.read_with(cx, |c, _| c.picker.clone().unwrap().0);
         assert!(found.len() > 1);
         cx.simulate_keystrokes("down enter");
-        assert_eq!(text(&chat, cx), format!("\u{1f600} é {}", found[1].1));
+        assert_eq!(text(&chat, cx), format!("\u{1f600} é {}", found[1].insert));
         assert!(sent(&chat, cx).is_empty());
         cx.simulate_input(":sm");
         cx.simulate_keystrokes("escape enter");

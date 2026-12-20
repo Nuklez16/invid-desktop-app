@@ -361,17 +361,22 @@ pub fn reactor_names(names: &[String]) -> String {
 /// The emoji matching a `:shortcut` being typed: custom first, then standard.
 pub fn emoji_matches(prefix: &str, custom: &[String]) -> Vec<(String, Option<&'static str>)> {
     let prefix = prefix.to_lowercase();
-    let mut out: Vec<(String, Option<&'static str>)> = custom
-        .iter()
-        .filter(|n| n.starts_with(&prefix))
-        .map(|n| (n.clone(), None))
+    // Names starting with what is typed, then names containing it, as
+    // Discord lists them; the server's own first within each.
+    let named = || {
+        custom.iter().map(|n| (n.clone(), None)).chain(
+            STANDARD_EMOJI
+                .iter()
+                .map(|(n, g)| ((*n).to_owned(), Some(*g))),
+        )
+    };
+    let mut out: Vec<(String, Option<&'static str>)> = named()
+        .filter(|(n, _)| n.to_lowercase().starts_with(&prefix))
         .collect();
-    out.extend(
-        STANDARD_EMOJI
-            .iter()
-            .filter(|(n, _)| n.starts_with(&prefix))
-            .map(|(n, g)| ((*n).to_owned(), Some(*g))),
-    );
+    out.extend(named().filter(|(n, _)| {
+        let n = n.to_lowercase();
+        !n.starts_with(&prefix) && n.contains(&prefix)
+    }));
     out.truncate(8);
     out
 }
@@ -456,6 +461,19 @@ mod tests {
 
     fn none(_: &str) -> bool {
         false
+    }
+
+    #[test]
+    fn emoji_matches_list_prefixes_then_names_containing_it() {
+        let custom = vec!["laptop_party".to_owned(), "LapCat".to_owned()];
+        let found: Vec<String> = emoji_matches("lap", &custom)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(found[..2], ["laptop_party", "LapCat"]);
+        let found = emoji_matches("top", &custom);
+        assert_eq!(found[0], ("laptop_party".to_owned(), None));
+        assert!(found.len() <= 8);
     }
 
     #[test]
