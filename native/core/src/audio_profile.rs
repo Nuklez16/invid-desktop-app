@@ -113,12 +113,15 @@ pub struct AudioPrefs {
     /// dB, the voice activation threshold.
     pub sensitivity: i16,
     pub auto_sensitivity: bool,
-    #[serde(skip)]
+    /// Kept across restarts; older saves have none.
+    #[serde(default)]
     pub quiet: QuietShares,
 }
 
-/// Local playback choices only, forgotten on exit.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Stream sound turned off for this device: every share's, or some
+/// people's. Saved with the other audio choices.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct QuietShares {
     pub all: bool,
     pub users: BTreeSet<u64>,
@@ -268,13 +271,10 @@ impl NativeProfile {
 
     /// The audio choices last saved, else the defaults.
     pub fn audio_prefs(&self) -> AudioPrefs {
-        let mut a = load(&self.root).audio;
-        a.quiet = self.quiet.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        a
+        load(&self.root).audio
     }
 
     pub fn save_audio_prefs(&self, audio: &AudioPrefs) -> io::Result<()> {
-        *self.quiet.lock().unwrap_or_else(|e| e.into_inner()) = audio.quiet.clone();
         let saved = load(&self.root);
         store(
             &self.root,
@@ -427,6 +427,11 @@ mod tests {
         };
         audio.set_user_volume(7, 1.5);
         assert!(audio.toggle_user_mute(9));
+        // Stream sound turned off stays off after a restart.
+        audio.quiet = QuietShares {
+            all: true,
+            users: [4].into(),
+        };
         store(
             dir.path(),
             &Saved {
