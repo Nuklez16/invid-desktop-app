@@ -403,6 +403,7 @@ fn launch(
                     });
                 }
                 window.set_window_title("Invid");
+                invid_shell::root::match_frame(window);
                 let tracker = invid_shell::window_state::Tracker::new(window, cx, state_dir);
                 let root = wire_messages(window, &running, tracker, cx);
                 alerts::opened(window, cx);

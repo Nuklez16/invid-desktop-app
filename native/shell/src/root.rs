@@ -49,6 +49,24 @@ pub fn window_options(bounds: WindowBounds, app_id: Option<String>) -> WindowOpt
     }
 }
 
+/// Outline a window made from [`window_options`] in the app's own border
+/// colour on Windows 11, rather than the Windows accent (see
+/// `invid_taskbar::border_color`). Call it once the window is open.
+pub fn match_frame(window: &Window) {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::HasWindowHandle;
+        let c = theme::BORDER;
+        let channel = |v: f32| (v * 255.0).round() as u32;
+        let rgb = (channel(c.r) << 16) | (channel(c.g) << 8) | channel(c.b);
+        if let Ok(handle) = HasWindowHandle::window_handle(window) {
+            invid_taskbar::border_color(handle, rgb);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = window;
+}
+
 impl Root {
     /// `messages` is the screen for messages mode (and for voice mode until
     /// one is given with [`Root::set_voice`]).
