@@ -5,8 +5,7 @@ use crate::{
     session::Connected,
 };
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::{Request, body::Bytes, client::conn::http1};
-use hyper_util::rt::TokioIo;
+use hyper::{Request, body::Bytes};
 use invid_devices::protection::protect;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -261,51 +260,69 @@ impl Site {
         access: Option<&str>,
     ) -> Result<Option<Bytes>, Error> {
         timeout(deadline, async {
-            let tls = site_tls().await?;
             let mut request = Request::builder()
                 .method(method)
                 .uri(uri)
                 .header("Host", HOST)
                 .header("Accept", accept)
-                .header("Content-Type", content_type)
-                .header("Connection", "close");
+                .header("Content-Type", content_type);
             if let Some(token) = access {
                 let mut value = hyper::header::HeaderValue::from_str(&format!("Bearer {token}"))
                     .map_err(|_| Error::Invalid)?;
                 value.set_sensitive(true);
                 request = request.header("Authorization", value);
             }
-            let request = request.body(Full::new(bytes)).map_err(|_| Error::Invalid)?;
-            let (mut tx, conn) = http1::Builder::new()
-                .max_headers(64)
-                .max_buf_size(16384)
-                .handshake(TokioIo::new(tls))
-                .await
-                .map_err(|_| Error::Network)?;
-            let _driver = Driver(tokio::spawn(conn).abort_handle());
-            let reply = tx.send_request(request).await.map_err(|_| Error::Network)?;
+            let mut request = request.body(Full::new(bytes)).map_err(|_| Error::Invalid)?;
+            // An idle connection first; one the website closed meanwhile
+            // gives the request back unsent, and it goes on a new one.
+            let (mut conn, reply) = loop {
+                let (mut conn, pooled) = match pool::take() {
+                    Some(conn) => (conn, true),
+                    None => (pool::open().await?, false),
+                };
+                if conn.tx.ready().await.is_err() {
+                    if pooled {
+                        continue;
+                    }
+                    return Err(Error::Network);
+                }
+                match conn.tx.try_send_request(request).await {
+                    Ok(reply) => break (conn, reply),
+                    Err(mut error) => match error.take_message() {
+                        Some(unsent) if pooled => request = unsent,
+                        _ => return Err(Error::Network),
+                    },
+                }
+            };
             let status = reply.status();
-            if status.as_u16() == 401 {
-                return Err(Error::Refused);
-            }
-            if matches!(status.as_u16(), 403 | 404) {
-                return Err(Error::Inaccessible);
-            }
-            if status.as_u16() == 409 {
-                return Err(Error::Conflict);
-            }
-            if !status.is_success() {
-                return Err(Error::Network);
-            }
+            let result = if status.as_u16() == 401 {
+                Err(Error::Refused)
+            } else if matches!(status.as_u16(), 403 | 404) {
+                Err(Error::Inaccessible)
+            } else if status.as_u16() == 409 {
+                Err(Error::Conflict)
+            } else if !status.is_success() {
+                Err(Error::Network)
+            } else {
+                Ok(())
+            };
+            // The body is read whatever the status, so the connection can
+            // carry the next request.
+            let body = Limited::new(reply.into_body(), limit).collect().await;
+            let bytes = match body {
+                Ok(body) => {
+                    conn.used();
+                    pool::put(conn);
+                    body.to_bytes()
+                }
+                // A refusal says why by its status, whatever its body.
+                Err(_) => return result.and(Err(Error::Invalid)),
+            };
+            result?;
             // Nothing to read: callers that need a reply refuse a null.
             if status.as_u16() == 204 {
                 return Ok(None);
             }
-            let bytes = Limited::new(reply.into_body(), limit)
-                .collect()
-                .await
-                .map_err(|_| Error::Invalid)?
-                .to_bytes();
             Ok(Some(bytes))
         })
         .await
@@ -820,10 +837,14 @@ impl NativeProfile {
     }
 }
 
-/// A TLS connection to the website (webpki roots, aws-lc-rs), for its HTTPS
-/// and its live connection (inbox/live.rs).
-pub(crate) async fn site_tls()
--> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, Error> {
+/// The TLS settings for the website (webpki roots, aws-lc-rs), made once:
+/// sharing them also shares their session cache, so a new connection
+/// resumes an earlier session rather than doing a full handshake.
+fn site_config() -> Result<Arc<rustls::ClientConfig>, Error> {
+    static CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    if let Some(config) = CONFIG.get() {
+        return Ok(config.clone());
+    }
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
@@ -832,13 +853,84 @@ pub(crate) async fn site_tls()
     .map_err(|_| Error::Network)?
     .with_root_certificates(roots)
     .with_no_client_auth();
+    Ok(CONFIG.get_or_init(|| Arc::new(config)).clone())
+}
+
+/// A TLS connection to the website, for its HTTPS and its live connection
+/// (inbox/live.rs).
+pub(crate) async fn site_tls()
+-> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, Error> {
+    let config = site_config()?;
     let tcp = tokio::net::TcpStream::connect((HOST, 443))
         .await
         .map_err(|_| Error::Network)?;
-    tokio_rustls::TlsConnector::from(Arc::new(config))
+    let _ = tcp.set_nodelay(true);
+    tokio_rustls::TlsConnector::from(config)
         .connect(HOST.try_into().map_err(|_| Error::Network)?, tcp)
         .await
         .map_err(|_| Error::Network)
+}
+
+/// Open HTTPS connections to the website, kept for the next request rather
+/// than closed after each one.
+mod pool {
+    use super::{Driver, Error, site_tls};
+    use http_body_util::Full;
+    use hyper::{body::Bytes, client::conn::http1};
+    use hyper_util::rt::TokioIo;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// Idle connections kept, and for how long: well inside the time the
+    /// website's front (Cloudflare) keeps one open.
+    const KEPT: usize = 6;
+    const IDLE: Duration = Duration::from_secs(30);
+
+    pub(super) struct Conn {
+        pub tx: http1::SendRequest<Full<Bytes>>,
+        last: Instant,
+        _driver: Driver,
+    }
+
+    impl Conn {
+        pub fn used(&mut self) {
+            self.last = Instant::now();
+        }
+    }
+
+    static IDLE_CONNS: Mutex<Vec<Conn>> = Mutex::new(Vec::new());
+
+    /// The most recently used idle connection still open, if any.
+    pub(super) fn take() -> Option<Conn> {
+        let mut idle = IDLE_CONNS.lock().unwrap_or_else(|e| e.into_inner());
+        idle.retain(|c| c.last.elapsed() < IDLE && !c.tx.is_closed());
+        idle.pop()
+    }
+
+    pub(super) fn put(conn: Conn) {
+        if conn.tx.is_closed() {
+            return;
+        }
+        let mut idle = IDLE_CONNS.lock().unwrap_or_else(|e| e.into_inner());
+        if idle.len() < KEPT {
+            idle.push(conn);
+        }
+    }
+
+    pub(super) async fn open() -> Result<Conn, Error> {
+        let tls = site_tls().await?;
+        let (tx, conn) = http1::Builder::new()
+            .max_headers(64)
+            .max_buf_size(16384)
+            .handshake(TokioIo::new(tls))
+            .await
+            .map_err(|_| Error::Network)?;
+        Ok(Conn {
+            tx,
+            last: Instant::now(),
+            _driver: Driver(tokio::spawn(conn).abort_handle()),
+        })
+    }
 }
 
 #[cfg(test)]
