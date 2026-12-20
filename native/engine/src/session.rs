@@ -59,6 +59,9 @@ struct Config {
     /// Developer statistics: timing figures in native.stats in release builds too.
     #[serde(default)]
     debug: bool,
+    /// The voice profile: the playout delay voice starts from.
+    #[serde(default)]
+    profile: crate::profile::Profile,
 }
 struct Audio {
     shares: crate::share::Shares,
@@ -410,7 +413,7 @@ impl State {
             previous
                 .audio
                 .mixer
-                .jitter_target(Duration::from_millis(35));
+                .jitter_target(config.profile.jitter_target());
         }
         let config = self.config.as_ref();
         let (audio, room) = match (&mut self.audio, &self.room, &mut self.previous) {
@@ -452,7 +455,7 @@ impl State {
             self.channel_audio == Some(ChannelAudio::Music),
         )?;
         volumes(&mut audio.mixer, room, config);
-        audio.mixer.jitter_target(Duration::from_millis(35));
+        audio.mixer.jitter_target(config.profile.jitter_target());
         let _capture = match audio.mic.authorise(permission) {
             Ok(capture) => capture,
             Err(_) => {
