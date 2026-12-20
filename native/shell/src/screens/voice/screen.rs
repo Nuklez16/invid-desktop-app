@@ -89,9 +89,12 @@ pub enum Ask {
     MemberRoles(u64),
     Permissions(String),
     Bans,
-    /// A voice channel's password, before joining it; `wrong` after the
-    /// server refused the one given.
-    Password { channel: String, wrong: bool },
+    /// A voice channel's password, before joining it; `error` after the
+    /// server refused the one given, in its words.
+    Password {
+        channel: String,
+        error: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -401,10 +404,10 @@ impl VoiceScreen {
                 let id = id.clone();
                 self.session.update(cx, |s, cx| s.select(id, cx));
             }
-            SessionEvent::Password { channel, wrong } => {
+            SessionEvent::Password { channel, error } => {
                 let ask = Ask::Password {
                     channel: channel.clone(),
-                    wrong: *wrong,
+                    error: error.clone(),
                 };
                 self.open_ask(ask, window, cx);
             }
@@ -700,7 +703,9 @@ impl VoiceScreen {
         self.fields
             .channel_password
             .update(cx, |f, cx| f.set_value("", cx));
-        self.session.read(cx).send(invid_core::voice::Command::Join(channel, Some(typed)));
+        self.session
+            .read(cx)
+            .send(invid_core::voice::Command::Join(channel, Some(typed)));
         self.close_ask(cx);
     }
 
@@ -1595,6 +1600,9 @@ mod tests {
         assert_eq!(info_poll_target(Some(&Ask::Info(6))), Some(6));
         assert_eq!(info_poll_target(Some(&Ask::Volume(5))), None);
         assert_eq!(info_poll_target(None), None);
-        assert_eq!(INFO_TICK * INFO_REFRESH_TICKS as u32, Duration::from_secs(2));
+        assert_eq!(
+            INFO_TICK * INFO_REFRESH_TICKS as u32,
+            Duration::from_secs(2)
+        );
     }
 }

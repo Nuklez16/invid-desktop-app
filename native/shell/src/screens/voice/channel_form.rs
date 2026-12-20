@@ -118,11 +118,7 @@ pub struct Values<'a> {
 
 /// The password change the form asks for: what was typed replaces the
 /// password; otherwise "Remove password" removes one that is set.
-pub fn password_change<'a>(
-    typed: &'a str,
-    set: bool,
-    remove: bool,
-) -> Option<Option<&'a str>> {
+pub fn password_change(typed: &str, set: bool, remove: bool) -> Option<Option<&str>> {
     if !typed.is_empty() {
         Some(Some(typed))
     } else if set && remove {
@@ -243,6 +239,15 @@ impl ChannelForm {
                 .label("Password")
                 .secret()
         });
+        let password_set = match &target {
+            Target::Channel(id) => find_channel(rows, id).is_some_and(|(_, _, d)| d.has_password),
+            _ => false,
+        };
+        if password_set {
+            password.update(cx, |f, cx| {
+                f.set_placeholder("Type a new one to replace it".to_owned(), cx)
+            });
+        }
         let mut form = Self {
             target: target.clone(),
             kind,
@@ -260,7 +265,7 @@ impl ChannelForm {
             description,
             limit,
             password,
-            password_set: false,
+            password_set,
             remove_password: false,
             _subscriptions: Vec::new(),
         };
@@ -276,7 +281,6 @@ impl ChannelForm {
                     }
                     form.screenshare = d.screenshare;
                     form.audio_mode = d.audio_mode;
-                    form.password_set = d.has_password;
                     let (name, topic, description) =
                         (name.to_owned(), d.topic.clone(), d.description.clone());
                     let limit = if d.user_limit > 0 && !d.is_default {
@@ -868,7 +872,10 @@ fn password_field(form: &ChannelForm, editing: bool, cx: &mut Context<VoiceScree
     let typed = !form.password.read(cx).value().is_empty();
     let set = editing && form.password_set;
     let toggle = |remove: bool| {
-        move |this: &mut VoiceScreen, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<VoiceScreen>| {
+        move |this: &mut VoiceScreen,
+              _: &gpui::ClickEvent,
+              _: &mut Window,
+              cx: &mut Context<VoiceScreen>| {
             if let Some(f) = this.channel_form.as_mut() {
                 f.remove_password = remove;
             }
@@ -882,11 +889,11 @@ fn password_field(form: &ChannelForm, editing: bool, cx: &mut Context<VoiceScree
             .flex()
             .items_center()
             .gap(theme::sp(8.))
-            .child(
-                Icon::new("key")
-                    .size(theme::sp(18.))
-                    .color(if removing { theme::TEXT_3 } else { theme::TEXT_2 }),
-            )
+            .child(Icon::new("key").size(theme::sp(18.)).color(if removing {
+                theme::TEXT_3
+            } else {
+                theme::TEXT_2
+            }))
             .child(
                 div()
                     .flex_1()
@@ -916,14 +923,14 @@ fn password_field(form: &ChannelForm, editing: bool, cx: &mut Context<VoiceScree
             })
     });
     labelled(
-        if editing && form.password_set {
-            "New password"
-        } else {
-            "Password (optional)"
-        },
-        div().w(theme::sp(280.)).child(form.password.clone()),
+        if set { "Password" } else { "Password (optional)" },
+        div()
+            .flex()
+            .flex_col()
+            .gap(theme::sp(8.))
+            .children(status)
+            .child(div().w(theme::sp(280.)).child(form.password.clone())),
     )
-    .children(status)
     .child(hint(
         "People need it to join, unless they manage channels or are moved in. It isn't shown to anyone, and people already inside stay.",
     ))

@@ -183,25 +183,33 @@ impl Command {
 pub struct PasswordAsk {
     pub seq: u64,
     pub channel: String,
-    /// The password given was wrong (not just missing).
-    pub wrong: bool,
+    /// Why the last one didn't work, in the server's words where it gave
+    /// them: wrong, too many attempts, or not checked. None when the
+    /// server only said one is needed.
+    pub error: Option<String>,
 }
 
 /// Numbers `PasswordAsk`.
 static PASSWORD_ASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A join refused for its password: what to ask the person.
-fn password_ask(reply: &Value, channel: &str) -> Option<PasswordAsk> {
-    let wrong = match reply["error"].as_str()? {
-        "password_required" => false,
-        "wrong_password" => true,
+fn password_ask(reply: &Value, channel: &str, passworded: bool) -> Option<PasswordAsk> {
+    let message =
+        || Some(crate::community::display(&reply["message"], 200)).filter(|m| !m.trim().is_empty());
+    let error = match reply["error"].as_str()? {
+        "password_required" => None,
+        "wrong_password" => Some("That password isn't right.".to_owned()),
+        // Too many attempts, or the check couldn't run: said in the prompt.
+        "busy" | "unavailable" if passworded => Some(message().unwrap_or_else(|| {
+            "The server could not check that password. Try again in a moment.".to_owned()
+        })),
         _ => return None,
     };
     let seq = PASSWORD_ASKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     Some(PasswordAsk {
         seq,
         channel: channel.to_owned(),
-        wrong,
+        error,
     })
 }
 
@@ -227,7 +235,7 @@ pub struct Return {
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Voice {
     /// The latest channel-management answer and its local form ticket.
-    pub channel_change: Option<crate::sidebar::ChangeResult>,
+    pub channel_change: Option<Box<crate::sidebar::ChangeResult>>,
     pub away: crate::away::Status,
     /// The channel this device is in, once the server has admitted it.
     pub channel: Option<String>,
@@ -249,7 +257,7 @@ pub struct Voice {
     /// Going back to the voice channel this device was in.
     pub back: Box<Return>,
     /// The latest join refused for a missing or wrong channel password.
-    pub password: Option<PasswordAsk>,
+    pub password: Option<Box<PasswordAsk>>,
     /// The audio choices in effect.
     pub audio: Box<AudioPrefs>,
     /// The last device list given, if any.
@@ -686,11 +694,12 @@ impl Session<'_> {
                         self.change = Some((self.request(request)?, ticket, success, change));
                     }
                     Err(error) => {
-                        self.view.voice.channel_change = Some(crate::sidebar::ChangeResult {
-                            ticket,
-                            error: Some(error),
-                            files: None,
-                        });
+                        self.view.voice.channel_change =
+                            Some(Box::new(crate::sidebar::ChangeResult {
+                                ticket,
+                                error: Some(error),
+                                files: None,
+                            }));
                     }
                 }
             }
@@ -1299,11 +1308,11 @@ impl Session<'_> {
             } else {
                 None
             };
-            self.view.voice.channel_change = Some(crate::sidebar::ChangeResult {
+            self.view.voice.channel_change = Some(Box::new(crate::sidebar::ChangeResult {
                 ticket,
                 error,
                 files,
-            });
+            }));
             self.view.voice.notice = Some(error.unwrap_or(success).into());
             return self.publish();
         }
@@ -1333,8 +1342,12 @@ impl Session<'_> {
             self.view.voice.secured = false;
             return self.publish();
         }
-        if let Some(ask) = password_ask(reply, &channel) {
-            self.view.voice.password = Some(ask);
+        let passworded = password.is_some()
+            || self.view.channels.iter().any(|row| {
+                matches!(row, Row::Voice { id, details, .. } if *id == channel && details.has_password)
+            });
+        if let Some(ask) = password_ask(reply, &channel, passworded) {
+            self.view.voice.password = Some(Box::new(ask));
             if let Some(rejoin) = rejoining {
                 self.not_back(&rejoin, false);
             }
@@ -2143,15 +2156,31 @@ mod tests {
             json!({"op":"channel.join","channelId":"den","password":" pw "})
         );
         let refused = |code: &str| json!({"re":4,"ok":false,"error":code});
-        let missing = password_ask(&refused("password_required"), "den").unwrap();
-        assert_eq!((missing.channel.as_str(), missing.wrong), ("den", false));
-        let wrong = password_ask(&refused("wrong_password"), "den").unwrap();
-        assert!(wrong.wrong);
+        let missing = password_ask(&refused("password_required"), "den", false).unwrap();
+        assert_eq!((missing.channel.as_str(), missing.error), ("den", None));
+        let wrong = password_ask(&refused("wrong_password"), "den", true).unwrap();
+        assert_eq!(wrong.error.as_deref(), Some("That password isn't right."));
         // Each refusal is told once: numbered upwards.
         assert!(wrong.seq > missing.seq);
-        // Busy and the rest are notices, not a prompt.
-        for other in ["busy", "full", "forbidden"] {
-            assert_eq!(password_ask(&refused(other), "den"), None);
+        // Too many attempts, or not checked: the server's words, in the prompt.
+        let mut slow = refused("busy");
+        slow["retryAfter"] = json!(60);
+        slow["message"] = json!("Too many attempts. Try again in a minute.");
+        let ask = password_ask(&slow, "den", true).unwrap();
+        assert_eq!(
+            ask.error.as_deref(),
+            Some("Too many attempts. Try again in a minute.")
+        );
+        assert!(
+            password_ask(&refused("unavailable"), "den", true)
+                .unwrap()
+                .error
+                .is_some()
+        );
+        // Busy for a channel without a password is voice being busy: a notice.
+        assert_eq!(password_ask(&slow, "lobby", false), None);
+        for other in ["full", "forbidden"] {
+            assert_eq!(password_ask(&refused(other), "den", true), None);
         }
     }
 }

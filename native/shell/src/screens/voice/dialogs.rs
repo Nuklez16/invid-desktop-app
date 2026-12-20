@@ -127,7 +127,7 @@ pub fn render(
         Ask::Roles => super::roles::render(screen, dismiss, window, cx),
         Ask::Files(channel) => super::files::render(screen, channel, dismiss, cx),
         Ask::Permissions(channel) => permissions(screen, channel, dismiss, cx),
-        Ask::Password { channel, wrong } => password(screen, &channel, wrong, dismiss, cx),
+        Ask::Password { channel, error } => password(screen, &channel, error, dismiss, cx),
     }
 }
 
@@ -136,7 +136,7 @@ pub fn render(
 fn password(
     screen: &mut VoiceScreen,
     channel: &str,
-    wrong: bool,
+    error: Option<String>,
     dismiss: impl Fn(&mut Window, &mut gpui::App) + 'static,
     cx: &mut Context<VoiceScreen>,
 ) -> AnyElement {
@@ -163,7 +163,7 @@ fn password(
                 )
                 .child(super::screen::field_label("Password"))
                 .child(field)
-                .when(wrong, |d| {
+                .when_some(error, |d, error| {
                     d.child(
                         div()
                             .id("vask-password-wrong")
@@ -174,8 +174,12 @@ fn password(
                             .gap(theme::sp(6.))
                             .text_size(theme::TEXT_META)
                             .text_color(theme::DANGER_TEXT)
-                            .child(Icon::new("error").size(theme::sp(16.)).color(theme::DANGER_TEXT))
-                            .child("That password isn't right."),
+                            .child(
+                                Icon::new("error")
+                                    .size(theme::sp(16.))
+                                    .color(theme::DANGER_TEXT),
+                            )
+                            .child(error),
                     )
                 }),
         )
@@ -428,7 +432,10 @@ fn client_info(
                     "Connected for",
                     model::duration(i.connected_ms + since).into_any_element(),
                 ),
-                ("Idle for", model::duration(i.idle_ms + since).into_any_element()),
+                (
+                    "Idle for",
+                    model::duration(i.idle_ms + since).into_any_element(),
+                ),
                 (
                     "Ping",
                     ping.map_or_else(|| "Measuring…".into(), |p| format!("{p} ms"))

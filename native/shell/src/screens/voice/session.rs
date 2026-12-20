@@ -115,9 +115,12 @@ pub enum SessionEvent {
     Created(String),
     /// The toggle-share hotkey asks for the share popover.
     OpenShare,
-    /// A voice channel needs its password before joining; `wrong` when the
-    /// one given wasn't right.
-    Password { channel: String, wrong: bool },
+    /// A voice channel needs its password before joining; `error` says why
+    /// the last one didn't work.
+    Password {
+        channel: String,
+        error: Option<String>,
+    },
 }
 
 pub struct VoiceSession {
@@ -503,7 +506,7 @@ impl VoiceSession {
         {
             cx.emit(SessionEvent::Password {
                 channel,
-                wrong: false,
+                error: None,
             });
         } else {
             self.send(Command::Join(channel, None));
@@ -714,7 +717,7 @@ impl VoiceSession {
             self.password_asks = ask.seq;
             cx.emit(SessionEvent::Password {
                 channel: ask.channel.clone(),
-                wrong: ask.wrong,
+                error: ask.error.clone(),
             });
         }
         // Results of requests: failures as toasts (1.0.0's `act`).

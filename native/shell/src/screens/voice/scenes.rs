@@ -344,7 +344,7 @@ fn file(name: &str, size: u64, by: (u64, &str)) -> ChannelFile {
 }
 
 fn files(view: &mut View, list: Vec<ChannelFile>) {
-    view.voice.channel_change = Some(ChangeResult {
+    view.voice.channel_change = Some(Box::new(ChangeResult {
         ticket: 0,
         error: None,
         files: Some(ChannelFiles {
@@ -354,7 +354,7 @@ fn files(view: &mut View, list: Vec<ChannelFile>) {
                 enabled: true,
             },
         }),
-    });
+    }));
 }
 
 /// The session for a scene, or None for a state this module does not add.
