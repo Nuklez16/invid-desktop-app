@@ -454,33 +454,46 @@ pub fn lines(
     out
 }
 
-/// "Seen", "Seen by n of m", or nothing, under a last message of one's own.
+/// Who is typing in a conversation, worded as the website does.
+pub fn typing_text(names: &[String]) -> Option<String> {
+    match names {
+        [] => None,
+        [one] => Some(format!("{one} is typing…")),
+        [one, two] => Some(format!("{one} and {two} are typing…")),
+        [one, rest @ ..] => Some(format!("{one} and {} others are typing…", rest.len())),
+    }
+}
+
+/// Under the last message when it is one's own, as on the website: "Sent",
+/// then "Seen" once the other person has read it, or in a group "Seen by"
+/// and who. Says whether it was seen. System lines are passed over.
 pub fn seen_text(
     entries: &[Entry],
     me: u64,
-    others: &[u64],
+    others: &[(u64, String)],
     read_cursors: &[(u64, Option<u64>)],
     group: bool,
     searching: bool,
-) -> Option<String> {
-    let last = entries.last()?;
-    if searching || last.sending || last.message.sender_id != Some(me) {
+) -> Option<(bool, String)> {
+    let last = entries.iter().rev().find(|e| !e.message.system)?;
+    if searching || last.sending || last.message.deleted || last.message.sender_id != Some(me) {
         return None;
     }
     let cursors: HashMap<u64, u64> = read_cursors
         .iter()
         .map(|(who, at)| (*who, at.unwrap_or(0)))
         .collect();
-    let count = others
+    let seen: Vec<&str> = others
         .iter()
-        .filter(|id| cursors.get(id).copied().unwrap_or(0) >= last.message.id)
-        .count();
-    (count > 0).then(|| {
-        if group {
-            format!("Seen by {count} of {}", others.len())
-        } else {
-            "Seen".into()
-        }
+        .filter(|(id, _)| cursors.get(id).copied().unwrap_or(0) >= last.message.id)
+        .map(|(_, name)| name.as_str())
+        .collect();
+    Some(if seen.is_empty() {
+        (false, "Sent".into())
+    } else if group {
+        (true, format!("Seen by {}", seen.join(", ")))
+    } else {
+        (true, "Seen".into())
     })
 }
 
@@ -1281,20 +1294,62 @@ mod tests {
     }
 
     #[test]
-    fn seen_counts_others_who_read_my_last_message() {
+    fn typing_is_worded_as_on_the_website() {
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(typing_text(&[]), None);
+        assert_eq!(typing_text(&names(&["ana"])).unwrap(), "ana is typing…");
+        assert_eq!(
+            typing_text(&names(&["ana", "bo"])).unwrap(),
+            "ana and bo are typing…"
+        );
+        assert_eq!(
+            typing_text(&names(&["ana", "bo", "cy", "di"])).unwrap(),
+            "ana and 3 others are typing…"
+        );
+    }
+
+    #[test]
+    fn seen_says_sent_then_who_read_my_last_message() {
         let e = entries(vec![message(1, 2, 1), message(5, 9, 5)]);
-        let cursors = [(2, Some(5)), (3, Some(4)), (9, Some(5))];
+        let cursors = [(2, Some(5)), (3, Some(4)), (4, Some(6)), (9, Some(5))];
+        let people = |ids: &[u64]| -> Vec<(u64, String)> {
+            ids.iter().map(|id| (*id, format!("p{id}"))).collect()
+        };
+        let text = |ids: &[u64], group, searching| {
+            seen_text(&e, 9, &people(ids), &cursors, group, searching)
+        };
         assert_eq!(
-            seen_text(&e, 9, &[2, 3], &cursors, true, false).as_deref(),
-            Some("Seen by 1 of 2")
+            text(&[2, 3, 4], true, false),
+            Some((true, "Seen by p2, p4".into()))
         );
+        assert_eq!(text(&[2], false, false), Some((true, "Seen".into())));
+        assert_eq!(text(&[3], false, false), Some((false, "Sent".into())));
+        assert_eq!(text(&[2], false, true), None);
         assert_eq!(
-            seen_text(&e, 9, &[2], &cursors, false, false).as_deref(),
-            Some("Seen")
+            seen_text(&e, 2, &people(&[9]), &cursors, false, false),
+            None
         );
-        assert_eq!(seen_text(&e, 9, &[3], &cursors, false, false), None);
-        assert_eq!(seen_text(&e, 9, &[2], &cursors, false, true), None);
-        assert_eq!(seen_text(&e, 2, &[9], &cursors, false, false), None);
+        // A system line after it is passed over; a deleted message shows nothing.
+        let mut system = message(6, 2, 6);
+        system.system = true;
+        let with_system = entries(vec![message(5, 9, 5), system]);
+        assert_eq!(
+            seen_text(&with_system, 9, &people(&[2]), &cursors, false, false),
+            Some((true, "Seen".into()))
+        );
+        let mut gone = message(5, 9, 5);
+        gone.deleted = true;
+        assert_eq!(
+            seen_text(
+                &entries(vec![gone]),
+                9,
+                &people(&[2]),
+                &cursors,
+                false,
+                false
+            ),
+            None
+        );
     }
 
     #[test]

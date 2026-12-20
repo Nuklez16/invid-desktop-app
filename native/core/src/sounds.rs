@@ -3,6 +3,7 @@ mod decode;
 mod import;
 #[cfg(target_os = "windows")]
 mod speech;
+mod stretch;
 use crate::migration::NativeProfile;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use serde::{Deserialize, Serialize};
@@ -377,6 +378,17 @@ pub struct PlayState {
     volume: std::sync::atomic::AtomicU32,
     /// A frame to move to; u64::MAX for none.
     seek: std::sync::atomic::AtomicU64,
+    /// Playback speed, f32 bits; the pitch is kept.
+    rate: std::sync::atomic::AtomicU32,
+}
+
+/// A speed for [`Playback::set_rate`]: 0.5 to 2, or 1 if not a number.
+fn clamp_rate(rate: f32) -> f32 {
+    if rate.is_finite() {
+        rate.clamp(0.5, 2.)
+    } else {
+        1.
+    }
 }
 
 impl Playback {
@@ -385,6 +397,7 @@ impl Playback {
         let state = Arc::new(PlayState::default());
         state.volume.store(volume.clamp(0., 1.).to_bits(), Relaxed);
         state.seek.store(u64::MAX, Relaxed);
+        state.rate.store(1f32.to_bits(), Relaxed);
         state.playing.store(true, Relaxed);
         let shared = state.clone();
         let spawned = std::thread::Builder::new()
@@ -438,6 +451,17 @@ impl Playback {
             std::sync::atomic::Ordering::Relaxed,
         );
     }
+    /// Plays faster or slower (0.5 to 2 times; the website offers 1, 1.5 and
+    /// 2) with the pitch kept. Takes effect within a few milliseconds.
+    pub fn set_rate(&self, rate: f32) {
+        self.0.rate.store(
+            clamp_rate(rate).to_bits(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    pub fn rate(&self) -> f32 {
+        f32::from_bits(self.0.rate.load(std::sync::atomic::Ordering::Relaxed))
+    }
 }
 
 impl Drop for Playback {
@@ -450,7 +474,9 @@ impl Drop for Playback {
 
 fn run(state: &PlayState, output: &str, mut source: decode::Streaming) {
     use std::sync::atomic::Ordering::Relaxed;
-    let mut ahead = std::collections::VecDeque::with_capacity(AHEAD + 12_000);
+    // Twice the room, for a second ahead at double speed.
+    let mut ahead = std::collections::VecDeque::with_capacity(2 * AHEAD + 12_000);
+    let mut stretcher = stretch::Stretcher::new();
     let mut ended = false;
     let mut stream: Option<invid_devices::Stream> = None;
     let mut due = Instant::now();
@@ -458,6 +484,7 @@ fn run(state: &PlayState, output: &str, mut source: decode::Streaming) {
         let seek = state.seek.swap(u64::MAX, Relaxed);
         if seek != u64::MAX {
             ahead.clear();
+            stretcher.clear();
             let length = state.length.load(Relaxed);
             let target = if length > 0 { seek.min(length) } else { seek };
             match source.seek(target) {
@@ -482,17 +509,31 @@ fn run(state: &PlayState, output: &str, mut source: decode::Streaming) {
                 }
             }
         }
-        while !ended && ahead.len() < AHEAD {
+        let rate = f32::from_bits(state.rate.load(Relaxed));
+        if rate == 1. && !stretcher.idle() {
+            // Back to normal speed: what the stretcher took but has not
+            // played goes back ahead.
+            state
+                .position
+                .fetch_add(stretcher.release(&mut ahead), Relaxed);
+        }
+        let want = if rate > 1. {
+            (AHEAD as f32 * rate) as usize
+        } else {
+            AHEAD
+        };
+        while !ended && ahead.len() < want {
             if !source.next(&mut ahead) {
                 ended = true;
             }
         }
-        if ended && ahead.is_empty() {
+        let drained = ended && ahead.is_empty() && stretcher.idle();
+        if drained {
             // The end: its length is now known.
             state.length.store(state.position.load(Relaxed), Relaxed);
         }
-        if !state.playing.load(Relaxed) || (ended && ahead.is_empty()) {
-            if ended && ahead.is_empty() {
+        if !state.playing.load(Relaxed) || drained {
+            if drained {
                 state.playing.store(false, Relaxed);
             }
             // Pausing closes the output, as a paused player holds none.
@@ -521,12 +562,21 @@ fn run(state: &PlayState, output: &str, mut source: decode::Streaming) {
         }
         let level = f32::from_bits(state.volume.load(Relaxed));
         let mut frame = [0.; 480];
-        let n = ahead.len().min(480);
-        for (v, x) in frame.iter_mut().zip(ahead.drain(..n)) {
-            *v = x * level;
-        }
+        let played = if rate == 1. {
+            let n = ahead.len().min(480);
+            for (v, x) in frame.iter_mut().zip(ahead.drain(..n)) {
+                *v = x * level;
+            }
+            n as u64 / 2
+        } else {
+            let (_, played) = stretcher.process(rate, &mut ahead, ended, &mut frame);
+            for v in &mut frame {
+                *v *= level;
+            }
+            played
+        };
         s.write(frame);
-        let at = state.position.fetch_add(n as u64 / 2, Relaxed) + n as u64 / 2;
+        let at = state.position.fetch_add(played, Relaxed) + played;
         // A file that misstated its length grows to what plays.
         if state.length.load(Relaxed) < at {
             state.length.store(at, Relaxed);
@@ -584,5 +634,14 @@ mod tests {
         assert!(p.mention_sound);
         // As saved, the quiet-by-default events are left out when off.
         assert!(!p.sounds_off.contains("message") && p.sounds_off.contains("connected"));
+    }
+
+    #[test]
+    fn speeds_are_clamped() {
+        assert_eq!(clamp_rate(1.5), 1.5);
+        assert_eq!(clamp_rate(3.), 2.);
+        assert_eq!(clamp_rate(0.1), 0.5);
+        assert_eq!(clamp_rate(f32::NAN), 1.);
+        assert_eq!(clamp_rate(f32::INFINITY), 1.);
     }
 }

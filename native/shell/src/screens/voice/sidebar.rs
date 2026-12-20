@@ -1314,6 +1314,12 @@ impl VoiceScreen {
             .role(gpui::Role::Button)
             .aria_label(SharedString::from(status))
             .when_some(title, |d, t| d.tooltip(crate::ui::tooltip(t)))
+            .on_hover({
+                let name = profile_name.clone();
+                move |hovered, _, cx| {
+                    crate::screens::messages::profile_card::hover(id, &name, *hovered, cx)
+                }
+            })
             .on_click(move |event: &gpui::ClickEvent, window, cx| {
                 crate::screens::messages::profile_card::show(
                     id,

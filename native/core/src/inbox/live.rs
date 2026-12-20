@@ -82,6 +82,7 @@ enum Command {
     Close(String),
     Typing(String),
     StopTyping,
+    Seen { conversation: String, message: u64 },
 }
 
 /// What the live connection reports, while it is held. Dropping it
@@ -124,6 +125,15 @@ impl LiveHandle {
     /// 2 seconds; 3 seconds without one says this person stopped.
     pub fn typing(&self, conversation: String) {
         let _ = self.commands.send(Command::Typing(conversation));
+    }
+
+    /// The newest message from someone else in a followed conversation was
+    /// read: the website shows it as seen at once (`dm:seen`).
+    pub fn seen(&self, conversation: String, message: u64) {
+        let _ = self.commands.send(Command::Seen {
+            conversation,
+            message,
+        });
     }
 
     /// The message was sent or the box emptied.
@@ -225,6 +235,22 @@ impl Rooms {
                 }
                 self.typing = Some((conversation, now, if due { Some(now) } else { sent }));
                 out
+            }
+            // Only said while connected and following it: the website has
+            // the read from the HTTPS fetch either way.
+            Command::Seen {
+                conversation,
+                message,
+            } => {
+                if self.open.contains_key(&conversation) {
+                    vec![wire::event(
+                        "dm:seen",
+                        &json!({"conversationId": conversation, "messageId": message}),
+                        None,
+                    )]
+                } else {
+                    vec![]
+                }
             }
             Command::StopTyping => match self.typing.take() {
                 Some((c, _, Some(_))) => vec![stop(&c)],
@@ -592,6 +618,28 @@ mod tests {
         );
         assert!(rooms.rejoin().is_empty());
         assert!(rooms.apply(Command::Close("c1".into()), now).is_empty());
+    }
+
+    #[test]
+    fn seen_is_said_only_for_a_followed_conversation() {
+        let mut rooms = Rooms::default();
+        let now = Instant::now();
+        let seen = |c: &str| Command::Seen {
+            conversation: c.into(),
+            message: 42,
+        };
+        assert!(rooms.apply(seen("c1"), now).is_empty());
+        rooms.apply(
+            Command::Open {
+                conversation: "c1".into(),
+                viewing: true,
+            },
+            now,
+        );
+        assert_eq!(
+            frames(&rooms.apply(seen("c1"), now)),
+            vec![json!(["dm:seen", {"conversationId":"c1","messageId":42}])]
+        );
     }
 
     #[test]

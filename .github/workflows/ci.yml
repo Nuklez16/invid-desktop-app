@@ -1,6 +1,6 @@
 name: CI
 
-# Validate the bridge frontend and the shipping native workspace on PRs
+# Validate the native workspace, its engine and the release tooling on PRs
 # and repeat on master; release promotion accepts equivalent-tree PR evidence.
 on:
   pull_request:
@@ -15,49 +15,21 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  frontend:
+  release-tooling:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    outputs:
-      native: ${{ steps.changes.outputs.native }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
-      - name: See whether the native side changed
-        id: changes
-        env:
-          BASE: ${{ github.base_ref }}
-        run: |
-          if [[ -z $BASE ]] || git diff --quiet "origin/$BASE...HEAD" -- src-tauri setup/src-tauri; then
-            echo "native=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "native=true" >> "$GITHUB_OUTPUT"
-          fi
+      # upgrade-feed.sh checks JSON with Node; nothing is installed from npm here.
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version-file: .nvmrc
-          cache: npm
-      - run: npm ci
-      # The end-to-end encryption library's tests (node --test). Node strips
-      # the types without checking them; tsc skips *.test.ts because there are
-      # no Node type definitions in the project.
-      - run: npm run test:unit
       - run: bash scripts/test-upgrade-feed.sh
       - run: python3 -B -m unittest discover -s scripts/release
       - run: python3 -B -m unittest discover -s scripts/audio
       - run: python3 -B scripts/release/bump.py --check
-      - name: Installed Playwright version
-        id: playwright
-        run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
-        id: chromium
-        with:
-          path: ~/.cache/ms-playwright
-          key: chromium-${{ runner.os }}-${{ steps.playwright.outputs.version }}
-      - run: npx playwright install-deps chromium
-      - run: npx playwright install chromium
-        if: steps.chromium.outputs.cache-hit != 'true'
       - name: Record the actual tested checkout tree
         run: |
           python3 -c 'import json, subprocess; print(json.dumps({"tree_sha": subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()}))' > tree.json
@@ -66,9 +38,6 @@ jobs:
           name: ci-tree
           path: tree.json
           if-no-files-found: error
-      # Type-checks and builds both frontends, then runs the browser suite.
-      # tests/e2e/voice.spec.ts skips itself: it needs a voice server checkout.
-      - run: npm run test:e2e
 
   native:
     env:
@@ -126,6 +95,8 @@ jobs:
           path: ${{ runner.temp }}/invid-ui/
           if-no-files-found: warn
       - run: cargo test --locked --workspace
+      - name: Test native voice, text and device protection (the engine)
+        run: cargo test --locked --manifest-path engine/Cargo.toml
       - run: cargo test --locked -p invid-core --lib -- --ignored --test-threads=1
       # Last: it leaves an installed app and a profile on this disposable guest.
       # Packs the debug app into setup, installs over 1.0.0, reinstalls,
@@ -154,10 +125,10 @@ jobs:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          workspaces: src-tauri/engine
+          workspaces: native/engine
           key: ci-native-linux
       - run: sudo apt-get update && sudo apt-get install -y libpulse-dev libopus-dev libdbus-1-dev libpipewire-0.3-dev libclang-dev mold
-      - run: cargo test --locked --manifest-path src-tauri/engine/Cargo.toml
+      - run: cargo test --locked --manifest-path native/engine/Cargo.toml
 
   session-policy:
     env:
@@ -177,7 +148,7 @@ jobs:
           workspaces: native
           key: ci-session-policy
       - run: sudo apt-get update && sudo apt-get install -y libpulse-dev libopus-dev gnome-keyring dbus-x11 libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libfontconfig1-dev libfreetype-dev libpipewire-0.3-dev libclang-dev mold
-      # Format workspace members, leaving the external legacy engine under its own checks.
+      # Format workspace members; the engine (its own workspace) keeps its own formatting.
       - run: cargo fmt -p invid-core -p invid-shell -p invid-update -p invid-setup --check
       - run: bash ../scripts/check-native-runtime.sh
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -201,89 +172,3 @@ jobs:
             gdbus wait --session --timeout 10 org.freedesktop.secrets
             cargo test --locked -p invid-core --lib -- --ignored --test-threads=1
           '
-
-  # Keep legacy bridge checks for changes affecting the migration source.
-  bridge-windows:
-    env:
-      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld.exe
-    needs: frontend
-    if: needs.frontend.outputs.native == 'true'
-    runs-on: windows-2025
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - name: Install Rust target
-        run: |
-          rustup update stable --no-self-update
-          rustup override set stable
-          rustup target add x86_64-pc-windows-msvc
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: |
-            src-tauri
-            setup/src-tauri
-          key: ci-x86_64-pc-windows-msvc
-      # Tauri embeds the built frontend at compile time, and setup embeds the
-      # NSIS installer; a check only needs them to be there. setup's build.rs
-      # wants a file named for this version and a positive installed size.
-      - name: Stand in for the built frontends and setup's installer
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force dist, dist-setup | Out-Null
-          Set-Content dist/index.html '<!doctype html>'
-          Set-Content dist-setup/index.html '<!doctype html>'
-          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          $payload = Join-Path $env:RUNNER_TEMP "ci-stand-in_${version}_x64-setup.exe"
-          Set-Content -LiteralPath $payload 'not an installer'
-          "INVID_SETUP_PAYLOAD=$payload" >> $env:GITHUB_ENV
-          "INVID_SETUP_INSTALLED_BYTES=1" >> $env:GITHUB_ENV
-      # One cargo command per step: a pwsh step fails only on its last
-      # command's exit code.
-      - name: Type-check the app crate
-        working-directory: src-tauri
-        run: cargo check --locked --target x86_64-pc-windows-msvc
-      - name: Test native voice, text and device protection
-        working-directory: src-tauri/engine
-        run: cargo test --locked --target x86_64-pc-windows-msvc
-      - name: Test the app crate
-        working-directory: src-tauri
-        run: cargo test --locked --target x86_64-pc-windows-msvc
-      - name: Type-check Invid.au Setup
-        run: cargo check --manifest-path setup/src-tauri/Cargo.toml --locked --target x86_64-pc-windows-msvc
-      - name: Test Invid.au Setup
-        run: cargo test --manifest-path setup/src-tauri/Cargo.toml --locked --target x86_64-pc-windows-msvc
-
-  # The Linux packages (linux-release.yml) build on the same runner. Invid.au
-  # Setup is Windows-only, so it is not built here.
-  bridge-linux:
-    env:
-      RUSTFLAGS: -C link-arg=-fuse-ld=mold
-    needs: frontend
-    if: needs.frontend.outputs.native == 'true'
-    runs-on: ubuntu-22.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - name: Install the system libraries Tauri builds against
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev libpulse-dev libdbus-1-dev libpipewire-0.3-dev libclang-dev mold
-      - name: Install Rust
-        run: |
-          rustup update stable --no-self-update
-          rustup override set stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: src-tauri
-          key: ci-x86_64-unknown-linux-gnu
-      - name: Stand in for the built frontend
-        run: mkdir -p dist && echo '<!doctype html>' > dist/index.html
-      - name: Type-check the app crate
-        working-directory: src-tauri
-        run: cargo check --locked
-      - name: Test native voice, text and device protection
-        working-directory: src-tauri/engine
-        run: cargo test --locked
-      - name: Test the app crate
-        working-directory: src-tauri
-        run: cargo test --locked

@@ -1,6 +1,6 @@
 //! Invid E2EE v1 text archive: key wraps, commits and sealed messages, byte
-//! for byte as the 1.0.0 client builds them (src/services/voice/e2ee and the
-//! voice server's docs/e2ee.md). Device secrets never enter this module: the
+//! for byte as the 1.0.0 client built them (see the voice server's
+//! docs/e2ee.md). Device secrets never enter this module: the
 //! protected identity signs and derives wrapping keys through `DeviceKeys`.
 use crate::device::Bundle;
 use aws_lc_rs::{aead, digest, hmac, rand, signature};
@@ -949,48 +949,6 @@ pub(crate) mod tests {
             }
             assert!(open(&text, channel, 7, &altered, Some(&sender)).is_err());
         }
-    }
-
-    /// Writes a commit and a message made here with the fixture's sender
-    /// keys, for `text_vectors.mjs check` to open with the 1.0.0 client:
-    /// INVID_TEXT_CHECK=out.json cargo test -p invid-core -- --ignored native_output
-    #[test]
-    #[ignore = "writes output for the TypeScript cross-check"]
-    fn native_output_for_the_typescript_client() {
-        // Only when asked for: the other keyring tests run with --ignored too.
-        let Some(target) = std::env::var_os("INVID_TEXT_CHECK") else {
-            eprintln!("skipped: INVID_TEXT_CHECK names no output file");
-            return;
-        };
-        let v = vectors();
-        let (sender, _) = Raw::from_fixture(&v["sender"]);
-        let recipient: Bundle = serde_json::from_value(v["recipient"]["bundle"].clone()).unwrap();
-        let other: Bundle = serde_json::from_value(v["other"].clone()).unwrap();
-        let secret = random::<32>().unwrap();
-        let commit = Commit::create(
-            &sender,
-            "ch_native",
-            5,
-            &secret,
-            &[&recipient, &other],
-            1765600000000,
-        )
-        .unwrap();
-        let key = derive_key(&secret, "text", "ch_native", 5);
-        let d = draft(
-            &sender,
-            "ch_native",
-            5,
-            7,
-            "from rust ✓ \"quoted\"",
-            1765600000001,
-        )
-        .unwrap();
-        let live = Some(("Z2VuZXJhdGlvbg".to_owned(), "bWxzLXJ1c3Q".to_owned()));
-        let sealed = seal(&key, "ch_native", 5, 7, &sender.device, live, &d.plaintext).unwrap();
-        let legacy = seal(&key, "ch_native", 5, 7, &sender.device, None, &d.plaintext).unwrap();
-        let out = serde_json::json!({"secret":B64.encode(secret),"commit":commit,"sealed":sealed,"legacy":legacy});
-        std::fs::write(target, out.to_string()).unwrap();
     }
 
     #[test]

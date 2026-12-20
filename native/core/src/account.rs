@@ -860,15 +860,115 @@ fn site_config() -> Result<Arc<rustls::ClientConfig>, Error> {
 /// (inbox/live.rs).
 pub(crate) async fn site_tls()
 -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, Error> {
+    tls_to(HOST).await
+}
+
+async fn tls_to(
+    host: &str,
+) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, Error> {
     let config = site_config()?;
-    let tcp = tokio::net::TcpStream::connect((HOST, 443))
+    let name =
+        rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(|_| Error::Invalid)?;
+    let tcp = tokio::net::TcpStream::connect((host, 443))
         .await
         .map_err(|_| Error::Network)?;
     let _ = tcp.set_nodelay(true);
     tokio_rustls::TlsConnector::from(config)
-        .connect(HOST.try_into().map_err(|_| Error::Network)?, tcp)
+        .connect(name, tcp)
         .await
         .map_err(|_| Error::Network)
+}
+
+/// Where the website keeps direct-message files: its download domain and
+/// its Cloudflare R2 storage. Signed links to them come from the website;
+/// nothing else is reached this way.
+const STORAGE_HOSTS: [&str; 2] = [
+    "files.invid.au",
+    "aadbfee5f680b8726d01ad973a4c3bc1.r2.cloudflarestorage.com",
+];
+
+/// One request to a signed link on the website's file storage
+/// ([`STORAGE_HOSTS`], HTTPS only), carrying no credentials of the
+/// person's: the link's signature is the permission. `headers` are the
+/// ones the website said to send with it. A file already there (412, from
+/// a single-use upload sent twice) counts as done.
+pub(crate) async fn storage_exchange(
+    url: &str,
+    method: hyper::Method,
+    headers: &[(String, String)],
+    body: Bytes,
+    limit: usize,
+    deadline: Duration,
+) -> Result<Option<Bytes>, Error> {
+    let uri: hyper::Uri = url.parse().map_err(|_| Error::Invalid)?;
+    let host = uri.host().ok_or(Error::Invalid)?.to_owned();
+    if uri.scheme_str() != Some("https")
+        || uri.port().is_some_and(|p| p.as_u16() != 443)
+        || uri.authority().is_some_and(|a| a.as_str().contains('@'))
+        || !STORAGE_HOSTS.contains(&host.as_str())
+        || url.len() > 8192
+    {
+        return Err(Error::Invalid);
+    }
+    let target: hyper::Uri = uri
+        .path_and_query()
+        .map_or("/", |p| p.as_str())
+        .parse()
+        .map_err(|_| Error::Invalid)?;
+    timeout(deadline, async {
+        let mut request = Request::builder()
+            .method(method.clone())
+            .uri(target)
+            .header("Host", host.as_str())
+            .header("Connection", "close");
+        for (name, value) in headers {
+            let name = hyper::header::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| Error::Invalid)?;
+            // The signed link says what to send; these the client decides.
+            if matches!(
+                name.as_str(),
+                "host"
+                    | "authorization"
+                    | "cookie"
+                    | "connection"
+                    | "content-length"
+                    | "transfer-encoding"
+            ) {
+                return Err(Error::Invalid);
+            }
+            let value = hyper::header::HeaderValue::from_str(value).map_err(|_| Error::Invalid)?;
+            request = request.header(name, value);
+        }
+        let request = request.body(Full::new(body)).map_err(|_| Error::Invalid)?;
+        let tls = tls_to(&host).await?;
+        let (mut tx, conn) = hyper::client::conn::http1::Builder::new()
+            .max_headers(64)
+            .max_buf_size(16384)
+            .handshake(hyper_util::rt::TokioIo::new(tls))
+            .await
+            .map_err(|_| Error::Network)?;
+        let _driver = Driver(tokio::spawn(conn).abort_handle());
+        let reply = tx.send_request(request).await.map_err(|_| Error::Network)?;
+        let status = reply.status().as_u16();
+        if method == hyper::Method::PUT && status == 412 {
+            return Ok(None);
+        }
+        // An expired or refused signature: the website can sign again.
+        if matches!(status, 401 | 403 | 404) {
+            return Err(Error::Inaccessible);
+        }
+        if !reply.status().is_success() {
+            return Err(Error::Network);
+        }
+        let bytes = Limited::new(reply.into_body(), limit)
+            .collect()
+            .await
+            .map_err(|_| Error::Invalid)?
+            .to_bytes();
+        Ok(Some(bytes))
+    })
+    .await
+    .map_err(|_| Error::Network)?
 }
 
 /// Open HTTPS connections to the website, kept for the next request rather

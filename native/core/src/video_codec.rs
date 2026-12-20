@@ -1,5 +1,5 @@
-//! Cisco's OpenH264 for screen share video on Linux, as the WebView app gets
-//! it (src-tauri/src/video_codec.rs): Cisco pays the H.264 patent royalties
+//! Cisco's OpenH264 for screen share video on Linux, as the WebView app got
+//! it: Cisco pays the H.264 patent royalties
 //! for the binary it publishes as long as each computer downloads it from
 //! Cisco, so it is fetched the first time a share is watched or started,
 //! never shipped. Pinned to one release and checked by SHA-256 before and

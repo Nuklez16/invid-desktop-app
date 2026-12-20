@@ -16,10 +16,10 @@ if grep -Ei 'NEEDED.*(webkit|javascriptcore|libnode|libgtk)' <<<"$headers"; then
   echo 'Refusing a browser-based shell' >&2
   exit 1
 fi
-# Use the checksum-pinned packaging tool and only the runtime prefix of the bridge.
-bundle="$root/src-tauri/target/release/bundle/appimage"
-tool=${INVID_APPIMAGE_PLUGIN:-"$bundle/tools/linuxdeploy-plugin-appimage.AppImage"}
-bridge=${INVID_BRIDGE_IMAGE:-"$bundle/Invid Desktop_1.0.0_amd64.AppImage"}
+# Use the checksum-pinned packaging tool and only the runtime prefix of the
+# published 1.0.0 AppImage (build-release.sh downloads both).
+tool=${INVID_APPIMAGE_PLUGIN:?set INVID_APPIMAGE_PLUGIN to linuxdeploy-plugin-appimage}
+bridge=${INVID_BRIDGE_IMAGE:?set INVID_BRIDGE_IMAGE to the published 1.0.0 AppImage}
 scratch=$(mktemp -d -p "$(dirname "$dest")" .invid-appimage.XXXXXXXX)
 trap 'rm -rf -- "$scratch"' EXIT
 cp -- "$tool" "$scratch/plugin"
@@ -35,7 +35,7 @@ chmod 700 plugin
 ./plugin --appimage-extract >/dev/null
 id=au.invid.desktop
 install -Dm755 "$shell" AppDir/usr/bin/invid-desktop-app
-install -Dm644 "$root/src-tauri/icons/128x128@2x.png" "AppDir/usr/share/icons/hicolor/256x256/apps/$id.png"
+install -Dm644 "$root/native/icons/128x128@2x.png" "AppDir/usr/share/icons/hicolor/256x256/apps/$id.png"
 ln -s usr/bin/invid-desktop-app AppDir/AppRun
 ln -s "usr/share/icons/hicolor/256x256/apps/$id.png" "AppDir/$id.png"
 mkdir -p AppDir/usr/share/applications

@@ -11,7 +11,7 @@ import tempfile
 
 OWNER = "Nuklez16"
 REPO = OWNER + "/invid-desktop-app"
-CI = {"frontend", "native", "native-linux", "session-policy"}
+CI = {"release-tooling", "native", "native-linux", "session-policy"}
 
 
 def require(ok, message):

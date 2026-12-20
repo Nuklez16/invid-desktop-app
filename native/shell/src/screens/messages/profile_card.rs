@@ -20,6 +20,34 @@ pub struct Directory {
 
 impl Global for Directory {}
 
+/// The card the pointer is resting on, to be read before it is clicked.
+#[derive(Default)]
+struct Resting(Option<gpui::Task<()>>);
+
+impl Global for Resting {}
+
+/// The pointer entered (or left) a name that opens a card: after a short
+/// rest its card is read, so a click opens it at once. Passing over a list
+/// reads nothing.
+pub fn hover(id: u64, name: &str, hovered: bool, cx: &mut App) {
+    if !hovered || id == 0 {
+        cx.default_global::<Resting>().0 = None;
+        return;
+    }
+    let Some(discovery) = cx.try_global::<Directory>().map(|d| d.discovery.clone()) else {
+        return;
+    };
+    let name = name.to_owned();
+    let wait = cx
+        .background_executor()
+        .timer(std::time::Duration::from_millis(150));
+    let task = cx.spawn(async move |_| {
+        wait.await;
+        discovery.preload_profile(id, name);
+    });
+    cx.default_global::<Resting>().0 = Some(task);
+}
+
 struct Card {
     id: u64,
     name: String,
@@ -43,9 +71,7 @@ pub fn show(
         avatar,
     });
     let lookup = cx.try_global::<Directory>().map(|dir| {
-        let job = dir
-            .discovery
-            .profile_preview(id, card.name.clone(), card.avatar.is_none());
+        let job = dir.discovery.profile_preview(id, card.name.clone());
         (job, dir.account.clone())
     });
     let menu = context_menu::open_card(at, card.items(None, None), window, cx);

@@ -8,8 +8,6 @@ pnpm-debug.log*
 lerna-debug.log*
 
 node_modules
-dist
-dist-ssr
 *.local
 
 # Editor directories and files
@@ -30,15 +28,11 @@ dist-ssr
 *.env
 !.env.example
 
-# Playwright output
-/test-results/
-/playwright-report/
-/dist-setup/
-
 # Local Claude Code skills
 .claude/skills/
 skills-lock.json
 /native/target/
+/native/engine/target/
 __pycache__/
 
 # Private Windows test-host instructions and provisioning files

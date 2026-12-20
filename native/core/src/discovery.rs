@@ -143,6 +143,7 @@ pub struct Discovery {
     active: Arc<std::sync::Mutex<std::sync::Weak<String>>>,
     stopping: tokio::sync::watch::Sender<bool>,
     avatars: crate::avatars::Avatars,
+    previews: crate::profile_preview::Cache,
 }
 
 impl Discovery {
@@ -160,6 +161,7 @@ impl Discovery {
             active: Default::default(),
             stopping: tokio::sync::watch::channel(false).0,
             avatars,
+            previews: Default::default(),
         })
     }
 
@@ -461,16 +463,30 @@ impl Discovery {
         self.avatars.clone()
     }
 
+    /// A profile card's details, from what this run already read where it
+    /// can (see [`crate::profile_preview`]).
     pub fn profile_preview(
         &self,
         id: u64,
         name: String,
-        fetch_avatar: bool,
     ) -> impl Future<Output = Option<crate::profile_preview::Preview>> + use<> {
+        let cache = self.previews.clone();
+        let handle = self.runtime.handle().clone();
+        let inbox = self.inbox();
         let job = self
             .runtime
-            .spawn(crate::profile_preview::load(id, name, fetch_avatar));
-        async move { job.await.ok().flatten() }
+            .spawn(async move { cache.get(&handle, inbox, id, name).await });
+        async move { job.await.ok().flatten().map(|card| (*card).clone()) }
+    }
+
+    /// Start reading a card the pointer rests on, so it opens at once.
+    pub fn preload_profile(&self, id: u64, name: String) {
+        let cache = self.previews.clone();
+        let handle = self.runtime.handle().clone();
+        let inbox = self.inbox();
+        self.runtime.spawn(async move {
+            cache.get(&handle, inbox, id, name).await;
+        });
     }
 }
 

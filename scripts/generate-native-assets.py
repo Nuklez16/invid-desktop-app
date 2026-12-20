@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Builds native/shell/assets from the 1.0.0 web assets in src/assets.
+"""Builds native/shell/assets from the source assets in native/shell/assets-source
+(the 1.0.0 web app's originals).
 
 GPUI's Linux text system loads a variable font at its default instance only,
 so every weight the app uses becomes its own static TTF here. Family names are
@@ -11,7 +12,6 @@ Run with fontTools and brotli available, for example from a throwaway venv:
 The output is committed; run it again only when a source asset changes.
 """
 
-import re
 import shutil
 import sys
 from pathlib import Path
@@ -23,7 +23,8 @@ from fontTools.ttLib import TTFont
 from fontTools.varLib import instancer
 
 ROOT = Path(__file__).resolve().parent.parent
-FONTS = ROOT / "src" / "assets" / "fonts"
+SOURCE = ROOT / "native" / "shell" / "assets-source"
+FONTS = SOURCE / "fonts"
 OUT = ROOT / "native" / "shell" / "assets"
 SCRATCH = OUT / ".build"
 
@@ -31,8 +32,8 @@ INTER_WEIGHTS = {400: "Regular", 500: "Medium", 600: "SemiBold", 700: "Bold"}
 # Browsers set the optical size to the font size; the body text is 14px.
 INTER_OPSZ = 14
 
-# Drawn in src/components/glyphs.tsx (24-unit grid, 1.8 stroke) and
-# src/components/window.tsx (10-unit grid, 1px stroke). Kept in step by hand.
+# Drawn as 1.0.0's glyphs.tsx (24-unit grid, 1.8 stroke) and window.tsx
+# (10-unit grid, 1px stroke) drew them.
 GLYPH_STYLE = 'fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"'
 GLYPHS = {
     # Chromium's audio player's menu button (the Material font here has no
@@ -136,9 +137,9 @@ def fonts() -> None:
     licences.mkdir(parents=True, exist_ok=True)
     for name in ("inter", "saira", "twemoji"):
         shutil.copyfile(FONTS / name / "LICENSE", licences / f"{name}.txt")
-    # Material Symbols (Apache-2.0) ships without a licence file in src/;
+    # Material Symbols (Apache-2.0) ships without a licence file in assets-source;
     # material-symbols.txt holds the Apache-2.0 text and is kept by hand.
-    # Causten has no licence file in src/ either; see docs/native/ui.md.
+    # Causten has no licence file in assets-source either; see docs/native/ui.md.
 
 
 def oblique(inter: list) -> TTFont:
@@ -207,15 +208,18 @@ NATIVE_ONLY = {"pause", "draft", "fullscreen_exit"}
 
 
 def used_names() -> set[str]:
-    """Every string literal under src/, as candidates for an icon name."""
+    """The symbols already in icons/NAMES (first chosen from the 1.0.0 web
+    app's sources). To add one, add its name to NAMES and run this again."""
+    names = OUT / "icons" / "NAMES"
     found = set(NATIVE_ONLY)
-    for path in (ROOT / "src").rglob("*.ts*"):
-        found.update(re.findall(r'"([a-z0-9_]+)"', path.read_text(encoding="utf-8")))
+    if names.exists():
+        found.update(names.read_text(encoding="utf-8").split())
     return found
 
 
 def icons() -> None:
     out = OUT / "icons"
+    used = used_names()
     if out.exists():
         shutil.rmtree(out)
     (out / "fill").mkdir(parents=True)
@@ -232,7 +236,7 @@ def icons() -> None:
                 for item in items:
                     name = reverse.get(first, "") + "".join(reverse.get(c, "\0") for c in item.Component)
                     ligatures[name] = item.LigGlyph
-    wanted = sorted(n for n in used_names() if n in ligatures and n not in GLYPHS)
+    wanted = sorted(n for n in used if n in ligatures and n not in GLYPHS)
     filled = instancer.instantiateVariableFont(TTFont(source), {"FILL": 1})
     plain = instancer.instantiateVariableFont(plain, {"FILL": 0})
     for font, folder in ((plain, out), (filled, out / "fill")):
@@ -258,8 +262,8 @@ def brand() -> None:
     (OUT / "brand").mkdir(parents=True, exist_ok=True)
     (OUT / "sounds").mkdir(parents=True, exist_ok=True)
     for name in ("logo.svg", "default-avatar.png"):
-        shutil.copyfile(ROOT / "src" / "assets" / "brand" / name, OUT / "brand" / name)
-    shutil.copyfile(ROOT / "src" / "assets" / "sounds" / "notification.mp3", OUT / "sounds" / "notification.mp3")
+        shutil.copyfile(SOURCE / "brand" / name, OUT / "brand" / name)
+    shutil.copyfile(SOURCE / "sounds" / "notification.mp3", OUT / "sounds" / "notification.mp3")
 
 
 def main() -> int:

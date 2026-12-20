@@ -5,7 +5,7 @@ The Linux release host orchestrates a desktop release. The voice server has its 
 ## Prepare and run
 
 1. On clean `develop`, run `python3 -B scripts/release/bump.py X.Y.Z`. It updates the native and npm versions, reads both live stable feeds for `PREVIOUS` and package digests, and creates missing notes from commits since the last reachable tag. Review the notes, record validation and untested behavior, then commit and push.
-2. Open the release PR from `develop` to `master`. Master must require `frontend`, `native`, `native-linux`, and `session-policy`, with **Require branches to be up to date** enabled. Bring master into develop before the final candidate if necessary.
+2. Open the release PR from `develop` to `master`. Master must require `release-tooling`, `native`, `native-linux`, and `session-policy`, with **Require branches to be up to date** enabled. Bring master into develop before the final candidate if necessary.
 3. Run `python3 -B scripts/release/desktop.py --pr N --watch`. It starts the unsigned Windows/Linux builds for the PR head and local host checks concurrently. It publishes nothing.
 4. In another terminal run `python3 -B scripts/release/desktop.py --pr N --merge`. Inspect the PR, head SHA and checks; type the PR number. Only the owner's token is accepted. The owner's merge commit remains the release authorization.
 5. The watcher dispatches signing on master with the unsigned `candidate_run` receipts. Run `python3 -B scripts/release/desktop.py --pr N --approve-signing` when signing is waiting. Inspect and type the displayed run IDs. This approves only those runs' `production-signing` deployments.
@@ -39,4 +39,4 @@ The orchestration lock prevents simultaneous promotions. Merge and signing appro
 
 The source audit found no explicit git SHA, branch, or build-time injection in tracked build.rs files, Rust env!/option_env! uses, or packaging scripts. Versions come from tracked manifests. This is not a claim of reproducible package archives: the optimization signs the same stored package bytes, rather than rebuilding them.
 
-Rust caches are separate per CI/signing job. Linux workflow builds use mold; local linker configuration is unchanged. Windows rust-lld must pass the existing GPUI and installer checks. Chromium is cached by the installed Playwright version; system dependencies are installed every run. Session-policy stays together because the measured Windows job dominates elapsed CI time.
+Rust caches are separate per CI/signing job. Linux workflow builds use mold; local linker configuration is unchanged. Windows rust-lld must pass the existing GPUI and installer checks. Session-policy stays together because the measured Windows job dominates elapsed CI time.
