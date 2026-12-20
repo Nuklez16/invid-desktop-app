@@ -4,7 +4,8 @@ use raw_window_handle::{RawWindowHandle, WindowHandle};
 #[cfg(windows)]
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{COLORREF, HWND},
+        Graphics::Dwm::{DWMWA_BORDER_COLOR, DwmSetWindowAttribute},
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
         UI::{
             Shell::{ITaskbarList3, TaskbarList},
@@ -16,6 +17,33 @@ use windows::{
     },
     core::{HSTRING, Result},
 };
+
+/// Draw the window's 1px Windows 11 border in `rgb` (0xRRGGBB).
+///
+/// GPUI keeps the resize frame but takes the title bar's place for its own,
+/// and Windows 11 still outlines the window: in the accent colour when
+/// "Show accent colour on title bars and window borders" is on, which reads
+/// as a coloured line along the top of a dark window. Windows 10 has no
+/// such attribute; there this returns false and changes nothing.
+#[cfg(windows)]
+pub fn border_color(window: WindowHandle<'_>, rgb: u32) -> bool {
+    let RawWindowHandle::Win32(raw) = window.as_raw() else {
+        return false;
+    };
+    let hwnd = HWND(raw.hwnd.get() as *mut _);
+    // COLORREF is 0x00BBGGRR.
+    let color = COLORREF(((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 0xff));
+    // SAFETY: the borrowed handle is live, and the attribute is a COLORREF.
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&raw const color).cast(),
+            size_of::<COLORREF>() as u32,
+        )
+        .is_ok()
+    }
+}
 
 /// Hide the existing window, preserving its session and restore placement.
 #[cfg(windows)]

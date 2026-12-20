@@ -23,6 +23,7 @@ struct Startup {
 
 pub fn show(worker: Worker, fresh: bool, updates: update::Gate, cx: &mut App) {
     let window = cx.open_window(update::card_window_options(cx), move |win, cx| {
+        invid_shell::root::match_frame(win);
         win.set_window_title(if fresh {
             "Set up Invid"
         } else {

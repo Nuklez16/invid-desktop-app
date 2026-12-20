@@ -309,6 +309,7 @@ impl Startup {
                 });
             }
             window.set_window_title("Invid Desktop Update");
+            invid_shell::root::match_frame(window);
             let focus = app.focus_handle();
             window.focus(&focus, app);
             let recovering = gate.recovering;
