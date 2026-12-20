@@ -78,7 +78,55 @@ pub const SCENES: &[&str] = &[
     "voice-threads-open",
     "voice-threads-archived",
     "voice-threads-archived-empty",
+    // No 1.0.0 pictures: viewer counts, full screen, picture-in-picture
+    // and channel passwords (desktop 1.4).
+    "share-viewers",
+    "share-full",
+    "share-pip",
+    "share-sharing-viewers",
+    "channel-password",
+    "channel-password-form",
 ];
+
+/// Ben shares and ana watches; with `share.viewers` and `channel.password`.
+fn share_view() -> View {
+    let mut view = server_view();
+    let lobby = Some("lobby");
+    view.members = Arc::new(vec![
+        member(ANA, "ana", lobby),
+        member(BEN, "ben", lobby),
+        member(CARA, "cara", lobby),
+    ]);
+    let mut den = voice_row("den", "Den", false);
+    if let Row::Voice { details, .. } = &mut den {
+        details.has_password = true;
+    }
+    view.channels = Arc::new(vec![
+        voice_row("lobby", "Lobby", true),
+        voice_row("gaming", "Gaming", false),
+        den,
+    ]);
+    let features = &mut view.community.server.features;
+    // What an Invid 1.4 server lists.
+    features.extend(
+        [
+            "categories",
+            "channel.description",
+            "channel.limit",
+            "members.list",
+            "member.leave",
+            "category.image",
+            "share.viewers",
+            "channel.password",
+        ]
+        .map(Into::into),
+    );
+    view.voice.share.sharers = vec![BEN];
+    view.voice.share.watching = Some(BEN);
+    view.voice.share.viewers.insert(BEN, vec![ANA, CARA]);
+    view.voice.speaking = Vec::new();
+    view
+}
 
 fn text_row(id: &str, category: Option<&str>) -> Row {
     Row::Text {
@@ -386,6 +434,37 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
     let outage = || vec![saved("Outage Server", "127.0.0.1:37589")];
     let lobby = Some("lobby");
     let (saved, live_now, ended) = match state {
+        "share-viewers"
+        | "share-full"
+        | "share-pip"
+        | "share-sharing-viewers"
+        | "channel-password"
+        | "channel-password-form" => {
+            let mut view = share_view();
+            as_me(&mut view, ANA);
+            match state {
+                "share-sharing-viewers" => {
+                    // Ana shares; ben and cara watch.
+                    view.voice.share.sharers = Vec::new();
+                    view.voice.share.watching = None;
+                    view.voice.share.viewers.clear();
+                    view.voice.share.viewers.insert(ANA, vec![BEN, CARA]);
+                    view.voice.share.local = invid_core::share::Local::Sharing {
+                        name: "Your screen".into(),
+                        audio: false,
+                    };
+                }
+                "channel-password" => {
+                    view.voice.share = Default::default();
+                }
+                "channel-password-form" => {
+                    view.voice.share = Default::default();
+                    make_admin(&mut view, ANA);
+                }
+                _ => {}
+            }
+            (fns(), Some(live(view, None)), None)
+        }
         "voice-member-menu"
         | "voice-client-info"
         | "voice-files"
@@ -1072,6 +1151,41 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
                 cx.notify();
             });
         }
+    }
+    if state.starts_with("share-") {
+        if let Some(frame) = screen_frame() {
+            super::stage::put(BEN, frame);
+        }
+        if let Some(frame) = solid(1280, 720, [0x50, 0x30, 0x20, 0xff]) {
+            super::stage::put(ANA, frame);
+        }
+        let stage = screen.read(cx).chat().read(cx).stage.clone();
+        match state {
+            "share-full" => stage.update(cx, |s, cx| s.enter_full(BEN, window, cx)),
+            "share-pip" => stage.update(cx, |s, cx| s.pop_out(BEN, window, cx)),
+            "share-sharing-viewers" => {
+                let bar = screen.read(cx).bar().clone();
+                bar.update(cx, |b, cx| b.open_share(window, cx));
+            }
+            _ => {}
+        }
+    }
+    if state == "channel-password" {
+        screen.update(cx, |s, cx| {
+            s.open_ask(
+                Ask::Password {
+                    channel: "den".into(),
+                    error: Some("That password isn't right.".into()),
+                },
+                window,
+                cx,
+            )
+        });
+    }
+    if state == "channel-password-form" {
+        screen.update(cx, |s, cx| {
+            s.open_ask(Ask::Channel("den".into()), window, cx)
+        });
     }
     if matches!(state, "voice-stress" | "voice-stress-scroll") {
         let chat = screen.read(cx).chat().clone();
