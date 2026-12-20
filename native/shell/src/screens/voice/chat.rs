@@ -39,6 +39,54 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Where pasted pictures wait to be sent: a folder per run of the app,
+/// in the system's temporary folder.
+fn pasted_folder() -> PathBuf {
+    std::env::temp_dir()
+        .join("invid-pasted")
+        .join(std::process::id().to_string())
+}
+
+/// Pasted pictures from earlier runs: sent or abandoned by now.
+fn forget_old_pastes() {
+    let Ok(runs) = std::fs::read_dir(std::env::temp_dir().join("invid-pasted")) else {
+        return;
+    };
+    let current = std::process::id().to_string();
+    for run in runs.flatten() {
+        if run.file_name() != current.as_str() {
+            let _ = std::fs::remove_dir_all(run.path());
+        }
+    }
+}
+
+/// Saves a pasted picture as `image.png` (or its own format's extension),
+/// each in a folder of its own, so it attaches like a chosen file under
+/// the name pasted pictures usually get.
+fn save_pasted(image: &gpui::Image) -> std::io::Result<PathBuf> {
+    use gpui::ImageFormat::*;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let extension = match image.format {
+        Png => "png",
+        Jpeg => "jpg",
+        Webp => "webp",
+        Gif => "gif",
+        Svg => "svg",
+        Bmp => "bmp",
+        Tiff => "tiff",
+        Ico => "ico",
+        Pnm => "pnm",
+    };
+    let folder = pasted_folder().join(
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .to_string(),
+    );
+    std::fs::create_dir_all(&folder)?;
+    let path = folder.join(format!("image.{extension}"));
+    std::fs::write(&path, &image.bytes)?;
+    Ok(path)
+}
+
 /// The most attachments a message takes (`MAX_ATTACHMENTS`).
 pub const MAX_ATTACHMENTS: usize = 4;
 /// How often "is typing" is sent while typing.
@@ -140,12 +188,19 @@ impl Chat {
                 .chrome(FieldChrome::Bare)
         });
         let keys = cx.weak_entity();
+        let pastes = keys.clone();
         composer.update(cx, |field, _| {
             field.set_key_hook(move |key, window, cx| {
                 keys.update(cx, |chat, cx| chat.composer_key(key, window, cx))
                     .unwrap_or(false)
             });
+            field.set_paste_hook(move |item, _, cx| {
+                pastes
+                    .update(cx, |chat, cx| chat.paste(item, cx))
+                    .unwrap_or(false)
+            });
         });
+        forget_old_pastes();
         let search = cx.new(|cx| {
             TextField::new(cx)
                 .placeholder("Search")
@@ -578,6 +633,46 @@ impl Chat {
             });
         })
         .detach();
+    }
+
+    /// A pasted picture or copied files are attached, as chosen files
+    /// are; text pastes into the box as usual.
+    fn paste(&mut self, item: &gpui::ClipboardItem, cx: &mut Context<Self>) -> bool {
+        let mut found = Vec::new();
+        let mut failed = false;
+        for entry in item.entries() {
+            match entry {
+                gpui::ClipboardEntry::Image(image) => match save_pasted(image) {
+                    Ok(path) => found.push(path),
+                    Err(_) => failed = true,
+                },
+                gpui::ClipboardEntry::ExternalPaths(paths) => {
+                    found.extend(paths.paths().iter().filter(|p| p.is_file()).cloned())
+                }
+                gpui::ClipboardEntry::String(_) => {}
+            }
+        }
+        if found.is_empty() && !failed {
+            return false;
+        }
+        let room = MAX_ATTACHMENTS.saturating_sub(self.files.len());
+        if found.len() > room {
+            toast::show(
+                Toast::danger(
+                    "Couldn't attach",
+                    format!("A message takes up to {MAX_ATTACHMENTS} files."),
+                ),
+                cx,
+            );
+        } else if failed {
+            toast::show(
+                Toast::danger("Couldn't attach", "The pasted picture couldn't be saved."),
+                cx,
+            );
+        }
+        self.files.extend(found.into_iter().take(room));
+        cx.notify();
+        true
     }
 
     fn act(&self, id: u64, action: Action, cx: &mut Context<Self>) {
@@ -3244,6 +3339,53 @@ mod tests {
             c.session.read(cx).thread_lists.borrow().last().unwrap().1
         }));
         assert_eq!(text(&chat, cx), "unfinished message");
+    }
+
+    #[gpui::test]
+    fn ctrl_v_attaches_a_pasted_picture_and_text_still_pastes(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        let files = |chat: &Entity<Chat>, cx: &mut VisualTestContext| {
+            chat.read_with(cx, |c, _| c.files.clone())
+        };
+        let picture = |cx: &mut VisualTestContext| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_image(&gpui::Image::from_bytes(
+                gpui::ImageFormat::Png,
+                b"\x89PNG picture".to_vec(),
+            )));
+        };
+        picture(cx);
+        cx.simulate_keystrokes("ctrl-v");
+        let attached = files(&chat, cx);
+        assert_eq!(attached.len(), 1);
+        assert_eq!(attached[0].file_name().unwrap(), "image.png");
+        assert_eq!(std::fs::read(&attached[0]).unwrap(), b"\x89PNG picture");
+        assert_eq!(text(&chat, cx), "", "the picture is not pasted as text");
+
+        // Text pastes into the box as before, leaving the attachment.
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("hello".into()));
+        cx.simulate_keystrokes("ctrl-v");
+        assert_eq!(text(&chat, cx), "hello");
+        assert_eq!(files(&chat, cx).len(), 1);
+
+        // Four at most; the fifth is refused.
+        for _ in 0..4 {
+            picture(cx);
+            cx.simulate_keystrokes("ctrl-v");
+        }
+        let attached = files(&chat, cx);
+        assert_eq!(attached.len(), MAX_ATTACHMENTS);
+        let folders: std::collections::BTreeSet<_> = attached
+            .iter()
+            .map(|p| p.parent().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            folders.len(),
+            MAX_ATTACHMENTS,
+            "each picture in its own folder"
+        );
+        for path in attached {
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
     }
 
     #[gpui::test]
