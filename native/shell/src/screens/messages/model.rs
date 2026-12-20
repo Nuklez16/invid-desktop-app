@@ -5,7 +5,7 @@
 //! conversation). Views observe these entities; typing in a field changes
 //! only the field.
 use super::logic;
-use crate::state::AppState;
+use crate::state::{AppState, Mode};
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, Global, RenderImage, SystemNotification, Task,
     WeakEntity, Window,
@@ -437,8 +437,11 @@ pub struct Messenger {
     pub prefs: MessagePrefs,
     /// The list has loaded once (1.0.0 shows "Loading messages" until then).
     pub ready: bool,
-    /// The window is in front: open conversations are marked read.
+    /// The window is in front showing messages (not voice): open
+    /// conversations are marked read.
     pub reading: Arc<AtomicBool>,
+    /// The window is in front, whichever screen it shows.
+    in_front: bool,
     window: Option<gpui::AnyWindowHandle>,
     /// The website's live connection, while signed in (core inbox/live.rs).
     live: Option<LiveHandle>,
@@ -472,8 +475,12 @@ impl Messenger {
         let prefs = backend.profile.message_prefs();
         let details_open = backend.profile.details_open();
         let mut this = Self::empty(Some(backend), Some(avatars), me, state, window, cx);
-        // Nothing is read until a window is in front.
-        this.reading.store(window.is_some(), Ordering::Relaxed);
+        // Nothing is read until a window is in front, showing messages.
+        this.in_front = window.is_some();
+        this.update_reading(cx);
+        // The voice screen hides the open conversation without closing it.
+        cx.observe(&this.state, |m, _, cx| m.update_reading(cx))
+            .detach();
         this.prefs = prefs;
         this.details_open = details_open;
         this.watch_list(cx);
@@ -537,6 +544,7 @@ impl Messenger {
             prefs: MessagePrefs::default(),
             ready: false,
             reading: Arc::new(AtomicBool::new(true)),
+            in_front: true,
             window,
             live: None,
             live_task: None,
@@ -569,9 +577,11 @@ impl Messenger {
                                 m.unread_threads = logic::unread_threads(&page.items);
                             }
                             let mut rows = page.items;
-                            // The open conversation reads as read at once.
+                            // The open conversation reads as read at once, if
+                            // it is showing.
                             if let Some(active) = &m.active
                                 && m.view == View::Messages
+                                && m.reading.load(Ordering::Relaxed)
                                 && let Some(row) = rows.iter_mut().find(|r| &r.id == active)
                             {
                                 row.unread = 0;
@@ -798,7 +808,7 @@ impl Messenger {
             let result = job.await;
             let _ = this.update(cx, |m, cx| {
                 let prefs = m.prefs;
-                let focused = m.reading.load(Ordering::Relaxed);
+                let focused = m.in_front;
                 let latest = match result {
                     Ok(latest) => latest,
                     Err(_) => {
@@ -1131,10 +1141,27 @@ impl Messenger {
         self.window = Some(window);
     }
 
-    /// Mark the window in front or behind: open conversations are read only in front.
-    pub fn set_reading(&mut self, reading: bool) {
-        self.reading.store(reading, Ordering::Relaxed);
+    /// Mark the window in front or behind: open conversations are read only
+    /// in front.
+    pub fn set_reading(&mut self, in_front: bool, cx: &mut Context<Self>) {
+        self.in_front = in_front;
+        self.update_reading(cx);
+    }
+
+    /// Conversations are read only with the window in front showing them:
+    /// on the voice screen the open one stays unread, counted on the
+    /// Messages button, and the website still notifies about it.
+    fn update_reading(&mut self, cx: &mut Context<Self>) {
+        let reading = self.in_front && self.state.read(cx).mode == Mode::Messages;
+        let was = self.reading.swap(reading, Ordering::Relaxed);
         self.sync_live();
+        // Back to it: read what came meanwhile now, not at the next poll.
+        if reading
+            && !was
+            && let Some(id) = self.active.clone().filter(|_| self.view == View::Messages)
+        {
+            cx.emit(MessengerEvent::Changed(id));
+        }
     }
 }
 

@@ -642,13 +642,27 @@ mod tests {
     }
 
     /// Against the socket.io package itself (the website's own, by
-    /// default): run with `INVID_SITE_DIR=<directory holding
+    /// default; skipped without it): run with `INVID_SITE_DIR=<directory holding
     /// node_modules/socket.io> cargo test -p invid-core live -- --ignored`.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs node and the socket.io package"]
     async fn speaks_socket_io_with_the_real_server() {
         use std::io::BufRead;
         let site = std::env::var("INVID_SITE_DIR").unwrap_or("/srv/invid/app/current".into());
+        // CI runs every ignored test; without the package there is nothing
+        // to speak to.
+        let has_node = std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !has_node
+            || !std::path::Path::new(&site)
+                .join("node_modules/socket.io")
+                .is_dir()
+        {
+            eprintln!("skipped: needs node and {site}/node_modules/socket.io");
+            return;
+        }
         let script = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/live_socket.mjs"

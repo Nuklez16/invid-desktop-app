@@ -612,23 +612,39 @@ impl NativeProfile {
         path: String,
         body: Option<Value>,
     ) -> Result<Value, Error> {
-        let mut state = self.account.lock().await;
-        self.restore(&mut state).await?;
-        let active = state
-            .active
-            .as_ref()
-            .filter(|a| a.stored.user.id == user)
-            .ok_or(Error::Expired)?;
-        if active.access.is_empty() {
-            self.rotate(&mut state, api).await?;
-        }
+        // The lock is held only to read, or refresh, the token: requests run
+        // side by side, so a slow one never holds up the others.
+        let mut refused: Option<Zeroizing<String>> = None;
         for attempt in 0..2 {
-            let active = state.active.as_ref().ok_or(Error::Expired)?;
-            match api
-                .call(method.clone(), path.clone(), body.clone(), &active.access)
-                .await
-            {
-                Err(Error::Refused) if attempt == 0 => self.rotate(&mut state, api).await?,
+            let (token, ended) = {
+                let mut state = self.account.lock().await;
+                self.restore(&mut state).await?;
+                let active = state
+                    .active
+                    .as_ref()
+                    .filter(|a| a.stored.user.id == user)
+                    .ok_or(Error::Expired)?;
+                // Refresh only if no other request already has since this
+                // token was refused.
+                if active.access.is_empty()
+                    || refused
+                        .as_ref()
+                        .is_some_and(|r| r.as_str() == active.access.as_str())
+                {
+                    self.rotate(&mut state, api).await?;
+                }
+                let token = state.active.as_ref().ok_or(Error::Expired)?.access.clone();
+                (token, state.ended.subscribe())
+            };
+            let result = api
+                .call(method.clone(), path.clone(), body.clone(), &token)
+                .await;
+            // Signed out meanwhile: the answer belongs to nobody now.
+            if ended.has_changed().unwrap_or(true) {
+                return Err(Error::Expired);
+            }
+            match result {
+                Err(Error::Refused) if attempt == 0 => refused = Some(token),
                 other => return other,
             }
         }
@@ -1039,5 +1055,61 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    /// Answers only once two requests are in flight together.
+    struct Together(tokio::sync::Barrier);
+    impl Api for Together {
+        async fn post(&self, _: &'static str, _: Value, _: Option<&str>) -> Result<Value, Error> {
+            panic!("no refresh expected")
+        }
+
+        async fn call(
+            &self,
+            _: hyper::Method,
+            path: String,
+            _: Option<Value>,
+            access: &str,
+        ) -> Result<Value, Error> {
+            assert_eq!(access, "session");
+            self.0.wait().await;
+            Ok(json!({ "path": path }))
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable OS keyring"]
+    async fn requests_do_not_wait_for_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut raw =
+            br#"{"schema":1,"source":"1.0.0","preferences":{},"records":[],"packs":[]}"#.to_vec();
+        std::fs::write(root.join(handoff::FILE), handoff::seal(&mut raw).unwrap()).unwrap();
+        let profile = NativeProfile::open(root).unwrap();
+        {
+            let mut state = profile.account.lock().await;
+            state.loaded = true;
+            state.active = Some(Active {
+                stored: Remembered {
+                    user: User {
+                        id: 7,
+                        username: "Sam".into(),
+                    },
+                    refresh_token: "rotating".into(),
+                },
+                access: Zeroizing::new("session".into()),
+                remember: false,
+            });
+        }
+        let api = Together(tokio::sync::Barrier::new(2));
+        let get = |path: &str| profile.authorised(&api, 7, hyper::Method::GET, path.into(), None);
+        // Each holding the account for its whole request would wait forever.
+        let (a, b) = timeout(Duration::from_secs(5), async {
+            tokio::join!(get("/a"), get("/b"))
+        })
+        .await
+        .expect("requests ran one at a time");
+        assert_eq!(a.unwrap(), json!({"path":"/a"}));
+        assert_eq!(b.unwrap(), json!({"path":"/b"}));
     }
 }
