@@ -6,12 +6,20 @@ use std::{fmt, io};
 struct Mode {
     enabled: bool,
     version_clicks: u8,
+    /// How often debug mode was switched, so each switch replays the
+    /// version's flash.
+    switches: u32,
 }
 
 impl Global for Mode {}
 
 pub fn enabled(cx: &App) -> bool {
     cx.try_global::<Mode>().is_some_and(|mode| mode.enabled)
+}
+
+/// How many times debug mode was switched this run.
+pub fn switches(cx: &App) -> u32 {
+    cx.try_global::<Mode>().map_or(0, |mode| mode.switches)
 }
 
 pub fn version_clicked(cx: &mut App) -> Option<bool> {
@@ -22,6 +30,7 @@ pub fn version_clicked(cx: &mut App) -> Option<bool> {
     }
     mode.version_clicks = 0;
     mode.enabled = !mode.enabled;
+    mode.switches += 1;
     Some(mode.enabled)
 }
 

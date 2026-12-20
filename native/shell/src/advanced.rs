@@ -2,7 +2,10 @@
 //! reduced motion, saved-server sync, the keyboard shortcuts and
 //! diagnostics). Each control calls the same code as the voice panel.
 use super::ServerList;
-use gpui::{App, ClipboardItem, Entity, FontWeight, IntoElement, div, prelude::*};
+use gpui::{
+    Animation, AnimationExt, App, ClipboardItem, Entity, FontWeight, IntoElement, Rgba, div,
+    prelude::*,
+};
 use invid_shell::theme::sp;
 use invid_shell::{
     debug,
@@ -11,7 +14,7 @@ use invid_shell::{
     theme,
     ui::{Button, Segmented, Switch, Toast, toast},
 };
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
 /// What Advanced lists under Keyboard shortcuts.
 pub const SHORTCUTS: [(&str, &str); 7] = [
@@ -140,12 +143,14 @@ pub fn register(list: Entity<ServerList>, voice: &Entity<VoiceSession>, cx: &mut
                 })
                 .into_any_element(),
         );
-        diagnostics.push(
-            Button::new(
-                "advanced-version",
-                format!("Version {}", env!("CARGO_PKG_VERSION")),
-            )
-            .small()
+        // Plain text, not a button: clicking it seven times switches debug
+        // mode, and only then does it react, with a brief flash.
+        let switches = debug::switches(cx);
+        let version = div()
+            .id("advanced-version")
+            .text_size(sp(12.))
+            .text_color(theme::TEXT_3)
+            .child(format!("Version {}", env!("CARGO_PKG_VERSION")))
             .on_click(|_, _, cx| {
                 if let Some(enabled) = debug::version_clicked(cx) {
                     let label = if enabled {
@@ -156,9 +161,20 @@ pub fn register(list: Entity<ServerList>, voice: &Entity<VoiceSession>, cx: &mut
                     toast::show(Toast::done(label, ""), cx);
                     cx.refresh_windows();
                 }
-            })
-            .into_any_element(),
-        );
+            });
+        diagnostics.push(if switches > 0 && !cx.reduce_motion() {
+            version
+                .with_animation(
+                    ("advanced-version-flash", switches),
+                    Animation::new(Duration::from_millis(900))
+                        .with_easing(gpui::ease_out_quint())
+                        .with_max_fps(60.),
+                    |text, progress| text.text_color(blend(theme::ACCENT, theme::TEXT_3, progress)),
+                )
+                .into_any_element()
+        } else {
+            version.into_any_element()
+        });
         if debug::enabled(cx) {
             diagnostics.push(note("Debug mode on".into()));
         }
@@ -267,5 +283,16 @@ impl ServerList {
         self.display = next;
         cx.set_reduce_motion(on);
         cx.notify();
+    }
+}
+
+/// `from` at 0, `to` at 1.
+fn blend(from: Rgba, to: Rgba, t: f32) -> Rgba {
+    let mix = |a: f32, b: f32| a + (b - a) * t;
+    Rgba {
+        r: mix(from.r, to.r),
+        g: mix(from.g, to.g),
+        b: mix(from.b, to.b),
+        a: mix(from.a, to.a),
     }
 }
