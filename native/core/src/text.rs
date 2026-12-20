@@ -1912,9 +1912,7 @@ impl Shared {
         let generation = match negotiation.outcome(&state) {
             Some(Some(generation)) => generation,
             Some(None) => {
-                return fail(
-                    "Encryption could not be confirmed. Check device security codes and retry.",
-                );
+                return fail("Encryption could not be confirmed. Try again in a moment.");
             }
             None => return fail("The channel's devices haven't confirmed encryption yet."),
         };

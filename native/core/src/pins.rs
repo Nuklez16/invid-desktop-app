@@ -14,13 +14,12 @@ pub(crate) struct Pins {
     pinned: HashMap<u64, Vec<Bundle>>,
     /// Security codes this person confirmed, by user.
     codes: HashMap<u64, String>,
-    /// Devices a roster may name: listed now, and not of a blocked person.
+    /// Devices a roster may name: those listed now, and this one.
     devices: HashMap<String, Bundle>,
-    /// Every device the server lists now, blocked or not.
+    /// Every device the server lists now.
     listed: HashSet<String>,
     /// Those devices' bundles, for security codes and own devices.
     directory: HashMap<String, Bundle>,
-    blocked: HashSet<u64>,
 }
 
 #[derive(Default)]
@@ -121,13 +120,12 @@ impl Pins {
             pinned,
             codes,
             devices,
-            blocked: HashSet::new(),
         }
     }
 
     /// Take the server's device list. A device seen for the first time is
-    /// pinned. A known device with different keys blocks its owner, as does
-    /// a confirmed security code that no longer matches.
+    /// pinned, and a known device with different keys is pinned again with
+    /// them; either is reported as a change of that person's keys.
     pub(crate) fn set(&mut self, list: &Value) -> Result<Change, Error> {
         let Some(list) = list.as_array() else {
             return Ok(Change::default());
@@ -152,66 +150,43 @@ impl Pins {
         let of = |user: u64| -> Vec<&Bundle> {
             directory.values().filter(|b| b.user_id == user).collect()
         };
-        let mut verified = HashSet::new();
-        let mut blocked = HashSet::new();
-        for (&user, code) in &self.codes {
-            let bundles = of(user);
-            if bundles.is_empty() {
-                continue;
-            }
-            if security_code(&bundles).as_ref() == Some(code) {
-                verified.insert(user);
-            } else {
-                blocked.insert(user);
-            }
-        }
         let mut change = Change::default();
         let users: HashSet<u64> = directory.values().map(|b| b.user_id).collect();
         for user in users {
-            if blocked.contains(&user) {
-                continue;
-            }
             let pins = self.pinned.entry(user).or_default();
             let first = pins.is_empty();
-            let (mut added, mut replaced) = (false, false);
+            let mut moved = false;
             for bundle in of(user) {
-                match pins.iter().find(|p| p.device_id == bundle.device_id) {
+                match pins.iter_mut().find(|p| p.device_id == bundle.device_id) {
                     None => {
                         pins.push(bundle.clone());
-                        added = true;
+                        moved = true;
                     }
-                    Some(pin) if !same(pin, bundle) => replaced = true,
+                    // New keys for a known device are trusted as they come:
+                    // people aren't asked to compare security codes.
+                    Some(pin) if !same(pin, bundle) => {
+                        *pin = bundle.clone();
+                        moved = true;
+                    }
                     Some(_) => {}
                 }
             }
-            if added {
+            if moved {
                 let value = serde_json::to_value(&*pins).map_err(|_| Error::Invalid)?;
                 change
                     .writes
                     .push((format!("{}\0{user}", self.server), value));
             }
-            if replaced && !verified.contains(&user) {
-                blocked.insert(user);
-            }
-            if !first && (added || replaced) && user != self.me && !verified.contains(&user) {
-                change.changed.push(user);
-            }
-        }
-        for &user in &blocked {
-            if !self.blocked.contains(&user) && !change.changed.contains(&user) {
+            if !first && moved && user != self.me {
                 change.changed.push(user);
             }
         }
         change.changed.sort_unstable();
         self.listed = directory.keys().cloned().collect();
         self.directory = directory.clone();
-        self.devices = directory
-            .into_iter()
-            .filter(|(_, b)| !blocked.contains(&b.user_id))
-            .collect();
+        self.devices = directory;
         self.devices
             .insert(self.own.device_id.clone(), self.own.clone());
-        self.blocked = blocked;
         Ok(change)
     }
 
@@ -232,9 +207,7 @@ impl Pins {
     /// Whether someone's devices are confirmed, changed since, or neither.
     pub(crate) fn standing(&self, user: u64) -> crate::community::KeyTrust {
         use crate::community::KeyTrust;
-        if self.blocked.contains(&user) {
-            KeyTrust::Changed
-        } else if self.codes.contains_key(&user) {
+        if self.codes.contains_key(&user) {
             KeyTrust::Verified
         } else {
             KeyTrust::Unverified
@@ -318,9 +291,9 @@ impl Pins {
 pub(crate) struct Trust {
     pub(crate) own: String,
     pub(crate) listed: HashSet<String>,
-    /// Listed devices of people not blocked: who keys go to and come from.
+    /// Listed devices: who keys go to and come from.
     pub(crate) devices: HashMap<String, Bundle>,
-    /// The first pinned bundle of every device seen here, listed now or
+    /// The last pinned bundle of every device seen here, listed now or
     /// not: what an archived message's signature is checked against.
     pub(crate) pinned: HashMap<String, Bundle>,
 }
@@ -413,20 +386,23 @@ mod tests {
         assert_eq!(pins.approves(&json!([seat(&me), moved])), Verdict::Refused);
         assert_eq!(pins.approves(&json!("roster")), Verdict::Refused);
 
-        // The server swaps the keys of Sam's pinned device: Sam is blocked.
+        // The server swaps the keys of Sam's pinned device: the new keys are
+        // trusted, pinned and reported, and the old ones no longer are.
         let mut swapped = device(2, 2);
         swapped.device_id = sam.device_id.clone();
         let swapped = resign(swapped);
         let change = pins.set(&json!([me, swapped])).unwrap();
         assert_eq!(change.changed, [2]);
-        assert!(change.writes.is_empty());
+        assert_eq!(change.writes.len(), 1);
         assert_eq!(
             pins.approves(&json!([seat(&me), seat(&swapped)])),
-            Verdict::Refused
+            Verdict::Approved
         );
         assert_eq!(pins.approves(&roster), Verdict::Refused);
-        // The original keys are trusted again once the server lists them.
-        pins.set(&json!([me, sam])).unwrap();
+        assert_eq!(pins.trust().pinned[&sam.device_id].ed25519, swapped.ed25519);
+        // Listing the original keys again pins them again.
+        let change = pins.set(&json!([me, sam])).unwrap();
+        assert_eq!(change.changed, [2]);
         assert_eq!(pins.approves(&roster), Verdict::Approved);
 
         // A further device for a pinned person is pinned and reported.
@@ -471,7 +447,8 @@ mod tests {
     }
 
     #[test]
-    fn a_confirmed_security_code_blocks_a_changed_device_set() {
+    fn a_confirmed_security_code_no_longer_blocks_a_changed_device_set() {
+        use crate::community::KeyTrust;
         let (me, sam) = (device(1, 1), device(2, 2));
         let code = security_code(&[&sam]).unwrap();
         assert_eq!(code.len(), 12 * 5 + 11);
@@ -483,6 +460,7 @@ mod tests {
             ..sam.clone()
         };
         assert_eq!(security_code(&[&zero]).unwrap(), REFERENCE);
+        // A code confirmed before codes were hidden.
         let codes = HashMap::from([(2, code)]);
         let mut pins = Pins::new("host:1", 1, me.clone(), HashMap::new(), codes);
         pins.set(&json!([me, sam])).unwrap();
@@ -490,37 +468,39 @@ mod tests {
             pins.approves(&json!([seat(&me), seat(&sam)])),
             Verdict::Approved
         );
+        // Sam adds a device: the code no longer matches, and both devices
+        // are still trusted.
         let second = device(2, 4);
         let change = pins.set(&json!([me, sam, second])).unwrap();
         assert_eq!(change.changed, [2]);
         assert_eq!(
-            pins.approves(&json!([seat(&me), seat(&sam)])),
-            Verdict::Refused
+            pins.approves(&json!([seat(&me), seat(&sam), seat(&second)])),
+            Verdict::Approved
         );
+        assert_ne!(pins.standing(2), KeyTrust::Changed);
     }
+
     #[test]
-    fn confirming_a_code_unblocks_only_while_it_still_matches() {
+    fn a_swapped_device_is_never_reported_as_untrusted() {
         use crate::community::KeyTrust;
         let (me, sam) = (device(1, 1), device(2, 2));
         let mut pins = Pins::new("host:1", 1, me.clone(), HashMap::new(), HashMap::new());
         pins.set(&json!([me, sam])).unwrap();
         assert_eq!(pins.standing(2), KeyTrust::Unverified);
         assert_eq!(pins.code(3), None);
-        let mut own = me.clone();
-        own.created_at = 1000;
         let mine = pins.own_devices();
         assert_eq!(mine.len(), 1);
         assert!(mine[0].current);
-        // Sam's device is swapped: blocked until a new code is compared.
         let mut swapped = device(2, 2);
         swapped.device_id = sam.device_id.clone();
         let swapped = resign(swapped);
         pins.set(&json!([me, swapped])).unwrap();
-        assert_eq!(pins.standing(2), KeyTrust::Changed);
+        assert_eq!(pins.standing(2), KeyTrust::Unverified);
         assert_eq!(
             pins.approves(&json!([seat(&me), seat(&swapped)])),
-            Verdict::Refused
+            Verdict::Approved
         );
+        // Confirming still records a code that matches, and nothing else.
         let old = security_code(&[&sam]).unwrap();
         assert!(pins.confirm(2, &old).is_err());
         assert!(pins.confirm(1, &pins.code(1).unwrap()).is_err());
@@ -529,14 +509,6 @@ mod tests {
         assert_eq!(change.writes[0].0, "host:1\x001\x00verified");
         assert_eq!(change.writes[0].1, json!({"2": code}));
         assert_eq!(pins.standing(2), KeyTrust::Verified);
-        assert_eq!(
-            pins.approves(&json!([seat(&me), seat(&swapped)])),
-            Verdict::Approved
-        );
-        // A further device later breaks the confirmed code again.
-        pins.set(&json!([me, swapped, device(2, 5)])).unwrap();
-        assert_eq!(pins.standing(2), KeyTrust::Changed);
-        drop(own);
     }
 
     const REFERENCE: &str =

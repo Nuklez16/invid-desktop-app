@@ -1254,7 +1254,6 @@ impl VoiceScreen {
         let speaking =
             in_mine && (view.voice.speaking.contains(&m.id) || (me && view.voice.talking));
         let timed_out = session::timed_out(m.timeout_until);
-        let keys = view.community.keys_changed.contains(&m.id);
         let quality = view.community.quality.get(&m.id).copied();
         let colour = if me {
             None
@@ -1271,7 +1270,7 @@ impl VoiceScreen {
                 .as_deref()
                 .and_then(style::hex_colour)
         };
-        let status = model::member_status(m, elsewhere, timed_out, speaking, keys);
+        let status = model::member_status(m, elsewhere, timed_out, speaking);
         // Sharing their screen in your channel, and who watches.
         let live = in_mine
             && if me {
@@ -1477,13 +1476,6 @@ impl VoiceScreen {
             .when(m.deafened, |d| {
                 d.child(
                     Icon::new("volume_off")
-                        .size(theme::sp(14.))
-                        .color(theme::TEXT_3),
-                )
-            })
-            .when(keys, |d| {
-                d.child(
-                    Icon::new("warning")
                         .size(theme::sp(14.))
                         .color(theme::TEXT_3),
                 )

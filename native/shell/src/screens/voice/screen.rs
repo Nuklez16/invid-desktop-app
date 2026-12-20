@@ -1414,7 +1414,7 @@ impl VoiceScreen {
 pub fn reset_confirm(name: &str) -> Confirm {
     Confirm {
         title: "Reset keys for this server".into(),
-        body: format!("This computer gets a new device on {name}, with new keys. Security codes you verified for other people stay. Older encrypted messages are readable again only when someone online shares keys with the new device. Your old device for this server is removed when it can be found; otherwise the server removes it after 90 days unseen, or you can remove it under Security.").into(),
+        body: format!("This computer gets a new device on {name}, with new keys. Older encrypted messages are readable again only when someone online shares keys with the new device. Your old device for this server is removed when it can be found; otherwise the server removes it after 90 days unseen, or you can remove it under Security.").into(),
         label: "Reset keys".into(),
     }
 }

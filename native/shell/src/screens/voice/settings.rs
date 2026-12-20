@@ -1755,16 +1755,14 @@ impl VoicePrefs {
         ])
     }
 
-    /// `Security`: your security code and devices on the connected server,
+    /// `Security`: your devices on the connected server,
     /// resetting this computer's keys there, and the codec credit.
     fn security_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let session = self.session.read(cx);
         let Some(view) = session.connected_view() else {
             return paragraphs(
                 [
-                    Some(small(
-                        "Connect to a server to see your security code and devices there.",
-                    )),
+                    Some(small("Connect to a server to see your devices there.")),
                     codec_notice(),
                 ]
                 .into_iter()
@@ -1779,14 +1777,6 @@ impl VoicePrefs {
         let server = view.community.server.name.clone();
         let label = session.viewed_name();
         let security = view.community.security.clone();
-        let mut code = vcode("lock", "Your security code");
-        code = match &security.own_code {
-            None => code.child(super::dialogs::muted("Working out the security code…")),
-            Some(c) => code.child(super::dialogs::code_digits(c)),
-        };
-        code = code.child(super::dialogs::code_hint(
-            "Check your device list and compare this code with another trusted device before confirming.",
-        ));
         let mut devices = vcode("devices", "Your devices on this server");
         if security.own_devices.is_empty() {
             devices = devices.child(super::dialogs::muted("None registered yet."));
@@ -1834,7 +1824,6 @@ impl VoicePrefs {
             "Devices unseen for 90 days are removed by the server.",
         ));
         let mut items = vec![
-            Some(code.into_any_element()),
             Some(small(format!(
                 "Encryption keys are per server: this is {server}."
             ))),

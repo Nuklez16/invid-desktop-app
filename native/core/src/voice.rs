@@ -1222,7 +1222,6 @@ impl Session<'_> {
         if let Some(text) = self.text.as_mut() {
             text.trust(trust);
         }
-        self.view.community.keys_changed.retain(|id| *id != user);
         self.community.local(
             &mut self.view.community,
             Kind::ConfirmCode,
@@ -1426,27 +1425,8 @@ impl Session<'_> {
         if let Some(text) = self.text.as_mut() {
             text.trust(trust);
         }
-        if !change.changed.is_empty() {
-            let me = self.me;
-            let changed = &mut self.view.community.keys_changed;
-            for id in change.changed.iter().filter(|id| **id != me) {
-                if !changed.contains(id) {
-                    changed.push(*id);
-                }
-            }
-            self.moderation
-                .log_security(&mut self.view, &change.changed);
-            let names: Vec<_> = (self.view.members.iter())
-                .filter(|m| change.changed.contains(&m.id))
-                .map(|m| m.username.as_str())
-                .collect();
-            self.view.voice.notice = Some(if names.is_empty() {
-                "Someone's devices changed.".into()
-            } else {
-                format!("Devices changed for {}.", names.join(", "))
-            });
-            self.publish()?;
-        }
+        // Changed keys are trusted as they come (see `Pins::apply`), so
+        // nothing here asks anyone to check them.
         self.approve()
     }
 

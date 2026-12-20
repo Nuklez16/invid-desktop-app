@@ -1482,13 +1482,6 @@ impl Chat {
                     .find(|x| x.id == r)
                     .is_some_and(|x| x.author_id == me && !matches!(x.content, Content::Deleted))
             });
-        let unverified = matches!(
-            m.content,
-            Content::Text {
-                verified: false,
-                ..
-            }
-        );
         let emoji_pictures = self.emoji_pictures(&pieces, &view, cx);
         let text = self.rich(m, &pieces, sealed, &view, emoji_pictures);
         let selected = crate::ui::context_menu::message_selected(cx.entity_id(), m.id, cx);
@@ -1789,14 +1782,6 @@ impl Chat {
                                                 .text_color(theme::TEXT_3)
                                                 .child(time.clone()),
                                         )
-                                        .when(unverified, |d| {
-                                            d.child(
-                                                div()
-                                                    .id(("vunverified", id))
-                                                    .tooltip(crate::ui::tooltip("The sender's device isn't verified on this computer, so who wrote this can't be confirmed."))
-                                                    .child(Icon::new("gpp_maybe").size(theme::sp(14.)).color(theme::WARN)),
-                                            )
-                                        })
                                         .when(m.pinned, |d| d.child(Icon::new("push_pin").size(theme::sp(14.)).color(theme::TEXT_3))),
                                 )
                             })
