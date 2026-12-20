@@ -968,7 +968,8 @@ impl State {
         audio.shares.adapt(
             sent,
             lost,
-            connection.datagram_send_buffer_space() < 512 * 1024,
+            crate::share::queued(connection.datagram_send_buffer_space())
+                > crate::share::VIDEO_QUEUE / 2,
         );
         if sent >= 20 {
             self.loss = smoothed_loss(self.loss, lost as f64 * 100. / sent as f64);
