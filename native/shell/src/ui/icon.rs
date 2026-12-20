@@ -74,7 +74,11 @@ pub fn slash(colour: Hsla, gap: Hsla) -> AnyElement {
         move |bounds: Bounds<Pixels>, _, window, _| {
             let c = bounds.center();
             let k = theme::scaled(1., window).as_f32();
-            let half = gpui::px(bounds.size.width.as_f32() * 0.42 / std::f32::consts::SQRT_2);
+            // 1.0.0's slash is a rounded 2px bar 84% of the icon long, its
+            // ring 1.5px beyond that. A round cap reaches past a stroke's end
+            // by half its width, so both strokes stop 1px short of the bar's
+            // ends to reach as far as 1.0.0's did.
+            let half = gpui::px((bounds.size.width.as_f32() * 0.42 - k) / std::f32::consts::SQRT_2);
             let line = |width: f32, colour: Hsla, window: &mut Window| {
                 let mut path = PathBuilder::stroke(gpui::px(width * k)).with_style(
                     PathStyle::Stroke(StrokeOptions {
