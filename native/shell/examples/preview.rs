@@ -308,6 +308,7 @@ fn main() {
             options.window_min_size = None;
             let opening = cx.open_window(options, move |window, cx| {
                 window.set_window_title(&format!("Invid preview: {name}"));
+                invid_shell::root::match_frame(window);
                 let state = cx.new(|_| fixture_state());
                 let built = build(&state, window, cx);
                 if built.bare {
