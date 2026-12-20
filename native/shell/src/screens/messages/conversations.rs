@@ -310,9 +310,12 @@ impl Sidebar {
                     .then(|| m.drafts.get(&id).map(|d| d.trim().to_owned()))
                     .flatten()
                     .filter(|d| !d.is_empty());
+                let typing = m.typing_line(&id);
                 let me = m.me.id;
                 let pictures = m.pictures.clone();
-                self.row(row, selected, draft, me, handle, pictures, window, cx)
+                self.row(
+                    row, selected, draft, typing, me, handle, pictures, window, cx,
+                )
             }
         }
     }
@@ -323,6 +326,7 @@ impl Sidebar {
         row: Conversation,
         selected: bool,
         draft: Option<String>,
+        typing: Option<String>,
         me: u64,
         handle: FocusHandle,
         pictures: Entity<super::model::Pictures>,
@@ -495,7 +499,11 @@ impl Sidebar {
                                     .min_w_0()
                                     .truncate()
                                     .text_size(theme::TEXT_CONTROL)
-                                    .when(is_draft, |d| {
+                                    // Who is typing replaces the last message.
+                                    .when_some(typing.clone(), |d, line| {
+                                        d.text_color(theme::ACCENT_TEXT).child(line)
+                                    })
+                                    .when(typing.is_none() && is_draft, |d| {
                                         d.child(
                                             div()
                                                 .flex()
@@ -515,7 +523,9 @@ impl Sidebar {
                                                 ),
                                         )
                                     })
-                                    .when(!is_draft, |d| d.child(preview.clone())),
+                                    .when(typing.is_none() && !is_draft, |d| {
+                                        d.child(preview.clone())
+                                    }),
                             )
                             .when(row.mention && unread > 0, |d| {
                                 d.child(
@@ -617,7 +627,7 @@ impl Sidebar {
                                 this.filter_open = false;
                                 this.filter_active = None;
                                 this.messenger.update(cx, |m, cx| {
-                                    m.view = View::Messages;
+                                    m.show(View::Messages, cx);
                                     m.set_filter(filter, cx);
                                 });
                             }))
@@ -792,7 +802,7 @@ impl Render for Sidebar {
                                 if let Some(i) = this.filter_active {
                                     let filter = logic::FILTERS[i].0;
                                     this.messenger.update(cx, |m, cx| {
-                                        m.view = View::Messages;
+                                        m.show(View::Messages, cx);
                                         m.set_filter(filter, cx)
                                     });
                                 }
