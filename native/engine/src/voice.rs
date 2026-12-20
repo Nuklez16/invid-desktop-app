@@ -53,6 +53,8 @@ pub struct Microphone {
     suppression: Option<Suppression>,
     pending: Option<StereoBlock>,
     clock: u32,
+    /// When capture last stopped, to carry the clock across the pause.
+    stopped: Option<Instant>,
     active: Weak<()>,
     capturing: bool,
     mode: Mode,
@@ -78,6 +80,7 @@ impl Microphone {
             suppression: None,
             pending: None,
             clock: 0,
+            stopped: None,
             capturing: false,
             mode: Mode::Activation,
         })
@@ -115,6 +118,9 @@ impl Microphone {
     }
 
     fn close(&mut self) -> Result<()> {
+        if self.capturing {
+            self.stopped = Some(Instant::now());
+        }
         self.capturing = false;
         self.pending = None;
         self.duplex = None;
@@ -143,6 +149,11 @@ impl Microphone {
                 self.gain,
                 self.encoder.stereo(),
             )?)
+        }
+        // The timestamp keeps real time through a pause, so listeners see
+        // a new talk spurt rather than late packets.
+        if let Some(stopped) = self.stopped.take() {
+            self.clock = resume_clock(self.clock, stopped.elapsed(), self.size);
         }
         self.capturing = true;
         Ok(true)
@@ -260,6 +271,13 @@ impl Microphone {
         }
         Ok(())
     }
+}
+
+/// The capture clock after a pause of `paused`, in whole frames.
+fn resume_clock(clock: u32, paused: Duration, size: FrameSize) -> u32 {
+    let samples = size.samples() as u64;
+    let frames = paused.as_micros() as u64 * u64::from(crate::audio::RATE) / 1_000_000 / samples;
+    clock.wrapping_add((frames * samples) as u32)
 }
 
 struct Incoming {
@@ -418,5 +436,23 @@ impl Mixer {
                 0.
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_clock_carries_on_through_a_pause_in_whole_frames() {
+        let ten = Duration::from_millis(10);
+        assert_eq!(resume_clock(960, Duration::ZERO, FrameSize::Ten), 960);
+        assert_eq!(
+            resume_clock(960, ten * 3 + ten / 2, FrameSize::Ten),
+            960 + 3 * 480
+        );
+        assert_eq!(resume_clock(0, ten * 3 + ten / 2, FrameSize::Five), 7 * 240);
+        // It wraps as the timestamp does.
+        assert_eq!(resume_clock(u32::MAX - 239, ten, FrameSize::Ten), 240);
     }
 }
