@@ -89,6 +89,9 @@ pub enum Ask {
     MemberRoles(u64),
     Permissions(String),
     Bans,
+    /// A voice channel's password, before joining it; `wrong` after the
+    /// server refused the one given.
+    Password { channel: String, wrong: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,6 +156,8 @@ pub struct Fields {
     pub password: Entity<TextField>,
     pub pane_password: Entity<TextField>,
     pub ask: Entity<TextField>,
+    /// The channel password prompt's field.
+    pub channel_password: Entity<TextField>,
 }
 
 impl Focusable for VoiceScreen {
@@ -183,6 +188,12 @@ impl VoiceScreen {
             password: field(cx, "", "Server password", true),
             pane_password: field(cx, "", "Server password", true),
             ask: cx.new(TextField::new),
+            channel_password: cx.new(|cx| {
+                TextField::new(cx)
+                    .chrome(FieldChrome::Large)
+                    .label("Channel password")
+                    .secret()
+            }),
         };
         let bar = cx.new(|cx| VoiceBar::new(session.clone(), cx));
         let chat = cx.new(|cx| Chat::new(session.clone(), window, cx));
@@ -202,6 +213,7 @@ impl VoiceScreen {
             &fields.password,
             &fields.pane_password,
             &fields.ask,
+            &fields.channel_password,
         ] {
             subscriptions.push(cx.subscribe_in(f, window, Self::field_event));
         }
@@ -389,6 +401,13 @@ impl VoiceScreen {
                 let id = id.clone();
                 self.session.update(cx, |s, cx| s.select(id, cx));
             }
+            SessionEvent::Password { channel, wrong } => {
+                let ask = Ask::Password {
+                    channel: channel.clone(),
+                    wrong: *wrong,
+                };
+                self.open_ask(ask, window, cx);
+            }
         }
     }
 
@@ -407,6 +426,8 @@ impl VoiceScreen {
                     self.pane_action(PaneAction::Connect, window, cx);
                 } else if field == &self.fields.ask {
                     self.submit_ask(window, cx);
+                } else if field == &self.fields.channel_password {
+                    self.submit_password(cx);
                 }
             }
             FieldEvent::Changed | FieldEvent::Focused | FieldEvent::Blurred => cx.notify(),
@@ -418,6 +439,12 @@ impl VoiceScreen {
     pub(super) fn open_ask(&mut self, ask: Ask, window: &mut Window, cx: &mut Context<Self>) {
         if self.ask.as_ref() != Some(&ask) {
             self.end_uploads();
+        }
+        if matches!(ask, Ask::Password { .. }) {
+            // Each prompt starts empty; a wrong password is typed again.
+            self.fields
+                .channel_password
+                .update(cx, |f, cx| f.set_value("", cx));
         }
         if let Ask::Text(t) = &ask {
             let value = t.value.clone();
@@ -658,6 +685,22 @@ impl VoiceScreen {
             }
         }
         let _ = window;
+        self.close_ask(cx);
+    }
+
+    /// Joins the channel the password prompt is for, with what was typed.
+    pub(super) fn submit_password(&mut self, cx: &mut Context<Self>) {
+        let Some(Ask::Password { channel, .. }) = self.ask.clone() else {
+            return;
+        };
+        let typed = Zeroizing::new(self.fields.channel_password.read(cx).value().to_owned());
+        if typed.is_empty() {
+            return;
+        }
+        self.fields
+            .channel_password
+            .update(cx, |f, cx| f.set_value("", cx));
+        self.session.read(cx).send(invid_core::voice::Command::Join(channel, Some(typed)));
         self.close_ask(cx);
     }
 

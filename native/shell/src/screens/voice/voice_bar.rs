@@ -18,7 +18,7 @@ use gpui::{
     App, Context, Entity, FontWeight, IntoElement, Render, SharedString, Subscription, Window, div,
     prelude::*,
 };
-use invid_core::{community::Service, share::Local, voice::Command};
+use invid_core::{community::Service, share::Local};
 
 pub enum BarEvent {
     /// The person asked to see the server (`onOpen`).
@@ -439,7 +439,7 @@ impl VoiceBar {
                             "Join {name} here, taking voice from your other device"
                         ))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.session.read(cx).send(Command::Join(id.clone()))
+                            this.session.update(cx, |s, cx| s.join(id.clone(), cx))
                         })),
                 )
             })

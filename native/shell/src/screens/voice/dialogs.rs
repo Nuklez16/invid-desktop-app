@@ -127,7 +127,70 @@ pub fn render(
         Ask::Roles => super::roles::render(screen, dismiss, window, cx),
         Ask::Files(channel) => super::files::render(screen, channel, dismiss, cx),
         Ask::Permissions(channel) => permissions(screen, channel, dismiss, cx),
+        Ask::Password { channel, wrong } => password(screen, &channel, wrong, dismiss, cx),
     }
+}
+
+/// Asks for a voice channel's password before joining it, and again
+/// after a wrong one. The password is never saved.
+fn password(
+    screen: &mut VoiceScreen,
+    channel: &str,
+    wrong: bool,
+    dismiss: impl Fn(&mut Window, &mut gpui::App) + 'static,
+    cx: &mut Context<VoiceScreen>,
+) -> AnyElement {
+    let name = screen
+        .session
+        .read(cx)
+        .connected_view()
+        .and_then(|v| model::find_channel(&v.channels, channel).map(|c| c.name.to_owned()))
+        .unwrap_or_else(|| "This channel".into());
+    let field = screen.fields.channel_password.clone();
+    let empty = field.read(cx).value().is_empty();
+    Dialog::new("vask-password", format!("Join {name}"), dismiss)
+        .autofocus(&field.focus_handle(cx))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(theme::sp(6.))
+                .child(
+                    div()
+                        .pb(theme::sp(6.))
+                        .text_color(theme::TEXT_2)
+                        .child(format!("{name} needs a password to join.")),
+                )
+                .child(super::screen::field_label("Password"))
+                .child(field)
+                .when(wrong, |d| {
+                    d.child(
+                        div()
+                            .id("vask-password-wrong")
+                            .role(gpui::Role::Alert)
+                            .pt(theme::sp(6.))
+                            .flex()
+                            .items_center()
+                            .gap(theme::sp(6.))
+                            .text_size(theme::TEXT_META)
+                            .text_color(theme::DANGER_TEXT)
+                            .child(Icon::new("error").size(theme::sp(16.)).color(theme::DANGER_TEXT))
+                            .child("That password isn't right."),
+                    )
+                }),
+        )
+        .footer(
+            Button::new("vask-password-cancel", "Cancel")
+                .ghost()
+                .on_click(cx.listener(|this, _, _, cx| close(this, cx))),
+        )
+        .footer(
+            Button::new("vask-password-join", "Join")
+                .primary()
+                .disabled(empty)
+                .on_click(cx.listener(|this, _, _, cx| this.submit_password(cx))),
+        )
+        .into_any_element()
 }
 
 /// A `dl.vinfo` row: the label left, the value right, a rule under it.

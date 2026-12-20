@@ -56,6 +56,13 @@ pub struct ChannelForm {
     pub topic: Entity<TextField>,
     pub description: Entity<TextField>,
     pub limit: Entity<TextField>,
+    /// A voice channel's new password (`channel.password`); empty leaves
+    /// it as it is.
+    pub password: Entity<TextField>,
+    /// The channel being edited has a password now.
+    pub password_set: bool,
+    /// "Remove password" was chosen: saving removes it.
+    pub remove_password: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -104,6 +111,25 @@ pub struct Values<'a> {
     pub limit: Option<u32>,
     pub screenshare: bool,
     pub audio_mode: Option<ChannelAudio>,
+    /// None leaves the password alone; `Some(None)` removes it and
+    /// `Some(Some(..))` sets a new one.
+    pub password: Option<Option<&'a str>>,
+}
+
+/// The password change the form asks for: what was typed replaces the
+/// password; otherwise "Remove password" removes one that is set.
+pub fn password_change<'a>(
+    typed: &'a str,
+    set: bool,
+    remove: bool,
+) -> Option<Option<&'a str>> {
+    if !typed.is_empty() {
+        Some(Some(typed))
+    } else if set && remove {
+        Some(None)
+    } else {
+        None
+    }
 }
 
 pub fn edits(name: &str, was: &Details, now: &Values) -> Vec<ChannelEdit> {
@@ -144,8 +170,17 @@ pub fn edits(name: &str, was: &Details, now: &Values) -> Vec<ChannelEdit> {
         {
             out.push(ChannelEdit::Number(NumberField::UserLimit, limit));
         }
+        if let Some(password) = now.password {
+            out.push(ChannelEdit::Password(password.map(str::to_owned)));
+        }
     }
     out
+}
+
+/// Whether the form offers a password: a voice channel, not the default,
+/// on a server with `channel.password`.
+pub fn offers_password(server: &ServerInfo, voice: bool, default: bool) -> bool {
+    server.has("channel.password") && voice && !default
 }
 
 fn find_channel<'a>(rows: &'a [Row], id: &str) -> Option<(bool, &'a str, &'a Details)> {
@@ -202,6 +237,12 @@ impl ChannelForm {
                 .label("User limit")
                 .placeholder("No limit")
         });
+        let password = cx.new(|cx| {
+            TextField::new(cx)
+                .chrome(FieldChrome::Large)
+                .label("Password")
+                .secret()
+        });
         let mut form = Self {
             target: target.clone(),
             kind,
@@ -218,6 +259,9 @@ impl ChannelForm {
             topic,
             description,
             limit,
+            password,
+            password_set: false,
+            remove_password: false,
             _subscriptions: Vec::new(),
         };
         match &target {
@@ -232,6 +276,7 @@ impl ChannelForm {
                     }
                     form.screenshare = d.screenshare;
                     form.audio_mode = d.audio_mode;
+                    form.password_set = d.has_password;
                     let (name, topic, description) =
                         (name.to_owned(), d.topic.clone(), d.description.clone());
                     let limit = if d.user_limit > 0 && !d.is_default {
@@ -273,6 +318,7 @@ impl ChannelForm {
         form._subscriptions = vec![
             cx.subscribe_in(&form.name, window, renders),
             cx.subscribe_in(&form.limit, window, renders),
+            cx.subscribe_in(&form.password, window, renders),
         ];
         form
     }
@@ -343,6 +389,9 @@ impl ChannelForm {
                     bitrate: voice.then_some(self.kbps),
                     screenshare: voice.then_some(self.screenshare),
                     audio_mode: if voice { self.audio_mode } else { None },
+                    password: (offers_password(server, voice, false)
+                        && !self.password.read(cx).value().is_empty())
+                    .then(|| self.password.read(cx).value().to_owned()),
                 },
             }],
             Target::Channel(id) => {
@@ -350,6 +399,10 @@ impl ChannelForm {
                     find_channel(rows, id).ok_or("The channel is no longer available.")?;
                 let description = self.description.read(cx).value().to_owned();
                 let limit = typed_limit(self.limit.read(cx).value());
+                let typed = self.password.read(cx).value().to_owned();
+                if invid_core::sidebar::channel_password(&typed).is_err() {
+                    return Err("Use 128 characters or fewer for the password.");
+                }
                 let values = Values {
                     voice,
                     name: &name,
@@ -362,14 +415,20 @@ impl ChannelForm {
                     limit: (supports(server, "channel.limit") && !was.is_default).then_some(limit),
                     screenshare: self.screenshare,
                     audio_mode: self.audio_mode,
+                    password: offers_password(server, voice, was.is_default)
+                        .then(|| password_change(&typed, was.has_password, self.remove_password))
+                        .flatten(),
                 };
-                edits(was_name, was, &values)
-                    .into_iter()
-                    .map(|edit| Change::EditChannel {
+                // One request, so the changes succeed or fail together.
+                let edits = edits(was_name, was, &values);
+                if edits.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Change::UpdateChannel {
                         id: id.clone(),
-                        edit,
-                    })
-                    .collect()
+                        edits,
+                    }]
+                }
             }
         })
     }
@@ -758,6 +817,13 @@ pub fn render(
                     })),
                 );
             }
+            let default = match &form.target {
+                Target::Channel(id) => find_channel(rows, id).is_some_and(|(_, _, d)| d.is_default),
+                _ => false,
+            };
+            if offers_password(server, true, default) {
+                body = body.child(password_field(form, editing, cx));
+            }
             let entity = cx.entity().downgrade();
             body = body.child(
                 Switch::new("vform-share", form.screenshare, "Screen sharing")
@@ -793,6 +859,74 @@ pub fn render(
                 .on_click(cx.listener(|this, _, _, cx| this.save_channel_form(cx))),
         )
         .into_any_element()
+}
+
+/// A voice channel's password: optional on create; when editing, says one
+/// is set (never what it is), with a way to remove it, and anything typed
+/// replaces it.
+fn password_field(form: &ChannelForm, editing: bool, cx: &mut Context<VoiceScreen>) -> gpui::Div {
+    let typed = !form.password.read(cx).value().is_empty();
+    let set = editing && form.password_set;
+    let toggle = |remove: bool| {
+        move |this: &mut VoiceScreen, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<VoiceScreen>| {
+            if let Some(f) = this.channel_form.as_mut() {
+                f.remove_password = remove;
+            }
+            cx.notify();
+        }
+    };
+    let status = set.then(|| {
+        let removing = form.remove_password && !typed;
+        div()
+            .id("vform-password-status")
+            .flex()
+            .items_center()
+            .gap(theme::sp(8.))
+            .child(
+                Icon::new("key")
+                    .size(theme::sp(18.))
+                    .color(if removing { theme::TEXT_3 } else { theme::TEXT_2 }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(theme::TEXT_BODY)
+                    .text_color(theme::TEXT_2)
+                    .child(if typed {
+                        "Password set. Saving replaces it with the new one."
+                    } else if removing {
+                        "Saving removes the password."
+                    } else {
+                        "Password set"
+                    }),
+            )
+            .when(!typed, |d| {
+                d.child(if removing {
+                    Button::new("vform-password-keep", "Keep password")
+                        .small()
+                        .ghost()
+                        .on_click(cx.listener(toggle(false)))
+                } else {
+                    Button::new("vform-password-remove", "Remove password")
+                        .small()
+                        .ghost()
+                        .danger(true)
+                        .on_click(cx.listener(toggle(true)))
+                })
+            })
+    });
+    labelled(
+        if editing && form.password_set {
+            "New password"
+        } else {
+            "Password (optional)"
+        },
+        div().w(theme::sp(280.)).child(form.password.clone()),
+    )
+    .children(status)
+    .child(hint(
+        "People need it to join, unless they manage channels or are moved in. It isn't shown to anyone, and people already inside stay.",
+    ))
 }
 
 impl VoiceScreen {
@@ -836,6 +970,7 @@ mod tests {
             limit: None,
             screenshare: false,
             audio_mode: Some(ChannelAudio::Music),
+            password: None,
         };
         assert_eq!(
             edits("Lobby", &was, &now),
@@ -865,6 +1000,7 @@ mod tests {
             limit: None,
             screenshare: true,
             audio_mode: None,
+            password: None,
         };
         assert!(edits("Lobby", &was, &same).is_empty());
         let changed = Values {
@@ -889,6 +1025,55 @@ mod tests {
             ..changed
         };
         assert_eq!(edits("Lobby", &was, &text).len(), 2);
+    }
+
+    #[test]
+    fn passwords_are_replaced_removed_or_left() {
+        // Typed: replaces, whether one was set or not.
+        assert_eq!(password_change("pw", true, false), Some(Some("pw")));
+        assert_eq!(password_change("pw", true, true), Some(Some("pw")));
+        assert_eq!(password_change("pw", false, false), Some(Some("pw")));
+        // Remove password, when one is set.
+        assert_eq!(password_change("", true, true), Some(None));
+        // Otherwise unchanged: no field sent.
+        assert_eq!(password_change("", true, false), None);
+        assert_eq!(password_change("", false, true), None);
+        let was = Details {
+            bitrate: 64_000,
+            screenshare: true,
+            has_password: true,
+            ..Default::default()
+        };
+        let values = Values {
+            voice: true,
+            name: "Den",
+            topic: "",
+            description: None,
+            category: None,
+            slowmode: 0,
+            kbps: 64,
+            limit: None,
+            screenshare: true,
+            audio_mode: None,
+            password: Some(None),
+        };
+        assert_eq!(
+            edits("Den", &was, &values),
+            vec![ChannelEdit::Password(None)]
+        );
+        let unchanged = Values {
+            password: None,
+            ..values
+        };
+        assert!(edits("Den", &was, &unchanged).is_empty());
+        // Offered only for voice channels other than the default, on
+        // servers that have passwords.
+        let mut server = ServerInfo::default();
+        assert!(!offers_password(&server, true, false));
+        server.features = vec!["channel.password".into()];
+        assert!(offers_password(&server, true, false));
+        assert!(!offers_password(&server, true, true));
+        assert!(!offers_password(&server, false, false));
     }
 
     #[test]

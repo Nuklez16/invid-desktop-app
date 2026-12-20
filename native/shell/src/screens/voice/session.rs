@@ -115,6 +115,9 @@ pub enum SessionEvent {
     Created(String),
     /// The toggle-share hotkey asks for the share popover.
     OpenShare,
+    /// A voice channel needs its password before joining; `wrong` when the
+    /// one given wasn't right.
+    Password { channel: String, wrong: bool },
 }
 
 pub struct VoiceSession {
@@ -155,6 +158,8 @@ pub struct VoiceSession {
     remembered: Option<(usize, Option<String>)>,
     /// The last "Not back in voice" told.
     not_back: u64,
+    /// The last password refusal that opened the prompt.
+    password_asks: u64,
     /// The messages a fixture's screens asked the core to send.
     #[cfg(test)]
     pub asked: std::cell::RefCell<Vec<(String, invid_core::text::Write)>>,
@@ -202,6 +207,7 @@ impl VoiceSession {
             quiet: false,
             last_alert: 0,
             results: (0, 0),
+            password_asks: 0,
             pokes: 0,
             me: None,
             frozen: None,
@@ -488,6 +494,22 @@ impl VoiceSession {
         }
     }
 
+    /// Joins a voice channel, asking for its password first when it has
+    /// one and the person can't skip it. Every way of joining goes here.
+    pub fn join(&mut self, channel: String, cx: &mut Context<Self>) {
+        if self
+            .connected_view()
+            .is_some_and(|view| model::needs_password(view, &channel))
+        {
+            cx.emit(SessionEvent::Password {
+                channel,
+                wrong: false,
+            });
+        } else {
+            self.send(Command::Join(channel, None));
+        }
+    }
+
     pub fn request(&self, request: Request) {
         self.send(Command::Community(request));
     }
@@ -652,7 +674,8 @@ impl VoiceSession {
             .filter_map(model::channel)
             .find(|c| c.voice && c.details.is_default && c.allowed)
         {
-            self.send(Command::Join(c.id.to_owned()));
+            // The default channel never has a password.
+            self.send(Command::Join(c.id.to_owned(), None));
         }
     }
 
@@ -683,6 +706,16 @@ impl VoiceSession {
         {
             self.not_back = *seq;
             toast::show(Toast::info("Not back in voice", words.clone()), cx);
+        }
+        // A join refused for its password: ask (again).
+        if let Some(ask) = &view.voice.password
+            && ask.seq > self.password_asks
+        {
+            self.password_asks = ask.seq;
+            cx.emit(SessionEvent::Password {
+                channel: ask.channel.clone(),
+                wrong: ask.wrong,
+            });
         }
         // Results of requests: failures as toasts (1.0.0's `act`).
         if let Some((seq, outcome)) = &view.community.result

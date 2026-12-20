@@ -1295,7 +1295,15 @@ fn info(view: &View, cx: &mut Context<Chat>) -> AnyElement {
             "Screen sharing",
             if c.details.screenshare { "On" } else { "Off" },
         ));
-        rows.push(("Access", if c.allowed { "Open" } else { "Locked" }));
+        let keyed = c.details.has_password && server.has("channel.password");
+        rows.push((
+            "Access",
+            match (c.allowed, keyed) {
+                (false, _) => "Locked",
+                (true, true) => "Password",
+                (true, false) => "Open",
+            },
+        ));
         rows.push(("Encryption", "End-to-end"));
         if c.details.is_default {
             rows.push(("Default channel", "Yes"));

@@ -1306,7 +1306,7 @@ impl Chat {
                         .disabled(offline)
                         .title(if offline { "Voice is offline on this server" } else { "" })
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.session.read(cx).send(Command::Join(id.clone()))
+                            this.session.update(cx, |s, cx| s.join(id.clone(), cx))
                         }))
                         .into_any_element()
                 }))

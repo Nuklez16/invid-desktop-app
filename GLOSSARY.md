@@ -60,6 +60,10 @@ _Avoid_: About, summary
 The most people a voice **Channel** holds at once. A full channel refuses newcomers, except people who may manage channels, such as **Admins**, and people moved in by someone who may move people. Needs the `channel.limit` **Feature**.
 _Avoid_: Capacity, slots, max users (that is the whole server's size)
 
+**Channel password**:
+A password a voice **Channel** asks for before letting someone in. People who may manage channels, people already inside and people moved in by someone who may move people don't need it. The app keeps it in memory only, to go back in after a lost **Connection**, and never shows what it is. Never on a **Text channel** or the **Default channel**. Needs the `channel.password` **Feature**.
+_Avoid_: Channel key, PIN, lock (a locked channel is one you may not join at all)
+
 **Channel info**:
 The panel beside a **Channel**'s chat with its details and **Description**.
 _Avoid_: Channel details, channel settings (that is the dialog an **Admin** edits it in)

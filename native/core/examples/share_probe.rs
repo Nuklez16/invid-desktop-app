@@ -198,8 +198,8 @@ async fn run(fixture: Fixture, recorder: Arc<Recorder>) -> Result<String, Error>
     })
     .await?;
     assert_eq!(a.view.voice.share.local, Local::Idle);
-    a.feed.voice(Command::Join(channel.clone()));
-    b.feed.voice(Command::Join(channel.clone()));
+    a.feed.voice(Command::Join(channel.clone(), None));
+    b.feed.voice(Command::Join(channel.clone(), None));
     a.until("the group", together(second)).await?;
     b.until("the group", together(first)).await?;
     // The grant allows it once the group is confirmed.
@@ -247,7 +247,7 @@ async fn run(fixture: Fixture, recorder: Arc<Recorder>) -> Result<String, Error>
         .await?;
     // A channel with sharing turned off is refused before any capture.
     let quiet = fixture.quiet.clone();
-    a.feed.voice(Command::Join(quiet.clone()));
+    a.feed.voice(Command::Join(quiet.clone(), None));
     a.until("the quiet channel", |v| {
         v.voice.secured && v.voice.channel.as_deref() == Some(&quiet)
     })

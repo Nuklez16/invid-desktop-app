@@ -42,7 +42,9 @@ pub enum Command {
     Away(crate::away::Status, bool),
     Activity,
     Meter(std::sync::Weak<std::sync::atomic::AtomicU32>),
-    Join(String),
+    /// Join a voice channel, with its password when it has one. The password
+    /// is kept in memory only, to go back in after a lost connection.
+    Join(String, Option<zeroize::Zeroizing<String>>),
     Leave,
     /// The person's own mute and deafen. Deafened implies no microphone.
     State {
@@ -175,6 +177,43 @@ impl Command {
     }
 }
 
+/// A voice channel wants its password (`channel.password`): the shell asks
+/// for it. Numbered so each refusal opens the prompt once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PasswordAsk {
+    pub seq: u64,
+    pub channel: String,
+    /// The password given was wrong (not just missing).
+    pub wrong: bool,
+}
+
+/// Numbers `PasswordAsk`.
+static PASSWORD_ASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A join refused for its password: what to ask the person.
+fn password_ask(reply: &Value, channel: &str) -> Option<PasswordAsk> {
+    let wrong = match reply["error"].as_str()? {
+        "password_required" => false,
+        "wrong_password" => true,
+        _ => return None,
+    };
+    let seq = PASSWORD_ASKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    Some(PasswordAsk {
+        seq,
+        channel: channel.to_owned(),
+        wrong,
+    })
+}
+
+/// The `channel.join` request, with the password when one was given.
+fn join_record(channel: &str, password: Option<&str>) -> Value {
+    let mut record = json!({"op":"channel.join","channelId":channel});
+    if let Some(password) = password {
+        record["password"] = json!(password);
+    }
+    record
+}
+
 /// Going back to the voice channel this device was in, on launch or after
 /// a lost connection.
 #[derive(Clone, Default, Debug, PartialEq)]
@@ -209,6 +248,8 @@ pub struct Voice {
     pub notice: Option<String>,
     /// Going back to the voice channel this device was in.
     pub back: Box<Return>,
+    /// The latest join refused for a missing or wrong channel password.
+    pub password: Option<PasswordAsk>,
     /// The audio choices in effect.
     pub audio: Box<AudioPrefs>,
     /// The last device list given, if any.
@@ -291,6 +332,11 @@ struct Session<'a> {
     next: u64,
     /// The request ID and channel of a join the server has not answered.
     asked: Option<(u64, String)>,
+    /// The password sent with that join.
+    asked_password: Option<zeroize::Zeroizing<String>>,
+    /// The channel this device is in and the password it joined with, to
+    /// go back in after a lost connection. Memory only.
+    password: Option<(String, zeroize::Zeroizing<String>)>,
     /// The voice channel to go back to, until it is joined or skipped.
     rejoin: Option<Rejoin>,
     /// Going back was asked: what to say if the server refuses.
@@ -394,6 +440,8 @@ impl Session<'_> {
     fn silence(&mut self, notice: Option<String>) -> Result<(), Error> {
         self.roster = None;
         self.asked = None;
+        self.asked_password = None;
+        self.password = None;
         self.rejoining = None;
         self.hold = None;
         let voice = &mut self.view.voice;
@@ -582,7 +630,7 @@ impl Session<'_> {
                     .try_send(Input::Meter(slot))
                     .map_err(|_| Error::Transport);
             }
-            Command::Join(channel) => {
+            Command::Join(channel, password) => {
                 if self.asked.is_some() || self.view.voice.channel.as_deref() == Some(&channel) {
                     return Ok(());
                 }
@@ -597,13 +645,18 @@ impl Session<'_> {
                 self.hold = None;
                 // The engine has its settings before any roster can arrive.
                 self.configure(&channel)?;
-                let id = self.request(json!({"op":"channel.join","channelId":channel}))?;
+                let id = self.request(join_record(
+                    &channel,
+                    password.as_deref().map(String::as_str),
+                ))?;
                 self.asked = Some((id, channel));
+                self.asked_password = password;
                 self.view.voice.joining = true;
                 self.view.voice.notice = None;
             }
             Command::Leave => {
                 self.rejoin = None;
+                self.password = None;
                 if self.view.voice.channel.is_none() && self.asked.is_none() {
                     return Ok(());
                 }
@@ -1271,11 +1324,24 @@ impl Session<'_> {
         let _ = id;
         self.view.voice.joining = false;
         let rejoining = self.rejoining.take().filter(|r| r.channel == channel);
+        let password = self.asked_password.take();
         if reply["ok"] == true {
             self.end_shares();
+            self.password = password.map(|p| (channel.clone(), p));
             self.view.community.elsewhere = None;
             self.view.voice.channel = Some(channel);
             self.view.voice.secured = false;
+            return self.publish();
+        }
+        if let Some(ask) = password_ask(reply, &channel) {
+            self.view.voice.password = Some(ask);
+            if let Some(rejoin) = rejoining {
+                self.not_back(&rejoin, false);
+            }
+            match self.view.voice.channel.clone() {
+                Some(current) => self.configure(&current)?,
+                None => self.engine(json!({"op":"local.leave"}))?,
+            }
             return self.publish();
         }
         let notice = match reply["error"].as_str() {
@@ -1284,7 +1350,9 @@ impl Session<'_> {
             Some("not_found") => "This channel no longer exists.".to_owned(),
             Some("busy") => match reply["retryAfter"].as_u64() {
                 Some(seconds) => format!("Voice could not be secured. Try again in {seconds} s."),
-                None => "Voice is busy. Try again shortly.".to_owned(),
+                None => Some(crate::community::display(&reply["message"], 200))
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or_else(|| "Voice is busy. Try again shortly.".to_owned()),
             },
             _ => "The server refused the join.".to_owned(),
         };
@@ -1543,6 +1611,8 @@ impl Session<'_> {
             "moved" => match event["channelId"].as_str() {
                 Some(channel) => {
                     self.end_shares();
+                    self.password = None;
+                    self.asked_password = None;
                     self.asked = None;
                     self.rejoining = None;
                     self.view.voice.joining = false;
@@ -1736,7 +1806,10 @@ impl Session<'_> {
                 let Some(rejoin) = self.rejoin.take() else {
                     return Ok(());
                 };
-                self.command(Command::Join(rejoin.channel.clone()))?;
+                let password = (self.password.take())
+                    .filter(|(channel, _)| *channel == rejoin.channel)
+                    .map(|(_, password)| password);
+                self.command(Command::Join(rejoin.channel.clone(), password))?;
                 if self.asked.is_some() {
                     self.rejoining = Some(rejoin);
                 } else {
@@ -1847,6 +1920,12 @@ impl Connected {
             server,
             next: 1,
             asked: None,
+            asked_password: None,
+            password: self
+                .rejoin_password
+                .take()
+                .zip(self.rejoin.clone())
+                .map(|(password, channel)| (channel, password)),
             rejoin: self.rejoin.take().map(|channel| Rejoin {
                 channel,
                 launch: self.first,
@@ -1988,6 +2067,12 @@ impl Connected {
         .await;
         // How to come back if this session is reopened.
         self.kept = Some((session.view.voice.muted, session.view.voice.deafened));
+        let asked_password = session.asked_password.take();
+        self.rejoin_password = match (&session.view.voice.channel, &session.asked) {
+            (Some(_), _) => session.password.take().map(|(_, p)| p),
+            (None, Some(_)) => asked_password,
+            (None, None) => session.password.take().map(|(_, p)| p),
+        };
         self.rejoin = (session.view.voice.channel.take())
             .or(session.asked.take().map(|(_, channel)| channel))
             .or(session.rejoin.take().map(|r| r.channel));
@@ -2045,5 +2130,28 @@ mod tests {
         // Quietly not: the channel is gone, or voice is offline.
         assert_eq!(back(&view(Running, None), 7, "gone", true), Back::Skip);
         assert_eq!(back(&view(Stopped, None), 7, "lobby", true), Back::Skip);
+    }
+
+    #[test]
+    fn passworded_joins_ask_again_when_refused() {
+        assert_eq!(
+            join_record("den", None),
+            json!({"op":"channel.join","channelId":"den"})
+        );
+        assert_eq!(
+            join_record("den", Some(" pw ")),
+            json!({"op":"channel.join","channelId":"den","password":" pw "})
+        );
+        let refused = |code: &str| json!({"re":4,"ok":false,"error":code});
+        let missing = password_ask(&refused("password_required"), "den").unwrap();
+        assert_eq!((missing.channel.as_str(), missing.wrong), ("den", false));
+        let wrong = password_ask(&refused("wrong_password"), "den").unwrap();
+        assert!(wrong.wrong);
+        // Each refusal is told once: numbered upwards.
+        assert!(wrong.seq > missing.seq);
+        // Busy and the rest are notices, not a prompt.
+        for other in ["busy", "full", "forbidden"] {
+            assert_eq!(password_ask(&refused(other), "den"), None);
+        }
     }
 }

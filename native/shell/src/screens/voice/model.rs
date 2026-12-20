@@ -4,7 +4,7 @@
 use invid_core::{
     community::{Community, Quality, Role},
     moderation::Standing,
-    session::Member,
+    session::{Member, View},
     sidebar::{Details, Row},
 };
 use std::collections::HashMap;
@@ -874,6 +874,23 @@ pub fn member_status(
 // ---------------------------------------------------------------------------
 // Permissions (permissions.ts)
 
+/// Whether joining `channel` must ask for its password first: the server
+/// has channel passwords, the channel has one, and the person neither
+/// manages channels nor is in it already (on any device). The server
+/// decides in the end; a refusal opens the prompt anyway.
+pub fn needs_password(view: &View, channel: &str) -> bool {
+    let locked = view.channels.iter().any(|row| {
+        matches!(row, Row::Voice { id, details, .. } if id == channel && details.has_password)
+    });
+    let me = view.board.standing.me;
+    let inside = view.voice.channel.as_deref() == Some(channel)
+        || (view.members.iter()).any(|m| m.id == me && m.channel_id.as_deref() == Some(channel));
+    view.community.server.has("channel.password")
+        && locked
+        && !inside
+        && !has(&view.board.standing, "channel.manage")
+}
+
 pub fn has(standing: &Standing, key: &str) -> bool {
     standing.permissions.iter().any(|k| k == "*" || k == key)
 }
@@ -1716,6 +1733,52 @@ mod slow_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passworded_channels_ask_unless_you_may_skip() {
+        let row = |id: &str, has_password: bool| Row::Voice {
+            id: id.into(),
+            name: id.into(),
+            details: Details {
+                has_password,
+                ..Default::default()
+            },
+            can_connect: true,
+            can_speak: true,
+        };
+        let mut view = View {
+            channels: std::sync::Arc::new(vec![row("den", true), row("hall", false)]),
+            members: std::sync::Arc::new(vec![Member {
+                id: 7,
+                username: "Sam".into(),
+                ..Default::default()
+            }]),
+            voice: Default::default(),
+            text: Default::default(),
+            board: Default::default(),
+            community: Default::default(),
+        };
+        view.board.standing.me = 7;
+        // An older server: no prompt (it has no passwords to ask for).
+        assert!(!needs_password(&view, "den"));
+        view.community.server.features = vec!["channel.password".into()];
+        assert!(needs_password(&view, "den"));
+        assert!(!needs_password(&view, "hall"));
+        // Already inside, here or on another device.
+        view.voice.channel = Some("den".into());
+        assert!(!needs_password(&view, "den"));
+        view.voice.channel = None;
+        view.members = std::sync::Arc::new(vec![Member {
+            id: 7,
+            channel_id: Some("den".into()),
+            ..Default::default()
+        }]);
+        assert!(!needs_password(&view, "den"));
+        view.members = Default::default();
+        // People who manage channels join without it.
+        view.board.standing.permissions = vec!["channel.manage".into()];
+        assert!(!needs_password(&view, "den"));
+    }
 
     #[test]
     fn initials_follow_util_ts() {

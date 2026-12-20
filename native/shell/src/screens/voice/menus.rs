@@ -73,7 +73,7 @@ pub fn channel_items(screen: &VoiceScreen, id: &str, cx: &mut Context<VoiceScree
         Rc::new(move |action, window, cx| {
             let (id, name) = (id.clone(), name.clone());
             this.update(cx, |screen, cx| match action {
-                ChannelAction::Join => screen.session.read(cx).send(Command::Join(id)),
+                ChannelAction::Join => screen.session.update(cx, |s, cx| s.join(id, cx)),
                 ChannelAction::Leave => screen.session.read(cx).send(Command::Leave),
                 ChannelAction::Files => screen.open_ask(Ask::Files(id), window, cx),
                 ChannelAction::Notifications => {

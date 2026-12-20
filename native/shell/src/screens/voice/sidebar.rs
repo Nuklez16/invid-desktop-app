@@ -958,6 +958,8 @@ impl VoiceScreen {
         } else {
             Vec::new()
         };
+        // A password doesn't stop a double-click: joining asks for it.
+        let keyed = c.voice && c.details.has_password && view.community.server.has("channel.password");
         let limit = if c.voice && view.community.server.has("channel.limit") {
             c.details.user_limit
         } else {
@@ -973,6 +975,8 @@ impl VoiceScreen {
             c.name.to_owned()
         } else if locked {
             format!("{}: you can't join this channel", c.name)
+        } else if keyed {
+            format!("{}: password required, double-click to join", c.name)
         } else {
             format!("{}: double-click to join", c.name)
         };
@@ -1020,7 +1024,7 @@ impl VoiceScreen {
             .on_click(cx.listener(move |this, e: &gpui::ClickEvent, _, cx| {
                 if voice && e.click_count() >= 2 && !mine && !locked {
                     this.session
-                        .update(cx, |s, _| s.send(Command::Join(dbl_id.clone())));
+                        .update(cx, |s, cx| s.join(dbl_id.clone(), cx));
                     return;
                 }
                 let id = click_id.clone();
@@ -1065,6 +1069,17 @@ impl VoiceScreen {
             .child(div().flex_1().min_w_0().truncate().child(c.name.to_owned()))
             .when(locked, |d| {
                 d.child(Icon::new("lock").size(theme::sp(14.)).color(theme::TEXT_3))
+            })
+            .when(keyed && !locked, |d| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("vchannel-key-{id}")))
+                        .flex_none()
+                        .role(gpui::Role::Image)
+                        .aria_label("Password required")
+                        .tooltip(crate::ui::tooltip("Password required"))
+                        .child(Icon::new("key").size(theme::sp(14.)).color(theme::TEXT_3)),
+                )
             })
             .when(c.details.is_default && c.voice, |d| {
                 d.child(
@@ -1489,10 +1504,10 @@ impl VoiceScreen {
             return;
         }
         if id == view.board.standing.me {
-            session.send(match channel {
-                Some(c) => Command::Join(c),
-                None => Command::Leave,
-            });
+            match channel {
+                Some(c) => self.session.update(cx, |s, cx| s.join(c, cx)),
+                None => session.send(Command::Leave),
+            }
         } else if model::has(&view.board.standing, "member.move") {
             session.send(Command::Moderate {
                 user: id,

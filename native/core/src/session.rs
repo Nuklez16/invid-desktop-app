@@ -96,6 +96,9 @@ pub struct Connected {
     /// In: the voice channel to return to. Out: the one this session was in
     /// when it ended.
     pub(crate) rejoin: Option<String>,
+    /// The password `rejoin`'s channel was joined with, if it asked for one.
+    /// Memory only, never saved.
+    pub(crate) rejoin_password: Option<Zeroizing<String>>,
     /// This is the first session of its feed, as on launch: any refusal to
     /// go back to voice is told, not only a full channel.
     pub(crate) first: bool,
@@ -225,6 +228,7 @@ impl Pending {
                 pins: None,
                 profile: None,
                 rejoin: None,
+                rejoin_password: None,
                 first: true,
                 kept: None,
                 epochs: Default::default(),
@@ -483,6 +487,7 @@ impl Feed {
         let retries = std::sync::Arc::new(Waits::default());
         let waits = retries.clone();
         let mut rejoin = rejoin;
+        let mut rejoin_password = None;
         // Mute and deafen as the last session left them, for the next.
         let mut kept = None;
         let job = runtime.spawn(async move {
@@ -525,6 +530,7 @@ impl Feed {
                         waits.offline.store(false, std::sync::atomic::Ordering::Relaxed);
                         *waits.restarting.lock().unwrap_or_else(|p| p.into_inner()) = None;
                         peer.rejoin = rejoin.take();
+                        peer.rejoin_password = rejoin_password.take();
                         peer.kept = kept.take();
                         let result = tokio::select! {
                             biased;
@@ -534,6 +540,7 @@ impl Feed {
                         };
                         peer.transport.shutdown().await;
                         rejoin = peer.rejoin.take();
+                        rejoin_password = peer.rejoin_password.take();
                         kept = peer.kept.take();
                         match result {
                             Ok(()) => return,
