@@ -1,6 +1,6 @@
 # Invid Desktop
 
-Invid Desktop is the desktop client for Invid.au, for Windows and Linux. It is built with Tauri 2, Rust, Preact, TypeScript and Vite, and has two modes, switched in the title bar (Ctrl+1 and Ctrl+2):
+Invid Desktop is the desktop client for Invid.au, for Windows and Linux. It is a native Rust app (the GPUI interface toolkit), and has two modes, switched in the title bar (Ctrl+1 and Ctrl+2):
 
 - **Messages** covers Invid.au itself: sign-in with two-factor authentication, the direct-message inbox (conversations, replies, reactions, photos, groups), friends and notifications. The app keeps running in the system tray.
 - **Voice** covers self-hosted voice servers (the separate `invid-voice-server` package): voice channels and text channels, chat with attachments, channel files and screen sharing. Voice, text, attachments and files are end-to-end encrypted, and the connection to the server is TLS 1.3 with post-quantum key exchange.
@@ -12,7 +12,7 @@ Voice channel managers can select **Voice** (mono speech) or **Music** (stereo) 
 Further reading:
 
 - [Architecture guide](docs/architecture.md): how the app maps to Invid.au and the voice server, the native boundary, encryption and the repository layout.
-- [Frontend and design system](docs/frontend/README.md): screens, components and frontend testing.
+- [Native app](docs/native/README.md): the native workspace, its screens and test evidence, and [the interface guide](docs/native/ui.md).
 - [Windows updates and installers](docs/deployment/windows-updates.md): release flow, the update feed and Invid.au Setup.
 - [Decision records](docs/adr/) and the [glossary](GLOSSARY.md).
 
@@ -24,87 +24,45 @@ Further reading:
 
 | Path | What it is |
 | --- | --- |
-| `src/` | The frontend (Preact and TypeScript): app shell, screens under `features/`, the Invid.au API client under `services/api/`, voice servers and end-to-end encryption under `services/voice/`, the tray menu window under `tray/`, and the setup window under `setup/` |
-| `src-tauri/` | The app's native crate: windows, tray, native commands, the loopback TLS tunnel to voice servers, native screen capture, Tauri configuration and capabilities |
-| `setup/` | Invid.au Setup, the branded first-install app that wraps the NSIS installer. Its native crate is in `setup/src-tauri/` and its frontend in `src/setup/`. |
-| `tests/e2e/` | Playwright browser tests |
-| `scripts/` | Release helpers |
-| `.github/workflows/` | Pull-request checks (`ci.yml`) and the Windows release workflows |
-| `docs/` | Architecture, frontend, deployment and decision records |
+| `native/shell/` | The app: window, title bar, tray, screens (`src/screens/messages`, `src/screens/voice`), components, theme and bundled assets (`assets/`, generated from `assets-source/`) |
+| `native/core/` | Everything below the interface: the Invid.au account and inbox, voice server sessions, encrypted text, moderation, screen share, saved settings and the protected profile |
+| `native/engine/` | Voice and media: MLS groups, SFrame, Opus, QUIC transport, sound devices (`engine/devices`). Its own Cargo workspace and lock file. |
+| `native/capture/` | What a screen share captures: Windows Graphics Capture and WASAPI loopback, the Linux ScreenCast portal and one app's sound |
+| `native/update/`, `native/setup/`, `native/taskbar/` | Update checks and signature verification; the Windows setup program (install, update, uninstall); the Windows taskbar badge |
+| `native/packaging/` | Building and signing the Windows installer and the Linux .deb, .rpm and AppImage |
+| `native/icons/` | App, installer and tray icons |
+| `scripts/` | Release helpers and test harnesses |
+| `.github/workflows/` | Pull-request checks (`ci.yml`) and the release workflows |
+| `docs/` | Architecture, native app notes, deployment and decision records |
 
 ## Local development
 
-You need the following installed:
-
-- Node.js 24 or newer. `.nvmrc` pins the major version for nvm, fnm and similar tools.
-- For the native app, current stable Rust and your platform's [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
-- A C and C++ compiler and CMake for native dependencies, including Opus. Use the MSVC build tools for Windows.
-
-Then install the packages and start the app:
+You need Rust (the version is pinned in `native/rust-toolchain.toml`), and a C and C++ compiler and CMake for native dependencies, including Opus. Use the MSVC build tools on Windows. On Debian or Ubuntu, also install `libpulse-dev libopus-dev libdbus-1-dev libpipewire-0.3-dev libclang-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libfontconfig1-dev libfreetype-dev` and a keyring (GNOME Keyring or KWallet).
 
 ```sh
-npm ci
-npm run tauri dev
+cd native
+cargo run -p invid-shell
 ```
 
-| Command | What it does |
-| --- | --- |
-| `npm run dev` | Serves the frontend in a browser at http://localhost:1420. Native commands are unavailable there. |
-| `npm run build` | Type-checks (`tsc`) and bundles the frontend into `dist/` |
-| `npm run tauri build` | Builds the native app and its installer bundles |
-| `npm run dev:setup`, `npm run build:setup` | Same as `dev` and `build`, for the setup window (port 1421, `dist-setup/`) |
+Node.js 24 (pinned in `.nvmrc`) is needed only for release signing (`npm ci` installs the Tauri CLI, whose signer signs update packages) and for some test harnesses.
 
 ## Tests
 
 | Layer | Command | Covers | Runs in CI |
 | --- | --- | --- | --- |
-| Unit | `npm run test:unit` | The end-to-end encryption library (`src/services/voice/e2ee/*.test.ts`): key wraps, signatures, tamper rejection, pinning, sealed messages and file records. Also the plain modules in `src/services/voice/*.test.ts`: the key manager, permissions, paging, search, mentions, notifications, preferences, file types, links in descriptions, the channel list and its reordering, the User List and the server log's new count, the screen capture wire format and upload failure wording, the timing of reconnect attempts and resetting a server's device keys. And `src/services/*.test.ts`: the diagnostics report and its redaction. Runs under Node's test runner, with no browser. | Every pull request, and before signing in both release workflows |
-| Browser | `npm run test:e2e` | Builds both frontends, then runs Playwright against them with a mocked Invid.au API: sign-in, messages, friends, notifications, settings, and every state of the setup window | Every pull request |
-| Voice, end to end | `cd src-tauri/engine && cargo test --features testing --test e2e_server` | The engine against the real voice server and QUIC relay (`../invid-voice-server`, or `INVID_VOICE_SERVER_DIR`, after `npm ci && npm run build:relay` there; needs Node 24). Through `session::connect`, the code the app runs: HTTPS session, QUIC with a pinned certificate, device proof, MLS voice groups, SFrame audio heard both ways, live text through the MLS text group (authenticated, replay and tampering refused), a corrupt key package releasing only its sender, and a kicked member getting the reason before the connection ends. The `testing` feature swaps the Windows-protected credential and the microphone for a plain seed and a test tone; the app never enables it. Skips, passing, without the server. Runs on Linux. | No: the server repository is private. A CI job needs a token that can read it |
+| Native workspace | `cd native && cargo test --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings` | The shell, core, capture, update, setup and taskbar crates | Every pull request, on Windows and Linux |
+| Protected profile | `cargo test --locked -p invid-core --lib -- --ignored --test-threads=1` inside `dbus-run-session` with an unlocked throwaway GNOME Keyring (see `ci.yml`) | Keyring and DPAPI protection, profile import | Every pull request, on Windows and Linux |
+| Engine | `cargo test --locked --manifest-path native/engine/Cargo.toml` | Voice, text and device protection | Every pull request, on Windows and Linux |
+| Voice, end to end | `cd native/engine && cargo test --features testing --test e2e_server` | The engine against the real voice server and QUIC relay (`../invid-voice-server`, or `INVID_VOICE_SERVER_DIR`, after `npm ci && npm run build:relay` there; needs Node 24): HTTPS session, QUIC with a pinned certificate, device proof, MLS voice groups, SFrame audio heard both ways, live text, a corrupt key package releasing only its sender, and a kicked member getting the reason. The `testing` feature swaps the protected credential and the microphone for a plain seed and a test tone; the app never enables it. Skips, passing, without the server. Runs on Linux. | No: the server repository is private |
+| Windows app | `scripts/test-gpui-windows.ps1` (disposable Windows guests only) | The debug app with a seeded DPAPI profile: its icon, accessible names through UI Automation, the tray icon and menu, closing to the tray, restarting, and screenshots of the preview states | Every pull request |
+| Release tooling | `python3 -m unittest discover -s scripts/release`, `bash scripts/test-upgrade-feed.sh`, `python3 scripts/release/bump.py --check` | Release, provenance and version scripts, and the update feed | Every pull request |
 | Voice, devices | Windows or Linux development build | Use a matching protocol 2 server. Windows: WASAPI, Windows Graphics Capture. Linux: PulseAudio/PipeWire, a keyring, the ScreenCast portal. | No |
-| Voice, Linux | `scripts/smoke-linux-voice.sh`, `smoke-linux-video.sh`, `smoke-linux-share.sh` with a built binary | In the app (`--smoke-test=voice/video/share`): sound devices, the keyring-sealed key, the microphone test; Cisco's codec and share tiles; sharing through a headless sway desktop's portal with another app's sound. | Yes, on the packages (`linux-release.yml`) |
-| Rust, app | `cd src-tauri && cargo test` | The voice tunnel: fingerprints, the TLS 1.3 / X25519MLKEM768-only policy against test servers, refusing an out-of-date server, and surviving a failed accept. Link validation for `open_external`, and the screen capture framing (frame conversion, and the loopback socket's handshake, origin check and messages). | Pull requests that change native code, and before signing in both release workflows |
-| Rust, setup | `cargo test --manifest-path setup/src-tauri/Cargo.toml` (needs the variables below) | Version comparison for existing installs | Pull requests that change native code |
 
-To run the browser tests, install Chromium for Playwright first. Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE` to use a system Chromium instead. Playwright reuses preview servers already running on ports 4173 and 4174, so several specs can run at once against one build.
-
-```sh
-npx playwright install chromium
-npm run test:e2e
-```
-
-For native development, prepare the companion server in its checkout with Rust, Cargo and Node 24.
-
-```sh
-cd ../invid-voice-server
-npm ci
-npm run build:relay
-```
-
-The unit tests are run, not type-checked. Node strips the types, and `tsc` skips `*.test.ts` because the project has no Node type definitions. The Rust crates compile the built frontend into the binary, so run `npm run build` (or create `dist/index.html`) before `cargo test` in `src-tauri/`.
-
-The pull-request workflow (`.github/workflows/ci.yml`) works like this:
-
-- A job on Ubuntu runs the unit tests and the browser suite.
-- When `src-tauri/`, `setup/src-tauri/` or the workflow itself changed, a Windows job runs `cargo check` and `cargo test --locked` for both crates. It uses stand-in frontends and a stand-in setup payload.
-- In the same case, a Linux job on Ubuntu 22.04 checks and tests the app crate and the engine. Setup is Windows-only.
-- The installer and the Linux packages are built only by the release workflows.
+The pull-request workflow (`.github/workflows/ci.yml`) runs the release-tooling checks on Ubuntu, builds and tests the native workspace and the engine on Windows (and tests the installer with the debug app), tests the engine on Ubuntu, and runs formatting, Clippy, the workspace tests and the protected-profile tests on Ubuntu. Installers and Linux packages are built only by the release workflows.
 
 ## Invid.au Setup
 
-From 1.2.1 the native app installs, updates and uninstalls with one file, `Invid.Desktop_<version>_x64-setup.exe`, built from `native/setup` (see [Installers](docs/deployment/windows-updates.md#installers)). The rest of this section is about 1.0.0, whose users installed with **Invid.au Setup** (`Invid.au-Setup-<version>.exe`). That setup embeds the NSIS installer from the same build and runs it silently with the options picked in its window.
-
-To build setup, first build the NSIS installer, then point setup's build at it:
-
-```sh
-npm run tauri build -- --bundles nsis
-npm run build:setup
-INVID_SETUP_PAYLOAD="src-tauri/target/release/bundle/nsis/Invid Desktop_<version>_x64-setup.exe" \
-INVID_SETUP_INSTALLED_BYTES=<bytes a silent install leaves> \
-cargo build --manifest-path setup/src-tauri/Cargo.toml --release --features tauri/custom-protocol
-```
-
-`setup/src-tauri/build.rs` refuses a payload that isn't named for `package.json`'s version. To compile or test setup without a real installer, use any non-empty file named `<anything>_<version>_x64-setup.exe` with `INVID_SETUP_INSTALLED_BYTES=1`. See [Installers](docs/deployment/windows-updates.md#installers) for how setup works.
+The native app installs, updates and uninstalls on Windows with one file, `Invid.Desktop_<version>_x64-setup.exe`, built from `native/setup` (see [Installers](docs/deployment/windows-updates.md#installers)).
 
 ## Releases
 
@@ -112,7 +70,7 @@ Follow the [desktop release guide](docs/native/release.md): bump the version, op
 
 **Windows x64 installer** and **Linux x64 packages** are dispatch-only. They build unsigned candidates on `develop`; an owner-dispatched signing run on `master` reuses those exact bytes after verifying identical git trees and receiving the owner's `production-signing` approval. Linux packages build on Ubuntu 22.04 and are installed and checked on Ubuntu and Fedora. GitHub Actions never publishes the release or update feeds.
 
-Both platforms use `stable-v1.json` for native updates. The legacy `latest.json` bridge feeds remain unchanged.
+Both platforms use `stable-v1.json` for updates. The legacy `latest.json` feeds still offer 1.0.0; see [the upgrade path](docs/native/bridge.md).
 
 ## Installing on Linux
 

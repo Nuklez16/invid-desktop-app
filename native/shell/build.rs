@@ -26,7 +26,7 @@ fn main() {
     // Icon 1 is the one GPUI gives its windows; Windows shows it for the
     // program, its shortcuts and the taskbar.
     println!("cargo:rerun-if-changed=windows.rc");
-    println!("cargo:rerun-if-changed=../../src-tauri/icons/icon.ico");
+    println!("cargo:rerun-if-changed=../icons/icon.ico");
     embed_resource::compile("windows.rc", embed_resource::NONE)
         .manifest_required()
         .expect("the Windows icon");

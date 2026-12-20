@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Screen sharing on Linux (`--smoke-test=share`, src-tauri/src/smoke.rs):
-# runs a headless Wayland desktop (sway) with its ScreenCast portal
-# (xdg-desktop-portal-wlr) and PipeWire, plays a tone from another app, and
-# starts the app, which shares the screen and that app's sound through the
-# share's own code: the portal's PipeWire frames, captured and encoded, and
-# the tone recorded through the app-sound path.
+# Screen sharing on Linux in a private headless Wayland desktop (sway) with its
+# ScreenCast portal (xdg-desktop-portal-wlr) and PipeWire, with a tone playing
+# from another app. Runs the given program (passing --smoke-test=share, which
+# the native probe ignores) and fails if it does. Used for the native capture
+# probe:
 #
-#   scripts/smoke-linux-share.sh /usr/bin/invid-desktop-app
+#   cargo build --locked -p invid-capture --example portal_probe   # in native/
+#   scripts/smoke-linux-share.sh "$PWD/native/target/debug/examples/portal_probe"
 #
 # Exits 77 when sway can't start here (it needs a GPU render node).
 #

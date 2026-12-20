@@ -25,19 +25,18 @@ impl Package {
     }
 }
 
-/// The same pinned keys as the bridge. Never take the key from the manifest.
+/// The release signing key (minisign), pinned in the app: never taken from the
+/// manifest. Windows and Linux packages are signed with the same key, the one
+/// every earlier release (1.0.0's Tauri updater included) was checked against.
+const PINNED_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEU3QzZDNkVGMUNBODAwNTEKUldSUkFLZ2M3OGJHNTNtOXBHM1BGaFFBdGhmWFREYkYrdnRQYmV1dXhOQWU1Q0ZldXJtVXhEY0UK";
+
 pub fn verify(data: &[u8], signature: &str, version: &str, package: Package) -> bool {
     pinned_key(package)
         .is_some_and(|key| authenticated(data, signature, version, package.suffix(), &key))
 }
 
-fn pinned_key(package: Package) -> Option<String> {
-    let config = match package {
-        Package::Windows => include_str!("../../../src-tauri/tauri.windows.conf.json"),
-        _ => include_str!("../../../src-tauri/tauri.linux.conf.json"),
-    };
-    let config = serde_json::from_str::<serde_json::Value>(config).ok()?;
-    Some(config["plugins"]["updater"]["pubkey"].as_str()?.into())
+fn pinned_key(_: Package) -> Option<String> {
+    Some(PINNED_KEY.into())
 }
 
 fn decode(signature: &str, key: &str) -> Option<(PublicKey, Signature)> {

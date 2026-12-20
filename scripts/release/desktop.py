@@ -29,7 +29,7 @@ LEGACY = {
     "windows-x64": "4dba7b644e9f471d11b98ccfdec089275edcd58c8959ce90df7efc2420974316",
     "voice-server": "ffd9ae21244ccfc4da9bad9af66d1bb3d9facab1c051c226994145153207b309",
 }
-CI = {"frontend", "native", "native-linux", "session-policy"}
+CI = {"release-tooling", "native", "native-linux", "session-policy"}
 REHEARSALS = {"provenance"} | {
     f"installed ({c['target']['os']}, {c['target']['kind']}, from {c['from']})" for c in combinations()}
 

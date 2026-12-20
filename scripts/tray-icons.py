@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Turns the tray icon design's 32 px PNGs into the raw RGBA files the app
-builds in (src-tauri/icons/tray-*.rgba). Standard library only.
+builds in (native/icons/tray-*.rgba). Standard library only.
 
     python3 scripts/tray-icons.py <folder>
     python3 scripts/tray-icons.py app
@@ -19,7 +19,7 @@ import sys
 import zlib
 from pathlib import Path
 
-ICONS = Path(__file__).resolve().parent.parent / "src-tauri" / "icons"
+ICONS = Path(__file__).resolve().parent.parent / "native" / "icons"
 SIZE = 32
 # The unread dot of the design's muted-unread icon: centre, and the radius
 # of the dot together with the transparent gap around it.

@@ -6,7 +6,7 @@ See the [1.0.0 bridge and 1.1.0 native upgrade path](bridge.md).
 
 ## Feature and visual parity matrix
 
-All replacements below are pending acceptance. Match the [existing design](../frontend/README.md) and [preview captures](reference/) before retiring the corresponding screen. Numbers identify PNG names. The source inventory below also covers components without captures.
+All replacements below are pending acceptance. Match the existing design (1.0.0's, at git tag `v1.0.0`) and [preview captures](reference/) before retiring the corresponding screen. Numbers identify PNG names. The source inventory below also covers components without captures.
 
 | 0.7 surface | Reference or fixture | Native replacement and verification |
 |---|---|---|

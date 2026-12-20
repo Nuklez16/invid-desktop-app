@@ -1,53 +1,43 @@
-//! What a share captures: the WebView app's own capture code
-//! (src-tauri/src/capture), shared file for file. Windows lists screens and
+//! What a share captures. Windows lists screens and
 //! windows and captures the one picked (Windows Graphics Capture, WASAPI
 //! loopback); on Linux the desktop's ScreenCast portal asks what to share
 //! and the sound comes from an app the person picks. Frames go through the
 //! engine's encoder (`publish`) into the voice session's capture queue, where
 //! the engine seals them for the current group. Nothing here sends anything.
 //! invid-core drives it (share.rs).
-#![allow(dead_code)]
-// The shared files keep the WebView app's formatting and are linted with
-// its toolchain (src-tauri), so neither is applied again here.
+// These files came from the WebView app (1.0.0) and keep its formatting and
+// lints for now.
 
 #[rustfmt::skip]
 #[allow(clippy::all)]
-#[path = "../../../src-tauri/src/capture/convert.rs"]
 mod convert;
 #[rustfmt::skip]
 #[allow(clippy::all)]
-#[path = "../../../src-tauri/src/capture/feed.rs"]
 pub mod feed;
 #[rustfmt::skip]
 #[allow(clippy::all)]
-#[path = "../../../src-tauri/src/capture/publish.rs"]
 mod publish;
 
 #[cfg(target_os = "linux")]
 #[rustfmt::skip]
 #[allow(clippy::all)]
-#[path = "../../../src-tauri/src/capture/app_audio.rs"]
 mod app_audio;
 #[cfg(target_os = "linux")]
 #[rustfmt::skip]
 #[allow(clippy::all)]
-#[path = "../../../src-tauri/src/capture/portal.rs"]
 mod portal;
 
 #[cfg(windows)]
 #[rustfmt::skip]
 #[allow(clippy::all)]
-#[path = "../../../src-tauri/src/capture/audio.rs"]
 mod audio;
 #[cfg(windows)]
 #[rustfmt::skip]
 #[allow(clippy::all)]
-#[path = "../../../src-tauri/src/capture/sources.rs"]
 mod sources;
 #[cfg(windows)]
 #[rustfmt::skip]
 #[allow(clippy::all)]
-#[path = "../../../src-tauri/src/capture/video.rs"]
 mod video;
 
 pub use publish::publish;
@@ -56,14 +46,12 @@ pub use publish::publish;
 /// `capture_start` received it.
 pub mod session {
     pub struct Native {
-        pub(super) port: u16,
         pub(super) channel_id: String,
         pub(super) bitrate: u32,
     }
     impl Native {
         pub fn new(channel_id: String, bitrate: u32) -> Self {
             Self {
-                port: 0,
                 channel_id,
                 bitrate,
             }
@@ -124,6 +112,7 @@ pub struct Sources {
 }
 
 /// The largest thumbnail kept.
+#[cfg(windows)]
 const THUMBNAIL_MAX: usize = 1024 * 1024;
 
 /// A source only test builds offer: a flat picture of a known colour,

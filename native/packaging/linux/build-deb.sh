@@ -50,9 +50,9 @@ install -Dm755 -- "$binary" "$stage/usr/bin/invid-desktop-app"
 install -Dm644 -- "$packaging/au.invid.desktop.desktop" \
     "$stage/usr/share/applications/au.invid.desktop.desktop"
 icons="$stage/usr/share/icons/hicolor"
-install -Dm644 -- "$repository/src-tauri/icons/32x32.png" "$icons/32x32/apps/invid-desktop-app.png"
-install -Dm644 -- "$repository/src-tauri/icons/128x128.png" "$icons/128x128/apps/invid-desktop-app.png"
-install -Dm644 -- "$repository/src-tauri/icons/128x128@2x.png" "$icons/256x256@2/apps/invid-desktop-app.png"
+install -Dm644 -- "$repository/native/icons/32x32.png" "$icons/32x32/apps/invid-desktop-app.png"
+install -Dm644 -- "$repository/native/icons/128x128.png" "$icons/128x128/apps/invid-desktop-app.png"
+install -Dm644 -- "$repository/native/icons/128x128@2x.png" "$icons/256x256@2/apps/invid-desktop-app.png"
 
 # Derive linked library names and ABI floors from the binary on this host.
 cat > "$scratch/debian/control" <<CONTROL
