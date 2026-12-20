@@ -87,7 +87,111 @@ pub const SCENES: &[&str] = &[
     "share-sharing-viewers",
     "channel-password",
     "channel-password-form",
+    // No 1.0.0 pictures: the + menu, polls, voice messages and the picture
+    // viewer (desktop 1.5).
+    "voice-plus-menu",
+    "voice-poll-create",
+    "voice-poll-open",
+    "voice-poll-results",
+    "voice-poll-voters",
+    "voice-note-message",
+    "viewer-paging",
 ];
+
+/// Ben, Ana and Cara in a server that has polls; Ben is "me".
+fn poll_view(state: &str) -> View {
+    use invid_core::text::{Attachment, Poll, PollAnswer, VoiceInfo};
+    let mut view = server_view();
+    view.members = Arc::new(vec![
+        member(ANA, "ana", Some("lobby")),
+        member(BEN, "ben", Some("lobby")),
+        member(CARA, "cara", Some("lobby")),
+    ]);
+    view.community.server.features.push("poll.create".into());
+    view.text.can_poll = true;
+    let now = super::session::now_ms();
+    let voted = matches!(state, "voice-poll-results" | "voice-poll-voters");
+    let mut poll = message(50, (ANA, "ana"), "", 4, false);
+    poll.poll = Some(Poll {
+        question: "Which map tonight?".into(),
+        multi: false,
+        ends_at: now + 23 * 3_600_000 + 60_000,
+        ended: false,
+        answers: vec![
+            PollAnswer {
+                text: "Harbour".into(),
+                voters: if voted { vec![ANA, BEN] } else { vec![ANA] },
+            },
+            PollAnswer {
+                text: "Foundry".into(),
+                voters: vec![CARA],
+            },
+            PollAnswer {
+                text: "Skyline".into(),
+                voters: Vec::new(),
+            },
+        ],
+    });
+    poll.content = Content::Unencrypted("Which map tonight?".into());
+    let mut messages = vec![message(49, (CARA, "cara"), "poll time", 5, false), poll];
+    if voted {
+        let mut closed = message(51, (CARA, "cara"), "", 2, false);
+        closed.poll = Some(Poll {
+            question: "Pizza or tacos?".into(),
+            multi: true,
+            ends_at: now - 60_000,
+            ended: true,
+            answers: vec![
+                PollAnswer {
+                    text: "Pizza".into(),
+                    voters: vec![ANA, CARA, BEN],
+                },
+                PollAnswer {
+                    text: "Tacos".into(),
+                    voters: vec![CARA],
+                },
+            ],
+        });
+        closed.content = Content::Unencrypted("Pizza or tacos?".into());
+        messages.push(closed);
+    }
+    if state == "voice-note-message" {
+        let mut note = message(52, (ANA, "ana"), "", 1, false);
+        note.attachments = vec![Attachment {
+            kind: invid_core::text::MediaKind::Audio,
+            mime: "audio/ogg".into(),
+            size: 18_000,
+            name: "voice-message.ogg".into(),
+            voice: Some(VoiceInfo {
+                duration_ms: 14_000,
+                waveform: (0..50).map(|i| ((i * 37) % 90 + 10) as u8).collect(),
+            }),
+        }];
+        if let Content::Text { attachments, .. } = &mut note.content {
+            *attachments = 1;
+        }
+        messages = vec![messages.remove(0), note];
+    }
+    if state == "viewer-paging" {
+        let mut pictures = message(53, (ANA, "ana"), "two from the match", 1, false);
+        pictures.attachments = (0..2)
+            .map(|i| Attachment {
+                kind: invid_core::text::MediaKind::Image,
+                mime: "image/png".into(),
+                size: 68,
+                name: format!("shot-{}.png", i + 1),
+                voice: None,
+            })
+            .collect();
+        if let Content::Text { attachments, .. } = &mut pictures.content {
+            *attachments = 2;
+        }
+        messages = vec![pictures];
+    }
+    view.text.messages = Arc::new(messages);
+    as_me(&mut view, BEN);
+    view
+}
 
 /// Ben shares and ana watches; with `share.viewers` and `channel.password`.
 fn share_view() -> View {
@@ -985,6 +1089,10 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
             as_me(&mut view, 1);
             (fns(), Some(live(view, None)), None)
         }
+        "voice-plus-menu" | "voice-poll-create" | "voice-poll-open" | "voice-poll-results"
+        | "voice-poll-voters" | "voice-note-message" | "viewer-paging" => {
+            (fns(), Some(live(poll_view(state), None)), None)
+        }
         "voice-custom-emoji" | "voice-emoji-suggestions" => {
             // No 1.0.0 reference: the server's own emoji in text, alone
             // (large), in a reaction and in the picker.
@@ -1205,6 +1313,26 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         chat.update(cx, |c, cx| {
             c.emoji_menu(point(px(900.), px(420.)), window, cx)
         });
+    }
+    if matches!(
+        state,
+        "voice-plus-menu" | "voice-poll-create" | "voice-poll-voters" | "viewer-paging"
+    ) {
+        let chat = screen.read(cx).chat().clone();
+        if state == "viewer-paging" {
+            let shots = [
+                solid(1600, 900, [0x8a, 0x4a, 0x2a, 0xff]),
+                solid(900, 1200, [0x2a, 0x6a, 0x3a, 0xff]),
+            ];
+            chat.update(cx, |c, _| {
+                for (i, shot) in shots.into_iter().enumerate() {
+                    if let Some(shot) = shot {
+                        c.fixture_picture(53, i, shot);
+                    }
+                }
+            });
+        }
+        chat.update(cx, |c, cx| c.arrange_for_test(state, window, cx));
     }
     if state == "voice-emoji-suggestions" {
         // `:pa` typed: the server's party, then standard emoji, as a list

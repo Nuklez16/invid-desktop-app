@@ -3425,34 +3425,68 @@ impl Render for ThreadView {
             .busy(busy)
         });
         let viewer = self.viewer.clone().map(|(key, image, photo)| {
-            let view = cx.viewport_fit(&image, window);
+            // The message's other pictures, to step through.
+            let order: Vec<String> = self
+                .entries
+                .iter()
+                .map(|e| &e.message)
+                .find(|m| m.media.iter().filter_map(media_key).any(|k| k == key))
+                .map(|m| {
+                    m.media
+                        .iter()
+                        .filter(|x| x.kind == MediaKind::Image)
+                        .filter_map(media_key)
+                        .filter(|k| matches!(self.pictures.get(k), Some(Picture::Ready(..))))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let place = order.iter().position(|k| *k == key).unwrap_or(0);
             let me = cx.weak_entity();
-            let menu_me = cx.weak_entity();
-            Lightbox::new(
-                "photo-viewer",
-                img(ImageSource::Render(image.clone()))
-                    .id("viewer-photo")
-                    .w(sp(view.0))
-                    .h(sp(view.1))
-                    .rounded(theme::RADIUS_PANEL)
-                    .on_mouse_down(MouseButton::Right, move |e, window, cx| {
-                        cx.stop_propagation();
-                        if let Some(photo) = photo.clone() {
-                            let items = menu_me
-                                .update(cx, |t, cx| {
-                                    t.photo_items(key.clone(), image.clone(), photo, false, cx)
-                                })
-                                .unwrap_or_default();
-                            context_menu::open(e.position, items, window, cx);
-                        }
-                    }),
-                move |_, cx| {
-                    let _ = me.update(cx, |t, cx| {
-                        t.viewer = None;
-                        cx.notify();
+            let pager = cx.weak_entity();
+            let mut viewer = Lightbox::new("photo-viewer", image.clone(), move |_, cx| {
+                let _ = me.update(cx, |t, cx| {
+                    t.viewer = None;
+                    cx.notify();
+                });
+            })
+            .label("Photo")
+            .paging(place, order.len(), move |n, _, cx| {
+                let _ = pager.update(cx, |t, cx| {
+                    if let Some(k) = order.get(n)
+                        && let Some(Picture::Ready(image, photo)) = t.pictures.get(k).cloned()
+                    {
+                        t.open_viewer(k.clone(), image, Some(photo), cx);
+                    }
+                });
+            });
+            if let Some(photo) = photo {
+                let (copy, save, menu) = (photo.clone(), photo.clone(), photo);
+                let (save_key, menu_key) = (key.clone(), key.clone());
+                let menu_me = cx.weak_entity();
+                viewer = viewer
+                    .on_copy(move |_, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_image(&photo::clipboard_image(
+                            &copy,
+                        )));
+                        toast::show(crate::ui::Toast::done("Photo copied", ""), cx);
+                    })
+                    .on_save(move |_, cx| save_photo(&save_key, save.clone(), cx))
+                    .on_menu(move |at, window, cx| {
+                        let items = menu_me
+                            .update(cx, |t, cx| {
+                                t.photo_items(
+                                    menu_key.clone(),
+                                    image.clone(),
+                                    menu.clone(),
+                                    false,
+                                    cx,
+                                )
+                            })
+                            .unwrap_or_default();
+                        context_menu::open(at, items, window, cx);
                     });
-                },
-            )
+            }
+            viewer
         });
         div()
             .id("thread")
@@ -3475,26 +3509,6 @@ impl Render for ThreadView {
             )
             .children(ask)
             .children(viewer)
-    }
-}
-
-trait ViewportFit {
-    fn viewport_fit(&self, image: &RenderImage, window: &Window) -> (f32, f32);
-}
-
-impl ViewportFit for Context<'_, ThreadView> {
-    /// The viewer's picture: as large as fits inside 48px of padding.
-    fn viewport_fit(&self, image: &RenderImage, window: &Window) -> (f32, f32) {
-        let size = window.viewport_size();
-        let max_w = f32::from(size.width) - 96.;
-        let max_h = f32::from(size.height - theme::NAV_HEIGHT.to_pixels(window.rem_size())) - 96.;
-        let s = image.size(0);
-        let (w, h) = (s.width.0 as f32, s.height.0 as f32);
-        if w <= 0. || h <= 0. {
-            return (max_w.max(1.), max_h.max(1.));
-        }
-        let scale = (max_w / w).min(max_h / h).min(1.);
-        (w * scale, h * scale)
     }
 }
 

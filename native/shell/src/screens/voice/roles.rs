@@ -137,6 +137,11 @@ pub const GROUPS: [(&str, &[Permission]); 5] = [
                 "React to messages with emoji.",
             ),
             (
+                "poll.create",
+                "Create polls",
+                "Post polls in the channel's chat.",
+            ),
+            (
                 "text.mentionEveryone",
                 "Mention @everyone, @here and all roles",
                 "Notify everyone at once, and mention roles that can't normally be mentioned.",
@@ -951,6 +956,10 @@ fn edit_pane(
                 .gap(theme::sp(4.))
                 .child(heading(group));
             for (key, label, hint) in keys.iter() {
+                // A server without polls knows no such permission.
+                if *key == "poll.create" && !community.server.has("poll.create") {
+                    continue;
+                }
                 n += 1;
                 let checked = draft.permissions.iter().any(|p| p == key || p == "*");
                 // Only what you hold can be given; taking away is allowed within rank.

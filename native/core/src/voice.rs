@@ -87,6 +87,10 @@ pub enum Command {
         tokio::sync::oneshot::Sender<Result<crate::text::Media, String>>,
     ),
     ActText(String, u64, crate::text::Action),
+    /// Post a poll in a text channel.
+    Poll(String, crate::text::NewPoll),
+    /// Send a recorded voice message to a text channel.
+    SendVoice(String, crate::text::Write, crate::text::VoiceUpload),
     OlderText(String),
     TextPins(String, bool),
     Threads(String, crate::text::Threads),
@@ -389,6 +393,9 @@ impl Session<'_> {
             self.view.text.can_manage = has("text.manage");
             self.view.text.can_attach = has("text.attach") && has("text.send");
             self.view.text.can_react = has("text.react");
+            self.view.text.can_poll = has("poll.create")
+                && has("text.send")
+                && self.view.community.server.has("poll.create");
         }
         self.refresh_share();
         self.tell_watching()?;
@@ -860,6 +867,7 @@ impl Session<'_> {
                         body,
                         mode,
                         paths,
+                        voice: None,
                     });
                 }
                 return Ok(());
@@ -948,6 +956,7 @@ impl Session<'_> {
                         channel,
                         body,
                         mode,
+                        voice: None,
                     });
                 }
                 return Ok(());
@@ -955,6 +964,27 @@ impl Session<'_> {
             Command::ActText(channel, id, action) => {
                 if let Some(text) = self.text.as_mut() {
                     text.request(crate::text::Request::Act(channel, id, action));
+                }
+                return Ok(());
+            }
+            Command::SendVoice(channel, mode, voice) => {
+                if let Some(text) = self.text.as_mut()
+                    && self.view.text.channel.as_ref() == Some(&channel)
+                    && self.view.text.can_attach
+                {
+                    text.request(crate::text::Request::Send {
+                        channel,
+                        body: String::new(),
+                        mode,
+                        paths: Vec::new(),
+                        voice: Some(voice),
+                    });
+                }
+                return Ok(());
+            }
+            Command::Poll(channel, poll) => {
+                if let Some(text) = self.text.as_mut() {
+                    text.request(crate::text::Request::Poll(channel, poll));
                 }
                 return Ok(());
             }
@@ -991,6 +1021,7 @@ impl Session<'_> {
                         channel,
                         body,
                         mode: crate::text::Write::New,
+                        voice: None,
                     });
                 }
                 return Ok(());

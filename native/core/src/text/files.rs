@@ -31,6 +31,10 @@ pub(super) struct File {
     mime: String,
     kind: String,
     size: usize,
+    /// A voice message's length and waveform, as direct messages show one.
+    /// Older clients ignore it and show a sound file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    voice: Option<super::VoiceInfo>,
 }
 
 impl Drop for File {
@@ -92,9 +96,14 @@ fn prepare(path: PathBuf) -> Result<(File, Vec<u8>)> {
         return fail("Attachments are limited to 64 MiB each.");
     }
     let mime = media(&path, &data)?;
+    seal_file(name, mime, &data)
+}
+
+/// Encrypt `data` under a fresh key as an attachment named `name`.
+fn seal_file(name: &str, mime: &str, data: &[u8]) -> Result<(File, Vec<u8>)> {
     let key = Zeroizing::new(e2ee::random::<32>()?);
     let iv = e2ee::random::<12>()?;
-    let ciphertext = e2ee::encrypt(&key, iv, &data, b"")?;
+    let ciphertext = e2ee::encrypt(&key, iv, data, b"")?;
     Ok((
         File {
             id: String::new(),
@@ -104,6 +113,7 @@ fn prepare(path: PathBuf) -> Result<(File, Vec<u8>)> {
             mime: mime.into(),
             kind: mime.split('/').next().unwrap().into(),
             size: data.len(),
+            voice: None,
         },
         ciphertext,
     ))
@@ -139,6 +149,10 @@ impl File {
     }
     pub(super) fn size(&self) -> usize {
         self.size
+    }
+    /// A voice message's length and waveform, when it is one.
+    pub(super) fn voice(&self) -> Option<super::VoiceInfo> {
+        self.voice.clone().filter(|_| self.mime == "audio/ogg")
     }
     /// The sender's file name, cleaned for display only (never a path).
     pub(super) fn display_name(&self) -> String {
@@ -249,7 +263,35 @@ impl Endpoint {
         }
         let mut files = Vec::new();
         for path in paths {
-            let (mut file, ct) = blocking(move || prepare(path)).await??;
+            let (file, ct) = blocking(move || prepare(path)).await??;
+            files.push(self.upload_one(channel, file, ct).await?);
+        }
+        Ok(files)
+    }
+
+    /// A recorded voice message (Ogg Opus), as one attachment carrying its
+    /// length and waveform.
+    pub(super) async fn upload_voice(
+        &self,
+        channel: &str,
+        ogg: Vec<u8>,
+        info: super::VoiceInfo,
+    ) -> Result<File> {
+        if !valid_id(channel) {
+            return fail("Choose up to four attachments.");
+        }
+        if ogg.len() > LIMIT || !ogg.starts_with(b"OggS") {
+            return fail("The voice message couldn't be prepared.");
+        }
+        let ogg = Zeroizing::new(ogg);
+        let (mut file, ct) =
+            blocking(move || seal_file("voice-message.ogg", "audio/ogg", &ogg)).await??;
+        file.voice = Some(info);
+        self.upload_one(channel, file, ct).await
+    }
+
+    async fn upload_one(&self, channel: &str, mut file: File, ct: Vec<u8>) -> Result<File> {
+        {
             let size = ct.len();
             let req = Request::post(format!(
                 "/api/attachments?channel={channel}&kind={}",
@@ -266,9 +308,8 @@ impl Endpoint {
                 return fail("The upload receipt does not match.");
             }
             file.id = id.to_owned();
-            files.push(file);
         }
-        Ok(files)
+        Ok(file)
     }
     async fn fetch(&self, file: &File) -> Result<Bytes> {
         if !valid_id(&file.id) || file.size > LIMIT {
