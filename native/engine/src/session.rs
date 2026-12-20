@@ -993,9 +993,9 @@ impl State {
         });
         // Developer statistics (or any debug build): local only, never sent on.
         if cfg!(debug_assertions) || self.config.as_ref().is_some_and(|c| c.debug) {
-            let (target, held, concealed) = audio.mixer.diagnostics();
+            let (target, held, concealed, late) = audio.mixer.diagnostics();
             counters["diagnostics"] = json!({"maxAudioTickUs":self.processing_us,"jitterTargetMs":target,
-                "concealmentRequests":concealed,"rttMs":totals.path.rtt.as_millis(),
+                "concealmentRequests":concealed,"latePackets":late,"rttMs":totals.path.rtt.as_millis(),
                 "lateTicks":self.late_ticks,"mostBlocksPerTick":self.most_blocks,
                 "fecLossPercent":(self.loss * 10.).round() / 10.,"frameMs":audio.mic.frame_ms(),
                 "audioMode":self.channel_audio,

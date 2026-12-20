@@ -352,16 +352,17 @@ impl Mixer {
         self.streams.get(&(peer, 2))?.audio.played
     }
     /// The longest playout delay aimed for and sound held, in milliseconds,
-    /// and the packets concealed.
-    pub fn diagnostics(&self) -> (u128, usize, u64) {
+    /// the packets concealed, and those that came too late to play.
+    pub fn diagnostics(&self) -> (u128, usize, u64, u64) {
         self.streams
             .values()
             .filter(|s| s.audio.played.is_some())
-            .fold((0, 0, 0), |(delay, held, lost), s| {
+            .fold((0, 0, 0, 0), |(delay, held, lost, late), s| {
                 (
                     delay.max(s.audio.target().as_millis()),
                     held.max(s.audio.held_ms()),
                     lost + s.audio.concealed,
+                    late + s.audio.discarded,
                 )
             })
     }
