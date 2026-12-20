@@ -82,36 +82,54 @@ pub fn show_from_tray(window: WindowHandle<'_>) {
     }
 }
 
+/// 1.0.0's taskbar badges for 1 to 9 unread messages, then "9+": 32 by 32
+/// RGBA.
 #[cfg(any(windows, test))]
-fn bitmap() -> ([u8; 32], [u8; 1024]) {
-    // A 16 x 16 monochrome mask (word-aligned rows) and a BGRA colour bitmap.
-    let mut mask = [0xff_u8; 32];
-    let mut pixels = [0_u8; 16 * 16 * 4];
-    for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let x = (i % 16) as i32 * 2 - 15;
-        let y = (i / 16) as i32 * 2 - 15;
-        let distance = x * x + y * y;
-        if distance <= 16 * 16 {
+const OVERLAYS: [&[u8; 32 * 32 * 4]; 10] = [
+    include_bytes!("../../icons/overlay-1.rgba"),
+    include_bytes!("../../icons/overlay-2.rgba"),
+    include_bytes!("../../icons/overlay-3.rgba"),
+    include_bytes!("../../icons/overlay-4.rgba"),
+    include_bytes!("../../icons/overlay-5.rgba"),
+    include_bytes!("../../icons/overlay-6.rgba"),
+    include_bytes!("../../icons/overlay-7.rgba"),
+    include_bytes!("../../icons/overlay-8.rgba"),
+    include_bytes!("../../icons/overlay-9.rgba"),
+    include_bytes!("../../icons/overlay-9plus.rgba"),
+];
+
+/// The badge for `count` unread messages (at least one) as a 32 x 32
+/// monochrome mask (word-aligned rows) and a BGRA colour bitmap.
+#[cfg(any(windows, test))]
+fn bitmap(count: u64) -> ([u8; 128], [u8; 32 * 32 * 4]) {
+    let rgba = OVERLAYS[(count.clamp(1, 10) - 1) as usize];
+    let mut mask = [0xff_u8; 128];
+    let mut pixels = [0_u8; 32 * 32 * 4];
+    for (i, (out, [r, g, b, a])) in pixels
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(rgba.as_chunks::<4>().0.iter().copied())
+        .enumerate()
+    {
+        if a != 0 {
             mask[i / 8] &= !(128 >> (i % 8));
-            pixel.copy_from_slice(if distance <= 144 {
-                &[84, 67, 237, 255]
-            } else {
-                &[255; 4]
-            });
         }
+        *out = [b, g, r, a];
     }
     (mask, pixels)
 }
 
 #[cfg(windows)]
-fn dot() -> Result<HICON> {
-    let (mask, pixels) = bitmap();
-    // SAFETY: both arrays contain all 16 rows at the specified depths.
-    unsafe { CreateIcon(None, 16, 16, 1, 32, mask.as_ptr(), pixels.as_ptr()) }
+fn badge(count: u64) -> Result<HICON> {
+    let (mask, pixels) = bitmap(count);
+    // SAFETY: both arrays contain all 32 rows at the specified depths.
+    unsafe { CreateIcon(None, 32, 32, 1, 32, mask.as_ptr(), pixels.as_ptr()) }
 }
 
+/// Show `count` on the taskbar button, as 1.0.0 did; no badge at zero.
 #[cfg(windows)]
-pub fn overlay(window: WindowHandle<'_>, description: &str) -> Result<()> {
+pub fn overlay(window: WindowHandle<'_>, count: u64, description: &str) -> Result<()> {
     let RawWindowHandle::Win32(raw) = window.as_raw() else {
         return Ok(());
     };
@@ -122,10 +140,10 @@ pub fn overlay(window: WindowHandle<'_>, description: &str) -> Result<()> {
     unsafe {
         let taskbar: ITaskbarList3 = CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER)?;
         taskbar.HrInit()?;
-        if description.is_empty() {
+        if count == 0 {
             return taskbar.SetOverlayIcon(hwnd, HICON::default(), &text);
         }
-        let icon = dot()?;
+        let icon = badge(count)?;
         let result = taskbar.SetOverlayIcon(hwnd, icon, &text);
         DestroyIcon(icon)?;
         result
@@ -133,14 +151,16 @@ pub fn overlay(window: WindowHandle<'_>, description: &str) -> Result<()> {
 }
 
 #[test]
-fn mask_matches_alpha_and_leaves_corners_clear() {
-    let (mask, pixels) = bitmap();
+fn badges_follow_the_count_and_mask_matches_alpha() {
+    let (mask, pixels) = bitmap(3);
     let pixels = pixels.as_chunks::<4>().0;
-    assert_eq!(pixels[0], [0; 4]);
-    assert_eq!(pixels[7 * 16 + 7], [84, 67, 237, 255]);
-    assert_eq!(pixels[7], [255; 4]);
-    for (i, pixel) in pixels.iter().enumerate() {
-        assert_eq!(mask[i / 8] & (128 >> (i % 8)) != 0, pixel[3] == 0);
-        assert_eq!(*pixel, pixels[255 - i]);
+    let rgba = OVERLAYS[2].as_chunks::<4>().0;
+    for (i, (pixel, [r, g, b, a])) in pixels.iter().zip(rgba).enumerate() {
+        assert_eq!(*pixel, [*b, *g, *r, *a]);
+        assert_eq!(mask[i / 8] & (128 >> (i % 8)) != 0, *a == 0);
     }
+    // Corners stay clear; past nine is "9+".
+    assert_eq!(pixels[0][3], 0);
+    assert_eq!(bitmap(10).1, bitmap(250).1);
+    assert_ne!(bitmap(9).1, bitmap(10).1);
 }

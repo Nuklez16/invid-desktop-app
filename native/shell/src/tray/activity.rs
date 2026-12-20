@@ -1,15 +1,16 @@
 //! The tray icon for each voice state (1.0.0's `tray_activity.rs`), drawn
 //! in the app's icon design and converted by scripts/tray-icons.py. Outside
-//! voice it is the taskbar's picture, with the unread dot at bottom right
+//! voice it is 1.0.0's tray logo, with the unread dot at bottom right
 //! when there are unread messages. In voice and while speaking it is an orb
-//! alone: unread messages show in the tooltip instead. Muted and deafened
+//! alone: unread messages show on the taskbar badge and in the tooltip
+//! instead. Muted and deafened
 //! keep the unread dot.
 use invid_shell::state::TrayVoice;
 
 type Pixels = [u8; 32 * 32 * 4];
 
-const APP: &Pixels = include_bytes!("../../../icons/tray-app.rgba");
-const APP_UNREAD: &Pixels = include_bytes!("../../../icons/tray-app-unread.rgba");
+const APP: &Pixels = include_bytes!("../../../icons/tray.rgba");
+const APP_UNREAD: &Pixels = include_bytes!("../../../icons/tray-unread.rgba");
 const VOICE: &Pixels = include_bytes!("../../../icons/tray-voice.rgba");
 const SPEAKING: &Pixels = include_bytes!("../../../icons/tray-speaking.rgba");
 const MUTED: &Pixels = include_bytes!("../../../icons/tray-muted.rgba");

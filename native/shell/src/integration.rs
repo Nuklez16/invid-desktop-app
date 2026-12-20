@@ -210,12 +210,14 @@ pub fn open_on_launch<V: Render>(
                     });
                 });
                 let text = tray.overlay_description();
+                let unread = tray.unread();
                 if overlay.0 != text || overlay.1.is_some_and(|due| Instant::now() >= due) {
                     let applied = cx.update(|app| {
                         handle
                             .update(app, |_, win, _| {
-                                HasWindowHandle::window_handle(&*win)
-                                    .is_ok_and(|hwnd| invid_taskbar::overlay(hwnd, &text).is_ok())
+                                HasWindowHandle::window_handle(&*win).is_ok_and(|hwnd| {
+                                    invid_taskbar::overlay(hwnd, unread, &text).is_ok()
+                                })
                             })
                             .unwrap_or(false)
                     });
