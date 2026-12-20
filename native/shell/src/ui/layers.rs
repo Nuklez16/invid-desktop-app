@@ -72,11 +72,6 @@ impl Layer {
         };
         restore(entry, window, cx);
     }
-
-    /// Whether this is the newest open layer in its window.
-    pub fn is_top(&self, window: &Window, cx: &App) -> bool {
-        top(window, cx) == Some(self.id)
-    }
 }
 
 fn take(cx: &mut App, matches: impl Fn(&Entry) -> bool) -> Option<Entry> {
@@ -158,11 +153,6 @@ pub fn highest(window: &Window, cx: &App) -> Option<Z> {
         .filter(|e| e.window == id && e.alive.strong_count() > 0 && e.kind != Z::Menu)
         .map(|e| e.kind)
         .max_by_key(|z| z.priority())
-}
-
-/// Whether any layer is open in `window` (a modal one blocks the page).
-pub fn any_open(window: &Window, cx: &App) -> bool {
-    top(window, cx).is_some()
 }
 
 /// Forgets layers whose owners went away without closing them, giving focus

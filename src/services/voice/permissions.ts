@@ -81,9 +81,6 @@ export const SERVER_GROUPS: PermissionGroup[] = [
   },
 ];
 
-export const CHANNEL_KEYS: ChannelKey[] = CHANNEL_GROUPS.flatMap((group) => group.keys.map((item) => item.key as ChannelKey));
-export const SERVER_KEYS: ServerKey[] = SERVER_GROUPS.flatMap((group) => group.keys.map((item) => item.key as ServerKey));
-
 export const has = (held: readonly string[] | undefined, key: string): boolean => Boolean(held && (held.includes(ALL) || held.includes(key)));
 
 /** What the permission helpers read from the voice state. */

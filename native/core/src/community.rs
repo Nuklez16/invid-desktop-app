@@ -92,11 +92,6 @@ impl Role {
             hoist: v["hoist"] == true,
         })
     }
-
-    /// Whether this is one of the two built-in roles.
-    pub fn built_in(&self) -> bool {
-        self.id == "everyone" || self.id == "admin"
-    }
 }
 
 /// Roles from a `roles` list, bottom to top, each id once.

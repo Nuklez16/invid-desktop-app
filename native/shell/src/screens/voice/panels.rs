@@ -1591,6 +1591,3 @@ fn description_body(text: String, cx: &mut Context<Chat>) -> AnyElement {
         }))
         .into_any_element()
 }
-
-#[allow(dead_code)]
-fn _s(_: SharedString) {}

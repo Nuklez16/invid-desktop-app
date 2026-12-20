@@ -1518,9 +1518,6 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-#[allow(dead_code)]
-fn _app(_: &App) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;

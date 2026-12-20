@@ -75,11 +75,6 @@ impl TrayMenu {
         }));
     }
 
-    pub fn set_items(&mut self, items: TrayItems, cx: &mut Context<Self>) {
-        self.items = items;
-        cx.notify();
-    }
-
     fn choices(&self) -> Vec<TrayChoice> {
         let mut all = vec![TrayChoice::Open, TrayChoice::Mute];
         if self.items.autostart.is_some() {

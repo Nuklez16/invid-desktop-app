@@ -254,9 +254,9 @@ impl MessagesScreen {
     ) {
         if let Some(handle) = self.window {
             let active = window.is_window_active();
-            messenger.update(cx, |m, _| {
+            messenger.update(cx, |m, cx| {
                 m.set_window(handle);
-                m.set_reading(active);
+                m.set_reading(active, cx);
             });
         }
         self.attach_messenger(messenger, window, cx);
@@ -280,6 +280,8 @@ impl MessagesScreen {
                 |this, _, event, window, cx| match event {
                     MessengerEvent::Opened(id) => this.open(id.clone(), window, cx),
                     MessengerEvent::Home => cx.notify(),
+                    // The open conversation fetches itself.
+                    MessengerEvent::Changed(_) => {}
                 },
             ),
             cx.observe_in(&messenger, window, |this, messenger, window, cx| {
@@ -310,12 +312,10 @@ impl MessagesScreen {
             }),
         ];
         // The window in front marks open conversations read.
-        let reading = messenger.read(cx).reading.clone();
-        subscriptions.push(cx.observe_window_activation(window, move |_, window, _| {
-            reading.store(
-                window.is_window_active(),
-                std::sync::atomic::Ordering::Relaxed,
-            );
+        let reading = messenger.downgrade();
+        subscriptions.push(cx.observe_window_activation(window, move |_, window, cx| {
+            let active = window.is_window_active();
+            let _ = reading.update(cx, |m, cx| m.set_reading(active, cx));
         }));
         register_messages_tab(messenger.clone(), cx);
         self.signed = Some(Signed {

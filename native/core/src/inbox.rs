@@ -5,7 +5,10 @@
 //! Ids, counts, times and message text are validated before displaying a
 //! reply. Attachment metadata and avatars can fall back to placeholders.
 //! Message text is plain text.
+mod live;
 mod photos;
+mod wire;
+pub use live::{Live, LiveHandle, Update as LiveUpdate};
 pub use photos::{MAX_PHOTOS, Photo, PhotoKind};
 
 use crate::{
@@ -1608,6 +1611,12 @@ impl Inbox {
     }
 
     /// Friends and incoming friend requests, refreshed every minute.
+    /// The website's live connection: inbox changes, open conversations'
+    /// changes and who is typing, as they happen (inbox/live.rs).
+    pub fn live(&self) -> (Live, LiveHandle) {
+        live::start(&self.runtime, self.profile.clone())
+    }
+
     pub fn watch_people(&self) -> Poll<People> {
         self.poll(
             PEOPLE_EVERY,

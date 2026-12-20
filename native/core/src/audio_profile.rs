@@ -266,17 +266,6 @@ impl NativeProfile {
         &self.root
     }
 
-    /// The voice profile last chosen on this device, else Balanced.
-    pub fn voice_profile(&self) -> Profile {
-        load(&self.root).profile
-    }
-
-    /// Remember the voice profile for later sessions and restarts.
-    pub fn save_voice_profile(&self, profile: Profile) -> io::Result<()> {
-        let saved = load(&self.root);
-        store(&self.root, &Saved { profile, ..saved })
-    }
-
     /// The audio choices last saved, else the defaults.
     pub fn audio_prefs(&self) -> AudioPrefs {
         let mut a = load(&self.root).audio;

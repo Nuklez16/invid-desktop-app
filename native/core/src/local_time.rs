@@ -72,25 +72,12 @@ pub fn relative_time(at: i64) -> String {
     relative_time_at(at, now(), &system_zone())
 }
 
-/// `relative_time` inside a sentence ("last just now", "last yesterday").
-pub fn relative_time_inline(at: i64) -> String {
-    inline(relative_time(at))
-}
-
 /// Whether two times fall on the same local day.
 pub fn same_day(a: i64, b: i64) -> bool {
     let tz = system_zone();
     match (zoned(a, &tz), zoned(b, &tz)) {
         (Some(a), Some(b)) => a.date() == b.date(),
         _ => false,
-    }
-}
-
-fn inline(when: String) -> String {
-    if when == "Just now" || when == "Yesterday" {
-        when.to_lowercase()
-    } else {
-        when
     }
 }
 
@@ -234,9 +221,6 @@ mod tests {
             assert_eq!(r("2026-12-15T13:00:00"), "23 hours ago");
             assert_eq!(r("2026-12-15T11:00:00"), "Yesterday");
             assert_eq!(r("2026-12-01T11:00:00"), "Dec 1");
-            assert_eq!(inline("Just now".into()), "just now");
-            assert_eq!(inline("Yesterday".into()), "yesterday");
-            assert_eq!(inline("Dec 1".into()), "Dec 1");
         }
     }
 

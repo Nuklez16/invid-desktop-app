@@ -17,6 +17,7 @@ each answer.
 | Add people, leave a group | `Inbox::add_participants(id, names)`, `Inbox::leave(id)` |
 | New-message notification text | `Inbox::announce()` → `Announcement` |
 | Pending attachments | `Message::pending_attachments` |
+| Live changes, DM typing (new, not in 1.0.0) | `Inbox::live()` → `Live::next()` → `LiveUpdate` (inbox, conversation, typing); `LiveHandle::open` / `close` / `typing` / `stop_typing`. Socket.IO to the website with the access token, as the mobile app; the polls remain the fallback |
 | Presence offline on sign-out/quit | done inside `account` sign-out (waits at most 3 s) |
 | Message preferences | `NativeProfile::message_prefs` / `save_message_prefs` (`settings::MessagePrefs`) |
 | Details panel open | `NativeProfile::details_open` / `save_details_open` |

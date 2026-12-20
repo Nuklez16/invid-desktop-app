@@ -7,7 +7,7 @@ use super::{
     media,
     model::{self, Mark},
     screen::Panel,
-    session::{self, VoiceSession},
+    session::VoiceSession,
     stage::Stage,
     style,
 };
@@ -3057,9 +3057,6 @@ impl Render for Chat {
             .into_any_element()
     }
 }
-
-#[allow(dead_code)]
-fn _unused(_: session::Saved) {}
 
 /// A reaction's emoji (1.0.0's `EmojiGlyph`): a custom one's picture
 /// (`.vreact .emoji`, 18px), a missing one's `:name:` in 12px, else the

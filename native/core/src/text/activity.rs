@@ -57,22 +57,7 @@ pub(super) struct Policy {
     settings: std::sync::Mutex<crate::voice_settings::ServerNotify>,
 }
 
-fn imported(profile: Option<&NativeProfile>, key: &str) -> Value {
-    profile
-        .and_then(|p| p.imported.as_ref())
-        .and_then(|p| p.preferences.get(key))
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_default()
-}
-
 impl NativeProfile {
-    pub fn message_sound(&self) -> bool {
-        self.message_prefs().sound
-            && imported(Some(self), "invid.voice.prefs")["mentionSound"] != false
-    }
-    pub fn flash_on_message(&self) -> bool {
-        self.message_prefs().flash
-    }
     pub fn mute_notifications(&self) -> bool {
         self.message_prefs().muted
     }
