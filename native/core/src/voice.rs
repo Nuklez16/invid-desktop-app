@@ -345,6 +345,13 @@ struct Session<'a> {
     /// The channel this device is in and the password it joined with, to
     /// go back in after a lost connection. Memory only.
     password: Option<(String, zeroize::Zeroizing<String>)>,
+    /// Who the server was told this device watches (`share.watch`).
+    told: crate::share::Told,
+    /// `share.watch` requests not yet answered: their answers are ignored.
+    watch_requests: std::collections::HashSet<u64>,
+    /// Viewer lists that came while a join was being answered, applied
+    /// once it is (the server may send them before its answer).
+    early_viewers: Vec<(u64, Vec<u64>)>,
     /// The voice channel to go back to, until it is joined or skipped.
     rejoin: Option<Rejoin>,
     /// Going back was asked: what to say if the server refuses.
@@ -384,6 +391,7 @@ impl Session<'_> {
             self.view.text.can_react = has("text.react");
         }
         self.refresh_share();
+        self.tell_watching()?;
         self.view.voice.back.pending = self.rejoin.is_some() || self.rejoining.is_some();
         let update = if self.settling.is_some() {
             Update::Synchronising
@@ -400,6 +408,21 @@ impl Session<'_> {
             .try_send(record.to_string())
             .map_err(|_| Error::Transport)?;
         Ok(self.next)
+    }
+
+    /// Tells the server whose shares this device shows now, quietly, so
+    /// everyone sees how many watch (`share.viewers`).
+    fn tell_watching(&mut self) -> Result<(), Error> {
+        let enabled = self.view.community.server.has("share.viewers");
+        let channel = self.view.voice.channel.clone();
+        let records = self
+            .told
+            .sync(enabled, channel.as_deref(), self.me, &self.view.voice.share);
+        for record in records {
+            let id = self.request(record)?;
+            self.watch_requests.insert(id);
+        }
+        Ok(())
     }
 
     fn engine(&self, record: Value) -> Result<(), Error> {
@@ -484,6 +507,7 @@ impl Session<'_> {
         share.sharers.clear();
         share.watching = None;
         share.tiles.clear();
+        share.viewers.clear();
         self.area = None;
         self.tiles.clear();
     }
@@ -659,6 +683,7 @@ impl Session<'_> {
                 ))?;
                 self.asked = Some((id, channel));
                 self.asked_password = password;
+                self.early_viewers.clear();
                 self.view.voice.joining = true;
                 self.view.voice.notice = None;
             }
@@ -1336,12 +1361,16 @@ impl Session<'_> {
         let password = self.asked_password.take();
         if reply["ok"] == true {
             self.end_shares();
+            // The server tells the new channel's viewers before its answer.
+            self.early_viewed();
             self.password = password.map(|p| (channel.clone(), p));
             self.view.community.elsewhere = None;
             self.view.voice.channel = Some(channel);
             self.view.voice.secured = false;
             return self.publish();
         }
+        // Not let in: whatever came for that channel isn't ours to show.
+        self.early_viewers.clear();
         let passworded = password.is_some()
             || self.view.channels.iter().any(|row| {
                 matches!(row, Row::Voice { id, details, .. } if *id == channel && details.has_password)
@@ -1452,6 +1481,12 @@ impl Session<'_> {
     fn record(&mut self, data: &str) -> Result<(), Error> {
         let mut event: Value = serde_json::from_str(data).map_err(|_| Error::Invalid)?;
         if event.get("re").is_some() {
+            // Quiet: a refusal only means the share or the channel changed.
+            if let Some(id) = event["re"].as_u64()
+                && self.watch_requests.remove(&id)
+            {
+                return Ok(());
+            }
             if self.text.as_mut().is_some_and(|text| text.reply(&event)) {
                 return Ok(());
             }
@@ -1555,6 +1590,14 @@ impl Session<'_> {
                         && (self.view.community.elsewhere.is_some()
                             || (voice.channel.is_none() && self.asked.is_none()))
                 });
+                // Counts of people who left this channel are stale.
+                let channel = self.view.voice.channel.clone();
+                self.view.voice.share.viewers.retain(|sharer, _| {
+                    channel.is_some()
+                        && next
+                            .iter()
+                            .any(|m| m.id == *sharer && m.channel_id == channel)
+                });
                 self.moderation.log_presence(&mut self.view, next, &event);
                 self.rejoin(true)?;
                 let me = self.view.members.iter().find(|m| m.id == self.me);
@@ -1566,6 +1609,16 @@ impl Session<'_> {
                         self.configure(&channel)?;
                     }
                 }
+            }
+            "share.viewers" => {
+                let Some((sharer, viewers)) = crate::share::viewers(&event) else {
+                    return Ok(());
+                };
+                if self.asked.is_some() {
+                    self.early_viewers.push((sharer, viewers));
+                    return Ok(());
+                }
+                self.view.voice.share.set_viewers(sharer, viewers);
             }
             "devices" => return self.devices(&event["devices"]),
             "poke" => self.poked(&event),
@@ -1835,6 +1888,13 @@ impl Session<'_> {
         Ok(())
     }
 
+    /// Applies viewer lists that came while a join was being answered.
+    fn early_viewed(&mut self) {
+        for (sharer, viewers) in std::mem::take(&mut self.early_viewers) {
+            self.view.voice.share.set_viewers(sharer, viewers);
+        }
+    }
+
     /// Says that going back to voice didn't work: on launch always, after
     /// a lost connection only when the channel is full (1.0.0).
     fn not_back(&mut self, rejoin: &Rejoin, full: bool) {
@@ -1939,6 +1999,9 @@ impl Connected {
                 .take()
                 .zip(self.rejoin.clone())
                 .map(|(password, channel)| (channel, password)),
+            told: Default::default(),
+            watch_requests: Default::default(),
+            early_viewers: Vec::new(),
             rejoin: self.rejoin.take().map(|channel| Rejoin {
                 channel,
                 launch: self.first,
