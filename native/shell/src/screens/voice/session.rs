@@ -1217,6 +1217,25 @@ impl VoiceSession {
         .detach();
     }
 
+    /// Adds a Watch together link in this device's voice channel: reads
+    /// its title from the provider, then asks the server.
+    pub fn watch_add(&mut self, media: invid_core::watch::Media, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.as_ref() else {
+            return;
+        };
+        let title = backend.discovery.watch_title(media.clone());
+        cx.spawn(async move |this, cx| {
+            let title = title.await.unwrap_or_else(|| media.url.clone());
+            let _ = this.update(cx, |s, _| {
+                s.send(Command::Together(invid_core::watch::Op::Add {
+                    url: media.url,
+                    title,
+                }))
+            });
+        })
+        .detach();
+    }
+
     /// Adds a bookmark. Returns its address, or what to say under the field.
     pub fn add_bookmark(
         &mut self,

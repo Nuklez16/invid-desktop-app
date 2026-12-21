@@ -66,10 +66,11 @@ pub enum Event {
     Loaded,
     /// The item is loaded and positioned.
     Ready,
-    /// Where playback is.
+    /// Where playback is, and how long the item is (0 for live or unknown).
     Time {
         ms: u64,
         playing: bool,
+        duration: u64,
     },
     Ended,
     /// The item can't be played here (embedding off, removed, region).
@@ -97,6 +98,7 @@ impl Event {
             Some(Event::Time {
                 ms: time.max(0.0) as u64,
                 playing: value["playing"] == true,
+                duration: value["duration"].as_f64().map_or(0, |d| d.max(0.0) as u64),
             })
         } else if let Some(error) = value["error"].as_str() {
             Some(Event::Error(error.into()))
@@ -117,7 +119,11 @@ impl Event {
         let value = match self {
             Event::Loaded => serde_json::json!({"loaded":true}),
             Event::Ready => serde_json::json!({"ready":true}),
-            Event::Time { ms, playing } => serde_json::json!({"time":ms,"playing":playing}),
+            Event::Time {
+                ms,
+                playing,
+                duration,
+            } => serde_json::json!({"time":ms,"playing":playing,"duration":duration}),
             Event::Ended => serde_json::json!({"ended":true}),
             Event::Error(e) => serde_json::json!({"error":e}),
             Event::UserPlay(ms) => serde_json::json!({"user":"play","ms":ms}),
@@ -346,6 +352,7 @@ mod tests {
             Event::Time {
                 ms: 1200,
                 playing: true,
+                duration: 60_000,
             },
             Event::Ended,
             Event::Error("youtube-150".into()),
@@ -361,7 +368,8 @@ mod tests {
             Event::parse("{\"time\":12.7,\"playing\":false}"),
             Some(Event::Time {
                 ms: 12,
-                playing: false
+                playing: false,
+                duration: 0,
             })
         );
         assert_eq!(Event::parse("{\"user\":\"dance\"}"), None);

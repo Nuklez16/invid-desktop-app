@@ -4118,6 +4118,7 @@ dependencies = [
  "invid-core",
  "invid-taskbar",
  "invid-update",
+ "invid-watch",
  "ksni",
  "raw-window-handle",
  "regex",

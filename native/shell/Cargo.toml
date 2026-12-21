@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+invid-watch = { path = "../watch" }
 gpui = "=0.3.0"
 global-hotkey = "=0.8.0"
 futures-util = "=0.3.34"

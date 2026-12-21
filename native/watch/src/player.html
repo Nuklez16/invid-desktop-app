@@ -101,7 +101,7 @@ function soundcloudApi() {
   return scApi;
 }
 
-let scState = { playing: false, ms: 0 };
+let scState = { playing: false, ms: 0, duration: 0 };
 let scLoading = false;    // the widget plays and pauses as it loads
 async function loadSoundcloud(item) {
   await soundcloudApi();
@@ -110,6 +110,7 @@ async function loadSoundcloud(item) {
     encodeURIComponent(item.url);
   scLoading = true;
   const start = () => {
+    sc.getDuration((ms) => { scState.duration = Math.round(ms || 0); });
     sc.setVolume(volume);
     sc.seekTo(item.startMs);
     scState.ms = item.startMs;
@@ -145,6 +146,11 @@ function show(which) {
 function position() {
   if (kind === "youtube" && yt && yt.getCurrentTime) return youtubeMs();
   if (kind === "soundcloud") return scState.ms;
+  return 0;
+}
+function duration() {
+  if (kind === "youtube" && yt && yt.getDuration) return Math.round(yt.getDuration() * 1000);
+  if (kind === "soundcloud") return scState.duration;
   return 0;
 }
 function isPlaying() {
@@ -217,7 +223,7 @@ setInterval(() => {
     if (Math.abs(ms - expected) > 2000) { quiet(); say({ user: "seek", ms }); }
   }
   last = { ms, at, playing };
-  say({ time: ms, playing });
+  say({ time: ms, playing, duration: duration() });
 }, 500);
 
 say({ loaded: true });

@@ -299,6 +299,8 @@ fn main() {
         .with_assets(Assets)
         .run(move |cx: &mut App| {
             ui::init(cx);
+            // Watch together's player stays shut in pictures.
+            cx.set_global(invid_shell::screens::voice::together::NoPlayer);
             // INVID_PREVIEW_SCALE=150 shows the state at the 150% interface size.
             if let Some(scale) = std::env::var("INVID_PREVIEW_SCALE")
                 .ok()
