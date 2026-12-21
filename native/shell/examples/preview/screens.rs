@@ -648,6 +648,53 @@ pub fn attach(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Bu
     Built::view(view(&screen))
 }
 
+/// A picture of `width` by `height` with a gradient, as a PNG photo.
+fn shaped_photo(name: &str, width: u32, height: u32) -> (String, invid_core::inbox::Photo) {
+    let picture = image::RgbaImage::from_fn(width, height, |x, y| {
+        image::Rgba([
+            (40 + x * 180 / width) as u8,
+            (30 + y * 120 / height) as u8,
+            90,
+            255,
+        ])
+    });
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    picture
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .expect("png");
+    (
+        name.into(),
+        invid_core::inbox::Photo::from_bytes(bytes.into_inner()).expect("photo"),
+    )
+}
+
+/// Photos of every shape waiting to be sent: a tall screenshot, a wide
+/// one and a square, each in its own card.
+pub fn dm_photo_tray(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    let (screen, _) = messages::screen(
+        state,
+        Some((GROUP, messages::group_thread(), Some(14))),
+        window,
+        cx,
+    );
+    if let Some(t) = screen.read(cx).thread().cloned() {
+        t.update(cx, |t, cx| {
+            t.fixture_attach(
+                vec![
+                    shaped_photo("Screenshot 2026-12-21 101512.png", 360, 1400),
+                    shaped_photo("bracket-wide.png", 1600, 400),
+                    logo_photo(),
+                ],
+                "do you reckon this is okay?",
+                cx,
+            )
+        });
+        let focus = t.read(cx).composer_focus(cx);
+        window.focus(&focus, cx);
+    }
+    Built::view(view(&screen))
+}
+
 /// Files dragged over the conversation, after a photo over the limit.
 pub fn drop(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
     let (screen, _) = messages::screen(
