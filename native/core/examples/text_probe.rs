@@ -45,9 +45,31 @@ struct Peer {
     view: View,
     _root: tempfile::TempDir,
     _profile: Arc<NativeProfile>,
+    synced: u32,
 }
 
 impl Peer {
+    /// Change the notification settings and wait until the session has
+    /// applied them, so messages sent next are judged by the new ones. A
+    /// search with an unknown filter is handled after them and answers at
+    /// once.
+    async fn notify(
+        &mut self,
+        settings: invid_core::voice_settings::ServerNotify,
+    ) -> Result<(), Error> {
+        self.synced += 1;
+        let marker = format!("has:applied{}", self.synced);
+        self.feed.voice(Command::Notify(settings));
+        self.feed.voice(Command::Search(marker.clone()));
+        self.until("notification settings applied", 20, |v| {
+            v.text.search.query == marker && v.text.search.error.is_some()
+        })
+        .await?;
+        self.feed.voice(Command::ClearSearch);
+        self.until("search cleared", 20, |v| v.text.search.query.is_empty())
+            .await
+    }
+
     /// The first view within `seconds` that satisfies `done`.
     async fn until(
         &mut self,
@@ -157,6 +179,7 @@ async fn connect(fixture: &Fixture, index: usize) -> Result<Peer, Error> {
         view,
         _root: root,
         _profile: profile,
+        synced: 0,
     })
 }
 
@@ -402,6 +425,9 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
         })
     })
     .await?;
+    // The server takes eight messages a member in ten seconds; let a's
+    // window clear so the checks below aren't refused as spam.
+    tokio::time::sleep(Duration::from_secs(11)).await;
     println!("Exchanged");
 
     // A newcomer has no wrap for epoch 1: a member shares it on request.
@@ -602,10 +628,11 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
     use invid_core::voice_settings::{ChannelNotify, NotifyLevel, ServerNotify};
     let unread = |v: &View| v.text.badges.get(&child).map_or(0, |b| b.unread);
     let before = unread(&b.view);
-    b.feed.voice(Command::Notify(ServerNotify {
+    b.notify(ServerNotify {
         level: NotifyLevel::Nothing,
         ..Default::default()
-    }));
+    })
+    .await?;
     a.feed.voice(Command::SendText {
         channel: child.clone(),
         body: "quiet <@12>".into(),
@@ -621,16 +648,17 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
             muted: true,
         },
     );
-    b.feed.voice(Command::Notify(muted));
+    b.notify(muted).await?;
     a.feed.voice(Command::SendText {
         channel: child.clone(),
         body: "muted <@12>".into(),
     });
     tokio::time::sleep(Duration::from_secs(3)).await;
-    b.feed.voice(Command::Notify(ServerNotify {
+    b.notify(ServerNotify {
         level: NotifyLevel::All,
         ..Default::default()
-    }));
+    })
+    .await?;
     a.feed.voice(Command::SendText {
         channel: child.clone(),
         body: "plain words".into(),
