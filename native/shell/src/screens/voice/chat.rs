@@ -180,6 +180,8 @@ pub struct Chat {
     pub(super) members_shape: std::cell::RefCell<Vec<u64>>,
     /// The channel and messages the list was last told about.
     shown: Option<String>,
+    /// The newest message this channel was marked read up to from here.
+    marked: Option<(String, u64)>,
     messages: Arc<Vec<Message>>,
     write: Write,
     files: Vec<PathBuf>,
@@ -309,6 +311,7 @@ impl Chat {
             send_lit: false,
             members_shape: Default::default(),
             shown: None,
+            marked: None,
             messages: Arc::new(Vec::new()),
             write: Write::New,
             files: Vec::new(),
@@ -414,7 +417,34 @@ impl Chat {
         }
         self.messages = messages;
         self.sent(cx);
+        self.mark_seen(cx);
         cx.notify();
+    }
+
+    /// The open channel's newest message is on screen in the window in
+    /// front: tell the server it was read, so the count doesn't come back
+    /// once another channel is open.
+    pub(super) fn mark_seen(&mut self, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        let Some(view) = session.connected_view() else {
+            return;
+        };
+        let (Some(channel), Some(newest)) = (self.shown.as_ref(), self.messages.last()) else {
+            return;
+        };
+        if !session.focused
+            || !self.list.is_following_tail()
+            || view.text.channel.as_ref() != Some(channel)
+            || !view.text.badges.contains_key(channel)
+            || self
+                .marked
+                .as_ref()
+                .is_some_and(|(c, id)| c == channel && *id >= newest.id)
+        {
+            return;
+        }
+        self.marked = Some((channel.clone(), newest.id));
+        session.send(Command::MarkRead(channel.clone(), newest.id));
     }
 
     /// Empties the box once its message was sent; a refused one stays there
@@ -507,6 +537,7 @@ impl Chat {
     fn scrolled(&mut self, top: bool, bottom: bool, cx: &mut Context<Self>) {
         if bottom {
             self.unseen = 0;
+            self.mark_seen(cx);
         }
         if top {
             let session = self.session.read(cx);

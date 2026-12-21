@@ -160,6 +160,10 @@ impl Activity {
         }
         self.refresh(channel);
     }
+    /// The newest unread message counted in a channel.
+    pub(super) fn newest(&self, channel: &str) -> Option<u64> {
+        self.unseen.get(channel)?.keys().next_back().copied()
+    }
     fn add(&mut self, channel: &str, id: u64, signal: Signal) {
         let messages = self.unseen.entry(channel.into()).or_default();
         messages.insert(id, signal);

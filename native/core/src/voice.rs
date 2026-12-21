@@ -95,6 +95,8 @@ pub enum Command {
     TextPins(String, bool),
     Threads(String, crate::text::Threads),
     MarkRead(String, u64),
+    /// Mark a channel read up to its newest message, open or not.
+    MarkChannelRead(String),
     /// Encrypt and send a message to the open text channel.
     SendText {
         channel: String,
@@ -855,6 +857,11 @@ impl Session<'_> {
             Command::MarkRead(channel, id) => {
                 if let Some(text) = self.text.as_mut() {
                     text.request(crate::text::Request::Mark(channel, id))
+                }
+            }
+            Command::MarkChannelRead(channel) => {
+                if let Some(text) = self.text.as_mut() {
+                    text.request(crate::text::Request::MarkLatest(channel))
                 }
             }
             Command::Attach(channel, body, mode, paths) => {
