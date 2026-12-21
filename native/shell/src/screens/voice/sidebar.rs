@@ -346,6 +346,14 @@ impl VoiceScreen {
             }
             None => Vec::new(),
         };
+        // This server: everyone can mark it read or mute it here.
+        let this_server = session.connected_view().map(|view| {
+            let unread = !view.text.badges.is_empty();
+            let muted = session
+                .profile()
+                .is_some_and(|p| p.server_notify(&view.community.server.id).muted);
+            (unread, muted)
+        });
         let groups = super::bookmarks::menu_groups(session);
         let full = saved.len() >= super::bookmarks::MAX;
         let mut list = div().flex().flex_col().w(theme::sp(283.)).p(theme::sp(4.));
@@ -549,6 +557,40 @@ impl VoiceScreen {
                         })),
                     ),
             );
+        }
+        if let Some((unread, muted)) = this_server {
+            list = list
+                .child(menu_rule())
+                .child(
+                    MenuRow::new("vserver-read", "Mark server as read")
+                        .icon("mark_chat_read")
+                        .disabled(!unread)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.switcher = false;
+                            menus::mark_server_read(this, cx);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    MenuRow::new(
+                        "vserver-mute",
+                        if muted {
+                            "Unmute server"
+                        } else {
+                            "Mute server"
+                        },
+                    )
+                    .icon(if muted {
+                        "notifications_active"
+                    } else {
+                        "notifications_off"
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.switcher = false;
+                        menus::change_notify(this, cx, |p| p.muted = !muted);
+                        cx.notify();
+                    })),
+                );
         }
         if !manage.is_empty() {
             list = list.child(menu_rule()).child(

@@ -207,6 +207,8 @@ pub struct VoiceSession {
     pub unpins: std::cell::RefCell<Vec<(String, u64)>>,
     #[cfg(test)]
     pub joins: std::cell::RefCell<Vec<String>>,
+    #[cfg(test)]
+    pub marked: std::cell::RefCell<Vec<String>>,
 }
 
 impl EventEmitter<SessionEvent> for VoiceSession {}
@@ -266,6 +268,8 @@ impl VoiceSession {
             unpins: Default::default(),
             #[cfg(test)]
             joins: Default::default(),
+            #[cfg(test)]
+            marked: Default::default(),
         }
     }
 
@@ -531,6 +535,10 @@ impl VoiceSession {
             self.thread_lists
                 .borrow_mut()
                 .push((channel.clone(), *archived));
+        }
+        #[cfg(test)]
+        if let Command::MarkChannelRead(channel) = &command {
+            self.marked.borrow_mut().push(channel.clone());
         }
         #[cfg(test)]
         if let Command::Join(channel, _) = &command {

@@ -326,6 +326,20 @@ pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
             (bookmarked(), Some(live(Some(server_view()), None)), None)
         }
         "voice-bookmarks-empty" => (Vec::new(), None, None),
+        "voice-channel-menu" => {
+            // Gaming has two unread messages, so Mark as read is on.
+            let mut view = server_view();
+            let mut badges = std::collections::HashMap::new();
+            badges.insert(
+                "gaming".to_owned(),
+                invid_core::text::Badge {
+                    unread: 2,
+                    ..Default::default()
+                },
+            );
+            view.text.badges = Arc::new(badges);
+            (servers(), Some(live(Some(view), None)), None)
+        }
         "voice-server" | "voice-switcher" => {
             (servers(), Some(live(Some(server_view()), None)), None)
         }
@@ -626,8 +640,9 @@ pub fn states() -> Vec<&'static str> {
 }
 
 /// The voice states the preview can show.
-pub const STATES: [&str; 25] = [
+pub const STATES: [&str; 26] = [
     "voice-empty",
+    "voice-channel-menu",
     "voice-bookmarks",
     "voice-bookmarks-conflict",
     "voice-bookmarks-empty",

@@ -65,6 +65,9 @@ pub fn channel_items(screen: &VoiceScreen, id: &str, cx: &mut Context<VoiceScree
         manage: model::has(&view.board.standing, "channel.manage"),
         is_default: c.details.is_default,
         unread: view.text.badges.contains_key(id),
+        muted: session
+            .profile()
+            .is_some_and(|p| p.server_notify(&view.community.server.id).channel(id).muted),
     });
     let name = c.name.to_owned();
     let id = id.to_owned();
@@ -77,6 +80,10 @@ pub fn channel_items(screen: &VoiceScreen, id: &str, cx: &mut Context<VoiceScree
                 ChannelAction::MarkRead => {
                     screen.session.read(cx).send(Command::MarkChannelRead(id))
                 }
+                ChannelAction::Mute => change_notify(screen, cx, |p| {
+                    let own = p.channels.entry(id.clone()).or_default();
+                    own.muted = !own.muted;
+                }),
                 ChannelAction::Join => screen.session.update(cx, |s, cx| s.join(id, cx)),
                 ChannelAction::Leave => screen.session.read(cx).send(Command::Leave),
                 ChannelAction::Files => screen.open_ask(Ask::Files(id), window, cx),
@@ -104,6 +111,28 @@ pub fn channel_items(screen: &VoiceScreen, id: &str, cx: &mut Context<VoiceScree
             });
         }),
     )
+}
+
+/// Changes the connected server's notification settings on this computer.
+pub fn change_notify(screen: &VoiceScreen, cx: &App, change: impl FnOnce(&mut ServerNotify)) {
+    let session = screen.session.read(cx);
+    let (Some(view), Some(profile)) = (session.connected_view(), session.profile()) else {
+        return;
+    };
+    let mut prefs = profile.server_notify(&view.community.server.id);
+    change(&mut prefs);
+    session.send(Command::Notify(prefs));
+}
+
+/// Marks every channel of the connected server read.
+pub fn mark_server_read(screen: &VoiceScreen, cx: &App) {
+    let session = screen.session.read(cx);
+    let Some(view) = session.connected_view() else {
+        return;
+    };
+    for channel in view.text.badges.keys() {
+        session.send(Command::MarkChannelRead(channel.clone()));
+    }
 }
 
 /// The channel's notification level and mute, in place of the channel menu
@@ -445,4 +474,41 @@ fn timeout_items(this: Entity<VoiceScreen>, id: u64, name: &str, out: bool) -> V
         );
     }
     items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Entity, TestAppContext};
+
+    #[gpui::test]
+    fn mark_server_as_read_marks_every_channel_with_a_badge(cx: &mut TestAppContext) {
+        use invid_core::text::Badge;
+        cx.update(crate::ui::init);
+        let (screen, cx) = cx.add_window_view(|window, cx| {
+            let session = super::super::fixtures::session("voice-server", cx);
+            VoiceScreen::new(session, window, cx)
+        });
+        let screen: Entity<VoiceScreen> = screen;
+        screen.update(cx, |s, cx| {
+            s.session.update(cx, |session, _| {
+                let text = &mut session.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                let mut badges = std::collections::HashMap::new();
+                for (channel, unread) in [("lobby", 2), ("gaming", 1)] {
+                    badges.insert(
+                        channel.to_owned(),
+                        Badge {
+                            unread,
+                            ..Default::default()
+                        },
+                    );
+                }
+                text.badges = std::sync::Arc::new(badges);
+            });
+            mark_server_read(s, cx);
+            let mut marked = s.session.read(cx).marked.borrow().clone();
+            marked.sort();
+            assert_eq!(marked, ["gaming", "lobby"]);
+        });
+    }
 }
