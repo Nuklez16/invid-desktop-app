@@ -143,6 +143,9 @@ pub struct ContextMenu {
 #[derive(Default)]
 struct Host {
     open: Option<Open>,
+    /// A press outside closed the menu a button had opened: that button's
+    /// click, from the same press, must not open it again.
+    closed_by: Option<(SharedString, Point<Pixels>)>,
 }
 
 /// Kept outside the menu's entity so the menu can close itself while it is
@@ -157,9 +160,52 @@ struct Open {
     /// The menu's corner that sits at `position`.
     corner: gpui::Anchor,
     message: Option<(gpui::EntityId, u64)>,
+    /// The button that opened the menu, so it can close it too.
+    opener: Option<SharedString>,
 }
 
 impl Global for Host {}
+
+/// For a button that opens a menu, before opening it: whether to open.
+/// When this button's menu is open, closes it instead, as Discord's
+/// buttons do. After opening, call [`opened_by`]. Every button that opens
+/// a menu or picker must toggle (see CLAUDE.md).
+pub fn toggle(
+    opener: impl Into<SharedString>,
+    click: &gpui::ClickEvent,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let opener = opener.into();
+    let host = cx.default_global::<Host>();
+    // The press on the button already closed the menu, as a press
+    // outside it, before this click arrived.
+    let closed = host.closed_by.take();
+    if let (gpui::ClickEvent::Mouse(click), Some((key, at))) = (click, closed)
+        && key == opener
+        && click.down.position == at
+    {
+        return false;
+    }
+    // From the keyboard the menu is still open.
+    if host
+        .open
+        .as_ref()
+        .is_some_and(|o| o.opener.as_ref() == Some(&opener))
+        && is_open(window, cx)
+    {
+        close(window, cx);
+        return false;
+    }
+    true
+}
+
+/// Marks the menu just opened as `opener`'s, for [`toggle`].
+pub fn opened_by(opener: impl Into<SharedString>, cx: &mut App) {
+    if let Some(o) = cx.default_global::<Host>().open.as_mut() {
+        o.opener = Some(opener.into());
+    }
+}
 
 /// A message's hover actions stay inside its row so the pointer can reach them.
 pub fn message_toolbar() -> gpui::Stateful<gpui::Div> {
@@ -311,6 +357,7 @@ fn show(
         position,
         corner: gpui::Anchor::TopLeft,
         message,
+        opener: None,
     });
     window.refresh();
     menu
@@ -555,7 +602,13 @@ impl Render for ContextMenu {
             .role(gpui::Role::Menu)
             .occlude()
             .on_key_down(cx.listener(Self::key_down))
-            .on_mouse_down_out(cx.listener(|_, _: &MouseDownEvent, window, cx| close(window, cx)))
+            .on_mouse_down_out(cx.listener(|_, e: &MouseDownEvent, window, cx| {
+                let host = cx.default_global::<Host>();
+                host.closed_by = (host.open.as_ref())
+                    .and_then(|o| o.opener.clone())
+                    .map(|key| (key, e.position));
+                close(window, cx)
+            }))
             .min_w(sp(if roomy { 220. } else { 208. }))
             .max_w(sp(280.))
             .border_1()
@@ -600,5 +653,83 @@ mod tests {
         assert_eq!(next_enabled(&items, Some(3), true), Some(1));
         assert_eq!(next_enabled(&items, Some(1), false), Some(3));
         assert_eq!(next_enabled(&items[..1], None, true), None);
+    }
+
+    struct Root;
+
+    impl Render for Root {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().children(render_host(window, cx))
+        }
+    }
+
+    /// A click at `at`, as GPUI sends it after the press and release.
+    fn click(at: Point<Pixels>) -> gpui::ClickEvent {
+        let (button, modifiers) = (gpui::MouseButton::Left, gpui::Modifiers::none());
+        gpui::ClickEvent::Mouse(gpui::MouseClickEvent {
+            down: MouseDownEvent {
+                button,
+                position: at,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            },
+            up: gpui::MouseUpEvent {
+                button,
+                position: at,
+                modifiers,
+                click_count: 1,
+            },
+        })
+    }
+
+    #[gpui::test]
+    fn a_menu_button_closes_its_own_menu(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::ui::init);
+        let (_, cx) = cx.add_window_view(|_, _| Root);
+        let button = gpui::point(gpui::px(20.), gpui::px(400.));
+        let press = |cx: &mut gpui::VisualTestContext, key: &'static str, at| {
+            cx.update(|window, cx| {
+                if toggle(key, &click(at), window, cx) {
+                    open(
+                        gpui::point(gpui::px(200.), gpui::px(40.)),
+                        vec![Item::action("Upload a file", |_, _| {})],
+                        window,
+                        cx,
+                    );
+                    opened_by(key, cx);
+                }
+            });
+            cx.run_until_parked();
+        };
+        let shown = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| is_open(window, cx));
+        press(cx, "plus", button);
+        assert!(shown(cx));
+        // The press on the button closes the menu as a press outside it;
+        // the click that follows must not open it again.
+        cx.simulate_mouse_down(button, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(!shown(cx));
+        press(cx, "plus", button);
+        assert!(!shown(cx));
+        // The next click opens it.
+        press(cx, "plus", button);
+        assert!(shown(cx));
+        // Another button's press closes it and opens its own menu.
+        let other = gpui::point(gpui::px(400.), gpui::px(400.));
+        cx.simulate_mouse_down(other, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.run_until_parked();
+        press(cx, "emoji", other);
+        assert!(shown(cx));
+        // From the keyboard, with no press first, it closes the open menu.
+        cx.update(|window, cx| {
+            let keyboard = gpui::ClickEvent::Keyboard(gpui::KeyboardClickEvent {
+                button: gpui::KeyboardButton::Enter,
+                bounds: gpui::Bounds::default(),
+            });
+            assert!(!toggle("emoji", &keyboard, window, cx));
+        });
+        cx.run_until_parked();
+        assert!(!shown(cx));
     }
 }

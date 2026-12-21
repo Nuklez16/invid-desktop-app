@@ -55,6 +55,29 @@ const TYPING_IDLE: Duration = Duration::from_secs(3);
 const MAX_TYPISTS: usize = 20;
 const MAX_NAME: usize = 64;
 
+/// Whether the live connection is up now. While it is, the views are told
+/// when something changes and ask the website far less often.
+static UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn up() -> bool {
+    UP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Marks the connection up, and down again when dropped: on a lost
+/// connection, a sign-out, or the views letting go of it.
+struct Up;
+impl Up {
+    fn new() -> Self {
+        UP.store(true, std::sync::atomic::Ordering::Relaxed);
+        Self
+    }
+}
+impl Drop for Up {
+    fn drop(&mut self) {
+        UP.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// What the live connection reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Update {
@@ -482,6 +505,7 @@ where
     let Ok(Ok((mut socket, heartbeat))) = setup else {
         return (End::Dropped, false);
     };
+    let _up = Up::new();
     if tx.send(Update::Connected).await.is_err() {
         return (End::Stop, true);
     }

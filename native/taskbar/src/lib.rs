@@ -224,6 +224,9 @@ type LockKeySink = Box<dyn Fn(LockKeyEvent)>;
 /// keyboard, as GPUI does for other keys. Auto-repeat is left out. Messages
 /// pass on unchanged; `sink` runs inside the window procedure, so it should
 /// only queue the event.
+///
+/// It also gives `window` the keyboard back when it is pressed with the
+/// mouse while a child window has it (see [`takes_keyboard_back`]).
 #[cfg(windows)]
 pub fn watch_lock_keys(window: WindowHandle<'_>, sink: impl Fn(LockKeyEvent) + 'static) -> bool {
     use windows::Win32::UI::Shell::SetWindowSubclass;
@@ -248,6 +251,19 @@ pub fn watch_lock_keys(window: WindowHandle<'_>, sink: impl Fn(LockKeyEvent) + '
 #[cfg(windows)]
 const LOCK_KEY_SUBCLASS: usize = 0x494b_4c4b;
 
+/// Whether a window message is a mouse button going down on the window
+/// itself. Windows gives a window the keyboard when it becomes active, not
+/// when it is pressed, and GPUI doesn't ask for it either. So once a child
+/// window has the keyboard (Watch together's player, after a press in it),
+/// pressing a text box in the app would leave the keys going to the child.
+/// A press on the child never reaches here, so the player keeps the
+/// keyboard while it is the one being used.
+pub fn takes_keyboard_back(message: u32) -> bool {
+    // WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN, WM_XBUTTONDOWN and
+    // WM_NCLBUTTONDOWN.
+    matches!(message, 0x0201 | 0x0204 | 0x0207 | 0x020B | 0x00A1)
+}
+
 #[cfg(windows)]
 unsafe extern "system" fn lock_key_proc(
     hwnd: HWND,
@@ -264,6 +280,15 @@ unsafe extern "system" fn lock_key_proc(
     use windows::Win32::UI::WindowsAndMessaging::{
         WM_KEYDOWN, WM_KEYUP, WM_NCDESTROY, WM_SYSKEYDOWN, WM_SYSKEYUP,
     };
+    if takes_keyboard_back(message) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+        // SAFETY: the handle is this message's own window, on its thread.
+        unsafe {
+            if GetFocus() != hwnd {
+                let _ = SetFocus(Some(hwnd));
+            }
+        }
+    }
     let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
     let up = matches!(message, WM_KEYUP | WM_SYSKEYUP);
     // Bit 30: the key was already down, so this is auto-repeat.
@@ -429,6 +454,17 @@ mod tests {
         assert_eq!(frame_accent(0xc400_78d7, 0x59), 0x1883d7);
         assert_eq!(frame_accent(0xff12_3456, 100), 0x123456);
         assert_eq!(frame_accent(0xff00_0000, 0), 0xd9d9d9);
+    }
+
+    #[test]
+    fn a_press_on_the_window_takes_the_keyboard_back() {
+        for press in [0x0201, 0x0204, 0x0207, 0x020B, 0x00A1] {
+            assert!(takes_keyboard_back(press), "{press:#x}");
+        }
+        // Moves, releases, wheel and keys leave it where it is.
+        for other in [0x0200, 0x0202, 0x020A, 0x0100, 0x0007, 0x0006] {
+            assert!(!takes_keyboard_back(other), "{other:#x}");
+        }
     }
 
     #[test]

@@ -107,6 +107,7 @@ fn login_error(error: AccountError) -> String {
         AccountError::Invalid => "Invid returned an unexpected response.".into(),
         AccountError::Cancelled => "Something went wrong. Try again.".into(),
         AccountError::TooMany(seconds) => logic::too_many_text(seconds),
+        AccountError::Limited(limit, seconds) => logic::limited_text(limit, seconds),
         _ => "Could not reach Invid. Check your connection and try again.".into(),
     }
 }
@@ -677,7 +678,8 @@ impl Messenger {
 
     /// Listen to the website's live connection: the list and the open
     /// conversation are fetched as soon as they change, and who is typing is
-    /// shown. The polls stay as they were, for when it is down.
+    /// shown. While it is up the polls only run every minute, to catch
+    /// anything it missed; when it drops they go back to their own pace.
     fn watch_live(&mut self, cx: &mut Context<Self>) {
         let Some(inbox) = self.inbox() else { return };
         let (mut live, handle) = inbox.live();
@@ -706,6 +708,12 @@ impl Messenger {
                 if !self.typing.is_empty() {
                     self.typing.clear();
                     cx.notify();
+                }
+                // The views asked rarely while it was up: ask now, and as
+                // often as they do without it from here on.
+                self.changed(cx);
+                if let Some((id, _)) = &self.followed {
+                    cx.emit(MessengerEvent::Changed(id.clone()));
                 }
             }
             LiveUpdate::Inbox => self.refresh_soon(cx),
@@ -1235,6 +1243,7 @@ impl Global for PrefsHook {}
 pub(super) fn inbox_error(cx: &App, error: Error) -> String {
     let text = match error {
         Error::TooMany(seconds) => logic::too_many_text(seconds),
+        Error::Limited(limit, seconds) => logic::limited_text(limit, seconds),
         _ => logic::error_text(error).to_owned(),
     };
     crate::debug::error(cx, text, format_args!("Inbox::{error:?}"))

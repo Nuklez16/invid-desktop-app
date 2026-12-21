@@ -927,7 +927,10 @@ impl Together {
             .disabled(!controller)
             .title(gate("Hand control to someone watching"))
             .on_click(cx.listener(|this, e: &gpui::ClickEvent, window, cx| {
-                this.hand_over_menu(e.position(), window, cx)
+                if context_menu::toggle("watch-hand", e, window, cx) {
+                    this.hand_over_menu(e.position(), window, cx);
+                    context_menu::opened_by("watch-hand", cx);
+                }
             }));
         div()
             .flex()
@@ -972,6 +975,26 @@ impl Together {
                         },
                     )
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_full(window, cx))),
+                )
+            })
+            .when(controller, |d| {
+                d.child(
+                    Button::new("watch-stop", "Stop")
+                        .small()
+                        .title("Stop for everyone and clear the queue (/watch stop)")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.full {
+                                this.toggle_full(window, cx);
+                            }
+                            let ops = this
+                                .view(cx)
+                                .and_then(|v| v.voice.watch.session.as_ref())
+                                .map(invid_core::watch::Session::stop)
+                                .unwrap_or_default();
+                            for op in ops {
+                                this.ask(op, cx);
+                            }
+                        })),
                 )
             })
             .child(

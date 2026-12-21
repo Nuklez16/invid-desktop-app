@@ -54,6 +54,9 @@ struct Config {
     muted_users: Vec<u64>,
     quiet_shares: Vec<u64>,
     quiet_all: bool,
+    /// Each sharer's screen sound, apart from their voice. Older apps send none.
+    #[serde(default)]
+    share_volume: HashMap<String, f32>,
     input_id: String,
     output_id: String,
     /// Developer statistics: timing figures in native.stats in release builds too.
@@ -617,26 +620,26 @@ impl State {
 
 fn volumes(mixer: &mut Mixer, room: &Room, config: &Config) {
     for (&sender, &user) in &room.peers {
-        let volume = if config.muted_users.contains(&user) {
-            0.
-        } else {
-            config
-                .user_volume
-                .get(&user.to_string())
-                .copied()
-                .unwrap_or(1.)
-        };
-        mixer.volume(sender, false, volume);
-        mixer.volume(
-            sender,
-            true,
-            if config.quiet_all || config.quiet_shares.contains(&user) {
-                0.
-            } else {
-                volume
-            },
-        );
+        let (voice, share) = levels(config, user);
+        mixer.volume(sender, false, voice);
+        mixer.volume(sender, true, share);
     }
+}
+
+/// `user`'s voice and screen share sound. Muting someone silences both;
+/// their stream has its own volume, and its own mute.
+fn levels(config: &Config, user: u64) -> (f32, f32) {
+    if config.muted_users.contains(&user) {
+        return (0., 0.);
+    }
+    let key = user.to_string();
+    let voice = config.user_volume.get(&key).copied().unwrap_or(1.);
+    let share = if config.quiet_all || config.quiet_shares.contains(&user) {
+        0.
+    } else {
+        config.share_volume.get(&key).copied().unwrap_or(1.)
+    };
+    (voice, share)
 }
 
 /// Upload loss for FEC, from each second's measurement: up at once when loss
@@ -654,6 +657,37 @@ fn smoothed_loss(previous: f64, measured: f64) -> f64 {
 #[cfg(test)]
 mod channel_audio_tests {
     use super::*;
+
+    fn config(extra: serde_json::Value) -> Config {
+        let mut base = json!({
+            "channelId":"c","muted":false,"deafened":false,"mayTalk":true,"held":false,
+            "pushMuted":false,"transmit":"voice","sensitivity":-45,"autoSensitivity":false,
+            "voiceReleaseMs":500,
+            "pttReleaseMs":200,"noiseSuppression":true,"echoCancellation":true,
+            "autoGainControl":true,"outputVolume":1.0,"userVolume":{"7":0.5},"mutedUsers":[],
+            "quietShares":[],"quietAll":false,"inputId":"","outputId":""});
+        for (k, v) in extra.as_object().unwrap() {
+            base[k] = v.clone();
+        }
+        serde_json::from_value(base).unwrap()
+    }
+
+    #[test]
+    fn a_shares_sound_has_its_own_volume_apart_from_the_voice() {
+        // Older apps send no shareVolume: the stream plays at full volume.
+        assert_eq!(levels(&config(json!({})), 7), (0.5, 1.));
+        let c = config(json!({"shareVolume":{"7":1.5}}));
+        assert_eq!(levels(&c, 7), (0.5, 1.5));
+        assert_eq!(levels(&c, 8), (1., 1.));
+        // Its mute, and mute for every stream, silence only the stream.
+        let c = config(json!({"shareVolume":{"7":1.5},"quietShares":[7]}));
+        assert_eq!(levels(&c, 7), (0.5, 0.));
+        let c = config(json!({"quietAll":true}));
+        assert_eq!(levels(&c, 8), (1., 0.));
+        // Muting the person silences both.
+        let c = config(json!({"shareVolume":{"7":1.5},"mutedUsers":[7]}));
+        assert_eq!(levels(&c, 7), (0., 0.));
+    }
 
     #[test]
     fn older_grants_default_to_voice_and_modes_are_frozen_until_leave() {

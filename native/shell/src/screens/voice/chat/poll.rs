@@ -491,13 +491,19 @@ impl Chat {
                                 .cursor_pointer()
                                 .hover(|s| s.underline())
                                 .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
-                                    this.poll_voters(
-                                        title.clone(),
-                                        &voters,
-                                        e.position(),
-                                        window,
-                                        cx,
-                                    )
+                                    use crate::ui::context_menu as menu;
+                                    let key =
+                                        SharedString::from(format!("vpoll-count-{}", base + i));
+                                    if menu::toggle(key.clone(), e, window, cx) {
+                                        this.poll_voters(
+                                            title.clone(),
+                                            &voters,
+                                            e.position(),
+                                            window,
+                                            cx,
+                                        );
+                                        menu::opened_by(key, cx);
+                                    }
                                 }))
                         })
                         .child(format!("{} · {share}%", votes(count))),

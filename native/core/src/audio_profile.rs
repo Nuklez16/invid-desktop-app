@@ -116,6 +116,10 @@ pub struct AudioPrefs {
     /// Kept across restarts; older saves have none.
     #[serde(default)]
     pub quiet: QuietShares,
+    /// Per sharer, 0 to 2: their screen share's sound, apart from their
+    /// voice. Older saves have none.
+    #[serde(default)]
+    pub share_volume: BTreeMap<u64, f32>,
 }
 
 /// Stream sound turned off for this device: every share's, or some
@@ -145,6 +149,7 @@ impl Default for AudioPrefs {
             sensitivity: -45,
             auto_sensitivity: false,
             quiet: Default::default(),
+            share_volume: BTreeMap::new(),
         }
     }
 }
@@ -162,6 +167,10 @@ impl AudioPrefs {
         };
         self.output_volume = fix(self.output_volume, 1.0, 1.0);
         self.user_volume = (self.user_volume.into_iter())
+            .map(|(u, v)| (u, fix(v, USER_VOLUME_MAX, 1.0)))
+            .filter(|(_, v)| *v != 1.0)
+            .collect();
+        self.share_volume = (self.share_volume.into_iter())
             .map(|(u, v)| (u, fix(v, USER_VOLUME_MAX, 1.0)))
             .filter(|(_, v)| *v != 1.0)
             .collect();
@@ -185,6 +194,24 @@ impl AudioPrefs {
             self.user_volume.remove(&user);
         } else {
             self.user_volume.insert(user, v);
+        }
+    }
+
+    /// `user`'s screen share sound, 0 to 2.
+    pub fn share_volume_of(&self, user: u64) -> f32 {
+        self.share_volume.get(&user).copied().unwrap_or(1.0)
+    }
+
+    pub fn set_share_volume(&mut self, user: u64, volume: f32) {
+        let v = if volume.is_finite() {
+            volume.clamp(0.0, USER_VOLUME_MAX)
+        } else {
+            1.0
+        };
+        if v == 1.0 {
+            self.share_volume.remove(&user);
+        } else {
+            self.share_volume.insert(user, v);
         }
     }
 
@@ -227,6 +254,9 @@ impl AudioPrefs {
         let users: serde_json::Map<String, serde_json::Value> = (self.user_volume.iter())
             .map(|(u, v)| (u.to_string(), serde_json::json!(v)))
             .collect();
+        let shares: serde_json::Map<String, serde_json::Value> = (self.share_volume.iter())
+            .map(|(u, v)| (u.to_string(), serde_json::json!(v)))
+            .collect();
         serde_json::json!({
             "autoSensitivity":self.auto_sensitivity,"quietAll":self.quiet.all,"quietShares":self.quiet.users,
             "transmit": self.activation.engine(), "sensitivity": self.sensitivity,
@@ -235,7 +265,7 @@ impl AudioPrefs {
             "echoCancellation": self.echo_cancellation,
             "autoGainControl": self.auto_gain_control,
             "outputVolume": self.output_volume,
-            "userVolume": users, "mutedUsers": self.muted_users,
+            "userVolume": users, "mutedUsers": self.muted_users, "shareVolume": shares,
             "inputId": input, "outputId": output,
         })
     }
@@ -522,6 +552,31 @@ mod tests {
         assert!(p.user_volume.is_empty());
         assert!(p.toggle_user_mute(3));
         assert!(!p.toggle_user_mute(3));
+    }
+
+    #[test]
+    fn a_streams_volume_is_kept_apart_from_the_voice() {
+        let mut p = AudioPrefs::default();
+        assert_eq!(p.share_volume_of(3), 1.0);
+        p.set_user_volume(3, 0.5);
+        p.set_share_volume(3, 1.5);
+        assert_eq!((p.volume_of(3), p.share_volume_of(3)), (0.5, 1.5));
+        p.set_share_volume(4, f32::NAN);
+        p.set_share_volume(5, 9.0);
+        assert_eq!((p.share_volume_of(4), p.share_volume_of(5)), (1.0, 2.0));
+        let fields = p.engine_fields(None);
+        assert_eq!(
+            fields["shareVolume"],
+            serde_json::json!({"3": 1.5, "5": 2.0})
+        );
+        // Saved and read back; older saves have none.
+        let back: AudioPrefs = serde_json::from_value(serde_json::to_value(&p).unwrap()).unwrap();
+        assert_eq!(back.share_volume_of(3), 1.5);
+        let old: AudioPrefs = serde_json::from_str(r#"{"output_volume":0.8}"#).unwrap();
+        assert!(old.share_volume.is_empty());
+        // A hostile save is clamped.
+        let bad: AudioPrefs = serde_json::from_str(r#"{"share_volume":{"3":40}}"#).unwrap();
+        assert_eq!(bad.sanitised().share_volume_of(3), 2.0);
     }
 
     #[test]

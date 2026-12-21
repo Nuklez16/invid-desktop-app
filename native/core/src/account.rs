@@ -31,35 +31,257 @@ pub enum Error {
     AlreadySignedIn,
     /// The website holds a newer copy of what was being changed.
     Conflict,
-    /// The website's rate limit (429): try again after this many seconds.
+    /// The website's limit for everything from this address (429): nothing
+    /// is sent for this many seconds.
     TooMany(u64),
+    /// The website's limit for one kind of request (429): only that kind
+    /// waits this many seconds, and everything else carries on.
+    Limited(Limit, u64),
 }
 
-/// After a 429, no website request is sent until this instant: one refusal
-/// pauses every refresh, instead of each one being refused in turn.
-static PAUSED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-
-/// Seconds left of a pause after a 429, if one is on.
-fn paused() -> Option<u64> {
-    let until = (*PAUSED.lock().unwrap_or_else(|p| p.into_inner()))?;
-    let left = until.checked_duration_since(std::time::Instant::now())?;
-    Some(left.as_secs().max(1))
+/// What a 429 holds back. The website counts everything under `/mobile`
+/// from one address together, and some kinds of request on their own
+/// budgets as well; only a refusal of the first stops everything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Limit {
+    /// Every request to the website's API: its limit for one address.
+    Everything,
+    /// Photo, video and voice note uploads.
+    Uploads,
+    /// Sending, editing and deleting messages, and reactions.
+    Messages,
+    /// Other changes: friends, blocks, archiving, pinning, muting, groups.
+    Changes,
+    /// Signing in and renewing the sign-in.
+    SignIn,
+    /// Voice passes and saved voice servers.
+    Voice,
+    /// Game server status.
+    Servers,
+    /// Profile cards.
+    Cards,
+    /// Public pictures and profile pages, outside the API.
+    Public,
 }
 
-fn pause(seconds: u64) {
-    *PAUSED.lock().unwrap_or_else(|p| p.into_inner()) =
-        Some(std::time::Instant::now() + Duration::from_secs(seconds));
+const LIMITS: usize = 9;
+
+impl Limit {
+    /// The budget a request is counted on when it is refused. A read with
+    /// no budget of its own can only have met the limit for the address.
+    fn of(method: &hyper::Method, path: &str) -> Self {
+        let Some(path) = path.strip_prefix("/mobile/") else {
+            return Self::Public;
+        };
+        let read = matches!(*method, hyper::Method::GET | hyper::Method::HEAD);
+        if path.starts_with("auth/") {
+            Self::SignIn
+        } else if path.starts_with("voice/") {
+            Self::Voice
+        } else if path == "servers" || path.starts_with("servers/") {
+            Self::Servers
+        } else if read && path.starts_with("user/") && path.ends_with("/card") {
+            Self::Cards
+        } else if read {
+            Self::Everything
+        } else if path.starts_with("messages/media") {
+            Self::Uploads
+        } else if path == "messages/send"
+            || path == "messages/compose"
+            || (path.starts_with("messages/conversations/") && path.contains("/messages/"))
+        {
+            Self::Messages
+        } else {
+            Self::Changes
+        }
+    }
 }
+
+/// Until when each kind of request waits after a 429: a refusal holds back
+/// its own kind, instead of each request of that kind being refused in turn.
+#[derive(Default)]
+struct Pauses([Option<std::time::Instant>; LIMITS]);
+
+impl Pauses {
+    fn left(&self, limit: Limit, now: std::time::Instant) -> Option<u64> {
+        let left = self.0[limit as usize]?.checked_duration_since(now)?;
+        (!left.is_zero()).then(|| left.as_secs().max(1))
+    }
+
+    /// The refusal a request of this kind gets without being sent, if it
+    /// has to wait. Everything under the API waits for the address's limit.
+    fn refusal(&self, limit: Limit, now: std::time::Instant) -> Option<Error> {
+        if limit != Limit::Public
+            && let Some(left) = self.left(Limit::Everything, now)
+        {
+            return Some(Error::TooMany(left));
+        }
+        self.left(limit, now).map(|left| refused(limit, left))
+    }
+
+    fn pause(&mut self, limit: Limit, seconds: u64, now: std::time::Instant) {
+        self.0[limit as usize] = Some(now + Duration::from_secs(seconds));
+    }
+}
+
+fn refused(limit: Limit, seconds: u64) -> Error {
+    match limit {
+        Limit::Everything => Error::TooMany(seconds),
+        limit => Error::Limited(limit, seconds),
+    }
+}
+
+static PAUSES: std::sync::Mutex<Pauses> = std::sync::Mutex::new(Pauses([None; LIMITS]));
 
 /// How long a 429 says to wait, in seconds: `Retry-After` when it is a
-/// number, else a minute (the website's windows are a minute long).
+/// number, else a minute. The website's longest window is an hour.
 fn retry_after(headers: &hyper::HeaderMap) -> u64 {
     headers
         .get(hyper::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(60)
-        .clamp(1, 600)
+        .clamp(1, 3600)
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+    use hyper::Method;
+    use std::time::Instant;
+
+    #[test]
+    fn a_refusal_is_counted_on_the_budget_the_website_keeps_for_it() {
+        let of = |m: Method, p: &str| Limit::of(&m, p);
+        for (method, path, limit) in [
+            (
+                Method::GET,
+                "/mobile/messages/conversations",
+                Limit::Everything,
+            ),
+            (
+                Method::GET,
+                "/mobile/messages/conversations/7?pageSize=50",
+                Limit::Everything,
+            ),
+            (
+                Method::GET,
+                "/mobile/messages/media/2026/12/21/a.png",
+                Limit::Everything,
+            ),
+            (
+                Method::GET,
+                "/mobile/messages/unread-count",
+                Limit::Everything,
+            ),
+            (
+                Method::POST,
+                "/mobile/messages/media/upload",
+                Limit::Uploads,
+            ),
+            (
+                Method::POST,
+                "/mobile/messages/media/audio/upload-url",
+                Limit::Uploads,
+            ),
+            (Method::POST, "/mobile/messages/send", Limit::Messages),
+            (Method::POST, "/mobile/messages/compose", Limit::Messages),
+            (
+                Method::PATCH,
+                "/mobile/messages/conversations/7/messages/9",
+                Limit::Messages,
+            ),
+            (
+                Method::POST,
+                "/mobile/messages/conversations/7/messages/9/reactions",
+                Limit::Messages,
+            ),
+            (
+                Method::POST,
+                "/mobile/messages/conversations/7/mark-read",
+                Limit::Changes,
+            ),
+            (
+                Method::POST,
+                "/mobile/messages/conversations/7/pin",
+                Limit::Changes,
+            ),
+            (Method::POST, "/mobile/friends/accept", Limit::Changes),
+            (Method::POST, "/mobile/auth/refresh", Limit::SignIn),
+            (Method::POST, "/mobile/voice/pass", Limit::Voice),
+            (Method::GET, "/mobile/voice/bookmarks", Limit::Voice),
+            (Method::GET, "/mobile/servers/4", Limit::Servers),
+            (Method::GET, "/mobile/user/12/card", Limit::Cards),
+            (Method::GET, "/uploads/avatars/a.png", Limit::Public),
+            (Method::GET, "/profile/someone", Limit::Public),
+        ] {
+            assert_eq!(of(method.clone(), path), limit, "{method} {path}");
+        }
+    }
+
+    #[test]
+    fn a_refused_upload_holds_back_uploads_only() {
+        let now = Instant::now();
+        let mut pauses = Pauses::default();
+        pauses.pause(Limit::Uploads, 240, now);
+        assert_eq!(
+            pauses.refusal(Limit::Uploads, now),
+            Some(Error::Limited(Limit::Uploads, 240))
+        );
+        for free in [
+            Limit::Everything,
+            Limit::Messages,
+            Limit::Changes,
+            Limit::Public,
+        ] {
+            assert_eq!(pauses.refusal(free, now), None, "{free:?}");
+        }
+        let later = now + Duration::from_secs(241);
+        assert_eq!(pauses.refusal(Limit::Uploads, later), None);
+    }
+
+    #[test]
+    fn a_refused_read_holds_back_everything_under_the_api() {
+        let now = Instant::now();
+        let mut pauses = Pauses::default();
+        pauses.pause(Limit::Everything, 60, now);
+        for held in [
+            Limit::Everything,
+            Limit::Uploads,
+            Limit::Messages,
+            Limit::SignIn,
+        ] {
+            assert_eq!(
+                pauses.refusal(held, now),
+                Some(Error::TooMany(60)),
+                "{held:?}"
+            );
+        }
+        // Public pictures are counted elsewhere on the website.
+        assert_eq!(pauses.refusal(Limit::Public, now), None);
+        assert_eq!(
+            pauses.refusal(Limit::Messages, now + Duration::from_millis(59_500)),
+            Some(Error::TooMany(1))
+        );
+        assert_eq!(
+            pauses.refusal(Limit::Messages, now + Duration::from_secs(60)),
+            None
+        );
+    }
+
+    #[test]
+    fn retry_after_is_read_as_seconds_within_an_hour() {
+        let with = |v: &'static str| {
+            let mut h = hyper::HeaderMap::new();
+            h.insert(hyper::header::RETRY_AFTER, v.parse().unwrap());
+            retry_after(&h)
+        };
+        assert_eq!(with("288"), 288);
+        assert_eq!(with("1800"), 1800);
+        assert_eq!(with("99999"), 3600);
+        assert_eq!(with("soon"), 60);
+        assert_eq!(retry_after(&hyper::HeaderMap::new()), 60);
+    }
 }
 
 /// Website requests over the last minute, by kind, for the diagnostics
@@ -358,8 +580,13 @@ impl Site {
         deadline: Duration,
         access: Option<&str>,
     ) -> Result<Option<Bytes>, Error> {
-        if let Some(left) = paused() {
-            return Err(Error::TooMany(left));
+        let budget = Limit::of(&method, uri.path());
+        let waiting = PAUSES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .refusal(budget, std::time::Instant::now());
+        if let Some(refusal) = waiting {
+            return Err(refusal);
         }
         requests::note(uri.path());
         timeout(deadline, async {
@@ -400,8 +627,12 @@ impl Site {
             let status = reply.status();
             let result = if status.as_u16() == 429 {
                 let wait = retry_after(reply.headers());
-                pause(wait);
-                Err(Error::TooMany(wait))
+                PAUSES.lock().unwrap_or_else(|p| p.into_inner()).pause(
+                    budget,
+                    wait,
+                    std::time::Instant::now(),
+                );
+                Err(refused(budget, wait))
             } else if status.as_u16() == 401 {
                 Err(Error::Refused)
             } else if matches!(status.as_u16(), 403 | 404) {

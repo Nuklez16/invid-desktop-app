@@ -206,6 +206,10 @@ pub mod windows {
             let view = WebViewBuilder::new()
                 .with_url(page)
                 .with_autoplay(true)
+                // The keyboard stays with the app: a web view takes it when
+                // it opens unless told not to, and the app's text boxes
+                // then get no keys.
+                .with_focused(false)
                 .with_bounds(rect(bounds))
                 .with_background_color((0, 0, 0, 255))
                 .with_devtools(false)
@@ -229,7 +233,13 @@ pub mod windows {
             let _ = self.view.set_bounds(rect(bounds));
         }
 
+        /// Hiding it gives the keyboard back to the app's window: a hidden
+        /// player that was clicked would otherwise keep it, and typing
+        /// would reach nothing.
         pub fn set_visible(&self, visible: bool) {
+            if !visible {
+                let _ = self.view.focus_parent();
+            }
             let _ = self.view.set_visible(visible);
         }
     }

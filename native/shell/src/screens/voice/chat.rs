@@ -815,7 +815,8 @@ impl Chat {
     }
 
     /// `/watch <link>`: adds the link to Watch together in this device's
-    /// voice channel. Whether it was taken (the box empties).
+    /// voice channel. `/watch stop`: the person in control ends it for
+    /// everyone. Whether it was taken (the box empties).
     fn watch(&mut self, link: &str, cx: &mut Context<Self>) -> bool {
         let refuse = |words: String, cx: &mut Context<Self>| {
             toast::show(Toast::danger("Watch together", words), cx);
@@ -832,6 +833,19 @@ impl Chat {
         }
         if !view.community.server.has("watch") {
             return refuse("This server doesn't have Watch together yet.".into(), cx);
+        }
+        if link.eq_ignore_ascii_case("stop") {
+            let Some(s) = watch.session.as_ref() else {
+                return refuse("Nothing is playing in Watch together.".into(), cx);
+            };
+            if s.controller_id != me {
+                let name = super::stage::name_of(view, s.controller_id);
+                return refuse(format!("{name} is in control of Watch together."), cx);
+            }
+            for op in s.stop() {
+                session.send(Command::Together(op));
+            }
+            return true;
         }
         if !watch.can_start {
             return refuse("You can't start Watch together in this channel.".into(), cx);
@@ -2874,7 +2888,12 @@ impl Chat {
                             cx.listener(move |_, e: &ClickEvent, window, cx| {
                                 let save = cx.entity();
                                 let name = save_name.clone();
-                                crate::ui::context_menu::open(
+                                use crate::ui::context_menu as menu;
+                                let opener = SharedString::from(format!("vaudio-more-{n}"));
+                                if !menu::toggle(opener.clone(), e, window, cx) {
+                                    return;
+                                }
+                                menu::open(
                                     e.position(),
                                     vec![
                                         Item::action("Download", move |_, cx| {
@@ -2885,6 +2904,7 @@ impl Chat {
                                     window,
                                     cx,
                                 );
+                                menu::opened_by(opener, cx);
                             }),
                         ),
                     ),
@@ -3064,7 +3084,12 @@ impl Chat {
                 .size(crate::ui::IconButtonSize::Small)
                 .icon_size(theme::sp(18.))
                 .on_click(cx.listener(move |this, e: &ClickEvent, w, cx| {
-                    this.more_menu(&message, e.position(), w, cx)
+                    use crate::ui::context_menu as menu;
+                    let key = SharedString::from(format!("vtool-more-{id}"));
+                    if menu::toggle(key.clone(), e, w, cx) {
+                        this.more_menu(&message, e.position(), w, cx);
+                        menu::opened_by(key, cx);
+                    }
                 })),
         )
         .into_any_element()
@@ -3515,12 +3540,16 @@ impl Chat {
                                             .icon_size(theme::sp(20.))
                                             .on_click(cx.listener(
                                                 |this, e: &ClickEvent, window, cx| {
-                                                    this.plus_menu(
-                                                        e.position(),
-                                                        matches!(e, ClickEvent::Keyboard(_)),
-                                                        window,
-                                                        cx,
-                                                    )
+                                                    use crate::ui::context_menu as menu;
+                                                    if menu::toggle("vplus", e, window, cx) {
+                                                        this.plus_menu(
+                                                            e.position(),
+                                                            matches!(e, ClickEvent::Keyboard(_)),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                        menu::opened_by("vplus", cx);
+                                                    }
                                                 },
                                             )),
                                     )
@@ -3532,7 +3561,11 @@ impl Chat {
                                     .medium()
                                     .icon_size(theme::sp(20.))
                                     .on_click(cx.listener(|this, e: &ClickEvent, window, cx| {
-                                        this.emoji_menu(e.position(), window, cx)
+                                        use crate::ui::context_menu as menu;
+                                        if menu::toggle("vemoji", e, window, cx) {
+                                            this.emoji_menu(e.position(), window, cx);
+                                            menu::opened_by("vemoji", cx);
+                                        }
                                     })),
                             )
                             .child({
@@ -4016,11 +4049,62 @@ mod tests {
         assert_eq!(text(&chat, cx), "/watch https://youtu.be/M7lc1UVf-VE");
     }
 
+    #[gpui::test]
+    fn watch_stop_from_the_person_in_control_ends_it_for_everyone(cx: &mut TestAppContext) {
+        use invid_core::watch::Op;
+        let (chat, cx) = open_in("voice-watch-queue", cx);
+        has_watch(&chat, cx);
+        cx.simulate_input("/watch STOP");
+        cx.simulate_keystrokes("enter");
+        let asked = chat.read_with(cx, |c, cx| c.session.read(cx).together.borrow().clone());
+        assert_eq!(
+            asked,
+            [
+                Op::Remove("w4".into()),
+                Op::Remove("w3".into()),
+                Op::Remove("w2".into()),
+                Op::Skip,
+                Op::Leave
+            ]
+        );
+        assert!(sent(&chat, cx).is_empty());
+        assert_eq!(text(&chat, cx), "");
+    }
+
+    #[gpui::test]
+    fn watch_stop_is_refused_to_someone_not_in_control(cx: &mut TestAppContext) {
+        let (chat, cx) = open_in("voice-watch-viewer", cx);
+        has_watch(&chat, cx);
+        cx.simulate_input("/watch stop");
+        cx.simulate_keystrokes("enter");
+        let asked = chat.read_with(cx, |c, cx| c.session.read(cx).together.borrow().clone());
+        assert!(asked.is_empty());
+        assert_eq!(text(&chat, cx), "/watch stop");
+    }
+
+    /// The fixture's server offers Watch together.
+    fn has_watch(chat: &Entity<Chat>, cx: &mut VisualTestContext) {
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, _| {
+                let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+                view.community.server.features.push("watch".into());
+                assert!(view.voice.channel.is_some());
+            })
+        });
+    }
+
     /// The channel on screen, with the keyboard in its message box.
     fn open(cx: &mut TestAppContext) -> (Entity<Chat>, &mut VisualTestContext) {
+        open_in("voice-server", cx)
+    }
+
+    fn open_in<'a>(
+        state: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Chat>, &'a mut VisualTestContext) {
         cx.update(crate::ui::init);
         let (chat, cx) = cx.add_window_view(|window, cx| {
-            let session = super::super::fixtures::session("voice-server", cx);
+            let session = super::super::fixtures::session(state, cx);
             Chat::new(session, window, cx)
         });
         cx.update(|window, cx| {
