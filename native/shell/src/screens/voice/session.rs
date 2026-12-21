@@ -205,6 +205,9 @@ pub struct VoiceSession {
     pub thread_lists: std::cell::RefCell<Vec<(String, bool)>>,
     #[cfg(test)]
     pub unpins: std::cell::RefCell<Vec<(String, u64)>>,
+    /// Watch together requests asked for, for tests.
+    #[cfg(test)]
+    pub together: std::cell::RefCell<Vec<invid_core::watch::Op>>,
     #[cfg(test)]
     pub joins: std::cell::RefCell<Vec<String>>,
     #[cfg(test)]
@@ -266,6 +269,8 @@ impl VoiceSession {
             thread_lists: Default::default(),
             #[cfg(test)]
             unpins: Default::default(),
+            #[cfg(test)]
+            together: Default::default(),
             #[cfg(test)]
             joins: Default::default(),
             #[cfg(test)]
@@ -535,6 +540,10 @@ impl VoiceSession {
             self.thread_lists
                 .borrow_mut()
                 .push((channel.clone(), *archived));
+        }
+        #[cfg(test)]
+        if let Command::Together(op) = &command {
+            self.together.borrow_mut().push(op.clone());
         }
         #[cfg(test)]
         if let Command::MarkChannelRead(channel) = &command {

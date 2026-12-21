@@ -22,6 +22,8 @@ The channel's chat shows "*you* started watching *title*" for a couple of minute
 
 A Watch together card appears under the screen shares for everyone in the voice channel. Choose **Join** to watch. **Leave** stops it for you only; the others carry on. When the last person leaves, the session and its queue end.
 
+The person in control can end it for everyone: choose **Stop** on the card, or type `/watch stop`. That stops playback, clears the queue and takes them out of the session. Anyone still on the card can start again with a new link.
+
 Your volume slider is yours alone.
 
 ## Who's in control
@@ -32,6 +34,7 @@ The person who started it is in control. Only they can:
 - skip to the next link
 - add links with `/watch`
 - remove links from the queue and reorder it
+- stop it for everyone, with **Stop** or `/watch stop`
 
 They can also use the player's own buttons. If you're not in control and press play, pause or seek in the player, it goes back to where everyone else is.
 

@@ -245,6 +245,18 @@ impl Session {
     pub fn watching(&self, user: u64) -> bool {
         self.viewers.contains(&user)
     }
+
+    /// What the person in control asks to stop the session for everyone:
+    /// the queue is emptied from its end, so nothing queued starts
+    /// meanwhile, the current item is skipped, and they leave. Once nobody
+    /// watches, the server ends the session.
+    pub fn stop(&self) -> Vec<Op> {
+        let mut ops: Vec<Op> = (self.queue.iter().rev())
+            .map(|item| Op::Remove(item.id.clone()))
+            .collect();
+        ops.extend([Op::Skip, Op::Leave]);
+        ops
+    }
 }
 
 /// "Sam started watching …" in the channel's chat; not kept in history.
@@ -412,6 +424,29 @@ pub const DRIFT_MS: u64 = 1_500;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopping_empties_the_queue_then_ends_the_item_and_leaves() {
+        let item = |id: &str| Item {
+            id: id.into(),
+            ..Default::default()
+        };
+        let session = Session {
+            current: Some(item("w1")),
+            queue: vec![item("w2"), item("w3")],
+            ..Default::default()
+        };
+        assert_eq!(
+            session.stop(),
+            [
+                Op::Remove("w3".into()),
+                Op::Remove("w2".into()),
+                Op::Skip,
+                Op::Leave
+            ]
+        );
+        assert_eq!(Session::default().stop(), [Op::Skip, Op::Leave]);
+    }
 
     fn yt(id: &str) -> Option<Media> {
         Some(Media {

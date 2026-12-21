@@ -269,6 +269,46 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     b.until("the end at b", |v| v.voice.watch.session.is_none())
         .await?;
     println!("Handed");
+
+    // The person in control stops it for everyone: nothing plays, the
+    // queue is empty, and they are out. The last viewer leaving ends it.
+    for title in ["One", "Two", "Three"] {
+        a.ask(Op::Add {
+            url: media.url.clone(),
+            title: title.into(),
+        });
+    }
+    a.until("a queue of two", |v| {
+        session(v).is_some_and(|s| s.current.is_some() && s.queue.len() == 2)
+    })
+    .await?;
+    b.ask(Op::Join);
+    a.until("b watching again", |v| {
+        session(v).is_some_and(|s| s.viewers == [first, second])
+    })
+    .await?;
+    let refused = a.view.voice.watch.refusal.clone();
+    for op in session(&a.view).unwrap().stop() {
+        a.ask(op);
+    }
+    let stopped = move |s: &Session| {
+        s.current.is_none()
+            && !s.playing
+            && s.queue.is_empty()
+            && s.viewers == [second]
+            && s.controller_id == second
+    };
+    b.until("stopped at b", |v| session(v).is_some_and(|s| stopped(&s)))
+        .await?;
+    a.until("stopped at a", |v| session(v).is_some_and(|s| stopped(&s)))
+        .await?;
+    if a.view.voice.watch.refusal != refused {
+        return Err(Error::Invalid);
+    }
+    b.ask(Op::Leave);
+    a.until("the end after a stop", |v| v.voice.watch.session.is_none())
+        .await?;
+    println!("Stopped");
     a.feed.disconnect().await?;
     b.feed.disconnect().await
 }

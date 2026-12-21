@@ -977,6 +977,26 @@ impl Together {
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_full(window, cx))),
                 )
             })
+            .when(controller, |d| {
+                d.child(
+                    Button::new("watch-stop", "Stop")
+                        .small()
+                        .title("Stop for everyone and clear the queue (/watch stop)")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.full {
+                                this.toggle_full(window, cx);
+                            }
+                            let ops = this
+                                .view(cx)
+                                .and_then(|v| v.voice.watch.session.as_ref())
+                                .map(invid_core::watch::Session::stop)
+                                .unwrap_or_default();
+                            for op in ops {
+                                this.ask(op, cx);
+                            }
+                        })),
+                )
+            })
             .child(
                 Button::new("watch-leave", "Leave")
                     .small()
