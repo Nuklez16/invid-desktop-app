@@ -21,6 +21,17 @@ for exe in deb/usr/bin/invid-desktop-app rpm/usr/bin/invid-desktop-app app/squas
     test -x "$exe"
     cmp "$binary" "$exe"
 done
+player=$(dirname "$binary")/invid-watch
+for exe in deb/usr/bin/invid-watch rpm/usr/bin/invid-watch app/squashfs-root/usr/bin/invid-watch; do
+    test -x "$exe"
+    cmp "$player" "$exe"
+done
+# WebKitGTK is only recommended: neither package requires it.
+if dpkg-deb -f "$out"/*_amd64.deb Depends | grep -i webkit ||
+    rpm -qpR "$out"/*.x86_64.rpm | grep -i webkit; then
+    echo "WebKitGTK must stay optional" >&2
+    exit 1
+fi
 cmp {deb,rpm}/usr/share/applications/au.invid.desktop.desktop
 rpm -qp --qf '%{PREIN}\n' "$out"/*.x86_64.rpm >pre
 # Supply only the installed version from a fixture. Compare using actual rpm.

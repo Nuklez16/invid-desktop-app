@@ -19,6 +19,8 @@ out=$(realpath "$2")
 scratch=$(mktemp -d)
 trap 'find "$scratch" -depth -delete' EXIT
 install -Dm755 "$1" "$scratch/SOURCES/invid-shell"
+# Watch together's player (native/watch-player), built beside the app.
+install -Dm755 "$(dirname "$1")/invid-watch" "$scratch/SOURCES/invid-watch"
 install -m644 "$here/../linux/au.invid.desktop.desktop" "$scratch/SOURCES/"
 install -m644 "$here/../../icons/128x128@2x.png" "$scratch/SOURCES/invid-desktop-app.png"
 rpmbuild -bb --define "_topdir $scratch" --define "invid_version $version" "$here/invid.spec" >&2

@@ -44,7 +44,7 @@ jobs:
       - name: Install the native build and packaging dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libpulse-dev libopus-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libfontconfig1-dev libfreetype-dev libpipewire-0.3-dev libclang-dev mold rpm dpkg-dev cpio
+          sudo apt-get install -y libpulse-dev libopus-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libfontconfig1-dev libfreetype-dev libpipewire-0.3-dev libclang-dev libwebkit2gtk-4.1-dev mold rpm dpkg-dev cpio
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: native
@@ -64,6 +64,7 @@ jobs:
         working-directory: native
         run: |
           cargo build --locked --release --target x86_64-unknown-linux-gnu -p invid-shell --bin invid-shell
+          cargo build --locked --release --target x86_64-unknown-linux-gnu -p invid-watch-player --bin invid-watch
           cargo build --locked --target x86_64-unknown-linux-gnu -p invid-core --example seed_profile
       - name: Package the DEB, RPM and AppImage
         run: native/packaging/linux/build-release.sh native/target/x86_64-unknown-linux-gnu/release/invid-shell linux-artifact
