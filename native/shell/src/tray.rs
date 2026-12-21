@@ -191,6 +191,12 @@ impl Tray {
         }
     }
 
+    /// Unread messages, for the taskbar badge.
+    #[cfg(windows)]
+    pub fn unread(&self) -> u64 {
+        self.shown.unread.load(Ordering::Relaxed)
+    }
+
     #[cfg(windows)]
     pub fn overlay_description(&self) -> String {
         unread_description(self.shown.unread.load(Ordering::Relaxed))

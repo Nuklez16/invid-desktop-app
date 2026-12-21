@@ -1,7 +1,7 @@
 //! Voice mode's dialogs (`dialogs.tsx`, `ClientInfo.tsx`, `BansDialog.tsx`,
 //! `RolesDialog.tsx`, `FilesDialog.tsx`, `ChannelPermissions.tsx`): asking
 //! for a line of text, a new channel or category, a person's details,
-//! security code and volume, bans, roles and a channel's permissions.
+//! volume, bans, roles and a channel's permissions.
 use super::{
     model,
     screen::{Ask, ConfirmRun, VoiceScreen},
@@ -14,11 +14,7 @@ use crate::{
 use gpui::{
     AnyElement, Context, Focusable, FontWeight, IntoElement, SharedString, Window, div, prelude::*,
 };
-use invid_core::{
-    community::{KeyTrust, Request},
-    sidebar::Change,
-    voice::Command,
-};
+use invid_core::{community::Request, sidebar::Change, voice::Command};
 
 fn close(this: &mut VoiceScreen, cx: &mut Context<VoiceScreen>) {
     this.close_ask(cx);
@@ -254,35 +250,8 @@ pub(super) fn muted(text: impl Into<SharedString>) -> impl IntoElement {
         .child(text.into())
 }
 
-/// `.vcode__digits`: the full width, four auto-sized columns at the start.
-/// The groups are equally wide digits, so rows of four line up as columns.
-pub(super) fn code_digits(code: &str) -> impl IntoElement {
-    let groups: Vec<&str> = code.split(' ').collect();
-    let mut grid = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(theme::sp(6.))
-        .py(theme::sp(10.))
-        .px(theme::sp(12.))
-        .rounded(theme::RADIUS_PANEL)
-        .bg(theme::SUNKEN)
-        .font(style::mono_font())
-        .text_size(theme::sp(15.))
-        .line_height(theme::sp(22.5));
-    for row in groups.chunks(4) {
-        grid = grid.child(
-            div()
-                .flex()
-                .gap(theme::sp(14.))
-                .children(row.iter().map(|g| div().child(g.to_string()))),
-        );
-    }
-    grid
-}
-
-/// Client info (1.0.0's `ClientInfoDialog`): a connected person's details,
-/// their security code and, for oneself, one's devices.
+/// Client info (1.0.0's `ClientInfoDialog`): a connected person's details
+/// and, for oneself, one's devices.
 fn client_info(
     screen: &mut VoiceScreen,
     user: u64,
@@ -312,13 +281,6 @@ fn client_info(
         .info_at
         .map_or(0, |at| at.elapsed().as_millis() as u64);
     let me = view.board.standing.me == user;
-    let code = view
-        .community
-        .security
-        .code
-        .clone()
-        .filter(|(id, _, _)| *id == user);
-    let own_code = view.community.security.own_code.clone();
     let devices = view.community.security.own_devices.clone();
     let mut body = div().flex().flex_col();
     match info {
@@ -495,92 +457,6 @@ fn client_info(
             }
         }
     }
-
-    // The security code (`SecurityCode`).
-    let mut section = div()
-        .flex()
-        .flex_col()
-        .gap(theme::sp(8.))
-        .mt(theme::sp(16.))
-        .pt(theme::sp(14.))
-        .border_t_1()
-        .border_color(theme::BORDER)
-        .child(code_title(
-            "lock",
-            if me {
-                "Your security code"
-            } else {
-                "Security code"
-            },
-        ));
-    let (text, trust) = if me {
-        (own_code.map(Some), None)
-    } else {
-        match code {
-            Some((_, text, trust)) => (Some(text), Some(trust)),
-            None => (None, None),
-        }
-    };
-    let changed = trust == Some(KeyTrust::Changed);
-    if changed {
-        section = section.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(theme::sp(6.))
-                .py(theme::sp(8.))
-                .px(theme::sp(12.))
-                .text_color(theme::WARN)
-                .child(Icon::new("warning").size(theme::sp(16.)).color(theme::WARN))
-                .child(format!(
-                    "{name}'s security keys changed since you last saw them."
-                )),
-        );
-    }
-    match &text {
-        None => section = section.child(muted("Working out the security code…")),
-        Some(None) => {
-            section = section.child(muted(if me {
-                "No security keys yet: this device hasn't registered.".to_owned()
-            } else {
-                format!("No security keys yet: {name} hasn't connected with encryption.")
-            }))
-        }
-        Some(Some(code)) => section = section.child(code_digits(code)),
-    }
-    section = section.child(code_hint(if me {
-                "Check your device list and compare this code with another trusted device before confirming.".to_owned()
-            } else {
-                format!(
-                    "Compare this code with {name} over a separate trusted channel before confirming."
-                )
-            }));
-    if changed {
-        section = section.child(
-            div()
-                .text_size(theme::sp(14.))
-                .text_color(theme::WARN)
-                .child("Device keys changed. Confirm the new code before using these devices for encrypted conversations."),
-        );
-    }
-    if trust == Some(KeyTrust::Verified) {
-        section = section.child(muted("Security code verified"));
-    } else if !me && let Some(Some(code)) = text {
-        section = section.child(
-            // A grid item: the button spans the section.
-            div().flex().child(
-                Button::new("vcode-confirm", "I compared the code and it matches")
-                    .small()
-                    .block()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.session.update(cx, |s, _| {
-                            s.request(Request::ConfirmCode(user, code.clone()))
-                        });
-                    })),
-            ),
-        );
-    }
-    body = body.child(section);
 
     // One's devices (`OwnDevices`).
     if me {
@@ -879,7 +755,9 @@ fn permissions(
             });
         let mut grid = div().flex().flex_col().gap(theme::sp(2.));
         for (key, label, voice_only) in invid_core::sidebar::CHANNEL_PERMISSIONS {
-            if voice_only && !c.voice {
+            if voice_only && !c.voice
+                || key == "poll.create" && !view.community.server.has("poll.create")
+            {
                 continue;
             }
             let state = if entry.allow.iter().any(|a| a == key) {

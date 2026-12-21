@@ -107,8 +107,52 @@ struct Audio {
     key: Key,
     playback: Option<Playback>,
     loading: bool,
+    /// A voice message: plays at the chosen speed and returns to rest at
+    /// its end, as in direct messages.
+    voice: bool,
+    /// Where to start once fetched, 0 to 1.
+    start_at: Option<f32>,
+    seeking: bool,
     _tick: Task<()>,
 }
+
+/// A voice message being recorded in place of the box.
+struct Taking {
+    recorder: invid_core::voice_note::Recorder,
+    /// Stop and send was pressed, or the limit was reached.
+    ending: bool,
+    _tick: Task<()>,
+}
+
+/// A match in the `@` or `:` picker: what it shows, what it types, and the
+/// picture before it.
+#[derive(Clone, Debug)]
+pub(super) struct Pick {
+    pub(super) label: String,
+    pub(super) insert: String,
+    pub(super) icon: PickIcon,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum PickIcon {
+    None,
+    /// A standard emoji.
+    Glyph(&'static str),
+    /// The server's own emoji, by ID.
+    Emoji(String),
+}
+
+impl Pick {
+    fn plain(label: String, insert: String) -> Self {
+        Self {
+            label,
+            insert,
+            icon: PickIcon::None,
+        }
+    }
+}
+
+mod poll;
 
 pub struct Chat {
     pub(super) session: Entity<VoiceSession>,
@@ -146,8 +190,16 @@ pub struct Chat {
     pictures: HashMap<Key, Picture>,
     lightbox: Option<(Vec<Key>, usize)>,
     audio: Option<Audio>,
+    /// A voice message being recorded, shown in place of the box.
+    taking: Option<Taking>,
+    /// The Create poll dialog, while open.
+    poll_form: Option<poll::PollForm>,
+    /// Answers picked in polls not yet voted in, by message.
+    poll_picks: HashMap<u64, Vec<usize>>,
     /// The `@` or `:` picker's matches and which is chosen.
-    picker: Option<(Vec<(String, String)>, usize)>,
+    picker: Option<(Vec<Pick>, usize)>,
+    /// The picker's heading: "Emoji matching :top".
+    picker_heading: Option<String>,
     typing_sent: Option<Instant>,
     /// New messages below while scrolled up.
     unseen: usize,
@@ -269,7 +321,11 @@ impl Chat {
             pictures: HashMap::new(),
             lightbox: None,
             audio: None,
+            taking: None,
+            poll_form: None,
+            poll_picks: HashMap::new(),
             picker: None,
+            picker_heading: None,
             typing_sent: None,
             unseen: 0,
             stage,
@@ -283,6 +339,11 @@ impl Chat {
         };
         if let Some(prefs) = this.session.read(cx).profile().map(|p| p.log_preferences()) {
             this.log_prefs = prefs;
+        }
+        // A feed muted last time stays muted from here: nothing after this
+        // point is added, as when it is muted now.
+        if this.log_prefs.muted {
+            this.log_muted_at = Some(this.last_log(cx));
         }
         // The grouping and open panel saved last time (`voicePrefs`).
         if let Some(saved) = this.session.read(cx).profile().map(|p| p.voice_settings()) {
@@ -505,23 +566,24 @@ impl Chat {
             return;
         };
         self.picker = None;
+        self.picker_heading = None;
         if let Some((_, word)) = lines::token_before(&text, caret, '@') {
             let word = word.to_lowercase();
-            let mut found: Vec<(String, String)> = view
+            let mut found: Vec<Pick> = view
                 .members
                 .iter()
                 .filter(|m| m.username.to_lowercase().starts_with(&word))
-                .map(|m| (m.username.clone(), format!("<@{}> ", m.id)))
+                .map(|m| Pick::plain(m.username.clone(), format!("<@{}> ", m.id)))
                 .take(8)
                 .collect();
             for r in &view.community.roles {
                 if r.mentionable && r.name.to_lowercase().starts_with(&word) && found.len() < 8 {
-                    found.push((r.name.clone(), format!("<@&{}> ", r.id)));
+                    found.push(Pick::plain(r.name.clone(), format!("<@&{}> ", r.id)));
                 }
             }
             for name in ["everyone", "here"] {
                 if name.starts_with(&word) && found.len() < 8 {
-                    found.push((name.into(), format!("@{name} ")));
+                    found.push(Pick::plain(name.into(), format!("@{name} ")));
                 }
             }
             if !found.is_empty() {
@@ -536,18 +598,28 @@ impl Chat {
                 .iter()
                 .map(|e| e.name.clone())
                 .collect();
-            let found: Vec<(String, String)> = lines::emoji_matches(word, &custom)
+            let found: Vec<Pick> = lines::emoji_matches(word, &custom)
                 .into_iter()
                 .map(|(name, glyph)| {
-                    let label = match glyph {
-                        Some(g) => format!("{g}  :{name}:"),
-                        None => format!(":{name}:"),
+                    let icon = match glyph {
+                        Some(g) => PickIcon::Glyph(g),
+                        None => view
+                            .community
+                            .emojis
+                            .iter()
+                            .find(|e| e.name == name)
+                            .map_or(PickIcon::None, |e| PickIcon::Emoji(e.id.clone())),
                     };
-                    (label, format!(":{name}: "))
+                    Pick {
+                        label: format!(":{name}:"),
+                        insert: format!(":{name}: "),
+                        icon,
+                    }
                 })
                 .collect();
             if !found.is_empty() {
                 self.picker = Some((found, 0));
+                self.picker_heading = Some(format!("Emoji matching :{word}"));
             }
         }
     }
@@ -556,7 +628,7 @@ impl Chat {
         let Some((found, _)) = self.picker.take() else {
             return;
         };
-        let Some((_, insert)) = found.get(index).cloned() else {
+        let Some(Pick { insert, .. }) = found.get(index).cloned() else {
             return;
         };
         let field = self.composer.read(cx);
@@ -609,6 +681,200 @@ impl Chat {
         self.outgoing = Some((typed, view.text.completed));
         session.send(command);
         self.list.set_follow_mode(gpui::FollowMode::Tail);
+        cx.notify();
+    }
+
+    /// `+`: Discord's menu beside the box: upload a file, record a voice
+    /// message, or create a poll, as this channel allows.
+    fn plus_menu(
+        &mut self,
+        at: gpui::Point<gpui::Pixels>,
+        keyboard: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (attach, poll) = self.plus_choices(cx);
+        let this = cx.entity();
+        let mut items = Vec::new();
+        if attach {
+            let (a, b) = (this.clone(), this.clone());
+            items.push(
+                Item::action("Upload a file", move |_, cx| {
+                    a.update(cx, |c, cx| c.choose_files(cx))
+                })
+                .icon("upload_file"),
+            );
+            items.push(
+                Item::action("Voice message", move |window, cx| {
+                    b.update(cx, |c, cx| c.start_recording(window, cx))
+                })
+                .icon("mic"),
+            );
+        }
+        if poll {
+            items.push(
+                Item::action("Create poll", move |window, cx| {
+                    this.update(cx, |c, cx| c.open_poll(window, cx))
+                })
+                .icon("poll"),
+            );
+        }
+        if items.is_empty() {
+            return;
+        }
+        if keyboard {
+            crate::ui::context_menu::open_from_keyboard(at, items, window, cx);
+        } else {
+            crate::ui::context_menu::open(at, items, window, cx);
+        }
+    }
+
+    /// What the `+` menu offers here: files and voice messages, and polls.
+    fn plus_choices(&self, cx: &App) -> (bool, bool) {
+        let session = self.session.read(cx);
+        let Some(view) = session.connected_view() else {
+            return (false, false);
+        };
+        let allowed = model::find_channel(&view.channels, self.shown.as_deref().unwrap_or(""))
+            .is_some_and(|c| c.allowed);
+        (
+            allowed && view.text.can_attach,
+            allowed && view.text.can_poll,
+        )
+    }
+
+    /// Voice message: records from the chosen microphone in place of the
+    /// box, as direct messages do.
+    pub(super) fn start_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use invid_core::voice_note::{RecordError, Recorder};
+        if self.taking.is_some() || self.shown.is_none() {
+            return;
+        }
+        let input = self
+            .session
+            .read(cx)
+            .connected_view()
+            .map(|v| v.voice.audio.input_id.clone())
+            .unwrap_or_default();
+        let recorder = match Recorder::start(input) {
+            Ok(r) => r,
+            Err(e) => {
+                toast::show(
+                    Toast::danger(
+                        "Recording unavailable",
+                        match e {
+                            RecordError::NoDevice => {
+                                "No microphone was found. Connect one, or choose it in Settings."
+                            }
+                            RecordError::Failed => "The microphone couldn't be opened.",
+                        },
+                    ),
+                    cx,
+                );
+                return;
+            }
+        };
+        let tick = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let alive = this.update_in(cx, |c, window, cx| {
+                    let Some(taking) = c.taking.as_ref() else {
+                        return false;
+                    };
+                    if taking.recorder.failed() {
+                        c.taking = None;
+                        toast::show(
+                            Toast::danger(
+                                "Recording failed",
+                                "Your microphone stopped before the recording finished.",
+                            ),
+                            cx,
+                        );
+                        cx.notify();
+                        return false;
+                    }
+                    // Stops and sends at two minutes, as direct messages do.
+                    if taking.recorder.at_limit() && !taking.ending {
+                        c.finish_recording(window, cx);
+                        return false;
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
+            }
+        });
+        self.taking = Some(Taking {
+            recorder,
+            ending: false,
+            _tick: tick,
+        });
+        cx.notify();
+    }
+
+    fn cancel_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.taking = None;
+        window.focus(&self.composer.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// Stop and send: encoded away from the window, then sent as a message
+    /// of its own, replying to what the box was replying to.
+    fn finish_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use invid_core::voice_note::{MAX_SECONDS, MIN_SECONDS};
+        let Some(taking) = self.taking.take().filter(|t| !t.ending) else {
+            return;
+        };
+        let Some(channel) = self.shown.clone() else {
+            return;
+        };
+        let mode = match self.write {
+            Write::Reply(id) => Write::Reply(id),
+            _ => Write::New,
+        };
+        let recorder = taking.recorder;
+        let encoding = cx
+            .background_executor()
+            .spawn(async move { recorder.finish() });
+        cx.spawn_in(window, async move |this, cx| {
+            let recording = encoding.await;
+            let _ = this.update_in(cx, |c, _, cx| match recording {
+                Some(r) if r.seconds >= MIN_SECONDS => {
+                    let voice = invid_core::text::VoiceUpload {
+                        info: invid_core::text::VoiceInfo {
+                            duration_ms: (r.seconds.min(MAX_SECONDS) * 1000.) as u32,
+                            waveform: r.waveform,
+                        },
+                        ogg: r.ogg,
+                    };
+                    if matches!(c.write, Write::Reply(_)) {
+                        c.write = Write::New;
+                    }
+                    c.session
+                        .read(cx)
+                        .send(Command::SendVoice(channel, mode, voice));
+                    c.list.set_follow_mode(gpui::FollowMode::Tail);
+                    cx.notify();
+                }
+                Some(_) => toast::show(
+                    Toast::info("Recording too short", "Record for at least a second."),
+                    cx,
+                ),
+                None => toast::show(
+                    Toast::danger(
+                        "Recording failed",
+                        "Your microphone stopped before the recording finished.",
+                    ),
+                    cx,
+                ),
+            });
+        })
+        .detach();
+        window.focus(&self.composer.focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -866,6 +1132,40 @@ impl Chat {
         None
     }
 
+    /// Copies a picture attachment to the clipboard as it was sent (a GIF
+    /// stays a GIF).
+    fn copy_picture(&mut self, key: Key, cx: &mut Context<Self>) {
+        let Some(channel) = self.shown.clone() else {
+            return;
+        };
+        let (command, reply) = Command::media(channel, key.0, key.1);
+        self.session.read(cx).send(command);
+        cx.spawn(async move |_, cx| {
+            let media = reply.await.ok().and_then(Result::ok);
+            cx.update(|cx| {
+                let format = media.as_ref().and_then(|m| match m.mime.as_str() {
+                    "image/png" => Some(gpui::ImageFormat::Png),
+                    "image/jpeg" => Some(gpui::ImageFormat::Jpeg),
+                    "image/gif" => Some(gpui::ImageFormat::Gif),
+                    "image/webp" => Some(gpui::ImageFormat::Webp),
+                    _ => None,
+                });
+                match (media, format) {
+                    (Some(m), Some(format)) => {
+                        let image = gpui::Image::from_bytes(format, m.bytes.to_vec());
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_image(&image));
+                        toast::show(Toast::done("Picture copied", ""), cx);
+                    }
+                    _ => toast::show(
+                        Toast::danger("Couldn't copy", "The picture couldn't be fetched."),
+                        cx,
+                    ),
+                }
+            });
+        })
+        .detach();
+    }
+
     fn save(&mut self, key: Key, name: &str, cx: &mut Context<Self>) {
         let Some(channel) = self.shown.clone() else {
             return;
@@ -880,11 +1180,23 @@ impl Chat {
     }
 
     fn play(&mut self, key: Key, cx: &mut Context<Self>) {
-        if let Some(audio) = &self.audio
+        self.play_at(key, false, None, cx);
+    }
+
+    /// Play or pause a sound; a voice message can start from `at`, 0 to 1.
+    fn play_at(&mut self, key: Key, voice: bool, at: Option<f32>, cx: &mut Context<Self>) {
+        if let Some(audio) = self.audio.as_mut()
             && audio.key == key
         {
-            if let Some(p) = &audio.playback {
-                p.set_playing(!p.playing());
+            match (&audio.playback, at) {
+                (Some(p), Some(at)) => {
+                    let (_, total) = p.times();
+                    p.seek(total * at as f64);
+                }
+                (Some(p), None) => p.set_playing(!p.playing()),
+                // Still fetching: pressing again stops it.
+                (None, None) => self.audio = None,
+                (None, Some(at)) => audio.start_at = Some(at),
             }
             cx.notify();
             return;
@@ -909,7 +1221,11 @@ impl Chat {
                 audio.loading = false;
                 match media {
                     Some(m) => {
-                        audio.playback = Some(Playback::start(m.bytes.to_vec(), output, volume));
+                        let playback = Playback::start(m.bytes.to_vec(), output, volume);
+                        if audio.voice {
+                            playback.set_rate(crate::ui::voice_note::speed());
+                        }
+                        audio.playback = Some(playback);
                     }
                     None => toast::show(
                         Toast::danger("Couldn't play", "The sound couldn't be fetched."),
@@ -928,9 +1244,22 @@ impl Chat {
                     .timer(Duration::from_millis(250))
                     .await;
                 let alive = this.update(cx, |chat, cx| {
-                    let Some(audio) = chat.audio.as_ref().filter(|a| a.key == key) else {
+                    let Some(audio) = chat.audio.as_mut().filter(|a| a.key == key) else {
                         return false;
                     };
+                    if let Some(p) = audio.playback.as_ref()
+                        && audio.voice
+                    {
+                        let (at, total) = p.times();
+                        if let Some(start) = audio.start_at.take().filter(|_| total > 0.) {
+                            p.seek(total * start as f64);
+                        }
+                        if !p.playing() && total > 0. && at >= total && !audio.seeking {
+                            chat.audio = None;
+                            cx.notify();
+                            return false;
+                        }
+                    }
                     if audio.playback.as_ref().is_some_and(|p| p.failed()) {
                         chat.audio = None;
                         toast::show(
@@ -955,6 +1284,9 @@ impl Chat {
             key,
             playback: None,
             loading: true,
+            voice,
+            start_at: at,
+            seeking: false,
             _tick: tick,
         });
         cx.notify();
@@ -978,13 +1310,17 @@ impl Chat {
         let id = channel.id.to_owned();
         let members_list = view.community.server.has("members.list");
         let leave = view.community.server.has("member.leave");
-        let new_in_log = view
-            .board
-            .log
-            .entries
-            .iter()
-            .filter(|e| e.seq as usize > self.log_seen && self.log_shows(e))
-            .count();
+        // A muted feed counts nothing, whenever it was muted.
+        let new_in_log = if self.log_prefs.muted {
+            0
+        } else {
+            view.board
+                .log
+                .entries
+                .iter()
+                .filter(|e| e.seq as usize > self.log_seen && self.log_shows(e))
+                .count()
+        };
         let new_count = if new_in_log > 99 {
             "99+".to_string()
         } else {
@@ -1473,13 +1809,6 @@ impl Chat {
                     .find(|x| x.id == r)
                     .is_some_and(|x| x.author_id == me && !matches!(x.content, Content::Deleted))
             });
-        let unverified = matches!(
-            m.content,
-            Content::Text {
-                verified: false,
-                ..
-            }
-        );
         let emoji_pictures = self.emoji_pictures(&pieces, &view, cx);
         let text = self.rich(m, &pieces, sealed, &view, emoji_pictures);
         let selected = crate::ui::context_menu::message_selected(cx.entity_id(), m.id, cx);
@@ -1667,6 +1996,7 @@ impl Chat {
                 )
         });
         let attachments = self.attachments(m, cx);
+        let poll = m.poll.as_ref().map(|p| self.poll_card(m, p, &view, cx));
         let reactions = self.reactions(m, &view, cx);
         let actionable = !matches!(m.content, Content::Deleted);
         let tools = (hovered && actionable).then(|| self.tools(m, &view, cx));
@@ -1780,18 +2110,12 @@ impl Chat {
                                                 .text_color(theme::TEXT_3)
                                                 .child(time.clone()),
                                         )
-                                        .when(unverified, |d| {
-                                            d.child(
-                                                div()
-                                                    .id(("vunverified", id))
-                                                    .tooltip(crate::ui::tooltip("The sender's device isn't verified on this computer, so who wrote this can't be confirmed."))
-                                                    .child(Icon::new("gpp_maybe").size(theme::sp(14.)).color(theme::WARN)),
-                                            )
-                                        })
                                         .when(m.pinned, |d| d.child(Icon::new("push_pin").size(theme::sp(14.)).color(theme::TEXT_3))),
                                 )
                             })
-                            .child(text)
+                            // A poll's card says its question.
+                            .when(poll.is_none(), |d| d.child(text))
+                            .children(poll)
                             .children(attachments)
                             .children(reactions),
                     ),
@@ -2181,6 +2505,10 @@ impl Chat {
                             }),
                     );
                 }
+                MediaKind::Audio if a.voice.is_some() => {
+                    let info = a.voice.clone().unwrap_or_default();
+                    out.push(self.voice_note(key, &info, cx));
+                }
                 MediaKind::Audio => out.push(self.audio_player(m.id, i, &a.name, a.size, cx)),
                 MediaKind::Video => {
                     if let Some(channel) = self.shown.clone() {
@@ -2220,6 +2548,66 @@ impl Chat {
             );
         }
         shown
+    }
+
+    /// A voice message, drawn as direct messages draw one.
+    fn voice_note(
+        &mut self,
+        key: Key,
+        info: &invid_core::text::VoiceInfo,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use crate::ui::voice_note::{self as shared, BARS, Seek};
+        let active = self.audio.as_ref().filter(|a| a.key == key);
+        let playback = active.and_then(|a| a.playback.as_ref());
+        let (at, total) = playback.map_or((0., 0.), |p| p.times());
+        let note = shared::Note {
+            element: key.0.wrapping_mul(16).wrapping_add(key.1 as u64) as usize,
+            bars: shared::bar_heights(&info.waveform, key.0 ^ key.1 as u64, BARS),
+            active: active.is_some(),
+            playing: playback.is_some_and(|p| p.playing()),
+            loading: active.is_some() && playback.is_none(),
+            at,
+            total,
+            duration: Some(info.duration_ms as f64 / 1000.).filter(|d| *d > 0.),
+            sending: None,
+        };
+        let this = cx.entity().downgrade();
+        shared::note(
+            note,
+            shared::Handlers {
+                toggle: Some(Box::new(
+                    cx.listener(move |c, _, _, cx| c.play_at(key, true, None, cx)),
+                )),
+                seek: Some(std::rc::Rc::new(move |how, at, _, cx| {
+                    let _ = this.update(cx, |c, cx| match how {
+                        Seek::Down => {
+                            c.play_at(key, true, Some(at), cx);
+                            if let Some(a) = c.audio.as_mut().filter(|a| a.key == key) {
+                                a.seeking = true;
+                            }
+                        }
+                        Seek::Move => {
+                            if c.audio.as_ref().is_some_and(|a| a.key == key && a.seeking) {
+                                c.play_at(key, true, Some(at), cx);
+                            }
+                        }
+                        Seek::Up => {
+                            if let Some(a) = c.audio.as_mut().filter(|a| a.key == key) {
+                                a.seeking = false;
+                            }
+                        }
+                    });
+                })),
+                speed: Some(Box::new(cx.listener(|c, _, _, cx| {
+                    let next = shared::next_speed();
+                    if let Some(p) = c.audio.as_ref().and_then(|a| a.playback.as_ref()) {
+                        p.set_rate(next);
+                    }
+                    cx.notify();
+                }))),
+            },
+        )
     }
 
     /// The inline sound player (`.vaudio`): play, time, seek, volume, menu.
@@ -2573,6 +2961,49 @@ impl Chat {
     /// The emoji picker: the server's own first, then the standard ones.
     /// Scrolls the Members panel by `delta` and the messages, which start
     /// at the newest, the other way (previews that measure scrolling).
+    /// Puts `text` in the message box as if typed, opening any picker
+    /// (previews).
+    /// Opens what a preview state shows from the chat.
+    pub(super) fn arrange_for_test(
+        &mut self,
+        state: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match state {
+            "voice-plus-menu" => self.plus_menu(
+                gpui::point(gpui::px(332.), gpui::px(836.)),
+                false,
+                window,
+                cx,
+            ),
+            "voice-poll-create" => {
+                self.open_poll(window, cx);
+                if let Some((question, answers)) = self.poll_form_for_test() {
+                    question.update(cx, |f, cx| f.set_value("Which map tonight?", cx));
+                    for (field, text) in answers.iter().zip(["Harbour", "Foundry"]) {
+                        field.update(cx, |f, cx| f.set_value(text, cx));
+                    }
+                }
+            }
+            "voice-poll-voters" => {
+                let voters = [super::fixtures::ANA, super::fixtures::BEN];
+                self.poll_voters_for_test("Voted for “Harbour”", &voters, window, cx);
+            }
+            "viewer-paging" => {
+                self.lightbox = Some((vec![(53, 0), (53, 1)], 1));
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    pub(super) fn type_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.composer.update(cx, |f, cx| f.set_value(text, cx));
+        self.update_picker(cx);
+        cx.notify();
+    }
+
     pub(super) fn scroll_for_test(&mut self, delta: gpui::Pixels, cx: &mut Context<Self>) {
         self.list.scroll_by(delta);
         self.members_list.scroll_by(-delta);
@@ -2725,23 +3156,107 @@ impl Chat {
             })
             .collect();
         let typing = lines::typing_text(&typing);
+        // As Discord's: the width of the message box, a heading for emoji,
+        // and each match after its picture.
+        let session = self.session.clone();
+        let heading = self.picker_heading.clone();
         let picker = self.picker.clone().map(|(found, chosen)| {
+            // Just above the message box, over the typing line.
             let mut list = popover_surface()
                 .absolute()
-                .bottom(theme::sp(52.))
-                .left(theme::sp(16.))
-                .w(theme::sp(280.))
+                .bottom(gpui::relative(1.))
+                .mb(theme::sp(8.))
+                .left_0()
+                .right_0()
                 .p(theme::sp(4.))
                 .id("vrole-4-1525")
-                .role(gpui::Role::ListBox);
-            for (i, (label, _)) in found.iter().enumerate() {
+                .role(gpui::Role::ListBox)
+                .when_some(heading, |d, h| {
+                    d.child(
+                        div()
+                            .px(theme::sp(8.))
+                            .pt(theme::sp(6.))
+                            .pb(theme::sp(4.))
+                            .text_size(theme::TEXT_META)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::TEXT_3)
+                            .child(h),
+                    )
+                });
+            for (i, pick) in found.iter().enumerate() {
+                let icon = match &pick.icon {
+                    PickIcon::None => None,
+                    PickIcon::Glyph(g) => Some(
+                        div()
+                            .text_size(theme::sp(18.))
+                            .line_height(theme::sp(20.))
+                            .child(*g)
+                            .into_any_element(),
+                    ),
+                    PickIcon::Emoji(id) => Some(
+                        super::pictures::server_picture(
+                            &session,
+                            invid_core::text::ServerPicture::Emoji(id.clone()),
+                            &format!("emoji:{id}"),
+                            cx,
+                        )
+                        .map_or_else(
+                            || div().into_any_element(),
+                            |p| {
+                                img(p)
+                                    .size(theme::sp(20.))
+                                    .object_fit(gpui::ObjectFit::Contain)
+                                    .into_any_element()
+                            },
+                        ),
+                    ),
+                };
+                let active = i == chosen;
                 list = list.child(
-                    MenuRow::new(("vpick", i), label.clone())
-                        .active(i == chosen)
+                    div()
+                        .id(("vpick", i))
+                        .role(gpui::Role::ListBoxOption)
+                        .aria_label(SharedString::from(pick.label.clone()))
+                        .flex()
+                        .items_center()
+                        .gap(theme::sp(8.))
+                        .h(theme::sp(32.))
+                        .px(theme::sp(8.))
+                        .rounded(theme::RADIUS_CONTROL)
+                        .cursor_pointer()
+                        .text_size(theme::TEXT_CONTROL)
+                        .text_color(if active { theme::TEXT } else { theme::TEXT_2 })
+                        .when(active, |d| d.bg(theme::CONTROL_HOVER))
+                        .children(icon.map(|i| {
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .size(theme::sp(20.))
+                                .child(i)
+                        }))
+                        .child(div().min_w_0().truncate().child(pick.label.clone()))
+                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            if *hovered && let Some((_, chosen)) = &mut this.picker {
+                                *chosen = i;
+                                cx.notify();
+                            }
+                        }))
                         .on_click(cx.listener(move |this, _, _, cx| this.pick(i, cx))),
                 );
             }
             list
+        });
+        let recording = self.taking.as_ref().map(|t| {
+            crate::ui::voice_note::recording_bar(
+                t.recorder.elapsed(),
+                t.recorder.level(),
+                t.ending,
+                cx.reduce_motion(),
+                cx.listener(|this, _, window, cx| this.cancel_recording(window, cx)),
+                cx.listener(|this, _, window, cx| this.finish_recording(window, cx)),
+            )
         });
         let tray = (!self.files.is_empty()).then(|| {
             let mut tray = div()
@@ -2801,7 +3316,6 @@ impl Chat {
             .flex_none()
             .px(theme::sp(16.))
             .pb(theme::sp(16.))
-            .children(picker)
             .when_some(mode, |d, (_, words)| {
                 d.child(
                     div()
@@ -2840,6 +3354,7 @@ impl Chat {
             )
             .child(
                 div()
+                    .relative()
                     .flex()
                     .flex_col()
                     .rounded(theme::RADIUS_PANEL)
@@ -2852,9 +3367,13 @@ impl Chat {
                     })
                     // `.chat__box:focus-within`: the soft ring outside.
                     .when(focused, |d| d.shadow(theme::focus_ring()))
+                    .children(picker)
                     .children(tray)
+                    .children(recording)
                     .child(
                         div()
+                            // The recording bar stands in for the box.
+                            .when(self.taking.is_some(), |d| d.hidden())
                             .flex()
                             .items_center()
                             .gap(theme::sp(4.))
@@ -2862,16 +3381,26 @@ impl Chat {
                             .pl(theme::sp(12.))
                             .pr(theme::sp(4.))
                             .py(theme::sp(4.))
-                            .when(view.text.can_attach && can_send, |d| {
-                                d.child(
-                                    IconButton::new("vattach", "attach_file", "Attach files")
-                                        .medium()
-                                        .icon_size(theme::sp(20.))
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.choose_files(cx)),
-                                        ),
-                                )
-                            })
+                            .when(
+                                can_send && (view.text.can_attach || view.text.can_poll),
+                                |d| {
+                                    d.child(
+                                        IconButton::new("vplus", "add_circle", "More options")
+                                            .medium()
+                                            .icon_size(theme::sp(20.))
+                                            .on_click(cx.listener(
+                                                |this, e: &ClickEvent, window, cx| {
+                                                    this.plus_menu(
+                                                        e.position(),
+                                                        matches!(e, ClickEvent::Keyboard(_)),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                },
+                                            )),
+                                    )
+                                },
+                            )
                             .child(div().flex_1().min_w_0().child(self.composer.clone()))
                             .child(
                                 IconButton::new("vemoji", "mood", "Emoji")
@@ -2918,6 +3447,16 @@ pub enum ChatEvent {
 }
 
 impl gpui::EventEmitter<ChatEvent> for Chat {}
+
+pub(super) trait IntoGo {
+    fn into_go(self) -> impl Fn(usize, &mut Window, &mut App) + 'static;
+}
+
+impl<F: Fn(&usize, &mut Window, &mut App) + 'static> IntoGo for F {
+    fn into_go(self) -> impl Fn(usize, &mut Window, &mut App) + 'static {
+        move |n, w, cx| self(&n, w, cx)
+    }
+}
 
 pub(super) trait IntoDismiss {
     fn into_dismiss(self) -> impl Fn(&mut Window, &mut App) + 'static;
@@ -3010,6 +3549,7 @@ impl Render for Chat {
         let panel = self
             .panel
             .map(|p| super::panels::render(self, p, &view, window, cx));
+        let poll_dialog = self.poll_dialog(cx);
         let lightbox = self.lightbox.clone().and_then(|(keys, at)| {
             let images: Vec<Arc<RenderImage>> = keys
                 .iter()
@@ -3018,22 +3558,78 @@ impl Render for Chat {
                     _ => None,
                 })
                 .collect();
-            (!images.is_empty()).then(|| {
-                let shown = images[at.min(images.len() - 1)].clone();
-                let size = shown.size(0);
-                let (w, h) = media::fit(size.width.0 as f32, size.height.0 as f32, 1100., 680.);
+            // Only pictures that have arrived can be shown and stepped to.
+            let ready: Vec<(Key, Arc<RenderImage>)> = keys
+                .iter()
+                .filter_map(|k| match self.pictures.get(k) {
+                    Some(Picture::Ready(i)) => Some((*k, i.clone())),
+                    _ => None,
+                })
+                .collect();
+            let _ = images;
+            (!ready.is_empty()).then(|| {
+                let wanted = keys.get(at).copied();
+                let place = ready
+                    .iter()
+                    .position(|(k, _)| Some(*k) == wanted)
+                    .unwrap_or(0);
+                let (key, shown) = ready[place].clone();
+                let name = self
+                    .messages
+                    .iter()
+                    .find(|m| m.id == key.0)
+                    .and_then(|m| m.attachments.get(key.1))
+                    .map_or_else(|| "picture".to_owned(), |a| a.name.clone());
+                let order: Vec<Key> = ready.iter().map(|(k, _)| *k).collect();
+                let all = keys.clone();
+                let menu_name = name.clone();
+                let (copy_me, save_me, menu_me) = (
+                    cx.entity().downgrade(),
+                    cx.entity().downgrade(),
+                    cx.entity().downgrade(),
+                );
                 Lightbox::new(
                     "vlightbox",
-                    img(shown)
-                        .w(theme::sp(w))
-                        .h(theme::sp(h))
-                        .rounded(theme::RADIUS_PANEL)
-                        .shadow(theme::shadow_dialog()),
+                    shown,
                     cx.listener(|this, _: &(), _, cx| {
                         this.lightbox = None;
                         cx.notify();
                     })
                     .into_dismiss(),
+                )
+                .label(name.clone())
+                .on_copy(move |_, cx| {
+                    let _ = copy_me.update(cx, |c, cx| c.copy_picture(key, cx));
+                })
+                .on_save(move |_, cx| {
+                    let _ = save_me.update(cx, |c, cx| c.save(key, &name, cx));
+                })
+                .on_menu(move |at, window, cx| {
+                    let (copy, save, name) = (menu_me.clone(), menu_me.clone(), menu_name.clone());
+                    let items = vec![
+                        Item::action("Copy picture", move |_, cx| {
+                            let _ = copy.update(cx, |c, cx| c.copy_picture(key, cx));
+                        })
+                        .icon("content_copy"),
+                        Item::action("Save picture", move |_, cx| {
+                            let _ = save.update(cx, |c, cx| c.save(key, &name, cx));
+                        })
+                        .icon("download"),
+                    ];
+                    crate::ui::context_menu::open(at, items, window, cx);
+                })
+                .paging(
+                    place,
+                    order.len(),
+                    cx.listener(move |this, next: &usize, _, cx| {
+                        if let Some(k) = order.get(*next)
+                            && let Some(i) = all.iter().position(|x| x == k)
+                        {
+                            this.lightbox = Some((all.clone(), i));
+                            cx.notify();
+                        }
+                    })
+                    .into_go(),
                 )
                 .into_any_element()
             })
@@ -3155,6 +3751,7 @@ impl Render for Chat {
                     .children(panel),
             )
             .children(lightbox)
+            .children(poll_dialog)
             .into_any_element()
     }
 }
@@ -3416,7 +4013,7 @@ mod tests {
         let found = chat.read_with(cx, |c, _| c.picker.clone().unwrap().0);
         assert!(found.len() > 1);
         cx.simulate_keystrokes("down enter");
-        assert_eq!(text(&chat, cx), format!("\u{1f600} é {}", found[1].1));
+        assert_eq!(text(&chat, cx), format!("\u{1f600} é {}", found[1].insert));
         assert!(sent(&chat, cx).is_empty());
         cx.simulate_input(":sm");
         cx.simulate_keystrokes("escape enter");

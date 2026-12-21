@@ -467,8 +467,6 @@ pub struct Community {
     /// The voice channel another of this person's devices took voice to.
     /// Joining a channel here takes voice back.
     pub elsewhere: Option<String>,
-    /// People whose devices changed since their code was last confirmed.
-    pub keys_changed: Vec<u64>,
     pub emojis: Vec<Emoji>,
     /// Own code and devices, and the last code asked for.
     pub security: Security,

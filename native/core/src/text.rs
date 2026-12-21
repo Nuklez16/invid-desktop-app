@@ -75,6 +75,8 @@ pub struct TextView {
     pub write_ok: bool,
     pub can_manage: bool,
     pub can_react: bool,
+    /// Polls may be posted here (`poll.create`, on a server that has polls).
+    pub can_poll: bool,
     /// The last thing that went wrong, in words for the person.
     pub notice: Option<String>,
     /// The server keeps a history device: its operator can read text history.
@@ -110,6 +112,100 @@ pub struct Message {
     /// with `voice::Command::media`.
     pub attachments: Vec<Attachment>,
     pub content: Content,
+    /// A poll posted in place of a message: not encrypted, and who voted
+    /// for what is public, as Discord's.
+    pub poll: Option<Poll>,
+}
+
+/// A poll as the server reports it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Poll {
+    pub question: String,
+    /// More than one answer may be chosen.
+    pub multi: bool,
+    /// When it closes, in ms since the epoch.
+    pub ends_at: u64,
+    /// Closed: past `ends_at`, or ended early.
+    pub ended: bool,
+    pub answers: Vec<PollAnswer>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PollAnswer {
+    pub text: String,
+    /// Who chose it, in the order they voted.
+    pub voters: Vec<u64>,
+}
+
+impl Poll {
+    /// The most answers a poll has, and the longest question and answer.
+    pub const MAX_ANSWERS: usize = 10;
+    pub const MAX_QUESTION: usize = 300;
+    pub const MAX_ANSWER: usize = 55;
+    /// The durations a poll may run for, in hours.
+    pub const HOURS: [u32; 7] = [1, 4, 8, 24, 72, 168, 336];
+
+    fn parse(value: &Value) -> Option<Self> {
+        let answers = value["answers"]
+            .as_array()?
+            .iter()
+            .map(|a| PollAnswer {
+                text: a["text"].as_str().unwrap_or("").to_owned(),
+                voters: (a["voters"].as_array().into_iter().flatten())
+                    .filter_map(crate::community::user_id)
+                    .collect(),
+            })
+            .collect();
+        Some(Self {
+            question: value["question"].as_str()?.to_owned(),
+            multi: value["multi"] == true,
+            ends_at: value["endsAt"].as_u64().unwrap_or(0),
+            ended: value["ended"] == true,
+            answers,
+        })
+    }
+
+    /// The answers `user` chose.
+    pub fn chosen(&self, user: u64) -> Vec<usize> {
+        (self.answers.iter().enumerate())
+            .filter(|(_, a)| a.voters.contains(&user))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// How many people voted, each counted once however many answers.
+    pub fn voters(&self) -> usize {
+        let mut all: Vec<u64> = self
+            .answers
+            .iter()
+            .flat_map(|a| a.voters.iter().copied())
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        all.len()
+    }
+
+    /// Closed by now, by `ended` or by the clock (`now` in ms).
+    pub fn closed(&self, now: u64) -> bool {
+        self.ended || (self.ends_at > 0 && now >= self.ends_at)
+    }
+}
+
+/// A poll to post (`poll.create`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewPoll {
+    pub question: String,
+    pub answers: Vec<String>,
+    pub multi: bool,
+    pub hours: u32,
+}
+
+impl NewPoll {
+    fn record(&self, channel: &str) -> Value {
+        json!({"op":"poll.create","channelId":channel,"question":self.question.trim(),
+            "answers":self.answers.iter().map(|a| a.trim()).collect::<Vec<_>>(),
+            "multi":self.multi,"hours":self.hours})
+    }
 }
 
 /// The most people listed for one reaction.
@@ -135,6 +231,42 @@ pub struct Attachment {
     pub size: usize,
     /// The sender's file name, cleaned for display; never a path.
     pub name: String,
+    /// Set for a recorded voice message, shown as direct messages show one.
+    pub voice: Option<VoiceInfo>,
+}
+
+/// A voice message's length and waveform (as direct messages carry them:
+/// up to 64 peaks from 0 to 100).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct VoiceInfo {
+    #[serde(rename = "durationMs")]
+    pub duration_ms: u32,
+    #[serde(default, deserialize_with = "peaks")]
+    pub waveform: Vec<u8>,
+}
+
+/// At most 64 peaks of at most 100; anything else is dropped.
+fn peaks<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<u8>, D::Error> {
+    // Read whole first, so a malformed list never upsets the rest.
+    let raw: Vec<u64> = serde_json::from_value(Value::deserialize(d)?).unwrap_or_default();
+    Ok(if raw.len() <= 64 {
+        raw.into_iter().map(|v| v.min(100) as u8).collect()
+    } else {
+        Vec::new()
+    })
+}
+
+/// A voice message to send: Ogg Opus, its length and waveform.
+#[derive(Clone)]
+pub struct VoiceUpload {
+    pub ogg: Vec<u8>,
+    pub info: VoiceInfo,
+}
+
+impl std::fmt::Debug for VoiceUpload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "VoiceUpload({} bytes, {:?})", self.ogg.len(), self.info)
+    }
 }
 
 /// An attachment's decrypted bytes, held in memory only and wiped when the
@@ -247,7 +379,14 @@ pub enum Write {
 pub enum Action {
     Delete,
     Pin(bool),
-    Reaction { emoji: String, add: bool },
+    Reaction {
+        emoji: String,
+        add: bool,
+    },
+    /// Vote in a poll with these answers; none removes the vote.
+    Vote(Vec<usize>),
+    /// Close a poll early.
+    EndPoll,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -307,6 +446,8 @@ pub enum Request {
     Threads(String, Threads),
     Pins(String, bool),
     Act(String, u64, Action),
+    /// Post a poll in a channel.
+    Poll(String, NewPoll),
     Open(String, Option<String>),
     Older(String),
     Mark(String, u64),
@@ -315,6 +456,8 @@ pub enum Request {
         body: String,
         mode: Write,
         paths: Vec<PathBuf>,
+        /// A recorded voice message, sent in place of `paths`.
+        voice: Option<VoiceUpload>,
     },
 }
 
@@ -498,6 +641,11 @@ fn action_record(open: &Open, id: u64, action: Action, me: u64) -> Option<Value>
         Action::Reaction { emoji, add } => Some(
             json!({"op":if add {"reaction.add"} else {"reaction.remove"},"messageId":id,"emoji":emoji}),
         ),
+        Action::Vote(answers) => (!message["poll"].is_null())
+            .then(|| json!({"op":"poll.vote","messageId":id,"answers":answers})),
+        Action::EndPoll => {
+            (!message["poll"].is_null()).then(|| json!({"op":"poll.end","messageId":id}))
+        }
     }
 }
 
@@ -1075,6 +1223,26 @@ impl Text {
                     shared.publish();
                 });
             }
+            Request::Poll(channel, poll) => {
+                let record = poll.record(&channel);
+                self.spawn(async move {
+                    let error = match shared.ask(record).await {
+                        Ok(r) if r["ok"] == true => None,
+                        Ok(r) => Some(
+                            r["message"]
+                                .as_str()
+                                .unwrap_or("The poll wasn't posted.")
+                                .to_owned(),
+                        ),
+                        Err(Fail(text)) => Some(text),
+                    };
+                    if let Some(open) = shared.lock().open.as_mut().filter(|o| o.channel == channel)
+                    {
+                        open.notice = error;
+                    }
+                    shared.publish();
+                });
+            }
             Request::Search(input, scope) => {
                 let run = {
                     let mut state = shared.lock();
@@ -1201,9 +1369,10 @@ impl Text {
                 body,
                 mode,
                 paths,
+                voice,
             } => {
                 let body = body.trim().to_owned();
-                if body.is_empty() && paths.is_empty() {
+                if body.is_empty() && paths.is_empty() && voice.is_none() {
                     return;
                 }
                 let owner = {
@@ -1223,7 +1392,7 @@ impl Text {
                     let result = if body.chars().count() > MAX_BODY {
                         fail("The message is too long.")
                     } else {
-                        shared.send(&channel, &body, mode, paths).await
+                        shared.send(&channel, &body, mode, paths, voice).await
                     };
                     let mut state = shared.lock();
                     if let Some(open) = state
@@ -1456,6 +1625,7 @@ impl Shared {
             write_ok: open.write_ok,
             can_manage: false,
             can_react: false,
+            can_poll: false,
             notice: open.notice.clone(),
             operator_reads: state.history.is_some(),
             search: state.search.clone(),
@@ -1501,6 +1671,7 @@ impl Shared {
             reactors: Vec::new(),
             attachments: Vec::new(),
             content: Content::Unreadable,
+            poll: None,
         };
         for r in message["reactions"].as_array().into_iter().flatten() {
             let (Some(ids), Some(emoji)) = (r["userIds"].as_array(), r["emoji"].as_str()) else {
@@ -1520,6 +1691,12 @@ impl Shared {
         }
         if message["deleted"] == true {
             line.content = Content::Deleted;
+            return (line, false);
+        }
+        if let Some(poll) = Poll::parse(&message["poll"]) {
+            // Its body is the line older clients show in its place.
+            line.content = Content::Unencrypted(poll.question.clone());
+            line.poll = Some(poll);
             return (line, false);
         }
         if message["sealed"].is_null() {
@@ -1585,6 +1762,7 @@ impl Shared {
                         mime: f.mime().to_owned(),
                         size: f.size(),
                         name: f.display_name(),
+                        voice: f.voice(),
                     })
                 })
                 .collect();
@@ -1912,9 +2090,7 @@ impl Shared {
         let generation = match negotiation.outcome(&state) {
             Some(Some(generation)) => generation,
             Some(None) => {
-                return fail(
-                    "Encryption could not be confirmed. Check device security codes and retry.",
-                );
+                return fail("Encryption could not be confirmed. Try again in a moment.");
             }
             None => return fail("The channel's devices haven't confirmed encryption yet."),
         };
@@ -2004,12 +2180,16 @@ impl Shared {
         body: &str,
         mode: Write,
         paths: Vec<PathBuf>,
+        voice: Option<VoiceUpload>,
     ) -> Result<()> {
         let original = self.original(channel, mode)?;
-        if original.is_some() && !paths.is_empty() {
+        if original.is_some() && (!paths.is_empty() || voice.is_some()) {
             return fail("Cannot add attachments to an edit.");
         }
-        let files = self.media.upload(channel, paths).await?;
+        let files = match voice {
+            Some(v) => vec![self.media.upload_voice(channel, v.ogg, v.info).await?],
+            None => self.media.upload(channel, paths).await?,
+        };
         let ids: Vec<_> = files.iter().map(|f| f.id.clone()).collect();
         let descriptors = Zeroizing::new(
             serde_json::to_string(&files).map_err(|_| Fail("Invalid attachments.".into()))?,
@@ -2400,6 +2580,104 @@ mod tests {
         assert!(action_record(&open, 43, Action::Pin(false), 7).is_none());
         open.pins.as_mut().unwrap()[0]["deleted"] = json!(true);
         assert!(action_record(&open, 42, Action::Pin(false), 7).is_none());
+    }
+
+    #[test]
+    fn polls_read_their_votes_and_send_discord_like_ops() {
+        let raw = json!({
+            "question": "Lunch?",
+            "multi": true,
+            "endsAt": 5000,
+            "ended": false,
+            "answers": [
+                {"text": "Pizza", "voters": [7, 9]},
+                {"text": "Soup", "voters": [9]},
+                {"text": "Salad", "voters": []}
+            ]
+        });
+        let poll = Poll::parse(&raw).unwrap();
+        assert_eq!(poll.question, "Lunch?");
+        assert!(poll.multi);
+        assert_eq!(poll.chosen(9), vec![0, 1]);
+        assert_eq!(poll.chosen(8), Vec::<usize>::new());
+        // Two people voted, however many answers each chose.
+        assert_eq!(poll.voters(), 2);
+        assert!(!poll.closed(4999));
+        assert!(poll.closed(5000));
+        assert!(Poll::parse(&json!(null)).is_none());
+
+        let new = NewPoll {
+            question: "Lunch?".into(),
+            answers: vec!["Pizza".into(), "Soup".into()],
+            multi: false,
+            hours: 24,
+        };
+        assert_eq!(
+            new.record("c1"),
+            json!({"op":"poll.create","channelId":"c1","question":"Lunch?",
+                   "answers":["Pizza","Soup"],"multi":false,"hours":24})
+        );
+
+        let mut open = Open {
+            saving: false,
+            thread: None,
+            parent: None,
+            threads: None,
+            archived: false,
+            listing: None,
+            pins: None,
+            pin_request: None,
+            owner: Arc::new(()),
+            before: None,
+            channel: "c1".into(),
+            raw: BTreeMap::new(),
+            live: HashMap::new(),
+            notice: None,
+            loading: false,
+            sending: false,
+            completed: 0,
+            write_ok: false,
+        };
+        open.raw
+            .insert(5, json!({"id": 5, "author": {"id": 7}, "poll": raw}));
+        open.raw.insert(6, json!({"id": 6, "author": {"id": 7}}));
+        assert_eq!(
+            action_record(&open, 5, Action::Vote(vec![1]), 9),
+            Some(json!({"op":"poll.vote","messageId":5,"answers":[1]}))
+        );
+        assert_eq!(
+            action_record(&open, 5, Action::Vote(Vec::new()), 9),
+            Some(json!({"op":"poll.vote","messageId":5,"answers":[]}))
+        );
+        assert_eq!(
+            action_record(&open, 5, Action::EndPoll, 7),
+            Some(json!({"op":"poll.end","messageId":5}))
+        );
+        // Not a poll: nothing to vote in.
+        assert!(action_record(&open, 6, Action::Vote(vec![0]), 9).is_none());
+        assert!(action_record(&open, 6, Action::EndPoll, 7).is_none());
+    }
+
+    #[test]
+    fn voice_messages_carry_their_length_and_waveform() {
+        let info: VoiceInfo =
+            serde_json::from_value(json!({"durationMs": 4200, "waveform": [0, 50, 250]})).unwrap();
+        assert_eq!(info.duration_ms, 4200);
+        // Peaks are at most 100.
+        assert_eq!(info.waveform, vec![0, 50, 100]);
+        let long: VoiceInfo =
+            serde_json::from_value(json!({"durationMs": 1, "waveform": vec![1; 65]})).unwrap();
+        assert!(long.waveform.is_empty());
+        let bad: VoiceInfo =
+            serde_json::from_value(json!({"durationMs": 1, "waveform": "x"})).unwrap();
+        assert!(bad.waveform.is_empty());
+        let text: VoiceInfo =
+            serde_json::from_str(r#"{"waveform": "x", "durationMs": 9}"#).unwrap();
+        assert_eq!((text.duration_ms, text.waveform.len()), (9, 0));
+        assert_eq!(
+            serde_json::to_value(&info).unwrap(),
+            json!({"durationMs": 4200, "waveform": [0, 50, 100]})
+        );
     }
 
     #[test]

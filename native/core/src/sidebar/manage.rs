@@ -129,7 +129,7 @@ impl NumberField {
     }
 }
 
-pub const CHANNEL_PERMISSIONS: [(&str, &str, bool); 11] = [
+pub const CHANNEL_PERMISSIONS: [(&str, &str, bool); 12] = [
     ("channel.view", "View channel", false),
     ("voice.connect", "Connect to voice", true),
     ("voice.speak", "Speak", true),
@@ -137,6 +137,7 @@ pub const CHANNEL_PERMISSIONS: [(&str, &str, bool); 11] = [
     ("text.send", "Send messages", false),
     ("text.attach", "Attach and upload files", false),
     ("text.react", "Add reactions", false),
+    ("poll.create", "Create polls", false),
     (
         "text.mentionEveryone",
         "Mention everyone and all roles",

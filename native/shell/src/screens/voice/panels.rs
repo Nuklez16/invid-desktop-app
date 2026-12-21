@@ -1225,27 +1225,46 @@ fn member_item(
                                     .flex()
                                     .items_center()
                                     .gap(theme::sp(4.))
+                                    .max_w(theme::sp(84.))
                                     .h(theme::sp(20.))
-                                    .pl(theme::sp(6.))
-                                    .pr(theme::sp(7.))
+                                    .px(theme::sp(6.))
                                     .rounded_full()
                                     .border_1()
                                     .border_color(theme::CONTROL_BORDER)
                                     .text_size(theme::sp(11.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::TEXT_2)
-                                    .child(div().size(theme::sp(6.)).rounded_full().bg(dot))
-                                    .child(role),
+                                    .whitespace_nowrap()
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .size(theme::sp(6.))
+                                            .rounded_full()
+                                            .bg(dot),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .child(role),
+                                    ),
                             )
                             .when(more > 0, |d| {
                                 d.child(
+                                    // `.vmrow__role--more`
                                     div()
+                                        .flex()
+                                        .items_center()
                                         .h(theme::sp(20.))
                                         .px(theme::sp(6.))
                                         .rounded_full()
                                         .border_1()
                                         .border_color(theme::CONTROL_BORDER)
                                         .text_size(theme::sp(11.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::TEXT_3)
+                                        .whitespace_nowrap()
                                         .child(format!("+{more}")),
                                 )
                             }),

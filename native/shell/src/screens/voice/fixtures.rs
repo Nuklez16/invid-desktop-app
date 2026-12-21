@@ -86,6 +86,7 @@ pub fn message(
             verified: true,
             attachments: 0,
         },
+        poll: None,
     }
 }
 
@@ -264,6 +265,7 @@ pub fn reply_messages(second: bool) -> Vec<Message> {
         mime: "image/png".into(),
         size: 68,
         name: "dot.png".into(),
+        voice: None,
     }];
     if let Content::Text { attachments, .. } = &mut picture.content {
         *attachments = 1;
@@ -274,6 +276,7 @@ pub fn reply_messages(second: bool) -> Vec<Message> {
         mime: "audio/wav".into(),
         size: 48,
         name: "beep.wav".into(),
+        voice: None,
     }];
     if let Content::Text { attachments, .. } = &mut sound.content {
         *attachments = 1;

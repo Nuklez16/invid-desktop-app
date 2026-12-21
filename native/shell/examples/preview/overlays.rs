@@ -1,16 +1,13 @@
 //! Overlay states, each drawn over the gallery.
 use crate::gallery::Gallery;
 use gpui::{
-    AnyView, App, AppContext, Context, Entity, IntoElement, Render, Window, div, img, point,
-    prelude::*, px,
+    AnyView, App, AppContext, Context, Entity, IntoElement, Render, Window, div, point, prelude::*,
+    px,
 };
-use invid_shell::{
-    assets, theme,
-    ui::{
-        Confirm, ConfirmDialog, Lightbox,
-        context_menu::{self, Item},
-        toast::{self, Toast},
-    },
+use invid_shell::ui::{
+    Confirm, ConfirmDialog, Lightbox,
+    context_menu::{self, Item},
+    toast::{self, Toast},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -49,10 +46,7 @@ impl Render for Over {
             .when(self.open && self.kind == Kind::Lightbox, |d| {
                 d.child(Lightbox::new(
                     "viewer",
-                    img(assets::DEFAULT_AVATAR)
-                        .size(px(480.))
-                        .rounded(theme::RADIUS_PANEL)
-                        .shadow(theme::shadow_dialog()),
+                    crate::messages::photo().1,
                     close.clone(),
                 ))
             })

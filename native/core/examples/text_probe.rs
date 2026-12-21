@@ -11,7 +11,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use invid_core::{
     migration::NativeProfile,
     session::{Error, Feed, Update, View},
-    text::{Action, Content, MediaKind, Threads, Write},
+    text::{Action, Content, MediaKind, NewPoll, Threads, VoiceInfo, VoiceUpload, Write},
     voice::Command,
 };
 use invid_engine::{handoff, identity};
@@ -45,9 +45,31 @@ struct Peer {
     view: View,
     _root: tempfile::TempDir,
     _profile: Arc<NativeProfile>,
+    synced: u32,
 }
 
 impl Peer {
+    /// Change the notification settings and wait until the session has
+    /// applied them, so messages sent next are judged by the new ones. A
+    /// search with an unknown filter is handled after them and answers at
+    /// once.
+    async fn notify(
+        &mut self,
+        settings: invid_core::voice_settings::ServerNotify,
+    ) -> Result<(), Error> {
+        self.synced += 1;
+        let marker = format!("has:applied{}", self.synced);
+        self.feed.voice(Command::Notify(settings));
+        self.feed.voice(Command::Search(marker.clone()));
+        self.until("notification settings applied", 20, |v| {
+            v.text.search.query == marker && v.text.search.error.is_some()
+        })
+        .await?;
+        self.feed.voice(Command::ClearSearch);
+        self.until("search cleared", 20, |v| v.text.search.query.is_empty())
+            .await
+    }
+
     /// The first view within `seconds` that satisfies `done`.
     async fn until(
         &mut self,
@@ -157,6 +179,7 @@ async fn connect(fixture: &Fixture, index: usize) -> Result<Peer, Error> {
         view,
         _root: root,
         _profile: profile,
+        synced: 0,
     })
 }
 
@@ -292,6 +315,119 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
         v.text.pins.as_ref().is_some_and(|p| p.is_empty())
     })
     .await?;
+
+    // Polls: in plain text on the server, with who chose what.
+    assert!(a.view.text.can_poll);
+    a.feed.voice(Command::Poll(
+        channel.clone(),
+        NewPoll {
+            question: "Which map?".into(),
+            answers: vec!["Harbour".into(), "Foundry".into()],
+            multi: false,
+            hours: 1,
+        },
+    ));
+    b.until("the poll", 30, |v| {
+        v.text
+            .messages
+            .iter()
+            .any(|m| m.poll.as_ref().is_some_and(|p| p.question == "Which map?"))
+    })
+    .await?;
+    let poll = b
+        .view
+        .text
+        .messages
+        .iter()
+        .find(|m| m.poll.is_some())
+        .unwrap()
+        .clone();
+    assert_eq!(poll.author_id, first);
+    assert_eq!(poll.content, Content::Unencrypted("Which map?".into()));
+    let ends = poll.poll.as_ref().unwrap().ends_at;
+    assert!(ends > poll.created_at && ends - poll.created_at <= 3_600_000 + 5_000);
+    b.feed.voice(Command::ActText(
+        channel.clone(),
+        poll.id,
+        Action::Vote(vec![1]),
+    ));
+    let voted = |v: &View, answer: usize, who: &[u64]| {
+        v.text.messages.iter().any(|m| {
+            m.poll
+                .as_ref()
+                .is_some_and(|p| p.answers.get(answer).is_some_and(|x| x.voters == who))
+        })
+    };
+    a.until("b's vote", 20, |v| voted(v, 1, &[second])).await?;
+    b.feed.voice(Command::ActText(
+        channel.clone(),
+        poll.id,
+        Action::Vote(vec![0]),
+    ));
+    a.until("b's changed vote", 20, |v| {
+        voted(v, 0, &[second]) && voted(v, 1, &[])
+    })
+    .await?;
+    // One answer only: two are refused, and the vote stands.
+    b.feed.voice(Command::ActText(
+        channel.clone(),
+        poll.id,
+        Action::Vote(vec![0, 1]),
+    ));
+    b.until("refused double vote", 20, |v| v.text.notice.is_some())
+        .await?;
+    a.feed
+        .voice(Command::ActText(channel.clone(), poll.id, Action::EndPoll));
+    b.until("the poll closed", 20, |v| {
+        v.text
+            .messages
+            .iter()
+            .any(|m| m.poll.as_ref().is_some_and(|p| p.ended) && voted(v, 0, &[second]))
+    })
+    .await?;
+    b.feed.voice(Command::ActText(
+        channel.clone(),
+        poll.id,
+        Action::Vote(Vec::new()),
+    ));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    a.until("a closed poll keeps its votes", 5, |v| {
+        voted(v, 0, &[second])
+    })
+    .await?;
+
+    // A voice message: Ogg Opus with its length and waveform, sealed with
+    // the attachment's details.
+    let mut ogg = b"OggS".to_vec();
+    ogg.resize(600, 7);
+    a.feed.voice(Command::SendVoice(
+        channel.clone(),
+        Write::New,
+        VoiceUpload {
+            ogg,
+            info: VoiceInfo {
+                duration_ms: 3_400,
+                waveform: vec![10, 60, 100],
+            },
+        },
+    ));
+    b.until("the voice message", 60, |v| {
+        v.text.messages.iter().any(|m| {
+            m.author_id == first
+                && m.attachments.first().is_some_and(|x| {
+                    x.kind == MediaKind::Audio
+                        && x.voice
+                            == Some(VoiceInfo {
+                                duration_ms: 3_400,
+                                waveform: vec![10, 60, 100],
+                            })
+                })
+        })
+    })
+    .await?;
+    // The server takes eight messages a member in ten seconds; let a's
+    // window clear so the checks below aren't refused as spam.
+    tokio::time::sleep(Duration::from_secs(11)).await;
     println!("Exchanged");
 
     // A newcomer has no wrap for epoch 1: a member shares it on request.
@@ -492,10 +628,11 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
     use invid_core::voice_settings::{ChannelNotify, NotifyLevel, ServerNotify};
     let unread = |v: &View| v.text.badges.get(&child).map_or(0, |b| b.unread);
     let before = unread(&b.view);
-    b.feed.voice(Command::Notify(ServerNotify {
+    b.notify(ServerNotify {
         level: NotifyLevel::Nothing,
         ..Default::default()
-    }));
+    })
+    .await?;
     a.feed.voice(Command::SendText {
         channel: child.clone(),
         body: "quiet <@12>".into(),
@@ -511,16 +648,17 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
             muted: true,
         },
     );
-    b.feed.voice(Command::Notify(muted));
+    b.notify(muted).await?;
     a.feed.voice(Command::SendText {
         channel: child.clone(),
         body: "muted <@12>".into(),
     });
     tokio::time::sleep(Duration::from_secs(3)).await;
-    b.feed.voice(Command::Notify(ServerNotify {
+    b.notify(ServerNotify {
         level: NotifyLevel::All,
         ..Default::default()
-    }));
+    })
+    .await?;
     a.feed.voice(Command::SendText {
         channel: child.clone(),
         body: "plain words".into(),

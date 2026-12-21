@@ -844,13 +844,7 @@ pub fn signal_label(q: &Quality) -> Option<String> {
 }
 
 /// What a person's row says to a screen reader (`MemberRow`'s status).
-pub fn member_status(
-    m: &Member,
-    elsewhere: bool,
-    timed_out: bool,
-    speaking: bool,
-    keys_changed: bool,
-) -> String {
+pub fn member_status(m: &Member, elsewhere: bool, timed_out: bool, speaking: bool) -> String {
     let parts: Vec<&str> = [
         (elsewhere, "in voice on your other device, not this one"),
         (m.away, "away"),
@@ -859,7 +853,6 @@ pub fn member_status(
         (m.deafened, "deafened"),
         (m.muted && !m.deafened, "muted"),
         (speaking, "talking"),
-        (keys_changed, "security keys changed"),
     ]
     .into_iter()
     .filter_map(|(on, s)| on.then_some(s))

@@ -318,27 +318,6 @@ impl Moderation {
         true
     }
 
-    pub(crate) fn log_security(&mut self, view: &mut View, users: &[u64]) {
-        for id in users {
-            let who = view
-                .members
-                .iter()
-                .find(|member| member.id == *id)
-                .map(|member| LogWho {
-                    id: member.id,
-                    name: clean(&member.username),
-                });
-            let text = if who.is_some() {
-                "'s security keys changed. Check their security code."
-            } else {
-                "Someone's security keys changed. Check their security code."
-            };
-            view.board
-                .log
-                .push_about(LogKind::People, "warning", who, text.into());
-        }
-    }
-
     pub(super) fn log_poke(&mut self, view: &mut View) {
         if let Some(poke) = view.board.pokes.last() {
             view.board

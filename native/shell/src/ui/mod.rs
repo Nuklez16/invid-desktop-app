@@ -31,6 +31,7 @@ pub mod text_field;
 pub mod toast;
 pub mod tooltip;
 pub mod video_player;
+pub mod voice_note;
 
 pub use alert::Alert;
 pub use avatar::{Avatar, Presence};
