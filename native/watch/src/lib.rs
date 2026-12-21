@@ -146,9 +146,16 @@ pub fn serve() -> std::io::Result<String> {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-                let mut head = [0u8; 2048];
-                let n = stream.read(&mut head).unwrap_or(0);
-                let request = String::from_utf8_lossy(&head[..n]);
+                // The request line and headers, which may come in pieces.
+                let mut head = Vec::with_capacity(1024);
+                let mut chunk = [0u8; 1024];
+                while head.len() < 8192 && !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let request = String::from_utf8_lossy(&head);
                 let page = request.starts_with("GET / ") || request.starts_with("GET /? ");
                 let (status, body) = if page {
                     ("200 OK", PAGE)
@@ -163,6 +170,8 @@ pub fn serve() -> std::io::Result<String> {
                      Connection: close\r\n\r\n{body}",
                     body.len()
                 );
+                // Close after the answer is out, not with a reset.
+                let _ = stream.shutdown(std::net::Shutdown::Write);
             }
         })?;
     Ok(format!("http://127.0.0.1:{port}/"))
