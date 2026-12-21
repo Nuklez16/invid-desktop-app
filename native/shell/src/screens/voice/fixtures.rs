@@ -343,6 +343,11 @@ pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
         "voice-server" | "voice-switcher" => {
             (servers(), Some(live(Some(server_view()), None)), None)
         }
+        "voice-watch" | "voice-watch-queue" | "voice-watch-viewer" | "voice-watch-join" => {
+            let mut view = server_view();
+            view.voice.watch = Box::new(watch_view(state));
+            (servers(), Some(live(Some(view), None)), None)
+        }
         "voice-bar-muted"
         | "voice-bar-muted-hover"
         | "voice-bar-deafened"
@@ -639,8 +644,84 @@ pub fn states() -> Vec<&'static str> {
         .collect()
 }
 
+/// Watch together in Lobby: ben (this device) in control, or ana with ben
+/// watching, or ana's session ben hasn't joined.
+fn watch_view(state: &str) -> invid_core::watch::View {
+    use invid_core::watch::{Item, Session, View};
+    let item = |id: &str, media: &str, title: &str, by: u64| Item {
+        id: id.into(),
+        provider: "youtube".into(),
+        media_id: media.into(),
+        url: format!("https://www.youtube.com/watch?v={media}"),
+        title: title.into(),
+        added_by: by,
+    };
+    let queue = if state == "voice-watch-queue" {
+        vec![
+            item("w2", "aqz-KE-bpKQ", "Big Buck Bunny 60fps 4K", BEN),
+            Item {
+                id: "w3".into(),
+                provider: "soundcloud".into(),
+                media_id: "forss/flickermood".into(),
+                url: "https://soundcloud.com/forss/flickermood".into(),
+                title: "Flickermood by Forss".into(),
+                added_by: BEN,
+            },
+            item(
+                "w4",
+                "M7lc1UVf-VE",
+                "YouTube Developers Live: Embedded Web Player",
+                BEN,
+            ),
+        ]
+    } else {
+        Vec::new()
+    };
+    let (controller, viewers) = match state {
+        "voice-watch-viewer" => (ANA, vec![ANA, BEN]),
+        "voice-watch-join" => (ANA, vec![ANA]),
+        _ => (BEN, vec![BEN, ANA]),
+    };
+    View {
+        channel: Some("lobby".into()),
+        session: Some(Session {
+            controller_id: controller,
+            viewers,
+            current: Some(item(
+                "w1",
+                "M7lc1UVf-VE",
+                "Ranked scrim highlights — week 12",
+                controller,
+            )),
+            playing: false,
+            position_ms: 83_000,
+            at_ms: 0,
+            queue,
+        }),
+        can_start: true,
+        can_take: false,
+        notices: if state == "voice-watch-join" {
+            vec![invid_core::watch::Notice {
+                serial: 1,
+                channel: "lobby".into(),
+                started: true,
+                user: ANA,
+                title: "Ranked scrim highlights — week 12".into(),
+                item: "w1".into(),
+            }]
+        } else {
+            Vec::new()
+        },
+        ..Default::default()
+    }
+}
+
 /// The voice states the preview can show.
-pub const STATES: [&str; 26] = [
+pub const STATES: [&str; 30] = [
+    "voice-watch",
+    "voice-watch-queue",
+    "voice-watch-viewer",
+    "voice-watch-join",
     "voice-empty",
     "voice-channel-menu",
     "voice-bookmarks",

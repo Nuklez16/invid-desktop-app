@@ -1,0 +1,403 @@
+//! Watch together's player: YouTube's and SoundCloud's own embedded players
+//! in a web view, steered by the app.
+//!
+//! The page ([`PAGE`]) is served from 127.0.0.1, because the providers'
+//! embeds refuse a page without a web origin. On Windows the web view is a
+//! child of the app's window ([`windows::Embedded`]); on Linux it is the
+//! invid-watch program's own window ([`linux::Helper`]), so the app never
+//! links WebKitGTK and runs without it.
+
+use serde::{Deserialize, Serialize};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+
+/// The player page.
+pub const PAGE: &str = include_str!("player.html");
+
+/// What to play, and from where.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Load {
+    /// "youtube" or "soundcloud".
+    pub provider: String,
+    pub media_id: String,
+    pub url: String,
+    pub start_ms: u64,
+    pub playing: bool,
+}
+
+/// A command to the player.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Command {
+    Load(Load),
+    /// Play from this position.
+    Play(u64),
+    /// Pause at this position.
+    Pause(u64),
+    Seek(u64),
+    /// 0 to 100.
+    Volume(u8),
+    Stop(bool),
+    /// Linux: the window's title.
+    Title(String),
+    /// Linux: bring the window forward.
+    Show(bool),
+    /// Linux: close the window and end the program.
+    Quit(bool),
+}
+
+impl Command {
+    /// The page's form of it, for `invid.run`.
+    pub fn script(&self) -> Option<String> {
+        match self {
+            Command::Title(_) | Command::Show(_) | Command::Quit(_) => None,
+            command => serde_json::to_string(command)
+                .ok()
+                .map(|json| format!("window.invid && window.invid.run({json});")),
+        }
+    }
+}
+
+/// What the player tells the app.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// The page is up and can take commands.
+    Loaded,
+    /// The item is loaded and positioned.
+    Ready,
+    /// Where playback is, and how long the item is (0 for live or unknown).
+    Time {
+        ms: u64,
+        playing: bool,
+        duration: u64,
+    },
+    Ended,
+    /// The item can't be played here (embedding off, removed, region).
+    Error(String),
+    /// The person pressed play, pause or seeked in the provider's controls.
+    UserPlay(u64),
+    UserPause(u64),
+    UserSeek(u64),
+    /// The player window was closed (Linux), or the player couldn't start.
+    Closed(Option<String>),
+}
+
+impl Event {
+    /// Reads one message from the page.
+    pub fn parse(message: &str) -> Option<Event> {
+        let value: serde_json::Value = serde_json::from_str(message).ok()?;
+        let ms = value["ms"].as_f64().map(|v| v.max(0.0) as u64).unwrap_or(0);
+        if value["loaded"] == true {
+            Some(Event::Loaded)
+        } else if value["ready"] == true {
+            Some(Event::Ready)
+        } else if value["ended"] == true {
+            Some(Event::Ended)
+        } else if let Some(time) = value["time"].as_f64() {
+            Some(Event::Time {
+                ms: time.max(0.0) as u64,
+                playing: value["playing"] == true,
+                duration: value["duration"].as_f64().map_or(0, |d| d.max(0.0) as u64),
+            })
+        } else if let Some(error) = value["error"].as_str() {
+            Some(Event::Error(error.into()))
+        } else if let Some(closed) = value.get("closed") {
+            Some(Event::Closed(closed.as_str().map(str::to_owned)))
+        } else {
+            match value["user"].as_str()? {
+                "play" => Some(Event::UserPlay(ms)),
+                "pause" => Some(Event::UserPause(ms)),
+                "seek" => Some(Event::UserSeek(ms)),
+                _ => None,
+            }
+        }
+    }
+
+    /// The same, for the Linux program to pass on.
+    pub fn message(&self) -> String {
+        let value = match self {
+            Event::Loaded => serde_json::json!({"loaded":true}),
+            Event::Ready => serde_json::json!({"ready":true}),
+            Event::Time {
+                ms,
+                playing,
+                duration,
+            } => serde_json::json!({"time":ms,"playing":playing,"duration":duration}),
+            Event::Ended => serde_json::json!({"ended":true}),
+            Event::Error(e) => serde_json::json!({"error":e}),
+            Event::UserPlay(ms) => serde_json::json!({"user":"play","ms":ms}),
+            Event::UserPause(ms) => serde_json::json!({"user":"pause","ms":ms}),
+            Event::UserSeek(ms) => serde_json::json!({"user":"seek","ms":ms}),
+            Event::Closed(why) => serde_json::json!({"closed":why}),
+        };
+        value.to_string()
+    }
+}
+
+/// Serves [`PAGE`] on 127.0.0.1 for the life of the process; the page's
+/// address. Anything but `GET /` is refused.
+pub fn serve() -> std::io::Result<String> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    std::thread::Builder::new()
+        .name("watch-page".into())
+        .spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                // The request line and headers, which may come in pieces.
+                let mut head = Vec::with_capacity(1024);
+                let mut chunk = [0u8; 1024];
+                while head.len() < 8192 && !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let request = String::from_utf8_lossy(&head);
+                let page = request.starts_with("GET / ") || request.starts_with("GET /? ");
+                let (status, body) = if page {
+                    ("200 OK", PAGE)
+                } else {
+                    ("404 Not Found", "")
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n\
+                     Content-Length: {}\r\nCache-Control: no-store\r\n\
+                     Referrer-Policy: strict-origin-when-cross-origin\r\n\
+                     Connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                // Close after the answer is out, not with a reset.
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        })?;
+    Ok(format!("http://127.0.0.1:{port}/"))
+}
+
+#[cfg(windows)]
+pub mod windows {
+    //! The player inside the app's window, through WebView2.
+
+    use super::{Command, Event};
+    use raw_window_handle::HasWindowHandle;
+    use wry::{
+        Rect, WebView, WebViewBuilder,
+        dpi::{LogicalPosition, LogicalSize},
+    };
+
+    /// A web view over part of the app's window, in logical pixels.
+    pub struct Embedded {
+        view: WebView,
+    }
+
+    impl Embedded {
+        /// Opens the player as a child of `window`. `sink` runs on the UI
+        /// thread inside the window's message handling: it should only
+        /// queue the event.
+        pub fn new(
+            window: &impl HasWindowHandle,
+            bounds: (f32, f32, f32, f32),
+            sink: impl Fn(Event) + 'static,
+        ) -> Result<Self, String> {
+            let page = super::serve().map_err(|e| e.to_string())?;
+            let view = WebViewBuilder::new()
+                .with_url(page)
+                .with_autoplay(true)
+                .with_bounds(rect(bounds))
+                .with_background_color((0, 0, 0, 255))
+                .with_devtools(false)
+                .with_ipc_handler(move |request| {
+                    if let Some(event) = Event::parse(request.body()) {
+                        sink(event);
+                    }
+                })
+                .build_as_child(window)
+                .map_err(|e| e.to_string())?;
+            Ok(Self { view })
+        }
+
+        pub fn run(&self, command: &Command) {
+            if let Some(script) = command.script() {
+                let _ = self.view.evaluate_script(&script);
+            }
+        }
+
+        pub fn set_bounds(&self, bounds: (f32, f32, f32, f32)) {
+            let _ = self.view.set_bounds(rect(bounds));
+        }
+
+        pub fn set_visible(&self, visible: bool) {
+            let _ = self.view.set_visible(visible);
+        }
+    }
+
+    fn rect((x, y, w, h): (f32, f32, f32, f32)) -> Rect {
+        Rect {
+            position: LogicalPosition::new(x as f64, y as f64).into(),
+            size: LogicalSize::new(w.max(1.0) as f64, h.max(1.0) as f64).into(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub mod linux {
+    //! The invid-watch program: its own window, driven over stdin/stdout,
+    //! one JSON message a line.
+
+    use super::{Command, Event};
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Child, ChildStdin, Stdio};
+
+    pub struct Helper {
+        child: Child,
+        stdin: ChildStdin,
+    }
+
+    /// The program beside the app's own.
+    pub fn program() -> Option<std::path::PathBuf> {
+        let here = std::env::current_exe().ok()?;
+        let path = here.parent()?.join("invid-watch");
+        path.is_file().then_some(path)
+    }
+
+    impl Helper {
+        /// Starts the player window titled `title`. `sink` gets its events
+        /// on a reader thread, ending with `Closed`.
+        pub fn start(title: &str, sink: impl Fn(Event) + Send + 'static) -> Result<Self, String> {
+            let program = program().ok_or("The Watch together player isn't installed.")?;
+            let mut child = std::process::Command::new(program)
+                .arg("--title")
+                .arg(title)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            let stdin = child.stdin.take().ok_or("no stdin")?;
+            let stdout = child.stdout.take().ok_or("no stdout")?;
+            std::thread::Builder::new()
+                .name("watch-player".into())
+                .spawn(move || {
+                    let mut closed = false;
+                    for line in BufReader::new(stdout).lines() {
+                        let Ok(line) = line else { break };
+                        if let Some(event) = Event::parse(&line) {
+                            closed |= matches!(event, Event::Closed(_));
+                            sink(event);
+                        }
+                    }
+                    if !closed {
+                        sink(Event::Closed(None));
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(Self { child, stdin })
+        }
+
+        pub fn run(&mut self, command: &Command) {
+            if let Ok(line) = serde_json::to_string(command) {
+                let _ = writeln!(self.stdin, "{line}");
+                let _ = self.stdin.flush();
+            }
+        }
+    }
+
+    impl Drop for Helper {
+        fn drop(&mut self) {
+            self.run(&Command::Quit(true));
+            // It quits on its own; don't leave it behind if it can't.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while std::time::Instant::now() < deadline {
+                if matches!(self.child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_become_page_calls() {
+        let load = Command::Load(Load {
+            provider: "youtube".into(),
+            media_id: "M7lc1UVf-VE".into(),
+            url: "https://www.youtube.com/watch?v=M7lc1UVf-VE".into(),
+            start_ms: 1500,
+            playing: true,
+        });
+        assert_eq!(
+            load.script().unwrap(),
+            "window.invid && window.invid.run({\"load\":{\"provider\":\"youtube\",\
+             \"mediaId\":\"M7lc1UVf-VE\",\"url\":\"https://www.youtube.com/watch?v=M7lc1UVf-VE\",\
+             \"startMs\":1500,\"playing\":true}});"
+        );
+        assert_eq!(
+            Command::Seek(5).script().unwrap(),
+            "window.invid && window.invid.run({\"seek\":5});"
+        );
+        assert_eq!(Command::Quit(true).script(), None);
+        let line = serde_json::to_string(&Command::Title("A".into())).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Command>(&line).unwrap(),
+            Command::Title("A".into())
+        );
+    }
+
+    #[test]
+    fn page_messages_become_events() {
+        for event in [
+            Event::Loaded,
+            Event::Ready,
+            Event::Time {
+                ms: 1200,
+                playing: true,
+                duration: 60_000,
+            },
+            Event::Ended,
+            Event::Error("youtube-150".into()),
+            Event::UserPlay(5),
+            Event::UserPause(6),
+            Event::UserSeek(7),
+            Event::Closed(None),
+            Event::Closed(Some("no webkit".into())),
+        ] {
+            assert_eq!(Event::parse(&event.message()), Some(event));
+        }
+        assert_eq!(
+            Event::parse("{\"time\":12.7,\"playing\":false}"),
+            Some(Event::Time {
+                ms: 12,
+                playing: false,
+                duration: 0,
+            })
+        );
+        assert_eq!(Event::parse("{\"user\":\"dance\"}"), None);
+        assert_eq!(Event::parse("nope"), None);
+    }
+
+    #[test]
+    fn the_page_is_served_and_nothing_else() {
+        let address = serve().unwrap();
+        let get = |path: &str| {
+            let host = address.trim_start_matches("http://").trim_end_matches('/');
+            let mut stream = std::net::TcpStream::connect(host).unwrap();
+            write!(stream, "GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).unwrap();
+            answer
+        };
+        let page = get("/");
+        assert!(page.starts_with("HTTP/1.1 200 OK") && page.contains("Watch together"));
+        assert!(get("/etc/passwd").starts_with("HTTP/1.1 404"));
+    }
+}

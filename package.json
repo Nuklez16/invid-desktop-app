@@ -1,7 +1,7 @@
 {
   "name": "invid-desktop-app",
   "private": true,
-  "version": "1.5.2",
+  "version": "1.5.3",
   "type": "module",
   "description": "Release tooling only: the Tauri CLI's signer signs update packages (native/packaging/sign-release.sh). The app is the Rust workspace in native/.",
   "devDependencies": {

@@ -352,6 +352,8 @@ pub struct VoicePrefs {
     test_error: Option<String>,
     /// The Hotkeys row whose keys are being recorded.
     capturing: Option<usize>,
+    /// Caps Lock's last known state, to see it change on Linux.
+    caps_lock: Option<bool>,
     focus: gpui::FocusHandle,
     /// Plain values in place of the signed-in profile (previews).
     store: Option<Rc<dyn Store>>,
@@ -364,12 +366,31 @@ pub struct VoicePrefs {
 impl VoicePrefs {
     pub fn new(session: Entity<VoiceSession>, cx: &mut Context<Self>) -> Self {
         let observe = cx.observe(&session, |_: &mut Self, _, cx| cx.notify());
+        // Lock keys GPUI doesn't report on Windows (crate::lock_keys).
+        let weak = cx.entity().downgrade();
+        crate::lock_keys::on_key(
+            true,
+            move |keystroke, down, cx| {
+                let Some(view) = weak.upgrade() else {
+                    return crate::lock_keys::Handled::Gone;
+                };
+                if view.read(cx).capturing.is_none() {
+                    return crate::lock_keys::Handled::Passed;
+                }
+                if down {
+                    view.update(cx, |v, cx| v.capture(keystroke, cx));
+                }
+                crate::lock_keys::Handled::Taken
+            },
+            cx,
+        );
         Self {
             session,
             tab: "audio",
             test: None,
             test_error: None,
             capturing: None,
+            caps_lock: None,
             focus: cx.focus_handle(),
             store: None,
             away_message: None,
@@ -1539,7 +1560,9 @@ impl VoicePrefs {
     /// A key pressed while a row records: Escape cancels; a combination
     /// sets the row's keys. Lone modifiers wait for the key.
     fn record(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self.capturing else { return };
+        if self.capturing.is_none() {
+            return;
+        }
         window.prevent_default();
         cx.stop_propagation();
         if event.is_held {
@@ -1550,7 +1573,33 @@ impl VoicePrefs {
             cx.notify();
             return;
         }
-        let Some(keys) = hotkeys::shortcut(&event.keystroke) else {
+        self.capture(&event.keystroke, cx);
+    }
+
+    /// Caps Lock on Linux, which XKB reports only as a modifier change: a
+    /// change of its state while a row records sets the row to it.
+    fn record_caps_lock(
+        &mut self,
+        event: &gpui::ModifiersChangedEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let caps = event.capslock.on;
+        let changed = self.caps_lock.replace(caps).is_some_and(|was| was != caps);
+        // Windows reports the key itself (crate::lock_keys).
+        if !changed || self.capturing.is_none() || cfg!(windows) {
+            return;
+        }
+        let m = event.modifiers;
+        let keystroke =
+            crate::lock_keys::keystroke("caps_lock", m.control, m.alt, m.shift, m.platform);
+        self.capture(&keystroke, cx);
+    }
+
+    /// Sets the recording row to `keystroke`, if it makes a shortcut.
+    fn capture(&mut self, keystroke: &gpui::Keystroke, cx: &mut Context<Self>) {
+        let Some(index) = self.capturing else { return };
+        let Some(keys) = hotkeys::shortcut(keystroke) else {
             return;
         };
         let Some(store) = self.store(cx) else { return };
@@ -1953,10 +2002,14 @@ impl Render for VoicePrefs {
             _ => self.audio_tab(cx),
         };
         let ask = self.ask_dialog(cx);
+        if self.capturing.is_none() {
+            self.caps_lock = Some(window.capslock().on);
+        }
         div()
             .id("voice-settings")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::record))
+            .on_modifiers_changed(cx.listener(Self::record_caps_lock))
             .w_full()
             .child(body)
             .children(ask)

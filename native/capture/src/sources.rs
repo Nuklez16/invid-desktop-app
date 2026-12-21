@@ -112,35 +112,7 @@ impl Target {
 }
 
 pub fn audio_supported() -> bool {
-    windows_build() >= PROCESS_LOOPBACK_BUILD
-}
-
-fn windows_build() -> u32 {
-    #[repr(C)]
-    struct OsVersionInfo {
-        size: u32,
-        major: u32,
-        minor: u32,
-        build: u32,
-        platform: u32,
-        service_pack: [u16; 128],
-    }
-    #[link(name = "ntdll")]
-    unsafe extern "system" {
-        fn RtlGetVersion(info: *mut OsVersionInfo) -> i32;
-    }
-    let mut info = OsVersionInfo {
-        size: std::mem::size_of::<OsVersionInfo>() as u32,
-        major: 0,
-        minor: 0,
-        build: 0,
-        platform: 0,
-        service_pack: [0; 128],
-    };
-    // SAFETY: `info` is an OSVERSIONINFOW with its size set. RtlGetVersion,
-    // unlike GetVersionExW, reports the real version whatever the manifest.
-    let status = unsafe { RtlGetVersion(&mut info) };
-    if status == 0 { info.build } else { 0 }
+    invid_taskbar::windows_build() >= PROCESS_LOOPBACK_BUILD
 }
 
 /// What to take a picture of. Window handles travel between threads as

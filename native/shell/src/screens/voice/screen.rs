@@ -177,6 +177,27 @@ impl Focusable for VoiceScreen {
 
 impl VoiceScreen {
     pub fn new(session: Entity<VoiceSession>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // Lock keys GPUI doesn't report on Windows (crate::lock_keys).
+        let weak = cx.entity().downgrade();
+        crate::lock_keys::on_key(
+            false,
+            move |keystroke, down, cx| {
+                let Some(screen) = weak.upgrade() else {
+                    return crate::lock_keys::Handled::Gone;
+                };
+                let session = screen.read(cx).session.clone();
+                let actions = if down {
+                    session.read(cx).hotkeys.key(keystroke)
+                } else {
+                    session.read(cx).hotkeys.key_up(keystroke)
+                };
+                for action in actions {
+                    session.update(cx, |s, cx| s.hotkey(action, down, cx));
+                }
+                crate::lock_keys::Handled::Passed
+            },
+            cx,
+        );
         let field = |cx: &mut Context<Self>, placeholder: &str, label: &str, secret: bool| {
             let (placeholder, label) = (placeholder.to_owned(), label.to_owned());
             cx.new(|cx| {

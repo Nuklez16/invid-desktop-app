@@ -1367,7 +1367,13 @@ impl VoiceScreen {
                 .as_deref()
                 .and_then(style::hex_colour)
         };
-        let status = model::member_status(m, elsewhere, timed_out, speaking);
+        // Watching together in your channel.
+        let together = in_mine
+            && (view.voice.watch.session.as_ref()).is_some_and(|s| s.viewers.contains(&m.id));
+        let mut status = model::member_status(m, elsewhere, timed_out, speaking);
+        if together {
+            status.push_str(", watching together");
+        }
         // Sharing their screen in your channel, and who watches.
         let live = in_mine
             && if me {
@@ -1536,6 +1542,19 @@ impl VoiceScreen {
                     &names,
                     theme::TEXT_3,
                 ))
+            })
+            .when(together, |d| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("vmember-watch-{id}")))
+                        .flex_none()
+                        .tooltip(crate::ui::tooltip("Watching together"))
+                        .child(
+                            Icon::new("smart_display")
+                                .size(theme::sp(14.))
+                                .color(theme::TEXT_3),
+                        ),
+                )
             })
             .when(timed_out, |d| {
                 d.child(Icon::new("timer").size(theme::sp(14.)).color(theme::WARN))

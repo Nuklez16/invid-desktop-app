@@ -23,6 +23,12 @@ if [[ ! -f "$binary" || ! -x "$binary" ]]; then
     echo "Expected an executable invid-shell at $binary" >&2
     exit 2
 fi
+# Watch together's player (native/watch-player), built beside the app.
+player=$(dirname -- "$binary")/invid-watch
+if [[ ! -f "$player" || ! -x "$player" ]]; then
+    echo "Expected the invid-watch player beside $binary" >&2
+    exit 2
+fi
 machine=$(readelf -hW -- "$binary" | sed -n 's/^[[:space:]]*Machine:[[:space:]]*//p')
 case "$machine" in
     "Advanced Micro Devices X86-64") architecture=amd64 ;;
@@ -47,6 +53,7 @@ trap 'exit 143' TERM
 stage="$scratch/debian/$package"
 mkdir -p -- "$stage/DEBIAN"
 install -Dm755 -- "$binary" "$stage/usr/bin/invid-desktop-app"
+install -Dm755 -- "$player" "$stage/usr/bin/invid-watch"
 install -Dm644 -- "$packaging/au.invid.desktop.desktop" \
     "$stage/usr/share/applications/au.invid.desktop.desktop"
 icons="$stage/usr/share/icons/hicolor"
@@ -81,7 +88,7 @@ Priority: optional
 Section: net
 Installed-Size: $installed_size
 Depends: $depends, libfontconfig1, libvulkan1, libwayland-client0, libx11-6
-Recommends: gnome-keyring | kwalletmanager | keepassxc, xdg-desktop-portal, pipewire, mesa-vulkan-drivers | vulkan-icd, fonts-dejavu-core
+Recommends: gnome-keyring | kwalletmanager | keepassxc, xdg-desktop-portal, pipewire, mesa-vulkan-drivers | vulkan-icd, fonts-dejavu-core, libwebkit2gtk-4.1-0
 Homepage: https://invid.au
 Description: Native desktop client for Invid.au
 CONTROL

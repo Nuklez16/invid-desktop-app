@@ -986,6 +986,44 @@ async fn tls_to(
         .map_err(|_| Error::Network)
 }
 
+/// The oEmbed JSON (at most 64 KB) from a provider Watch together plays
+/// (`crate::watch`): one GET to `host`, which must be one of theirs, with
+/// no cookies or credentials.
+pub(crate) async fn oembed(host: &str, path_and_query: &str) -> Result<Value, Error> {
+    if !crate::watch::OEMBED_HOSTS.contains(&host) {
+        return Err(Error::Invalid);
+    }
+    let fetch = async {
+        let tls = tls_to(host).await?;
+        let (mut tx, conn) = hyper::client::conn::http1::Builder::new()
+            .handshake(hyper_util::rt::TokioIo::new(tls))
+            .await
+            .map_err(|_| Error::Network)?;
+        let driver = tokio::spawn(conn);
+        let request = Request::get(path_and_query)
+            .header("Host", host)
+            .header("Accept", "application/json")
+            .header("User-Agent", "InvidDesktop")
+            .body(Full::new(Bytes::new()))
+            .map_err(|_| Error::Invalid)?;
+        let response = tx.send_request(request).await.map_err(|_| Error::Network);
+        let body = match response {
+            Ok(r) if r.status().is_success() => Limited::new(r.into_body(), 64 * 1024)
+                .collect()
+                .await
+                .map(|b| b.to_bytes())
+                .map_err(|_| Error::Invalid),
+            Ok(_) => Err(Error::Refused),
+            Err(e) => Err(e),
+        };
+        driver.abort();
+        serde_json::from_slice(&body?).map_err(|_| Error::Invalid)
+    };
+    timeout(Duration::from_secs(8), fetch)
+        .await
+        .map_err(|_| Error::Network)?
+}
+
 /// Where the website keeps direct-message files: its download domain and
 /// its Cloudflare R2 storage. Signed links to them come from the website;
 /// nothing else is reached this way.
