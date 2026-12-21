@@ -75,4 +75,11 @@ node native/core/tests/share.mjs "$control" "$probes/share_probe"
 check_keyring
 node native/core/tests/two_clients.mjs "$control" "$probes/two_clients"
 check_keyring
+# Watch together needs Voice Server 1.4.0 or later.
+if grep -q '"watch.start"' "$server/native/control/src/permissions.rs"; then
+  node native/core/tests/watch.mjs "$control" "$probes/watch_probe"
+  check_keyring
+else
+  echo 'Skipping Watch together: the server checkout predates it.'
+fi
 TEST

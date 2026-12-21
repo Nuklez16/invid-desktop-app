@@ -2,6 +2,8 @@
 %global _build_id_links none
 # Preserve the exact input executable for signature and extraction checks.
 %global __os_install_post %{nil}
+# Watch together's player needs WebKitGTK; the app runs without it.
+%global __requires_exclude_from ^/usr/bin/invid-watch$
 Name: invid-desktop
 Version: %{invid_version}
 Release: 1
@@ -12,14 +14,17 @@ ExclusiveArch: x86_64
 Source0: invid-shell
 Source1: au.invid.desktop.desktop
 Source2: invid-desktop-app.png
+Source3: invid-watch
 Requires: fontconfig, vulkan-loader, libwayland-client, libX11
 Requires(pre): rpm
+Recommends: webkit2gtk4.1
 
 %description
 Native desktop client for Invid.au.
 
 %install
 install -Dm755 "%{SOURCE0}" "%{buildroot}/usr/bin/invid-desktop-app"
+install -Dm755 "%{SOURCE3}" "%{buildroot}/usr/bin/invid-watch"
 install -Dm644 "%{SOURCE1}" "%{buildroot}/usr/share/applications/au.invid.desktop.desktop"
 install -Dm644 "%{SOURCE2}" "%{buildroot}/usr/share/icons/hicolor/256x256/apps/invid-desktop-app.png"
 
@@ -45,5 +50,6 @@ fi
 
 %files
 /usr/bin/invid-desktop-app
+/usr/bin/invid-watch
 /usr/share/applications/au.invid.desktop.desktop
 /usr/share/icons/hicolor/256x256/apps/invid-desktop-app.png

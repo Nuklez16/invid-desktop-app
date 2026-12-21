@@ -31,6 +31,7 @@ pub mod voice;
 pub mod voice_note;
 pub mod voice_settings;
 mod voice_tls;
+pub mod watch;
 
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU16;

@@ -112,6 +112,10 @@ _Avoid_: Saved server, favourite
 A named group of **Bookmarks**, one level deep, kept on this computer only along with their order and each bookmark's default channel.
 _Avoid_: Group, category (a category groups **Channels**)
 
+**Watch together**:
+A YouTube or SoundCloud link played in step for the people in a voice **Channel** who join it, each in the provider's own player. One person at a time is in control of play, pause, seeking and the queue; they can hand control to another viewer, and it passes to the earliest viewer when they leave. Only the queue and the playback position are shared, through the **Voice server**, and nothing of it is stored.
+_Avoid_: Watch party, stream (a stream is a screen share), listen along
+
 **Admin**:
 A person who may manage a **Voice server** from the app: its **Channels**, and moving, muting, kicking and banning people. The top role: it holds every permission.
 _Avoid_: Moderator, owner, operator

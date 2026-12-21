@@ -35,6 +35,8 @@ chmod 700 plugin
 ./plugin --appimage-extract >/dev/null
 id=au.invid.desktop
 install -Dm755 "$shell" AppDir/usr/bin/invid-desktop-app
+# Watch together's player, beside the app; it uses the system's WebKitGTK.
+install -Dm755 "$(dirname "$shell")/invid-watch" AppDir/usr/bin/invid-watch
 install -Dm644 "$root/native/icons/128x128@2x.png" "AppDir/usr/share/icons/hicolor/256x256/apps/$id.png"
 ln -s usr/bin/invid-desktop-app AppDir/AppRun
 ln -s "usr/share/icons/hicolor/256x256/apps/$id.png" "AppDir/$id.png"

@@ -648,6 +648,17 @@ impl Discovery {
         async move { job.await.ok().flatten().map(|card| (*card).clone()) }
     }
 
+    /// A Watch together link's title from its provider, if it can be read.
+    pub fn watch_title(
+        &self,
+        media: crate::watch::Media,
+    ) -> impl Future<Output = Option<String>> + use<> {
+        let job = self
+            .runtime
+            .spawn(async move { crate::watch::title(&media).await });
+        async move { job.await.ok().flatten() }
+    }
+
     /// Start reading a card the pointer rests on, so it opens at once.
     pub fn preload_profile(&self, id: u64, name: String) {
         let cache = self.previews.clone();

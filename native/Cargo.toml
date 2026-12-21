@@ -1,5 +1,5 @@
 [workspace]
-members = ["capture", "core", "setup", "shell", "taskbar", "update"]
+members = ["capture", "core", "setup", "shell", "taskbar", "update", "watch", "watch-player"]
 # The engine keeps its own workspace and lock file (cargo test --manifest-path engine/Cargo.toml).
 exclude = ["engine"]
 resolver = "3"

@@ -213,6 +213,11 @@ pub struct Chat {
     /// New messages below while scrolled up.
     unseen: usize,
     pub stage: Entity<Stage>,
+    /// Watch together, under the shares.
+    pub together: Entity<super::together::Together>,
+    /// When each Watch together notice was first shown: they go after
+    /// [`NOTICE_FOR`].
+    notices_seen: std::cell::RefCell<std::collections::HashMap<u64, std::time::Instant>>,
     log_seen: usize,
     /// The Server log's filters and mute (`logHidden`, `logMuted`), saved.
     pub(super) log_prefs: invid_core::moderation::LogPreferences,
@@ -281,6 +286,7 @@ impl Chat {
             let _ = weak.update(cx, |chat, cx| chat.scrolled(top, bottom, cx));
         });
         let stage = cx.new(|cx| Stage::new(session.clone(), cx));
+        let together = cx.new(|cx| super::together::Together::new(session.clone(), cx));
         let subscriptions = vec![
             cx.observe(&session, |this: &mut Self, _, cx| this.sync(cx)),
             cx.subscribe_in(&composer, window, Self::composer_event),
@@ -338,6 +344,8 @@ impl Chat {
             typing_sent: None,
             unseen: 0,
             stage,
+            together,
+            notices_seen: Default::default(),
             log_seen: 0,
             log_prefs: Default::default(),
             log_menu: false,
@@ -698,6 +706,12 @@ impl Chat {
         if body.is_empty() && self.files.is_empty() {
             return;
         }
+        if let Some(link) = watch_command(&body) {
+            if self.watch(link, cx) {
+                self.composer.update(cx, |f, cx| f.clear(cx));
+            }
+            return;
+        }
         let session = self.session.read(cx);
         let Some(view) = session.connected_view() else {
             return;
@@ -732,7 +746,7 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (attach, poll) = self.plus_choices(cx);
+        let (attach, poll, watch) = self.plus_choices(cx);
         let this = cx.entity();
         let mut items = Vec::new();
         if attach {
@@ -751,11 +765,23 @@ impl Chat {
             );
         }
         if poll {
+            let this = this.clone();
             items.push(
                 Item::action("Create poll", move |window, cx| {
                     this.update(cx, |c, cx| c.open_poll(window, cx))
                 })
                 .icon("poll"),
+            );
+        }
+        if watch {
+            items.push(
+                Item::action("Watch together", move |window, cx| {
+                    this.update(cx, |c, cx| {
+                        c.composer.update(cx, |f, cx| f.set_value("/watch ", cx));
+                        window.focus(&c.composer.focus_handle(cx), cx);
+                    })
+                })
+                .icon("smart_display"),
             );
         }
         if items.is_empty() {
@@ -768,18 +794,63 @@ impl Chat {
         }
     }
 
-    /// What the `+` menu offers here: files and voice messages, and polls.
-    fn plus_choices(&self, cx: &App) -> (bool, bool) {
+    /// What the `+` menu offers here: files and voice messages, polls, and
+    /// Watch together.
+    fn plus_choices(&self, cx: &App) -> (bool, bool, bool) {
         let session = self.session.read(cx);
         let Some(view) = session.connected_view() else {
-            return (false, false);
+            return (false, false, false);
         };
         let allowed = model::find_channel(&view.channels, self.shown.as_deref().unwrap_or(""))
             .is_some_and(|c| c.allowed);
+        let watch = &view.voice.watch;
+        let me = view.board.standing.me;
         (
             allowed && view.text.can_attach,
             allowed && view.text.can_poll,
+            view.voice.channel.is_some()
+                && watch.can_start
+                && watch.session.as_ref().is_none_or(|s| s.controller_id == me),
         )
+    }
+
+    /// `/watch <link>`: adds the link to Watch together in this device's
+    /// voice channel. Whether it was taken (the box empties).
+    fn watch(&mut self, link: &str, cx: &mut Context<Self>) -> bool {
+        let refuse = |words: String, cx: &mut Context<Self>| {
+            toast::show(Toast::danger("Watch together", words), cx);
+            false
+        };
+        let session = self.session.read(cx);
+        let Some(view) = session.connected_view() else {
+            return false;
+        };
+        let watch = &view.voice.watch;
+        let me = view.board.standing.me;
+        if view.voice.channel.is_none() {
+            return refuse("Join a voice channel to watch together.".into(), cx);
+        }
+        if !view.community.server.has("watch") {
+            return refuse("This server doesn't have Watch together yet.".into(), cx);
+        }
+        if !watch.can_start {
+            return refuse("You can't start Watch together in this channel.".into(), cx);
+        }
+        if let Some(s) = watch.session.as_ref().filter(|s| s.controller_id != me) {
+            let name = super::stage::name_of(view, s.controller_id);
+            return refuse(format!("{name} is in control of Watch together."), cx);
+        }
+        if link.is_empty() {
+            return refuse("Add a YouTube or SoundCloud link: /watch <link>".into(), cx);
+        }
+        let Some(media) = invid_core::watch::parse(link) else {
+            return refuse(
+                "That link can't be played. Use a YouTube or SoundCloud link.".into(),
+                cx,
+            );
+        };
+        self.session.update(cx, |s, cx| s.watch_add(media, cx));
+        true
     }
 
     /// Voice message: records from the chosen microphone in place of the
@@ -3432,7 +3503,11 @@ impl Chat {
                             .pr(theme::sp(4.))
                             .py(theme::sp(4.))
                             .when(
-                                can_send && (view.text.can_attach || view.text.can_poll),
+                                can_send
+                                    && (view.text.can_attach
+                                        || view.text.can_poll
+                                        || (view.voice.channel.is_some()
+                                            && view.voice.watch.can_start)),
                                 |d| {
                                     d.child(
                                         IconButton::new("vplus", "add_circle", "More options")
@@ -3547,6 +3622,7 @@ impl Render for Chat {
         };
         let channel_owned = (channel.id.to_owned(), channel.voice);
         let channel_name = channel.name.to_owned();
+        let watch_full = self.together.read(cx).full();
         let empty = self.messages.is_empty()
             && !view.text.loading
             && view.text.channel.as_deref() == Some(shown.as_str());
@@ -3597,6 +3673,8 @@ impl Render for Chat {
                 .child("Jump to present")
         });
         let composer = self.composer_box(&view, window, cx);
+        let notices = self.watch_notices(&view, &shown, cx);
+        let composer = div().flex().flex_col().children(notices).child(composer);
         let panel = self
             .panel
             .map(|p| super::panels::render(self, p, &view, window, cx));
@@ -3751,8 +3829,9 @@ impl Render for Chat {
                     .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .child(self.stage.clone())
-                    .child(
+                    .when(!watch_full, |d| d.child(self.stage.clone()))
+                    .child(self.together.clone())
+                    .when(!watch_full, |d| d.child(
                         div()
                             .relative()
                             .flex_1()
@@ -3796,8 +3875,8 @@ impl Render for Chat {
                             })
                             .child(Scrollbar::list("vmessages-scroll", &self.list))
                             .children(jump),
-                    )
-                    .child(composer),
+                    ))
+                    .when(!watch_full, |d| d.child(composer)),
                     )
                     .children(panel),
             )
@@ -3805,6 +3884,79 @@ impl Render for Chat {
             .children(poll_dialog)
             .into_any_element()
     }
+}
+
+/// How long a Watch together notice stays in the chat.
+const NOTICE_FOR: std::time::Duration = std::time::Duration::from_secs(120);
+
+impl Chat {
+    /// "ana started watching …" lines for the channel on screen, newest
+    /// last, with Join while this device isn't watching. Not kept.
+    fn watch_notices(&self, view: &View, shown: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let watch = &view.voice.watch;
+        let me = view.board.standing.me;
+        let watching = watch.session.as_ref().is_some_and(|s| s.watching(me));
+        let live = watch.session.is_some();
+        let now = std::time::Instant::now();
+        let mut seen = self.notices_seen.borrow_mut();
+        let fresh: Vec<_> = watch
+            .notices
+            .iter()
+            .filter(|n| n.channel == shown)
+            .filter(|n| now.duration_since(*seen.entry(n.serial).or_insert(now)) < NOTICE_FOR)
+            .collect();
+        let count = fresh.len();
+        fresh
+            .into_iter()
+            .skip(count.saturating_sub(3))
+            .map(|n| {
+                let who = super::stage::name_of(view, n.user);
+                let what = if n.started {
+                    "started watching"
+                } else {
+                    "added"
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme::sp(8.))
+                    .mx(theme::sp(20.))
+                    .mb(theme::sp(6.))
+                    .text_size(theme::TEXT_META)
+                    .text_color(theme::TEXT_3)
+                    .child(
+                        Icon::new("smart_display")
+                            .size(theme::sp(16.))
+                            .color(theme::ACCENT),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("{who} {what} {}", n.title)),
+                    )
+                    .when(live && !watching, |d| {
+                        d.child(
+                            Button::new(("watch-notice-join", n.serial as usize), "Join")
+                                .small()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.session
+                                        .read(cx)
+                                        .send(Command::Together(invid_core::watch::Op::Join));
+                                })),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect()
+    }
+}
+
+/// The link in a `/watch` command, or `None` if `body` isn't one.
+fn watch_command(body: &str) -> Option<&str> {
+    let rest = body.strip_prefix("/watch")?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
 }
 
 /// A reaction's emoji (1.0.0's `EmojiGlyph`): a custom one's picture
@@ -3841,6 +3993,28 @@ fn reaction_glyph(
 mod tests {
     use super::*;
     use gpui::{TestAppContext, VisualTestContext};
+
+    #[test]
+    fn watch_commands_take_a_link() {
+        assert_eq!(
+            watch_command("/watch https://youtu.be/x"),
+            Some("https://youtu.be/x")
+        );
+        assert_eq!(watch_command("/watch   a  "), Some("a"));
+        assert_eq!(watch_command("/watch"), Some(""));
+        assert_eq!(watch_command("/watching"), None);
+        assert_eq!(watch_command("hi /watch x"), None);
+    }
+
+    #[gpui::test]
+    fn watch_is_refused_where_the_server_lacks_it(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        cx.simulate_input("/watch https://youtu.be/M7lc1UVf-VE");
+        cx.simulate_keystrokes("enter");
+        // Nothing went out as chat, and the link stays to try again.
+        assert!(sent(&chat, cx).is_empty());
+        assert_eq!(text(&chat, cx), "/watch https://youtu.be/M7lc1UVf-VE");
+    }
 
     /// The channel on screen, with the keyboard in its message box.
     fn open(cx: &mut TestAppContext) -> (Entity<Chat>, &mut VisualTestContext) {
