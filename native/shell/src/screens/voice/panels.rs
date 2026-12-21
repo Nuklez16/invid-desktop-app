@@ -255,7 +255,10 @@ fn card(m: &Message, channel: &str, can_manage: bool, cx: &mut Context<Chat>) ->
                 format!("{attachments} attachments")
             }
         }
-        Content::Text { body, .. } | Content::Unencrypted(body) => body.clone(),
+        // Shown plainly: no formatting markers, spoilers hidden.
+        Content::Text { body, .. } | Content::Unencrypted(body) => {
+            invid_core::text::markup::plain(body)
+        }
         Content::Waiting => super::lines::WAITING_TEXT.into(),
         Content::Unreadable => super::lines::FAILED_TEXT.into(),
         Content::Deleted => "This message was deleted.".into(),

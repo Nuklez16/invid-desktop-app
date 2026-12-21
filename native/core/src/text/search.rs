@@ -380,6 +380,12 @@ pub(crate) fn names(
     named(body, users, roles)
 }
 
+/// A body as the chat shows it, for matching and snippets: formatting
+/// markers out, spoilers hidden (`markup::plain`), mentions as names.
+fn visible(raw: &str, users: &HashMap<u64, String>, roles: &HashMap<String, String>) -> String {
+    named(&super::markup::plain(raw), users, roles)
+}
+
 fn named(body: &str, users: &HashMap<u64, String>, roles: &HashMap<String, String>) -> String {
     let mut out = String::with_capacity(body.len());
     let mut rest = body;
@@ -660,7 +666,8 @@ impl Shared {
                     _ => (String::new(), false),
                 };
                 let item = Item {
-                    body: named(&raw, &scope.users, &scope.roles),
+                    // What the chat shows: no markers, spoilers hidden.
+                    body: visible(&raw, &scope.users, &scope.roles),
                     readable,
                     author: line.author.clone(),
                     channel: next.channel_name.clone(),
@@ -857,6 +864,35 @@ mod tests {
         assert!(!has_link("nohttps://x"));
         assert!(has_link("(https://x)"));
         assert!(!has_link("https:// x"));
+    }
+
+    #[test]
+    fn formatted_messages_match_their_visible_words() {
+        let users = HashMap::from([(12, "ana".to_owned())]);
+        let body = visible(
+            "**the PLAN** for <@12>: ||meet at dawn|| `make`",
+            &users,
+            &HashMap::new(),
+        );
+        assert_eq!(body, "the PLAN for @ana: [spoiler] make");
+        let item = Item {
+            body,
+            readable: true,
+            author: "Sam".into(),
+            channel: "general".into(),
+            thread: None,
+            kinds: Vec::new(),
+            created_at: 1_000,
+            pinned: false,
+            mentioned: Vec::new(),
+        };
+        let q = |s: &str| parse(s, &now());
+        // Words split by markers match; a spoiler's words never show.
+        assert!(matches(&q("\"the plan\""), &item));
+        assert!(matches(&q("make"), &item));
+        assert!(!matches(&q("dawn"), &item));
+        let (snippet, _) = snippet(&item.body, &["plan".into()], 160);
+        assert!(!snippet.contains("**") && !snippet.contains("dawn"));
     }
 
     #[test]

@@ -98,7 +98,75 @@ pub const SCENES: &[&str] = &[
     "voice-poll-voters",
     "voice-note-message",
     "viewer-paging",
+    // No 1.0.0 pictures: text formatting and the unread line (after desktop 1.6.1).
+    "voice-chat-formatting",
 ];
+
+/// The id of the message whose second spoiler is open in
+/// voice-chat-formatting.
+pub(super) const SPOILERS: u64 = 65;
+
+/// Ben in Lobby, read up to his own message: below it, a message for each
+/// kind of formatting, and the unread line above the first.
+fn formatting_view() -> View {
+    let mut view = server_view();
+    view.members = Arc::new(vec![
+        member(ANA, "ana", Some("lobby")),
+        member(BEN, "ben", Some("lobby")),
+        member(CARA, "cara", Some("lobby")),
+    ]);
+    let cara = (CARA, "cara");
+    let ana = (ANA, "ana");
+    view.text.messages = Arc::new(vec![
+        message(60, ana, "anyone up for scrims tonight?", 14, false),
+        message(61, (BEN, "ben"), "**yes**, after 8", 13, false),
+        message(
+            62,
+            cara,
+            "Formatting check: **bold**, *italic*, __underline__, ~~struck~~ and `inline code`",
+            9,
+            false,
+        ),
+        message(
+            63,
+            ana,
+            "> **ben**: after 8\n> works?\nworks for me <@2>, rules at https://example.com/rules_v2",
+            8,
+            false,
+        ),
+        message(
+            64,
+            cara,
+            "```rust\nfn main() {\n    println!(\"gg\");\n}\n```",
+            7,
+            false,
+        ),
+        message(
+            SPOILERS,
+            ana,
+            "the ending: ||the butler did it|| and ||**this one** is open|| :fire:",
+            6,
+            false,
+        ),
+        message(
+            66,
+            cara,
+            "nested **bold *and italic*** and ||__an underlined spoiler__||, \\*kept as typed\\*, snake_case_name",
+            5,
+            true,
+        ),
+    ]);
+    view.text.last_read = 61;
+    view.text.badges = Arc::new(std::collections::HashMap::from([(
+        "lobby".to_owned(),
+        invid_core::text::Badge {
+            unread: 5,
+            ..Default::default()
+        },
+    )]));
+    as_me(&mut view, BEN);
+    view
+}
 
 /// Ben, Ana and Cara in a server that has polls; Ben is "me".
 fn poll_view(state: &str) -> View {
@@ -1093,6 +1161,7 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         | "voice-poll-voters" | "voice-note-message" | "viewer-paging" => {
             (fns(), Some(live(poll_view(state), None)), None)
         }
+        "voice-chat-formatting" => (fns(), Some(live(formatting_view(), None)), None),
         "voice-custom-emoji" | "voice-emoji-suggestions" => {
             // No 1.0.0 reference: the server's own emoji in text, alone
             // (large), in a reaction and in the picker.
@@ -1337,6 +1406,11 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             });
         }
         chat.update(cx, |c, cx| c.arrange_for_test(state, window, cx));
+    }
+    if state == "voice-chat-formatting" {
+        // One spoiler shown, the other still hidden.
+        let chat = screen.read(cx).chat().clone();
+        chat.update(cx, |c, cx| c.reveal_for_test(SPOILERS, 1, cx));
     }
     if state == "voice-emoji-suggestions" {
         // `:pa` typed: the server's party, then standard emoji, as a list

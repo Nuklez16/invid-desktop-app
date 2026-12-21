@@ -307,7 +307,10 @@ impl VoiceScreen {
             });
             // Back in front: what the open channel shows is read now.
             if active {
-                this.chat.update(cx, |c, cx| c.mark_seen(cx));
+                this.chat.update(cx, |c, cx| {
+                    c.refocused(cx);
+                    c.mark_seen(cx);
+                });
             }
         }));
         let (manager, manager_subscriptions) = super::bookmarks::Manager::new(window, cx);

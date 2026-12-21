@@ -21,15 +21,15 @@ use crate::{
     },
 };
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, Focusable, FontWeight, HighlightStyle,
-    InteractiveText, IntoElement, ListAlignment, ListState, MouseButton, Render, RenderImage,
-    SharedString, StyledText, Subscription, Task, UnderlineStyle, WeakEntity, Window, div, img,
-    list, prelude::*,
+    AnyElement, App, ClickEvent, Context, Entity, Focusable, FontWeight, InteractiveText,
+    IntoElement, ListAlignment, ListState, MouseButton, Render, RenderImage, SharedString,
+    StyledText, Subscription, Task, TextRun, UnderlineStyle, WeakEntity, Window, div, img, list,
+    prelude::*,
 };
 use invid_core::{
     session::View,
     sounds::Playback,
-    text::{Action, Content, MediaKind, Message, Write},
+    text::{Action, Content, MediaKind, Message, Write, markup},
     voice::Command,
 };
 use std::{
@@ -154,6 +154,17 @@ impl Pick {
 
 mod poll;
 
+/// The unread line: where reading had got to when the channel's text was
+/// opened, kept while the read marker moves on as messages are read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnreadLine {
+    Off,
+    /// Opened: decided once the channel's history has loaded.
+    Waiting,
+    /// Above the first message after this one (`lines::unread_line_at`).
+    After(u64),
+}
+
 pub struct Chat {
     pub(super) session: Entity<VoiceSession>,
     /// Text selected with the pointer across messages (`ui::selectable`).
@@ -211,6 +222,19 @@ pub struct Chat {
     poll_form: Option<poll::PollForm>,
     /// Answers picked in polls not yet voted in, by message.
     poll_picks: HashMap<u64, Vec<usize>>,
+    /// Spoilers clicked open, by message and their number in it. Forgotten
+    /// when another channel opens.
+    revealed: std::collections::HashSet<(u64, usize)>,
+    /// The unread line above the first unread message.
+    unread_line: UnreadLine,
+    /// The server and channel the unread line was last decided for: a
+    /// reconnect reopening the same channel doesn't decide it again.
+    unread_line_for: Option<(String, String)>,
+    /// Where the unread line is in `messages`, worked out each frame.
+    unread_line_ix: Option<usize>,
+    /// Frames until the list, scrolled to the unread line, has been laid
+    /// out: then whether it shows the newest message is known.
+    settle: u8,
     /// The `@` or `:` picker's matches and which is chosen.
     picker: Option<(Vec<Pick>, usize)>,
     /// The picker's heading: "Emoji matching :top".
@@ -348,6 +372,11 @@ impl Chat {
             taking: None,
             poll_form: None,
             poll_picks: HashMap::new(),
+            revealed: Default::default(),
+            unread_line: UnreadLine::Off,
+            unread_line_for: None,
+            unread_line_ix: None,
+            settle: 0,
             box_bounds: Default::default(),
             picker: None,
             picker_heading: None,
@@ -394,6 +423,8 @@ impl Chat {
             self.notices_seen.borrow_mut().clear();
             self.log_seen = 0;
             self.log_cleared = 0;
+            // A new connection never brings back an unread line.
+            self.unread_line = UnreadLine::Off;
         }
         // The log open counts nothing: what it lists is seen.
         if self.panel == Some(Panel::Log) {
@@ -423,6 +454,17 @@ impl Chat {
                 std::mem::replace(&mut self.shown, open.clone()),
             );
             let opened = key(&server, open.clone());
+            // The unread line is decided afresh for a channel opened, but
+            // not for the same one opened again by a reconnect.
+            match &opened {
+                Some(key) if self.unread_line_for.as_ref() != Some(key) => {
+                    self.unread_line = UnreadLine::Waiting;
+                    self.unread_line_for = Some(key.clone());
+                }
+                Some(_) => {}
+                None => self.unread_line = UnreadLine::Off,
+            }
+            self.revealed.clear();
             self.server = server;
             self.switch_draft(left, opened, cx);
             self.write = Write::New;
@@ -472,9 +514,94 @@ impl Chat {
             }
         }
         self.messages = messages;
+        self.place_unread_line(cx);
         self.sent(cx);
         self.mark_seen(cx);
         cx.notify();
+    }
+
+    /// Once an opened channel's history is in: where reading had got to
+    /// becomes the unread line, and the list opens there instead of at the
+    /// newest message when that line is among the messages loaded.
+    fn place_unread_line(&mut self, cx: &App) {
+        if self.unread_line != UnreadLine::Waiting {
+            return;
+        }
+        let (read, more_before, counted) = {
+            let session = self.session.read(cx);
+            let Some(view) = session.connected_view() else {
+                return;
+            };
+            let text = &view.text;
+            let Some(channel) = text.channel.as_ref() else {
+                return;
+            };
+            if text.loading || session.shown().as_ref() != Some(channel) {
+                return;
+            }
+            // A marker of 0 is only believed for a channel counted unread:
+            // a server without read markers would otherwise mark all new.
+            let counted = text.last_read > 0 || text.badges.contains_key(channel);
+            (text.last_read, text.has_before, counted)
+        };
+        let first = self.messages.iter().find(|m| m.id > read);
+        self.unread_line = match first {
+            Some(m) if counted && !m.mine => UnreadLine::After(read),
+            _ => UnreadLine::Off,
+        };
+        if let UnreadLine::After(read) = self.unread_line
+            && let Some(at) = lines::unread_line_at(&self.messages, read, more_before)
+        {
+            // Item 0 is the start row.
+            self.list.scroll_to(gpui::ListOffset {
+                item_ix: at + 1,
+                offset_in_item: gpui::px(0.),
+            });
+            self.unseen = self.messages.len() - at;
+            self.settle = 2;
+        }
+    }
+
+    /// The unread line goes: Escape, a message sent, Mark as read.
+    pub(super) fn forget_unread_line(&mut self, cx: &mut Context<Self>) {
+        if self.unread_line == UnreadLine::Off {
+            return;
+        }
+        self.unread_line = UnreadLine::Off;
+        if let Some(at) = self.unread_line_ix.take() {
+            self.list.remeasure_items(at + 1..at + 2);
+        }
+        cx.notify();
+    }
+
+    /// Mark as read on `channel`: its unread line goes if it is open.
+    pub(super) fn marked_read(&mut self, channel: &str, cx: &mut Context<Self>) {
+        if self.shown.as_deref() == Some(channel) {
+            self.forget_unread_line(cx);
+        }
+    }
+
+    /// The window is in front again: unread messages that came in while it
+    /// was not get an unread line above them, if none shows already.
+    pub(super) fn refocused(&mut self, cx: &mut Context<Self>) {
+        if self.unread_line != UnreadLine::Off {
+            return;
+        }
+        let session = self.session.read(cx);
+        let Some(view) = session.connected_view() else {
+            return;
+        };
+        let text = &view.text;
+        let (Some(channel), Some(shown)) = (text.channel.as_ref(), self.shown.as_ref()) else {
+            return;
+        };
+        if channel != shown || text.loading || !text.badges.contains_key(channel) {
+            return;
+        }
+        if lines::unread_line_at(&self.messages, text.last_read, text.has_before).is_some() {
+            self.unread_line = UnreadLine::After(text.last_read);
+            cx.notify();
+        }
     }
 
     /// The open channel's newest message is on screen in the window in
@@ -567,6 +694,16 @@ impl Chat {
             FieldKey::Escape if self.write != Write::New => {
                 window.defer(cx, move |_, cx| {
                     let _ = this.update(cx, |chat, cx| chat.cancel_write(cx));
+                });
+                true
+            }
+            // Nothing else for Escape to close: the unread line goes.
+            FieldKey::Escape
+                if self.unread_line != UnreadLine::Off
+                    && !crate::ui::layers::any_open(window, cx) =>
+            {
+                window.defer(cx, move |_, cx| {
+                    let _ = this.update(cx, |chat, cx| chat.forget_unread_line(cx));
                 });
                 true
             }
@@ -822,6 +959,7 @@ impl Chat {
         self.outgoing = Some((typed, view.text.completed));
         session.send(command);
         self.list.set_follow_mode(gpui::FollowMode::Tail);
+        self.forget_unread_line(cx);
         cx.notify();
     }
 
@@ -1286,8 +1424,9 @@ impl Chat {
         }
         if view.text.can_create {
             let thread = this.clone();
+            // Named from the words as shown: no markers, no spoiler.
             let body = match &m.content {
-                Content::Text { body, .. } => body.clone(),
+                Content::Text { body, .. } => markup::plain(body),
                 _ => String::new(),
             };
             items.push(
@@ -2018,11 +2157,15 @@ impl Chat {
             Content::Unreadable => (lines::FAILED_TEXT.into(), true),
             Content::Deleted => ("This message was deleted.".into(), true),
         };
-        let pieces = if sealed {
-            vec![Piece::Text(body.clone())]
+        let parts = if sealed {
+            vec![lines::Part::Inline {
+                quote: false,
+                runs: vec![(Default::default(), vec![Piece::Text(body.clone())])],
+            }]
         } else {
-            lines::pieces(&body, &is_custom)
+            lines::formatted(&body, &is_custom)
         };
+        let pieces: Vec<Piece> = lines::read_pieces(&parts).cloned().collect();
         let mentioned = !m.mine
             && pieces.iter().any(|p| match p {
                 Piece::User(id) => *id == me,
@@ -2044,7 +2187,14 @@ impl Chat {
                     .is_some_and(|x| x.author_id == me && !matches!(x.content, Content::Deleted))
             });
         let emoji_pictures = self.emoji_pictures(&pieces, &view, cx);
-        let text = self.rich(m, &pieces, sealed, &view, emoji_pictures);
+        let text = self.rich(
+            m,
+            &parts,
+            sealed,
+            &view,
+            emoji_pictures,
+            cx.entity().downgrade(),
+        );
         let selected = crate::ui::context_menu::message_selected(cx.entity_id(), m.id, cx);
         let hovered = self.hovered.contains(&m.id) || selected;
         let id = m.id;
@@ -2074,7 +2224,8 @@ impl Chat {
                 (m.created_at / 1000) as i64,
             )
         });
-        let grouped = grouped && !new_day;
+        let unread_line = self.unread_line_ix == Some(ix);
+        let grouped = grouped && !new_day && !unread_line;
         let clock = invid_core::local_time::clock_time((m.created_at / 1000) as i64);
         // The reply line (`ReplyLine`): a curve from the avatar, the
         // original's author with their small avatar, its first picture (or a
@@ -2094,11 +2245,12 @@ impl Chat {
                 .as_ref()
                 .is_some_and(|o| matches!(o.content, Content::Waiting | Content::Unreadable));
             let body: String = match original.as_ref().map(|o| &o.content) {
-                Some(Content::Text { body, .. }) => body.chars().take(160).collect(),
+                // Shown plainly: no markers, spoilers hidden.
+                Some(Content::Text { body, .. }) => markup::plain(body).chars().take(160).collect(),
                 Some(Content::Deleted) => lines::DELETED_REPLY_TEXT.into(),
                 Some(Content::Waiting) => lines::WAITING_TEXT.into(),
                 Some(Content::Unreadable) => lines::FAILED_TEXT.into(),
-                Some(Content::Unencrypted(b)) => b.chars().take(160).collect(),
+                Some(Content::Unencrypted(b)) => markup::plain(b).chars().take(160).collect(),
                 None => m.quote.clone().unwrap_or_default(),
             };
             let words = if !deleted && body.trim().is_empty() && count > 0 {
@@ -2400,6 +2552,7 @@ impl Chat {
                 )
                 .child(div().h(theme::sp(12.)))
             })
+            .when(unread_line, |d| d.child(unread_line_divider()))
             .child(line)
             .into_any_element()
     }
@@ -2489,146 +2642,386 @@ impl Chat {
         out
     }
 
+    /// The body: its paragraphs, quotes and code blocks, with formatting,
+    /// mentions, emoji, links and spoilers (`lines::formatted`).
     fn rich(
         &self,
         m: &Message,
-        pieces: &[Piece],
+        parts: &[lines::Part],
         sealed: bool,
         view: &View,
         emoji_pictures: HashMap<String, Option<Arc<RenderImage>>>,
+        this: WeakEntity<Self>,
     ) -> AnyElement {
-        let big = !sealed && lines::only_emoji(pieces);
-        let mut pictures: Vec<crate::ui::InlinePicture> = Vec::new();
-        let mut text = String::new();
-        let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
-        let mention = HighlightStyle {
-            color: Some(theme::colour(theme::ACCENT_TEXT)),
-            font_weight: Some(FontWeight::SEMIBOLD),
-            ..Default::default()
-        };
-        // `.mention` has 3px of padding each side: a thin space inside the
-        // tint stands in for it, and copies leave it out.
-        const PAD: &str = "\u{2009}";
-        let mut hidden: Vec<std::ops::Range<usize>> = Vec::new();
-        let mut tints: Vec<(std::ops::Range<usize>, gpui::Hsla)> = Vec::new();
-        let mut links: Vec<(std::ops::Range<usize>, String)> = Vec::new();
-        for p in pieces {
-            let mut start = text.len();
-            if matches!(
-                p,
-                Piece::User(_) | Piece::Role(_) | Piece::Everyone | Piece::Here
-            ) {
-                text.push_str(PAD);
-                hidden.push(start..text.len());
-            }
-            match p {
-                Piece::Text(t) => {
-                    for (r, url) in lines::links(t) {
-                        links.push((start + r.start..start + r.end, url));
-                    }
-                    text.push_str(t);
-                    continue;
-                }
-                Piece::User(id) => {
-                    let name = view
-                        .members
-                        .iter()
-                        .find(|x| x.id == *id)
-                        .map(|x| x.username.clone())
-                        .or_else(|| {
-                            view.community
-                                .known
-                                .iter()
-                                .flatten()
-                                .find(|k| k.user_id == *id)
-                                .map(|k| k.name.clone())
-                        })
-                        .unwrap_or_else(|| "unknown".into());
-                    text.push('@');
-                    text.push_str(&name);
-                }
-                Piece::Role(id) => {
-                    let name = view
-                        .community
-                        .roles
-                        .iter()
-                        .find(|r| &r.id == id)
-                        .map_or("unknown".to_string(), |r| r.name.clone());
-                    text.push('@');
-                    text.push_str(&name);
-                }
-                Piece::Everyone => text.push_str("@everyone"),
-                Piece::Here => text.push_str("@here"),
-                Piece::Emoji { name, glyph } => {
-                    start = text.len();
-                    // A custom emoji is its picture, kept room for in the
-                    // line (`img.emoji`); copies give its `:name:`.
-                    if glyph.is_none()
-                        && let Some(image) = emoji_pictures.get(name)
-                    {
-                        text.push_str(crate::ui::PICTURE_ROOM);
-                        pictures.push(crate::ui::InlinePicture {
-                            range: start..text.len(),
-                            image: image.clone(),
-                            copy: format!(":{name}:"),
-                        });
-                        continue;
-                    }
-                    match glyph {
-                        Some(g) => text.push_str(g),
-                        None => {
-                            text.push(':');
-                            text.push_str(name);
-                            text.push(':');
+        let big = !sealed
+            && matches!(parts, [lines::Part::Inline { quote: false, runs }]
+                if runs.iter().all(|(s, _)| !s.code && s.spoiler.is_none()))
+            && lines::only_emoji(&lines::read_pieces(parts).cloned().collect::<Vec<_>>());
+        let blocks: Vec<AnyElement> = parts
+            .iter()
+            .enumerate()
+            .map(|(i, part)| {
+                // Each part is a text of its own in the selection, in order.
+                let key = text_key(m.id, i);
+                match part {
+                    lines::Part::Inline { quote, runs } => {
+                        let text =
+                            self.inline_text(key, m, runs, sealed, view, &emoji_pictures, &this);
+                        if *quote {
+                            div()
+                                .relative()
+                                .pl(theme::sp(12.))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .top_0()
+                                        .bottom_0()
+                                        .w(theme::sp(4.))
+                                        .rounded(theme::sp(2.))
+                                        .bg(theme::CONTROL_HOVER),
+                                )
+                                .child(text)
+                                .into_any_element()
+                        } else {
+                            text
                         }
                     }
-                    if glyph.is_none() {
-                        highlights.push((
-                            start..text.len(),
-                            HighlightStyle {
-                                color: Some(theme::colour(theme::TEXT_2)),
-                                font_weight: Some(FontWeight::SEMIBOLD),
-                                ..Default::default()
-                            },
-                        ));
+                    lines::Part::Code(code) => {
+                        let mono = TextRun {
+                            len: code.len(),
+                            font: style::mono_font(),
+                            color: theme::colour(theme::TEXT_2),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let styled = StyledText::new(code.clone()).with_runs(vec![mono]);
+                        let layout = styled.layout().clone();
+                        div()
+                            .my(theme::sp(2.))
+                            .px(theme::sp(10.))
+                            .py(theme::sp(6.))
+                            .rounded(theme::RADIUS_CONTROL)
+                            .border_1()
+                            .border_color(theme::BORDER)
+                            .bg(theme::SURFACE)
+                            .text_size(theme::sp(13.))
+                            .line_height(theme::sp(19.))
+                            .child(crate::ui::selectable(
+                                key,
+                                layout,
+                                styled,
+                                code.clone(),
+                                Vec::new(),
+                                &self.selection,
+                            ))
+                            .into_any_element()
                     }
-                    continue;
                 }
-            }
-            let pad = text.len();
-            text.push_str(PAD);
-            hidden.push(pad..text.len());
-            tints.push((
-                start..text.len(),
-                style::with_alpha(theme::ACCENT, 0.15).into(),
-            ));
-            highlights.push((start..text.len(), mention));
+            })
+            .collect();
+        let edited = (m.edited && !sealed).then(|| {
+            div()
+                .flex_none()
+                .text_size(theme::sp(11.))
+                .line_height(theme::sp(21.))
+                .text_color(theme::TEXT_3)
+                .child("(edited)")
+        });
+        let one_line = blocks.len() == 1
+            && matches!(
+                parts.first(),
+                Some(lines::Part::Inline { quote: false, .. })
+            );
+        div()
+            // `.rich--big`: 32px, 1.2 lines.
+            .text_size(if big { theme::sp(32.) } else { theme::sp(14.) })
+            .line_height(if big { theme::sp(38.4) } else { theme::sp(21.) })
+            .text_color(if sealed { theme::TEXT_3 } else { theme::TEXT_2 })
+            .when(sealed, |d| d.italic())
+            .whitespace_normal()
+            .map(|d| match edited {
+                Some(edited) if one_line => d
+                    .flex()
+                    .flex_wrap()
+                    .items_baseline()
+                    .gap(theme::sp(4.))
+                    .children(blocks)
+                    .child(edited),
+                edited => d
+                    .flex()
+                    .flex_col()
+                    .gap(theme::sp(4.))
+                    .children(blocks)
+                    .children(edited),
+            })
+            .into_any_element()
+    }
+
+    /// One paragraph or quote as a selectable text: each styled stretch
+    /// drawn in its own run, mentions tinted, custom emoji as pictures,
+    /// links that open, and spoilers that hide until clicked.
+    #[allow(clippy::too_many_arguments)]
+    fn inline_text(
+        &self,
+        key: u64,
+        m: &Message,
+        runs: &[(markup::Style, Vec<Piece>)],
+        sealed: bool,
+        view: &View,
+        emoji_pictures: &HashMap<String, Option<Arc<RenderImage>>>,
+        this: &WeakEntity<Self>,
+    ) -> AnyElement {
+        use std::ops::Range;
+        let base_colour = theme::colour(if sealed { theme::TEXT_3 } else { theme::TEXT_2 });
+        // How a stretch of text is drawn.
+        #[derive(Clone, Copy, Default)]
+        struct Look {
+            weight: Option<FontWeight>,
+            italic: bool,
+            underline: bool,
+            strike: bool,
+            mono: bool,
+            colour: Option<gpui::Hsla>,
         }
-        for (r, _) in &links {
-            highlights.push((
-                r.clone(),
-                HighlightStyle {
-                    color: Some(theme::colour(theme::ACCENT_TEXT)),
-                    underline: Some(UnderlineStyle {
-                        thickness: gpui::px(1.),
-                        color: Some(theme::colour(theme::ACCENT_TEXT)),
-                        wavy: false,
-                    }),
-                    ..Default::default()
-                },
-            ));
+        let run = |look: Look, len: usize| {
+            let mut font = if look.mono {
+                style::mono_font()
+            } else {
+                theme::ui_font(FontWeight::NORMAL)
+            };
+            if let Some(w) = look.weight {
+                font.weight = w;
+            }
+            if look.italic || sealed {
+                font.style = gpui::FontStyle::Italic;
+            }
+            let colour = look.colour.unwrap_or(base_colour);
+            TextRun {
+                len,
+                font,
+                color: colour,
+                background_color: None,
+                underline: look.underline.then_some(UnderlineStyle {
+                    thickness: gpui::px(1.),
+                    color: Some(colour),
+                    wavy: false,
+                }),
+                strikethrough: look.strike.then_some(gpui::StrikethroughStyle {
+                    thickness: gpui::px(1.),
+                    color: Some(colour),
+                }),
+            }
+        };
+        let of = |s: &markup::Style| Look {
+            weight: s.bold.then_some(FontWeight::BOLD),
+            italic: s.italic,
+            underline: s.underline,
+            strike: s.strike,
+            mono: s.code,
+            colour: None,
+        };
+        let heavier = |look: Look, w: FontWeight| Look {
+            weight: Some(look.weight.map_or(w, |b| if b.0 > w.0 { b } else { w })),
+            ..look
+        };
+        let mut pictures: Vec<crate::ui::InlinePicture> = Vec::new();
+        let mut text = String::new();
+        let mut looks: Vec<(Range<usize>, Look)> = Vec::new();
+        // `.mention` has 3px of padding each side: a thin space inside the
+        // tint stands in for it, and copies leave it out. Inline code too.
+        const PAD: &str = "\u{2009}";
+        let mut hidden: Vec<Range<usize>> = Vec::new();
+        let mut tints: Vec<(Range<usize>, gpui::Hsla)> = Vec::new();
+        let mut links: Vec<(Range<usize>, String)> = Vec::new();
+        // Spoilers still hidden, by where they are and their number.
+        let mut spoilers: Vec<(Range<usize>, usize)> = Vec::new();
+        let mention_tint: gpui::Hsla = style::with_alpha(theme::ACCENT, 0.15).into();
+        for (s, pieces) in runs {
+            let look = of(s);
+            let from = text.len();
+            if let Some(n) = s.spoiler
+                && !self.revealed.contains(&(m.id, n))
+            {
+                // A solid block, never the words: each character of what is
+                // hidden is drawn as an `x` the block's own colour, and
+                // copies leave it out.
+                for p in pieces {
+                    let words = match p {
+                        Piece::Text(t) => t.as_str(),
+                        _ => "xxxx",
+                    };
+                    text.extend(
+                        words
+                            .chars()
+                            .map(|c| if c.is_whitespace() { c } else { 'x' }),
+                    );
+                }
+                let range = from..text.len();
+                looks.push((
+                    range.clone(),
+                    Look {
+                        colour: Some(theme::colour(theme::TEXT_3)),
+                        ..Look::default()
+                    },
+                ));
+                tints.push((range.clone(), theme::colour(theme::TEXT_3)));
+                hidden.push(range.clone());
+                spoilers.push((range, n));
+                continue;
+            }
+            if s.code {
+                for p in pieces {
+                    if let Piece::Text(t) = p {
+                        text.push_str(PAD);
+                        hidden.push(from..text.len());
+                        let start = text.len();
+                        text.push_str(t);
+                        looks.push((start..text.len(), look));
+                        let pad = text.len();
+                        text.push_str(PAD);
+                        hidden.push(pad..text.len());
+                    }
+                }
+                tints.push((from..text.len(), theme::colour(theme::RAISED)));
+                continue;
+            }
+            for p in pieces {
+                let mut start = text.len();
+                if matches!(
+                    p,
+                    Piece::User(_) | Piece::Role(_) | Piece::Everyone | Piece::Here
+                ) {
+                    text.push_str(PAD);
+                    hidden.push(start..text.len());
+                }
+                match p {
+                    Piece::Text(t) => {
+                        let mut at = 0;
+                        for (r, url) in lines::links(t) {
+                            if r.start > at {
+                                looks.push((start + at..start + r.start, look));
+                            }
+                            let link = Look {
+                                colour: Some(theme::colour(theme::ACCENT_TEXT)),
+                                underline: true,
+                                ..look
+                            };
+                            looks.push((start + r.start..start + r.end, link));
+                            links.push((start + r.start..start + r.end, url));
+                            at = r.end;
+                        }
+                        if at < t.len() {
+                            looks.push((start + at..start + t.len(), look));
+                        }
+                        text.push_str(t);
+                        continue;
+                    }
+                    Piece::User(id) => {
+                        let name = view
+                            .members
+                            .iter()
+                            .find(|x| x.id == *id)
+                            .map(|x| x.username.clone())
+                            .or_else(|| {
+                                view.community
+                                    .known
+                                    .iter()
+                                    .flatten()
+                                    .find(|k| k.user_id == *id)
+                                    .map(|k| k.name.clone())
+                            })
+                            .unwrap_or_else(|| "unknown".into());
+                        text.push('@');
+                        text.push_str(&name);
+                    }
+                    Piece::Role(id) => {
+                        let name = view
+                            .community
+                            .roles
+                            .iter()
+                            .find(|r| &r.id == id)
+                            .map_or("unknown".to_string(), |r| r.name.clone());
+                        text.push('@');
+                        text.push_str(&name);
+                    }
+                    Piece::Everyone => text.push_str("@everyone"),
+                    Piece::Here => text.push_str("@here"),
+                    Piece::Emoji { name, glyph } => {
+                        start = text.len();
+                        // A custom emoji is its picture, kept room for in the
+                        // line (`img.emoji`); copies give its `:name:`.
+                        if glyph.is_none()
+                            && let Some(image) = emoji_pictures.get(name)
+                        {
+                            text.push_str(crate::ui::PICTURE_ROOM);
+                            pictures.push(crate::ui::InlinePicture {
+                                range: start..text.len(),
+                                image: image.clone(),
+                                copy: format!(":{name}:"),
+                            });
+                            continue;
+                        }
+                        match glyph {
+                            Some(g) => {
+                                text.push_str(g);
+                                looks.push((start..text.len(), look));
+                            }
+                            None => {
+                                text.push(':');
+                                text.push_str(name);
+                                text.push(':');
+                                looks.push((
+                                    start..text.len(),
+                                    Look {
+                                        colour: Some(theme::colour(theme::TEXT_2)),
+                                        ..heavier(look, FontWeight::SEMIBOLD)
+                                    },
+                                ));
+                            }
+                        }
+                        continue;
+                    }
+                }
+                let named = start + PAD.len()..text.len();
+                let pad = text.len();
+                text.push_str(PAD);
+                hidden.push(pad..text.len());
+                tints.push((start..text.len(), mention_tint));
+                looks.push((
+                    named,
+                    Look {
+                        colour: Some(theme::colour(theme::ACCENT_TEXT)),
+                        ..heavier(look, FontWeight::SEMIBOLD)
+                    },
+                ));
+            }
+            if s.spoiler.is_some() && from < text.len() {
+                // Shown: a faint ground says it was a spoiler.
+                tints.insert(
+                    0,
+                    (
+                        from..text.len(),
+                        style::with_alpha(theme::TEXT_3, 0.15).into(),
+                    ),
+                );
+            }
         }
         // Right-to-left text wraps at hard breaks (`ui::selectable::Breaks`).
-        let remap = self.selection.breaks_for(m.id, &text);
+        let remap = self.selection.breaks_for(key, &text);
         if !remap.is_empty() {
             text = remap.text(&text);
-            for (r, _) in &mut highlights {
+            for (r, _) in &mut looks {
                 *r = remap.range(r.clone());
             }
             for (r, _) in &mut tints {
                 *r = remap.range(r.clone());
             }
             for (r, _) in &mut links {
+                *r = remap.range(r.clone());
+            }
+            for (r, _) in &mut spoilers {
                 *r = remap.range(r.clone());
             }
             for r in &mut hidden {
@@ -2639,47 +3032,55 @@ impl Chat {
             }
             hidden.extend(remap.inserted());
         }
-        highlights.sort_by_key(|(r, _)| r.start);
-        let styled = StyledText::new(text.clone()).with_highlights(highlights);
+        // One run per stretch, in order; the gaps (padding, pictures,
+        // breaks) in the plain look.
+        looks.sort_by_key(|(r, _)| r.start);
+        let mut text_runs = Vec::with_capacity(looks.len() * 2 + 1);
+        let mut at = 0;
+        for (r, look) in looks {
+            if r.start < at || r.is_empty() {
+                continue;
+            }
+            if r.start > at {
+                text_runs.push(run(Look::default(), r.start - at));
+            }
+            text_runs.push(run(look, r.len()));
+            at = r.end;
+        }
+        if at < text.len() {
+            text_runs.push(run(Look::default(), text.len() - at));
+        }
+        let styled = StyledText::new(text.clone()).with_runs(text_runs);
         let layout = styled.layout().clone();
-        let ranges: Vec<_> = links.iter().map(|(r, _)| r.clone()).collect();
+        // Hidden spoilers first: a click on one only shows it.
+        let mut ranges: Vec<Range<usize>> = spoilers.iter().map(|(r, _)| r.clone()).collect();
+        let shows: Vec<usize> = spoilers.iter().map(|(_, n)| *n).collect();
+        ranges.extend(links.iter().map(|(r, _)| r.clone()));
         let urls: Vec<String> = links.into_iter().map(|(_, u)| u).collect();
+        let id = m.id;
         let content = if ranges.is_empty() {
             styled.into_any_element()
         } else {
-            InteractiveText::new(("vtext", m.id), styled)
-                .on_click(ranges, move |n, _, cx| cx.open_url(&urls[n]))
+            let this = this.clone();
+            InteractiveText::new(("vtext", key), styled)
+                .on_click(ranges, move |n, _, cx| match shows.get(n) {
+                    Some(spoiler) => {
+                        let _ = this.update(cx, |chat, cx| {
+                            chat.revealed.insert((id, *spoiler));
+                            cx.notify();
+                        });
+                    }
+                    None => {
+                        if let Some(url) = urls.get(n - shows.len()) {
+                            cx.open_url(url);
+                        }
+                    }
+                })
                 .into_any_element()
         };
-        let content = crate::ui::selectable(m.id, layout, content, text, hidden, &self.selection)
+        crate::ui::selectable(key, layout, content, text, hidden, &self.selection)
             .tints(tints)
-            .pictures(pictures);
-        div()
-            // `.rich--big`: 32px, 1.2 lines.
-            .text_size(if big { theme::sp(32.) } else { theme::sp(14.) })
-            .line_height(if big { theme::sp(38.4) } else { theme::sp(21.) })
-            .text_color(if sealed { theme::TEXT_3 } else { theme::TEXT_2 })
-            .when(sealed, |d| d.italic())
-            .whitespace_normal()
-            .map(|d| {
-                if m.edited && !sealed {
-                    d.flex()
-                        .flex_wrap()
-                        .items_baseline()
-                        .gap(theme::sp(4.))
-                        .child(content)
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(theme::sp(11.))
-                                .line_height(theme::sp(21.))
-                                .text_color(theme::TEXT_3)
-                                .child("(edited)"),
-                        )
-                } else {
-                    d.child(content)
-                }
-            })
+            .pictures(pictures)
             .into_any_element()
     }
 
@@ -3226,6 +3627,13 @@ impl Chat {
                 })),
         )
         .into_any_element()
+    }
+
+    /// Shows a message's `n`th spoiler, as a click on it does.
+    #[cfg(any(test, feature = "preview"))]
+    pub(super) fn reveal_for_test(&mut self, message: u64, n: usize, cx: &mut Context<Self>) {
+        self.revealed.insert((message, n));
+        cx.notify();
     }
 
     /// Opens what a preview state shows from the chat.
@@ -3797,6 +4205,29 @@ impl Render for Chat {
         let Some(channel) = model::find_channel(&view.channels, &shown) else {
             return div().into_any_element();
         };
+        let unread_line_ix = match self.unread_line {
+            UnreadLine::After(read) => {
+                lines::unread_line_at(&self.messages, read, view.text.has_before)
+            }
+            _ => None,
+        };
+        if unread_line_ix != self.unread_line_ix {
+            // The row that gains or loses the line is measured again.
+            for at in [self.unread_line_ix, unread_line_ix].into_iter().flatten() {
+                self.list.remeasure_items(at + 1..at + 2);
+            }
+            self.unread_line_ix = unread_line_ix;
+        }
+        // Opened at the unread line: once laid out, the list may show the
+        // newest message after all (a short channel), which is then read.
+        if self.settle > 0 {
+            self.settle -= 1;
+            if self.settle == 0 {
+                self.mark_seen(cx);
+            } else {
+                window.request_animation_frame();
+            }
+        }
         let channel_owned = (channel.id.to_owned(), channel.voice);
         let channel_name = channel.name.to_owned();
         let watch_full = self.together.read(cx).full();
@@ -4026,6 +4457,17 @@ impl Render for Chat {
                             )
                             .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
                                 let k = &e.keystroke;
+                                // Escape in the messages, nothing open: the
+                                // unread line goes.
+                                if k.key == "escape"
+                                    && !k.modifiers.modified()
+                                    && this.unread_line != UnreadLine::Off
+                                    && !crate::ui::layers::any_open(window, cx)
+                                {
+                                    this.forget_unread_line(cx);
+                                    cx.stop_propagation();
+                                    return;
+                                }
                                 if k.key == "c"
                                     && (k.modifiers.control || k.modifiers.platform)
                                     && this.text_focus.is_focused(window)
@@ -4131,6 +4573,35 @@ impl Chat {
 }
 
 /// The link in a `/watch` command, or `None` if `body` isn't one.
+/// The unread line above the first unread message: a thin accent rule
+/// with a small "New" label at its end, as Discord draws it.
+fn unread_line_divider() -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .w_full()
+        .pb(theme::sp(8.))
+        .child(div().flex_1().h(theme::sp(1.)).bg(theme::ACCENT))
+        .child(
+            div()
+                .flex_none()
+                .px(theme::sp(4.))
+                .rounded(theme::sp(3.))
+                .bg(theme::ACCENT)
+                .text_size(theme::sp(10.))
+                .line_height(theme::sp(14.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(theme::WHITE)
+                .child("New"),
+        )
+}
+
+/// The selection key of a message's `part`th paragraph, quote or code
+/// block: in reading order across messages, as message IDs are.
+fn text_key(message: u64, part: usize) -> u64 {
+    message.wrapping_mul(64).wrapping_add(part.min(63) as u64)
+}
+
 fn watch_command(body: &str) -> Option<&str> {
     let rest = body.strip_prefix("/watch")?;
     (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
@@ -4633,6 +5104,138 @@ mod tests {
         chat.update(cx, |c, _| c.write = Write::Reply(mine.0));
         cx.simulate_keystrokes("escape");
         assert_eq!(chat.read_with(cx, |c, _| c.write), Write::New);
+    }
+
+    /// voice-chat-formatting: read up to message 61, ben's own.
+    fn open_unread(cx: &mut TestAppContext) -> (Entity<Chat>, &mut VisualTestContext) {
+        open_in("voice-chat-formatting", cx)
+    }
+
+    #[gpui::test]
+    fn the_unread_line_opens_above_the_first_unread_message(cx: &mut TestAppContext) {
+        let (chat, cx) = open_unread(cx);
+        frame(cx);
+        chat.read_with(cx, |c, _| {
+            assert_eq!(c.unread_line, UnreadLine::After(61));
+            // Message 62, after the start row.
+            assert_eq!(c.unread_line_ix, Some(2));
+            // The window holds every message: laid out, the newest shows,
+            // so the channel is read, and the line stays.
+            assert!(c.list.is_following_tail());
+            assert_eq!(c.marked, Some(("lobby".into(), 66)));
+        });
+        // In a window too short for them all, the list opens at the line
+        // (message 62 is item 3, after the start row), not at the newest.
+        cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(160.)));
+        switch_to(&chat, "gaming", cx);
+        switch_to(&chat, "lobby", cx);
+        frame(cx);
+        chat.read_with(cx, |c, _| {
+            assert_eq!(c.unread_line, UnreadLine::After(61));
+            assert_eq!(c.list.logical_scroll_top().item_ix, 3);
+            assert!(!c.list.is_following_tail());
+            assert_eq!(c.unseen, c.messages.len() - 2);
+        });
+        // The marker moving on as messages are read doesn't move the line.
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, cx| {
+                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                text.last_read = 66;
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        chat.read_with(cx, |c, _| assert_eq!(c.unread_line, UnreadLine::After(61)));
+    }
+
+    #[gpui::test]
+    fn escape_drops_the_unread_line_only_when_nothing_else_takes_it(cx: &mut TestAppContext) {
+        let (chat, cx) = open_unread(cx);
+        // A reply in progress takes the first Escape.
+        chat.update(cx, |c, _| c.write = Write::Reply(62));
+        cx.simulate_keystrokes("escape");
+        chat.read_with(cx, |c, _| {
+            assert_eq!(c.write, Write::New);
+            assert_eq!(c.unread_line, UnreadLine::After(61));
+        });
+        cx.simulate_keystrokes("escape");
+        chat.read_with(cx, |c, _| assert_eq!(c.unread_line, UnreadLine::Off));
+        // With nothing to drop, Escape goes on to whatever else wants it.
+        cx.simulate_keystrokes("escape");
+        chat.read_with(cx, |c, _| assert_eq!(c.unread_line, UnreadLine::Off));
+    }
+
+    #[gpui::test]
+    fn sending_a_message_drops_the_unread_line(cx: &mut TestAppContext) {
+        let (chat, cx) = open_unread(cx);
+        chat.update(cx, |c, cx| {
+            c.composer.update(cx, |f, cx| f.set_value("hi", cx))
+        });
+        cx.simulate_keystrokes("enter");
+        assert_eq!(sent(&chat, cx).len(), 1);
+        chat.read_with(cx, |c, _| assert_eq!(c.unread_line, UnreadLine::Off));
+    }
+
+    #[gpui::test]
+    fn mark_as_read_on_the_open_channel_drops_the_unread_line(cx: &mut TestAppContext) {
+        let (chat, cx) = open_unread(cx);
+        // Another channel's Mark as read leaves it; this one's drops it.
+        chat.update(cx, |c, cx| c.marked_read("gaming", cx));
+        chat.read_with(cx, |c, _| assert_eq!(c.unread_line, UnreadLine::After(61)));
+        chat.update(cx, |c, cx| c.marked_read("lobby", cx));
+        chat.read_with(cx, |c, _| assert_eq!(c.unread_line, UnreadLine::Off));
+    }
+
+    #[gpui::test]
+    fn a_reconnect_brings_back_no_unread_line(cx: &mut TestAppContext) {
+        let (chat, cx) = open_unread(cx);
+        cx.simulate_keystrokes("escape");
+        chat.read_with(cx, |c, _| assert_eq!(c.unread_line, UnreadLine::Off));
+        // The connection is lost and won back, reopening Lobby with the
+        // marker it had (the core starts reading again from the server).
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, cx| {
+                let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+                view.voice.connection += 1;
+                view.text.channel = None;
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        switch_to(&chat, "lobby", cx);
+        chat.read_with(cx, |c, _| assert_eq!(c.unread_line, UnreadLine::Off));
+        // Leaving and coming back decides it again.
+        switch_to(&chat, "gaming", cx);
+        switch_to(&chat, "lobby", cx);
+        chat.read_with(cx, |c, _| assert_eq!(c.unread_line, UnreadLine::After(61)));
+    }
+
+    #[gpui::test]
+    fn leaving_the_channel_forgets_the_unread_line_and_shown_spoilers(cx: &mut TestAppContext) {
+        let (chat, cx) = open_unread(cx);
+        chat.update(cx, |c, cx| c.reveal_for_test(65, 0, cx));
+        // Gaming, read to its newest message.
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, _| {
+                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                text.last_read = 66;
+            })
+        });
+        switch_to(&chat, "gaming", cx);
+        chat.read_with(cx, |c, _| {
+            assert!(c.revealed.is_empty());
+            assert_eq!(c.unread_line, UnreadLine::Off);
+        });
+    }
+
+    #[gpui::test]
+    fn everything_read_opens_at_the_newest_message_with_no_line(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        frame(cx);
+        chat.read_with(cx, |c, _| {
+            assert_eq!(c.unread_line, UnreadLine::Off);
+            assert!(c.list.is_following_tail());
+        });
     }
 
     /// The core opened another channel's text.

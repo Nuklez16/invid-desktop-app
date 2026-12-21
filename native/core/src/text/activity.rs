@@ -31,7 +31,8 @@ pub struct Alert {
     pub author_id: u64,
     /// Cleaned for display.
     pub author: String,
-    /// The opened text, on one line, mentions still as `<@id>` tokens
+    /// The opened text, on one line, without formatting markers and with
+    /// spoilers hidden (`markup::plain`), mentions still as `<@id>` tokens
     /// (`session::View::notification` writes them as names).
     pub text: String,
     pub attachments: usize,
@@ -52,6 +53,12 @@ impl std::fmt::Debug for Alert {
 
 /// The longest text an alert keeps, in characters.
 const ALERT_TEXT: usize = 600;
+
+/// What an alert keeps of a message: one line, formatting markers out and
+/// spoilers hidden, so a notification never gives one away.
+fn alert_text(body: &str) -> String {
+    crate::inbox::display_text(super::markup::plain(body).trim(), ALERT_TEXT)
+}
 
 pub(super) struct Policy {
     settings: std::sync::Mutex<crate::voice_settings::ServerNotify>,
@@ -260,7 +267,7 @@ impl Shared {
                     message_id: id,
                     author_id: author,
                     author: crate::community::display(&message["author"]["username"], 64),
-                    text: crate::inbox::display_text(opened.body.trim(), ALERT_TEXT),
+                    text: alert_text(&opened.body),
                     attachments: opened.attachments,
                     mentioned: signal.mention,
                 }));
@@ -284,6 +291,17 @@ impl Shared {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn alerts_never_show_markers_or_spoilers() {
+        assert_eq!(
+            alert_text("**gg** <@5>, the boss is ||behind you||\n> `ok`"),
+            "gg <@5>, the boss is [spoiler] ok"
+        );
+        assert_eq!(alert_text("plain words"), "plain words");
+        assert!(alert_text(&"x".repeat(900)).chars().count() == ALERT_TEXT);
+    }
+
     #[test]
     fn notifications_respect_levels_suppression_and_mutes() {
         let p = Policy {

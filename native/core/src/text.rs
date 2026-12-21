@@ -6,6 +6,7 @@
 mod activity;
 mod channel_files;
 pub(crate) mod files;
+pub mod markup;
 pub mod search;
 use crate::{
     device::Bundle,
@@ -1617,7 +1618,8 @@ impl Shared {
                     } => format!(
                         "{} · {}",
                         quoted.author,
-                        body.chars()
+                        markup::plain(&body)
+                            .chars()
                             .take(44)
                             .collect::<String>()
                             .replace(['\n', '\r'], " ")

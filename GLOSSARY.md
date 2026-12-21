@@ -68,6 +68,18 @@ _Avoid_: Channel key, PIN, lock (a locked channel is one you may not join at all
 The panel beside a **Channel**'s chat with its details and **Description**.
 _Avoid_: Channel details, channel settings (that is the dialog an **Admin** edits it in)
 
+**Formatting**:
+The marks a person types around words in a **Channel**'s chat to draw them bold, italic, underlined, struck through, as code, as a quote or as a **Spoiler**, as Discord reads them. A message is stored and sent exactly as typed, so the website, direct messages and older apps show the marks.
+_Avoid_: Markdown (only these marks are read), rich text
+
+**Spoiler**:
+Words in a channel message between `||` marks, drawn as a solid block until the person clicks them, and as "[spoiler]" wherever a message's text is shown plainly: replies, pins, search results and notifications.
+_Avoid_: Hidden text, blur
+
+**Unread line**:
+The accent line labelled New above the first message in a **Channel**'s chat that the person hadn't read when they opened it, never above their own. It stays where it was drawn as they read on, and goes when they leave the channel, send a message there, mark it read or press Escape; a reconnect never brings it back.
+_Avoid_: New line, new messages bar, read marker (that is the server's record of how far each person has read)
+
 **Members**:
 The panel beside a **Channel**'s chat listing everyone the **Voice server** has seen, grouped Online, Away and Offline. Offline there means not connected to that server, which is not the platform's **Offline**. Who is in the list comes from the server's list of **Known members**; which group they are in comes only from who is connected now. Needs the `members.list` **Feature**.
 _Avoid_: User List, roster, people panel

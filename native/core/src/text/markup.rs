@@ -1,0 +1,1057 @@
+//! Discord-style formatting in channel messages: `**bold**`, `*italic*`
+//! and `_italic_`, `__underline__`, `~~strike~~`, `` `code` ``, fenced
+//! code blocks, `> ` quotes and `||spoilers||`, with `\` to keep a marker
+//! as typed. The text is stored and sent exactly as typed; this only reads
+//! it, so the app can draw it ([`parse`]) or show it plainly elsewhere
+//! ([`plain`]): previews, notifications, search.
+//!
+//! Web addresses and mentions (`<@12>`, `<@&role>`) are read whole first,
+//! so markers inside them never change them. Nothing inside code is read.
+//! Matching follows CommonMark's delimiter runs, with one stack per marker:
+//! each character is looked at a bounded number of times, so a message of
+//! any length is read in linear time.
+
+/// What a spoiler shows wherever its text can't be hidden and revealed.
+pub const SPOILER: &str = "[spoiler]";
+
+/// How a stretch of text is drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Style {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+    /// Inline code: shown as typed, in the monospace face.
+    pub code: bool,
+    /// Inside a spoiler: its number in the message, from 0. A spoiler
+    /// inside another is part of the outer one.
+    pub spoiler: Option<usize>,
+}
+
+/// Text with one style.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub text: String,
+    pub style: Style,
+}
+
+/// A paragraph, a quote or a code block, in the order written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Block {
+    Text(Vec<Span>),
+    /// Lines that began with `> `, without it.
+    Quote(Vec<Span>),
+    /// A fenced block's text, as typed, without its language word.
+    Code(String),
+}
+
+/// The blocks of a message body. A body with no formatting is one
+/// [`Block::Text`] holding one plain [`Span`] of the whole body.
+pub fn parse(body: &str) -> Vec<Block> {
+    let mut out = Vec::new();
+    let mut spoilers = 0;
+    for (kind, text) in sections(body) {
+        match kind {
+            Section::Code => out.push(Block::Code(text.to_owned())),
+            Section::Prose => {
+                for (quote, lines) in quoted(text) {
+                    let spans = inline(&lines, &mut spoilers);
+                    if spans.is_empty() {
+                        continue;
+                    }
+                    out.push(if quote {
+                        Block::Quote(spans)
+                    } else {
+                        Block::Text(spans)
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The body as it reads, without markers, for places that show text plainly:
+/// each spoiler is [`SPOILER`], blocks are separate lines, and code is kept
+/// as typed. Mentions stay as `<@id>` tokens.
+pub fn plain(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    for (i, block) in parse(body).iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        match block {
+            Block::Text(spans) | Block::Quote(spans) => {
+                let mut last = None;
+                for span in spans {
+                    match span.style.spoiler {
+                        Some(n) => {
+                            if last != Some(n) {
+                                out.push_str(SPOILER);
+                            }
+                        }
+                        None => out.push_str(&span.text),
+                    }
+                    last = span.style.spoiler;
+                }
+            }
+            Block::Code(text) => out.push_str(text),
+        }
+    }
+    out
+}
+
+// ---- Blocks -----------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Section {
+    Prose,
+    Code,
+}
+
+/// The body cut at fenced code blocks (```` ``` ````…```` ``` ````, on lines
+/// of their own or within one). A fence with nothing inside is text.
+fn sections(body: &str) -> Vec<(Section, &str)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    let mut at = 0;
+    while let Some(found) = body[at..].find("```").map(|i| at + i) {
+        // An escaped fence (`\```) is text.
+        if body[..found].ends_with('\\') {
+            at = found + 1;
+            continue;
+        }
+        let inside = found + 3;
+        let Some(close) = body[inside..].find("```").map(|i| inside + i) else {
+            break;
+        };
+        let code = fenced(&body[inside..close]);
+        if code.trim().is_empty() {
+            // Not a block: the closing fence may open the next one.
+            at = close;
+            continue;
+        }
+        let before = &body[from..found];
+        let before = before.strip_suffix('\n').unwrap_or(before);
+        if !before.is_empty() {
+            out.push((Section::Prose, before));
+        }
+        out.push((Section::Code, code));
+        let mut end = close + 3;
+        // A run of more backticks closes at its last three.
+        while body[end..].starts_with('`') {
+            end += 1;
+        }
+        if body[end..].starts_with('\n') {
+            end += 1;
+        }
+        from = end;
+        at = end;
+    }
+    if from < body.len() {
+        out.push((Section::Prose, &body[from..]));
+    }
+    out
+}
+
+/// A fenced block's text: without a language word on the opening line, and
+/// without the line breaks just inside the fences.
+fn fenced(inside: &str) -> &str {
+    let mut text = inside;
+    if let Some((first, rest)) = text.split_once('\n') {
+        let word = !first.is_empty()
+            && first.len() <= 32
+            && first.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-' | b'#' | b'.')
+            });
+        if word && !rest.trim().is_empty() {
+            text = rest;
+        }
+    }
+    let text = text.strip_prefix('\n').unwrap_or(text);
+    text.strip_suffix('\n').unwrap_or(text)
+}
+
+/// Prose split into runs of quoted (`> `) and other lines, the quotes
+/// without their `> `.
+fn quoted(text: &str) -> Vec<(bool, String)> {
+    let mut out: Vec<(bool, String)> = Vec::new();
+    for line in text.split('\n') {
+        let (quote, line) = match line.strip_prefix("> ") {
+            Some(rest) => (true, rest),
+            None => (false, line),
+        };
+        match out.last_mut() {
+            Some((q, lines)) if *q == quote => {
+                lines.push('\n');
+                lines.push_str(line);
+            }
+            _ => out.push((quote, line.to_owned())),
+        }
+    }
+    out
+}
+
+// ---- Inline -----------------------------------------------------------------
+
+/// The markers that pair up, and the fewest of each a pair needs.
+fn least(marker: u8) -> usize {
+    match marker {
+        b'~' | b'|' => 2,
+        _ => 1,
+    }
+}
+
+const MARKERS: [u8; 4] = *b"*_~|";
+
+fn slot(marker: u8) -> usize {
+    MARKERS.iter().position(|m| *m == marker).unwrap_or(0)
+}
+
+/// What a backslash keeps as typed.
+fn escapable(c: char) -> bool {
+    matches!(c, '\\' | '*' | '_' | '~' | '|' | '`' | '>')
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Bold,
+    Italic,
+    Underline,
+    Strike,
+    Spoiler,
+}
+
+#[derive(Debug)]
+enum Atom {
+    Text(String),
+    Code(String),
+    Run {
+        marker: u8,
+        len: usize,
+        /// Taken from its left end by pairs it closes…
+        closed: usize,
+        /// …and from its right end by pairs it opens.
+        opened: usize,
+        can_open: bool,
+        can_close: bool,
+    },
+}
+
+impl Atom {
+    fn left(&self) -> usize {
+        match self {
+            Atom::Run {
+                len,
+                closed,
+                opened,
+                ..
+            } => len - closed - opened,
+            _ => 0,
+        }
+    }
+
+    /// Text or code with something other than spaces in it.
+    fn content(&self) -> bool {
+        match self {
+            Atom::Text(t) => !t.trim().is_empty(),
+            Atom::Code(_) => true,
+            Atom::Run { .. } => false,
+        }
+    }
+}
+
+fn push_text(atoms: &mut Vec<Atom>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    match atoms.last_mut() {
+        Some(Atom::Text(t)) => t.push_str(text),
+        _ => atoms.push(Atom::Text(text.to_owned())),
+    }
+}
+
+fn word(c: Option<char>) -> bool {
+    c.is_some_and(char::is_alphanumeric)
+}
+
+fn space(c: Option<char>) -> bool {
+    c.is_none_or(char::is_whitespace)
+}
+
+/// A web address starting at `at` that may be opened, read whole: its
+/// length, or 0. Closing markers just after it (`__`, `~~`) are not part
+/// of it.
+fn address(text: &str, at: usize) -> usize {
+    let rest = &text[at..];
+    let head = rest.as_bytes();
+    let scheme = if head.len() >= 8 && head[..8].eq_ignore_ascii_case(b"https://") {
+        8
+    } else if head.len() >= 7 && head[..7].eq_ignore_ascii_case(b"http://") {
+        7
+    } else {
+        return 0;
+    };
+    if word(text[..at].chars().next_back()) {
+        return 0;
+    }
+    let end = rest.find(ends_address).unwrap_or(rest.len());
+    let mut candidate = trim_trailing(&rest[..end]);
+    for marker in ["__", "~~"] {
+        while candidate.len() > scheme && candidate.ends_with(marker) {
+            candidate = candidate.trim_end_matches(&marker[..1]);
+        }
+    }
+    if candidate.len() > scheme && safe_url(candidate).is_some() {
+        candidate.len()
+    } else {
+        0
+    }
+}
+
+/// A mention token (`<@12>`, `<@&role>`) starting at `at`: its length, or 0.
+fn mention(text: &str, at: usize) -> usize {
+    let Some(after) = text[at..].strip_prefix("<@") else {
+        return 0;
+    };
+    let Some(end) = after.bytes().take(70).position(|b| b == b'>') else {
+        return 0;
+    };
+    let token = &after[..end];
+    let ok = match token.strip_prefix('&') {
+        Some(role) => {
+            (1..=64).contains(&role.len())
+                && role
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+        }
+        None => (1..=15).contains(&token.len()) && token.bytes().all(|c| c.is_ascii_digit()),
+    };
+    if ok { 2 + end + 1 } else { 0 }
+}
+
+/// The length of the run of `byte` at the start of `text`.
+fn run(text: &str, byte: u8) -> usize {
+    text.bytes().take_while(|b| *b == byte).count()
+}
+
+/// Reads `text` into text, code and marker runs.
+fn atoms(text: &str) -> Vec<Atom> {
+    let mut atoms = Vec::new();
+    let bytes = text.as_bytes();
+    // A backtick run of this length found no closing run after this offset,
+    // so a later one won't either.
+    let mut unclosed: std::collections::HashMap<usize, usize> = Default::default();
+    let mut plain_from = 0;
+    let mut i = 0;
+    while i < text.len() {
+        let b = bytes[i];
+        let taken = match b {
+            b'\\' => {
+                let next = text[i + 1..].chars().next();
+                match next.filter(|c| escapable(*c)) {
+                    Some(c) => {
+                        push_text(&mut atoms, &text[plain_from..i]);
+                        push_text(&mut atoms, &text[i + 1..i + 1 + c.len_utf8()]);
+                        Some(1 + c.len_utf8())
+                    }
+                    None => None,
+                }
+            }
+            b'`' => {
+                let n = run(&text[i..], b'`');
+                let inside = i + n;
+                let mut close = None;
+                if unclosed.get(&n).is_none_or(|from| inside < *from) {
+                    let mut at = inside;
+                    while let Some(found) = text[at..].find('`').map(|k| at + k) {
+                        let m = run(&text[found..], b'`');
+                        if m == n {
+                            close = Some(found);
+                            break;
+                        }
+                        at = found + m;
+                    }
+                    if close.is_none() {
+                        unclosed.insert(n, inside);
+                    }
+                }
+                push_text(&mut atoms, &text[plain_from..i]);
+                match close.filter(|c| !text[inside..*c].trim().is_empty()) {
+                    Some(close) => {
+                        let mut code = &text[inside..close];
+                        // `` ` a ` ``: one space each side is padding.
+                        if code.len() >= 2 && code.starts_with(' ') && code.ends_with(' ') {
+                            code = &code[1..code.len() - 1];
+                        }
+                        atoms.push(Atom::Code(code.to_owned()));
+                        Some(close + n - i)
+                    }
+                    None => {
+                        push_text(&mut atoms, &text[i..inside]);
+                        Some(n)
+                    }
+                }
+            }
+            b'<' => match mention(text, i) {
+                0 => None,
+                n => {
+                    push_text(&mut atoms, &text[plain_from..i]);
+                    push_text(&mut atoms, &text[i..i + n]);
+                    Some(n)
+                }
+            },
+            b'h' | b'H' => match address(text, i) {
+                0 => None,
+                n => {
+                    push_text(&mut atoms, &text[plain_from..i]);
+                    push_text(&mut atoms, &text[i..i + n]);
+                    Some(n)
+                }
+            },
+            b'*' | b'_' | b'~' | b'|' => {
+                let n = run(&text[i..], b);
+                let before = text[..i].chars().next_back();
+                let after = text[i + n..].chars().next();
+                let mut can_open = !space(after);
+                let mut can_close = !space(before);
+                if b == b'_' {
+                    // Never inside a word: snake_case stays as typed.
+                    can_open &= !word(before);
+                    can_close &= !word(after);
+                }
+                push_text(&mut atoms, &text[plain_from..i]);
+                if n < least(b) || !(can_open || can_close) {
+                    push_text(&mut atoms, &text[i..i + n]);
+                } else {
+                    atoms.push(Atom::Run {
+                        marker: b,
+                        len: n,
+                        closed: 0,
+                        opened: 0,
+                        can_open,
+                        can_close,
+                    });
+                }
+                Some(n)
+            }
+            _ => None,
+        };
+        match taken {
+            Some(n) => {
+                i += n;
+                plain_from = i;
+            }
+            None => i += text[i..].chars().next().map_or(1, char::len_utf8),
+        }
+    }
+    push_text(&mut atoms, &text[plain_from..]);
+    atoms
+}
+
+/// Pairs the marker runs, and gives the styled text.
+fn inline(text: &str, spoilers: &mut usize) -> Vec<Span> {
+    let mut atoms = atoms(text);
+    // Pairs opened at and closed at each atom.
+    let mut opens: Vec<Vec<Kind>> = (0..atoms.len()).map(|_| Vec::new()).collect();
+    let mut closes: Vec<Vec<Kind>> = (0..atoms.len()).map(|_| Vec::new()).collect();
+    // How many atoms before each one have content.
+    let mut content = Vec::with_capacity(atoms.len() + 1);
+    content.push(0usize);
+    for a in &atoms {
+        content.push(content.last().copied().unwrap_or(0) + usize::from(a.content()));
+    }
+    // Runs that may still open, one stack per marker, oldest first.
+    let mut stacks: [Vec<usize>; 4] = Default::default();
+    for i in 0..atoms.len() {
+        let Atom::Run {
+            marker,
+            can_open,
+            can_close,
+            ..
+        } = atoms[i]
+        else {
+            continue;
+        };
+        let need = least(marker);
+        let s = slot(marker);
+        if can_close {
+            while atoms[i].left() >= need {
+                let Some(&o) = stacks[s].last() else { break };
+                if atoms[o].left() < need {
+                    stacks[s].pop();
+                    continue;
+                }
+                if content[i] == content[o + 1] {
+                    // Nothing inside: `****` and `** **` stay as typed.
+                    break;
+                }
+                let both = atoms[o].left().min(atoms[i].left());
+                let (kind, n) = match marker {
+                    b'*' if both >= 2 => (Kind::Bold, 2),
+                    b'*' => (Kind::Italic, 1),
+                    b'_' if both >= 2 => (Kind::Underline, 2),
+                    b'_' => (Kind::Italic, 1),
+                    b'~' => (Kind::Strike, 2),
+                    _ => (Kind::Spoiler, 2),
+                };
+                if let Atom::Run { opened, .. } = &mut atoms[o] {
+                    *opened += n;
+                }
+                if let Atom::Run { closed, .. } = &mut atoms[i] {
+                    *closed += n;
+                }
+                opens[o].push(kind);
+                closes[i].push(kind);
+                // Runs between the pair can no longer open: pairs nest,
+                // they never cross.
+                for (k, stack) in stacks.iter_mut().enumerate() {
+                    while stack.last().is_some_and(|&x| x > o || (k == s && x == o)) {
+                        stack.pop();
+                    }
+                }
+                if atoms[o].left() >= need {
+                    stacks[s].push(o);
+                }
+            }
+        }
+        if can_open && atoms[i].left() >= need {
+            stacks[s].push(i);
+        }
+    }
+    // Draw: each run's closing markers, what is left of it as text, then
+    // its opening markers.
+    let mut spans: Vec<Span> = Vec::new();
+    let mut depth = [0usize; 5];
+    let mut spoiler: Option<usize> = None;
+    let style = |depth: &[usize; 5], spoiler: Option<usize>| Style {
+        bold: depth[0] > 0,
+        italic: depth[1] > 0,
+        underline: depth[2] > 0,
+        strike: depth[3] > 0,
+        code: false,
+        spoiler,
+    };
+    let index = |k: Kind| match k {
+        Kind::Bold => 0,
+        Kind::Italic => 1,
+        Kind::Underline => 2,
+        Kind::Strike => 3,
+        Kind::Spoiler => 4,
+    };
+    let add = |spans: &mut Vec<Span>, text: &str, style: Style| {
+        if text.is_empty() {
+            return;
+        }
+        match spans.last_mut() {
+            Some(last) if last.style == style => last.text.push_str(text),
+            _ => spans.push(Span {
+                text: text.to_owned(),
+                style,
+            }),
+        }
+    };
+    for (i, atom) in atoms.iter().enumerate() {
+        for k in &closes[i] {
+            let d = &mut depth[index(*k)];
+            *d = d.saturating_sub(1);
+            if *k == Kind::Spoiler && *d == 0 {
+                spoiler = None;
+            }
+        }
+        match atom {
+            Atom::Text(t) => add(&mut spans, t, style(&depth, spoiler)),
+            Atom::Code(t) => add(
+                &mut spans,
+                t,
+                Style {
+                    code: true,
+                    ..style(&depth, spoiler)
+                },
+            ),
+            Atom::Run { marker, .. } => {
+                let left = atom.left();
+                if left > 0 {
+                    let typed = (*marker as char).to_string().repeat(left);
+                    add(&mut spans, &typed, style(&depth, spoiler));
+                }
+            }
+        }
+        for k in &opens[i] {
+            if *k == Kind::Spoiler && depth[4] == 0 {
+                spoiler = Some(*spoilers);
+                *spoilers += 1;
+            }
+            depth[index(*k)] += 1;
+        }
+    }
+    spans
+}
+
+// ---- Web addresses ----------------------------------------------------------
+
+const LINK_MAX: usize = 2048;
+
+fn ends_address(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`' | '{' | '}' | '|' | '\\' | '^')
+}
+
+/// An http or https address that may be opened: a host, no user name or
+/// password, within 2048 characters.
+pub fn safe_url(candidate: &str) -> Option<String> {
+    if candidate.len() > LINK_MAX {
+        return None;
+    }
+    let lower = candidate.to_ascii_lowercase();
+    let rest = if lower.starts_with("https://") {
+        &candidate[8..]
+    } else if lower.starts_with("http://") {
+        &candidate[7..]
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = authority
+        .rsplit_once(':')
+        .filter(|(_, port)| port.chars().all(|c| c.is_ascii_digit()))
+        .map_or(authority, |(h, _)| h);
+    if host.is_empty() || host.starts_with('.') || host.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(candidate.to_owned())
+}
+
+fn trim_trailing(candidate: &str) -> &str {
+    let mut end = candidate.len();
+    while end > 0 {
+        let last = candidate[..end].chars().next_back().unwrap_or(' ');
+        if matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '*') {
+            end -= last.len_utf8();
+            continue;
+        }
+        if last == ')' {
+            let open = candidate[..end].matches('(').count();
+            let close = candidate[..end].matches(')').count();
+            if close > open {
+                end -= 1;
+                continue;
+            }
+        }
+        break;
+    }
+    &candidate[..end]
+}
+
+/// The web addresses in `text` as byte ranges with the address to open.
+pub fn links(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    let lower = text.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut from = 0;
+    while from < text.len() {
+        let Some(found) = lower[from..].find("http").map(|i| i + from) else {
+            break;
+        };
+        let after_word = text[..found]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric);
+        let scheme = if lower[found..].starts_with("https://") {
+            8
+        } else if lower[found..].starts_with("http://") {
+            7
+        } else {
+            0
+        };
+        if scheme == 0 || after_word {
+            from = found + 4;
+            continue;
+        }
+        let end = text[found..]
+            .char_indices()
+            .find(|(_, c)| ends_address(*c))
+            .map_or(text.len(), |(i, _)| found + i);
+        let candidate = trim_trailing(&text[found..end]);
+        if candidate.len() > scheme
+            && let Some(url) = safe_url(candidate)
+        {
+            out.push((found..found + candidate.len(), url));
+        }
+        from = end.max(found + scheme);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(text: &str, style: Style) -> Span {
+        Span {
+            text: text.into(),
+            style,
+        }
+    }
+
+    fn plain_span(text: &str) -> Span {
+        s(text, Style::default())
+    }
+
+    const B: Style = Style {
+        bold: true,
+        italic: false,
+        underline: false,
+        strike: false,
+        code: false,
+        spoiler: None,
+    };
+    const I: Style = Style {
+        italic: true,
+        bold: false,
+        ..B
+    };
+    const U: Style = Style {
+        underline: true,
+        bold: false,
+        ..B
+    };
+    const X: Style = Style {
+        strike: true,
+        bold: false,
+        ..B
+    };
+    const C: Style = Style {
+        code: true,
+        bold: false,
+        ..B
+    };
+
+    fn spoiler(n: usize) -> Style {
+        Style {
+            spoiler: Some(n),
+            ..Style::default()
+        }
+    }
+
+    /// The one paragraph's spans.
+    fn line(body: &str) -> Vec<Span> {
+        match parse(body).as_slice() {
+            [Block::Text(spans)] => spans.clone(),
+            other => panic!("not one paragraph: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plain_text_is_one_plain_span() {
+        assert_eq!(line("hello there"), vec![plain_span("hello there")]);
+        assert_eq!(parse(""), Vec::<Block>::new());
+        assert_eq!(line("multi\nline"), vec![plain_span("multi\nline")]);
+    }
+
+    #[test]
+    fn each_marker_styles_its_text() {
+        assert_eq!(line("**bold**"), vec![s("bold", B)]);
+        assert_eq!(line("*it*"), vec![s("it", I)]);
+        assert_eq!(line("_it_"), vec![s("it", I)]);
+        assert_eq!(line("__under__"), vec![s("under", U)]);
+        assert_eq!(line("~~gone~~"), vec![s("gone", X)]);
+        assert_eq!(line("`x = 1`"), vec![s("x = 1", C)]);
+        assert_eq!(line("||secret||"), vec![s("secret", spoiler(0))]);
+        assert_eq!(
+            line("a **b** c"),
+            vec![plain_span("a "), s("b", B), plain_span(" c")]
+        );
+    }
+
+    #[test]
+    fn markers_nest() {
+        let bi = Style { italic: true, ..B };
+        assert_eq!(
+            line("**bold *and italic***"),
+            vec![s("bold ", B), s("and italic", bi)]
+        );
+        assert_eq!(line("***both***"), vec![s("both", bi)]);
+        assert_eq!(
+            line("||**bold spoiler**||"),
+            vec![s(
+                "bold spoiler",
+                Style {
+                    spoiler: Some(0),
+                    ..B
+                }
+            )]
+        );
+        assert_eq!(
+            line("__~~*all*~~__"),
+            vec![s(
+                "all",
+                Style {
+                    underline: true,
+                    strike: true,
+                    italic: true,
+                    ..Style::default()
+                }
+            )]
+        );
+        // Spoilers are numbered in order; one inside another is the outer.
+        assert_eq!(
+            line("||a|| ||b ||c|| d||"),
+            vec![s("a", spoiler(0)), plain_span(" "), s("b c d", spoiler(1)),]
+        );
+    }
+
+    #[test]
+    fn unmatched_empty_or_spaced_markers_stay_as_typed() {
+        for typed in [
+            "* not italic *",
+            "** not bold **",
+            "****",
+            "** **",
+            "||||",
+            "~~ ~~",
+            "``",
+            "` `",
+            "**open",
+            "close**",
+            "a * b",
+            "2 * 3 * 4",
+            "~single~",
+            "|pipe|",
+            "*",
+            "_",
+            "`",
+            "\\",
+        ] {
+            assert_eq!(plain(typed), typed, "{typed:?}");
+        }
+        // Unbalanced: the extra markers are text.
+        assert_eq!(line("**a*"), vec![plain_span("*"), s("a", I)]);
+        assert_eq!(line("*a**"), vec![s("a", I), plain_span("*")]);
+    }
+
+    #[test]
+    fn pairs_never_cross() {
+        // `*a _b* c_`: italic a _b, and the underscores stay.
+        assert_eq!(line("*a _b* c_"), vec![s("a _b", I), plain_span(" c_")]);
+    }
+
+    #[test]
+    fn underscores_inside_words_are_text() {
+        assert_eq!(line("snake_case_name"), vec![plain_span("snake_case_name")]);
+        assert_eq!(line("a_b_c _d_"), vec![plain_span("a_b_c "), s("d", I)]);
+        assert_eq!(line("my__var__name"), vec![plain_span("my__var__name")]);
+        // Stars may be inside a word, as Discord has it.
+        assert_eq!(
+            line("a*b*c"),
+            vec![plain_span("a"), s("b", I), plain_span("c")]
+        );
+    }
+
+    #[test]
+    fn addresses_and_mentions_are_never_changed_by_markers() {
+        let url = "https://example.com/a_b_c/*x*/~~y~~";
+        assert_eq!(line(url), vec![plain_span(url)]);
+        assert_eq!(
+            line("**see https://x.test/a_b**"),
+            vec![s("see https://x.test/a_b", B)]
+        );
+        assert_eq!(
+            line("__https://x.test/page__"),
+            vec![s("https://x.test/page", U)]
+        );
+        assert_eq!(
+            line("*<@12>* <@&mod_team_>"),
+            vec![s("<@12>", I), plain_span(" <@&mod_team_>")]
+        );
+        // Not an address: markers count.
+        assert_eq!(
+            line("xhttps://a*b*"),
+            vec![plain_span("xhttps://a"), s("b", I)]
+        );
+    }
+
+    #[test]
+    fn nothing_inside_code_is_read() {
+        assert_eq!(line("`**not bold** <@1>`"), vec![s("**not bold** <@1>", C)]);
+        assert_eq!(line("``a ` b``"), vec![s("a ` b", C)]);
+        assert_eq!(
+            line("**`code` in bold**"),
+            vec![s("code", Style { code: true, ..B }), s(" in bold", B)]
+        );
+        assert_eq!(
+            parse("```\n**x** \\* ||y||\n```"),
+            vec![Block::Code("**x** \\* ||y||".into())]
+        );
+    }
+
+    #[test]
+    fn backslash_keeps_a_marker() {
+        assert_eq!(line("\\*not italic\\*"), vec![plain_span("*not italic*")]);
+        assert_eq!(line("\\||no\\||"), vec![plain_span("||no||")]);
+        assert_eq!(line("a\\\\b"), vec![plain_span("a\\b")]);
+        assert_eq!(line("C:\\path"), vec![plain_span("C:\\path")]);
+        assert_eq!(
+            parse("\\> not a quote"),
+            vec![Block::Text(vec![plain_span("> not a quote")])]
+        );
+        assert_eq!(plain("\\```x```"), "```x```");
+    }
+
+    #[test]
+    fn fenced_code_blocks() {
+        assert_eq!(
+            parse("before\n```rust\nfn main() {}\n```\nafter"),
+            vec![
+                Block::Text(vec![plain_span("before")]),
+                Block::Code("fn main() {}".into()),
+                Block::Text(vec![plain_span("after")]),
+            ]
+        );
+        // On one line, and a lone word is code, not a language.
+        assert_eq!(
+            parse("run ```make all``` now"),
+            vec![
+                Block::Text(vec![plain_span("run ")]),
+                Block::Code("make all".into()),
+                Block::Text(vec![plain_span(" now")]),
+            ]
+        );
+        assert_eq!(parse("```rust```"), vec![Block::Code("rust".into())]);
+        // Unclosed or empty fences are text.
+        assert_eq!(plain("```open"), "```open");
+        assert_eq!(plain("``````"), "``````");
+        assert_eq!(plain("``` ```"), "``` ```");
+    }
+
+    #[test]
+    fn quotes_are_lines_starting_with_a_marker_and_space() {
+        assert_eq!(
+            parse("> quoted **bold**\n> more\nreply"),
+            vec![
+                Block::Quote(vec![
+                    plain_span("quoted "),
+                    s("bold", B),
+                    plain_span("\nmore")
+                ]),
+                Block::Text(vec![plain_span("reply")]),
+            ]
+        );
+        assert_eq!(line(">not a quote"), vec![plain_span(">not a quote")]);
+        assert_eq!(line("a > b"), vec![plain_span("a > b")]);
+    }
+
+    #[test]
+    fn plain_drops_markers_and_hides_spoilers() {
+        assert_eq!(
+            plain("**hi** _there_ ||the ending|| `code` ~~x~~"),
+            "hi there [spoiler] code x"
+        );
+        assert_eq!(plain("||**a** b||"), SPOILER);
+        assert_eq!(plain("> q\n```\nc\n```\nend"), "q\nc\nend");
+        assert_eq!(plain("hey <@12> *you*"), "hey <@12> you");
+        assert_eq!(
+            plain("snake_case https://x.test/a_b_"),
+            "snake_case https://x.test/a_b_"
+        );
+    }
+
+    #[test]
+    fn multibyte_text_beside_markers() {
+        assert_eq!(line("**é**"), vec![s("é", B)]);
+        assert_eq!(line("日本*語*"), vec![plain_span("日本"), s("語", I)]);
+        assert_eq!(line("é_日_é"), vec![plain_span("é_日_é")]);
+        assert_eq!(line("||🔥||"), vec![s("🔥", spoiler(0))]);
+        assert_eq!(line("`🔥`*é*"), vec![s("🔥", C), s("é", I)]);
+        assert_eq!(plain("\\é"), "\\é");
+        assert_eq!(plain("é\\"), "é\\");
+        assert_eq!(parse("> é"), vec![Block::Quote(vec![plain_span("é")])]);
+        assert_eq!(line("hé"), vec![plain_span("hé")]);
+        assert_eq!(line("Hé*x*"), vec![plain_span("Hé"), s("x", I)]);
+    }
+
+    #[test]
+    fn adversarial_input_never_panics_and_stays_quick() {
+        let started = std::time::Instant::now();
+        // 4000 characters of `*` and `|`, every way round.
+        let alternating: String = "*|".repeat(2000);
+        let halves = format!("{}{}", "*".repeat(2000), "|".repeat(2000));
+        let pairs: String = "**||".repeat(1000);
+        let spaced: String = "* | ".repeat(1000);
+        let openers: String = "*a ".repeat(1333);
+        let backticks: String = "`a``b```".repeat(500);
+        let mixed: String = "_*~|`\\>é ".repeat(450);
+        let nested = format!("{}x{}", "**||__~~".repeat(250), "~~__||**".repeat(250));
+        for body in [
+            alternating.as_str(),
+            &halves,
+            &pairs,
+            &spaced,
+            &openers,
+            &backticks,
+            &mixed,
+            &nested,
+            &"*".repeat(4000),
+            &"|".repeat(4000),
+            &"`".repeat(4000),
+            &"\\".repeat(4000),
+            &"> ".repeat(2000),
+            &"é*".repeat(2000),
+        ] {
+            // Markers are dropped, never added.
+            let kept: usize = parse(body)
+                .iter()
+                .map(|b| match b {
+                    Block::Text(s) | Block::Quote(s) => s.iter().map(|s| s.text.len()).sum(),
+                    Block::Code(t) => t.len(),
+                })
+                .sum();
+            assert!(kept <= body.len());
+            let _ = plain(body);
+        }
+        assert_eq!(plain(&"*".repeat(4000)), "*".repeat(4000));
+        assert_eq!(plain(&"|".repeat(4000)), "|".repeat(4000));
+        // Each `*|*` is an italic `|`.
+        assert_eq!(plain(&alternating), "|".repeat(2000));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn random_marker_soup_never_panics() {
+        let alphabet: Vec<char> = "*_~|`\\> \nabé日🔥<@&1:h".chars().collect();
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        for _ in 0..3000 {
+            let len = (seed % 40) as usize;
+            let mut body = String::new();
+            for _ in 0..len {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                body.push(alphabet[(seed % alphabet.len() as u64) as usize]);
+            }
+            let _ = parse(&body);
+            let _ = plain(&body);
+        }
+    }
+
+    #[test]
+    fn deep_nesting_is_read_in_order() {
+        let body = format!("{}x{}", "**||__~~".repeat(250), "~~__||**".repeat(250));
+        let spans = line(&body);
+        let x = spans.iter().find(|s| s.text == "x").expect("x is there");
+        assert!(x.style.bold && x.style.underline && x.style.strike);
+        assert_eq!(x.style.spoiler, Some(0));
+    }
+
+    #[test]
+    fn links_are_found_in_text() {
+        let found = links("see https://example.com/a(b). and http://x.test, not https://u:p@host");
+        let urls: Vec<_> = found.iter().map(|(_, u)| u.as_str()).collect();
+        assert_eq!(urls, ["https://example.com/a(b)", "http://x.test"]);
+    }
+}
