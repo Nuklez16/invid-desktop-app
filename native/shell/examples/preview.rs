@@ -299,8 +299,11 @@ fn main() {
         .with_assets(Assets)
         .run(move |cx: &mut App| {
             ui::init(cx);
-            // Watch together's player stays shut in pictures.
-            cx.set_global(invid_shell::screens::voice::together::NoPlayer);
+            // Watch together's player stays shut in pictures. INVID_PREVIEW_PLAYER=1
+            // plays the session, to try the player by hand.
+            if std::env::var_os("INVID_PREVIEW_PLAYER").is_none() {
+                cx.set_global(invid_shell::screens::voice::together::NoPlayer);
+            }
             // INVID_PREVIEW_SCALE=150 shows the state at the 150% interface size.
             if let Some(scale) = std::env::var("INVID_PREVIEW_SCALE")
                 .ok()
@@ -316,6 +319,7 @@ fn main() {
             let opening = cx.open_window(options, move |window, cx| {
                 window.set_window_title(&format!("Invid preview: {name}"));
                 invid_shell::root::match_frame(window);
+                invid_shell::lock_keys::install(window, cx);
                 let state = cx.new(|_| fixture_state());
                 let built = build(&state, window, cx);
                 if built.bare {

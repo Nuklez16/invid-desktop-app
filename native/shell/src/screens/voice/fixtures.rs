@@ -689,7 +689,7 @@ fn watch_view(state: &str) -> invid_core::watch::View {
             viewers,
             current: Some(item(
                 "w1",
-                "ScMzIvxBSi4",
+                "M7lc1UVf-VE",
                 "Ranked scrim highlights — week 12",
                 controller,
             )),
