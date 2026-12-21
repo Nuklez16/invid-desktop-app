@@ -37,7 +37,6 @@ each answer.
 | Privilege key | `Request::RedeemKey` |
 | Leave server (deletes local keys) | `Request::Leave` → session ends with `Error::Left` |
 | Away message | `Request::AwayMessage` (saved) + `Command::Away` |
-| Keys changed | `Community::keys_changed` |
 | Voice on another device, take it back | `Community::elsewhere`; `Command::Join(channel)` |
 | Typing | `Request::Typing(channel)`; `Community::typing_in(channel)` |
 | Custom emoji, category pictures | `Community::emojis`, `category_images`; `Command::picture(ServerPicture)` |
@@ -67,11 +66,13 @@ each answer.
 
 ## Security
 
+Security codes are gone from the interface: new devices and keys are trusted
+as they arrive. `Request::SecurityCode` and `ConfirmCode` remain in the core
+for `examples/community_probe.rs` only.
+
 | 1.0.0 feature | Core |
 | --- | --- |
-| Own code, own devices | `Request::SecurityCode(me)` → `Community::security.own_code`, `own_devices` |
-| Someone's code and trust | `Request::SecurityCode(user)` → `security.code` (`KeyTrust`) |
-| Confirm a code | `Request::ConfirmCode(user, code)` |
+| Own devices | `Community::security.own_devices`, kept current from the server's device list |
 | Remove a device | `Request::RemoveDevice(id)` |
 | Reset keys for a server | disconnect; `NativeProfile::reset_keys(index, user)`; connect; then `RemoveDevice(old)` |
 
@@ -81,7 +82,7 @@ each answer.
 | --- | --- |
 | Notification levels, mutes, suppression | `NativeProfile::server_notify(id)`; apply and save with `Command::Notify(ServerNotify)` |
 | Folded categories | `NativeProfile::collapsed` / `save_collapsed` |
-| Hotkeys (13 actions, stored only) | `NativeProfile::voice_settings()` (`VoiceSettings::hotkeys`, `HotkeyAction::ALL`) / `save_voice_settings` |
+| Hotkeys (13 actions) | `NativeProfile::voice_settings()` (`VoiceSettings::hotkeys`, `HotkeyAction::ALL`) / `save_voice_settings`; the shell binds them while connected (`screens/voice/hotkeys.rs`) |
 | Share choices, panels | `VoiceSettings::{share_height, share_fps, share_audio, show_log, show_users, group_by_role}` |
 | Remember mute and deafen | `VoiceSettings::remember_mute` (sessions start muted from it) |
 

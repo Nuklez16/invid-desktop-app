@@ -1,5 +1,7 @@
 # Optional voice server abilities are listed in `features`, and the protocol number stays 1
 
+*Superseded in part: protocol 2 is now required ([ADR 0008](0008-native-communications.md)); optional abilities are still listed in `features` by the rule below.*
+
 Categories, channel descriptions and user limits needed new fields and operations on the voice server. The app checks the protocol number for an exact match, so raising it would lock every installed app out of an updated server, and every updated app out of a server not yet updated. People update apps and servers on their own schedules, and the servers belong to third parties. We decided the number stays 1 and a server names what it can do beyond that in a `features` list, in `/api/info` and in `hello` (`categories`, `channel.description`, `channel.limit`). The app shows what the connected server lists and hides the rest (`hasFeature`). A server from before the list has none, which means none of them.
 
 *Added since, by the same rule and with the protocol number still 1: `members.list` (the Members panel, first called the User List) and `category.image` (a category's custom icon).*

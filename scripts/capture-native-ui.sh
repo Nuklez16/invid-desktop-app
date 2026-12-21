@@ -24,7 +24,10 @@ fi
 if [[ -n ${PREVIEW_APP:-} ]]; then
   app=$PREVIEW_APP
 else
-  cargo build --locked -p "$package" --example preview
+  # invid-shell's preview needs its fixture states (the preview feature).
+  features=()
+  if [[ $package == invid-shell ]]; then features=(--features preview); fi
+  cargo build --locked -p "$package" "${features[@]}" --example preview
   app=${CARGO_TARGET_DIR:-target}/debug/examples/preview
 fi
 if (( $# == 0 )); then

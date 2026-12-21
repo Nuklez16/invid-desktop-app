@@ -346,7 +346,6 @@ pub fn member_items(
                     MemberAction::Info => {
                         screen.session.update(cx, |s, _| {
                             s.request(invid_core::community::Request::Info(id));
-                            s.request(invid_core::community::Request::SecurityCode(id));
                         });
                         screen.open_ask(Ask::Info(id), window, cx);
                     }

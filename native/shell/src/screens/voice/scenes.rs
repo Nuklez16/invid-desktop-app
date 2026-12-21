@@ -664,14 +664,6 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                             voice_bitrate: 64_000,
                         }),
                     });
-                    view.community.security.code = Some((
-                        BEN,
-                        Some(
-                            "28933 39339 86804 17501 63824 87393 85951 02741 48117 66205 31478 90562"
-                                .into(),
-                        ),
-                        invid_core::community::KeyTrust::Unverified,
-                    ));
                 }
             }
             (fns(), Some(live(view, None)), None)

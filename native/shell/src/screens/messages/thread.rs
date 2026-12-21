@@ -1088,8 +1088,10 @@ impl ThreadView {
             self.banner = None;
             self.end_edit(window, cx);
             if text.is_empty() {
+                // Edited down to nothing: deleting the message is offered
+                // instead, as in a channel's chat.
                 if banner.message.media.is_empty() {
-                    self.delete(banner.message.id, true, cx);
+                    self.delete(banner.message.id, false, cx);
                 }
                 return;
             }
@@ -2081,11 +2083,11 @@ impl ThreadView {
                                 .on_hover({
                                     let name = profile_name.clone();
                                     move |hovered, _, cx| {
-                                        super::profile_card::hover(id, &name, *hovered, cx)
+                                        crate::ui::profile_card::hover(id, &name, *hovered, cx)
                                     }
                                 })
                                 .on_click(move |event, window, cx| {
-                                    super::profile_card::show(
+                                    crate::ui::profile_card::show(
                                         format!("dm-author-{message_id}"),
                                         id,
                                         profile_name.clone(),

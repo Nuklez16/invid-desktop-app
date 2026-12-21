@@ -180,9 +180,22 @@ fn run_session(
     });
     let account =
         cx.new(|cx| model::Account::new(discovery.clone(), profile.clone(), state.clone(), cx));
-    cx.set_global(invid_shell::screens::messages::profile_card::Directory {
+    let friends_of = account.downgrade();
+    cx.set_global(invid_shell::ui::profile_card::Directory {
         discovery: discovery.clone(),
-        account: account.downgrade(),
+        open_profile: std::rc::Rc::new(|id, cx| model::open_site(&model::profile_path(id), cx)),
+        mutual_friends: std::rc::Rc::new(move |id, friends, cx| {
+            let messenger = friends_of.upgrade()?.read(cx).messenger.clone()?;
+            let messenger = messenger.read(cx);
+            (messenger.me.id != id).then(|| {
+                messenger
+                    .friends
+                    .iter()
+                    .filter(|person| friends.binary_search(&person.id).is_ok())
+                    .map(|person| person.username.clone())
+                    .collect()
+            })
+        }),
     });
     let sync_list = list.downgrade();
     cx.subscribe(&account, move |_, event, cx| {

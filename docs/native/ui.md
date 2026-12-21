@@ -80,6 +80,7 @@ Call `ui::init(cx)` once, after `Application::with_assets(Assets)`.
 | `ConfirmDialog::new(id, Confirm, on_close, on_confirm)` | delete confirmations; `.busy(b)` |
 | `toast::show(Toast::info/danger/done(..).action(..), cx)` | one at a time, 5s (8s with a button) |
 | `Lightbox::new(id, picture, on_close)` | the photo viewer's frame |
+| `profile_card::show(opener, id, name, status, avatar, click, w, cx)` | a person's card from their name, toggled by its opener; `hover` reads it ahead. Lookups go through the `profile_card::Directory` global that `main.rs` sets |
 | `Scrollbar::new(id, &scroll_handle)` / `Scrollbar::list(id, &list_state)` | overlay scrollbar; place in a relative parent beside the scroller |
 | `Spinner`, `Busy::new(label)`, `Alert`, `EmptyState` | status pieces |
 | `Spaced`, `overline(text)`, `display_title(text)` | letter-spaced text (GPUI has no letter-spacing) |
@@ -91,7 +92,7 @@ Rules that are easy to miss:
   is about 1.6.
 - CSS margins collapse; GPUI's do not, and list items ignore margins. Use
   padding and work out the collapsed gap (see the system message in
-  `examples/preview/thread.rs`).
+  `src/screens/messages/thread.rs`).
 - `svg()` does not inherit the text colour: use `Icon` with `.color`.
 - An element takes one `.hover(..)`; a second call panics.
 - Do not read an entity in a callback that runs while that entity is being
@@ -152,15 +153,27 @@ verifies that the current draft survives. These are focused additions to
 the full session-boundary suite or the remaining 1.0.0 screenshot comparisons.
 
 `examples/preview.rs` opens a named state from fixture data with no account,
-keyring or server, with reduced motion so captures are stable:
+keyring or server, with reduced motion so captures are stable. It needs the
+`preview` feature:
 
-    cargo run -p invid-shell --example preview -- thread 1440x900
+    cargo run -p invid-shell --features preview --example preview -- thread 1440x900
 
-States: `thread` (the proof screen from 02-thread.png), `gallery`, `dialog`,
-`menu`, `toast`, `lightbox`. To add one, write `pub fn build(window, cx) ->
-AnyView` in `examples/preview/<name>.rs`, declare the module in `preview.rs`
-and add a line to `STATES`. Keep screen fixtures in the example, not in
-`src/`.
+Run it with no state to list them all: `thread` (the proof screen from
+02-thread.png), `gallery`, `dialog`, `menu`, `toast`, `lightbox` and the
+other Messages and settings states, then Voice mode's. To add one, write a
+function `fn(&Entity<AppState>, &mut Window, &mut App) -> Built` in one of
+the modules under `examples/preview/` and add a `(name, about, build)` line
+to `STATES` in `preview.rs` (`Built::view(view)` for a plain view; set
+`after` for what opens once the frame exists). Keep screen fixtures in the
+example, not in `src/`.
+
+Voice mode's states are the exception: their fixtures and scenes need
+private parts of the voice screens, so they live in
+`src/screens/voice/fixtures.rs` and `scenes.rs`, compiled only for tests and
+with the `preview` feature (`#[cfg(any(test, feature = "preview"))]`), as are
+the screens' `*_for_test` hooks they call. A release build leaves them out.
+Every script and workflow that builds the preview passes `--features
+preview`.
 
 `scripts/capture-native-ui.sh [WxH] [state…]` captures states under Xvfb with
 the lavapipe Vulkan driver into `native/target/preview/<state>-<W>x<H>.png`

@@ -147,11 +147,13 @@ impl PollForm {
 }
 
 impl Chat {
+    #[cfg(any(test, feature = "preview"))]
     pub(super) fn poll_form_for_test(&self) -> Option<(Entity<TextField>, Vec<Entity<TextField>>)> {
         let f = self.poll_form.as_ref()?;
         Some((f.question.clone(), f.answers.clone()))
     }
 
+    #[cfg(any(test, feature = "preview"))]
     pub(super) fn poll_voters_for_test(
         &mut self,
         title: &str,

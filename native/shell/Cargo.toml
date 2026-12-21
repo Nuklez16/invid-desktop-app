@@ -35,6 +35,15 @@ ashpd = { version = "=0.14.3", default-features = false, features = ["async-io",
 ksni = { version = "=0.3.6", default-features = false, features = ["async-io"] }
 rustix = { version = "1", features = ["process"] }
 
+[features]
+# The voice screens' fixture states (src/screens/voice/fixtures.rs and
+# scenes.rs), for the preview example. Never in a release build.
+preview = []
+
+[[example]]
+name = "preview"
+required-features = ["preview"]
+
 [build-dependencies]
 embed-resource = "=3.0.12"
 

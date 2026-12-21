@@ -2254,12 +2254,22 @@ impl Chat {
                     .border_l_2()
                     .border_color(theme::WARN)
             })
-            .when(for_me, |d| d.bg(theme::ACCENT_TINT).border_l_2().border_color(theme::ACCENT))
+            .when(for_me, |d| {
+                d.bg(theme::ACCENT_TINT)
+                    .border_l_2()
+                    .border_color(theme::ACCENT)
+            })
             .when(hovered && !mentioned && !for_me, |d| d.bg(theme::SUNKEN))
-            .when(selected, |d| d.bg(theme::ACCENT_TINT).border_color(theme::ACCENT))
+            .when(selected, |d| {
+                d.bg(theme::ACCENT_TINT).border_color(theme::ACCENT)
+            })
             .on_hover(cx.listener(move |this, on: &bool, _, cx| {
                 crate::ui::context_menu::MessageHover::changed(
-                    this, |this| &mut this.hovered, id, *on, cx,
+                    this,
+                    |this| &mut this.hovered,
+                    id,
+                    *on,
+                    cx,
                 );
             }))
             .on_mouse_down(
@@ -2318,20 +2328,29 @@ impl Chat {
                                                 .when(author_id != 0, |d| {
                                                     d.keyboard()
                                                         .role(gpui::Role::Button)
-                                                        .aria_label(format!("Show profile for {author_name}"))
+                                                        .aria_label(format!(
+                                                            "Show profile for {author_name}"
+                                                        ))
                                                         .cursor_pointer()
                                                         .hover(|s| s.underline())
                                                         .on_hover({
                                                             let name = author_name.clone();
                                                             move |hovered, _, cx| {
-                                                                crate::screens::messages::profile_card::hover(author_id, &name, *hovered, cx)
+                                                                crate::ui::profile_card::hover(
+                                                                    author_id, &name, *hovered, cx,
+                                                                )
                                                             }
                                                         })
                                                         .on_click(move |event, window, cx| {
-                                                            crate::screens::messages::profile_card::show(
+                                                            crate::ui::profile_card::show(
                                                                 format!("channel-author-{id}"),
-                                                                author_id, author_name.clone(), author_status.clone(),
-                                                                picture.clone(), event, window, cx,
+                                                                author_id,
+                                                                author_name.clone(),
+                                                                author_status.clone(),
+                                                                picture.clone(),
+                                                                event,
+                                                                window,
+                                                                cx,
                                                             );
                                                         })
                                                 })
@@ -2345,7 +2364,13 @@ impl Chat {
                                                 .text_color(theme::TEXT_3)
                                                 .child(time.clone()),
                                         )
-                                        .when(m.pinned, |d| d.child(Icon::new("push_pin").size(theme::sp(14.)).color(theme::TEXT_3))),
+                                        .when(m.pinned, |d| {
+                                            d.child(
+                                                Icon::new("push_pin")
+                                                    .size(theme::sp(14.))
+                                                    .color(theme::TEXT_3),
+                                            )
+                                        }),
                                 )
                             })
                             // A poll's card says its question.
@@ -3203,12 +3228,8 @@ impl Chat {
         .into_any_element()
     }
 
-    /// The emoji picker: the server's own first, then the standard ones.
-    /// Scrolls the Members panel by `delta` and the messages, which start
-    /// at the newest, the other way (previews that measure scrolling).
-    /// Puts `text` in the message box as if typed, opening any picker
-    /// (previews).
     /// Opens what a preview state shows from the chat.
+    #[cfg(any(test, feature = "preview"))]
     pub(super) fn arrange_for_test(
         &mut self,
         state: &str,
@@ -3243,18 +3264,25 @@ impl Chat {
         cx.notify();
     }
 
+    /// Puts `text` in the message box as if typed, opening any picker
+    /// (previews).
+    #[cfg(any(test, feature = "preview"))]
     pub(super) fn type_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
         self.composer.update(cx, |f, cx| f.set_value(text, cx));
         self.update_picker(cx);
         cx.notify();
     }
 
+    /// Scrolls the Members panel by `delta` and the messages, which start
+    /// at the newest, the other way (previews that measure scrolling).
+    #[cfg(any(test, feature = "preview"))]
     pub(super) fn scroll_for_test(&mut self, delta: gpui::Pixels, cx: &mut Context<Self>) {
         self.list.scroll_by(delta);
         self.members_list.scroll_by(-delta);
         cx.notify();
     }
 
+    /// The emoji picker: the server's own first, then the standard ones.
     pub(super) fn emoji_menu(
         &mut self,
         at: gpui::Point<gpui::Pixels>,

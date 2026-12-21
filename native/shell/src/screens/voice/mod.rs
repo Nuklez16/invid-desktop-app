@@ -8,6 +8,7 @@ pub mod chat;
 pub mod colour;
 pub mod dialogs;
 pub mod files;
+#[cfg(any(test, feature = "preview"))]
 pub mod fixtures;
 pub mod hotkeys;
 pub mod lines;
@@ -21,6 +22,7 @@ pub mod pip;
 #[cfg(target_os = "linux")]
 pub mod portal;
 pub mod roles;
+#[cfg(any(test, feature = "preview"))]
 pub mod scenes;
 pub mod screen;
 pub mod seen;

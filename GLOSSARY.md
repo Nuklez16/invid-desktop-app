@@ -68,12 +68,12 @@ _Avoid_: Channel key, PIN, lock (a locked channel is one you may not join at all
 The panel beside a **Channel**'s chat with its details and **Description**.
 _Avoid_: Channel details, channel settings (that is the dialog an **Admin** edits it in)
 
-**User List**:
+**Members**:
 The panel beside a **Channel**'s chat listing everyone the **Voice server** has seen, grouped Online, Away and Offline. Offline there means not connected to that server, which is not the platform's **Offline**. Who is in the list comes from the server's list of **Known members**; which group they are in comes only from who is connected now. Needs the `members.list` **Feature**.
-_Avoid_: Member list, roster, people panel
+_Avoid_: User List, roster, people panel
 
 **Known member**:
-Someone who has signed in to the **Voice server** at least once and is not banned, whether connected now or not. A **Known member** who is not connected is shown Offline in the **User List**, with when they were last seen.
+Someone who has signed in to the **Voice server** at least once and is not banned, whether connected now or not. A **Known member** who is not connected is shown Offline in **Members**, with when they were last seen.
 _Avoid_: Registered user, account
 
 **Feature**:
@@ -140,10 +140,6 @@ _Avoid_: Speakers off, sound muted
 **Device**:
 One install of the app as it is known to a **Voice server**, with its own keys. A person may have several. Each one receives keys separately and can be removed on its own.
 _Avoid_: Client, install, session
-
-**Security code**:
-Twelve groups of five digits that sum up a person's **Devices**. Two people compare what one sees for the other with what the other sees as their own, to confirm that nobody added a device in between.
-_Avoid_: Safety number, fingerprint, verification code
 
 **Epoch**:
 One numbered generation of the keys for a **Channel**'s voice or text. A new epoch begins when the people who may read change, and on a regular schedule. Messages stay tied to the epoch they were written in.
