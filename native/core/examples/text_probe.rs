@@ -736,6 +736,18 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
     b.feed.voice(Command::ClearSearch);
     b.until("a cleared search", 20, |v| v.text.search.query.is_empty())
         .await?;
+    // Someone whose connection drops (a crash, a lost network) shows as
+    // disconnected in the server log, as someone who closes the app does.
+    println!("Drop");
+    assert_eq!(go(), "dropped");
+    b.until("a dropped connection in the server log", 60, |v| {
+        v.board
+            .log
+            .entries
+            .iter()
+            .any(|e| e.line(0) == "keeper disconnected")
+    })
+    .await?;
     for peer in [a, b] {
         peer.feed.disconnect().await?;
     }

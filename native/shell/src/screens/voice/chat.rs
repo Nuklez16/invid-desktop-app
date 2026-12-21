@@ -213,10 +213,6 @@ pub struct Chat {
     pub(super) log_menu: bool,
     /// Entries up to this one were cleared from the panel.
     pub(super) log_cleared: u64,
-    /// While muted, the last entry before muting; entries after it are not
-    /// added or counted, also after unmuting.
-    pub(super) log_muted_at: Option<u64>,
-    pub(super) log_skipped: Vec<std::ops::RangeInclusive<u64>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -336,17 +332,10 @@ impl Chat {
             log_prefs: Default::default(),
             log_menu: false,
             log_cleared: 0,
-            log_muted_at: None,
-            log_skipped: Vec::new(),
             _subscriptions: subscriptions,
         };
         if let Some(prefs) = this.session.read(cx).profile().map(|p| p.log_preferences()) {
             this.log_prefs = prefs;
-        }
-        // A feed muted last time stays muted from here: nothing after this
-        // point is added, as when it is muted now.
-        if this.log_prefs.muted {
-            this.log_muted_at = Some(this.last_log(cx));
         }
         // The grouping and open panel saved last time (`voicePrefs`).
         if let Some(saved) = this.session.read(cx).profile().map(|p| p.voice_settings()) {
@@ -1659,13 +1648,11 @@ impl Chat {
     }
 
     /// Saves the Members grouping and whether Members or the log is open.
-    /// Whether the Server log shows an entry: not cleared, not of a hidden
-    /// kind, and not one that arrived while the feed was muted.
+    /// Whether the Server log shows an entry: not cleared and not of a
+    /// hidden kind. A muted feed still lists everything; it only stops
+    /// counting new entries.
     pub(super) fn log_shows(&self, e: &invid_core::moderation::LogEntry) -> bool {
-        e.seq > self.log_cleared
-            && self.log_prefs.shows(e.kind)
-            && self.log_muted_at.is_none_or(|at| e.seq <= at)
-            && !self.log_skipped.iter().any(|r| r.contains(&e.seq))
+        e.seq > self.log_cleared && self.log_prefs.shows(e.kind)
     }
 
     fn last_log(&self, cx: &App) -> u64 {
@@ -1678,13 +1665,9 @@ impl Chat {
 
     /// Mutes or unmutes the Server log's feed and saves it.
     pub(super) fn set_log_muted(&mut self, muted: bool, cx: &mut Context<Self>) {
-        let last = self.last_log(cx);
-        if muted {
-            self.log_muted_at = Some(last);
-        } else if let Some(at) = self.log_muted_at.take()
-            && last > at
-        {
-            self.log_skipped.push(at + 1..=last);
+        // What came while it was muted is listed but never counted.
+        if !muted {
+            self.log_seen = self.last_log(cx) as usize;
         }
         self.log_prefs.muted = muted;
         self.log_menu = false;
@@ -3878,6 +3861,31 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(text(&chat, cx), glyph);
         }
+    }
+
+    #[gpui::test]
+    fn a_muted_server_log_still_lists_who_left(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        let left = invid_core::moderation::LogEntry {
+            seq: 9,
+            at: 0,
+            kind: invid_core::moderation::LogKind::People,
+            icon: "person_remove",
+            who: None,
+            text: "cara disconnected".into(),
+        };
+        chat.update(cx, |c, cx| c.set_log_muted(true, cx));
+        assert!(chat.read_with(cx, |c, _| c.log_shows(&left)));
+        // Unmuted, it stays listed and is not counted as new.
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, cx| {
+                let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+                std::sync::Arc::make_mut(&mut view.board.log.entries).push_back(left.clone());
+                cx.notify();
+            });
+            c.set_log_muted(false, cx);
+        });
+        assert!(chat.read_with(cx, |c, _| c.log_shows(&left) && c.log_seen >= 9));
     }
 
     #[gpui::test]
