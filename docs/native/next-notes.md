@@ -10,6 +10,7 @@
 - **Drafts are kept per channel.** Each voice channel, on each server, keeps what you typed in its box. An edit in progress ends when you change channel and gives back what was in the box before it. A message still being sent is not kept as the draft, so it isn't offered again. If you replace the box's text while an edit is saving, what you typed stays.
 - **Reconnects no longer hide things.** Alerts, error messages, pokes, Watch together notices and the Server log's new count are counted afresh on each connection, so none are missed after the connection comes back. The Server log counts nothing new while it is open.
 - **Smaller fixes.**
+  - Scrolling a channel's chat with the mouse wheel while at the newest message no longer crashes the app.
   - Up in an empty direct message box edits your last message.
   - Friends says when it is loading, or why it couldn't load, with **Try again**.
   - Quick reactions have tooltips.
@@ -32,7 +33,7 @@
 ## Validation
 
 - Clippy with warnings denied passes for the workspace, and for `invid-shell` with the `preview` feature. Formatting passes for `invid-core` and `invid-shell`.
-- Unit tests pass (core 259, shell 195 + 21). New ones cover each formatting rule: every marker, nesting, unmatched, empty and spaced markers, underscores in words, addresses and mentions left whole, code left unread, backslashes, code fences and quotes. Adversarial input (4000 characters of `*` and `|`, long runs and deep nesting of every marker, multi-byte characters beside markers, and random marker soup) never panics and reads in linear time. Other tests cover plain text for replies, alerts and search; mentions, emoji and links inside formatting; and the unread line opening, staying while read, going on Escape, a send, Mark as read and a channel change, and not coming back after a reconnect. Others cover a message of more than 64 blocks, an emptied caption, a draft switched away from while sending, a box replaced while an edit saves, and pokes counted per connection.
+- Unit tests pass (core 259, shell 197 + 21). New ones cover each formatting rule: every marker, nesting, unmatched, empty and spaced markers, underscores in words, addresses and mentions left whole, code left unread, backslashes, code fences and quotes. Adversarial input (4000 characters of `*` and `|`, long runs and deep nesting of every marker, multi-byte characters beside markers, and random marker soup) never panics and reads in linear time. Other tests cover plain text for replies, alerts and search; mentions, emoji and links inside formatting; and the unread line opening, staying while read, going on Escape, a send, Mark as read and a channel change, and not coming back after a reconnect. Others cover a message of more than 64 blocks, an emptied caption, a draft switched away from while sending, a box replaced while an edit saves, and pokes counted per connection. Two more turn the mouse wheel over the channel chat: at the newest message, and back to it after scrolling away while new messages arrived.
 - The `voice-chat-formatting` preview state was captured on Linux under Xvfb.
 
 ## Not tested

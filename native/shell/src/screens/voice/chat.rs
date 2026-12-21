@@ -313,6 +313,8 @@ impl Chat {
         let list = ListState::new(1, ListAlignment::Top, gpui::px(600.));
         list.set_follow_mode(gpui::FollowMode::Tail);
         let weak = cx.entity().downgrade();
+        // GPUI holds the list's state while this runs: nothing reached from
+        // here may call a `ListState` method, or it panics.
         list.set_scroll_handler(move |event, _, cx| {
             let top = event.visible_range.start == 0;
             let bottom = event.is_following_tail;
@@ -608,6 +610,13 @@ impl Chat {
     /// front: tell the server it was read, so the count doesn't come back
     /// once another channel is open.
     pub(super) fn mark_seen(&mut self, cx: &mut Context<Self>) {
+        let following = self.list.is_following_tail();
+        self.mark_seen_when(following, cx);
+    }
+
+    /// `mark_seen`, told whether the list follows its newest message. The
+    /// scroll handler calls this: it must not touch the list.
+    fn mark_seen_when(&mut self, following: bool, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
         let Some(view) = session.connected_view() else {
             return;
@@ -616,7 +625,7 @@ impl Chat {
             return;
         };
         if !session.focused
-            || !self.list.is_following_tail()
+            || !following
             || view.text.channel.as_ref() != Some(channel)
             || !view.text.badges.contains_key(channel)
             || self
@@ -790,7 +799,7 @@ impl Chat {
     fn scrolled(&mut self, top: bool, bottom: bool, cx: &mut Context<Self>) {
         if bottom {
             self.unseen = 0;
-            self.mark_seen(cx);
+            self.mark_seen_when(bottom, cx);
         }
         if top {
             let session = self.session.read(cx);
@@ -5180,6 +5189,79 @@ mod tests {
         });
         cx.run_until_parked();
         chat.read_with(cx, |c, _| assert_eq!(c.unread_line, UnreadLine::After(61)));
+    }
+
+    /// A mouse wheel turned over the message list, `dy` pixels (up when
+    /// positive), delivered through GPUI as the platform would.
+    fn wheel(chat: &Entity<Chat>, dy: f32, cx: &mut VisualTestContext) {
+        let position = chat.read_with(cx, |c, _| c.list.viewport_bounds().center());
+        cx.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(dy))),
+            ..Default::default()
+        });
+        frame(cx);
+    }
+
+    #[gpui::test]
+    fn the_wheel_over_a_list_at_its_newest_message_does_not_panic(cx: &mut TestAppContext) {
+        let (chat, cx) = open_unread(cx);
+        frame(cx);
+        chat.read_with(cx, |c, cx| {
+            assert!(c.session.read(cx).focused);
+            assert!(c.list.is_following_tail());
+        });
+        // GPUI runs the scroll handler while it holds the list's state.
+        wheel(&chat, -40., cx);
+        chat.read_with(cx, |c, _| {
+            assert!(c.list.is_following_tail());
+            assert_eq!(c.marked, Some(("lobby".into(), 66)));
+        });
+    }
+
+    #[gpui::test]
+    fn scrolling_back_to_the_newest_message_reads_it(cx: &mut TestAppContext) {
+        use super::super::fixtures::{ANA, message};
+        let (chat, cx) = open_unread(cx);
+        cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(160.)));
+        switch_to(&chat, "gaming", cx);
+        switch_to(&chat, "lobby", cx);
+        frame(cx);
+        let to_the_end = |chat: &Entity<Chat>, cx: &mut VisualTestContext| {
+            for _ in 0..40 {
+                wheel(chat, -200., cx);
+                if chat.read_with(cx, |c, _| c.unseen == 0 && c.list.is_following_tail()) {
+                    return;
+                }
+            }
+            panic!("the wheel never got back to the newest message");
+        };
+        to_the_end(&chat, cx);
+        chat.read_with(cx, |c, _| assert_eq!(c.marked, Some(("lobby".into(), 66))));
+        // Away from the end, new messages are counted, not read.
+        wheel(&chat, 200., cx);
+        chat.read_with(cx, |c, _| assert!(!c.list.is_following_tail()));
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, cx| {
+                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                let mut messages = (*text.messages).clone();
+                messages.push(message(67, (ANA, "ana"), "one", 0, false));
+                messages.push(message(68, (ANA, "ana"), "two", 0, false));
+                text.messages = Arc::new(messages);
+                cx.notify();
+            })
+        });
+        frame(cx);
+        chat.read_with(cx, |c, _| {
+            assert_eq!(c.unseen, 2);
+            assert_eq!(c.marked, Some(("lobby".into(), 66)));
+        });
+        // Back at the end, they are read.
+        to_the_end(&chat, cx);
+        chat.read_with(cx, |c, _| {
+            assert_eq!(c.unseen, 0);
+            assert_eq!(c.marked, Some(("lobby".into(), 68)));
+        });
     }
 
     #[gpui::test]

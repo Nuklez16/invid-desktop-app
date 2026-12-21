@@ -27,6 +27,10 @@ Without `--pr`, `desktop.py` only reads the public bridge and previous stable fe
 
 All host futures must succeed. Immediately before publication the bridge checks and owner-merge approval checks run again. GitHub release assets are read back before publishing the release, then Linux and Windows feeds are published and every public file is downloaded and compared.
 
+## Windows crash symbols
+
+The unsigned Windows candidate run keeps `invid_shell.pdb` as its own artifact, `invid-desktop-windows-x64-pdb`. It is not in the installer or the ZIP. Signing signs that run's exe unchanged, so this PDB matches the released app. Keep it: without it, a Windows crash backtrace shows only addresses, not functions and lines. GitHub deletes run artifacts after the repository's retention period, so download it for each release.
+
 ## Receipts and recovery
 
 State is private to the owner at `~/.local/state/invid-release/<version>/<head-sha>/`. It contains candidate/signing/rehearsal run IDs, bound artifact hashes, local-check success receipts and logs, and a checksum-bound copy of the verifier. Successful builds and local checks are reused. A changed revision uses separate state. Run status is polled every 15 seconds; merge status every 60 seconds.
