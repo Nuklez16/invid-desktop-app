@@ -504,7 +504,7 @@ impl Prompt {
             Step::Logout => "Sign out of Invid.au on this device?".into(),
             Step::Trust { changed: true, .. } => "This server’s identity changed".into(),
             Step::Trust { .. } => "Check this server’s identity".into(),
-            Step::Remove(_) => "Remove this saved server?".into(),
+            Step::Remove(_) => "Remove this bookmark?".into(),
             Step::Message | Step::Inbox => "Message".into(),
             Step::Address => "Server address · example.com, example.com:9000 or [::1]:9987".into(),
             Step::Name(_) => "Display name · optional, Enter to skip".into(),

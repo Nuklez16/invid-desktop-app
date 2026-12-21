@@ -104,9 +104,13 @@ _Avoid_: Token, ticket, login
 The short identity of a **Voice server** whose certificate no public authority vouches for, such as a self-signed one, whether the server is addressed by domain or by IP address. The person confirms it the first time they connect, and the app holds the server to it afterwards.
 _Avoid_: Certificate, key, hash
 
-**Saved server**:
-A **Voice server** the person has connected to, kept so they can return in one click.
-_Avoid_: Bookmark, favourite
+**Bookmark**:
+A **Voice server** the person keeps so they can return in one click, with its name and address. Up to 20; the name and address sync between one account's devices. Bookmarks sit in **Bookmark folders** or loose below them, and one may connect on startup.
+_Avoid_: Saved server, favourite
+
+**Bookmark folder**:
+A named group of **Bookmarks**, one level deep, kept on this computer only along with their order and each bookmark's default channel.
+_Avoid_: Group, category (a category groups **Channels**)
 
 **Admin**:
 A person who may manage a **Voice server** from the app: its **Channels**, and moving, muting, kicking and banning people. The top role: it holds every permission.

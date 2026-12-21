@@ -88,8 +88,11 @@ pub fn build(
     });
     screen.update(cx, |s, cx| {
         s.set_account(account.into(), cx);
-        if name == "voice-switcher" {
+        if name == "voice-switcher" || name == "voice-switcher-bookmarks" {
             s.switcher = true;
+        }
+        if name.starts_with("voice-bookmarks") {
+            s.open_bookmarks(window, cx);
         }
         if name == "voice-server" || name == "voice-share" {
             // Ben had just sent "in 5" (22: ana was about to answer): the
