@@ -2874,7 +2874,12 @@ impl Chat {
                             cx.listener(move |_, e: &ClickEvent, window, cx| {
                                 let save = cx.entity();
                                 let name = save_name.clone();
-                                crate::ui::context_menu::open(
+                                use crate::ui::context_menu as menu;
+                                let opener = SharedString::from(format!("vaudio-more-{n}"));
+                                if !menu::toggle(opener.clone(), e, window, cx) {
+                                    return;
+                                }
+                                menu::open(
                                     e.position(),
                                     vec![
                                         Item::action("Download", move |_, cx| {
@@ -2885,6 +2890,7 @@ impl Chat {
                                     window,
                                     cx,
                                 );
+                                menu::opened_by(opener, cx);
                             }),
                         ),
                     ),
@@ -3064,7 +3070,12 @@ impl Chat {
                 .size(crate::ui::IconButtonSize::Small)
                 .icon_size(theme::sp(18.))
                 .on_click(cx.listener(move |this, e: &ClickEvent, w, cx| {
-                    this.more_menu(&message, e.position(), w, cx)
+                    use crate::ui::context_menu as menu;
+                    let key = SharedString::from(format!("vtool-more-{id}"));
+                    if menu::toggle(key.clone(), e, w, cx) {
+                        this.more_menu(&message, e.position(), w, cx);
+                        menu::opened_by(key, cx);
+                    }
                 })),
         )
         .into_any_element()
@@ -3515,12 +3526,16 @@ impl Chat {
                                             .icon_size(theme::sp(20.))
                                             .on_click(cx.listener(
                                                 |this, e: &ClickEvent, window, cx| {
-                                                    this.plus_menu(
-                                                        e.position(),
-                                                        matches!(e, ClickEvent::Keyboard(_)),
-                                                        window,
-                                                        cx,
-                                                    )
+                                                    use crate::ui::context_menu as menu;
+                                                    if menu::toggle("vplus", e, window, cx) {
+                                                        this.plus_menu(
+                                                            e.position(),
+                                                            matches!(e, ClickEvent::Keyboard(_)),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                        menu::opened_by("vplus", cx);
+                                                    }
                                                 },
                                             )),
                                     )
@@ -3532,7 +3547,11 @@ impl Chat {
                                     .medium()
                                     .icon_size(theme::sp(20.))
                                     .on_click(cx.listener(|this, e: &ClickEvent, window, cx| {
-                                        this.emoji_menu(e.position(), window, cx)
+                                        use crate::ui::context_menu as menu;
+                                        if menu::toggle("vemoji", e, window, cx) {
+                                            this.emoji_menu(e.position(), window, cx);
+                                            menu::opened_by("vemoji", cx);
+                                        }
                                     })),
                             )
                             .child({

@@ -927,7 +927,10 @@ impl Together {
             .disabled(!controller)
             .title(gate("Hand control to someone watching"))
             .on_click(cx.listener(|this, e: &gpui::ClickEvent, window, cx| {
-                this.hand_over_menu(e.position(), window, cx)
+                if context_menu::toggle("watch-hand", e, window, cx) {
+                    this.hand_over_menu(e.position(), window, cx);
+                    context_menu::opened_by("watch-hand", cx);
+                }
             }));
         div()
             .flex()
