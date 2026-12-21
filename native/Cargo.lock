@@ -3580,6 +3580,7 @@ dependencies = [
  "base64 0.22.1",
  "fast_image_resize",
  "invid-engine",
+ "invid-taskbar",
  "jpeg-encoder",
  "libpulse-binding",
  "libspa-sys",

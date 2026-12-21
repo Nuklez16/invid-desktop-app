@@ -45,6 +45,234 @@ pub fn border_color(window: WindowHandle<'_>, rgb: u32) -> bool {
     }
 }
 
+/// The Windows build number (19045 on Windows 10 22H2), or 0 if unknown.
+#[cfg(windows)]
+pub fn windows_build() -> u32 {
+    #[repr(C)]
+    struct OsVersionInfo {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform: u32,
+        service_pack: [u16; 128],
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlGetVersion(info: *mut OsVersionInfo) -> i32;
+    }
+    let mut info = OsVersionInfo {
+        size: size_of::<OsVersionInfo>() as u32,
+        major: 0,
+        minor: 0,
+        build: 0,
+        platform: 0,
+        service_pack: [0; 128],
+    };
+    // SAFETY: `info` is an OSVERSIONINFOW with its size set. RtlGetVersion,
+    // unlike GetVersionExW, reports the real version whatever the manifest.
+    let status = unsafe { RtlGetVersion(&mut info) };
+    if status == 0 { info.build } else { 0 }
+}
+
+/// The first Windows 11 build: from here DWM outlines the whole window.
+#[cfg(windows)]
+const WINDOWS_11: u32 = 22000;
+
+/// The colour (0xRRGGBB) of the 1px line Windows 10 draws along a window's
+/// left, right and bottom edges, for the app to draw along the top itself;
+/// `None` on Windows 11, which outlines every edge.
+///
+/// GPUI's hidden title bar takes the whole top frame for the client area,
+/// and on Windows 10 that frame is where the top line lives.
+#[cfg(windows)]
+pub fn top_line(active: bool) -> Option<u32> {
+    use std::sync::OnceLock;
+    static BUILD: OnceLock<u32> = OnceLock::new();
+    let build = *BUILD.get_or_init(windows_build);
+    if build == 0 || build >= WINDOWS_11 {
+        return None;
+    }
+    if !active {
+        return Some(INACTIVE_LINE);
+    }
+    Some(
+        accent_on_borders()
+            .then(accent)
+            .flatten()
+            .unwrap_or(ACTIVE_LINE),
+    )
+}
+
+/// Windows 10's own frame line, measured beside Notepad on build 19045.
+#[cfg(windows)]
+const ACTIVE_LINE: u32 = 0x3c3c3c;
+#[cfg(windows)]
+const INACTIVE_LINE: u32 = 0x5a5a5a;
+
+/// "Show accent colour on title bars and window borders".
+#[cfg(windows)]
+fn accent_on_borders() -> bool {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows::core::w;
+    let mut value = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    // SAFETY: the value is a DWORD written into `value`, `size` bytes long.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\DWM"),
+            w!("ColorPrevalence"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut value).cast()),
+            Some(&mut size),
+        )
+    };
+    read.is_ok() && value == 1
+}
+
+/// The accent DWM paints frames in, as 0xRRGGBB.
+#[cfg(windows)]
+fn accent() -> Option<u32> {
+    use windows::Win32::Graphics::Dwm::DwmGetColorizationColor;
+    use windows::core::BOOL;
+    let mut argb = 0u32;
+    let mut opaque = BOOL(0);
+    // SAFETY: both out-pointers are live locals.
+    unsafe { DwmGetColorizationColor(&mut argb, &mut opaque) }.ok()?;
+    Some(argb & 0xff_ffff)
+}
+
+/// A key GPUI never reports on Windows: it turns Caps Lock into a modifier
+/// change and drops the others, whose virtual keys have no character.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockKey {
+    CapsLock,
+    ScrollLock,
+    NumLock,
+    Pause,
+}
+
+impl LockKey {
+    /// GPUI's (and XKB's) name for the key.
+    pub fn name(self) -> &'static str {
+        match self {
+            LockKey::CapsLock => "caps_lock",
+            LockKey::ScrollLock => "scroll_lock",
+            LockKey::NumLock => "num_lock",
+            LockKey::Pause => "pause",
+        }
+    }
+
+    /// The key behind a Windows virtual-key code. Ctrl+Pause arrives as
+    /// VK_CANCEL.
+    pub fn from_virtual_key(vk: u16) -> Option<Self> {
+        match vk {
+            0x14 => Some(LockKey::CapsLock),
+            0x91 => Some(LockKey::ScrollLock),
+            0x90 => Some(LockKey::NumLock),
+            0x13 | 0x03 => Some(LockKey::Pause),
+            _ => None,
+        }
+    }
+}
+
+/// One press or release of a [`LockKey`] in the window, with the modifiers
+/// held at the time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockKeyEvent {
+    pub key: LockKey,
+    pub down: bool,
+    pub control: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub platform: bool,
+}
+
+#[cfg(windows)]
+type LockKeySink = Box<dyn Fn(LockKeyEvent)>;
+
+/// Report presses and releases of the [`LockKey`]s while `window` has the
+/// keyboard, as GPUI does for other keys. Auto-repeat is left out. Messages
+/// pass on unchanged; `sink` runs inside the window procedure, so it should
+/// only queue the event.
+#[cfg(windows)]
+pub fn watch_lock_keys(window: WindowHandle<'_>, sink: impl Fn(LockKeyEvent) + 'static) -> bool {
+    use windows::Win32::UI::Shell::SetWindowSubclass;
+    let RawWindowHandle::Win32(raw) = window.as_raw() else {
+        return false;
+    };
+    let hwnd = HWND(raw.hwnd.get() as *mut _);
+    let sink: Box<LockKeySink> = Box::new(Box::new(sink));
+    let data = Box::into_raw(sink) as usize;
+    // SAFETY: the handle is live; `data` is freed in WM_NCDESTROY below, or
+    // here if the subclass couldn't be set.
+    unsafe {
+        if SetWindowSubclass(hwnd, Some(lock_key_proc), LOCK_KEY_SUBCLASS, data).as_bool() {
+            true
+        } else {
+            drop(Box::from_raw(data as *mut LockKeySink));
+            false
+        }
+    }
+}
+
+#[cfg(windows)]
+const LOCK_KEY_SUBCLASS: usize = 0x494b_4c4b;
+
+#[cfg(windows)]
+unsafe extern "system" fn lock_key_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+    _: usize,
+    data: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    };
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WM_KEYDOWN, WM_KEYUP, WM_NCDESTROY, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    };
+    let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
+    let up = matches!(message, WM_KEYUP | WM_SYSKEYUP);
+    // Bit 30: the key was already down, so this is auto-repeat.
+    let repeat = down && (lparam.0 >> 30) & 1 == 1;
+    if (down || up)
+        && !repeat
+        && let Some(key) = LockKey::from_virtual_key(wparam.0 as u16)
+    {
+        // SAFETY: GetKeyState only reads this thread's keyboard state.
+        let held = |vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| unsafe {
+            GetKeyState(vk.0 as i32) < 0
+        };
+        let event = LockKeyEvent {
+            key,
+            down,
+            control: held(VK_CONTROL),
+            alt: held(VK_MENU),
+            shift: held(VK_SHIFT),
+            platform: held(VK_LWIN) || held(VK_RWIN),
+        };
+        // SAFETY: `data` is the sink set in `watch_lock_keys`, alive
+        // until WM_NCDESTROY.
+        let sink = unsafe { &*(data as *const LockKeySink) };
+        sink(event);
+    }
+    if message == WM_NCDESTROY {
+        // SAFETY: the window is going; nothing calls this subclass again.
+        unsafe {
+            let _ = RemoveWindowSubclass(hwnd, Some(lock_key_proc), LOCK_KEY_SUBCLASS);
+            drop(Box::from_raw(data as *mut LockKeySink));
+        }
+    }
+    // SAFETY: the arguments are this message's own.
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+}
+
 /// Hide the existing window, preserving its session and restore placement.
 #[cfg(windows)]
 pub fn hide_to_tray(window: WindowHandle<'_>, only_if_minimized: bool) -> bool {
@@ -163,4 +391,22 @@ fn badges_follow_the_count_and_mask_matches_alpha() {
     assert_eq!(pixels[0][3], 0);
     assert_eq!(bitmap(10).1, bitmap(250).1);
     assert_ne!(bitmap(9).1, bitmap(10).1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_keys_map_from_their_virtual_keys() {
+        assert_eq!(LockKey::from_virtual_key(0x14), Some(LockKey::CapsLock));
+        assert_eq!(LockKey::from_virtual_key(0x91), Some(LockKey::ScrollLock));
+        assert_eq!(LockKey::from_virtual_key(0x90), Some(LockKey::NumLock));
+        assert_eq!(LockKey::from_virtual_key(0x13), Some(LockKey::Pause));
+        // Ctrl+Pause sends VK_CANCEL.
+        assert_eq!(LockKey::from_virtual_key(0x03), Some(LockKey::Pause));
+        assert_eq!(LockKey::from_virtual_key(0x41), None);
+        assert_eq!(LockKey::CapsLock.name(), "caps_lock");
+        assert_eq!(LockKey::Pause.name(), "pause");
+    }
 }

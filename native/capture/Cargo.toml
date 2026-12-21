@@ -29,6 +29,7 @@ libspa-sys = "0.10"
 libpulse-binding = "2.28"
 
 [target.'cfg(windows)'.dependencies]
+invid-taskbar = { path = "../taskbar" }
 # Windows Graphics Capture for the picture (video.rs), WASAPI process
 # loopback for the sound (audio.rs), GDI and JPEG for the picker's
 # thumbnails (sources.rs).

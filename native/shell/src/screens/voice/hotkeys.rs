@@ -31,6 +31,13 @@ pub fn shortcut(k: &Keystroke) -> Option<String> {
         "caps_lock" | "capslock" => Some("CapsLock"),
         "scroll_lock" | "scrolllock" => Some("ScrollLock"),
         "num_lock" | "numlock" => Some("NumLock"),
+        "pause" => Some("Pause"),
+        "insert" => Some("Insert"),
+        "delete" => Some("Delete"),
+        "home" => Some("Home"),
+        "end" => Some("End"),
+        "pageup" => Some("PageUp"),
+        "pagedown" => Some("PageDown"),
         "space" | " " => Some("Space"),
         _ => None,
     };
@@ -57,7 +64,9 @@ pub fn shortcut(k: &Keystroke) -> Option<String> {
 /// 1.0.0's `isBareKey`: a combination without a modifier (and not a
 /// function key), so typing that key would set it off.
 pub fn bare(keys: &str) -> bool {
-    !keys.is_empty() && !keys.contains('+') && {
+    // Lock keys and Pause type nothing.
+    let typeless = matches!(keys, "CapsLock" | "ScrollLock" | "NumLock" | "Pause");
+    !keys.is_empty() && !keys.contains('+') && !typeless && {
         let f = keys.strip_prefix('F');
         !f.is_some_and(|n| (1..=2).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
     }
@@ -551,6 +560,9 @@ mod tests {
             ("caps_lock", "CapsLock", "Caps Lock"),
             ("scroll_lock", "ScrollLock", "Scroll Lock"),
             ("num_lock", "NumLock", "Num Lock"),
+            ("pause", "Pause", "Pause"),
+            ("pageup", "PageUp", "Page Up"),
+            ("home", "Home", "Home"),
         ] {
             for (prefix, modifiers) in [
                 ("", ""),
@@ -649,5 +661,6 @@ mod tests {
         assert!(hotkeys.key(&Keystroke::parse("f9").unwrap()).is_empty());
         assert!(bare("KeyM") && bare("Space") && !bare("F8") && !bare("F12"));
         assert!(!bare("Control+KeyM") && !bare(""));
+        assert!(!bare("CapsLock") && !bare("Pause") && bare("Home"));
     }
 }

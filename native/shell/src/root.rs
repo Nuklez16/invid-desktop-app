@@ -67,6 +67,33 @@ pub fn match_frame(window: &Window) {
     let _ = window;
 }
 
+/// The 1px line Windows 10 would draw along the top of the window, which
+/// GPUI's hidden title bar takes away (see `invid_taskbar::top_line`);
+/// nothing elsewhere, or when the window fills the screen.
+pub fn top_line(window: &Window) -> Option<gpui::Div> {
+    #[cfg(windows)]
+    {
+        if window.is_maximized() || window.is_fullscreen() {
+            return None;
+        }
+        let rgb = invid_taskbar::top_line(window.is_window_active())?;
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(gpui::px(1.))
+                .bg(gpui::rgb(rgb)),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        None
+    }
+}
+
 impl Root {
     /// `messages` is the screen for messages mode (and for voice mode until
     /// one is given with [`Root::set_voice`]).
@@ -349,6 +376,7 @@ impl Render for Root {
             )
             .child(toasts)
             .children(menu)
+            .children(top_line(window))
             .children(resize_band(window))
     }
 }
