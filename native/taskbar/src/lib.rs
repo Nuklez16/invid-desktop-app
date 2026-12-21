@@ -104,15 +104,18 @@ pub fn top_line(active: bool) -> Option<u32> {
     )
 }
 
-/// Windows 10's own frame line, measured beside Notepad on build 19045.
+/// Windows 10's frame line is translucent grey: #262626 at about 66% when
+/// active, #555555 at about 50% when not (build 19045, over black and white
+/// beside Notepad). Ours is opaque, over the app's own dark top, so it is
+/// the colour Windows' line takes over a mid-grey desktop.
 #[cfg(windows)]
-const ACTIVE_LINE: u32 = 0x3c3c3c;
+const ACTIVE_LINE: u32 = 0x454545;
 #[cfg(windows)]
-const INACTIVE_LINE: u32 = 0x5a5a5a;
+const INACTIVE_LINE: u32 = 0x6b6b6b;
 
-/// "Show accent colour on title bars and window borders".
+/// A DWORD from HKCU's `Software\Microsoft\Windows\DWM`.
 #[cfg(windows)]
-fn accent_on_borders() -> bool {
+fn dwm_value(name: windows::core::PCWSTR) -> Option<u32> {
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
     use windows::core::w;
     let mut value = 0u32;
@@ -122,19 +125,31 @@ fn accent_on_borders() -> bool {
         RegGetValueW(
             HKEY_CURRENT_USER,
             w!("Software\\Microsoft\\Windows\\DWM"),
-            w!("ColorPrevalence"),
+            name,
             RRF_RT_REG_DWORD,
             None,
             Some((&raw mut value).cast()),
             Some(&mut size),
         )
     };
-    read.is_ok() && value == 1
+    read.is_ok().then_some(value)
 }
 
-/// The accent DWM paints frames in, as 0xRRGGBB.
+/// "Show accent colour on title bars and window borders".
+#[cfg(windows)]
+fn accent_on_borders() -> bool {
+    dwm_value(windows::core::w!("ColorPrevalence")) == Some(1)
+}
+
+/// The accent line Windows 10 draws, as 0xRRGGBB: opaque, the
+/// colorization colour mixed with light grey by its balance.
 #[cfg(windows)]
 fn accent() -> Option<u32> {
+    use windows::core::w;
+    if let Some(colour) = dwm_value(w!("ColorizationColor")) {
+        let balance = dwm_value(w!("ColorizationColorBalance")).unwrap_or(100);
+        return Some(frame_accent(colour, balance));
+    }
     use windows::Win32::Graphics::Dwm::DwmGetColorizationColor;
     use windows::core::BOOL;
     let mut argb = 0u32;
@@ -142,6 +157,18 @@ fn accent() -> Option<u32> {
     // SAFETY: both out-pointers are live locals.
     unsafe { DwmGetColorizationColor(&mut argb, &mut opaque) }.ok()?;
     Some(argb & 0xff_ffff)
+}
+
+/// `colour` (0xAARRGGBB) at `balance` percent over #d9d9d9, as Windows 10
+/// paints an active frame with the accent on: 0xC40078D7 at 89% (0x59) is
+/// the #1883D7 measured beside Notepad.
+pub fn frame_accent(colour: u32, balance: u32) -> u32 {
+    let balance = balance.min(100);
+    let mix = |shift: u32| {
+        let c = (colour >> shift) & 0xff;
+        ((c * balance + 0xd9 * (100 - balance) + 50) / 100) << shift
+    };
+    mix(16) | mix(8) | mix(0)
 }
 
 /// A key GPUI never reports on Windows: it turns Caps Lock into a modifier
@@ -396,6 +423,13 @@ fn badges_follow_the_count_and_mask_matches_alpha() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accent_lines_match_windows_10() {
+        assert_eq!(frame_accent(0xc400_78d7, 0x59), 0x1883d7);
+        assert_eq!(frame_accent(0xff12_3456, 100), 0x123456);
+        assert_eq!(frame_accent(0xff00_0000, 0), 0xd9d9d9);
+    }
 
     #[test]
     fn lock_keys_map_from_their_virtual_keys() {
