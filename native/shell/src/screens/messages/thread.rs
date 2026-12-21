@@ -2431,9 +2431,9 @@ impl ThreadView {
         let row = m.row(&self.id).cloned();
         let details_open = m.details_open;
         let pictures = m.pictures.clone();
-        let typing_sub = m.typing_line(&self.id);
+        // Who is typing shows above the message box, not here: the header
+        // keeps saying who this is and whether they are online.
         let sub = match &self.thread {
-            _ if typing_sub.is_some() => typing_sub.clone().unwrap_or_default(),
             None => String::new(),
             Some(t) if group => format!("{} members", t.participants.len()),
             Some(_) => other
@@ -2580,12 +2580,7 @@ impl ThreadView {
                     .child(
                         div()
                             .text_size(theme::TEXT_META)
-                            // Red while someone types, as on the website.
-                            .text_color(if typing_sub.is_some() {
-                                theme::ACCENT_TEXT
-                            } else {
-                                theme::TEXT_3
-                            })
+                            .text_color(theme::TEXT_3)
                             .truncate()
                             .child(sub),
                     ),
@@ -2689,43 +2684,59 @@ impl ThreadView {
                         .on_click(cx.listener(|t, _, window, cx| t.cancel_banner(window, cx))),
                 )
         });
+        // Discord's attachment cards: a fixed card per photo, cropped to its
+        // own box, with its name under it and its action inside the corner.
+        const CARD: f32 = 176.;
+        const THUMB: f32 = 136.;
         let files = (!self.pending.is_empty() && !editing).then(|| {
             div()
                 .id("composer-files")
                 .role(gpui::Role::List)
                 .aria_label("Photos to send")
                 .flex()
-                .flex_wrap()
-                .gap(sp(8.))
-                .pt(sp(6.))
-                .px(sp(10.))
-                .pb(sp(8.))
+                .gap(sp(12.))
+                .p(sp(12.))
+                .overflow_x_scroll()
                 .border_b_1()
                 .border_color(theme::BORDER)
                 .children(self.pending.iter().enumerate().map(|(n, p)| {
                     let key = p.key.clone();
+                    let thumb = div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .w_full()
+                        .h(sp(THUMB))
+                        .overflow_hidden()
+                        .rounded(theme::RADIUS_CONTROL)
+                        .bg(theme::SURFACE)
+                        .children(p.image.clone().map(|image| {
+                            img(ImageSource::Render(image))
+                                .size_full()
+                                .object_fit(gpui::ObjectFit::Cover)
+                        }));
                     div()
                         .id(("pending", n))
                         .role(gpui::Role::ListItem)
                         .aria_label(SharedString::from(p.name.clone()))
                         .relative()
-                        .size(sp(88.))
-                        .child(match &p.image {
-                            Some(image) => img(ImageSource::Render(image.clone()))
-                                .size_full()
-                                .object_fit(gpui::ObjectFit::Cover)
-                                .border_1()
-                                .border_color(theme::CONTROL_BORDER)
-                                .rounded(theme::RADIUS_CONTROL)
-                                .into_any_element(),
-                            None => div()
-                                .size_full()
-                                .border_1()
-                                .border_color(theme::CONTROL_BORDER)
-                                .rounded(theme::RADIUS_CONTROL)
-                                .bg(theme::SURFACE)
-                                .into_any_element(),
-                        })
+                        .flex()
+                        .flex_none()
+                        .flex_col()
+                        .gap(sp(6.))
+                        .w(sp(CARD))
+                        .p(sp(8.))
+                        .rounded(theme::RADIUS_PANEL)
+                        .bg(theme::RAISED)
+                        .child(thumb)
+                        .child(
+                            div()
+                                .text_size(theme::TEXT_META)
+                                .text_color(theme::TEXT_2)
+                                .truncate()
+                                .child(p.name.clone()),
+                        )
                         .child(
                             div()
                                 .id(("pending-remove", n))
@@ -2733,20 +2744,20 @@ impl ThreadView {
                                 .role(gpui::Role::Button)
                                 .aria_label(SharedString::from(format!("Remove {}", p.name)))
                                 .absolute()
-                                .top(sp(-6.))
-                                .right(sp(-6.))
+                                .top(sp(12.))
+                                .right(sp(12.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .size(sp(22.))
+                                .size(sp(28.))
                                 .border_1()
                                 .border_color(theme::CONTROL_BORDER)
-                                .rounded(theme::RADIUS_PILL)
+                                .rounded(theme::RADIUS_CONTROL)
                                 .bg(theme::OVERLAY)
                                 .cursor_pointer()
                                 .tooltip(tooltip("Remove"))
                                 .hover(|s| s.bg(theme::ACCENT).border_color(theme::ACCENT))
-                                .child(Icon::new("close").size(sp(14.)).color(theme::TEXT_2))
+                                .child(Icon::new("delete").size(sp(16.)).color(theme::TEXT))
                                 .on_click(cx.listener(move |t, _, window, cx| {
                                     t.pending.retain(|p| p.key != key);
                                     window.focus(&t.composer.focus_handle(cx), cx);
@@ -2762,17 +2773,19 @@ impl ThreadView {
                             .role(gpui::Role::Button)
                             .aria_label("Add another photo")
                             .flex()
+                            .flex_none()
                             .items_center()
                             .justify_center()
-                            .size(sp(88.))
+                            .w(sp(CARD))
+                            .min_h(sp(THUMB + 46.))
                             .border_1()
                             .border_dashed()
                             .border_color(theme::CONTROL_BORDER)
-                            .rounded(theme::RADIUS_CONTROL)
+                            .rounded(theme::RADIUS_PANEL)
                             .cursor_pointer()
                             .tooltip(tooltip("Add another photo"))
                             .hover(|s| s.bg(theme::RAISED).border_color(theme::CONTROL_HOVER))
-                            .child(Icon::new("add").size(sp(22.)).color(theme::TEXT_3))
+                            .child(Icon::new("add").size(sp(24.)).color(theme::TEXT_3))
                             .on_click(cx.listener(|t, _, window, cx| t.pick_photos(window, cx))),
                     )
                 })

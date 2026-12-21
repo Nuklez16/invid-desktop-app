@@ -201,6 +201,11 @@ const STATES: &[(&str, &str, Build)] = &[
         screens::reply,
     ),
     ("attach", "13-attach.png", screens::attach),
+    (
+        "dm-photo-tray",
+        "Photos of every shape in the message box",
+        screens::dm_photo_tray,
+    ),
     ("drop", "14-drop.png", screens::drop),
     (
         "photo-thread",

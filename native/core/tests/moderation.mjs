@@ -71,6 +71,7 @@ try {
     ["Muted", "The server mute and the time-out reached their target, and member.info answered"],
     ["Kicked", "A kick ended the other session with its reason"],
     ["Logged", "The local server log recorded presence, a verified poke, a server mute and a disconnect"],
+    ["Left", "Someone who closed the app showed as disconnected in the server log"],
   ]) {
     assert.equal(await word(), step);
     console.log(note);

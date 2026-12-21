@@ -78,7 +78,7 @@ jobs:
       - run: ../scripts/test-gpui-windows.ps1
         shell: powershell
         env:
-          INVID_PREVIEW_STATES: login thread friends compose notifications emoji-picker settings-messages settings-voice-audio video-paused video-card voice-server voice-members voice-share voice-roles vstate-banned voice-bar-in-messages voice-bar-muted voice-bar-deafened voice-emoji-suggestions voice-search-matches voice-pins-captions voice-threads-open voice-threads-archived voice-threads-archived-empty voice-plus-menu voice-poll-create voice-poll-results voice-poll-voters voice-note-message viewer-paging photo-thread
+          INVID_PREVIEW_STATES: login thread friends compose notifications emoji-picker settings-messages settings-voice-audio video-paused video-card voice-server voice-members voice-share voice-roles vstate-banned voice-bar-in-messages voice-bar-muted voice-bar-deafened voice-emoji-suggestions voice-search-matches voice-pins-captions voice-threads-open voice-threads-archived voice-threads-archived-empty voice-plus-menu voice-poll-create voice-poll-results voice-poll-voters voice-note-message viewer-paging photo-thread dm-photo-tray
       - name: Capture website brand reference at 100% scale
         working-directory: .
         shell: pwsh

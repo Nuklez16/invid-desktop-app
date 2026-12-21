@@ -106,6 +106,7 @@ fn login_error(error: AccountError) -> String {
         AccountError::AlreadySignedIn => "Already signed in. Sign out to switch accounts.".into(),
         AccountError::Invalid => "Invid returned an unexpected response.".into(),
         AccountError::Cancelled => "Something went wrong. Try again.".into(),
+        AccountError::TooMany(seconds) => logic::too_many_text(seconds),
         _ => "Could not reach Invid. Check your connection and try again.".into(),
     }
 }
@@ -450,6 +451,11 @@ pub struct Messenger {
     followed: Option<(String, bool)>,
     /// A refresh asked for by the website, waiting a moment for more.
     refresh_soon: Option<Task<()>>,
+    /// When the list and summary were last asked for again after a change:
+    /// changes closer together than `REFRESH_GAP` share one refresh.
+    refreshed_at: Option<Instant>,
+    /// The list as last read whole: refreshes read its first page again.
+    known_list: Arc<std::sync::Mutex<Option<invid_core::inbox::KnownList>>>,
     /// The newest message said to be seen, per conversation.
     seen_sent: HashMap<String, u64>,
     /// Who is typing in each conversation, by name, and when that was said.
@@ -461,6 +467,9 @@ pub struct Messenger {
 const TYPING_KEPT: Duration = Duration::from_secs(8);
 /// Changes the website reports together are fetched once.
 const REFRESH_AFTER: Duration = Duration::from_millis(250);
+/// The least time between two refreshes of the list for changes: a burst of
+/// messages, reads and live updates asks the website once, not each time.
+const REFRESH_GAP: Duration = Duration::from_secs(2);
 
 impl EventEmitter<MessengerEvent> for Messenger {}
 
@@ -552,6 +561,8 @@ impl Messenger {
             live_task: None,
             followed: None,
             refresh_soon: None,
+            refreshed_at: None,
+            known_list: Arc::default(),
             seen_sent: HashMap::new(),
             typing: HashMap::new(),
         }
@@ -561,13 +572,20 @@ impl Messenger {
         self.backend.as_ref().map(|b| &b.inbox)
     }
 
+    /// Read every page shown again, not only the first: the pages, filter
+    /// or search changed, or a row may have gone from further down.
+    fn watch_list_afresh(&mut self, cx: &mut Context<Self>) {
+        *self.known_list.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        self.watch_list(cx);
+    }
+
     /// Show the newest pages of conversations for the filter and search,
     /// asking at once and every 15 seconds.
     fn watch_list(&mut self, cx: &mut Context<Self>) {
         let Some(inbox) = self.inbox() else { return };
         let pages = Arc::new(AtomicU32::new(self.pages));
         let (filter, query) = (self.filter, self.query.clone());
-        let mut poll = inbox.watch_list(filter, query.clone(), pages);
+        let mut poll = inbox.watch_list(filter, query.clone(), pages, self.known_list.clone());
         self.list = Some(cx.spawn(async move |this, cx| {
             while let Some(result) = poll.next().await {
                 let alive = this.update(cx, |m, cx| {
@@ -896,7 +914,7 @@ impl Messenger {
             self.filter = filter;
             self.pages = 1;
             self.rows = None;
-            self.watch_list(cx);
+            self.watch_list_afresh(cx);
         }
         cx.notify();
     }
@@ -906,23 +924,45 @@ impl Messenger {
             self.query = query;
             self.pages = 1;
             self.rows = None;
-            self.watch_list(cx);
+            self.watch_list_afresh(cx);
             cx.notify();
         }
     }
 
     /// Ask again now (Try again, and after a change the list shows).
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        self.watch_list(cx);
+        self.watch_list_afresh(cx);
     }
 
     pub fn show_more(&mut self, cx: &mut Context<Self>) {
         self.pages = (self.pages + 1).min(invid_core::inbox::MAX_PAGES);
-        self.watch_list(cx);
+        self.watch_list_afresh(cx);
     }
 
-    /// Something the list shows changed: ask for it and the summary again.
+    /// Something the list shows changed: ask for it and the summary again,
+    /// at once if they were last asked for over `REFRESH_GAP` ago, else once
+    /// that much time has passed, for every change meanwhile.
     pub fn changed(&mut self, cx: &mut Context<Self>) {
+        let wait = refresh_wait(self.refreshed_at.map(|at| at.elapsed()));
+        if wait.is_zero() {
+            self.refresh_soon = None;
+            self.refresh_now(cx);
+            return;
+        }
+        if self.refresh_soon.is_some() {
+            return;
+        }
+        self.refresh_soon = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |m, cx| {
+                m.refresh_soon = None;
+                m.refresh_now(cx);
+            });
+        }));
+    }
+
+    fn refresh_now(&mut self, cx: &mut Context<Self>) {
+        self.refreshed_at = Some(Instant::now());
         self.watch_list(cx);
         self.watch_summary(cx);
     }
@@ -941,7 +981,7 @@ impl Messenger {
         if reset {
             self.pages = 1;
             self.rows = None;
-            self.watch_list(cx);
+            self.watch_list_afresh(cx);
         }
         cx.emit(MessengerEvent::Home);
         cx.notify();
@@ -1104,6 +1144,8 @@ impl Messenger {
                         m.active = None;
                         m.sync_live();
                     }
+                    // Its row may be on any page: read them all again.
+                    *m.known_list.lock().unwrap_or_else(|p| p.into_inner()) = None;
                     m.changed(cx);
                     cx.notify();
                 }
@@ -1115,6 +1157,7 @@ impl Messenger {
     /// The conversation is gone for this person (left, removed, deleted).
     pub fn gone(&mut self, cx: &mut Context<Self>) {
         self.active = None;
+        *self.known_list.lock().unwrap_or_else(|p| p.into_inner()) = None;
         self.changed(cx);
         cx.notify();
     }
@@ -1190,11 +1233,17 @@ pub struct PrefsHook(pub Rc<PrefsFn>);
 impl Global for PrefsHook {}
 
 pub(super) fn inbox_error(cx: &App, error: Error) -> String {
-    crate::debug::error(
-        cx,
-        logic::error_text(error),
-        format_args!("Inbox::{error:?}"),
-    )
+    let text = match error {
+        Error::TooMany(seconds) => logic::too_many_text(seconds),
+        _ => logic::error_text(error).to_owned(),
+    };
+    crate::debug::error(cx, text, format_args!("Inbox::{error:?}"))
+}
+
+/// How long a change waits before the list is asked for again, given how
+/// long ago it last was: nothing the first time, else the rest of the gap.
+fn refresh_wait(since_last: Option<Duration>) -> Duration {
+    since_last.map_or(Duration::ZERO, |ago| REFRESH_GAP.saturating_sub(ago))
 }
 
 /// A request failed.
@@ -1240,6 +1289,24 @@ mod tests {
         assert_eq!(heartbeat_due(s(20), Some((s(30), false))), None);
         assert_eq!(heartbeat_due(s(5), Some((s(30), false))), Some(true));
         assert_eq!(heartbeat_due(s(0), Some((s(61), true))), Some(true));
+    }
+
+    #[test]
+    fn changes_close_together_share_one_list_refresh() {
+        let ms = Duration::from_millis;
+        assert_eq!(refresh_wait(None), Duration::ZERO);
+        assert_eq!(refresh_wait(Some(ms(200))), ms(1800));
+        assert_eq!(refresh_wait(Some(ms(2500))), Duration::ZERO);
+        // Five changes a second ask for the list at most once in two.
+        let mut last: Option<u64> = None;
+        let mut asks = 0;
+        for at in (0..50u64).map(|n| n * 200) {
+            if refresh_wait(last.map(|l| ms(at - l))).is_zero() {
+                last = Some(at);
+                asks += 1;
+            }
+        }
+        assert!(asks <= 5, "{asks} list requests in ten seconds");
     }
 
     #[test]

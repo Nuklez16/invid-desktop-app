@@ -75,8 +75,10 @@ impl Item {
                 .children(emojis.iter().cloned().enumerate().map(|(i, emoji)| {
                     let pick = pick.clone();
                     let chosen = emoji.clone();
+                    let selector = format!("reaction-{emoji}");
                     div()
                         .id(("reaction", i))
+                        .debug_selector(move || selector.clone())
                         .role(gpui::Role::Button)
                         .aria_label(emoji.clone())
                         .flex()
@@ -134,6 +136,8 @@ pub struct ContextMenu {
     items: Vec<Item>,
     focus: FocusHandle,
     active: Option<usize>,
+    /// Discord's composer menu spacing: taller rows, larger icons.
+    roomy: bool,
 }
 
 #[derive(Default)]
@@ -150,6 +154,8 @@ struct Open {
     focus: FocusHandle,
     return_to: Option<FocusHandle>,
     position: Point<Pixels>,
+    /// The menu's corner that sits at `position`.
+    corner: gpui::Anchor,
     message: Option<(gpui::EntityId, u64)>,
 }
 
@@ -294,6 +300,7 @@ fn show(
         items,
         focus: focus.clone(),
         active,
+        roomy: false,
     });
     window.focus(&focus, cx);
     cx.default_global::<Host>().open = Some(Open {
@@ -302,10 +309,38 @@ fn show(
         focus,
         return_to,
         position,
+        corner: gpui::Anchor::TopLeft,
         message,
     });
     window.refresh();
     menu
+}
+
+/// Opens a composer's menu as Discord does: its bottom left corner 8px
+/// above `over` (the message box), lined up with the box's left edge, and
+/// below it only when there is no room above. Its rows are roomier.
+pub fn open_above(
+    over: gpui::Bounds<Pixels>,
+    items: Vec<Item>,
+    keyboard: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let menu = show(
+        gpui::point(
+            over.left(),
+            over.top() - sp(8.).to_pixels(window.rem_size()),
+        ),
+        items,
+        keyboard,
+        None,
+        window,
+        cx,
+    );
+    menu.update(cx, |m, _| m.roomy = true);
+    if let Some(open) = cx.default_global::<Host>().open.as_mut() {
+        open.corner = gpui::Anchor::BottomLeft;
+    }
 }
 
 impl ContextMenu {
@@ -340,6 +375,7 @@ pub fn render_host(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
         window: id,
         menu,
         position,
+        corner,
         ..
     } = cx.try_global::<Host>()?.open.clone()?;
     if id != window.window_handle().window_id() {
@@ -350,7 +386,7 @@ pub fn render_host(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
             // 1.0.0 opened toward the bottom right of the pointer and flipped
             // to the other side at the window's edges (contextMenu.tsx);
             // GPUI's default fit mode does the same.
-            anchored().position(position).child(menu),
+            anchored().anchor(corner).position(position).child(menu),
         )
         .priority(Z::Menu.priority())
         .into_any_element(),
@@ -411,6 +447,7 @@ impl ContextMenu {
 
 impl Render for ContextMenu {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let roomy = self.roomy;
         let rows = self
             .items
             .iter()
@@ -421,10 +458,12 @@ impl Render for ContextMenu {
                     .my(sp(4.))
                     .bg(theme::BORDER)
                     .into_any_element(),
-                Item::Custom(build) => {
-                    let build = build.clone();
-                    CustomRow(build).into_any_element()
-                }
+                // Its own id, so rows built alike (the picker's rows of
+                // emoji) keep their buttons apart: a click is tracked by id.
+                Item::Custom(build) => div()
+                    .id(("context-menu-row", index))
+                    .child(CustomRow(build.clone()))
+                    .into_any_element(),
                 Item::Action(action) => {
                     let active = self.active == Some(index);
                     let (text, icon): (Rgba, Rgba) = if action.disabled {
@@ -453,10 +492,14 @@ impl Render for ContextMenu {
                         .aria_label(action.label.clone())
                         .flex()
                         .items_center()
-                        .gap(sp(10.))
+                        .gap(sp(if roomy { 12. } else { 10. }))
                         .w_full()
-                        .min_h(theme::CONTROL_SM + sp(4.))
-                        .px(sp(10.))
+                        .min_h(if roomy {
+                            sp(36.)
+                        } else {
+                            theme::CONTROL_SM + sp(4.)
+                        })
+                        .px(sp(if roomy { 8. } else { 10. }))
                         .rounded(theme::RADIUS_CONTROL)
                         .text_size(theme::TEXT_CONTROL)
                         .font_weight(FontWeight::MEDIUM)
@@ -478,7 +521,7 @@ impl Render for ContextMenu {
                         .when_some(action.icon.clone(), |d, name| {
                             d.child(
                                 Icon::new(name)
-                                    .size(sp(18.))
+                                    .size(sp(if roomy { 20. } else { 18. }))
                                     .color(icon)
                                     .when(!action.disabled, |i| i.hover_color("context-row", lit)),
                             )
@@ -513,7 +556,7 @@ impl Render for ContextMenu {
             .occlude()
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down_out(cx.listener(|_, _: &MouseDownEvent, window, cx| close(window, cx)))
-            .min_w(sp(208.))
+            .min_w(sp(if roomy { 220. } else { 208. }))
             .max_w(sp(280.))
             .border_1()
             .border_color(theme::CONTROL_BORDER)
@@ -523,7 +566,7 @@ impl Render for ContextMenu {
             .flex()
             .flex_col()
             .gap(sp(2.))
-            .p(sp(6.))
+            .p(sp(if roomy { 8. } else { 6. }))
             .font(theme::ui_font(FontWeight::NORMAL))
             .line_height(gpui::relative(theme::LINE_HEIGHT))
             .children(rows)

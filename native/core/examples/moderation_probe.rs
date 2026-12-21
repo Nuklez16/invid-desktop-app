@@ -781,8 +781,18 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     })
     .await?;
     println!("Logged");
-    a.feed.disconnect().await?;
+    // Someone who simply leaves (closes the app) is logged too.
     c.feed.disconnect().await?;
+    a.until("a plain disconnect in the server log", 30, |view| {
+        view.board
+            .log
+            .entries
+            .iter()
+            .any(|entry| entry.kind == LogKind::People && entry.line(0) == "probe13 disconnected")
+    })
+    .await?;
+    println!("Left");
+    a.feed.disconnect().await?;
     Ok(())
 }
 

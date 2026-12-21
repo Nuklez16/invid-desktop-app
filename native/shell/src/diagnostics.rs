@@ -48,7 +48,27 @@ pub fn report(
         ("Echo cancellation", on_off(audio.echo_cancellation).into()),
         ("Automatic gain", on_off(audio.auto_gain_control).into()),
     ]
-    .into()
+    .into_iter()
+    .chain(website_requests())
+    .collect()
+}
+
+/// Requests to invid.au over the last minute, by kind: counts only.
+fn website_requests() -> Vec<(&'static str, String)> {
+    use invid_core::account::requests;
+    let counts = requests::last_minute();
+    let mut rows = vec![(
+        "Website requests, last minute",
+        counts.iter().sum::<usize>().to_string(),
+    )];
+    rows.extend(
+        requests::KINDS
+            .into_iter()
+            .zip(counts)
+            .filter(|(_, n)| *n > 0)
+            .map(|(kind, n)| (kind, n.to_string())),
+    );
+    rows
 }
 
 /// The report Voice audio's Copy diagnostics gives: the same fixed list.

@@ -161,6 +161,8 @@ pub struct Chat {
     /// Focused by a press that starts a selection, so Ctrl+C reaches it.
     text_focus: gpui::FocusHandle,
     composer: Entity<TextField>,
+    /// Where the message box was last drawn: the `+` menu opens above it.
+    box_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     search: Entity<TextField>,
     /// The Members panel's search and grouping (`MembersPanel`).
     pub(super) members_query: Entity<TextField>,
@@ -211,10 +213,6 @@ pub struct Chat {
     pub(super) log_menu: bool,
     /// Entries up to this one were cleared from the panel.
     pub(super) log_cleared: u64,
-    /// While muted, the last entry before muting; entries after it are not
-    /// added or counted, also after unmuting.
-    pub(super) log_muted_at: Option<u64>,
-    pub(super) log_skipped: Vec<std::ops::RangeInclusive<u64>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -324,6 +322,7 @@ impl Chat {
             taking: None,
             poll_form: None,
             poll_picks: HashMap::new(),
+            box_bounds: Default::default(),
             picker: None,
             picker_heading: None,
             typing_sent: None,
@@ -333,17 +332,10 @@ impl Chat {
             log_prefs: Default::default(),
             log_menu: false,
             log_cleared: 0,
-            log_muted_at: None,
-            log_skipped: Vec::new(),
             _subscriptions: subscriptions,
         };
         if let Some(prefs) = this.session.read(cx).profile().map(|p| p.log_preferences()) {
             this.log_prefs = prefs;
-        }
-        // A feed muted last time stays muted from here: nothing after this
-        // point is added, as when it is muted now.
-        if this.log_prefs.muted {
-            this.log_muted_at = Some(this.last_log(cx));
         }
         // The grouping and open panel saved last time (`voicePrefs`).
         if let Some(saved) = this.session.read(cx).profile().map(|p| p.voice_settings()) {
@@ -722,10 +714,10 @@ impl Chat {
         if items.is_empty() {
             return;
         }
-        if keyboard {
-            crate::ui::context_menu::open_from_keyboard(at, items, window, cx);
-        } else {
-            crate::ui::context_menu::open(at, items, window, cx);
+        match self.box_bounds.get() {
+            Some(over) => crate::ui::context_menu::open_above(over, items, keyboard, window, cx),
+            None if keyboard => crate::ui::context_menu::open_from_keyboard(at, items, window, cx),
+            None => crate::ui::context_menu::open(at, items, window, cx),
         }
     }
 
@@ -1656,13 +1648,11 @@ impl Chat {
     }
 
     /// Saves the Members grouping and whether Members or the log is open.
-    /// Whether the Server log shows an entry: not cleared, not of a hidden
-    /// kind, and not one that arrived while the feed was muted.
+    /// Whether the Server log shows an entry: not cleared and not of a
+    /// hidden kind. A muted feed still lists everything; it only stops
+    /// counting new entries.
     pub(super) fn log_shows(&self, e: &invid_core::moderation::LogEntry) -> bool {
-        e.seq > self.log_cleared
-            && self.log_prefs.shows(e.kind)
-            && self.log_muted_at.is_none_or(|at| e.seq <= at)
-            && !self.log_skipped.iter().any(|r| r.contains(&e.seq))
+        e.seq > self.log_cleared && self.log_prefs.shows(e.kind)
     }
 
     fn last_log(&self, cx: &App) -> u64 {
@@ -1675,13 +1665,9 @@ impl Chat {
 
     /// Mutes or unmutes the Server log's feed and saves it.
     pub(super) fn set_log_muted(&mut self, muted: bool, cx: &mut Context<Self>) {
-        let last = self.last_log(cx);
-        if muted {
-            self.log_muted_at = Some(last);
-        } else if let Some(at) = self.log_muted_at.take()
-            && last > at
-        {
-            self.log_skipped.push(at + 1..=last);
+        // What came while it was muted is listed but never counted.
+        if !muted {
+            self.log_seen = self.last_log(cx) as usize;
         }
         self.log_prefs.muted = muted;
         self.log_menu = false;
@@ -3367,6 +3353,15 @@ impl Chat {
                     })
                     // `.chat__box:focus-within`: the soft ring outside.
                     .when(focused, |d| d.shadow(theme::focus_ring()))
+                    .child({
+                        let measured = self.box_bounds.clone();
+                        gpui::canvas(
+                            move |bounds, _, _| measured.set(Some(bounds)),
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                    })
                     .children(picker)
                     .children(tray)
                     .children(recording)
@@ -3826,6 +3821,71 @@ mod tests {
             })
         });
         cx.run_until_parked();
+    }
+
+    /// The chat with the window's menus, as the app's root shows them.
+    struct Host(Entity<Chat>);
+
+    impl Render for Host {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(self.0.clone())
+                .children(crate::ui::context_menu::render_host(window, cx))
+        }
+    }
+
+    #[gpui::test]
+    fn emoji_picker_puts_any_row_of_emoji_in_the_box(cx: &mut TestAppContext) {
+        cx.update(crate::ui::init);
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let session = super::super::fixtures::session("voice-server", cx);
+            Host(cx.new(|cx| Chat::new(session, window, cx)))
+        });
+        let chat = host.read_with(cx, |h, _| h.0.clone());
+        cx.run_until_parked();
+        let glyphs: Vec<&str> = lines::STANDARD_EMOJI.iter().map(|(_, g)| *g).collect();
+        // The first row, and one further down that shares its layout.
+        for glyph in [glyphs[0], glyphs[19]] {
+            chat.update(cx, |c, cx| c.composer.update(cx, |f, cx| f.clear(cx)));
+            cx.update(|window, cx| {
+                chat.update(cx, |c, cx| {
+                    c.emoji_menu(gpui::point(gpui::px(300.), gpui::px(40.)), window, cx)
+                })
+            });
+            cx.run_until_parked();
+            let button = cx
+                .debug_bounds(Box::leak(format!("reaction-{glyph}").into_boxed_str()))
+                .expect("emoji button");
+            cx.simulate_click(button.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(text(&chat, cx), glyph);
+        }
+    }
+
+    #[gpui::test]
+    fn a_muted_server_log_still_lists_who_left(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        let left = invid_core::moderation::LogEntry {
+            seq: 9,
+            at: 0,
+            kind: invid_core::moderation::LogKind::People,
+            icon: "person_remove",
+            who: None,
+            text: "cara disconnected".into(),
+        };
+        chat.update(cx, |c, cx| c.set_log_muted(true, cx));
+        assert!(chat.read_with(cx, |c, _| c.log_shows(&left)));
+        // Unmuted, it stays listed and is not counted as new.
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, cx| {
+                let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+                std::sync::Arc::make_mut(&mut view.board.log.entries).push_back(left.clone());
+                cx.notify();
+            });
+            c.set_log_muted(false, cx);
+        });
+        assert!(chat.read_with(cx, |c, _| c.log_shows(&left) && c.log_seen >= 9));
     }
 
     #[gpui::test]

@@ -52,6 +52,11 @@ try {
   const insert = seed.prepare("INSERT INTO messages(channel_id,author_id,body,created_at,deleted_at) VALUES (?,20,'',1,2)");
   for (let i = 0; i < 53; i++) insert.run(archive.id);
   seed.prepare("INSERT INTO read_markers(member_id,channel_id,last_read_id) VALUES (11,?,17)").run(archive.id);
+  // A custom emoji, as the panel stores one: a row and its file beside the database.
+  const topkek = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==", "base64");
+  seed.prepare("INSERT INTO emojis(id,name,type,size,created_at) VALUES ('emoji-topkek','topkek','image/png',?,1)").run(topkek.length);
+  mkdirSync(join(dir, "files"), { recursive: true });
+  writeFileSync(join(dir, "files/emoji-topkek"), topkek);
   seed.close();
   const pair = await makeSelfSigned(["127.0.0.1"]);
   mkdirSync(join(dir, "tls"));
@@ -97,7 +102,8 @@ try {
     send({ id: 1, op: "device.register", proof, bundle: device.bundle });
     assert.equal((await next(r => r.re === 1)).ok, true);
     let n = 1;
-    return { ask: async record => { const id = ++n; send({ id, ...record }); return next(r => r.re === id); } };
+    return { ask: async record => { const id = ++n; send({ id, ...record }); return next(r => r.re === id); },
+      drop: () => process.kill("SIGKILL") };
   }
 
   const fixture = { port, server: serverId, channel: notes.id, archive: archive.id, pin: new X509Certificate(pair.cert).fingerprint256,
@@ -127,7 +133,13 @@ try {
   }
   assert.equal(reply.ok, true, JSON.stringify(reply));
   text.stdin.write("removed\n");
+  // The keeper's connection drops without a goodbye, as a crash or a lost
+  // network does: the others' server logs say they disconnected.
+  assert.equal(await word(), "Drop");
+  kept.drop();
+  text.stdin.write("dropped\n");
   assert.equal(await word(), "Done");
+  console.log("A dropped connection showed as disconnected in the server log");
   child.kill();
   await once(child, "exit");
   const check = new DatabaseSync(db, { readOnly: true });

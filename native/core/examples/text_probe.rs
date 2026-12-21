@@ -316,6 +316,25 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
     })
     .await?;
 
+    // The server's own emoji: listed on joining, and its picture opens.
+    let topkek = b
+        .view
+        .community
+        .emojis
+        .iter()
+        .find(|e| e.name == "topkek")
+        .expect("the server's emoji is listed")
+        .id
+        .clone();
+    let (command, answer) = Command::picture(invid_core::text::ServerPicture::Emoji(topkek));
+    b.feed.voice(command);
+    let picture = tokio::time::timeout(Duration::from_secs(30), answer)
+        .await
+        .map_err(|_| Error::Timeout)?
+        .map_err(|_| Error::Transport)?
+        .expect("the emoji's picture decodes");
+    assert!(picture.width > 0 && picture.height > 0);
+
     // Polls: in plain text on the server, with who chose what.
     assert!(a.view.text.can_poll);
     a.feed.voice(Command::Poll(
@@ -717,6 +736,18 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
     b.feed.voice(Command::ClearSearch);
     b.until("a cleared search", 20, |v| v.text.search.query.is_empty())
         .await?;
+    // Someone whose connection drops (a crash, a lost network) shows as
+    // disconnected in the server log, as someone who closes the app does.
+    println!("Drop");
+    assert_eq!(go(), "dropped");
+    b.until("a dropped connection in the server log", 60, |v| {
+        v.board
+            .log
+            .entries
+            .iter()
+            .any(|e| e.line(0) == "keeper disconnected")
+    })
+    .await?;
     for peer in [a, b] {
         peer.feed.disconnect().await?;
     }
