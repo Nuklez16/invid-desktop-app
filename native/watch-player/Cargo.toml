@@ -1,0 +1,16 @@
+[package]
+name = "invid-watch-player"
+edition.workspace = true
+publish.workspace = true
+
+# invid-watch: the Linux player window for Watch together, driven by the app
+# over stdin and stdout (see invid-watch's `linux` module).
+[[bin]]
+name = "invid-watch"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+invid-watch = { path = "../watch" }
+serde_json = "1"
+tao = "=0.38.0"
+wry = { version = "=0.58.2", default-features = false, features = ["os-webview"] }

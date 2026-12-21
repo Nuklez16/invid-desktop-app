@@ -1,0 +1,226 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>Watch together</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  #youtube, #soundcloud, #youtube iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<div id="youtube" class="hidden"><div id="yt"></div></div>
+<iframe id="soundcloud" class="hidden" allow="autoplay; encrypted-media"></iframe>
+<script>
+"use strict";
+// Watch together's player: the app sends commands through invid.run(), the
+// page answers through window.ipc. Changes the person makes in the
+// provider's own controls are told as {"user": ...}; the app decides what
+// they mean (only the person in control steers the session).
+const say = (m) => window.ipc.postMessage(JSON.stringify(m));
+const now = () => Date.now();
+
+let kind = null;          // "youtube" | "soundcloud"
+let yt = null, ytReady = null;
+let sc = null;
+let pending = null;       // a load waiting for its player
+let quietUntil = 0;       // seeks just after our own changes aren't the person's
+let last = null;          // {ms, at, playing} at the last report
+let volume = 100;
+// Whether the app last asked to play. A player that settles in the other
+// state was changed by the person; buffering and loading are not.
+let wantPlaying = false;
+
+function quiet() { quietUntil = now() + 3000; }
+function settled(playing, ms) {
+  if (playing === wantPlaying) return;
+  wantPlaying = playing;
+  quiet();
+  say({ user: playing ? "play" : "pause", ms });
+}
+
+// YouTube -----------------------------------------------------------------
+function youtubeApi() {
+  if (ytReady) return ytReady;
+  ytReady = new Promise((resolve) => {
+    window.onYouTubeIframeAPIReady = () => resolve();
+    const s = document.createElement("script");
+    s.src = "https://www.youtube.com/iframe_api";
+    s.onerror = () => say({ error: "unreachable" });
+    document.head.appendChild(s);
+  });
+  return ytReady;
+}
+
+async function loadYoutube(item) {
+  await youtubeApi();
+  const start = Math.floor(item.startMs / 1000);
+  if (!yt) {
+    await new Promise((resolve) => {
+      yt = new YT.Player("yt", {
+        videoId: item.mediaId,
+        playerVars: { autoplay: item.playing ? 1 : 0, playsinline: 1, start,
+                      origin: location.origin, enablejsapi: 1, rel: 0 },
+        events: {
+          onReady: () => resolve(),
+          onStateChange: (e) => youtubeState(e.data),
+          onError: (e) => say({ error: "youtube-" + e.data }),
+        },
+      });
+    });
+  } else {
+    if (item.playing) yt.loadVideoById({ videoId: item.mediaId, startSeconds: start });
+    else yt.cueVideoById({ videoId: item.mediaId, startSeconds: start });
+  }
+  yt.setVolume(volume);
+  if (item.startMs % 1000) yt.seekTo(item.startMs / 1000, true);
+  if (item.playing) yt.playVideo(); else yt.pauseVideo();
+  say({ ready: true });
+}
+
+function youtubeState(state) {
+  if (state === YT.PlayerState.ENDED) { say({ ended: true }); return; }
+  if (state === YT.PlayerState.PLAYING) settled(true, youtubeMs());
+  if (state === YT.PlayerState.PAUSED) settled(false, youtubeMs());
+}
+const youtubeMs = () => Math.round((yt && yt.getCurrentTime ? yt.getCurrentTime() : 0) * 1000);
+
+// SoundCloud ----------------------------------------------------------------
+let scApi = null;
+function soundcloudApi() {
+  if (scApi) return scApi;
+  scApi = new Promise((resolve) => {
+    const s = document.createElement("script");
+    s.src = "https://w.soundcloud.com/player/api.js";
+    s.onload = () => resolve();
+    s.onerror = () => say({ error: "unreachable" });
+    document.head.appendChild(s);
+  });
+  return scApi;
+}
+
+let scState = { playing: false, ms: 0 };
+let scLoading = false;    // the widget plays and pauses as it loads
+async function loadSoundcloud(item) {
+  await soundcloudApi();
+  const frame = document.getElementById("soundcloud");
+  const src = "https://w.soundcloud.com/player/?visual=true&show_comments=false&url=" +
+    encodeURIComponent(item.url);
+  scLoading = true;
+  const start = () => {
+    sc.setVolume(volume);
+    sc.seekTo(item.startMs);
+    scState.ms = item.startMs;
+    if (item.playing) sc.play(); else sc.pause();
+    setTimeout(() => { scLoading = false; }, 1500);
+    say({ ready: true });
+  };
+  if (!sc) {
+    frame.src = src + "&auto_play=" + (item.playing ? "true" : "false");
+    sc = SC.Widget(frame);
+    sc.bind(SC.Widget.Events.READY, start);
+    sc.bind(SC.Widget.Events.FINISH, () => say({ ended: true }));
+    sc.bind(SC.Widget.Events.ERROR, () => say({ error: "soundcloud" }));
+    // The widget pauses for a moment as it buffers: a state counts once
+    // it has held for most of a second.
+    const held = (playing) => setTimeout(() => {
+      if (!scLoading && scState.playing === playing) settled(playing, scState.ms);
+    }, 800);
+    sc.bind(SC.Widget.Events.PLAY, () => { scState.playing = true; held(true); });
+    sc.bind(SC.Widget.Events.PAUSE, () => { scState.playing = false; held(false); });
+    sc.bind(SC.Widget.Events.PLAY_PROGRESS, (e) => { scState.ms = Math.round(e.currentPosition); });
+  } else {
+    sc.load(item.url, { auto_play: item.playing, visual: true, show_comments: false, callback: start });
+  }
+}
+
+// Commands ------------------------------------------------------------------
+function show(which) {
+  document.getElementById("youtube").classList.toggle("hidden", which !== "youtube");
+  document.getElementById("soundcloud").classList.toggle("hidden", which !== "soundcloud");
+}
+
+function position() {
+  if (kind === "youtube" && yt && yt.getCurrentTime) return youtubeMs();
+  if (kind === "soundcloud") return scState.ms;
+  return 0;
+}
+function isPlaying() {
+  if (kind === "youtube" && yt && yt.getPlayerState) {
+    const s = yt.getPlayerState();
+    return s === YT.PlayerState.PLAYING || s === YT.PlayerState.BUFFERING;
+  }
+  if (kind === "soundcloud") return scState.playing;
+  return false;
+}
+
+const invid = {
+  run(command) {
+    quiet();
+    try {
+      if (command.load) {
+        const item = command.load;
+        if (kind && kind !== item.provider) {
+          if (kind === "youtube" && yt) yt.stopVideo();
+          if (kind === "soundcloud" && sc) sc.pause();
+        }
+        kind = item.provider;
+        wantPlaying = item.playing;
+        show(kind);
+        last = null;
+        (kind === "youtube" ? loadYoutube(item) : loadSoundcloud(item))
+          .catch(() => say({ error: "load" }));
+      } else if ("play" in command) {
+        wantPlaying = true;
+        invid.seek(command.play);
+        if (kind === "youtube" && yt) yt.playVideo();
+        if (kind === "soundcloud" && sc) sc.play();
+      } else if ("pause" in command) {
+        wantPlaying = false;
+        if (kind === "youtube" && yt) yt.pauseVideo();
+        if (kind === "soundcloud" && sc) sc.pause();
+        invid.seek(command.pause);
+      } else if ("seek" in command) {
+        invid.seek(command.seek);
+      } else if ("volume" in command) {
+        volume = Math.max(0, Math.min(100, command.volume));
+        if (yt && yt.setVolume) yt.setVolume(volume);
+        if (sc) sc.setVolume(volume);
+      } else if (command.stop) {
+        if (yt && yt.stopVideo) yt.stopVideo();
+        if (sc) sc.pause();
+        kind = null;
+        wantPlaying = false;
+        show(null);
+      }
+    } catch (e) {
+      say({ error: "command" });
+    }
+  },
+  seek(ms) {
+    if (kind === "youtube" && yt && yt.seekTo) yt.seekTo(ms / 1000, true);
+    if (kind === "soundcloud" && sc) { sc.seekTo(ms); scState.ms = ms; }
+    last = null;
+  },
+};
+window.invid = invid;
+
+// Reports: where playback is, twice a second; and the person's seeks.
+setInterval(() => {
+  if (!kind) return;
+  const ms = position(), playing = isPlaying(), at = now();
+  // A jump while nothing of ours is settling is the person seeking.
+  if (last && at >= quietUntil && playing === wantPlaying && last.playing === playing) {
+    const expected = last.ms + (playing ? at - last.at : 0);
+    if (Math.abs(ms - expected) > 2000) { quiet(); say({ user: "seek", ms }); }
+  }
+  last = { ms, at, playing };
+  say({ time: ms, playing });
+}, 500);
+
+say({ loaded: true });
+</script>
+</body>
+</html>
