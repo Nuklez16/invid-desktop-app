@@ -52,6 +52,11 @@ try {
   const insert = seed.prepare("INSERT INTO messages(channel_id,author_id,body,created_at,deleted_at) VALUES (?,20,'',1,2)");
   for (let i = 0; i < 53; i++) insert.run(archive.id);
   seed.prepare("INSERT INTO read_markers(member_id,channel_id,last_read_id) VALUES (11,?,17)").run(archive.id);
+  // A custom emoji, as the panel stores one: a row and its file beside the database.
+  const topkek = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==", "base64");
+  seed.prepare("INSERT INTO emojis(id,name,type,size,created_at) VALUES ('emoji-topkek','topkek','image/png',?,1)").run(topkek.length);
+  mkdirSync(join(dir, "files"), { recursive: true });
+  writeFileSync(join(dir, "files/emoji-topkek"), topkek);
   seed.close();
   const pair = await makeSelfSigned(["127.0.0.1"]);
   mkdirSync(join(dir, "tls"));

@@ -3828,6 +3828,46 @@ mod tests {
         cx.run_until_parked();
     }
 
+    /// The chat with the window's menus, as the app's root shows them.
+    struct Host(Entity<Chat>);
+
+    impl Render for Host {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(self.0.clone())
+                .children(crate::ui::context_menu::render_host(window, cx))
+        }
+    }
+
+    #[gpui::test]
+    fn emoji_picker_puts_any_row_of_emoji_in_the_box(cx: &mut TestAppContext) {
+        cx.update(crate::ui::init);
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let session = super::super::fixtures::session("voice-server", cx);
+            Host(cx.new(|cx| Chat::new(session, window, cx)))
+        });
+        let chat = host.read_with(cx, |h, _| h.0.clone());
+        cx.run_until_parked();
+        let glyphs: Vec<&str> = lines::STANDARD_EMOJI.iter().map(|(_, g)| *g).collect();
+        // The first row, and one further down that shares its layout.
+        for glyph in [glyphs[0], glyphs[19]] {
+            chat.update(cx, |c, cx| c.composer.update(cx, |f, cx| f.clear(cx)));
+            cx.update(|window, cx| {
+                chat.update(cx, |c, cx| {
+                    c.emoji_menu(gpui::point(gpui::px(300.), gpui::px(40.)), window, cx)
+                })
+            });
+            cx.run_until_parked();
+            let button = cx
+                .debug_bounds(Box::leak(format!("reaction-{glyph}").into_boxed_str()))
+                .expect("emoji button");
+            cx.simulate_click(button.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(text(&chat, cx), glyph);
+        }
+    }
+
     #[gpui::test]
     fn pin_panel_only_offers_unpin_to_managers_and_keeps_draft(cx: &mut TestAppContext) {
         let (chat, cx) = open(cx);

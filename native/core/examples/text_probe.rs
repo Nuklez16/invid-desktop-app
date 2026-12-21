@@ -316,6 +316,25 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
     })
     .await?;
 
+    // The server's own emoji: listed on joining, and its picture opens.
+    let topkek = b
+        .view
+        .community
+        .emojis
+        .iter()
+        .find(|e| e.name == "topkek")
+        .expect("the server's emoji is listed")
+        .id
+        .clone();
+    let (command, answer) = Command::picture(invid_core::text::ServerPicture::Emoji(topkek));
+    b.feed.voice(command);
+    let picture = tokio::time::timeout(Duration::from_secs(30), answer)
+        .await
+        .map_err(|_| Error::Timeout)?
+        .map_err(|_| Error::Transport)?
+        .expect("the emoji's picture decodes");
+    assert!(picture.width > 0 && picture.height > 0);
+
     // Polls: in plain text on the server, with who chose what.
     assert!(a.view.text.can_poll);
     a.feed.voice(Command::Poll(

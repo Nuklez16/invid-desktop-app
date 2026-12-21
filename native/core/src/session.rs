@@ -687,6 +687,8 @@ pub(crate) fn apply_event(
         Some("presence") => ("members", "members"),
         Some("channels") => ("channels", "channels"),
         Some("categories") => ("categories", "categories"),
+        // The native server lists its own emoji after the device registers.
+        Some("emojis") => ("emojis", "emojis"),
         Some("permissions") => ("permissions", "channelPermissions"),
         Some("overrides") => {
             let id = event["channelId"].as_str().ok_or(Error::Invalid)?;
@@ -717,6 +719,14 @@ pub(crate) fn apply_event(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_emoji_list_sent_after_registration_joins_hello() {
+        let mut hello = json!({"emojis": []});
+        let event = json!({"event":"emojis","emojis":[{"id":"e1","name":"topkek"}]});
+        assert_eq!(apply_event(&mut hello, event), Ok(true));
+        assert_eq!(hello["emojis"], json!([{"id":"e1","name":"topkek"}]));
+    }
 
     #[tokio::test]
     async fn cancelling_a_waiting_connection_never_starts_login() {

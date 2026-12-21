@@ -75,8 +75,10 @@ impl Item {
                 .children(emojis.iter().cloned().enumerate().map(|(i, emoji)| {
                     let pick = pick.clone();
                     let chosen = emoji.clone();
+                    let selector = format!("reaction-{emoji}");
                     div()
                         .id(("reaction", i))
+                        .debug_selector(move || selector.clone())
                         .role(gpui::Role::Button)
                         .aria_label(emoji.clone())
                         .flex()
@@ -421,10 +423,12 @@ impl Render for ContextMenu {
                     .my(sp(4.))
                     .bg(theme::BORDER)
                     .into_any_element(),
-                Item::Custom(build) => {
-                    let build = build.clone();
-                    CustomRow(build).into_any_element()
-                }
+                // Its own id, so rows built alike (the picker's rows of
+                // emoji) keep their buttons apart: a click is tracked by id.
+                Item::Custom(build) => div()
+                    .id(("context-menu-row", index))
+                    .child(CustomRow(build.clone()))
+                    .into_any_element(),
                 Item::Action(action) => {
                     let active = self.active == Some(index);
                     let (text, icon): (Rgba, Rgba) = if action.disabled {
