@@ -170,6 +170,14 @@ impl Account {
         let backend = Backend::new(self.discovery.inbox(), self.profile.clone());
         let (avatars, me, state) = (self.discovery.avatars(), user.clone(), self.state.clone());
         let messenger = cx.new(|cx| Messenger::new(backend, avatars, me, state, None, cx));
+        // The inbox found the sign-in gone: as the heartbeat does, say so
+        // at once instead of leaving the inbox frozen.
+        cx.subscribe(&messenger, |account, _, event, cx| {
+            if *event == MessengerEvent::SignedOut {
+                account.expired(cx);
+            }
+        })
+        .detach();
         cx.set_global(Current(messenger.downgrade()));
         self.messenger = Some(messenger);
         self.user = Some(user);
@@ -385,6 +393,8 @@ pub enum MessengerEvent {
     Home,
     /// The website said something changed in this conversation: fetch it.
     Changed(String),
+    /// The website ended the sign-in (`Account::expired` follows).
+    SignedOut,
 }
 
 /// The website and the profile behind the inbox; absent in the preview.
@@ -915,6 +925,7 @@ impl Messenger {
         self.followed = None;
         self.typing.clear();
         cx.emit(MessengerEvent::Home);
+        cx.emit(MessengerEvent::SignedOut);
     }
 
     pub fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
@@ -1288,6 +1299,28 @@ pub fn notification_chosen(window: &mut Window, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn the_inbox_signed_out_tells_the_account(cx: &mut gpui::TestAppContext) {
+        let state = cx.new(|_| AppState::default());
+        let me = User {
+            id: 7,
+            username: "sam".into(),
+        };
+        let messenger =
+            cx.new(|cx| Messenger::fixture(me, state, Vec::new(), Default::default(), cx));
+        let heard = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = heard.clone();
+        cx.update(|cx| {
+            cx.subscribe(&messenger, move |_, event: &MessengerEvent, _| {
+                log.borrow_mut().push(event.clone())
+            })
+            .detach()
+        });
+        messenger.update(cx, |m, cx| m.signed_out(cx));
+        cx.run_until_parked();
+        assert!(heard.borrow().contains(&MessengerEvent::SignedOut));
+    }
 
     #[test]
     fn heartbeats_are_paced_and_say_when_active() {

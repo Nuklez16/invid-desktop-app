@@ -1138,8 +1138,15 @@ fn member_item(
                 .pictures
                 .clone()
                 .update(cx, |p, cx| p.avatar(r.avatar.as_deref(), cx));
-            let open = move |at: gpui::Point<gpui::Pixels>, cx: &mut Context<Chat>| {
-                cx.emit(super::chat::ChatEvent::MemberMenu { id, offline, at });
+            let open = move |at: gpui::Point<gpui::Pixels>,
+                             opener: Option<SharedString>,
+                             cx: &mut Context<Chat>| {
+                cx.emit(super::chat::ChatEvent::MemberMenu {
+                    id,
+                    offline,
+                    at,
+                    opener,
+                });
             };
             div()
                 .id(("vmrow", id as usize))
@@ -1156,10 +1163,18 @@ fn member_item(
                 .when(r.offline, |d| d.opacity(0.6))
                 .role(gpui::Role::Button)
                 .aria_label(r.label.clone())
-                .on_click(cx.listener(move |_, e: &gpui::ClickEvent, _, cx| open(e.position(), cx)))
+                .on_click(cx.listener(move |_, e: &gpui::ClickEvent, window, cx| {
+                    // A second click on the row closes its menu.
+                    let key = SharedString::from(format!("vmrow-{id}"));
+                    if crate::ui::context_menu::toggle(key.clone(), e, window, cx) {
+                        open(e.position(), Some(key), cx);
+                    }
+                }))
                 .on_mouse_down(
                     gpui::MouseButton::Right,
-                    cx.listener(move |_, e: &gpui::MouseDownEvent, _, cx| open(e.position, cx)),
+                    cx.listener(move |_, e: &gpui::MouseDownEvent, _, cx| {
+                        open(e.position, None, cx)
+                    }),
                 )
                 .child({
                     let avatar = Avatar::new(r.initials_of.clone())

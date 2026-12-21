@@ -266,6 +266,21 @@ pub mod linux {
         stdin: ChildStdin,
     }
 
+    /// Why the player went, when it ended before its page was up without
+    /// saying why: the program couldn't run at all, which is what a missing
+    /// WebKitGTK does (the system can't load it).
+    pub const NEEDS_WEBKIT: &str = "It needs WebKitGTK 4.1 (libwebkit2gtk-4.1).";
+
+    /// The last word on a player that has gone quiet: `Closed` as it said,
+    /// else gone before its page was up means it couldn't start.
+    fn ended(closed: bool, loaded: bool) -> Option<Event> {
+        match (closed, loaded) {
+            (true, _) => None,
+            (false, false) => Some(Event::Closed(Some(NEEDS_WEBKIT.into()))),
+            (false, true) => Some(Event::Closed(None)),
+        }
+    }
+
     /// The program beside the app's own.
     pub fn program() -> Option<std::path::PathBuf> {
         let here = std::env::current_exe().ok()?;
@@ -291,16 +306,17 @@ pub mod linux {
             std::thread::Builder::new()
                 .name("watch-player".into())
                 .spawn(move || {
-                    let mut closed = false;
+                    let (mut closed, mut loaded) = (false, false);
                     for line in BufReader::new(stdout).lines() {
                         let Ok(line) = line else { break };
                         if let Some(event) = Event::parse(&line) {
                             closed |= matches!(event, Event::Closed(_));
+                            loaded |= matches!(event, Event::Loaded);
                             sink(event);
                         }
                     }
-                    if !closed {
-                        sink(Event::Closed(None));
+                    if let Some(last) = ended(closed, loaded) {
+                        sink(last);
                     }
                 })
                 .map_err(|e| e.to_string())?;
@@ -328,6 +344,24 @@ pub mod linux {
             }
             let _ = self.child.kill();
             let _ = self.child.wait();
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{Event, NEEDS_WEBKIT, ended};
+
+        #[test]
+        fn a_player_gone_before_its_page_couldnt_start() {
+            assert_eq!(
+                ended(false, false),
+                Some(Event::Closed(Some(NEEDS_WEBKIT.into())))
+            );
+            // Closed after the page was up without a word: closed.
+            assert_eq!(ended(false, true), Some(Event::Closed(None)));
+            // It said why (or that the window was closed): nothing more.
+            assert_eq!(ended(true, false), None);
+            assert_eq!(ended(true, true), None);
         }
     }
 }

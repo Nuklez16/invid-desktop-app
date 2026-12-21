@@ -282,6 +282,8 @@ impl MessagesScreen {
                     MessengerEvent::Home => cx.notify(),
                     // The open conversation fetches itself.
                     MessengerEvent::Changed(_) => {}
+                    // The account goes back to the log-in card.
+                    MessengerEvent::SignedOut => {}
                 },
             ),
             cx.observe_in(&messenger, window, |this, messenger, window, cx| {

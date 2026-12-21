@@ -23,6 +23,7 @@ pub mod portal;
 pub mod roles;
 pub mod scenes;
 pub mod screen;
+pub mod seen;
 pub mod session;
 pub mod settings;
 pub mod share;

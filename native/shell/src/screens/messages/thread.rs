@@ -2069,7 +2069,7 @@ impl ThreadView {
                                         profile_name.clone(),
                                         status.clone(),
                                         avatar_picture.clone(),
-                                        event.position(),
+                                        event,
                                         window,
                                         cx,
                                     );
@@ -2349,8 +2349,13 @@ impl ThreadView {
                     .size(IconButtonSize::Small)
                     .icon_size(sp(18.))
                     .on_click(cx.listener(move |t, e: &ClickEvent, window, cx| {
-                        let at = e.position();
-                        t.message_menu(i, at, None, e.mouse_position().is_none(), window, cx)
+                        use crate::ui::context_menu as menu;
+                        let key = SharedString::from(format!("tb-more-{i}"));
+                        if menu::toggle(key.clone(), e, window, cx) {
+                            let at = e.position();
+                            t.message_menu(i, at, None, e.mouse_position().is_none(), window, cx);
+                            menu::opened_by(key, cx);
+                        }
                     })),
             )
             .into_any_element()

@@ -7,8 +7,7 @@ use crate::{
     },
 };
 use gpui::{
-    App, FontWeight, Global, ObjectFit, Pixels, Point, RenderImage, WeakEntity, Window, div, img,
-    prelude::*,
+    App, FontWeight, Global, ObjectFit, RenderImage, WeakEntity, Window, div, img, prelude::*,
 };
 use invid_core::{discovery::Discovery, profile_preview::Preview};
 use std::sync::Arc;
@@ -55,15 +54,23 @@ struct Card {
     avatar: Option<Arc<RenderImage>>,
 }
 
+/// Opens a person's card where `click` was, or closes it when a click on
+/// one of their names opened it: the card is a menu its opener toggles
+/// (CLAUDE.md).
 pub fn show(
     id: u64,
     name: String,
     status: Option<String>,
     avatar: Option<Arc<RenderImage>>,
-    at: Point<Pixels>,
+    click: &gpui::ClickEvent,
     window: &mut Window,
     cx: &mut App,
 ) {
+    let opener = gpui::SharedString::from(format!("profile-card-{id}"));
+    if !context_menu::toggle(opener.clone(), click, window, cx) {
+        return;
+    }
+    let at = click.position();
     let card = Arc::new(Card {
         id,
         name,
@@ -75,6 +82,7 @@ pub fn show(
         (job, dir.account.clone())
     });
     let menu = context_menu::open_card(at, card.items(None, None), window, cx);
+    context_menu::opened_by(opener, cx);
     if let Some((job, account)) = lookup {
         menu.update(cx, |_, cx| {
             cx.spawn(async move |menu, cx| {

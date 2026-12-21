@@ -189,6 +189,10 @@ pub struct Chat {
     shift: crate::ui::history::Shift,
     messages: Arc<Vec<Message>>,
     write: Write,
+    /// What was in the box when Edit began, put back when the edit ends.
+    kept_draft: Option<String>,
+    /// A draft just put back in the box: not typing, so not told.
+    restored: Option<String>,
     files: Vec<PathBuf>,
     /// The message being sent: the box as it was, and the core's count of
     /// finished sends then. The box keeps its text until the server has it.
@@ -219,6 +223,9 @@ pub struct Chat {
     /// [`NOTICE_FOR`].
     notices_seen: std::cell::RefCell<std::collections::HashMap<u64, std::time::Instant>>,
     log_seen: usize,
+    /// The connection the notices and the log's marks are from: a new one
+    /// numbers them from 1 again.
+    connection: super::seen::Seen,
     /// The Server log's filters and mute (`logHidden`, `logMuted`), saved.
     pub(super) log_prefs: invid_core::moderation::LogPreferences,
     /// The Server log's options menu is open.
@@ -342,11 +349,14 @@ impl Chat {
             picker: None,
             picker_heading: None,
             typing_sent: None,
+            kept_draft: None,
+            restored: None,
             unseen: 0,
             stage,
             together,
             notices_seen: Default::default(),
             log_seen: 0,
+            connection: Default::default(),
             log_prefs: Default::default(),
             log_menu: false,
             log_cleared: 0,
@@ -377,6 +387,11 @@ impl Chat {
             cx.notify();
             return;
         };
+        if self.connection.follow(view.voice.connection) {
+            self.notices_seen.borrow_mut().clear();
+            self.log_seen = 0;
+            self.log_cleared = 0;
+        }
         let text = &view.text;
         let open = text.channel.clone();
         // Opening the channel on screen, once.
@@ -392,7 +407,8 @@ impl Chat {
             Arc::new(Vec::new())
         };
         if open != self.shown {
-            self.shown = open.clone();
+            let left = std::mem::replace(&mut self.shown, open.clone());
+            self.switch_draft(left, open.as_deref(), cx);
             self.write = Write::New;
             self.files.clear();
             self.outgoing = None;
@@ -488,11 +504,22 @@ impl Chat {
             let rest = (self.composer.read(cx).value())
                 .strip_prefix(text.as_str())
                 .map(str::to_owned);
+            // An edit done: the draft from before it comes back.
+            let kept = matches!(self.write, Write::Edit(_))
+                .then(|| self.kept_draft.take())
+                .flatten();
             self.write = Write::New;
             self.files.clear();
             self.typing_sent = None;
-            if let Some(rest) = rest {
-                self.composer.update(cx, |f, cx| f.set_value(&rest, cx));
+            match (kept, rest) {
+                (Some(kept), rest) => {
+                    let text = kept + rest.as_deref().unwrap_or("");
+                    self.composer.update(cx, |f, cx| f.set_value(&text, cx));
+                }
+                (None, Some(rest)) => {
+                    self.composer.update(cx, |f, cx| f.set_value(&rest, cx));
+                }
+                (None, None) => {}
             }
         }
         self.outgoing = None;
@@ -537,13 +564,42 @@ impl Chat {
         }
     }
 
-    /// Stops replying or editing.
+    /// Stops replying or editing. An edit puts back what was in the box
+    /// before it began.
     fn cancel_write(&mut self, cx: &mut Context<Self>) {
         if matches!(self.write, Write::Edit(_)) {
-            self.composer.update(cx, |f, cx| f.clear(cx));
+            let draft = self.kept_draft.take().unwrap_or_default();
+            self.composer.update(cx, |f, cx| f.set_value(&draft, cx));
         }
         self.write = Write::New;
         cx.notify();
+    }
+
+    /// Another channel's text is open: what was typed is kept as the draft
+    /// of the channel left, and the draft of the one opened goes in the
+    /// box. An edit in progress ends first; the draft from before it is
+    /// what is kept.
+    fn switch_draft(&mut self, left: Option<String>, opened: Option<&str>, cx: &mut Context<Self>) {
+        let typed = match self.kept_draft.take() {
+            Some(kept) if matches!(self.write, Write::Edit(_)) => kept,
+            _ => self.composer.read(cx).value().to_owned(),
+        };
+        let draft = self.session.update(cx, |s, _| {
+            if let Some(left) = left {
+                if typed.trim().is_empty() {
+                    s.drafts.remove(&left);
+                } else {
+                    s.drafts.insert(left, typed);
+                }
+            }
+            opened
+                .and_then(|c| s.drafts.get(c).cloned())
+                .unwrap_or_default()
+        });
+        if draft != self.composer.read(cx).value() {
+            self.restored = Some(draft.clone());
+            self.composer.update(cx, |f, cx| f.set_value(&draft, cx));
+        }
     }
 
     fn edit_last(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -586,7 +642,9 @@ impl Chat {
             FieldEvent::Changed => {
                 self.update_picker(cx);
                 let now = Instant::now();
-                let typed = !self.composer.read(cx).value().is_empty();
+                let value = self.composer.read(cx).value();
+                let restored = self.restored.take().is_some_and(|r| r == value);
+                let typed = !value.is_empty() && !restored;
                 if typed && self.typing_sent.is_none_or(|at| now - at >= TYPING_EVERY) {
                     self.typing_sent = Some(now);
                     if let Some(channel) = self.shown.clone() {
@@ -1092,6 +1150,9 @@ impl Chat {
             ..
         } = &m.content
         {
+            if !matches!(self.write, Write::Edit(_)) {
+                self.kept_draft = Some(self.composer.read(cx).value().to_owned());
+            }
             self.write = Write::Edit(m.id);
             self.composer.update(cx, |f, cx| f.set_value(body, cx));
             window.focus(&self.composer.focus_handle(cx), cx);
@@ -1100,6 +1161,8 @@ impl Chat {
     }
 
     fn reply(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        // From an edit: its text goes, the draft from before comes back.
+        self.cancel_write(cx);
         self.write = Write::Reply(id);
         window.focus(&self.composer.focus_handle(cx), cx);
         cx.notify();
@@ -2222,7 +2285,7 @@ impl Chat {
                                                         .on_click(move |event, window, cx| {
                                                             crate::screens::messages::profile_card::show(
                                                                 author_id, author_name.clone(), author_status.clone(),
-                                                                picture.clone(), event.position(), window, cx,
+                                                                picture.clone(), event, window, cx,
                                                             );
                                                         })
                                                 })
@@ -3601,6 +3664,9 @@ pub enum ChatEvent {
         id: u64,
         offline: bool,
         at: gpui::Point<gpui::Pixels>,
+        /// The row's key when a click opened it, so the next click on the
+        /// row closes it (`context_menu::opened_by`).
+        opener: Option<SharedString>,
     },
 }
 
@@ -4489,5 +4555,61 @@ mod tests {
         chat.update(cx, |c, _| c.write = Write::Reply(mine.0));
         cx.simulate_keystrokes("escape");
         assert_eq!(chat.read_with(cx, |c, _| c.write), Write::New);
+    }
+
+    /// The core opened another channel's text.
+    fn switch_to(chat: &Entity<Chat>, channel: &str, cx: &mut VisualTestContext) {
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, cx| {
+                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                text.channel = Some(channel.into());
+                s.select(channel.into(), cx);
+            })
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn each_channel_keeps_its_draft_and_an_edit_gives_it_back(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        let mine = chat.read_with(cx, |c, _| {
+            c.messages
+                .iter()
+                .rev()
+                .find(|m| m.mine && matches!(&m.content, Content::Text { verified: true, body, .. } if !body.is_empty()))
+                .cloned()
+                .expect("a message of one's own")
+        });
+        cx.simulate_input("for the lobby");
+        // Edit, then Escape: the draft comes back.
+        chat.update_in(cx, |c, window, cx| c.edit(&mine, window, cx));
+        assert_ne!(text(&chat, cx), "for the lobby");
+        cx.simulate_keystrokes("escape");
+        assert_eq!(text(&chat, cx), "for the lobby");
+        // To another channel: its own (empty) box, the lobby's kept.
+        switch_to(&chat, "gaming", cx);
+        assert_eq!(text(&chat, cx), "");
+        cx.simulate_input("for raids");
+        assert_eq!(text(&chat, cx), "for raids");
+        // Editing in the lobby when the channel changes: the edit ends and
+        // the draft from before it is kept, never sent as a new message.
+        switch_to(&chat, "lobby", cx);
+        assert_eq!(text(&chat, cx), "for the lobby");
+        chat.update_in(cx, |c, window, cx| c.edit(&mine, window, cx));
+        switch_to(&chat, "gaming", cx);
+        assert_eq!(chat.read_with(cx, |c, _| c.write), Write::New);
+        assert_eq!(text(&chat, cx), "for raids");
+        switch_to(&chat, "lobby", cx);
+        assert_eq!(text(&chat, cx), "for the lobby");
+        // A finished edit gives the draft back too.
+        chat.update_in(cx, |c, window, cx| c.edit(&mine, window, cx));
+        cx.simulate_keystrokes("enter");
+        finish(&chat, true, cx);
+        assert_eq!(text(&chat, cx), "for the lobby");
+        assert!(
+            sent(&chat, cx)
+                .iter()
+                .all(|(_, w)| *w == Write::Edit(mine.id))
+        );
     }
 }

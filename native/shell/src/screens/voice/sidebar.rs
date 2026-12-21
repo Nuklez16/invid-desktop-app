@@ -1454,7 +1454,7 @@ impl VoiceScreen {
                     profile_name.clone(),
                     Some(profile_status.clone()),
                     profile_picture.clone(),
-                    event.position(),
+                    event,
                     window,
                     cx,
                 );

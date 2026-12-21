@@ -279,8 +279,16 @@ impl VoiceScreen {
                     cx,
                 );
             }
-            super::chat::ChatEvent::MemberMenu { id, offline, at } => {
-                    this.member_menu(*id, *offline, *at, window, cx)
+            super::chat::ChatEvent::MemberMenu {
+                    id,
+                    offline,
+                    at,
+                    opener,
+                } => {
+                    this.member_menu(*id, *offline, *at, window, cx);
+                    if let Some(opener) = opener {
+                        crate::ui::context_menu::opened_by(opener.clone(), cx);
+                    }
                 }
             },
         ));
