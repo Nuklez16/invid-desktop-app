@@ -8,6 +8,7 @@ mod live;
 mod photos;
 mod voice_notes;
 mod wire;
+pub use crate::account::Limit;
 pub use live::{Live, LiveHandle, Update as LiveUpdate};
 pub use photos::{MAX_PHOTOS, Photo, PhotoKind};
 pub use voice_notes::{MAX_BYTES as MAX_VOICE_NOTE_BYTES, VoiceNote};
@@ -50,6 +51,16 @@ const SITE: &str = "https://invid.au";
 /// How often each view is refreshed, matching the 1.0 app.
 pub const LIST_EVERY: Duration = Duration::from_secs(15);
 pub const THREAD_EVERY: Duration = Duration::from_secs(5);
+/// How often the list, the open conversation and the unread counts are
+/// asked for while the live connection is up. It says when any of them
+/// changes, so this only catches what it might have missed.
+pub const LIVE_EVERY: Duration = Duration::from_secs(60);
+
+/// The gap between a view's refreshes: its own while the live connection is
+/// down, and `LIVE_EVERY` (if that is longer) while it is up.
+pub fn refresh_every(own: Duration, live: bool) -> Duration {
+    if live { own.max(LIVE_EVERY) } else { own }
+}
 pub const PEOPLE_EVERY: Duration = Duration::from_secs(60);
 /// The longest wait between attempts after repeated failures.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(300);
@@ -70,12 +81,28 @@ pub enum Error {
     Cancelled,
     /// The website's rate limit: nothing is sent for this many seconds.
     TooMany(u64),
+    /// The website's limit for one kind of request, such as uploads: only
+    /// that kind waits this many seconds.
+    Limited(Limit, u64),
+}
+
+impl Error {
+    /// How long the website said to wait, when this is one of its limits.
+    pub fn wait(self) -> Option<Duration> {
+        match self {
+            Self::TooMany(seconds) | Self::Limited(_, seconds) => {
+                Some(Duration::from_secs(seconds))
+            }
+            _ => None,
+        }
+    }
 }
 
 impl From<AccountError> for Error {
     fn from(error: AccountError) -> Self {
         match error {
             AccountError::TooMany(seconds) => Self::TooMany(seconds),
+            AccountError::Limited(limit, seconds) => Self::Limited(limit, seconds),
             AccountError::Expired | AccountError::Refused => Self::SignedOut,
             AccountError::Invalid => Self::Invalid,
             AccountError::Storage => Self::Storage,
@@ -1540,12 +1567,13 @@ impl Drop for Cancel {
     }
 }
 
-pub(crate) async fn poll_loop<T, F, Fut>(
-    every: Duration,
+pub(crate) async fn poll_loop<T, E, F, Fut>(
+    every: E,
     mut ended: watch::Receiver<u64>,
     mut fetch: F,
     tx: mpsc::Sender<Result<T, Error>>,
 ) where
+    E: Fn() -> Duration,
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, Error>>,
 {
@@ -1576,12 +1604,10 @@ pub(crate) async fn poll_loop<T, F, Fut>(
                 let _ = tx.send(Err(Error::SignedOut)).await;
                 return;
             }
-            _ = tokio::time::sleep(match &last {
+            _ = tokio::time::sleep({
+                let wait = backoff(every(), failures);
                 // Not before the website's rate limit has passed.
-                Some(Error::TooMany(seconds)) => {
-                    backoff(every, failures).max(Duration::from_secs(*seconds))
-                }
-                _ => backoff(every, failures),
+                last.and_then(Error::wait).map_or(wait, |limit| wait.max(limit))
             }) => {}
         }
     }
@@ -1628,6 +1654,28 @@ impl Inbox {
     fn poll<T, F, Fut>(&self, every: Duration, fetch: F) -> Poll<T>
     where
         T: Send + 'static,
+        F: Fn(Signed<Site>, User) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T, Error>> + Send + 'static,
+    {
+        self.poll_every(move || every, fetch)
+    }
+
+    /// A poll of something the live connection reports changes to: asked
+    /// for every `every` while that connection is down, and every
+    /// `LIVE_EVERY` while it is up.
+    fn poll_live<T, F, Fut>(&self, every: Duration, fetch: F) -> Poll<T>
+    where
+        T: Send + 'static,
+        F: Fn(Signed<Site>, User) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T, Error>> + Send + 'static,
+    {
+        self.poll_every(move || refresh_every(every, live::up()), fetch)
+    }
+
+    fn poll_every<T, E, F, Fut>(&self, every: E, fetch: F) -> Poll<T>
+    where
+        T: Send + 'static,
+        E: Fn() -> Duration + Send + 'static,
         F: Fn(Signed<Site>, User) -> Fut + Send + 'static,
         Fut: Future<Output = Result<T, Error>> + Send + 'static,
     {
@@ -1689,7 +1737,8 @@ impl Inbox {
         }
     }
 
-    /// The first `pages` pages of conversations, refreshed every 15 seconds.
+    /// The first `pages` pages of conversations, refreshed every 15 seconds
+    /// (every minute while the live connection is up).
     /// Raise `pages` (up to `MAX_PAGES`) to show more on the next refresh.
     ///
     /// `known` keeps the list between refreshes, also across restarts: when
@@ -1703,20 +1752,21 @@ impl Inbox {
         pages: Arc<AtomicU32>,
         known: Arc<std::sync::Mutex<Option<KnownList>>>,
     ) -> Poll<Page<Conversation>> {
-        self.poll(LIST_EVERY, move |c, _| {
+        self.poll_live(LIST_EVERY, move |c, _| {
             let (query, pages) = (query.clone(), pages.load(Ordering::Relaxed));
             let known = known.clone();
             async move { refreshed_pages(&c, filter, &query, pages, &known).await }
         })
     }
 
-    /// The newest messages of a conversation, refreshed every 5 seconds.
+    /// The newest messages of a conversation, refreshed every 5 seconds
+    /// (every minute while the live connection is up).
     pub fn watch_thread(
         &self,
         id: String,
         mark_read: Arc<std::sync::atomic::AtomicBool>,
     ) -> Poll<Thread> {
-        self.poll(THREAD_EVERY, move |c, _| {
+        self.poll_live(THREAD_EVERY, move |c, _| {
             let (id, mark) = (id.clone(), mark_read.load(Ordering::Relaxed));
             async move { open_thread(&c, &id, None, mark).await }
         })
@@ -1852,10 +1902,11 @@ impl Inbox {
         self.run(move |c, _| async move { block(&c, user, blocked).await })
     }
 
-    /// Unread message and notification counts, refreshed every 20 seconds.
+    /// Unread message and notification counts, refreshed every 20 seconds
+    /// (every minute while the live connection is up).
     /// When `messages` rises, call `announce` to find what to notify about.
     pub fn watch_summary(&self) -> Poll<Summary> {
-        self.poll(SUMMARY_EVERY, |c, _| async move { summary(&c).await })
+        self.poll_live(SUMMARY_EVERY, |c, _| async move { summary(&c).await })
     }
 
     /// The newest 25 website notifications, for the bell's panel.
@@ -2794,7 +2845,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(4);
         let script = Arc::new(Mutex::new(script.into_iter()));
         let task = tokio::spawn(poll_loop(
-            THREAD_EVERY,
+            || THREAD_EVERY,
             ended,
             move || {
                 let next = script.lock().unwrap().next();
@@ -2839,6 +2890,80 @@ mod tests {
                 (Ok(3), 40),
             ]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refresh_waits_out_the_websites_limit() {
+        let (_signal, ended) = watch::channel(0u64);
+        let start = tokio::time::Instant::now();
+        let (mut rx, _task) = scripted(
+            vec![
+                Ok(1),
+                Err(Error::TooMany(60)),
+                Ok(2),
+                Err(Error::Limited(Limit::Voice, 240)),
+                Ok(3),
+            ],
+            ended,
+        );
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            let value = rx.recv().await.unwrap();
+            seen.push((value, start.elapsed().as_secs()));
+        }
+        assert_eq!(
+            seen,
+            [
+                (Ok(1), 0),
+                (Err(Error::TooMany(60)), 5),
+                (Ok(2), 65),
+                (Err(Error::Limited(Limit::Voice, 240)), 70),
+                (Ok(3), 310),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refreshes_are_rare_while_the_live_connection_is_up() {
+        assert_eq!(refresh_every(THREAD_EVERY, false), THREAD_EVERY);
+        assert_eq!(refresh_every(THREAD_EVERY, true), LIVE_EVERY);
+        assert_eq!(refresh_every(LIST_EVERY, true), LIVE_EVERY);
+        assert_eq!(refresh_every(SUMMARY_EVERY, true), LIVE_EVERY);
+        // Never more often than a view asks on its own.
+        assert_eq!(refresh_every(FULL_LIST_EVERY, true), FULL_LIST_EVERY);
+
+        // The gap is read before each wait, so a connection that comes up
+        // or drops changes the pace after the wait already running. (The
+        // views start their refreshes again when it drops, so they do not
+        // sit that wait out.)
+        let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (_signal, ended) = watch::channel(0u64);
+        let (tx, mut rx) = mpsc::channel(4);
+        let up = live.clone();
+        let count = Arc::new(AtomicUsize::new(0));
+        let n = count.clone();
+        let _task = Cancel(
+            tokio::spawn(poll_loop(
+                move || refresh_every(THREAD_EVERY, up.load(Ordering::Relaxed)),
+                ended,
+                move || {
+                    let n = n.fetch_add(1, Ordering::SeqCst);
+                    async move { Ok(n) }
+                },
+                tx,
+            ))
+            .abort_handle(),
+        );
+        let start = tokio::time::Instant::now();
+        let mut at = Vec::new();
+        for round in 0..5 {
+            rx.recv().await.unwrap().unwrap();
+            at.push(start.elapsed().as_secs());
+            if round == 2 {
+                live.store(false, Ordering::Relaxed);
+            }
+        }
+        assert_eq!(at, [0, 60, 120, 180, 185]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2889,7 +3014,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(4);
         let (d, s) = (dropped.clone(), started.clone());
         let task = tokio::spawn(poll_loop(
-            LIST_EVERY,
+            || LIST_EVERY,
             ended,
             move || {
                 let flag = Flag(d.clone());
@@ -2998,7 +3123,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let poller = signed.clone();
         let task = tokio::spawn(poll_loop(
-            Duration::from_millis(10),
+            || Duration::from_millis(10),
             ended,
             move || {
                 let c = poller.clone();

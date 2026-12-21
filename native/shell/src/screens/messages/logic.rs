@@ -1090,14 +1090,29 @@ pub fn blocked_notice(account_deleted: bool, blocked_by_me: bool) -> &'static st
 /// The website's rate limit was reached: how long until it lets requests
 /// through again.
 pub fn too_many_text(seconds: u64) -> String {
+    format!("Too many requests. Try again in {}.", wait_text(seconds))
+}
+
+/// A wait as it is said after "Try again in".
+fn wait_text(seconds: u64) -> String {
     match seconds {
-        0..=1 => "Too many requests. Try again in a second.".into(),
-        2..=90 => format!("Too many requests. Try again in {seconds} seconds."),
-        _ => format!(
-            "Too many requests. Try again in {} minutes.",
-            seconds.div_ceil(60)
-        ),
+        0..=1 => "a second".into(),
+        2..=90 => format!("{seconds} seconds"),
+        _ => format!("{} minutes", seconds.div_ceil(60)),
     }
+}
+
+/// The text for the website's limit on one kind of request: what ran out,
+/// and when it can be tried again.
+pub fn limited_text(limit: invid_core::inbox::Limit, seconds: u64) -> String {
+    use invid_core::inbox::Limit;
+    let what = match limit {
+        Limit::Uploads => "Upload limit reached.",
+        Limit::Messages => "You're sending messages too quickly.",
+        Limit::SignIn => "Too many attempts.",
+        _ => "Too many requests.",
+    };
+    format!("{what} Try again in {}.", wait_text(seconds))
 }
 
 /// The text for a failure, as 1.0.0's `errorMessage` worded the usual ones.
@@ -1111,7 +1126,7 @@ pub fn error_text(error: invid_core::inbox::Error) -> &'static str {
         Error::Rejected => "That could not be sent.",
         Error::Storage => "The protected account could not be opened.",
         Error::Cancelled => "The request was cancelled.",
-        Error::TooMany(_) => "Too many requests. Try again in a minute.",
+        Error::TooMany(_) | Error::Limited(..) => "Too many requests. Try again in a minute.",
     }
 }
 
@@ -1132,6 +1147,23 @@ mod tests {
         assert_eq!(
             too_many_text(150),
             "Too many requests. Try again in 3 minutes."
+        );
+    }
+
+    #[test]
+    fn a_limit_on_one_kind_of_request_says_which_ran_out() {
+        use invid_core::inbox::Limit;
+        assert_eq!(
+            limited_text(Limit::Uploads, 240),
+            "Upload limit reached. Try again in 4 minutes."
+        );
+        assert_eq!(
+            limited_text(Limit::Messages, 15),
+            "You're sending messages too quickly. Try again in 15 seconds."
+        );
+        assert_eq!(
+            limited_text(Limit::Changes, 600),
+            "Too many requests. Try again in 10 minutes."
         );
     }
 

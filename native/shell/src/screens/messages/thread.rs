@@ -154,6 +154,8 @@ pub struct ThreadView {
     composer: Entity<TextField>,
     poll: Option<Task<()>>,
     pictures: HashMap<String, Picture>,
+    /// Waiting out the website's rate limit before asking for photos again.
+    pictures_retry: Option<Task<()>>,
     /// Previews of photos in messages still sending, by client id.
     sending_photos: HashMap<String, Vec<Arc<RenderImage>>>,
     mention: Option<Mention>,
@@ -318,6 +320,7 @@ impl ThreadView {
             composer,
             poll: None,
             pictures: HashMap::new(),
+            pictures_retry: None,
             sending_photos: HashMap::new(),
             mention: None,
             ask: None,
@@ -557,6 +560,7 @@ impl ThreadView {
             let job = inbox.fetch_photo(me, media);
             cx.spawn(async move |this, cx| {
                 let result = job.await;
+                let result_wait = result.as_ref().err().and_then(|e| e.wait());
                 let decoded = match result {
                     Ok(photo) => {
                         let for_decode = photo.clone();
@@ -569,17 +573,45 @@ impl ThreadView {
                     }
                     Err(_) => None,
                 };
+                // The website's rate limit refused it: not a broken photo.
+                // It is asked for again once the wait is over.
+                let wait = result_wait.filter(|_| decoded.is_none());
                 let _ = this.update(cx, |t, cx| {
-                    t.pictures.insert(
-                        key,
-                        decoded.map_or(Picture::Failed, |(i, p)| Picture::Ready(i, p)),
-                    );
+                    match wait {
+                        Some(wait) => {
+                            t.pictures.remove(&key);
+                            t.fetch_pictures_after(wait, cx);
+                        }
+                        None => {
+                            t.pictures.insert(
+                                key,
+                                decoded.map_or(Picture::Failed, |(i, p)| Picture::Ready(i, p)),
+                            );
+                        }
+                    }
                     t.list.remeasure();
                     cx.notify();
                 });
             })
             .detach();
         }
+    }
+
+    /// Ask again for the photos the website's rate limit refused, once its
+    /// wait is over: one timer for all of them, however many were refused.
+    fn fetch_pictures_after(&mut self, wait: std::time::Duration, cx: &mut Context<Self>) {
+        if self.pictures_retry.is_some() {
+            return;
+        }
+        self.pictures_retry = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(wait + std::time::Duration::from_secs(1))
+                .await;
+            let _ = this.update(cx, |t, cx| {
+                t.pictures_retry = None;
+                t.fetch_pictures(cx);
+            });
+        }));
     }
 
     fn searching(&self) -> bool {
