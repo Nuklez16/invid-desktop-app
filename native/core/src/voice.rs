@@ -89,6 +89,8 @@ pub enum Command {
     ActText(String, u64, crate::text::Action),
     /// Post a poll in a text channel.
     Poll(String, crate::text::NewPoll),
+    /// Ask something of Watch together in this device's voice channel.
+    Together(crate::watch::Op),
     /// Send a recorded voice message to a text channel.
     SendVoice(String, crate::text::Write, crate::text::VoiceUpload),
     OlderText(String),
@@ -271,6 +273,8 @@ pub struct Voice {
     /// Screen sharing: whether this device may share and why not, its own
     /// share, and whose shares arrive.
     pub share: Box<ShareView>,
+    /// Watch together in this voice channel.
+    pub watch: Box<crate::watch::View>,
 }
 
 /// How long a roster may wait for the device list that names its members.
@@ -355,6 +359,8 @@ struct Session<'a> {
     told: crate::share::Told,
     /// `share.watch` requests not yet answered: their answers are ignored.
     watch_requests: std::collections::HashSet<u64>,
+    /// Watch together requests waiting for an answer.
+    together: std::collections::HashMap<u64, crate::watch::Op>,
     /// Viewer lists that came while a join was being answered, applied
     /// once it is (the server may send them before its answer).
     early_viewers: Vec<(u64, Vec<u64>)>,
@@ -399,6 +405,15 @@ impl Session<'_> {
                 && has("text.send")
                 && self.view.community.server.has("poll.create");
         }
+        let watch = self.view.voice.channel.as_ref().map(|channel| {
+            let grants = self.hello["channelPermissions"][channel].as_array();
+            let has = |permission: &str| grants.is_some_and(|p| p.iter().any(|v| v == permission));
+            let start = has("watch.start") && self.view.community.server.has("watch");
+            (start, start && has("member.mute"))
+        });
+        let (can_start, can_take) = watch.unwrap_or_default();
+        self.view.voice.watch.can_start = can_start;
+        self.view.voice.watch.can_take = can_take;
         self.refresh_share();
         self.tell_watching()?;
         self.view.voice.back.pending = self.rejoin.is_some() || self.rejoining.is_some();
@@ -486,6 +501,7 @@ impl Session<'_> {
         self.hold = None;
         let voice = &mut self.view.voice;
         voice.channel = None;
+        voice.watch.left();
         voice.audio_mode = None;
         voice.joining = false;
         voice.secured = false;
@@ -995,6 +1011,18 @@ impl Session<'_> {
                 }
                 return Ok(());
             }
+            Command::Together(op) => {
+                if self.view.voice.channel.is_none() {
+                    self.view
+                        .voice
+                        .watch
+                        .refused("Join a voice channel to watch together.".into());
+                    return self.publish();
+                }
+                let id = self.request(op.record())?;
+                self.together.insert(id, op);
+                return Ok(());
+            }
             Command::OpenText(channel) => {
                 let parent = self
                     .view
@@ -1402,6 +1430,9 @@ impl Session<'_> {
             self.early_viewed();
             self.password = password.map(|p| (channel.clone(), p));
             self.view.community.elsewhere = None;
+            if self.view.voice.watch.channel.as_ref() != Some(&channel) {
+                self.view.voice.watch.left();
+            }
             self.view.voice.channel = Some(channel);
             self.view.voice.secured = false;
             return self.publish();
@@ -1504,6 +1535,23 @@ impl Session<'_> {
                 && self.watch_requests.remove(&id)
             {
                 return Ok(());
+            }
+            if let Some(op) = event["re"]
+                .as_u64()
+                .and_then(|id| self.together.remove(&id))
+            {
+                if event["ok"] == true {
+                    return Ok(());
+                }
+                let members = &self.view.members;
+                let words = op.refusal(&event, |id| {
+                    members
+                        .iter()
+                        .find(|m| m.id == id)
+                        .map(|m| m.username.clone())
+                });
+                self.view.voice.watch.refused(words);
+                return self.publish();
             }
             if self.text.as_mut().is_some_and(|text| text.reply(&event)) {
                 return Ok(());
@@ -1638,6 +1686,23 @@ impl Session<'_> {
                 }
                 self.view.voice.share.set_viewers(sharer, viewers);
             }
+            "watch.state" => {
+                // A joining device hears its new channel's state before the
+                // server's answer.
+                let channel = self
+                    .asked
+                    .as_ref()
+                    .map(|(_, c)| c.clone())
+                    .or_else(|| self.view.voice.channel.clone());
+                let local_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as i64);
+                self.view
+                    .voice
+                    .watch
+                    .state(&event, channel.as_deref(), local_ms);
+            }
+            "watch.notice" => self.view.voice.watch.notice(&event),
             "devices" => return self.devices(&event["devices"]),
             "poke" => self.poked(&event),
             "me" => {
@@ -1702,6 +1767,9 @@ impl Session<'_> {
                     self.view.voice.joining = false;
                     self.hold = None;
                     self.view.voice.audio_mode = None;
+                    if self.view.voice.watch.channel.as_deref() != Some(channel) {
+                        self.view.voice.watch.left();
+                    }
                     self.view.voice.channel = Some(channel.to_owned());
                     self.view.voice.secured = false;
                     self.view.voice.notice = Some("You were moved to another channel.".into());
@@ -2019,6 +2087,7 @@ impl Connected {
                 .map(|(password, channel)| (channel, password)),
             told: Default::default(),
             watch_requests: Default::default(),
+            together: Default::default(),
             early_viewers: Vec::new(),
             rejoin: self.rejoin.take().map(|channel| Rejoin {
                 channel,
