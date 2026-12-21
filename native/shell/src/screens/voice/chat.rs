@@ -161,6 +161,8 @@ pub struct Chat {
     /// Focused by a press that starts a selection, so Ctrl+C reaches it.
     text_focus: gpui::FocusHandle,
     composer: Entity<TextField>,
+    /// Where the message box was last drawn: the `+` menu opens above it.
+    box_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     search: Entity<TextField>,
     /// The Members panel's search and grouping (`MembersPanel`).
     pub(super) members_query: Entity<TextField>,
@@ -324,6 +326,7 @@ impl Chat {
             taking: None,
             poll_form: None,
             poll_picks: HashMap::new(),
+            box_bounds: Default::default(),
             picker: None,
             picker_heading: None,
             typing_sent: None,
@@ -722,10 +725,10 @@ impl Chat {
         if items.is_empty() {
             return;
         }
-        if keyboard {
-            crate::ui::context_menu::open_from_keyboard(at, items, window, cx);
-        } else {
-            crate::ui::context_menu::open(at, items, window, cx);
+        match self.box_bounds.get() {
+            Some(over) => crate::ui::context_menu::open_above(over, items, keyboard, window, cx),
+            None if keyboard => crate::ui::context_menu::open_from_keyboard(at, items, window, cx),
+            None => crate::ui::context_menu::open(at, items, window, cx),
         }
     }
 
@@ -3367,6 +3370,15 @@ impl Chat {
                     })
                     // `.chat__box:focus-within`: the soft ring outside.
                     .when(focused, |d| d.shadow(theme::focus_ring()))
+                    .child({
+                        let measured = self.box_bounds.clone();
+                        gpui::canvas(
+                            move |bounds, _, _| measured.set(Some(bounds)),
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                    })
                     .children(picker)
                     .children(tray)
                     .children(recording)
