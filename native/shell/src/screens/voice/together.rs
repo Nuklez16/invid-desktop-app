@@ -981,15 +981,17 @@ impl Together {
                 d.child(
                     Button::new("watch-stop", "Stop")
                         .small()
-                        .title("Stop for everyone and clear the queue (/watch stop)")
+                        .title("End Watch together for everyone (/watch stop)")
                         .on_click(cx.listener(|this, _, window, cx| {
                             if this.full {
                                 this.toggle_full(window, cx);
                             }
                             let ops = this
                                 .view(cx)
-                                .and_then(|v| v.voice.watch.session.as_ref())
-                                .map(invid_core::watch::Session::stop)
+                                .and_then(|v| {
+                                    let ends = v.community.server.has(invid_core::watch::STOP);
+                                    Some(v.voice.watch.session.as_ref()?.stop(ends))
+                                })
                                 .unwrap_or_default();
                             for op in ops {
                                 this.ask(op, cx);

@@ -58,6 +58,7 @@ Each request applies to the voice channel the caller's session is in. A caller i
 | `watch.move` | `itemId`, `index` | controller | Moves a queued item to `index` (clamped). |
 | `watch.handover` | `userId` | controller | The new controller must be a viewer, otherwise `invalid`. |
 | `watch.take` | | `watch.start` + moderator | The caller becomes controller, joining the viewers if they aren't one. |
+| `watch.stop` | | controller | Ends the session for everyone at once; `watch.state` follows with `session: null`. With no session, `not_found`. Only on servers that list the `watch.stop` feature (later than 1.4.0). On older ones the desktop removes each queued item, skips the current one and leaves. |
 
 `positionMs` is a non-negative integer of at most 24 h; anything else is `invalid`. A request from someone other than the controller, where only the controller may send it, is `forbidden`.
 

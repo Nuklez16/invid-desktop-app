@@ -61,8 +61,11 @@ try {
   console.log("A queued link played after a skip, and its end left nothing current");
   assert.equal(await word(), "Handed");
   console.log("Control was handed over, came back to the earliest viewer, and the last to leave ended it");
-  assert.equal(await word(), "Stopped");
-  console.log("The person in control stopped it: nothing played, the queue emptied, and they were out");
+  const stopped = await word();
+  assert(["Ended", "Stopped"].includes(stopped), stopped);
+  console.log(stopped === "Ended"
+    ? "The person in control stopped it, and the server ended the session for everyone at once"
+    : "The person in control stopped it on a server without watch.stop: nothing played, the queue emptied, and they were out");
   assert.equal(await word(), "Done");
   console.log("Native Watch together checks passed");
 } finally {

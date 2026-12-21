@@ -22,7 +22,7 @@ The channel's chat shows "*you* started watching *title*" for a couple of minute
 
 A Watch together card appears under the screen shares for everyone in the voice channel. Choose **Join** to watch. **Leave** stops it for you only; the others carry on. When the last person leaves, the session and its queue end.
 
-The person in control can end it for everyone: choose **Stop** on the card, or type `/watch stop`. That stops playback, clears the queue and takes them out of the session. Anyone still on the card can start again with a new link.
+The person in control can end it for everyone: choose **Stop** on the card, or type `/watch stop`. That ends the session for everyone: the card closes, and anyone who may start Watch together can begin again with a new link. On Voice Server 1.4.0, which can't end a session that way, playback stops, the queue is cleared and the person in control leaves; the others stay on an empty card until they leave too.
 
 Your volume slider is yours alone.
 
