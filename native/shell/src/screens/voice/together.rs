@@ -23,7 +23,8 @@ use crate::{
 };
 use gpui::{
     AnyElement, AnyWindowHandle, App, Bounds, Context, Entity, FontWeight, Global, IntoElement,
-    Pixels, Render, SharedString, Subscription, Task, Window, canvas, div, prelude::*,
+    Pixels, Render, SharedString, Subscription, Task, Window, anchored, canvas, deferred, div,
+    point, prelude::*, px,
 };
 use invid_core::{
     session::View,
@@ -608,7 +609,17 @@ pub fn clock(ms: u64) -> String {
 
 impl Render for Together {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.window = Some(window.window_handle());
+        // Windows can open the player only once the window is known: follow
+        // the session then, as a quiet channel may not change again.
+        if self.window.replace(window.window_handle()).is_none() {
+            let this = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                let _ = this.update(cx, |t, cx| {
+                    t.follow(cx);
+                    cx.notify();
+                });
+            });
+        }
         let Some(view) = self.view(cx).cloned() else {
             self.full = false;
             return div().into_any_element();
@@ -682,7 +693,6 @@ impl Render for Together {
             .flex()
             .flex_col()
             .flex_none()
-            .when(self.full, |d| d.flex_1())
             .gap(theme::sp(10.))
             .px(theme::sp(16.))
             .py(theme::sp(12.))
@@ -714,6 +724,26 @@ impl Render for Together {
         }
         let player = self.player_area(&current, window, cx);
         let controls = self.controls(&view, &session, controller, cx);
+        if self.full {
+            // Over the whole window, as a full-screen share is; the web view
+            // follows the player's place.
+            let size = window.viewport_size();
+            let tile = card
+                .occlude()
+                .w(size.width)
+                .min_w(size.width)
+                .max_w(size.width)
+                .h(size.height)
+                .border_b_0()
+                .child(header)
+                .child(player)
+                .child(controls);
+            return div()
+                .child(deferred(
+                    anchored().position(point(px(0.), px(0.))).child(tile),
+                ))
+                .into_any_element();
+        }
         let queue = self.queue(&view, &session, controller, cx);
         card.child(header)
             .child(player)
