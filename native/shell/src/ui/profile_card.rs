@@ -1,4 +1,6 @@
-use super::model::{Account, open_site, profile_path};
+//! A person's profile card, opened from their name in a conversation, a
+//! channel's chat or the voice sidebar. What it needs from the signed-in
+//! account comes through `Directory`, so this file knows no screen.
 use crate::{
     theme::{self, sp},
     ui::{
@@ -6,16 +8,25 @@ use crate::{
         context_menu::{self, Item},
     },
 };
-use gpui::{
-    App, FontWeight, Global, ObjectFit, Pixels, Point, RenderImage, WeakEntity, Window, div, img,
-    prelude::*,
-};
+use gpui::{App, FontWeight, Global, ObjectFit, RenderImage, Window, div, img, prelude::*};
 use invid_core::{discovery::Discovery, profile_preview::Preview};
-use std::sync::Arc;
+use std::{rc::Rc, sync::Arc};
 
+/// Opens a person's profile page in the browser.
+pub type OpenProfile = Rc<dyn Fn(u64, &App)>;
+/// The names of the signed-in person's friends among the given (sorted)
+/// ids, for the card of the person with the first id.
+pub type MutualFriends = Rc<dyn Fn(u64, &[u64], &App) -> Option<Vec<String>>>;
+
+/// Where cards look people up, set once at start-up.
 pub struct Directory {
     pub discovery: Arc<Discovery>,
-    pub account: WeakEntity<Account>,
+    /// Opens the person's profile page in the browser.
+    pub open_profile: OpenProfile,
+    /// The names of the signed-in person's friends among `friends` (sorted
+    /// ids from the card's person), or `None` when that person is oneself
+    /// or nobody is signed in.
+    pub mutual_friends: MutualFriends,
 }
 
 impl Global for Directory {}
@@ -55,15 +66,26 @@ struct Card {
     avatar: Option<Arc<RenderImage>>,
 }
 
+/// Opens a person's card where `click` was, or closes it when a click on
+/// the same name opened it: the card is a menu its opener toggles
+/// (CLAUDE.md). `opener` is the clicked element's id, so another of the
+/// person's names opens the card again where it was clicked.
+#[allow(clippy::too_many_arguments)]
 pub fn show(
+    opener: impl Into<gpui::SharedString>,
     id: u64,
     name: String,
     status: Option<String>,
     avatar: Option<Arc<RenderImage>>,
-    at: Point<Pixels>,
+    click: &gpui::ClickEvent,
     window: &mut Window,
     cx: &mut App,
 ) {
+    let opener = gpui::SharedString::from(format!("profile-card-{}", opener.into()));
+    if !context_menu::toggle(opener.clone(), click, window, cx) {
+        return;
+    }
+    let at = click.position();
     let card = Arc::new(Card {
         id,
         name,
@@ -72,27 +94,18 @@ pub fn show(
     });
     let lookup = cx.try_global::<Directory>().map(|dir| {
         let job = dir.discovery.profile_preview(id, card.name.clone());
-        (job, dir.account.clone())
+        (job, dir.mutual_friends.clone())
     });
-    let menu = context_menu::open_card(at, card.items(None, None), window, cx);
-    if let Some((job, account)) = lookup {
+    let menu = context_menu::open_card(at, card.items(None, None, cx), window, cx);
+    context_menu::opened_by(opener, cx);
+    if let Some((job, mutual_friends)) = lookup {
         menu.update(cx, |_, cx| {
             cx.spawn(async move |menu, cx| {
                 let Some(preview) = job.await else { return };
                 let _ = menu.update(cx, |menu, cx| {
-                    let friends = account.upgrade().and_then(|a| a.read(cx).messenger.clone());
-                    let mutual = friends.and_then(|m| {
-                        let messenger = m.read(cx);
-                        (messenger.me.id != card.id).then(|| {
-                            messenger
-                                .friends
-                                .iter()
-                                .filter(|person| preview.friends.binary_search(&person.id).is_ok())
-                                .map(|person| person.username.clone())
-                                .collect()
-                        })
-                    });
-                    menu.replace_items(card.items(Some(preview), mutual), cx);
+                    let mutual = mutual_friends(card.id, &preview.friends, cx);
+                    let items = card.items(Some(preview), mutual, cx);
+                    menu.replace_items(items, cx);
                 });
             })
             .detach();
@@ -101,7 +114,7 @@ pub fn show(
 }
 
 impl Card {
-    fn items(&self, preview: Option<Preview>, mutual: Option<Vec<String>>) -> Vec<Item> {
+    fn items(&self, preview: Option<Preview>, mutual: Option<Vec<String>>, cx: &App) -> Vec<Item> {
         let cover = preview
             .as_ref()
             .and_then(|p| p.cover.as_ref())
@@ -222,14 +235,13 @@ impl Card {
                 );
             }
         }
-        let id = self.id;
-        items.push(Item::Separator);
-        items.push(
-            Item::action("View profile", move |_, cx| {
-                open_site(&profile_path(id), cx)
-            })
-            .icon("open_in_new"),
-        );
+        if let Some(open_profile) = cx.try_global::<Directory>().map(|d| d.open_profile.clone()) {
+            let id = self.id;
+            items.push(Item::Separator);
+            items.push(
+                Item::action("View profile", move |_, cx| open_profile(id, cx)).icon("open_in_new"),
+            );
+        }
         items
     }
 }

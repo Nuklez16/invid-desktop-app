@@ -1,5 +1,7 @@
 # On Windows the app captures the screen natively and feeds the page over a loopback WebSocket
 
+*Superseded: the native app has no page or WebView to feed; `native/capture` captures the source and the engine encodes and sends it ([ADR 0008](0008-native-communications.md)).*
+
 People expect to pick a screen or window inside the app, with thumbnails, and to share a window's sound, as in Discord. In the WebView that is `getDisplayMedia`, which opens the system's own picker, and WebView2 gives the app no way to choose the source for the person: its `ScreenCaptureStarting` event can only cancel the picker. LiveKit's frame encryption runs in the WebView, so whatever is shared has to be published as a track from the page, or the share would go out unencrypted. We decided the Rust side lists sources and captures the chosen one (Windows Graphics Capture for the picture, WASAPI process loopback for the sound), and streams I420 frames and PCM over a WebSocket on `127.0.0.1` to the page, which turns them into a `MediaStreamTrackGenerator` track and an `AudioWorklet` track and publishes both with `livekit-client` (`src-tauri/src/capture/`, `src/services/voice/capture.ts`). The socket serves one client, the first to open it with a random per-share token in the path from the app's own origin. A share the native side can't start, or that can't be listed, falls back to the system's picker.
 
 ## Considered Options

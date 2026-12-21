@@ -388,6 +388,10 @@ impl Friends {
 impl Render for Friends {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let m = self.messenger.read(cx);
+        let loaded = m.people_loaded;
+        let error = m
+            .people_error
+            .map(|error| super::model::inbox_error(cx, error));
         let friends = m.friends.clone();
         let requests = m.requests.clone();
         let query = self.search.read(cx).value().trim().to_owned();
@@ -513,7 +517,31 @@ impl Render for Friends {
                 body.push(self.row(i, &friends[i], window, cx));
             }
         }
-        if nothing {
+        if !loaded {
+            // Nothing yet: loading, or why it couldn't, never "No friends".
+            let status = div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(sp(12.))
+                .py(sp(64.))
+                .px(sp(24.))
+                .text_color(theme::TEXT_3)
+                .text_center();
+            body.push(match error {
+                Some(error) => status
+                    .child(error)
+                    .child(
+                        Button::new("friends-retry", "Try again").on_click(cx.listener(
+                            |f, _, _, cx| f.messenger.update(cx, |m, cx| m.reload_people(cx)),
+                        )),
+                    )
+                    .into_any_element(),
+                None => status
+                    .child(crate::ui::Busy::new("Loading friends"))
+                    .into_any_element(),
+            });
+        } else if nothing {
             let (title, sub) = logic::friends_empty(tab, !query.is_empty(), !friends.is_empty());
             body.push(large_empty("person_search", title, sub).into_any_element());
         }

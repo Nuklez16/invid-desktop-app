@@ -18,7 +18,7 @@ Further reading:
 
 ## Security
 
-**Trust model.** Who can join a server is decided by the server: its password, if it has one, and its bans. Encryption devices are trusted on first use. A new device for anyone, yourself included, joins voice and text groups straight away, with a "security keys changed" notice; people who want certainty compare security codes. There is no step where someone approves a new device. That is a deliberate choice, to keep joining and adding a computer easy; the cost is that a server that adds a device for someone is only caught by comparing codes. The MLS suite has not had an independent cryptographic audit (see above). If this computer's keys for a server stop working, after a Windows profile change or a reinstall, **Reset keys for this server** (offered where the connection fails, and in Settings, Security) gives it a new device.
+**Trust model.** Who can join a server is decided by the server: its password, if it has one, and its bans. Encryption devices are trusted on first use. A new device for anyone, yourself included, and new keys for a known device are trusted as they arrive and pinned again: they join voice and text groups straight away, with no notice and no codes to compare. There is no step where someone approves a new device. That is a deliberate choice, to keep joining and adding a computer easy; the cost is that the app cannot catch a server that adds a device for someone. Settings, Security lists your own devices on the server and can remove them. The MLS suite has not had an independent cryptographic audit (see above). If this computer's keys for a server stop working, after a Windows profile change or a reinstall, **Reset keys for this server** (offered where the connection fails, and in Settings, Security) gives it a new device.
 
 ## Repository layout
 
@@ -28,7 +28,8 @@ Further reading:
 | `native/core/` | Everything below the interface: the Invid.au account and inbox, voice server sessions, encrypted text, moderation, screen share, saved settings and the protected profile |
 | `native/engine/` | Voice and media: MLS groups, SFrame, Opus, QUIC transport, sound devices (`engine/devices`). Its own Cargo workspace and lock file. |
 | `native/capture/` | What a screen share captures: Windows Graphics Capture and WASAPI loopback, the Linux ScreenCast portal and one app's sound |
-| `native/update/`, `native/setup/`, `native/taskbar/` | Update checks and signature verification; the Windows setup program (install, update, uninstall); the Windows taskbar badge |
+| `native/update/`, `native/setup/`, `native/taskbar/` | Update checks and signature verification; the Windows setup program (install, update, uninstall); the Windows taskbar badge and system-wide hotkey hooks |
+| `native/watch/`, `native/watch-player/` | Watch together's player: YouTube's and SoundCloud's embedded players in a web view, and `invid-watch`, its own window on Linux |
 | `native/packaging/` | Building and signing the Windows installer and the Linux .deb, .rpm and AppImage |
 | `native/icons/` | App, installer and tray icons |
 | `scripts/` | Release helpers and test harnesses |
@@ -50,7 +51,7 @@ Node.js 24 (pinned in `.nvmrc`) is needed only for release signing (`npm ci` ins
 
 | Layer | Command | Covers | Runs in CI |
 | --- | --- | --- | --- |
-| Native workspace | `cd native && cargo test --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings` | The shell, core, capture, update, setup and taskbar crates | Every pull request, on Windows and Linux |
+| Native workspace | `cd native && cargo test --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings` | The shell, core, capture, update, setup, taskbar, watch and watch-player crates | Every pull request, on Windows and Linux |
 | Protected profile | `cargo test --locked -p invid-core --lib -- --ignored --test-threads=1` inside `dbus-run-session` with an unlocked throwaway GNOME Keyring (see `ci.yml`) | Keyring and DPAPI protection, profile import | Every pull request, on Windows and Linux |
 | Engine | `cargo test --locked --manifest-path native/engine/Cargo.toml` | Voice, text and device protection | Every pull request, on Windows and Linux |
 | Voice, end to end | `cd native/engine && cargo test --features testing --test e2e_server` | The engine against the real voice server and QUIC relay (`../invid-voice-server`, or `INVID_VOICE_SERVER_DIR`, after `npm ci && npm run build:relay` there; needs Node 24): HTTPS session, QUIC with a pinned certificate, device proof, MLS voice groups, SFrame audio heard both ways, live text, a corrupt key package releasing only its sender, and a kicked member getting the reason. The `testing` feature swaps the protected credential and the microphone for a plain seed and a test tone; the app never enables it. Skips, passing, without the server. Runs on Linux. | No: the server repository is private |

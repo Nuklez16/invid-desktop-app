@@ -118,6 +118,11 @@ fn top(window: &Window, cx: &App) -> Option<u64> {
     )
 }
 
+/// Whether `window` has a layer open that Escape would close.
+pub fn any_open(window: &Window, cx: &App) -> bool {
+    top(window, cx).is_some()
+}
+
 /// Escape: closes the newest open layer in `window`. Returns whether one closed.
 pub fn escape(window: &mut Window, cx: &mut App) -> bool {
     let Some(id) = top(window, cx) else {

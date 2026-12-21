@@ -20,7 +20,7 @@ The reference checkout is `/srv/invid/app/current`. The desktop app talks only t
 | Voice pass for a self-hosted voice server | `voice/pass` | `controllers/mobile/voice/mobileVoicePassController.js`, `services/voice/voicePassService.js` |
 | Saved voice servers shared between an account's devices (names and addresses only, opt-in) | `voice/bookmarks`, `voice/bookmarks/:serverId` | `controllers/mobile/voice/voiceBookmarksController.js`, `services/voice/voiceBookmarkService.js` |
 
-The app polls: the open conversation every 5 seconds, the conversation list every 15, the unread summary every 20 and friends every 60 (`native/core/src/inbox.rs`). It has no client for the site's Socket.IO server, so there are no live events or typing indicators.
+The app polls: the open conversation every 5 seconds, the conversation list every 15, the unread summary every 20 and friends every 60 (`native/core/src/inbox.rs`). A Socket.IO connection to the site (`native/core/src/inbox/live.rs`), authenticated as the mobile app's is, says at once when the inbox or an open conversation changes and who is typing; the views still fetch over HTTPS, and the polls are the fallback while it is down.
 
 ## Voice servers
 
@@ -37,7 +37,7 @@ In **Voice** mode the app connects to self-hosted voice servers. These run the `
 
 The server enforces permissions and channel bitrate. See [ADR 0008](adr/0008-native-communications.md).
 
-**Optional server features.** Protocol 2 is required. Abilities added since are listed by name in `features`, in `/api/info` and in `hello` (`categories`, `channel.description`, `channel.limit`, `members.list` and `category.image`), and the app shows only what the connected server lists. A server without `features` lists none, and an older app ignores the fields it does not know ([ADR 0006](adr/0006-optional-server-features-instead-of-a-protocol-bump.md)). A voice channel with a user limit refuses joins with `full`, except for people with `channel.manage` and people a moderator moves in.
+**Optional server features.** Protocol 2 is required. Abilities added since are listed by name in `features`, in `/api/info` and in `hello` (`categories`, `channel.description`, `channel.limit`, `members.list`, `member.leave`, `category.image`, `share.viewers`, `channel.password`, `poll.create`, `watch` and `watch.stop`), and the app shows only what the connected server lists. A server without `features` lists none, and an older app ignores the fields it does not know ([ADR 0006](adr/0006-optional-server-features-instead-of-a-protocol-bump.md)). A voice channel with a user limit refuses joins with `full`, except for people with `channel.manage` and people a moderator moves in.
 
 ### End-to-end encryption
 
@@ -78,7 +78,9 @@ native/                      The Cargo workspace (Rust version in rust-toolchain
   capture/                   What a screen share captures (Windows, Linux portal)
   update/                    Update checks and signature verification (pinned key)
   setup/                     The Windows setup program: install, update, uninstall
-  taskbar/                   The Windows taskbar badge
+  taskbar/                   The Windows taskbar badge and the system-wide hotkey hooks
+  watch/                     Watch together's player: the providers' embedded players in a web view
+  watch-player/              invid-watch, that player's own window on Linux
   packaging/                 Windows installer and Linux .deb, .rpm and AppImage builds
   icons/                     App, installer and tray icons
 package.json                 The Tauri CLI only, for its update signer (release signing)

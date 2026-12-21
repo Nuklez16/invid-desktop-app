@@ -960,7 +960,8 @@ impl ThreadView {
         cx.notify();
     }
 
-    /// Keys in the message box: the mention picker's, then Escape for the banner.
+    /// Keys in the message box: the mention picker's, then Escape for the
+    /// banner, and Up in an empty box to edit the last message.
     fn composer_key(&mut self, key: FieldKey, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if let Some(m) = &mut self.mention {
             let n = m.people.len();
@@ -998,7 +999,26 @@ impl ThreadView {
             });
             return true;
         }
+        if key == FieldKey::Up {
+            // The box is busy with the key: edit it after.
+            let view = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                let _ = view.update(cx, |t, cx| t.edit_last(window, cx));
+            });
+        }
         false
+    }
+
+    /// Up in an empty box, replying to or editing nothing: edits the last
+    /// message of one's own, as voice chat does.
+    fn edit_last(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.banner.is_some() || self.blocked() || !self.composer_text(cx).is_empty() {
+            return;
+        }
+        let me = self.me(cx);
+        if let Some(m) = logic::last_editable(&self.entries, me).cloned() {
+            self.start_edit(m, window, cx);
+        }
     }
 
     fn cancel_banner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1068,8 +1088,10 @@ impl ThreadView {
             self.banner = None;
             self.end_edit(window, cx);
             if text.is_empty() {
+                // Edited down to nothing: deleting the message is offered
+                // instead, as in a channel's chat.
                 if banner.message.media.is_empty() {
-                    self.delete(banner.message.id, true, cx);
+                    self.delete(banner.message.id, false, cx);
                 }
                 return;
             }
@@ -2030,6 +2052,7 @@ impl ThreadView {
         });
         let meta = head.then(|| {
             let profile_name = author.clone();
+            let message_id = m.id;
             let status = self
                 .thread
                 .as_ref()
@@ -2060,16 +2083,17 @@ impl ThreadView {
                                 .on_hover({
                                     let name = profile_name.clone();
                                     move |hovered, _, cx| {
-                                        super::profile_card::hover(id, &name, *hovered, cx)
+                                        crate::ui::profile_card::hover(id, &name, *hovered, cx)
                                     }
                                 })
                                 .on_click(move |event, window, cx| {
-                                    super::profile_card::show(
+                                    crate::ui::profile_card::show(
+                                        format!("dm-author-{message_id}"),
                                         id,
                                         profile_name.clone(),
                                         status.clone(),
                                         avatar_picture.clone(),
-                                        event.position(),
+                                        event,
                                         window,
                                         cx,
                                     );
@@ -2278,6 +2302,7 @@ impl ThreadView {
                     cx,
                 );
                 let ring = crate::ui::focus::visible(&handle, window);
+                let label = SharedString::from(format!("React {emoji}"));
                 div()
                     .id(("toolbar-emoji", r))
                     .track_focus(&handle)
@@ -2286,7 +2311,8 @@ impl ThreadView {
                         d.child(crate::ui::focus::ring(theme::RADIUS_CONTROL))
                     })
                     .role(gpui::Role::Button)
-                    .aria_label(SharedString::from(format!("React {emoji}")))
+                    .aria_label(label.clone())
+                    .tooltip(tooltip(label))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -2348,9 +2374,15 @@ impl ThreadView {
                 IconButton::new(("tb-more", i), "more_horiz", "More message actions")
                     .size(IconButtonSize::Small)
                     .icon_size(sp(18.))
+                    .expanded(crate::ui::context_menu::opened(&format!("tb-more-{i}"), cx))
                     .on_click(cx.listener(move |t, e: &ClickEvent, window, cx| {
-                        let at = e.position();
-                        t.message_menu(i, at, None, e.mouse_position().is_none(), window, cx)
+                        use crate::ui::context_menu as menu;
+                        let key = SharedString::from(format!("tb-more-{i}"));
+                        if menu::toggle(key.clone(), e, window, cx) {
+                            let at = e.position();
+                            t.message_menu(i, at, None, e.mouse_position().is_none(), window, cx);
+                            menu::opened_by(key, cx);
+                        }
                     })),
             )
             .into_any_element()

@@ -1444,17 +1444,16 @@ impl VoiceScreen {
             .when_some(title, |d, t| d.tooltip(crate::ui::tooltip(t)))
             .on_hover({
                 let name = profile_name.clone();
-                move |hovered, _, cx| {
-                    crate::screens::messages::profile_card::hover(id, &name, *hovered, cx)
-                }
+                move |hovered, _, cx| crate::ui::profile_card::hover(id, &name, *hovered, cx)
             })
             .on_click(move |event: &gpui::ClickEvent, window, cx| {
-                crate::screens::messages::profile_card::show(
+                crate::ui::profile_card::show(
+                    format!("vmember-{id}"),
                     id,
                     profile_name.clone(),
                     Some(profile_status.clone()),
                     profile_picture.clone(),
-                    event.position(),
+                    event,
                     window,
                     cx,
                 );

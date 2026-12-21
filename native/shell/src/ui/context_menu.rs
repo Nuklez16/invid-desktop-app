@@ -207,6 +207,14 @@ pub fn opened_by(opener: impl Into<SharedString>, cx: &mut App) {
     }
 }
 
+/// Whether the open menu is `opener`'s (see [`opened_by`]). Its button
+/// shows itself expanded meanwhile, which keeps its tooltip off the menu.
+pub fn opened(opener: &str, cx: &App) -> bool {
+    cx.try_global::<Host>()
+        .and_then(|h| h.open.as_ref())
+        .is_some_and(|o| o.opener.as_deref() == Some(opener))
+}
+
 /// A message's hover actions stay inside its row so the pointer can reach them.
 pub fn message_toolbar() -> gpui::Stateful<gpui::Div> {
     div()
@@ -703,13 +711,17 @@ mod tests {
             cx.run_until_parked();
         };
         let shown = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| is_open(window, cx));
+        let mine = |cx: &mut gpui::VisualTestContext, key| cx.update(|_, cx| opened(key, cx));
         press(cx, "plus", button);
         assert!(shown(cx));
+        // Its button knows, to keep its tooltip off the menu.
+        assert!(mine(cx, "plus") && !mine(cx, "emoji"));
         // The press on the button closes the menu as a press outside it;
         // the click that follows must not open it again.
         cx.simulate_mouse_down(button, gpui::MouseButton::Left, gpui::Modifiers::none());
         cx.run_until_parked();
         assert!(!shown(cx));
+        assert!(!mine(cx, "plus"));
         press(cx, "plus", button);
         assert!(!shown(cx));
         // The next click opens it.

@@ -275,7 +275,15 @@ pub struct Voice {
     pub share: Box<ShareView>,
     /// Watch together in this voice channel.
     pub watch: Box<crate::watch::View>,
+    /// Which connection this view is from: each one opened, a reconnect
+    /// included, has a new number (from 1). The numbers that tell things
+    /// once (alerts, results, pokes, the Server log, Watch together's
+    /// notices and refusals) start again with each connection.
+    pub connection: u64,
 }
+
+/// Numbers `Voice::connection`.
+static CONNECTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// How long a roster may wait for the device list that names its members.
 const PINS: Duration = Duration::from_secs(5);
@@ -2072,6 +2080,7 @@ impl Connected {
                     muted,
                     deafened,
                     audio: Box::new(audio),
+                    connection: CONNECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
                     ..Default::default()
                 },
             },

@@ -1,7 +1,7 @@
 //! Opens one named state of the UI from fixture data, with no account,
 //! keyring or server, for development and for scripts/capture-native-ui.sh.
 //!
-//!     cargo run -p invid-shell --example preview -- <state> [WIDTHxHEIGHT]
+//!     cargo run -p invid-shell --features preview --example preview -- <state> [WIDTHxHEIGHT]
 //!
 //! Run it with no state to list them.
 #![forbid(unsafe_code)]

@@ -118,7 +118,7 @@ pub struct Together {
     /// The web view is shown (Windows).
     shown: bool,
     window: Option<AnyWindowHandle>,
-    refusal_seen: u64,
+    refusal_seen: super::seen::Seen,
     /// The last "X is in control" told, so it isn't repeated at once.
     told_control: Instant,
     _events: Option<Task<()>>,
@@ -149,7 +149,7 @@ impl Together {
             area: Rc::new(RefCell::new(None)),
             shown: false,
             window: None,
-            refusal_seen: 0,
+            refusal_seen: Default::default(),
             told_control: Instant::now() - Duration::from_secs(60),
             _events: None,
             _watch: None,
@@ -428,13 +428,7 @@ impl Together {
                 self.page_up = false;
                 self.loaded = None;
                 match why {
-                    Some(_) => {
-                        self.unavailable = Some(
-                            "The Watch together player couldn't start. It needs \
-                             WebKitGTK 4.1 (libwebkit2gtk-4.1)."
-                                .into(),
-                        );
-                    }
+                    Some(why) => self.unavailable = Some(couldnt_start(&why)),
                     None => self.dismissed = true,
                 }
                 cx.notify();
@@ -499,13 +493,15 @@ impl Together {
 
     /// The server's refusals, as toasts.
     fn refusals(&mut self, cx: &mut Context<Self>) {
-        let Some(refusal) = self.view(cx).and_then(|v| v.voice.watch.refusal.clone()) else {
+        let Some((connection, refusal)) = self
+            .view(cx)
+            .and_then(|v| Some((v.voice.connection, v.voice.watch.refusal.clone()?)))
+        else {
             return;
         };
-        if refusal.serial <= self.refusal_seen {
+        if !self.refusal_seen.take(connection, refusal.serial) {
             return;
         }
-        self.refusal_seen = refusal.serial;
         toast::show(Toast::danger("Watch together", refusal.words), cx);
     }
 
@@ -523,8 +519,10 @@ impl Together {
         cx.notify();
     }
 
+    /// Show player, or Try again after the player couldn't start.
     fn show_player(&mut self, cx: &mut Context<Self>) {
         self.dismissed = false;
+        self.unavailable = None;
         if self.player.borrow().is_some() {
             self.run(Play::Show(true));
         } else {
@@ -584,6 +582,16 @@ fn rect(area: Bounds<Pixels>) -> (f32, f32, f32, f32) {
 }
 
 /// The player's error, in words.
+/// Why the player couldn't start, as it said; WebKitGTK only when that is
+/// what was missing.
+fn couldnt_start(why: &str) -> String {
+    #[cfg(target_os = "linux")]
+    if why == invid_watch::linux::NEEDS_WEBKIT {
+        return format!("The Watch together player couldn't start. {why}");
+    }
+    format!("The Watch together player couldn't start: {why}")
+}
+
 fn error_words(code: &str) -> String {
     match code {
         "youtube-101" | "youtube-150" | "youtube-153" => {
@@ -716,6 +724,7 @@ impl Render for Together {
                             ))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dismissed = false;
+                                this.unavailable = None;
                                 this.ask(Op::Join, cx);
                             })),
                     ),
@@ -806,7 +815,15 @@ impl Together {
         }
         if let Some(why) = self.unavailable.clone() {
             *self.area.borrow_mut() = None;
-            return frame.child(note("warning", why)).into_any_element();
+            return frame
+                .child(
+                    note("warning", why).child(
+                        Button::new("watch-retry", "Try again")
+                            .small()
+                            .on_click(cx.listener(|this, _, _, cx| this.show_player(cx))),
+                    ),
+                )
+                .into_any_element();
         }
         if let Some(why) = self.error.clone() {
             *self.area.borrow_mut() = None;
@@ -1097,6 +1114,39 @@ mod tests {
         assert_eq!(clock(0), "0:00");
         assert_eq!(clock(65_400), "1:05");
         assert_eq!(clock(3_723_000), "1:02:03");
+    }
+
+    #[test]
+    fn a_player_that_couldnt_start_says_why() {
+        assert_eq!(
+            couldnt_start("Address already in use (os error 98)"),
+            "The Watch together player couldn't start: Address already in use (os error 98)"
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            couldnt_start(invid_watch::linux::NEEDS_WEBKIT),
+            "The Watch together player couldn't start. It needs WebKitGTK 4.1 (libwebkit2gtk-4.1)."
+        );
+    }
+
+    #[gpui::test]
+    fn trying_again_clears_a_failed_start(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(NoPlayer));
+        let session = cx.update(|cx| super::super::fixtures::session("voice-server", cx));
+        let together = cx.new(|cx| Together::new(session, cx));
+        together.update(cx, |t, cx| {
+            t.heard(Event::Closed(Some("no window".into())), cx);
+            assert_eq!(
+                t.unavailable.as_deref(),
+                Some("The Watch together player couldn't start: no window")
+            );
+            assert!(!t.dismissed);
+            t.show_player(cx);
+            assert!(t.unavailable.is_none());
+            // Closed with no reason: the person closed the window.
+            t.heard(Event::Closed(None), cx);
+            assert!(t.dismissed && t.unavailable.is_none());
+        });
     }
 
     #[test]

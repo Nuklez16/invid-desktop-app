@@ -153,6 +153,7 @@ impl SharePanel {
 
     /// Previews: windows rather than screens, `picked` chosen, and the
     /// pictures for listed thumbnails (`bytes` as the listing holds them).
+    #[cfg(any(test, feature = "preview"))]
     pub fn preview_pick(
         &mut self,
         picked: &str,

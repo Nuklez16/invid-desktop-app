@@ -2,7 +2,10 @@
 //! `services/voice/mentions.ts`, `links.ts`): mentions written as `<@id>`,
 //! `<@&role>`, `@everyone` and `@here`; `:shortcut:` emoji, standard or the
 //! server's own; and web addresses safe to open. Nothing here draws.
-use std::ops::Range;
+use invid_core::text::{
+    Message,
+    markup::{self, Style},
+};
 
 /// Standard emoji with the shortcuts people type for them.
 pub const STANDARD_EMOJI: [(&str, &str); 72] = [
@@ -211,6 +214,74 @@ pub fn pieces(body: &str, custom: &dyn Fn(&str) -> bool) -> Vec<Piece> {
     out
 }
 
+/// A drawn part of a message body (`invid_core::text::markup`): a
+/// paragraph or quote of styled stretches, each split into pieces, or a
+/// code block. Code is never split: it is one `Piece::Text` as typed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Part {
+    Inline {
+        quote: bool,
+        runs: Vec<(Style, Vec<Piece>)>,
+    },
+    Code(String),
+}
+
+/// The body's formatting, with mentions and emoji read inside each styled
+/// stretch except code.
+pub fn formatted(body: &str, custom: &dyn Fn(&str) -> bool) -> Vec<Part> {
+    let runs = |spans: Vec<markup::Span>| {
+        spans
+            .into_iter()
+            .map(|s| {
+                let pieces = if s.style.code {
+                    vec![Piece::Text(s.text)]
+                } else {
+                    pieces(&s.text, custom)
+                };
+                (s.style, pieces)
+            })
+            .collect()
+    };
+    markup::parse(body)
+        .into_iter()
+        .map(|block| match block {
+            markup::Block::Text(spans) => Part::Inline {
+                quote: false,
+                runs: runs(spans),
+            },
+            markup::Block::Quote(spans) => Part::Inline {
+                quote: true,
+                runs: runs(spans),
+            },
+            markup::Block::Code(text) => Part::Code(text),
+        })
+        .collect()
+}
+
+/// The pieces of `parts` outside code, where mentions and emoji count.
+pub fn read_pieces(parts: &[Part]) -> impl Iterator<Item = &Piece> {
+    parts
+        .iter()
+        .flat_map(|p| match p {
+            Part::Inline { runs, .. } => runs.as_slice(),
+            Part::Code(_) => &[],
+        })
+        .filter(|(style, _)| !style.code)
+        .flat_map(|(_, pieces)| pieces)
+}
+
+/// Where the unread line goes in `messages` (oldest first), read up to
+/// `read` when the channel was opened: above the first message after it,
+/// unless that one is your own. None when everything is read, or when the
+/// first one after it may be among earlier messages not loaded yet.
+pub fn unread_line_at(messages: &[Message], read: u64, more_before: bool) -> Option<usize> {
+    let first = messages.iter().position(|m| m.id > read)?;
+    if messages[first].mine || (first == 0 && more_before) {
+        return None;
+    }
+    Some(first)
+}
+
 /// A message of a few emoji alone shows them large.
 pub fn only_emoji(pieces: &[Piece]) -> bool {
     let mut emoji = 0;
@@ -236,99 +307,7 @@ fn is_pictographic(c: char) -> bool {
     matches!(c as u32, 0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0x2B00..=0x2BFF)
 }
 
-const LINK_MAX: usize = 2048;
-
-fn ends_address(c: char) -> bool {
-    c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`' | '{' | '}' | '|' | '\\' | '^')
-}
-
-/// An http or https address that may be opened: a host, no user name or
-/// password, within 2048 characters.
-pub fn safe_url(candidate: &str) -> Option<String> {
-    if candidate.len() > LINK_MAX {
-        return None;
-    }
-    let lower = candidate.to_ascii_lowercase();
-    let rest = if lower.starts_with("https://") {
-        &candidate[8..]
-    } else if lower.starts_with("http://") {
-        &candidate[7..]
-    } else {
-        return None;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return None;
-    }
-    let host = authority
-        .rsplit_once(':')
-        .filter(|(_, port)| port.chars().all(|c| c.is_ascii_digit()))
-        .map_or(authority, |(h, _)| h);
-    if host.is_empty() || host.starts_with('.') || host.chars().any(|c| c.is_control()) {
-        return None;
-    }
-    Some(candidate.to_owned())
-}
-
-fn trim_trailing(candidate: &str) -> &str {
-    let mut end = candidate.len();
-    while end > 0 {
-        let last = candidate[..end].chars().next_back().unwrap_or(' ');
-        if matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '*') {
-            end -= last.len_utf8();
-            continue;
-        }
-        if last == ')' {
-            let open = candidate[..end].matches('(').count();
-            let close = candidate[..end].matches(')').count();
-            if close > open {
-                end -= 1;
-                continue;
-            }
-        }
-        break;
-    }
-    &candidate[..end]
-}
-
-/// The web addresses in `text` as byte ranges with the address to open.
-pub fn links(text: &str) -> Vec<(Range<usize>, String)> {
-    let lower = text.to_ascii_lowercase();
-    let mut out = Vec::new();
-    let mut from = 0;
-    while from < text.len() {
-        let Some(found) = lower[from..].find("http").map(|i| i + from) else {
-            break;
-        };
-        let after_word = text[..found]
-            .chars()
-            .next_back()
-            .is_some_and(char::is_alphanumeric);
-        let scheme = if lower[found..].starts_with("https://") {
-            8
-        } else if lower[found..].starts_with("http://") {
-            7
-        } else {
-            0
-        };
-        if scheme == 0 || after_word {
-            from = found + 4;
-            continue;
-        }
-        let end = text[found..]
-            .char_indices()
-            .find(|(_, c)| ends_address(*c))
-            .map_or(text.len(), |(i, _)| found + i);
-        let candidate = trim_trailing(&text[found..end]);
-        if candidate.len() > scheme
-            && let Some(url) = safe_url(candidate)
-        {
-            out.push((found..found + candidate.len(), url));
-        }
-        from = end.max(found + scheme);
-    }
-    out
-}
+pub use invid_core::text::markup::{links, safe_url};
 
 /// "ana is typing…", "ana and bo are typing…", "Several people are typing…".
 pub fn typing_text(names: &[String]) -> Option<String> {
@@ -536,6 +515,103 @@ mod tests {
             "a, b, c and 2 more"
         );
         assert_eq!(emoji_label("🔥"), ":fire:");
+    }
+
+    #[test]
+    fn mentions_emoji_and_links_work_inside_formatting() {
+        let custom = |n: &str| n == "party";
+        let bold = Style {
+            bold: true,
+            ..Style::default()
+        };
+        let parts = formatted("**hi <@12> :party: :fire:** ||@everyone||", &custom);
+        let [Part::Inline { quote: false, runs }] = parts.as_slice() else {
+            panic!("one paragraph: {parts:?}");
+        };
+        assert_eq!(
+            runs[0],
+            (
+                bold,
+                vec![
+                    Piece::Text("hi ".into()),
+                    Piece::User(12),
+                    Piece::Text(" ".into()),
+                    Piece::Emoji {
+                        name: "party".into(),
+                        glyph: None
+                    },
+                    Piece::Text(" ".into()),
+                    Piece::Emoji {
+                        name: "fire".into(),
+                        glyph: Some("🔥")
+                    },
+                ]
+            )
+        );
+        assert_eq!(runs[2].1, vec![Piece::Everyone]);
+        assert_eq!(runs[2].0.spoiler, Some(0));
+        // A link in italics keeps its whole address.
+        let parts = formatted("*see https://x.test/a_b*", &none);
+        let [Part::Inline { runs, .. }] = parts.as_slice() else {
+            panic!()
+        };
+        let [(style, pieces)] = runs.as_slice() else {
+            panic!()
+        };
+        assert!(style.italic);
+        let [Piece::Text(t)] = pieces.as_slice() else {
+            panic!()
+        };
+        assert_eq!(links(t)[0].1, "https://x.test/a_b");
+        // In a quote, and under strike and underline.
+        let parts = formatted("> ~~__<@&mods>__~~", &none);
+        let [Part::Inline { quote: true, runs }] = parts.as_slice() else {
+            panic!()
+        };
+        assert!(runs[0].0.strike && runs[0].0.underline);
+        assert_eq!(runs[0].1, vec![Piece::Role("mods".into())]);
+    }
+
+    #[test]
+    fn code_is_never_read_for_mentions_or_emoji() {
+        let parts = formatted("`<@12> :fire:` and\n```\n@here\n```", &none);
+        assert_eq!(read_pieces(&parts).count(), 1);
+        let Part::Inline { runs, .. } = &parts[0] else {
+            panic!()
+        };
+        assert!(runs[0].0.code);
+        assert_eq!(runs[0].1, vec![Piece::Text("<@12> :fire:".into())]);
+        assert_eq!(parts[1], Part::Code("@here".into()));
+        assert!(!read_pieces(&parts).any(|p| matches!(p, Piece::Here | Piece::User(_))));
+    }
+
+    #[test]
+    fn the_unread_line_goes_above_the_first_unread_message_not_yours() {
+        use crate::screens::voice::fixtures::{ANA, BEN, message};
+        let list = |authors: &[(u64, u64)]| -> Vec<Message> {
+            authors
+                .iter()
+                .map(|(id, who)| {
+                    message(
+                        *id,
+                        (*who, if *who == BEN { "ben" } else { "ana" }),
+                        "x",
+                        1,
+                        false,
+                    )
+                })
+                .collect()
+        };
+        let messages = list(&[(10, ANA), (11, BEN), (12, ANA), (13, ANA)]);
+        assert_eq!(unread_line_at(&messages, 11, false), Some(2));
+        // Everything read.
+        assert_eq!(unread_line_at(&messages, 13, false), None);
+        // The first unread is your own.
+        assert_eq!(unread_line_at(&messages, 10, false), None);
+        // All loaded messages unread: only when nothing is earlier.
+        assert_eq!(unread_line_at(&messages, 5, false), Some(0));
+        assert_eq!(unread_line_at(&messages, 5, true), None);
+        assert_eq!(unread_line_at(&[], 5, false), None);
     }
 
     #[test]

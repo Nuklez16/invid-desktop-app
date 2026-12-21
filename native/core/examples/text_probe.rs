@@ -615,6 +615,9 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
     b.feed.voice(Command::OpenText(channel.clone()));
     b.until("back to parent", 20, |v| opened(v, &channel))
         .await?;
+    // Starting a thread counts towards the server's eight messages in ten
+    // seconds too: let a's window clear again before the notification checks.
+    tokio::time::sleep(Duration::from_secs(11)).await;
     a.feed.voice(Command::SendText {
         channel: child.clone(),
         body: "background <@12>".into(),

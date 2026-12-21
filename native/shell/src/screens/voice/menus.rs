@@ -78,6 +78,7 @@ pub fn channel_items(screen: &VoiceScreen, id: &str, cx: &mut Context<VoiceScree
             let (id, name) = (id.clone(), name.clone());
             this.update(cx, |screen, cx| match action {
                 ChannelAction::MarkRead => {
+                    screen.chat.update(cx, |c, cx| c.marked_read(&id, cx));
                     screen.session.read(cx).send(Command::MarkChannelRead(id))
                 }
                 ChannelAction::Mute => change_notify(screen, cx, |p| {
@@ -125,7 +126,7 @@ pub fn change_notify(screen: &VoiceScreen, cx: &App, change: impl FnOnce(&mut Se
 }
 
 /// Marks every channel of the connected server read.
-pub fn mark_server_read(screen: &VoiceScreen, cx: &App) {
+pub fn mark_server_read(screen: &VoiceScreen, cx: &mut App) {
     let session = screen.session.read(cx);
     let Some(view) = session.connected_view() else {
         return;
@@ -133,6 +134,8 @@ pub fn mark_server_read(screen: &VoiceScreen, cx: &App) {
     for channel in view.text.badges.keys() {
         session.send(Command::MarkChannelRead(channel.clone()));
     }
+    // Everything is read: the open channel's unread line goes too.
+    screen.chat.update(cx, |c, cx| c.forget_unread_line(cx));
 }
 
 /// The channel's notification level and mute, in place of the channel menu
@@ -346,7 +349,6 @@ pub fn member_items(
                     MemberAction::Info => {
                         screen.session.update(cx, |s, _| {
                             s.request(invid_core::community::Request::Info(id));
-                            s.request(invid_core::community::Request::SecurityCode(id));
                         });
                         screen.open_ask(Ask::Info(id), window, cx);
                     }

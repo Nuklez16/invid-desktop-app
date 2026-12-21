@@ -252,6 +252,11 @@ impl VoiceScreen {
             window,
             |this: &mut Self, _, event: &super::chat::ChatEvent, window, cx| match event {
                 super::chat::ChatEvent::LeaveServer => this.ask_leave(cx),
+                super::chat::ChatEvent::DeleteMessage { channel, id } => this.open_confirm(
+                    Confirm::delete_message(),
+                    ConfirmRun::DeleteMessage(channel.clone(), *id),
+                    cx,
+                ),
                 super::chat::ChatEvent::CreateThread { channel, message, name } => {
                 let note = match message {
                     Some(_) => "The thread starts from this message, in its own conversation beside the channel.".to_string(),
@@ -279,8 +284,16 @@ impl VoiceScreen {
                     cx,
                 );
             }
-            super::chat::ChatEvent::MemberMenu { id, offline, at } => {
-                    this.member_menu(*id, *offline, *at, window, cx)
+            super::chat::ChatEvent::MemberMenu {
+                    id,
+                    offline,
+                    at,
+                    opener,
+                } => {
+                    this.member_menu(*id, *offline, *at, window, cx);
+                    if let Some(opener) = opener {
+                        crate::ui::context_menu::opened_by(opener.clone(), cx);
+                    }
                 }
             },
         ));
@@ -294,7 +307,10 @@ impl VoiceScreen {
             });
             // Back in front: what the open channel shows is read now.
             if active {
-                this.chat.update(cx, |c, cx| c.mark_seen(cx));
+                this.chat.update(cx, |c, cx| {
+                    c.refocused(cx);
+                    c.mark_seen(cx);
+                });
             }
         }));
         let (manager, manager_subscriptions) = super::bookmarks::Manager::new(window, cx);

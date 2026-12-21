@@ -21,6 +21,7 @@ pub mod layers;
 pub mod lightbox;
 pub mod link;
 pub mod popover;
+pub mod profile_card;
 pub mod scrollbar;
 pub mod segmented;
 pub mod select;

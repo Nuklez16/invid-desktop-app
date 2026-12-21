@@ -6,6 +6,7 @@
 //! observe it; nothing here blocks the UI thread.
 use super::model::{self, Ended, Phase, Reconnect};
 use super::pictures::Pictures;
+use super::seen::Seen;
 use super::sounds::Sounds;
 use crate::ui::{Toast, toast};
 use gpui::{App, AppContext, Context, EventEmitter, SystemNotification, Task};
@@ -169,7 +170,9 @@ pub struct VoiceSession {
     /// The channel whose text is shown.
     selected: Option<String>,
     pub flow: Option<Flow>,
-    pub drafts: HashMap<String, String>,
+    /// Unsent text per channel, by the server's address and the channel:
+    /// two servers may use the same channel ids.
+    pub drafts: HashMap<(String, String), String>,
     pub pictures: gpui::Entity<Pictures>,
     pub(super) sounds: Option<Sounds>,
     pub hotkeys: super::hotkeys::Hotkeys,
@@ -180,9 +183,11 @@ pub struct VoiceSession {
     pub visible: Option<String>,
     /// Notifications and sounds are muted from the tray.
     pub quiet: bool,
-    last_alert: u64,
-    results: (u64, u64),
-    pokes: u64,
+    /// The last alert, request results (server, moderation) and poke
+    /// told, on the connection they came from.
+    last_alert: Seen,
+    results: (Seen, Seen),
+    pokes: Seen,
     /// The person's own user id once known.
     pub me: Option<u64>,
     /// A fixed "now" for previews, so captures don't change.
@@ -205,6 +210,8 @@ pub struct VoiceSession {
     pub thread_lists: std::cell::RefCell<Vec<(String, bool)>>,
     #[cfg(test)]
     pub unpins: std::cell::RefCell<Vec<(String, u64)>>,
+    #[cfg(test)]
+    pub deletes: std::cell::RefCell<Vec<(String, u64)>>,
     /// Watch together requests asked for, for tests.
     #[cfg(test)]
     pub together: std::cell::RefCell<Vec<invid_core::watch::Op>>,
@@ -259,10 +266,10 @@ impl VoiceSession {
             focused: true,
             visible: None,
             quiet: false,
-            last_alert: 0,
-            results: (0, 0),
+            last_alert: Seen::default(),
+            results: Default::default(),
             password_asks: 0,
-            pokes: 0,
+            pokes: Seen::default(),
             me: None,
             frozen: None,
             fixture_retry: None,
@@ -276,6 +283,8 @@ impl VoiceSession {
             thread_lists: Default::default(),
             #[cfg(test)]
             unpins: Default::default(),
+            #[cfg(test)]
+            deletes: Default::default(),
             #[cfg(test)]
             together: Default::default(),
             #[cfg(test)]
@@ -422,6 +431,12 @@ impl VoiceSession {
             .unwrap_or_default()
     }
 
+    /// The live server's address.
+    pub fn live_address(&self) -> Option<String> {
+        let live = self.live.as_ref()?;
+        self.saved.get(live.index).map(|s| s.address.clone())
+    }
+
     /// The name of the server on screen.
     pub fn viewed_name(&self) -> String {
         if self.here() {
@@ -546,6 +561,10 @@ impl VoiceSession {
         #[cfg(test)]
         if let Command::ActText(channel, id, invid_core::text::Action::Pin(false)) = &command {
             self.unpins.borrow_mut().push((channel.clone(), *id));
+        }
+        #[cfg(test)]
+        if let Command::ActText(channel, id, invid_core::text::Action::Delete) = &command {
+            self.deletes.borrow_mut().push((channel.clone(), *id));
         }
         #[cfg(test)]
         if let Command::Threads(channel, invid_core::text::Threads::List(archived)) = &command {
@@ -781,6 +800,7 @@ impl VoiceSession {
             return;
         };
         self.record_channels(&view);
+        let connection = view.voice.connection;
         if let Some(s) = &mut self.sounds {
             s.voice_feedback(
                 &view.voice,
@@ -815,57 +835,57 @@ impl VoiceSession {
         }
         // Results of requests: failures as toasts (1.0.0's `act`).
         if let Some((seq, outcome)) = &view.community.result
-            && *seq > self.results.0
+            && self.results.0.take(connection, *seq)
+            && !outcome.ok
+            && (!outcome.message.is_empty() || crate::debug::enabled(cx))
         {
-            self.results.0 = *seq;
-            if !outcome.ok && (!outcome.message.is_empty() || crate::debug::enabled(cx)) {
-                toast::show(
-                    Toast::danger(
-                        "Couldn't do that",
-                        crate::debug::error(
-                            cx,
-                            outcome.message.clone(),
-                            format_args!("Community::{:?}: refused", outcome.kind),
-                        ),
+            toast::show(
+                Toast::danger(
+                    "Couldn't do that",
+                    crate::debug::error(
+                        cx,
+                        outcome.message.clone(),
+                        format_args!("Community::{:?}: refused", outcome.kind),
                     ),
-                    cx,
-                );
-            }
+                ),
+                cx,
+            );
         }
         if let Some((seq, outcome)) = &view.board.result
-            && *seq > self.results.1
+            && self.results.1.take(connection, *seq)
+            && let invid_core::moderation::Outcome::Refused(why) = outcome
         {
-            self.results.1 = *seq;
-            if let invid_core::moderation::Outcome::Refused(why) = outcome {
-                toast::show(
-                    Toast::danger(
-                        "Couldn't do that",
-                        crate::debug::error(cx, why.clone(), format_args!("Moderation::Refused")),
-                    ),
-                    cx,
-                );
-            }
+            toast::show(
+                Toast::danger(
+                    "Couldn't do that",
+                    crate::debug::error(cx, why.clone(), format_args!("Moderation::Refused")),
+                ),
+                cx,
+            );
         }
+        // Pokes already there when the first view came are not told. The
+        // number counted is this connection's: one from an earlier
+        // connection (another server's) must not make this view look later.
+        self.pokes.follow(connection);
+        let first = self.pokes.last() == 0 && old.is_none();
         if let Some(poke) = view.board.pokes.last()
-            && poke.id > self.pokes
+            && self.pokes.take(connection, poke.id)
+            && !first
         {
-            let first = self.pokes == 0 && old.is_none();
-            self.pokes = poke.id;
-            if !first {
-                let note = if poke.unreadable {
-                    "A note came with it that couldn't be opened.".to_string()
-                } else {
-                    poke.note.clone().unwrap_or_default()
-                };
-                cx.emit(SessionEvent::Poked(poke.name.clone(), note));
-            }
+            let note = if poke.unreadable {
+                "A note came with it that couldn't be opened.".to_string()
+            } else {
+                poke.note.clone().unwrap_or_default()
+            };
+            cx.emit(SessionEvent::Poked(poke.name.clone(), note));
         }
-        // A message notification with its sender and text.
+        // A message notification with its sender and text; not for one
+        // already there in the first view, as with pokes.
+        self.last_alert.follow(connection);
+        let fresh = self.last_alert.last() != 0 || old.is_some();
         if let Some(alert) = &view.text.alert
-            && alert.seq > self.last_alert
+            && self.last_alert.take(connection, alert.seq)
         {
-            let fresh = self.last_alert != 0 || old.is_some();
-            self.last_alert = alert.seq;
             let on_screen = self.focused && self.visible.as_deref() == Some(alert.channel.as_str());
             if fresh && !on_screen && !self.quiet {
                 if let Some(s) = &self.sounds {
@@ -1569,18 +1589,42 @@ impl VoiceSession {
         }
     }
 
+    /// The devices are the signed-in account's (as when connecting), so
+    /// this works without a connection, which is when it is offered.
     pub fn reset_keys_at(&mut self, address: String, cx: &mut Context<Self>) {
-        let Some(profile) = self.backend.as_ref().map(|b| b.profile.clone()) else {
+        let Some(backend) = self.backend.as_ref() else {
             return;
         };
-        let Some(user) = self.me else {
-            toast::show(
-                Toast::danger(
-                    "Couldn't reset keys",
-                    "Connect once with this account before resetting its keys.",
+        let signed_in = backend.discovery.signed_in();
+        cx.spawn(async move |this, cx| {
+            let user = signed_in.await;
+            let _ = this.update(cx, |session, cx| match user {
+                Ok(Some(user)) => session.reset_keys_for(address, user, cx),
+                Ok(None) => toast::show(
+                    Toast::danger(
+                        "Couldn't reset keys",
+                        "Sign in to Invid.au before resetting keys.",
+                    ),
+                    cx,
                 ),
-                cx,
-            );
+                Err(error) => toast::show(
+                    Toast::danger(
+                        "Couldn't reset keys",
+                        crate::debug::error(
+                            cx,
+                            "Cannot open the protected profile.".to_owned(),
+                            format_args!("Discovery::signed_in: {error:?}"),
+                        ),
+                    ),
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
+    fn reset_keys_for(&mut self, address: String, user: u64, cx: &mut Context<Self>) {
+        let Some(profile) = self.backend.as_ref().map(|b| b.profile.clone()) else {
             return;
         };
         self.disconnect(cx);
@@ -2021,6 +2065,75 @@ mod tests {
         cx.update(crate::ui::toast::dismiss);
         session.update(cx, |s, cx| s.apply(ready(s, None, false), cx));
         assert!(cx.update(|cx| crate::ui::toast::showing(cx)).is_none());
+    }
+
+    #[gpui::test]
+    fn a_reconnect_numbers_results_again(cx: &mut gpui::TestAppContext) {
+        use invid_core::moderation::Outcome;
+        let session = cx.update(|cx| super::super::fixtures::session("voice-server", cx));
+        let refused = |s: &VoiceSession, connection, seq| {
+            let mut view = s.view().cloned().unwrap();
+            view.voice.connection = connection;
+            view.board.result = Some((seq, Outcome::Refused("Not allowed.".into())));
+            Some(Update::Ready(view))
+        };
+        session.update(cx, |s, cx| s.apply(refused(s, 1, 3), cx));
+        assert!(cx.update(|cx| crate::ui::toast::showing(cx)).is_some());
+        cx.update(crate::ui::toast::dismiss);
+        // The same result again on the same connection: told once.
+        session.update(cx, |s, cx| s.apply(refused(s, 1, 3), cx));
+        assert!(cx.update(|cx| crate::ui::toast::showing(cx)).is_none());
+        // After a reconnect the core numbers from 1 again.
+        session.update(cx, |s, cx| s.apply(refused(s, 2, 1), cx));
+        let shown = cx.update(|cx| crate::ui::toast::showing(cx)).unwrap();
+        assert_eq!(shown.title.as_ref(), "Couldn't do that");
+    }
+
+    #[gpui::test]
+    fn pokes_are_numbered_per_connection_and_a_first_view_tells_none(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use invid_core::moderation::Poke;
+        let session = cx.update(|cx| super::super::fixtures::session("voice-server", cx));
+        let told = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = told.clone();
+        cx.update(|cx| {
+            cx.subscribe(&session, move |_, event: &SessionEvent, _| {
+                if let SessionEvent::Poked(name, _) = event {
+                    log.borrow_mut().push(name.clone());
+                }
+            })
+            .detach()
+        });
+        let poked = |s: &VoiceSession, connection, id, name: &str| {
+            let mut view = s.view().cloned().unwrap();
+            view.voice.connection = connection;
+            view.board.pokes = vec![Poke {
+                id,
+                from: 2,
+                name: name.into(),
+                at: 0,
+                note: None,
+                unreadable: false,
+            }];
+            Some(Update::Ready(view))
+        };
+        session.update(cx, |s, cx| s.apply(poked(s, 1, 3, "ana"), cx));
+        session.update(cx, |s, cx| s.apply(poked(s, 1, 3, "ana"), cx));
+        // After a reconnect the core numbers from 1 again.
+        session.update(cx, |s, cx| s.apply(poked(s, 2, 1, "bo"), cx));
+        assert_eq!(*told.borrow(), ["ana", "bo"]);
+        // A connection opened afresh: a poke in its first view was there
+        // before it, however far the last connection had counted.
+        session.update(cx, |s, cx| {
+            let update = poked(s, 3, 1, "cy");
+            s.live.as_mut().unwrap().view = None;
+            s.apply(update, cx)
+        });
+        assert_eq!(*told.borrow(), ["ana", "bo"]);
+        // The next one on it is told.
+        session.update(cx, |s, cx| s.apply(poked(s, 3, 2, "di"), cx));
+        assert_eq!(*told.borrow(), ["ana", "bo", "di"]);
     }
 
     #[gpui::test]

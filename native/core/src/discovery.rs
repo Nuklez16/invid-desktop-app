@@ -827,6 +827,19 @@ impl Discovery {
         Some(format!("{}:{}", b.host, b.port))
     }
 
+    /// The signed-in account's user id, from the protected profile and
+    /// without contacting the website: who this computer's devices on voice
+    /// servers belong to. None when nobody is signed in.
+    pub fn signed_in(
+        &self,
+    ) -> impl Future<Output = Result<Option<u64>, crate::account::Error>> + use<> {
+        let profile = self.profile.clone();
+        let job = self
+            .runtime
+            .spawn(async move { Ok(profile.remembered().await?.map(|user| user.id)) });
+        async move { job.await.map_err(|_| crate::account::Error::Cancelled)? }
+    }
+
     pub fn account(
         &self,
         request: AccountRequest,
