@@ -1,10 +1,16 @@
 //! Voice hotkeys (`hotkeys.ts`): the 13 actions, held or pressed, while
 //! Invid has the focus and, when allowed, system-wide. Push to talk keeps
 //! `AudioPrefs::ptt_key` and the hotkey list in step. System-wide keys use
-//! the global-hotkey crate, or on Wayland the desktop's GlobalShortcuts
+//! keyboard and mouse hooks on Windows (`invid_taskbar::hotkeys`), the
+//! global-hotkey crate on X11, or on Wayland the desktop's GlobalShortcuts
 //! portal (`portal.rs`), every bound key as 1.0.0 did.
+//!
+//! Push to talk and push to mute start when their key goes down with at
+//! least their own modifiers held, and last until that key goes up: Shift
+//! or Alt held in a game, and other keys pressed meanwhile, change nothing.
+//! The other actions need exactly their modifiers.
 use super::session::VoiceSession;
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
+use global_hotkey::{GlobalHotKeyManager, hotkey::HotKey};
 use gpui::{Context, Keystroke, Task};
 use invid_core::{
     audio_profile::Activation,
@@ -61,17 +67,76 @@ pub fn shortcut(k: &Keystroke) -> Option<String> {
     Some(s)
 }
 
+/// A mouse button that can be bound: the middle button and the two side
+/// buttons. Left and right are left to the app.
+pub fn button_name(button: gpui::MouseButton) -> Option<&'static str> {
+    use gpui::{MouseButton, NavigationDirection};
+    match button {
+        MouseButton::Middle => Some("Mouse3"),
+        MouseButton::Navigate(NavigationDirection::Back) => Some("Mouse4"),
+        MouseButton::Navigate(NavigationDirection::Forward) => Some("Mouse5"),
+        _ => None,
+    }
+}
+
+/// A mouse button with the modifiers held, as stored ("Alt+Mouse4").
+pub fn button_shortcut(button: gpui::MouseButton, m: gpui::Modifiers) -> Option<String> {
+    let name = button_name(button)?;
+    let mut s = String::new();
+    for (on, modifier) in [
+        (m.control, "Control+"),
+        (m.alt, "Alt+"),
+        (m.shift, "Shift+"),
+        (m.platform, "Super+"),
+    ] {
+        if on {
+            s.push_str(modifier);
+        }
+    }
+    s.push_str(name);
+    Some(s)
+}
+
+/// A stored combination's key, without its modifiers.
+fn key_of(keys: &str) -> &str {
+    keys.rsplit('+').next().unwrap_or(keys)
+}
+
+/// Whether `pressed` (a key with everything held) sets off `bound`. A held
+/// action needs its own modifiers among those held; the others need
+/// exactly theirs.
+fn sets_off(bound: &str, held: bool, pressed: &str) -> bool {
+    if !held {
+        return bound == pressed;
+    }
+    let (mut wanted, mut have) = (bound.rsplit('+'), pressed.rsplit('+'));
+    if wanted.next() != have.next() {
+        return false;
+    }
+    let have: Vec<&str> = have.collect();
+    wanted.all(|modifier| have.contains(&modifier))
+}
+
 /// 1.0.0's `isBareKey`: a combination without a modifier (and not a
 /// function key), so typing that key would set it off.
 pub fn bare(keys: &str) -> bool {
-    // Lock keys and Pause type nothing.
-    let typeless = matches!(keys, "CapsLock" | "ScrollLock" | "NumLock" | "Pause");
+    // Lock keys, Pause and mouse buttons type nothing.
+    let typeless = matches!(
+        keys,
+        "CapsLock" | "ScrollLock" | "NumLock" | "Pause" | "Mouse3" | "Mouse4" | "Mouse5"
+    );
     !keys.is_empty() && !keys.contains('+') && !typeless && {
         let f = keys.strip_prefix('F');
         !f.is_some_and(|n| (1..=2).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
     }
 }
 
+/// Whether a combination's key is one of the locks.
+pub fn lock_key(keys: &str) -> bool {
+    matches!(key_of(keys), "CapsLock" | "ScrollLock" | "NumLock")
+}
+
+#[cfg_attr(windows, allow(dead_code))]
 struct Grab {
     manager: GlobalHotKeyManager,
     keys: Vec<HotKey>,
@@ -92,6 +157,10 @@ pub struct Hotkeys {
     bound: Vec<(String, HotkeyAction)>,
     global: bool,
     grab: Option<Grab>,
+    /// Windows' keyboard and mouse hooks, and the task that runs what they
+    /// hear.
+    #[cfg(windows)]
+    hook: Option<(invid_taskbar::hotkeys::Hook, Task<()>)>,
     /// Shown under the setting: "System-wide", or why not.
     pub status: String,
     /// Why no combination is system-wide (the desktop offers no portal),
@@ -152,6 +221,10 @@ impl Hotkeys {
         self.bound = bound;
         self.global = settings.global_hotkeys;
         self.grab = None;
+        #[cfg(windows)]
+        {
+            self.hook = None;
+        }
         self.portal = None;
         self.portal_keys.clear();
         self.note = None;
@@ -171,6 +244,66 @@ impl Hotkeys {
             self.bind_portal(cx);
             return;
         }
+        #[cfg(windows)]
+        self.bind_hooks(cx);
+        #[cfg(not(windows))]
+        self.bind_manager(cx);
+    }
+
+    /// Binds every combination through Windows' keyboard and mouse hooks.
+    #[cfg(windows)]
+    fn bind_hooks(&mut self, cx: &mut Context<VoiceSession>) {
+        use invid_taskbar::hotkeys::{Combo, Hook, parse};
+        let mut combos = Vec::new();
+        let mut actions = Vec::new();
+        for (keys, action) in &self.bound {
+            match parse(keys) {
+                Some((modifiers, key)) => {
+                    combos.push(Combo {
+                        modifiers,
+                        key,
+                        held: action.held(),
+                    });
+                    actions.push(*action);
+                }
+                None if !self.failed.contains(keys) => self.failed.push(keys.clone()),
+                None => {}
+            }
+        }
+        let (send, mut heard) = futures_channel::mpsc::unbounded();
+        let hook = (!combos.is_empty())
+            .then(|| {
+                Hook::start(combos, move |index, pressed| {
+                    let _ = send.unbounded_send((index, pressed));
+                })
+            })
+            .flatten();
+        let Some(hook) = hook else {
+            self.status = "Global shortcuts unavailable · Invid must have focus".into();
+            return;
+        };
+        let task = cx.spawn(async move |this, cx| {
+            use futures_util::StreamExt;
+            while let Some((index, pressed)) = heard.next().await {
+                let Some(action) = actions.get(index).copied() else {
+                    continue;
+                };
+                if this
+                    .update(cx, |s, cx| s.hotkey(action, pressed, cx))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        self.hook = Some((hook, task));
+        self.status = "System-wide".into();
+    }
+
+    /// Binds every combination with the global-hotkey crate (X11).
+    #[cfg(not(windows))]
+    fn bind_manager(&mut self, cx: &mut Context<VoiceSession>) {
+        use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
         let Ok(manager) = GlobalHotKeyManager::new() else {
             self.status = "Global shortcuts unavailable · Invid must have focus".into();
             return;
@@ -351,48 +484,81 @@ impl Hotkeys {
 
     /// Whether keys are grabbed system-wide, so focus does not matter.
     pub fn system_wide(&self) -> bool {
-        self.grab.is_some() || !self.portal_keys.is_empty()
+        self.grabbed() || !self.portal_keys.is_empty()
+    }
+
+    /// Whether keys are heard system-wide by this app itself, not a portal.
+    fn grabbed(&self) -> bool {
+        #[cfg(windows)]
+        if self.hook.is_some() {
+            return true;
+        }
+        self.grab.is_some()
+    }
+
+    /// Whether a bound combination is heard system-wide, so the window
+    /// leaves it alone.
+    fn heard_elsewhere(&self, keys: &str) -> bool {
+        (self.grabbed() && !self.failed.iter().any(|f| f == keys))
+            || self.portal_keys.iter().any(|p| p == keys)
+    }
+
+    /// The actions a combination (a key or button with everything held)
+    /// sets off in the window.
+    fn pressed(&self, pressed: &str) -> Vec<HotkeyAction> {
+        self.bound
+            .iter()
+            .filter(|(keys, action)| {
+                sets_off(keys, action.held(), pressed) && !self.heard_elsewhere(keys)
+            })
+            .map(|(_, a)| *a)
+            .collect()
+    }
+
+    /// The actions that end as a key or button (without modifiers) goes up
+    /// in the window.
+    fn released(&self, key: &str) -> Vec<HotkeyAction> {
+        self.bound
+            .iter()
+            .filter(|(keys, action)| {
+                key_of(keys) == key && self.down.contains(action) && !self.heard_elsewhere(keys)
+            })
+            .map(|(_, action)| *action)
+            .collect()
+    }
+
+    /// A mouse button pressed or let go in the window: the actions bound
+    /// to it, as [`Hotkeys::key`] and [`Hotkeys::key_up`].
+    pub fn button(
+        &self,
+        button: gpui::MouseButton,
+        modifiers: gpui::Modifiers,
+        pressed: bool,
+    ) -> Vec<HotkeyAction> {
+        match (pressed, button_name(button)) {
+            (_, None) => Vec::new(),
+            (true, _) => button_shortcut(button, modifiers)
+                .map(|s| self.pressed(&s))
+                .unwrap_or_default(),
+            (false, Some(name)) => self.released(name),
+        }
     }
 
     /// A key pressed in the window: the actions bound to it (each runs,
     /// as 1.0.0 ran them), when the system-wide grab does not already see
     /// it.
     pub fn key(&self, k: &Keystroke) -> Vec<HotkeyAction> {
-        let Some(s) = shortcut(k) else {
-            return Vec::new();
-        };
-        let grabbed = self
-            .grab
-            .as_ref()
-            .is_some_and(|_| !self.failed.contains(&s));
-        if grabbed || self.portal_keys.contains(&s) {
-            return Vec::new();
-        }
-        self.bound
-            .iter()
-            .filter(|(keys, _)| *keys == s)
-            .map(|(_, a)| *a)
-            .collect()
+        shortcut(k).map(|s| self.pressed(&s)).unwrap_or_default()
     }
 
     /// Release the physical key even if its modifiers were released first.
     pub fn key_up(&self, k: &Keystroke) -> Vec<HotkeyAction> {
-        let Some(key) = shortcut(&Keystroke {
+        shortcut(&Keystroke {
             modifiers: Default::default(),
             ..k.clone()
-        }) else {
-            return self.key(k);
-        };
-        self.bound
-            .iter()
-            .filter(|(keys, action)| {
-                keys.rsplit('+').next() == Some(key.as_str())
-                    && self.down.contains(action)
-                    && !self.portal_keys.contains(keys)
-                    && (self.grab.is_none() || self.failed.contains(keys))
-            })
-            .map(|(_, action)| *action)
-            .collect()
+        })
+        .map(|key| self.released(&key))
+        .unwrap_or_default()
     }
 
     /// The push-to-mute key is held (1.0.0's `pushMuted`).
@@ -522,6 +688,12 @@ impl VoiceSession {
 
     /// Binds the hotkeys the saved settings name.
     pub fn bind_hotkeys(&mut self, cx: &mut Context<Self>) {
+        // Only while connected: nothing listens for keys, or keeps Caps
+        // Lock from its lock, once the server is left.
+        if !self.connecting_or_connected() {
+            self.unbind_hotkeys();
+            return;
+        }
         let Some(profile) = self.profile().cloned() else {
             return;
         };
@@ -536,6 +708,17 @@ impl VoiceSession {
         let mut hotkeys = std::mem::take(&mut self.hotkeys);
         hotkeys.apply(&settings, &ptt, activation, cx);
         self.hotkeys = hotkeys;
+    }
+
+    /// Lets go of every hotkey, as after a disconnect.
+    pub fn unbind_hotkeys(&mut self) {
+        if self.hotkeys.bound.is_empty() && !self.hotkeys.status.is_empty() {
+            return;
+        }
+        self.hotkeys = Hotkeys {
+            status: "Starts when you connect to a server".into(),
+            ..Default::default()
+        };
     }
 
     /// The window lost the focus: keys held in it are let go of, so push to
@@ -616,6 +799,105 @@ mod tests {
                 Some(stored)
             );
         }
+    }
+
+    #[test]
+    fn push_to_talk_starts_with_other_modifiers_held_and_ends_with_its_key() {
+        let mut hotkeys = Hotkeys {
+            bound: vec![
+                ("CapsLock".into(), HotkeyAction::PushToTalk),
+                ("CapsLock".into(), HotkeyAction::ToggleMute),
+                ("Alt+KeyV".into(), HotkeyAction::PushToMute),
+            ],
+            ..Default::default()
+        };
+        let stroke = |s: &str| Keystroke::parse_with_os(s, gpui::OperatingSystem::Linux).unwrap();
+        // Alone, both; with Alt or Shift held, push to talk still starts
+        // and the toggle (which needs exactly its modifiers) doesn't.
+        assert_eq!(
+            hotkeys.key(&stroke("caps_lock")),
+            [HotkeyAction::PushToTalk, HotkeyAction::ToggleMute]
+        );
+        for held in [
+            "alt-caps_lock",
+            "shift-caps_lock",
+            "ctrl-alt-shift-caps_lock",
+        ] {
+            assert_eq!(hotkeys.key(&stroke(held)), [HotkeyAction::PushToTalk]);
+        }
+        // A held action still needs its own modifiers.
+        assert!(hotkeys.key(&stroke("v")).is_empty());
+        assert!(hotkeys.key(&stroke("shift-v")).is_empty());
+        assert_eq!(
+            hotkeys.key(&stroke("alt-shift-v")),
+            [HotkeyAction::PushToMute]
+        );
+        // Other keys going up don't end it; its own key does, whatever is
+        // held by then.
+        hotkeys.mark(HotkeyAction::PushToTalk, true);
+        assert!(hotkeys.key_up(&stroke("w")).is_empty());
+        assert!(hotkeys.key_up(&stroke("alt-v")).is_empty());
+        assert_eq!(
+            hotkeys.key_up(&stroke("alt-caps_lock")),
+            [HotkeyAction::PushToTalk]
+        );
+    }
+
+    #[test]
+    fn mouse_buttons_bind_like_keys() {
+        use gpui::{Modifiers, MouseButton, NavigationDirection};
+        let back = MouseButton::Navigate(NavigationDirection::Back);
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            button_shortcut(back, Modifiers::default()).as_deref(),
+            Some("Mouse4")
+        );
+        assert_eq!(button_shortcut(back, alt).as_deref(), Some("Alt+Mouse4"));
+        assert_eq!(
+            button_shortcut(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                Modifiers::default()
+            )
+            .as_deref(),
+            Some("Mouse5")
+        );
+        assert_eq!(
+            button_shortcut(MouseButton::Middle, Modifiers::default()).as_deref(),
+            Some("Mouse3")
+        );
+        assert!(button_shortcut(MouseButton::Left, alt).is_none());
+        assert!(button_shortcut(MouseButton::Right, alt).is_none());
+        for name in ["Mouse3", "Mouse4", "Alt+Mouse5"] {
+            assert!(invid_core::voice_settings::keys_ok(name));
+        }
+        assert!(!bare("Mouse4") && !lock_key("Mouse4") && lock_key("Alt+CapsLock"));
+        assert_eq!(
+            super::super::model::hotkey_label("Alt+Mouse4"),
+            "Alt + Mouse 4"
+        );
+        assert_eq!(super::super::model::hotkey_label("Mouse3"), "Middle mouse");
+
+        let mut hotkeys = Hotkeys {
+            bound: vec![
+                ("Mouse4".into(), HotkeyAction::PushToTalk),
+                ("Mouse5".into(), HotkeyAction::ToggleMute),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(hotkeys.button(back, alt, true), [HotkeyAction::PushToTalk]);
+        assert!(hotkeys.button(MouseButton::Left, alt, true).is_empty());
+        hotkeys.mark(HotkeyAction::PushToTalk, true);
+        assert_eq!(hotkeys.button(back, alt, false), [HotkeyAction::PushToTalk]);
+        // A toggle needs exactly its modifiers.
+        let forward = MouseButton::Navigate(NavigationDirection::Forward);
+        assert!(hotkeys.button(forward, alt, true).is_empty());
+        assert_eq!(
+            hotkeys.button(forward, Modifiers::default(), true),
+            [HotkeyAction::ToggleMute]
+        );
     }
 
     #[test]

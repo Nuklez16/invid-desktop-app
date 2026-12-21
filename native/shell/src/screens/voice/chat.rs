@@ -842,7 +842,7 @@ impl Chat {
                 let name = super::stage::name_of(view, s.controller_id);
                 return refuse(format!("{name} is in control of Watch together."), cx);
             }
-            for op in s.stop() {
+            for op in s.stop(view.community.server.has(invid_core::watch::STOP)) {
                 session.send(Command::Together(op));
             }
             return true;
@@ -4068,6 +4068,24 @@ mod tests {
             ]
         );
         assert!(sent(&chat, cx).is_empty());
+        assert_eq!(text(&chat, cx), "");
+    }
+
+    #[gpui::test]
+    fn watch_stop_asks_a_server_that_can_to_end_it(cx: &mut TestAppContext) {
+        use invid_core::watch::Op;
+        let (chat, cx) = open_in("voice-watch-queue", cx);
+        has_watch(&chat, cx);
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, _| {
+                let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+                view.community.server.features.push("watch.stop".into());
+            })
+        });
+        cx.simulate_input("/watch stop");
+        cx.simulate_keystrokes("enter");
+        let asked = chat.read_with(cx, |c, cx| c.session.read(cx).together.borrow().clone());
+        assert_eq!(asked, [Op::Stop]);
         assert_eq!(text(&chat, cx), "");
     }
 

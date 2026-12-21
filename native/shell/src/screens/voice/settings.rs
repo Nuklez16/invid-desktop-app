@@ -1381,7 +1381,7 @@ impl VoicePrefs {
                 .unwrap_or(0);
             let capturing = self.capturing == Some(index);
             let keys_text = if capturing {
-                "Press keys…".to_string()
+                "Press keys or a mouse button…".to_string()
             } else if row.keys.is_empty() {
                 "Not set".to_string()
             } else {
@@ -1407,7 +1407,17 @@ impl VoicePrefs {
                 ));
             }
             if global && hotkeys::bare(&row.keys) {
-                notes.push("A single key is taken from other apps while you are connected. Pick a key you don't type with, or add Ctrl, Alt or Shift.".into());
+                notes.push(if cfg!(windows) {
+                    "A single key also sets this off while you type, in any app. Pick a key you don't type with, or add Ctrl, Alt or Shift.".into()
+                } else {
+                    "A single key is taken from other apps while you are connected. Pick a key you don't type with, or add Ctrl, Alt or Shift.".into()
+                });
+            }
+            if cfg!(windows) && global && hotkeys::lock_key(&row.keys) {
+                notes.push(format!(
+                    "While you are connected, {} doesn't switch its lock when it sets this off.",
+                    model::hotkey_label(row.keys.rsplit('+').next().unwrap_or_default())
+                ));
             }
             let edit = rows.clone();
             let remove = rows.clone();
@@ -1596,12 +1606,33 @@ impl VoicePrefs {
         self.capture(&keystroke, cx);
     }
 
+    /// A mouse button pressed while a row records: the middle button or a
+    /// side button sets the row's keys. Left and right stay the app's own.
+    fn record_button(
+        &mut self,
+        event: &gpui::MouseDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.capturing.is_none() {
+            return;
+        }
+        if let Some(keys) = hotkeys::button_shortcut(event.button, event.modifiers) {
+            cx.stop_propagation();
+            self.capture_keys(keys, cx);
+        }
+    }
+
     /// Sets the recording row to `keystroke`, if it makes a shortcut.
     fn capture(&mut self, keystroke: &gpui::Keystroke, cx: &mut Context<Self>) {
+        if let Some(keys) = hotkeys::shortcut(keystroke) {
+            self.capture_keys(keys, cx);
+        }
+    }
+
+    /// Sets the recording row to a stored combination.
+    fn capture_keys(&mut self, keys: String, cx: &mut Context<Self>) {
         let Some(index) = self.capturing else { return };
-        let Some(keys) = hotkeys::shortcut(keystroke) else {
-            return;
-        };
         let Some(store) = self.store(cx) else { return };
         let mut rows = store.voice().rows(&self.audio(cx).ptt_key);
         if let Some(row) = rows.get_mut(index) {
@@ -2009,6 +2040,7 @@ impl Render for VoicePrefs {
             .id("voice-settings")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::record))
+            .on_any_mouse_down(cx.listener(Self::record_button))
             .on_modifiers_changed(cx.listener(Self::record_caps_lock))
             .w_full()
             .child(body)

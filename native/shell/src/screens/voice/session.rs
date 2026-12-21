@@ -225,6 +225,13 @@ impl VoiceSession {
         let pictures = cx.new(|_| Pictures::new(Some(discovery.avatars())));
         let sounds = Some(Sounds::new(&profile));
         let mut this = Self::blank(pictures, cx);
+        // Hotkeys last as long as the connection, however it ends.
+        cx.observe_self(|this, _| {
+            if !this.connecting_or_connected() {
+                this.unbind_hotkeys();
+            }
+        })
+        .detach();
         this.sounds = sounds;
         // No window yet (a launch into the tray): the screen says when it has the focus.
         this.focused = false;
@@ -528,6 +535,11 @@ impl VoiceSession {
     }
 
     // ---- Talking to the core ------------------------------------------------
+
+    /// Whether a server connection is open or being opened.
+    pub fn connecting_or_connected(&self) -> bool {
+        self.live.is_some()
+    }
 
     /// Sends a command over the live session; nothing happens without one.
     pub fn send(&self, command: Command) {

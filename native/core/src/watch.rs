@@ -246,11 +246,15 @@ impl Session {
         self.viewers.contains(&user)
     }
 
-    /// What the person in control asks to stop the session for everyone:
-    /// the queue is emptied from its end, so nothing queued starts
-    /// meanwhile, the current item is skipped, and they leave. Once nobody
-    /// watches, the server ends the session.
-    pub fn stop(&self) -> Vec<Op> {
+    /// What the person in control asks to stop the session for everyone.
+    /// A server with `watch.stop` (`ends`) ends it at once. An older one is
+    /// asked for the nearest thing: the queue is emptied from its end, so
+    /// nothing queued starts meanwhile, the current item is skipped, and
+    /// they leave. The others stay on an empty session there.
+    pub fn stop(&self, ends: bool) -> Vec<Op> {
+        if ends {
+            return vec![Op::Stop];
+        }
         let mut ops: Vec<Op> = (self.queue.iter().rev())
             .map(|item| Op::Remove(item.id.clone()))
             .collect();
@@ -360,7 +364,10 @@ const NOTICES: usize = 20;
 /// Something to ask of the voice channel's session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
-    Add { url: String, title: String },
+    Add {
+        url: String,
+        title: String,
+    },
     Join,
     Leave,
     Play(u64),
@@ -372,6 +379,8 @@ pub enum Op {
     Move(String, usize),
     HandOver(u64),
     Take,
+    /// Ends the session for everyone (servers with `watch.stop`).
+    Stop,
 }
 
 impl Op {
@@ -390,6 +399,7 @@ impl Op {
             Op::Move(item, index) => json!({"op":"watch.move","itemId":item,"index":index}),
             Op::HandOver(user) => json!({"op":"watch.handover","userId":user}),
             Op::Take => json!({"op":"watch.take"}),
+            Op::Stop => json!({"op":"watch.stop"}),
         }
     }
 
@@ -412,11 +422,16 @@ impl Op {
             }
             (Op::HandOver(_), "invalid") => "They aren't watching any more.".into(),
             (_, "rate_limited" | "slow_down") => "Too fast. Try again in a moment.".into(),
+            (Op::Stop, "not_found") => "Nothing is playing in Watch together.".into(),
             (_, "not_found") => "Join a voice channel to watch together.".into(),
             _ => "The server refused that.".into(),
         }
     }
 }
+
+/// The server feature that lets the person in control end a session for
+/// everyone ([`Op::Stop`]).
+pub const STOP: &str = "watch.stop";
 
 /// How far a player may drift from the shared position before it jumps.
 pub const DRIFT_MS: u64 = 1_500;
@@ -436,8 +451,10 @@ mod tests {
             queue: vec![item("w2"), item("w3")],
             ..Default::default()
         };
+        assert_eq!(session.stop(true), [Op::Stop]);
+        assert_eq!(Op::Stop.record(), json!({"op":"watch.stop"}));
         assert_eq!(
-            session.stop(),
+            session.stop(false),
             [
                 Op::Remove("w3".into()),
                 Op::Remove("w2".into()),
@@ -445,7 +462,7 @@ mod tests {
                 Op::Leave
             ]
         );
-        assert_eq!(Session::default().stop(), [Op::Skip, Op::Leave]);
+        assert_eq!(Session::default().stop(false), [Op::Skip, Op::Leave]);
     }
 
     fn yt(id: &str) -> Option<Media> {

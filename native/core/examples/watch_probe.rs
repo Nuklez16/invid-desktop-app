@@ -270,8 +270,9 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
         .await?;
     println!("Handed");
 
-    // The person in control stops it for everyone: nothing plays, the
-    // queue is empty, and they are out. The last viewer leaving ends it.
+    // The person in control stops it for everyone. A server with
+    // `watch.stop` ends the session at once. On an older one nothing plays,
+    // the queue is empty and they are out; the last viewer leaving ends it.
     for title in ["One", "Two", "Three"] {
         a.ask(Op::Add {
             url: media.url.clone(),
@@ -288,7 +289,8 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     })
     .await?;
     let refused = a.view.voice.watch.refusal.clone();
-    for op in session(&a.view).unwrap().stop() {
+    let ends = a.view.community.server.has(invid_core::watch::STOP);
+    for op in session(&a.view).unwrap().stop(ends) {
         a.ask(op);
     }
     let stopped = move |s: &Session| {
@@ -298,17 +300,22 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
             && s.viewers == [second]
             && s.controller_id == second
     };
-    b.until("stopped at b", |v| session(v).is_some_and(|s| stopped(&s)))
-        .await?;
-    a.until("stopped at a", |v| session(v).is_some_and(|s| stopped(&s)))
+    if ends {
+        b.until("ended at b", |v| v.voice.watch.session.is_none())
+            .await?;
+    } else {
+        b.until("stopped at b", |v| session(v).is_some_and(|s| stopped(&s)))
+            .await?;
+        a.until("stopped at a", |v| session(v).is_some_and(|s| stopped(&s)))
+            .await?;
+        b.ask(Op::Leave);
+    }
+    a.until("the end after a stop", |v| v.voice.watch.session.is_none())
         .await?;
     if a.view.voice.watch.refusal != refused {
         return Err(Error::Invalid);
     }
-    b.ask(Op::Leave);
-    a.until("the end after a stop", |v| v.voice.watch.session.is_none())
-        .await?;
-    println!("Stopped");
+    println!("{}", if ends { "Ended" } else { "Stopped" });
     a.feed.disconnect().await?;
     b.feed.disconnect().await
 }
