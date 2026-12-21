@@ -432,6 +432,10 @@ pub struct Messenger {
     list: Option<Task<()>>,
     pub friends: Vec<Person>,
     pub requests: Vec<Request>,
+    /// Friends and requests have loaded once; until then Friends shows
+    /// "Loading friends", or `people_error` when the last try failed.
+    pub people_loaded: bool,
+    pub people_error: Option<Error>,
     people: Option<Task<()>>,
     pub summary: Summary,
     summary_poll: Option<Task<()>>,
@@ -525,6 +529,7 @@ impl Messenger {
         this.rows = Some(rows);
         this.friends = people.friends;
         this.requests = people.requests;
+        this.people_loaded = true;
         this.ready = true;
         this
     }
@@ -552,6 +557,8 @@ impl Messenger {
             list: None,
             friends: Vec::new(),
             requests: Vec::new(),
+            people_loaded: false,
+            people_error: None,
             people: None,
             summary: Summary::default(),
             summary_poll: None,
@@ -651,22 +658,26 @@ impl Messenger {
         let mut poll = inbox.watch_people();
         self.people = Some(cx.spawn(async move |this, cx| {
             while let Some(result) = poll.next().await {
-                let alive = this.update(cx, |m, cx| {
-                    match result {
-                        Ok(people) => {
-                            m.friends = people.friends;
-                            m.requests = people.requests;
-                        }
-                        Err(Error::SignedOut) => m.signed_out(cx),
-                        Err(_) => {}
-                    }
-                    cx.notify();
-                });
+                let alive = this.update(cx, |m, cx| m.people_arrived(result, cx));
                 if alive.is_err() {
                     break;
                 }
             }
         }));
+    }
+
+    fn people_arrived(&mut self, result: Result<People, Error>, cx: &mut Context<Self>) {
+        match result {
+            Ok(people) => {
+                self.friends = people.friends;
+                self.requests = people.requests;
+                self.people_loaded = true;
+                self.people_error = None;
+            }
+            Err(Error::SignedOut) => self.signed_out(cx),
+            Err(error) => self.people_error = Some(error),
+        }
+        cx.notify();
     }
 
     fn watch_summary(&mut self, cx: &mut Context<Self>) {
@@ -987,8 +998,10 @@ impl Messenger {
     }
 
     pub fn reload_people(&mut self, cx: &mut Context<Self>) {
+        self.people_error = None;
         self.watch_people(cx);
         self.watch_summary(cx);
+        cx.notify();
     }
 
     pub fn go_home(&mut self, cx: &mut Context<Self>) {
@@ -1320,6 +1333,28 @@ mod tests {
         messenger.update(cx, |m, cx| m.signed_out(cx));
         cx.run_until_parked();
         assert!(heard.borrow().contains(&MessengerEvent::SignedOut));
+    }
+
+    #[gpui::test]
+    fn friends_say_they_are_loading_or_why_they_could_not(cx: &mut gpui::TestAppContext) {
+        let state = cx.new(|_| AppState::default());
+        let me = User {
+            id: 7,
+            username: "sam".into(),
+        };
+        let messenger =
+            cx.new(|cx| Messenger::fixture(me, state, Vec::new(), Default::default(), cx));
+        messenger.update(cx, |m, cx| {
+            m.people_loaded = false;
+            m.people_arrived(Err(Error::Network), cx);
+            assert!(!m.people_loaded);
+            assert_eq!(m.people_error, Some(Error::Network));
+            // Try again clears the failure while it asks.
+            m.reload_people(cx);
+            assert_eq!(m.people_error, None);
+            m.people_arrived(Ok(People::default()), cx);
+            assert!(m.people_loaded && m.people_error.is_none());
+        });
     }
 
     #[test]

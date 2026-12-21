@@ -1450,6 +1450,7 @@ impl VoiceScreen {
             })
             .on_click(move |event: &gpui::ClickEvent, window, cx| {
                 crate::screens::messages::profile_card::show(
+                    format!("vmember-{id}"),
                     id,
                     profile_name.clone(),
                     Some(profile_status.clone()),

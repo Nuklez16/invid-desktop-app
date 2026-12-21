@@ -170,7 +170,9 @@ pub struct VoiceSession {
     /// The channel whose text is shown.
     selected: Option<String>,
     pub flow: Option<Flow>,
-    pub drafts: HashMap<String, String>,
+    /// Unsent text per channel, by the server's address and the channel:
+    /// two servers may use the same channel ids.
+    pub drafts: HashMap<(String, String), String>,
     pub pictures: gpui::Entity<Pictures>,
     pub(super) sounds: Option<Sounds>,
     pub hotkeys: super::hotkeys::Hotkeys,
@@ -208,6 +210,8 @@ pub struct VoiceSession {
     pub thread_lists: std::cell::RefCell<Vec<(String, bool)>>,
     #[cfg(test)]
     pub unpins: std::cell::RefCell<Vec<(String, u64)>>,
+    #[cfg(test)]
+    pub deletes: std::cell::RefCell<Vec<(String, u64)>>,
     /// Watch together requests asked for, for tests.
     #[cfg(test)]
     pub together: std::cell::RefCell<Vec<invid_core::watch::Op>>,
@@ -279,6 +283,8 @@ impl VoiceSession {
             thread_lists: Default::default(),
             #[cfg(test)]
             unpins: Default::default(),
+            #[cfg(test)]
+            deletes: Default::default(),
             #[cfg(test)]
             together: Default::default(),
             #[cfg(test)]
@@ -425,6 +431,12 @@ impl VoiceSession {
             .unwrap_or_default()
     }
 
+    /// The live server's address.
+    pub fn live_address(&self) -> Option<String> {
+        let live = self.live.as_ref()?;
+        self.saved.get(live.index).map(|s| s.address.clone())
+    }
+
     /// The name of the server on screen.
     pub fn viewed_name(&self) -> String {
         if self.here() {
@@ -549,6 +561,10 @@ impl VoiceSession {
         #[cfg(test)]
         if let Command::ActText(channel, id, invid_core::text::Action::Pin(false)) = &command {
             self.unpins.borrow_mut().push((channel.clone(), *id));
+        }
+        #[cfg(test)]
+        if let Command::ActText(channel, id, invid_core::text::Action::Delete) = &command {
+            self.deletes.borrow_mut().push((channel.clone(), *id));
         }
         #[cfg(test)]
         if let Command::Threads(channel, invid_core::text::Threads::List(archived)) = &command {

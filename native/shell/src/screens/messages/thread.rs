@@ -960,7 +960,8 @@ impl ThreadView {
         cx.notify();
     }
 
-    /// Keys in the message box: the mention picker's, then Escape for the banner.
+    /// Keys in the message box: the mention picker's, then Escape for the
+    /// banner, and Up in an empty box to edit the last message.
     fn composer_key(&mut self, key: FieldKey, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if let Some(m) = &mut self.mention {
             let n = m.people.len();
@@ -998,7 +999,26 @@ impl ThreadView {
             });
             return true;
         }
+        if key == FieldKey::Up {
+            // The box is busy with the key: edit it after.
+            let view = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                let _ = view.update(cx, |t, cx| t.edit_last(window, cx));
+            });
+        }
         false
+    }
+
+    /// Up in an empty box, replying to or editing nothing: edits the last
+    /// message of one's own, as voice chat does.
+    fn edit_last(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.banner.is_some() || self.blocked() || !self.composer_text(cx).is_empty() {
+            return;
+        }
+        let me = self.me(cx);
+        if let Some(m) = logic::last_editable(&self.entries, me).cloned() {
+            self.start_edit(m, window, cx);
+        }
     }
 
     fn cancel_banner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2030,6 +2050,7 @@ impl ThreadView {
         });
         let meta = head.then(|| {
             let profile_name = author.clone();
+            let message_id = m.id;
             let status = self
                 .thread
                 .as_ref()
@@ -2065,6 +2086,7 @@ impl ThreadView {
                                 })
                                 .on_click(move |event, window, cx| {
                                     super::profile_card::show(
+                                        format!("dm-author-{message_id}"),
                                         id,
                                         profile_name.clone(),
                                         status.clone(),
@@ -2278,6 +2300,7 @@ impl ThreadView {
                     cx,
                 );
                 let ring = crate::ui::focus::visible(&handle, window);
+                let label = SharedString::from(format!("React {emoji}"));
                 div()
                     .id(("toolbar-emoji", r))
                     .track_focus(&handle)
@@ -2286,7 +2309,8 @@ impl ThreadView {
                         d.child(crate::ui::focus::ring(theme::RADIUS_CONTROL))
                     })
                     .role(gpui::Role::Button)
-                    .aria_label(SharedString::from(format!("React {emoji}")))
+                    .aria_label(label.clone())
+                    .tooltip(tooltip(label))
                     .flex()
                     .items_center()
                     .justify_center()

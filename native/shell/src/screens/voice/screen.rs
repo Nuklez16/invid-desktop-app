@@ -252,6 +252,11 @@ impl VoiceScreen {
             window,
             |this: &mut Self, _, event: &super::chat::ChatEvent, window, cx| match event {
                 super::chat::ChatEvent::LeaveServer => this.ask_leave(cx),
+                super::chat::ChatEvent::DeleteMessage { channel, id } => this.open_confirm(
+                    Confirm::delete_message(),
+                    ConfirmRun::DeleteMessage(channel.clone(), *id),
+                    cx,
+                ),
                 super::chat::ChatEvent::CreateThread { channel, message, name } => {
                 let note = match message {
                     Some(_) => "The thread starts from this message, in its own conversation beside the channel.".to_string(),

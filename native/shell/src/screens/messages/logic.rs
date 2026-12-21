@@ -894,6 +894,17 @@ pub struct MessageMenuContext {
     pub selection: bool,
 }
 
+/// The message Up in an empty box edits: the newest of one's own that the
+/// menu would offer to edit (sent, not deleted, with text).
+pub fn last_editable(entries: &[Entry], me: u64) -> Option<&Message> {
+    entries
+        .iter()
+        .rev()
+        .filter(|e| !e.sending)
+        .map(|e| &e.message)
+        .find(|m| !m.system && !m.deleted && m.sender_id == Some(me) && !m.text.is_empty())
+}
+
 /// The message's right-click menu and the toolbar's More (`messageMenu`).
 pub fn message_menu(entry: &Entry, at: MessageMenuContext) -> Vec<MenuEntry<MessageAction>> {
     let m = &entry.message;
@@ -1683,6 +1694,22 @@ mod tests {
             ..mine
         };
         assert!(message_menu(&sending, at).is_empty());
+    }
+
+    #[test]
+    fn up_edits_the_newest_of_ones_own_messages_with_text() {
+        let mut e = entries(vec![message(1, 9, 1), message(2, 9, 2), message(3, 2, 3)]);
+        assert_eq!(last_editable(&e, 9).map(|m| m.id), Some(2));
+        // Not one still sending, deleted, or with only a photo.
+        e[1].message.text.clear();
+        assert_eq!(last_editable(&e, 9).map(|m| m.id), Some(1));
+        e.push(Entry {
+            message: message(4, 9, 4),
+            sending: true,
+        });
+        e[0].message.deleted = true;
+        assert_eq!(last_editable(&e, 9).map(|m| m.id), None);
+        assert_eq!(last_editable(&e, 2).map(|m| m.id), Some(3));
     }
 
     #[test]

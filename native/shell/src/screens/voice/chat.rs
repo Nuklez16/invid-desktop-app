@@ -180,6 +180,8 @@ pub struct Chat {
     pub(super) members_shape: std::cell::RefCell<Vec<u64>>,
     /// The channel and messages the list was last told about.
     shown: Option<String>,
+    /// The address of the server whose channel is shown.
+    server: Option<String>,
     /// The newest message this channel was marked read up to from here.
     marked: Option<(String, u64)>,
     /// Earlier messages just loaded, fading in.
@@ -329,6 +331,7 @@ impl Chat {
             send_lit: false,
             members_shape: Default::default(),
             shown: None,
+            server: None,
             marked: None,
             fresh: Default::default(),
             shift: Default::default(),
@@ -392,6 +395,11 @@ impl Chat {
             self.log_seen = 0;
             self.log_cleared = 0;
         }
+        // The log open counts nothing: what it lists is seen.
+        if self.panel == Some(Panel::Log) {
+            self.log_seen = view.board.log.entries.back().map_or(0, |e| e.seq as usize);
+        }
+        let server = session.live_address();
         let text = &view.text;
         let open = text.channel.clone();
         // Opening the channel on screen, once.
@@ -406,9 +414,17 @@ impl Chat {
         } else {
             Arc::new(Vec::new())
         };
-        if open != self.shown {
-            let left = std::mem::replace(&mut self.shown, open.clone());
-            self.switch_draft(left, open.as_deref(), cx);
+        if open != self.shown || server != self.server {
+            let key = |server: &Option<String>, channel: Option<String>| {
+                Some((server.clone()?, channel?))
+            };
+            let left = key(
+                &self.server,
+                std::mem::replace(&mut self.shown, open.clone()),
+            );
+            let opened = key(&server, open.clone());
+            self.server = server;
+            self.switch_draft(left, opened, cx);
             self.write = Write::New;
             self.files.clear();
             self.outgoing = None;
@@ -575,11 +591,16 @@ impl Chat {
         cx.notify();
     }
 
-    /// Another channel's text is open: what was typed is kept as the draft
-    /// of the channel left, and the draft of the one opened goes in the
-    /// box. An edit in progress ends first; the draft from before it is
-    /// what is kept.
-    fn switch_draft(&mut self, left: Option<String>, opened: Option<&str>, cx: &mut Context<Self>) {
+    /// Another channel's text is open, on this server or another: what was
+    /// typed is kept as the draft of the channel left, and the draft of the
+    /// one opened goes in the box. An edit in progress ends first; the
+    /// draft from before it is what is kept.
+    fn switch_draft(
+        &mut self,
+        left: Option<(String, String)>,
+        opened: Option<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
         let typed = match self.kept_draft.take() {
             Some(kept) if matches!(self.write, Write::Edit(_)) => kept,
             _ => self.composer.read(cx).value().to_owned(),
@@ -593,7 +614,7 @@ impl Chat {
                 }
             }
             opened
-                .and_then(|c| s.drafts.get(c).cloned())
+                .and_then(|c| s.drafts.get(&c).cloned())
                 .unwrap_or_default()
         });
         if draft != self.composer.read(cx).value() {
@@ -761,6 +782,15 @@ impl Chat {
         };
         let typed = self.composer.read(cx).value().to_owned();
         let body = typed.trim().to_owned();
+        if body.is_empty()
+            && let Write::Edit(id) = self.write
+        {
+            // Edited down to nothing: the edit ends and deleting the
+            // message is offered instead, as Discord does.
+            self.cancel_write(cx);
+            cx.emit(ChatEvent::DeleteMessage { channel, id });
+            return;
+        }
         if body.is_empty() && self.files.is_empty() {
             return;
         }
@@ -1131,6 +1161,19 @@ impl Chat {
         }
     }
 
+    /// Deletes a message once the person confirms, as the DM thread does:
+    /// holding Shift skips the question.
+    fn delete(&mut self, id: u64, skip: bool, cx: &mut Context<Self>) {
+        let Some(channel) = self.shown.clone() else {
+            return;
+        };
+        if skip {
+            self.act(id, Action::Delete, cx);
+        } else {
+            cx.emit(ChatEvent::DeleteMessage { channel, id });
+        }
+    }
+
     fn react(&self, m: &Message, emoji: &str, cx: &mut Context<Self>) {
         let mine = m.reactions.iter().any(|(e, _, me)| e == emoji && *me);
         self.act(
@@ -1266,8 +1309,9 @@ impl Chat {
             let delete = this.clone();
             items.push(Item::Separator);
             items.push(
-                Item::action("Delete message", move |_, cx| {
-                    delete.update(cx, |c, cx| c.act(id, Action::Delete, cx))
+                Item::action("Delete message", move |window, cx| {
+                    let shift = window.modifiers().shift;
+                    delete.update(cx, |c, cx| c.delete(id, shift, cx))
                 })
                 .icon("delete")
                 .danger(true),
@@ -1497,8 +1541,9 @@ impl Chat {
         let id = channel.id.to_owned();
         let members_list = view.community.server.has("members.list");
         let leave = view.community.server.has("member.leave");
-        // A muted feed counts nothing, whenever it was muted.
-        let new_in_log = if self.log_prefs.muted {
+        // A muted feed counts nothing, whenever it was muted, and the log
+        // open counts nothing either.
+        let new_in_log = if self.log_prefs.muted || self.panel == Some(Panel::Log) {
             0
         } else {
             view.board
@@ -2284,6 +2329,7 @@ impl Chat {
                                                         })
                                                         .on_click(move |event, window, cx| {
                                                             crate::screens::messages::profile_card::show(
+                                                                format!("channel-author-{id}"),
                                                                 author_id, author_name.clone(), author_status.clone(),
                                                                 picture.clone(), event, window, cx,
                                                             );
@@ -3103,6 +3149,7 @@ impl Chat {
         if view.text.can_react {
             for (i, emoji) in lines::QUICK_REACTIONS.iter().enumerate() {
                 let message = m.clone();
+                let label = SharedString::from(format!("React with {}", lines::emoji_label(emoji)));
                 bar = bar.child(
                     div()
                         .id(("vtool-emoji", id * 4 + i))
@@ -3114,10 +3161,8 @@ impl Chat {
                         .rounded(theme::RADIUS_CONTROL)
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::OVERLAY))
-                        .aria_label(SharedString::from(format!(
-                            "React with {}",
-                            lines::emoji_label(emoji)
-                        )))
+                        .aria_label(label.clone())
+                        .tooltip(crate::ui::tooltip(label))
                         .on_click(
                             cx.listener(move |this, _, _, cx| this.react(&message, emoji, cx)),
                         )
@@ -3653,6 +3698,11 @@ impl Chat {
 
 pub enum ChatEvent {
     LeaveServer,
+    /// Asks to delete a message in a channel (`ConfirmRun::DeleteMessage`).
+    DeleteMessage {
+        channel: String,
+        id: u64,
+    },
     /// `CreateThreadDialog`, from a message or not.
     CreateThread {
         channel: String,
@@ -4611,5 +4661,116 @@ mod tests {
                 .iter()
                 .all(|(_, w)| *w == Write::Edit(mine.id))
         );
+        // Another server with the same channel ids keeps drafts of its own.
+        let server = |index: usize, chat: &Entity<Chat>, cx: &mut VisualTestContext| {
+            chat.update(cx, |c, cx| {
+                c.session.update(cx, |s, cx| {
+                    s.live.as_mut().unwrap().index = index;
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+        };
+        server(1, &chat, cx);
+        assert_eq!(text(&chat, cx), "");
+        cx.simulate_input("for the other lobby");
+        server(0, &chat, cx);
+        assert_eq!(text(&chat, cx), "for the lobby");
+        server(1, &chat, cx);
+        assert_eq!(text(&chat, cx), "for the other lobby");
+    }
+
+    /// The Delete message asks made so far.
+    fn delete_asks(
+        chat: &Entity<Chat>,
+        cx: &mut VisualTestContext,
+    ) -> std::rc::Rc<std::cell::RefCell<Vec<(String, u64)>>> {
+        let asks = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = asks.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(chat, move |_, event: &ChatEvent, _| {
+                if let ChatEvent::DeleteMessage { channel, id } = event {
+                    log.borrow_mut().push((channel.clone(), *id));
+                }
+            })
+            .detach()
+        });
+        asks
+    }
+
+    fn deleted(chat: &Entity<Chat>, cx: &mut VisualTestContext) -> Vec<(String, u64)> {
+        chat.read_with(cx, |c, cx| c.session.read(cx).deletes.borrow().clone())
+    }
+
+    #[gpui::test]
+    fn delete_asks_first_unless_shift_is_held(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        let asks = delete_asks(&chat, cx);
+        let (channel, id) = chat.read_with(cx, |c, _| {
+            let m = c
+                .messages
+                .iter()
+                .rev()
+                .find(|m| !m.mine)
+                .expect("someone else's");
+            (c.shown.clone().unwrap(), m.id)
+        });
+        chat.update(cx, |c, cx| c.delete(id, false, cx));
+        assert_eq!(*asks.borrow(), [(channel.clone(), id)]);
+        assert!(deleted(&chat, cx).is_empty());
+        chat.update(cx, |c, cx| c.delete(id, true, cx));
+        assert_eq!(asks.borrow().len(), 1);
+        assert_eq!(deleted(&chat, cx), [(channel, id)]);
+    }
+
+    #[gpui::test]
+    fn an_edit_emptied_offers_to_delete_the_message(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        let asks = delete_asks(&chat, cx);
+        cx.simulate_input("half typed");
+        let mine = chat.read_with(cx, |c, _| {
+            c.messages
+                .iter()
+                .rev()
+                .find(|m| m.mine && matches!(&m.content, Content::Text { verified: true, body, .. } if !body.is_empty()))
+                .cloned()
+                .expect("a message of one's own")
+        });
+        chat.update_in(cx, |c, window, cx| c.edit(&mine, window, cx));
+        chat.update(cx, |c, cx| {
+            c.composer.update(cx, |f, cx| f.set_value("  ", cx))
+        });
+        cx.simulate_keystrokes("enter");
+        let channel = chat.read_with(cx, |c, _| c.shown.clone().unwrap());
+        assert_eq!(*asks.borrow(), [(channel, mine.id)]);
+        // Nothing is sent or deleted yet; the edit ends with the draft back.
+        assert!(sent(&chat, cx).is_empty());
+        assert!(deleted(&chat, cx).is_empty());
+        assert_eq!(chat.read_with(cx, |c, _| c.write), Write::New);
+        assert_eq!(text(&chat, cx), "half typed");
+    }
+
+    #[gpui::test]
+    fn the_server_log_open_counts_nothing_new(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        chat.update(cx, |c, cx| c.open_panel(Panel::Log, cx));
+        let entry = invid_core::moderation::LogEntry {
+            seq: 1_000,
+            at: 0,
+            kind: invid_core::moderation::LogKind::People,
+            icon: "person_add",
+            who: None,
+            text: "cara connected".into(),
+        };
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, cx| {
+                let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+                std::sync::Arc::make_mut(&mut view.board.log.entries).push_back(entry);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        // Seen while open, so closing the log leaves nothing counted.
+        assert_eq!(chat.read_with(cx, |c, _| c.log_seen), 1_000);
     }
 }

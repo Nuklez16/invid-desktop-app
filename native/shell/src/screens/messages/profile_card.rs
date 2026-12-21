@@ -55,9 +55,12 @@ struct Card {
 }
 
 /// Opens a person's card where `click` was, or closes it when a click on
-/// one of their names opened it: the card is a menu its opener toggles
-/// (CLAUDE.md).
+/// the same name opened it: the card is a menu its opener toggles
+/// (CLAUDE.md). `opener` is the clicked element's id, so another of the
+/// person's names opens the card again where it was clicked.
+#[allow(clippy::too_many_arguments)]
 pub fn show(
+    opener: impl Into<gpui::SharedString>,
     id: u64,
     name: String,
     status: Option<String>,
@@ -66,7 +69,7 @@ pub fn show(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let opener = gpui::SharedString::from(format!("profile-card-{id}"));
+    let opener = gpui::SharedString::from(format!("profile-card-{}", opener.into()));
     if !context_menu::toggle(opener.clone(), click, window, cx) {
         return;
     }
