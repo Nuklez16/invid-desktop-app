@@ -128,6 +128,9 @@ pub struct ThreadView {
     has_more: bool,
     error: Option<Error>,
     older: Option<Task<()>>,
+    /// Earlier messages just loaded, fading in.
+    fresh: crate::ui::history::Fresh,
+    shift: crate::ui::history::Shift,
     banner: Option<Banner>,
     kept_draft: Option<String>,
     find: Entity<TextField>,
@@ -293,6 +296,8 @@ impl ThreadView {
             has_more: false,
             error: None,
             older: None,
+            fresh: Default::default(),
+            shift: Default::default(),
             banner: None,
             kept_draft: None,
             find,
@@ -714,10 +719,24 @@ impl ThreadView {
                 t.older = None;
                 match result {
                     Ok(page) => {
+                        use crate::ui::history;
+                        // The message being read stays where it is on
+                        // screen; the earlier ones appear above it.
+                        let held = history::hold(&t.list, |ix| {
+                            matches!(t.keys.get(ix), Some((LineKey::Message(_), _)))
+                        });
+                        let kept = held.and_then(|h| t.keys.get(h.item)).map(|k| k.0.clone());
+                        t.fresh
+                            .set(page.messages.iter().map(|m| format!("m{}", m.id)));
                         t.has_more = page.has_more && !page.messages.is_empty();
                         logic::prepend(&mut t.entries, page.messages);
                         t.fetch_pictures(cx);
                         t.relayout(cx);
+                        if let (Some(held), Some(kept)) = (held, kept)
+                            && let Some(ix) = t.keys.iter().position(|k| k.0 == kept)
+                        {
+                            history::restore(&t.list, ix, held, &mut t.shift);
+                        }
                     }
                     Err(e) => {
                         fail("Couldn't load earlier messages", e, cx);
@@ -1731,24 +1750,23 @@ impl ThreadView {
         match line {
             Line::Older => {
                 let loading = self.older.is_some();
+                // The ring takes the button's place, at the same height.
                 div()
                     .flex()
                     .justify_center()
+                    .items_center()
+                    .min_h(sp(52.))
                     .pt(sp(4.))
                     .px(sp(20.))
                     .pb(sp(12.))
-                    .child(
-                        Button::new(
-                            "older",
-                            if loading {
-                                "Loading…"
-                            } else {
-                                "Load earlier messages"
-                            },
-                        )
-                        .disabled(loading)
-                        .on_click(cx.listener(|t, _, _, cx| t.load_older(cx))),
-                    )
+                    .child(if loading {
+                        crate::ui::history::loading_row("Loading earlier messages…")
+                            .into_any_element()
+                    } else {
+                        Button::new("older", "Load earlier messages")
+                            .on_click(cx.listener(|t, _, _, cx| t.load_older(cx)))
+                            .into_any_element()
+                    })
                     .into_any_element()
             }
             Line::Intro => self.intro(cx),
@@ -3256,6 +3274,7 @@ fn body(
 
 impl Render for ThreadView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.shift.apply(&self.list, window);
         let m = self.messenger.read(cx);
         let details_open = m.details_open && self.thread.is_some();
         let narrow = window.viewport_size().width < theme::scaled(1100., window);
@@ -3314,10 +3333,12 @@ impl Render for ThreadView {
                         self.list.clone(),
                         // A list item is as wide as its content unless told.
                         cx.processor(|t, ix, window, cx| {
-                            div()
-                                .w_full()
-                                .child(t.render_line(ix, window, cx))
-                                .into_any_element()
+                            let line = t.render_line(ix, window, cx);
+                            let line = match t.keys.get(ix) {
+                                Some((LineKey::Message(key), _)) => t.fresh.wrap(key, line, cx),
+                                _ => line,
+                            };
+                            div().w_full().child(line).into_any_element()
                         }),
                     )
                     .size_full(),

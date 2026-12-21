@@ -182,6 +182,11 @@ pub struct Chat {
     shown: Option<String>,
     /// The newest message this channel was marked read up to from here.
     marked: Option<(String, u64)>,
+    /// Earlier messages just loaded, fading in.
+    fresh: crate::ui::history::Fresh,
+    /// Keeps the line being read in place below earlier messages loaded
+    /// above it.
+    shift: crate::ui::history::Shift,
     messages: Arc<Vec<Message>>,
     write: Write,
     files: Vec<PathBuf>,
@@ -312,6 +317,8 @@ impl Chat {
             members_shape: Default::default(),
             shown: None,
             marked: None,
+            fresh: Default::default(),
+            shift: Default::default(),
             messages: Arc::new(Vec::new()),
             write: Write::New,
             files: Vec::new(),
@@ -393,7 +400,16 @@ impl Chat {
                 .and_then(|id| messages.iter().position(|m| m.id == id))
                 .unwrap_or(0);
             if added_above > 0 && old.len() + added_above <= messages.len() {
+                use crate::ui::history;
+                // The message being read stays where it is on screen; the
+                // earlier ones appear above it (item 0 is the start row).
+                let held = history::hold(&self.list, |ix| ix >= 1);
+                self.fresh
+                    .set(messages[..added_above].iter().map(|m| m.id.to_string()));
                 self.list.splice(1..1, added_above);
+                if let Some(held) = held {
+                    history::restore(&self.list, held.item + added_above, held, &mut self.shift);
+                }
                 let below = messages.len() - old.len() - added_above;
                 if below > 0 {
                     self.list
@@ -1762,10 +1778,18 @@ impl Chat {
     }
 
     fn line(&mut self, item: usize, cx: &mut Context<Self>) -> AnyElement {
-        let messages = self.messages.clone();
         if item == 0 {
             return self.start(cx);
         }
+        let line = self.message_line(item, cx);
+        match self.messages.get(item - 1) {
+            Some(m) => self.fresh.wrap(&m.id.to_string(), line, cx),
+            None => line,
+        }
+    }
+
+    fn message_line(&mut self, item: usize, cx: &mut Context<Self>) -> AnyElement {
+        let messages = self.messages.clone();
         let ix = item - 1;
         let Some(m) = messages.get(ix) else {
             return div().into_any_element();
@@ -2197,7 +2221,7 @@ impl Chat {
             return row
                 .id("vpaging")
                 .role(gpui::Role::Status)
-                .child("Loading earlier messages…")
+                .child(crate::ui::history::loading_row("Loading earlier messages…"))
                 .into_any_element();
         }
         row.child(
@@ -3510,6 +3534,7 @@ impl DisabledIf for IconButton {
 
 impl Render for Chat {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.shift.apply(&self.list, window);
         let session = self.session.read(cx);
         let Some(view) = session.connected_view().cloned() else {
             return div().into_any_element();
@@ -3864,6 +3889,58 @@ mod tests {
                 .child(self.0.clone())
                 .children(crate::ui::context_menu::render_host(window, cx))
         }
+    }
+
+    /// Draws the window and runs what the frame scheduled.
+    fn frame(cx: &mut VisualTestContext) {
+        for _ in 0..3 {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn earlier_messages_load_above_the_one_being_read(cx: &mut TestAppContext) {
+        use super::super::fixtures::{ANA, message};
+        let (chat, cx) = open(cx);
+        let show = |ids: std::ops::Range<u64>, chat: &Entity<Chat>, cx: &mut VisualTestContext| {
+            chat.update(cx, |c, cx| {
+                c.session.update(cx, |s, cx| {
+                    let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                    text.messages = Arc::new(
+                        ids.map(|id| message(id, (ANA, "ana"), &format!("line {id}"), 0, false))
+                            .collect(),
+                    );
+                    text.has_before = true;
+                    cx.notify();
+                })
+            });
+            frame(cx);
+        };
+        show(100..140, &chat, cx);
+        // Reading from the top: the load row, then message 100 under it.
+        chat.update(cx, |c, _| {
+            c.list.scroll_to(gpui::ListOffset {
+                item_ix: 0,
+                offset_in_item: gpui::px(0.),
+            })
+        });
+        frame(cx);
+        let top = |item: usize, chat: &Entity<Chat>, cx: &mut VisualTestContext| {
+            chat.read_with(cx, |c, _| c.list.bounds_for_item(item).map(|b| b.top()))
+        };
+        let before = top(1, &chat, cx).expect("message 100 on screen");
+        assert!(before > gpui::px(10.), "below the load row: {before:?}");
+        // Twenty earlier messages arrive above it: it stays where it was.
+        show(80..140, &chat, cx);
+        let after = top(21, &chat, cx).expect("message 100 still on screen");
+        assert!(
+            (after - before).abs() < gpui::px(1.),
+            "message 100 moved from {before:?} to {after:?}"
+        );
+        // Message 99 is just above it.
+        let above = top(20, &chat, cx).expect("message 99 on screen");
+        assert!(above < after);
     }
 
     #[gpui::test]
