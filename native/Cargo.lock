@@ -4087,7 +4087,7 @@ dependencies = [
 
 [[package]]
 name = "invid-setup"
-version = "1.5.3"
+version = "1.6.0"
 dependencies = [
  "embed-resource",
  "futures-channel",
@@ -4104,7 +4104,7 @@ dependencies = [
 
 [[package]]
 name = "invid-shell"
-version = "1.5.3"
+version = "1.6.0"
 dependencies = [
  "ashpd 0.14.3",
  "dirs 6.0.0",
