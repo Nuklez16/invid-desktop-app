@@ -2374,6 +2374,7 @@ impl ThreadView {
                 IconButton::new(("tb-more", i), "more_horiz", "More message actions")
                     .size(IconButtonSize::Small)
                     .icon_size(sp(18.))
+                    .expanded(crate::ui::context_menu::opened(&format!("tb-more-{i}"), cx))
                     .on_click(cx.listener(move |t, e: &ClickEvent, window, cx| {
                         use crate::ui::context_menu as menu;
                         let key = SharedString::from(format!("tb-more-{i}"));

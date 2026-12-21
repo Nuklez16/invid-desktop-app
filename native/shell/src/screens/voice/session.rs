@@ -863,7 +863,10 @@ impl VoiceSession {
                 cx,
             );
         }
-        // Pokes already there when the first view came are not told.
+        // Pokes already there when the first view came are not told. The
+        // number counted is this connection's: one from an earlier
+        // connection (another server's) must not make this view look later.
+        self.pokes.follow(connection);
         let first = self.pokes.last() == 0 && old.is_none();
         if let Some(poke) = view.board.pokes.last()
             && self.pokes.take(connection, poke.id)
@@ -876,7 +879,9 @@ impl VoiceSession {
             };
             cx.emit(SessionEvent::Poked(poke.name.clone(), note));
         }
-        // A message notification with its sender and text.
+        // A message notification with its sender and text; not for one
+        // already there in the first view, as with pokes.
+        self.last_alert.follow(connection);
         let fresh = self.last_alert.last() != 0 || old.is_some();
         if let Some(alert) = &view.text.alert
             && self.last_alert.take(connection, alert.seq)
@@ -2082,6 +2087,53 @@ mod tests {
         session.update(cx, |s, cx| s.apply(refused(s, 2, 1), cx));
         let shown = cx.update(|cx| crate::ui::toast::showing(cx)).unwrap();
         assert_eq!(shown.title.as_ref(), "Couldn't do that");
+    }
+
+    #[gpui::test]
+    fn pokes_are_numbered_per_connection_and_a_first_view_tells_none(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use invid_core::moderation::Poke;
+        let session = cx.update(|cx| super::super::fixtures::session("voice-server", cx));
+        let told = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = told.clone();
+        cx.update(|cx| {
+            cx.subscribe(&session, move |_, event: &SessionEvent, _| {
+                if let SessionEvent::Poked(name, _) = event {
+                    log.borrow_mut().push(name.clone());
+                }
+            })
+            .detach()
+        });
+        let poked = |s: &VoiceSession, connection, id, name: &str| {
+            let mut view = s.view().cloned().unwrap();
+            view.voice.connection = connection;
+            view.board.pokes = vec![Poke {
+                id,
+                from: 2,
+                name: name.into(),
+                at: 0,
+                note: None,
+                unreadable: false,
+            }];
+            Some(Update::Ready(view))
+        };
+        session.update(cx, |s, cx| s.apply(poked(s, 1, 3, "ana"), cx));
+        session.update(cx, |s, cx| s.apply(poked(s, 1, 3, "ana"), cx));
+        // After a reconnect the core numbers from 1 again.
+        session.update(cx, |s, cx| s.apply(poked(s, 2, 1, "bo"), cx));
+        assert_eq!(*told.borrow(), ["ana", "bo"]);
+        // A connection opened afresh: a poke in its first view was there
+        // before it, however far the last connection had counted.
+        session.update(cx, |s, cx| {
+            let update = poked(s, 3, 1, "cy");
+            s.live.as_mut().unwrap().view = None;
+            s.apply(update, cx)
+        });
+        assert_eq!(*told.borrow(), ["ana", "bo"]);
+        // The next one on it is told.
+        session.update(cx, |s, cx| s.apply(poked(s, 3, 2, "di"), cx));
+        assert_eq!(*told.borrow(), ["ana", "bo", "di"]);
     }
 
     #[gpui::test]

@@ -45,30 +45,48 @@ pub enum Block {
     Code(String),
 }
 
+/// The most blocks [`parse`] gives one message. Past them, the rest of the
+/// body is one last plain block, shown as typed, so a part's number in its
+/// message always fits below this (the app keys selections by it).
+pub const MAX_BLOCKS: usize = 64;
+
 /// The blocks of a message body. A body with no formatting is one
-/// [`Block::Text`] holding one plain [`Span`] of the whole body.
+/// [`Block::Text`] holding one plain [`Span`] of the whole body. At most
+/// [`MAX_BLOCKS`].
 pub fn parse(body: &str) -> Vec<Block> {
-    let mut out = Vec::new();
+    // Each block with where it starts in the body, as typed.
+    let mut out: Vec<(Block, usize)> = Vec::new();
     let mut spoilers = 0;
-    for (kind, text) in sections(body) {
+    for (kind, text, from) in sections(body) {
         match kind {
-            Section::Code => out.push(Block::Code(text.to_owned())),
+            Section::Code => out.push((Block::Code(text.to_owned()), from)),
             Section::Prose => {
-                for (quote, lines) in quoted(text) {
+                for (quote, lines, at) in quoted(text) {
                     let spans = inline(&lines, &mut spoilers);
                     if spans.is_empty() {
                         continue;
                     }
-                    out.push(if quote {
+                    let block = if quote {
                         Block::Quote(spans)
                     } else {
                         Block::Text(spans)
-                    });
+                    };
+                    out.push((block, from + at));
                 }
             }
         }
     }
-    out
+    if out.len() > MAX_BLOCKS {
+        let from = out[MAX_BLOCKS - 1].1;
+        out.truncate(MAX_BLOCKS - 1);
+        let text = body[from..].to_owned();
+        let rest = Block::Text(vec![Span {
+            text,
+            style: Style::default(),
+        }]);
+        out.push((rest, from));
+    }
+    out.into_iter().map(|(block, _)| block).collect()
 }
 
 /// The body as it reads, without markers, for places that show text plainly:
@@ -110,8 +128,9 @@ enum Section {
 }
 
 /// The body cut at fenced code blocks (```` ``` ````…```` ``` ````, on lines
-/// of their own or within one). A fence with nothing inside is text.
-fn sections(body: &str) -> Vec<(Section, &str)> {
+/// of their own or within one). A fence with nothing inside is text. Each
+/// with where it starts in the body: a code block at its opening fence.
+fn sections(body: &str) -> Vec<(Section, &str, usize)> {
     let mut out = Vec::new();
     let mut from = 0;
     let mut at = 0;
@@ -134,9 +153,9 @@ fn sections(body: &str) -> Vec<(Section, &str)> {
         let before = &body[from..found];
         let before = before.strip_suffix('\n').unwrap_or(before);
         if !before.is_empty() {
-            out.push((Section::Prose, before));
+            out.push((Section::Prose, before, from));
         }
-        out.push((Section::Code, code));
+        out.push((Section::Code, code, found));
         let mut end = close + 3;
         // A run of more backticks closes at its last three.
         while body[end..].starts_with('`') {
@@ -149,7 +168,7 @@ fn sections(body: &str) -> Vec<(Section, &str)> {
         at = end;
     }
     if from < body.len() {
-        out.push((Section::Prose, &body[from..]));
+        out.push((Section::Prose, &body[from..], from));
     }
     out
 }
@@ -173,20 +192,23 @@ fn fenced(inside: &str) -> &str {
 }
 
 /// Prose split into runs of quoted (`> `) and other lines, the quotes
-/// without their `> `.
-fn quoted(text: &str) -> Vec<(bool, String)> {
-    let mut out: Vec<(bool, String)> = Vec::new();
+/// without their `> `, each with where it starts in `text`.
+fn quoted(text: &str) -> Vec<(bool, String, usize)> {
+    let mut out: Vec<(bool, String, usize)> = Vec::new();
+    let mut at = 0;
     for line in text.split('\n') {
+        let start = at;
+        at += line.len() + 1;
         let (quote, line) = match line.strip_prefix("> ") {
             Some(rest) => (true, rest),
             None => (false, line),
         };
         match out.last_mut() {
-            Some((q, lines)) if *q == quote => {
+            Some((q, lines, _)) if *q == quote => {
                 lines.push('\n');
                 lines.push_str(line);
             }
-            _ => out.push((quote, line.to_owned())),
+            _ => out.push((quote, line.to_owned(), start)),
         }
     }
     out
@@ -1053,5 +1075,44 @@ mod tests {
         let found = links("see https://example.com/a(b). and http://x.test, not https://u:p@host");
         let urls: Vec<_> = found.iter().map(|(_, u)| u.as_str()).collect();
         assert_eq!(urls, ["https://example.com/a(b)", "http://x.test"]);
+    }
+
+    #[test]
+    fn past_the_most_blocks_the_rest_is_one_plain_block_as_typed() {
+        // 70 blocks: quotes and paragraphs in turn.
+        let lines: Vec<String> = (0..70)
+            .map(|i| {
+                if i % 2 == 0 {
+                    format!("> **q{i}**")
+                } else {
+                    format!("t{i} ||s||")
+                }
+            })
+            .collect();
+        let body = lines.join("\n");
+        let blocks = parse(&body);
+        assert_eq!(blocks.len(), MAX_BLOCKS);
+        assert_eq!(blocks[0], Block::Quote(vec![s("q0", B)]));
+        assert_eq!(
+            blocks[MAX_BLOCKS - 3],
+            Block::Text(vec![plain_span("t61 "), s("s", spoiler(30))])
+        );
+        let rest = lines[MAX_BLOCKS - 1..].join("\n");
+        assert_eq!(blocks[MAX_BLOCKS - 1], Block::Text(vec![plain_span(&rest)]));
+        // Code blocks are cut at the fence that opens the first one left.
+        let fences: Vec<String> = (0..70).map(|i| format!("```\nc{i}\n```")).collect();
+        let blocks = parse(&fences.join("\n"));
+        assert_eq!(blocks.len(), MAX_BLOCKS);
+        assert_eq!(blocks[MAX_BLOCKS - 2], Block::Code("c62".into()));
+        let rest = fences[MAX_BLOCKS - 1..].join("\n");
+        assert_eq!(blocks[MAX_BLOCKS - 1], Block::Text(vec![plain_span(&rest)]));
+        // Exactly as many as fit: all read.
+        let body = lines[..MAX_BLOCKS].join("\n");
+        let blocks = parse(&body);
+        assert_eq!(blocks.len(), MAX_BLOCKS);
+        assert_eq!(
+            blocks[MAX_BLOCKS - 1],
+            Block::Text(vec![plain_span("t63 "), s("s", spoiler(31))])
+        );
     }
 }

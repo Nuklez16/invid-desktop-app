@@ -1421,7 +1421,13 @@ impl Text {
                 voice,
             } => {
                 let body = body.trim().to_owned();
-                if body.is_empty() && paths.is_empty() && voice.is_none() {
+                // An edit may take a caption away (its files stay); `send`
+                // refuses one that would leave nothing.
+                if body.is_empty()
+                    && paths.is_empty()
+                    && voice.is_none()
+                    && !matches!(mode, Write::Edit(_))
+                {
                     return;
                 }
                 let owner = {
@@ -2235,6 +2241,12 @@ impl Shared {
         let original = self.original(channel, mode)?;
         if original.is_some() && (!paths.is_empty() || voice.is_some()) {
             return fail("Cannot add attachments to an edit.");
+        }
+        if body.is_empty()
+            && matches!(mode, Write::Edit(_))
+            && original.as_ref().is_some_and(|o| o.attachments == 0)
+        {
+            return fail("An edit can't leave the message empty. Delete it instead.");
         }
         let files = match voice {
             Some(v) => vec![self.media.upload_voice(channel, v.ogg, v.info).await?],

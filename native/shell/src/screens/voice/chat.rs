@@ -654,15 +654,20 @@ impl Chat {
             self.write = Write::New;
             self.files.clear();
             self.typing_sent = None;
-            match (kept, rest) {
-                (Some(kept), rest) => {
-                    let text = kept + rest.as_deref().unwrap_or("");
-                    self.composer.update(cx, |f, cx| f.set_value(&text, cx));
-                }
-                (None, Some(rest)) => {
-                    self.composer.update(cx, |f, cx| f.set_value(&rest, cx));
-                }
-                (None, None) => {}
+            // The box no longer starting with the text sent means it was
+            // replaced while the send was on its way: it is left as it is.
+            // After an edit, the draft from before it comes back only into
+            // a box left empty; one holding something new keeps that and
+            // the older draft is let go (it was never sent, and nothing
+            // holds it to come back later).
+            let text = match (kept, rest) {
+                (Some(kept), Some(rest)) => Some(kept + &rest),
+                (Some(kept), None) if self.composer.read(cx).value().is_empty() => Some(kept),
+                (None, Some(rest)) => Some(rest),
+                (_, None) => None,
+            };
+            if let Some(text) = text {
+                self.composer.update(cx, |f, cx| f.set_value(&text, cx));
             }
         }
         self.outgoing = None;
@@ -740,7 +745,17 @@ impl Chat {
     ) {
         let typed = match self.kept_draft.take() {
             Some(kept) if matches!(self.write, Write::Edit(_)) => kept,
-            _ => self.composer.read(cx).value().to_owned(),
+            _ => {
+                let typed = self.composer.read(cx).value();
+                // A send still on its way keeps its text in the box until it
+                // went: that text is not a draft, or coming back would offer
+                // to send it again. Only what was typed after it is kept.
+                match &self.outgoing {
+                    Some((sending, _)) => typed.strip_prefix(sending.as_str()).unwrap_or(typed),
+                    None => typed,
+                }
+                .to_owned()
+            }
         };
         let draft = self.session.update(cx, |s, _| {
             if let Some(left) = left {
@@ -919,16 +934,29 @@ impl Chat {
         };
         let typed = self.composer.read(cx).value().to_owned();
         let body = typed.trim().to_owned();
+        let mut caption_removed = false;
         if body.is_empty()
             && let Write::Edit(id) = self.write
         {
-            // Edited down to nothing: the edit ends and deleting the
-            // message is offered instead, as Discord does.
-            self.cancel_write(cx);
-            cx.emit(ChatEvent::DeleteMessage { channel, id });
-            return;
+            let files =
+                self.messages.iter().find(|m| m.id == id).map(
+                    |m| matches!(m.content, Content::Text { attachments, .. } if attachments > 0),
+                );
+            match files {
+                // Edited down to nothing: the edit ends and deleting the
+                // message is offered instead, as Discord does.
+                Some(false) => {
+                    self.cancel_write(cx);
+                    cx.emit(ChatEvent::DeleteMessage { channel, id });
+                    return;
+                }
+                // Its files stay: the edit takes the caption away.
+                Some(true) => caption_removed = true,
+                // No longer listed: nothing to send it against.
+                None => return,
+            }
         }
-        if body.is_empty() && self.files.is_empty() {
+        if body.is_empty() && self.files.is_empty() && !caption_removed {
             return;
         }
         if let Some(link) = watch_command(&body) {
@@ -3613,10 +3641,12 @@ impl Chat {
             );
         }
         let message = m.clone();
+        let menu_open = crate::ui::context_menu::opened(&format!("vtool-more-{id}"), cx);
         bar.child(
             IconButton::new(("vtool-more", id), "more_horiz", "More message actions")
                 .size(crate::ui::IconButtonSize::Small)
                 .icon_size(theme::sp(18.))
+                .expanded(menu_open)
                 .on_click(cx.listener(move |this, e: &ClickEvent, w, cx| {
                     use crate::ui::context_menu as menu;
                     let key = SharedString::from(format!("vtool-more-{id}"));
@@ -4597,9 +4627,13 @@ fn unread_line_divider() -> impl IntoElement {
 }
 
 /// The selection key of a message's `part`th paragraph, quote or code
-/// block: in reading order across messages, as message IDs are.
+/// block: in reading order across messages, as message IDs are. A message
+/// has at most `MAX_BLOCKS` parts (the formatter puts the rest in its
+/// last), so each part's key is its own.
 fn text_key(message: u64, part: usize) -> u64 {
-    message.wrapping_mul(64).wrapping_add(part.min(63) as u64)
+    use invid_core::text::markup::MAX_BLOCKS;
+    debug_assert!(part < MAX_BLOCKS);
+    (message.wrapping_mul(MAX_BLOCKS as u64)).wrapping_add(part.min(MAX_BLOCKS - 1) as u64)
 }
 
 fn watch_command(body: &str) -> Option<&str> {
@@ -5379,6 +5413,135 @@ mod tests {
         assert!(deleted(&chat, cx).is_empty());
         assert_eq!(chat.read_with(cx, |c, _| c.write), Write::New);
         assert_eq!(text(&chat, cx), "half typed");
+    }
+
+    #[gpui::test]
+    fn an_edit_emptied_of_a_caption_keeps_the_files(cx: &mut TestAppContext) {
+        use super::super::fixtures::{BEN, message};
+        let (chat, cx) = open(cx);
+        let asks = delete_asks(&chat, cx);
+        // A picture of one's own, with a caption.
+        let mut picture = message(900, (BEN, "ben"), "look", 0, false);
+        picture.content = Content::Text {
+            body: "look".into(),
+            verified: true,
+            attachments: 1,
+        };
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, cx| {
+                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                let mut messages = (*text.messages).clone();
+                messages.push(picture.clone());
+                text.messages = Arc::new(messages);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        cx.simulate_input("half typed");
+        chat.update_in(cx, |c, window, cx| c.edit(&picture, window, cx));
+        chat.update(cx, |c, cx| c.composer.update(cx, |f, cx| f.clear(cx)));
+        cx.simulate_keystrokes("enter");
+        // The caption goes; deleting the picture is not offered.
+        assert!(asks.borrow().is_empty());
+        assert_eq!(sent(&chat, cx), [(String::new(), Write::Edit(900))]);
+        finish(&chat, true, cx);
+        assert_eq!(chat.read_with(cx, |c, _| c.write), Write::New);
+        assert_eq!(text(&chat, cx), "half typed");
+    }
+
+    #[gpui::test]
+    fn a_send_on_its_way_is_not_kept_as_the_draft(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        cx.simulate_input("hello there");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input(" and more");
+        // Off to another channel before the server took it: only what was
+        // typed after it is the lobby's draft.
+        switch_to(&chat, "gaming", cx);
+        switch_to(&chat, "lobby", cx);
+        assert_eq!(text(&chat, cx), " and more");
+        // Nothing typed after it: no draft at all.
+        chat.update(cx, |c, cx| {
+            c.composer.update(cx, |f, cx| f.set_value("second", cx))
+        });
+        cx.simulate_keystrokes("enter");
+        switch_to(&chat, "gaming", cx);
+        switch_to(&chat, "lobby", cx);
+        assert_eq!(text(&chat, cx), "");
+    }
+
+    #[gpui::test]
+    fn a_box_replaced_while_an_edit_saved_is_left_alone(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        let mine = chat.read_with(cx, |c, _| {
+            c.messages
+                .iter()
+                .rev()
+                .find(|m| m.mine && matches!(&m.content, Content::Text { verified: true, body, .. } if !body.is_empty()))
+                .cloned()
+                .expect("a message of one's own")
+        });
+        cx.simulate_input("draft");
+        let set = |value: &str, chat: &Entity<Chat>, cx: &mut VisualTestContext| {
+            chat.update(cx, |c, cx| {
+                c.composer.update(cx, |f, cx| f.set_value(value, cx))
+            })
+        };
+        // Replaced with something new while the edit saved: that stays.
+        chat.update_in(cx, |c, window, cx| c.edit(&mine, window, cx));
+        set("fixed", &chat, cx);
+        cx.simulate_keystrokes("enter");
+        set("something new", &chat, cx);
+        finish(&chat, true, cx);
+        assert_eq!(text(&chat, cx), "something new");
+        assert_eq!(chat.read_with(cx, |c, _| c.write), Write::New);
+        // The draft from before it is let go, not brought back later.
+        chat.update_in(cx, |c, window, cx| c.edit(&mine, window, cx));
+        cx.simulate_keystrokes("escape");
+        assert_eq!(text(&chat, cx), "something new");
+        // Emptied while it saved: the draft from before comes back.
+        set("draft", &chat, cx);
+        chat.update_in(cx, |c, window, cx| c.edit(&mine, window, cx));
+        set("fixed", &chat, cx);
+        cx.simulate_keystrokes("enter");
+        set("", &chat, cx);
+        finish(&chat, true, cx);
+        assert_eq!(text(&chat, cx), "draft");
+        // Typed on after it: added to the draft, as before.
+        chat.update_in(cx, |c, window, cx| c.edit(&mine, window, cx));
+        set("fixed", &chat, cx);
+        cx.simulate_keystrokes("enter");
+        set("fixed!", &chat, cx);
+        finish(&chat, true, cx);
+        assert_eq!(text(&chat, cx), "draft!");
+    }
+
+    #[test]
+    fn each_part_of_a_long_message_has_a_key_of_its_own() {
+        use invid_core::text::markup::MAX_BLOCKS;
+        let body: Vec<String> = (0..70)
+            .map(|i| {
+                if i % 2 == 0 {
+                    format!("> q{i}")
+                } else {
+                    format!("t{i}")
+                }
+            })
+            .collect();
+        let parts = lines::formatted(&body.join("\n"), &|_| false);
+        assert_eq!(parts.len(), MAX_BLOCKS);
+        let mut keys: Vec<u64> = (0..parts.len()).map(|i| text_key(7, i)).collect();
+        keys.extend((0..parts.len()).map(|i| text_key(8, i)));
+        let unique: std::collections::BTreeSet<_> = keys.iter().collect();
+        assert_eq!(unique.len(), keys.len());
+        // In reading order across messages.
+        assert!(keys.windows(2).all(|w| w[0] < w[1]));
+        // The parts past the most are the last one, as typed.
+        let rest = body[MAX_BLOCKS - 1..].join("\n");
+        assert!(
+            matches!(&parts[MAX_BLOCKS - 1], lines::Part::Inline { quote: false, runs }
+            if runs.len() == 1 && runs[0].1 == [lines::Piece::Text(rest.clone())])
+        );
     }
 
     #[gpui::test]
