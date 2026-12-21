@@ -68,11 +68,14 @@ pub enum Error {
     Rejected,
     Storage,
     Cancelled,
+    /// The website's rate limit: nothing is sent for this many seconds.
+    TooMany(u64),
 }
 
 impl From<AccountError> for Error {
     fn from(error: AccountError) -> Self {
         match error {
+            AccountError::TooMany(seconds) => Self::TooMany(seconds),
             AccountError::Expired | AccountError::Refused => Self::SignedOut,
             AccountError::Invalid => Self::Invalid,
             AccountError::Storage => Self::Storage,
@@ -959,6 +962,72 @@ pub(crate) async fn conversations(
     })
 }
 
+/// How often a list of more than one page is read whole again.
+pub const FULL_LIST_EVERY: Duration = Duration::from_secs(300);
+
+/// The list as last read whole, and when.
+pub struct KnownList {
+    pages: u32,
+    read_at: std::time::Instant,
+    page: Page<Conversation>,
+}
+
+/// The first page read again, ahead of the rest of what was known: rows on
+/// it replace their old copies, which keep their place otherwise.
+pub(crate) fn merge_first_page(
+    first: Page<Conversation>,
+    known: &Page<Conversation>,
+) -> Page<Conversation> {
+    let mut items = first.items;
+    for row in &known.items {
+        if !items.iter().any(|x| x.id == row.id) {
+            items.push(row.clone());
+        }
+    }
+    Page {
+        items,
+        has_more: known.has_more,
+    }
+}
+
+/// What the list poll shows: every page shown when nothing is known yet or
+/// it was read whole over `FULL_LIST_EVERY` ago, else the first page again
+/// merged into what is known. One page is always read whole.
+async fn refreshed_pages(
+    c: &impl Client,
+    filter: Filter,
+    query: &str,
+    pages: u32,
+    known: &std::sync::Mutex<Option<KnownList>>,
+) -> Result<Page<Conversation>, Error> {
+    let fresh = {
+        let known = known.lock().unwrap_or_else(|p| p.into_inner());
+        known.as_ref().and_then(|k| {
+            (pages > 1 && k.pages == pages && k.read_at.elapsed() < FULL_LIST_EVERY)
+                .then(|| k.page.clone())
+        })
+    };
+    match fresh {
+        Some(old) => {
+            let first = conversations(c, filter, query, 1).await?;
+            let merged = merge_first_page(first, &old);
+            if let Some(k) = known.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+                k.page = merged.clone();
+            }
+            Ok(merged)
+        }
+        None => {
+            let page = conversation_pages(c, filter, query, pages).await?;
+            *known.lock().unwrap_or_else(|p| p.into_inner()) = Some(KnownList {
+                pages,
+                read_at: std::time::Instant::now(),
+                page: page.clone(),
+            });
+            Ok(page)
+        }
+    }
+}
+
 /// The first `pages` pages, as one list: what the list poll shows.
 pub(crate) async fn conversation_pages(
     c: &impl Client,
@@ -1497,6 +1566,7 @@ pub(crate) async fn poll_loop<T, F, Fut>(
             Err(Error::SignedOut | Error::Storage | Error::Cancelled | Error::Gone)
         );
         failures = if result.is_ok() { 0 } else { failures + 1 };
+        let last = result.as_ref().err().copied();
         if tx.send(result).await.is_err() || stop {
             return;
         }
@@ -1506,7 +1576,13 @@ pub(crate) async fn poll_loop<T, F, Fut>(
                 let _ = tx.send(Err(Error::SignedOut)).await;
                 return;
             }
-            _ = tokio::time::sleep(backoff(every, failures)) => {}
+            _ = tokio::time::sleep(match &last {
+                // Not before the website's rate limit has passed.
+                Some(Error::TooMany(seconds)) => {
+                    backoff(every, failures).max(Duration::from_secs(*seconds))
+                }
+                _ => backoff(every, failures),
+            }) => {}
         }
     }
 }
@@ -1615,15 +1691,22 @@ impl Inbox {
 
     /// The first `pages` pages of conversations, refreshed every 15 seconds.
     /// Raise `pages` (up to `MAX_PAGES`) to show more on the next refresh.
+    ///
+    /// `known` keeps the list between refreshes, also across restarts: when
+    /// more than one page shows, a refresh reads only the first again and
+    /// keeps the rest, with every page read again each `FULL_LIST_EVERY`.
+    /// Clear it when the pages, filter or search change.
     pub fn watch_list(
         &self,
         filter: Filter,
         query: String,
         pages: Arc<AtomicU32>,
+        known: Arc<std::sync::Mutex<Option<KnownList>>>,
     ) -> Poll<Page<Conversation>> {
         self.poll(LIST_EVERY, move |c, _| {
             let (query, pages) = (query.clone(), pages.load(Ordering::Relaxed));
-            async move { conversation_pages(&c, filter, &query, pages).await }
+            let known = known.clone();
+            async move { refreshed_pages(&c, filter, &query, pages, &known).await }
         })
     }
 
@@ -2024,6 +2107,58 @@ mod tests {
         assert!(!all.has_more);
         // Stopped at the last page instead of asking for nine.
         assert_eq!(site.calls().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_refresh_of_many_pages_reads_only_the_first_again() {
+        let site = Fixture::new(|_, path, _| {
+            let page: u32 = path
+                .split("page=")
+                .nth(1)
+                .unwrap()
+                .split('&')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            Ok(match page {
+                1 => list(vec![conv("a"), conv("b")], true),
+                2 => list(vec![conv("c"), conv("d")], true),
+                _ => list(vec![conv("e")], false),
+            })
+        });
+        let known = std::sync::Mutex::new(None);
+        let all = refreshed_pages(&site, Filter::All, "", 3, &known)
+            .await
+            .unwrap();
+        assert_eq!(all.items.len(), 5);
+        assert_eq!(site.calls().len(), 3);
+        // Again: one request, and the rows from the other pages stay.
+        let again = refreshed_pages(&site, Filter::All, "", 3, &known)
+            .await
+            .unwrap();
+        assert_eq!(site.calls().len(), 4);
+        let ids: Vec<_> = again.items.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "c", "d", "e"]);
+        // A row that moved to the top shows once, at the top.
+        let moved = merge_first_page(
+            Page {
+                items: vec![again.items[3].clone(), again.items[0].clone()],
+                has_more: true,
+            },
+            &again,
+        );
+        let ids: Vec<_> = moved.items.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["d", "a", "b", "c", "e"]);
+        // One page is always read whole.
+        let one = std::sync::Mutex::new(None);
+        refreshed_pages(&site, Filter::All, "", 1, &one)
+            .await
+            .unwrap();
+        refreshed_pages(&site, Filter::All, "", 1, &one)
+            .await
+            .unwrap();
+        assert_eq!(site.calls().len(), 6);
     }
 
     #[tokio::test]

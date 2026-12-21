@@ -31,6 +31,105 @@ pub enum Error {
     AlreadySignedIn,
     /// The website holds a newer copy of what was being changed.
     Conflict,
+    /// The website's rate limit (429): try again after this many seconds.
+    TooMany(u64),
+}
+
+/// After a 429, no website request is sent until this instant: one refusal
+/// pauses every refresh, instead of each one being refused in turn.
+static PAUSED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Seconds left of a pause after a 429, if one is on.
+fn paused() -> Option<u64> {
+    let until = (*PAUSED.lock().unwrap_or_else(|p| p.into_inner()))?;
+    let left = until.checked_duration_since(std::time::Instant::now())?;
+    Some(left.as_secs().max(1))
+}
+
+fn pause(seconds: u64) {
+    *PAUSED.lock().unwrap_or_else(|p| p.into_inner()) =
+        Some(std::time::Instant::now() + Duration::from_secs(seconds));
+}
+
+/// How long a 429 says to wait, in seconds: `Retry-After` when it is a
+/// number, else a minute (the website's windows are a minute long).
+fn retry_after(headers: &hyper::HeaderMap) -> u64 {
+    headers
+        .get(hyper::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(60)
+        .clamp(1, 600)
+}
+
+/// Website requests over the last minute, by kind, for the diagnostics
+/// report: only counts, never paths, names or ids.
+pub mod requests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    pub const KINDS: [&str; 7] = [
+        "Conversation list",
+        "Conversation",
+        "Unread counts",
+        "Friends",
+        "Notifications",
+        "Photos and media",
+        "Other",
+    ];
+    const WINDOW: Duration = Duration::from_secs(60);
+    static RECENT: Mutex<VecDeque<(Instant, usize)>> = Mutex::new(VecDeque::new());
+
+    fn kind(path: &str) -> usize {
+        if path == "/mobile/messages/conversations" {
+            0
+        } else if path.starts_with("/mobile/messages/conversations/") {
+            1
+        } else if path.contains("unread") || path.contains("summary") {
+            2
+        } else if path.contains("friends") {
+            3
+        } else if path.contains("notifications") {
+            4
+        } else if path.contains("/media") {
+            5
+        } else {
+            6
+        }
+    }
+
+    pub(super) fn note(path: &str) {
+        let now = Instant::now();
+        let mut recent = RECENT.lock().unwrap_or_else(|p| p.into_inner());
+        while recent.front().is_some_and(|(at, _)| now - *at > WINDOW) {
+            recent.pop_front();
+        }
+        if recent.len() < 10_000 {
+            recent.push_back((now, kind(path)));
+        }
+    }
+
+    /// Requests of each kind in the last minute, in `KINDS` order.
+    pub fn last_minute() -> [usize; 7] {
+        let now = Instant::now();
+        let mut out = [0; 7];
+        for (at, kind) in RECENT.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+            if now - *at <= WINDOW {
+                out[*kind] += 1;
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn requests_are_counted_by_kind_only() {
+        assert_eq!(kind("/mobile/messages/conversations"), 0);
+        assert_eq!(kind("/mobile/messages/conversations/abc/messages"), 1);
+        assert_eq!(kind("/mobile/messages/media/upload"), 5);
+        assert_eq!(kind("/mobile/profile/card"), 6);
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -259,6 +358,10 @@ impl Site {
         deadline: Duration,
         access: Option<&str>,
     ) -> Result<Option<Bytes>, Error> {
+        if let Some(left) = paused() {
+            return Err(Error::TooMany(left));
+        }
+        requests::note(uri.path());
         timeout(deadline, async {
             let mut request = Request::builder()
                 .method(method)
@@ -295,7 +398,11 @@ impl Site {
                 }
             };
             let status = reply.status();
-            let result = if status.as_u16() == 401 {
+            let result = if status.as_u16() == 429 {
+                let wait = retry_after(reply.headers());
+                pause(wait);
+                Err(Error::TooMany(wait))
+            } else if status.as_u16() == 401 {
                 Err(Error::Refused)
             } else if matches!(status.as_u16(), 403 | 404) {
                 Err(Error::Inaccessible)

@@ -1087,6 +1087,19 @@ pub fn blocked_notice(account_deleted: bool, blocked_by_me: bool) -> &'static st
     }
 }
 
+/// The website's rate limit was reached: how long until it lets requests
+/// through again.
+pub fn too_many_text(seconds: u64) -> String {
+    match seconds {
+        0..=1 => "Too many requests. Try again in a second.".into(),
+        2..=90 => format!("Too many requests. Try again in {seconds} seconds."),
+        _ => format!(
+            "Too many requests. Try again in {} minutes.",
+            seconds.div_ceil(60)
+        ),
+    }
+}
+
 /// The text for a failure, as 1.0.0's `errorMessage` worded the usual ones.
 pub fn error_text(error: invid_core::inbox::Error) -> &'static str {
     use invid_core::inbox::Error;
@@ -1098,12 +1111,29 @@ pub fn error_text(error: invid_core::inbox::Error) -> &'static str {
         Error::Rejected => "That could not be sent.",
         Error::Storage => "The protected account could not be opened.",
         Error::Cancelled => "The request was cancelled.",
+        Error::TooMany(_) => "Too many requests. Try again in a minute.",
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn too_many_requests_say_how_long_to_wait() {
+        assert_eq!(
+            too_many_text(55),
+            "Too many requests. Try again in 55 seconds."
+        );
+        assert_eq!(
+            too_many_text(1),
+            "Too many requests. Try again in a second."
+        );
+        assert_eq!(
+            too_many_text(150),
+            "Too many requests. Try again in 3 minutes."
+        );
+    }
 
     fn person(id: u64, name: &str, presence: Option<Presence>) -> Person {
         Person {
