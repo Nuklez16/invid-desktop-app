@@ -183,6 +183,52 @@ pub fn toggle_quiet(session: &VoiceSession, user: u64) {
     }
 }
 
+/// `user`'s screen share sound, 0 to 2, for you only.
+fn share_volume(view: &View, user: u64) -> f32 {
+    view.voice.audio.share_volume_of(user)
+}
+
+/// Sets `user`'s screen share sound, for you only. Turning it unmutes the
+/// stream, as Discord's slider does.
+pub fn set_share_volume(session: &VoiceSession, user: u64, volume: f32) {
+    if let Some(v) = session.connected_view() {
+        let mut audio = (*v.voice.audio).clone();
+        audio.set_share_volume(user, volume);
+        audio.quiet.users.remove(&user);
+        if audio != *v.voice.audio {
+            session.send(Command::Audio(audio));
+        }
+    }
+}
+
+/// The slider beside a stream's mute button: 0 to 200%.
+fn volume_slider(
+    id: impl Into<gpui::ElementId>,
+    view: &View,
+    user: u64,
+    name: &str,
+    width: f32,
+    cx: &mut Context<Stage>,
+) -> impl IntoElement {
+    let level = if quiet(view, user) {
+        0.
+    } else {
+        share_volume(view, user) * 100.
+    };
+    let stage = cx.entity().downgrade();
+    div().flex_none().w(theme::sp(width)).child(
+        crate::ui::Slider::new(id, level, 0., 200.)
+            .step(5.)
+            .track(gpui::rgb(0x5f5f66))
+            .label(format!("Volume of {name}'s stream"))
+            .on_change(move |v, _, cx| {
+                if let Some(stage) = stage.upgrade() {
+                    set_share_volume(stage.read(cx).session.read(cx), user, v / 100.);
+                }
+            }),
+    )
+}
+
 /// A person's name, from the members connected.
 pub fn name_of(view: &View, user: u64) -> String {
     (view.members.iter())
@@ -389,6 +435,11 @@ impl Stage {
     }
 
     /// Whose share is in picture-in-picture, if any.
+    /// As if the pointer were over `user`'s tile, for previews.
+    pub fn point_at(&mut self, user: u64) {
+        self.hovered = Some(user);
+    }
+
     pub fn popped_out(&self) -> Option<u64> {
         self.pip.as_ref().map(|(p, _)| p.user)
     }
@@ -529,6 +580,7 @@ impl Stage {
                     toggle_quiet(this.session.read(cx), user);
                 })),
             )
+            .child(volume_slider("vfull-volume", view, user, &name, 96., cx))
             .child(
                 IconButton::new(
                     "vfull-pip",
@@ -775,6 +827,18 @@ impl Render for Stage {
                         toggle_quiet(this.session.read(cx), user);
                     })),
                 )
+                // While the tile is pointed at or focused, so small tiles
+                // keep their caption short.
+                .when(hovered == Some(user) || ring, |d| {
+                    d.child(volume_slider(
+                        ("vstage-volume", user as usize),
+                        &view,
+                        user,
+                        &name,
+                        72.,
+                        cx,
+                    ))
+                })
                 .child(
                     IconButton::new(
                         ("vstage-pip", user as usize),

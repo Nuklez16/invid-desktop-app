@@ -79,36 +79,43 @@ pub fn render(
                 .and_then(|v| v.members.iter().find(|m| m.id == user))
                 .map_or("them".into(), |m| m.username.clone());
             let level = audio.user_volume.get(&user).copied().unwrap_or(1.);
+            let sharing =
+                (session.connected_view()).is_some_and(|v| v.voice.share.sharers.contains(&user));
+            let stream = audio.share_volume_of(user);
+            let voice = volume_row(
+                "vask-volume-slider",
+                if sharing { "Voice" } else { "Volume" },
+                level,
+                cx.listener(move |this, v: &f32, _, cx| {
+                    let session = this.session.read(cx);
+                    if let Some(view) = session.connected_view() {
+                        let mut a = (*view.voice.audio).clone();
+                        a.user_volume.insert(user, v / 100.);
+                        session.send(Command::Audio(a));
+                    }
+                    cx.notify();
+                }),
+            );
             Dialog::new("vask-volume", format!("Volume for {name}"), dismiss)
                 .child(
                     div()
                         .flex()
-                        .items_center()
+                        .flex_col()
                         .gap(theme::sp(12.))
-                        .child(
-                            div().flex_1().child(
-                                Slider::new("vask-volume-slider", level * 100., 0., 200.)
-                                    .step(5.)
-                                    .label("Volume")
-                                    .on_change(style::owned(cx.listener(
-                                        move |this, v: &f32, _, cx| {
-                                            let session = this.session.read(cx);
-                                            if let Some(view) = session.connected_view() {
-                                                let mut a = (*view.voice.audio).clone();
-                                                a.user_volume.insert(user, v / 100.);
-                                                session.send(Command::Audio(a));
-                                            }
-                                            cx.notify();
-                                        },
-                                    ))),
-                            ),
-                        )
-                        .child(
-                            div()
-                                .w(theme::sp(48.))
-                                .text_right()
-                                .child(format!("{}%", (level * 100.).round())),
-                        ),
+                        .child(voice)
+                        // Their screen share's sound, apart from their voice.
+                        .when(sharing, |d| {
+                            d.child(volume_row(
+                                "vask-stream-slider",
+                                "Stream",
+                                stream,
+                                cx.listener(move |this, v: &f32, _, cx| {
+                                    let session = this.session.read(cx);
+                                    super::stage::set_share_volume(session, user, v / 100.);
+                                    cx.notify();
+                                }),
+                            ))
+                        }),
                 )
                 .footer(
                     Button::new("vask-done", "Done")
@@ -823,4 +830,38 @@ fn permissions(
                 .on_click(cx.listener(|this, _, _, cx| close(this, cx))),
         )
         .into_any_element()
+}
+
+/// One labelled 0 to 200% slider in a member's volume dialog.
+fn volume_row(
+    id: &'static str,
+    label: &'static str,
+    level: f32,
+    on_change: impl Fn(&f32, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(theme::sp(12.))
+        .child(
+            div()
+                .w(theme::sp(56.))
+                .text_size(theme::TEXT_META)
+                .text_color(theme::TEXT_2)
+                .child(label),
+        )
+        .child(
+            div().flex_1().child(
+                Slider::new(id, level * 100., 0., 200.)
+                    .step(5.)
+                    .label(label)
+                    .on_change(style::owned(on_change)),
+            ),
+        )
+        .child(
+            div()
+                .w(theme::sp(48.))
+                .text_right()
+                .child(format!("{}%", (level * 100.).round())),
+        )
 }

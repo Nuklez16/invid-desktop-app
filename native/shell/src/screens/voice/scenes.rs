@@ -82,6 +82,8 @@ pub const SCENES: &[&str] = &[
     // No 1.0.0 pictures: viewer counts, full screen, picture-in-picture
     // and channel passwords (desktop 1.4).
     "share-viewers",
+    // A stream's volume, while its tile is pointed at (desktop 1.5.4).
+    "share-volume",
     "share-full",
     "share-pip",
     "share-sharing-viewers",
@@ -540,6 +542,7 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
     let lobby = Some("lobby");
     let (saved, live_now, ended) = match state {
         "share-viewers"
+        | "share-volume"
         | "share-full"
         | "share-pip"
         | "share-sharing-viewers"
@@ -548,6 +551,11 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
             let mut view = share_view();
             as_me(&mut view, ANA);
             match state {
+                "share-volume" => {
+                    let mut audio = (*view.voice.audio).clone();
+                    audio.set_share_volume(BEN, 1.5);
+                    view.voice.audio = audio.into();
+                }
                 "share-sharing-viewers" => {
                     // Ana shares; ben and cara watch.
                     view.voice.share.sharers = Vec::new();
@@ -1271,6 +1279,10 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         let stage = screen.read(cx).chat().read(cx).stage.clone();
         match state {
             "share-full" => stage.update(cx, |s, cx| s.enter_full(BEN, window, cx)),
+            "share-volume" => stage.update(cx, |s, cx| {
+                s.point_at(BEN);
+                cx.notify();
+            }),
             "share-pip" => stage.update(cx, |s, cx| s.pop_out(BEN, window, cx)),
             "share-sharing-viewers" => {
                 let bar = screen.read(cx).bar().clone();
