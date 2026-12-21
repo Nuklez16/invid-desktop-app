@@ -539,14 +539,15 @@ impl NativeProfile {
                 });
             }
         }
-        saved
-            .iter()
-            .position(|b| b.startup)
-            .map(|index| StartupTarget {
-                index,
-                channel_id: None,
-                channel_name: None,
-            })
+        // Not going back: the bookmark's default channel, if it has one.
+        let index = saved.iter().position(|b| b.startup)?;
+        let address = format!("{}:{}", saved[index].host, saved[index].port);
+        let channel = self.bookmark_layout().channels.get(&address).cloned();
+        Some(StartupTarget {
+            index,
+            channel_id: channel.as_ref().map(|c| c.id.clone()),
+            channel_name: channel.map(|c| c.name),
+        })
     }
 
     /// Remember the server (and voice channel) the person is in, so the

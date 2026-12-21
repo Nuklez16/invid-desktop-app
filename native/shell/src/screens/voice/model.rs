@@ -415,7 +415,7 @@ impl PaneAction {
             Self::TryAgain => "Try again",
             Self::ResetKeys => "Reset keys for this server",
             Self::ConnectAgain => "Connect again",
-            Self::RemoveSaved => "Remove from saved servers",
+            Self::RemoveSaved => "Remove bookmark",
             Self::ConnectHere => "Connect here",
             Self::Trust => "Trust and connect",
             Self::Connect => "Connect",

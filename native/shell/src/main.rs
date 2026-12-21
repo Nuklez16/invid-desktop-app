@@ -194,6 +194,15 @@ fn run_session(
     })
     .detach();
     let voice = invid_shell::screens::voice::session(profile, discovery, &state, cx);
+    // Bookmarks say who they sign in as, and sync only while signed in.
+    let bookmarks = voice.downgrade();
+    cx.observe(&account, move |account, cx| {
+        let name = account.read(cx).user.as_ref().map(|u| u.username.clone());
+        if let Some(voice) = bookmarks.upgrade() {
+            voice.update(cx, |v, cx| v.set_account(name, cx));
+        }
+    })
+    .detach();
     list.update(cx, |list, _| list.voice = Some(voice.downgrade()));
     // Settings and the tray share one mute.
     let quiet = list.downgrade();

@@ -10,8 +10,10 @@ use super::sounds::Sounds;
 use crate::ui::{Toast, toast};
 use gpui::{App, AppContext, Context, EventEmitter, SystemNotification, Task};
 use invid_core::{
+    bookmark_layout::{Channel as LayoutChannel, Layout, Tree},
+    bookmarks_sync::{Conflict, Pending},
     community::{Request, Service},
-    discovery::{Discovery, Failure},
+    discovery::{BookmarkInfo, Discovery, Failure},
     migration::NativeProfile,
     session::{Error, Feed, Remote, Update, View},
     sidebar::Row,
@@ -106,6 +108,36 @@ struct Backend {
     discovery: Arc<Discovery>,
 }
 
+/// What the bookmark manager and the server menu show beyond `saved`: how
+/// bookmarks are arranged here, their trust, and sync's open questions.
+#[derive(Clone, Debug, Default)]
+pub struct Bookmarks {
+    pub layout: Layout,
+    /// Trust for each bookmark, by address.
+    pub info: Vec<BookmarkInfo>,
+    pub pending: Pending,
+    /// Signed in to Invid.au, so bookmarks with an identity sync.
+    pub signed_in: bool,
+    /// The account's name, as bookmarks sign in.
+    pub account: Option<String>,
+}
+
+impl Bookmarks {
+    pub fn info(&self, address: &str) -> Option<&BookmarkInfo> {
+        self.info.iter().find(|i| i.address == address)
+    }
+
+    /// The open sync conflict for the bookmark at `address`.
+    pub fn conflict(&self, address: &str) -> Option<&Conflict> {
+        let id = self.info(address)?.server_id.as_deref()?;
+        self.pending.conflicts.iter().find(|c| c.server_id == id)
+    }
+
+    pub fn synced(&self, address: &str) -> bool {
+        self.signed_in && self.info(address).is_some_and(|i| i.server_id.is_some())
+    }
+}
+
 /// Something the screen should do once (focus a field, show a dialog).
 #[derive(Clone, Debug, PartialEq)]
 pub enum SessionEvent {
@@ -126,6 +158,9 @@ pub enum SessionEvent {
 pub struct VoiceSession {
     backend: Option<Backend>,
     pub saved: Vec<Saved>,
+    pub bookmarks: Bookmarks,
+    /// The channels last recorded for the default-channel picker.
+    seen: Option<(String, Vec<LayoutChannel>)>,
     /// The server on screen, by index; None falls back to the live one,
     /// else the ended one, else the first saved.
     viewed: Option<usize>,
@@ -170,6 +205,8 @@ pub struct VoiceSession {
     pub thread_lists: std::cell::RefCell<Vec<(String, bool)>>,
     #[cfg(test)]
     pub unpins: std::cell::RefCell<Vec<(String, u64)>>,
+    #[cfg(test)]
+    pub joins: std::cell::RefCell<Vec<String>>,
 }
 
 impl EventEmitter<SessionEvent> for VoiceSession {}
@@ -195,6 +232,8 @@ impl VoiceSession {
         Self {
             backend: None,
             saved: Vec::new(),
+            bookmarks: Bookmarks::default(),
+            seen: None,
             viewed: None,
             live: None,
             ended: None,
@@ -225,6 +264,8 @@ impl VoiceSession {
             thread_lists: Default::default(),
             #[cfg(test)]
             unpins: Default::default(),
+            #[cfg(test)]
+            joins: Default::default(),
         }
     }
 
@@ -263,6 +304,9 @@ impl VoiceSession {
 
     fn refresh_saved(&mut self) {
         let Some(b) = &self.backend else { return };
+        self.bookmarks.layout = b.discovery.layout();
+        self.bookmarks.info = b.discovery.bookmarks();
+        self.bookmarks.pending = b.discovery.sync_pending();
         let mut saved: Vec<_> = b
             .discovery
             .saved_servers()
@@ -489,6 +533,10 @@ impl VoiceSession {
                 .push((channel.clone(), *archived));
         }
         #[cfg(test)]
+        if let Command::Join(channel, _) = &command {
+            self.joins.borrow_mut().push(channel.clone());
+        }
+        #[cfg(test)]
         if let Command::WriteText(_, body, mode) = &command {
             self.asked.borrow_mut().push((body.clone(), *mode));
         }
@@ -671,6 +719,21 @@ impl VoiceSession {
         if elsewhere || view.community.service != Service::Running {
             return;
         }
+        // The bookmark's own default channel first, if it is still there
+        // and can be joined without a password.
+        let chosen = self
+            .live
+            .as_ref()
+            .and_then(|l| self.saved.get(l.index))
+            .and_then(|s| self.bookmarks.layout.channels.get(&s.address));
+        if let Some(chosen) = chosen
+            && view.channels.iter().filter_map(model::channel).any(|c| {
+                c.voice && c.allowed && c.id == chosen.id && !model::needs_password(view, c.id)
+            })
+        {
+            self.send(Command::Join(chosen.id.clone(), None));
+            return;
+        }
         if let Some(c) = view
             .channels
             .iter()
@@ -688,6 +751,7 @@ impl VoiceSession {
         let Some(view) = self.view().cloned() else {
             return;
         };
+        self.record_channels(&view);
         if let Some(s) = &mut self.sounds {
             s.voice_feedback(
                 &view.voice,
@@ -1061,6 +1125,232 @@ impl VoiceSession {
         .detach();
     }
 
+    // ---- Bookmarks --------------------------------------------------------------
+
+    /// Who is signed in to Invid.au, if anyone.
+    pub fn set_account(&mut self, name: Option<String>, cx: &mut Context<Self>) {
+        let signed_in = name.is_some();
+        if self.bookmarks.account != name || self.bookmarks.signed_in != signed_in {
+            self.bookmarks.account = name;
+            self.bookmarks.signed_in = signed_in;
+            cx.notify();
+        }
+    }
+
+    /// Bookmarks arranged as the manager and the server menu show them.
+    pub fn tree(&self) -> Tree {
+        self.bookmarks.layout.tree(&self.addresses())
+    }
+
+    pub fn addresses(&self) -> Vec<String> {
+        self.saved.iter().map(|s| s.address.clone()).collect()
+    }
+
+    /// The voice channels of the connected server, remembered for its
+    /// default-channel picker.
+    fn record_channels(&mut self, view: &View) {
+        let Some(address) = self
+            .live
+            .as_ref()
+            .and_then(|l| self.saved.get(l.index))
+            .map(|s| s.address.clone())
+        else {
+            return;
+        };
+        let channels: Vec<LayoutChannel> = view
+            .channels
+            .iter()
+            .filter_map(model::channel)
+            .filter(|c| c.voice)
+            .map(|c| LayoutChannel {
+                id: c.id.to_owned(),
+                name: c.name.to_owned(),
+            })
+            .collect();
+        if channels.is_empty()
+            || self
+                .seen
+                .as_ref()
+                .is_some_and(|(a, c)| *a == address && *c == channels)
+        {
+            return;
+        }
+        self.seen = Some((address.clone(), channels.clone()));
+        self.bookmarks.layout.saw(&address, channels.clone());
+        if let Some(b) = &self.backend {
+            drop(b.discovery.saw_channels(address, channels));
+        }
+    }
+
+    /// Saves how bookmarks are arranged here.
+    pub fn save_layout(&mut self, layout: Layout, cx: &mut Context<Self>) {
+        self.bookmarks.layout = layout.arranged(&self.addresses());
+        cx.notify();
+        let Some(b) = &self.backend else { return };
+        let job = b.discovery.save_layout(self.bookmarks.layout.clone());
+        cx.spawn(async move |_, cx| {
+            if let Err(failure) = job.await {
+                cx.update(|cx| {
+                    toast::show(
+                        Toast::danger(
+                            "Couldn't save",
+                            discovery_error(
+                                cx,
+                                "Cannot save to the protected profile.",
+                                "save_layout",
+                                failure,
+                            ),
+                        ),
+                        cx,
+                    )
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Adds a bookmark. Returns its address, or what to say under the field.
+    pub fn add_bookmark(
+        &mut self,
+        name: String,
+        address: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<String, String>> {
+        let Some(b) = &self.backend else {
+            let Some((host, port)) = invid_core::parse_address(&address) else {
+                return Task::ready(Err(add_words(invid_core::AddError::Invalid)));
+            };
+            let address = format!("{host}:{port}");
+            if self.saved.iter().any(|s| s.address == address) {
+                return Task::ready(Err(add_words(invid_core::AddError::Duplicate)));
+            }
+            self.saved.push(saved(&name, &address));
+            cx.notify();
+            return Task::ready(Ok(address));
+        };
+        let job = b.discovery.add(&address, &name);
+        cx.spawn(async move |this, cx| {
+            let index = job.await.map_err(add_words)?;
+            this.update(cx, |session, cx| {
+                session.refresh_saved();
+                cx.notify();
+                session.saved.get(index).map(|s| s.address.clone())
+            })
+            .ok()
+            .flatten()
+            .ok_or_else(|| add_words(invid_core::AddError::Storage))
+        })
+    }
+
+    /// Changes a bookmark's name and address. Returns its address, or what
+    /// to say under the field.
+    pub fn edit_bookmark(
+        &mut self,
+        address: String,
+        name: String,
+        new_address: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<String, String>> {
+        let Some(b) = &self.backend else {
+            let Some((host, port)) = invid_core::parse_address(&new_address) else {
+                return Task::ready(Err(add_words(invid_core::AddError::Invalid)));
+            };
+            let moved = format!("{host}:{port}");
+            if moved != address && self.saved.iter().any(|s| s.address == moved) {
+                return Task::ready(Err(add_words(invid_core::AddError::Duplicate)));
+            }
+            if let Some(s) = self.saved.iter_mut().find(|s| s.address == address) {
+                s.name = name.trim().to_owned();
+                s.address = moved.clone();
+            }
+            self.bookmarks.layout.readdress(&address, &moved);
+            cx.notify();
+            return Task::ready(Ok(moved));
+        };
+        let job = b.discovery.edit(&address, &name, &new_address);
+        cx.spawn(async move |this, cx| {
+            let result = job.await.map_err(add_words);
+            let _ = this.update(cx, |session, cx| {
+                session.refresh_saved();
+                cx.notify();
+            });
+            result
+        })
+    }
+
+    /// Forgets a bookmark's certificate and identity.
+    pub fn forget_identity(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(address) = self.saved.get(index).map(|s| s.address.clone()) else {
+            return;
+        };
+        let Some(b) = &self.backend else {
+            self.bookmarks.info.retain(|i| i.address != address);
+            cx.notify();
+            return;
+        };
+        let job = b.discovery.forget(&address);
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |session, cx| {
+                if let Err(failure) = result {
+                    toast::show(
+                        Toast::danger(
+                            "Couldn't forget the identity",
+                            discovery_error(
+                                cx,
+                                "Cannot save to the protected profile.",
+                                "forget",
+                                failure,
+                            ),
+                        ),
+                        cx,
+                    );
+                }
+                session.saved_servers_changed(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Settles a sync conflict, then syncs.
+    pub fn choose(&mut self, server_id: String, keep_here: bool, cx: &mut Context<Self>) {
+        let Some(b) = &self.backend else {
+            self.bookmarks
+                .pending
+                .conflicts
+                .retain(|c| c.server_id != server_id);
+            cx.notify();
+            return;
+        };
+        let job = b.discovery.choose(&server_id, keep_here);
+        let discovery = b.discovery.clone();
+        cx.spawn(async move |this, cx| {
+            let chosen = job.await;
+            // Chosen: it applies now, or on the next round if this one fails.
+            if chosen.is_ok() {
+                let _ = discovery.sync().await;
+            }
+            let _ = this.update(cx, |session, cx| {
+                if let Err(failure) = chosen {
+                    toast::show(
+                        Toast::danger(
+                            "Couldn't save",
+                            discovery_error(
+                                cx,
+                                "Cannot save to the protected profile.",
+                                "choose",
+                                failure,
+                            ),
+                        ),
+                        cx,
+                    );
+                }
+                session.saved_servers_changed(cx);
+            });
+        })
+        .detach();
+    }
+
     // ---- The connect dialog ---------------------------------------------------
 
     /// Opens the connect dialog: for a new address, or for a saved server,
@@ -1200,9 +1490,9 @@ impl VoiceSession {
                                 "The server presented another certificate. Nothing was saved."
                             }
                             Failure::Identity(_) => {
-                                "Another saved server has this identity. Nothing was saved."
+                                "Another bookmark has this identity. Nothing was saved."
                             }
-                            Failure::Busy => "Disconnect before changing a saved server.",
+                            Failure::Busy => "Disconnect before changing a bookmark.",
                             Failure::Storage => "Cannot save to the protected profile.",
                             _ => "Unable to reach this server. Nothing was saved.",
                         };
@@ -1455,11 +1745,10 @@ pub fn error_words(error: &Error) -> String {
 fn add_words(error: invid_core::AddError) -> String {
     use invid_core::AddError;
     match error {
-        AddError::Busy => "Disconnect before adding another server.",
-        AddError::Full => {
-            "You have saved as many servers as Invid Desktop keeps. Remove one first."
-        }
+        AddError::Busy => "Another change is being saved. Try again in a moment.",
+        AddError::Full => "You can keep up to 20 bookmarks. Remove one first.",
         AddError::Storage => "Cannot save to the protected profile.",
+        AddError::Duplicate => "Another bookmark has this address.",
         _ => "Enter the server's address, such as voice.example.com or 203.0.113.10.",
     }
     .into()
@@ -1564,6 +1853,42 @@ mod tests {
         view.voice.channel = channel.map(Into::into);
         view.voice.joining = joining;
         Some(Update::Ready(view))
+    }
+
+    #[gpui::test]
+    fn a_fresh_connect_joins_the_bookmarks_default_channel(cx: &mut gpui::TestAppContext) {
+        use invid_core::bookmark_layout::Channel;
+        // gaming, a channel gone since, or none: the last two land in Lobby.
+        for (chosen, joined) in [
+            (Some("gaming"), "gaming"),
+            (Some("gone"), "lobby"),
+            (None, "lobby"),
+        ] {
+            let session = cx.update(|cx| super::super::fixtures::session("voice-bookmarks", cx));
+            session.update(cx, |s, cx| {
+                if let Some(id) = chosen {
+                    s.bookmarks.layout.channels.insert(
+                        "voice.invid.au:9987".into(),
+                        Channel {
+                            id: id.into(),
+                            name: id.into(),
+                        },
+                    );
+                }
+                let mut view = s.view().cloned().unwrap();
+                view.voice.channel = None;
+                let mut members = (*view.members).clone();
+                for m in &mut members {
+                    m.channel_id = None;
+                }
+                view.members = Arc::new(members);
+                let live = s.live.as_mut().unwrap();
+                live.opened = false;
+                live.land = true;
+                s.apply(Some(Update::Ready(view)), cx);
+                assert_eq!(*s.joins.borrow(), [joined], "{chosen:?}");
+            });
+        }
     }
 
     #[gpui::test]

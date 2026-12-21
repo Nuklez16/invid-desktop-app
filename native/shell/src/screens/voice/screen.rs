@@ -118,14 +118,20 @@ pub enum ConfirmRun {
     Unban(u64),
     /// A channel's file: the channel and the file.
     DeleteFile(String, String),
+    /// A bookmark folder that holds bookmarks.
+    DeleteFolder(String),
+    /// A bookmark's certificate and identity.
+    ForgetIdentity(usize),
 }
 
 pub struct VoiceScreen {
     pub(super) session: Entity<VoiceSession>,
     pub(super) bar: Entity<VoiceBar>,
     pub(super) chat: Entity<Chat>,
-    account: Option<AnyView>,
+    pub(super) account: Option<AnyView>,
     pub switcher: bool,
+    /// The bookmark manager, in place of the sidebar and main pane while open.
+    pub manager: super::bookmarks::Manager,
     pub(super) collapsed: Vec<String>,
     collapsed_for: String,
     pub(super) channels_scroll: ScrollHandle,
@@ -270,11 +276,14 @@ impl VoiceScreen {
                 this.chat.update(cx, |c, cx| c.mark_seen(cx));
             }
         }));
+        let (manager, manager_subscriptions) = super::bookmarks::Manager::new(window, cx);
+        subscriptions.extend(manager_subscriptions);
         let mut this = Self {
             session,
             bar,
             chat,
             account: None,
+            manager,
             switcher: false,
             collapsed: Vec::new(),
             collapsed_for: String::new(),
@@ -532,7 +541,7 @@ impl VoiceScreen {
         };
         let live = session.live.as_ref().is_some_and(|l| l.index == index);
         let body = format!(
-            "Remove {} ({}) from your saved servers?{} You can add it again any time with Connect to a server.",
+            "Remove {} ({}) from your bookmarks?{} You can add it again any time with Connect to a server.",
             saved.label(),
             saved.address,
             if live {
@@ -543,7 +552,7 @@ impl VoiceScreen {
         );
         self.open_confirm(
             Confirm {
-                title: "Remove saved server".into(),
+                title: "Remove bookmark".into(),
                 body: body.into(),
                 label: "Remove".into(),
             },
@@ -586,6 +595,10 @@ impl VoiceScreen {
         let session = self.session.clone();
         match run {
             ConfirmRun::RemoveSaved(index) => session.update(cx, |s, cx| s.remove(index, cx)),
+            ConfirmRun::DeleteFolder(id) => self.delete_folder(id, cx),
+            ConfirmRun::ForgetIdentity(index) => {
+                session.update(cx, |s, cx| s.forget_identity(index, cx))
+            }
             ConfirmRun::LeaveServer => {
                 let index = session.read(cx).live.as_ref().map(|l| l.index);
                 session.update(cx, |s, _| s.request(Request::Leave));
@@ -1523,9 +1536,36 @@ fn empty_pane_card(card: AnyElement, label: impl Into<SharedString>) -> AnyEleme
 
 impl Render for VoiceScreen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let sidebar = self.sidebar(window, cx);
-        self.keep_info_live(cx);
-        let main = self.main(window, cx);
+        // The bookmark manager takes the sidebar's and main pane's place.
+        let content: Vec<AnyElement> = if self.manager.open {
+            vec![self.bookmarks_view(window, cx)]
+        } else {
+            let sidebar = self.sidebar(window, cx);
+            self.keep_info_live(cx);
+            let main = self.main(window, cx);
+            vec![
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .w(theme::SIDEBAR_WIDTH)
+                    .h_full()
+                    .border_r_1()
+                    .border_color(theme::BORDER)
+                    .bg(theme::SUNKEN)
+                    .child(sidebar)
+                    .child(self.bar.clone())
+                    .children(self.account.clone())
+                    .into_any_element(),
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(main)
+                    .into_any_element(),
+            ]
+        };
         let dialogs = self.dialogs(window, cx);
         div()
             .id("voice-screen")
@@ -1549,6 +1589,7 @@ impl Render for VoiceScreen {
                 let actions = this.session.read(cx).hotkeys.key(&e.keystroke);
                 // Ctrl+F searches, while a channel is on screen.
                 if actions.is_empty()
+                    && !this.manager.open
                     && e.keystroke.key == "f"
                     && (m.control || m.platform)
                     && !m.alt
@@ -1573,21 +1614,7 @@ impl Render for VoiceScreen {
             .relative()
             .flex()
             .size_full()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .w(theme::SIDEBAR_WIDTH)
-                    .h_full()
-                    .border_r_1()
-                    .border_color(theme::BORDER)
-                    .bg(theme::SUNKEN)
-                    .child(sidebar)
-                    .child(self.bar.clone())
-                    .children(self.account.clone()),
-            )
-            .child(div().flex().flex_1().min_w_0().h_full().child(main))
+            .children(content)
             .children(dialogs)
             .children(self.drag.held(cx))
     }

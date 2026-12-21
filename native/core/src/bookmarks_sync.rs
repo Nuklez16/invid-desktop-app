@@ -62,36 +62,109 @@ pub(crate) struct Plan {
     /// The list once every step has succeeded. A `Put` entry's revision is
     /// filled in from the website's answer.
     pub result: Vec<Public>,
+    /// What to remember as last synced: `result`, except that a server in
+    /// conflict keeps the copy last synced, so the next round sees it again.
+    pub base: Vec<Public>,
+    /// Servers changed on both sides, waiting for the person to choose.
+    pub conflicts: Vec<Conflict>,
+    /// Servers from another device that would not fit here (the list is
+    /// full, or the address is saved here under another identity).
+    pub skipped: usize,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Conflict;
+/// A server changed here and on another device since the last sync. Either
+/// side may have removed it. Nothing is sent or overwritten until the person
+/// chooses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Conflict {
+    pub server_id: String,
+    /// This computer's copy; none if it was removed here.
+    pub here: Option<Side>,
+    /// The account's copy; none if another device removed it.
+    pub there: Option<Side>,
+    /// The account's revision when this was found: a choice made against
+    /// another revision is dropped, and the person is asked again.
+    #[serde(default)]
+    pub revision: Option<String>,
+}
 
-/// What to send and what the list becomes. Writes nothing itself.
-pub(crate) fn plan(local: &[Public], base: &[Public], remote: &[Public]) -> Result<Plan, Conflict> {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Side {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+}
+
+impl From<&Public> for Side {
+    fn from(p: &Public) -> Self {
+        Self {
+            name: p.name.clone(),
+            host: p.host.clone(),
+            port: p.port,
+        }
+    }
+}
+
+/// What the person chose for a conflict.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Choice {
+    pub server_id: String,
+    /// Keep this computer's copy (or removal) over the account's.
+    pub keep_here: bool,
+    /// The account's revision the choice was made against.
+    pub revision: Option<String>,
+}
+
+/// What to send and what the list becomes. Writes nothing itself. A server
+/// changed on both sides is left as it is on each and reported, unless
+/// `choices` settles it.
+pub(crate) fn plan(
+    local: &[Public],
+    base: &[Public],
+    remote: &[Public],
+    choices: &[Choice],
+) -> Plan {
     let previous: HashMap<&str, &Public> = base.iter().map(|x| (x.server_id.as_str(), x)).collect();
     let current: HashMap<&str, &Public> = local.iter().map(|x| (x.server_id.as_str(), x)).collect();
     let mut cloud: Vec<&Public> = remote.iter().collect();
     let mut steps = Vec::new();
     let mut result: Vec<Public> = Vec::new();
+    let mut kept: Vec<Public> = Vec::new();
+    let mut conflicts = Vec::new();
+    let chosen = |id: &str, revision: &Option<String>| {
+        choices
+            .iter()
+            .find(|c| c.server_id == id && c.revision == *revision)
+            .map(|c| c.keep_here)
+    };
     // Removed here since the last sync: removed from the account, unless it changed there meanwhile.
     for old in base {
         if current.contains_key(old.server_id.as_str()) {
             continue;
         }
-        if let Some(at) = cloud.iter().position(|x| x.server_id == old.server_id) {
-            let Some(revision) = old
-                .revision
-                .clone()
-                .filter(|r| cloud[at].revision.as_ref() == Some(r))
-            else {
-                return Err(Conflict);
-            };
-            steps.push(Step::Delete {
+        let Some(at) = cloud.iter().position(|x| x.server_id == old.server_id) else {
+            continue;
+        };
+        let other = cloud.remove(at);
+        let unchanged = old.revision.is_some() && old.revision == other.revision;
+        match (unchanged, chosen(&old.server_id, &other.revision)) {
+            (true, _) | (false, Some(true)) => steps.push(Step::Delete {
                 server_id: old.server_id.clone(),
-                revision,
-            });
-            cloud.remove(at);
+                revision: other.revision.clone().unwrap_or_default(),
+            }),
+            // Keep it: the account's copy comes back here.
+            (false, Some(false)) => result.push(other.clone()),
+            (false, None) => {
+                kept.push(old.clone());
+                conflicts.push(Conflict {
+                    server_id: old.server_id.clone(),
+                    here: None,
+                    there: Some(other.into()),
+                    revision: other.revision.clone(),
+                });
+            }
         }
     }
     for item in local {
@@ -100,40 +173,76 @@ pub(crate) fn plan(local: &[Public], base: &[Public], remote: &[Public]) -> Resu
             .iter()
             .find(|x| x.server_id == item.server_id)
             .copied();
+        let changed_here = prior.is_none_or(|p| !item.same(p));
+        let last = prior.and_then(|p| p.revision.clone());
         match (prior, other) {
-            // Removed on another device and untouched here: it goes here too.
-            (Some(prior), None) => {
-                if !item.same(prior) {
-                    return Err(Conflict);
+            // Removed on another device.
+            (Some(_), None) if !changed_here => {}
+            (Some(prior), None) => match chosen(&item.server_id, &None) {
+                // Keep it: sent to the account again as new.
+                Some(true) => {
+                    let sent = item.with(&None);
+                    steps.push(Step::Put(sent.clone()));
+                    result.push(sent);
                 }
-            }
+                Some(false) => {}
+                None => {
+                    result.push(item.with(&last));
+                    kept.push(prior.clone());
+                    conflicts.push(Conflict {
+                        server_id: item.server_id.clone(),
+                        here: Some(item.into()),
+                        there: None,
+                        revision: None,
+                    });
+                }
+            },
             (_, Some(other)) if item.same(other) => result.push(item.with(&other.revision)),
-            (prior, Some(other))
-                if prior.is_none_or(|p| !item.same(p))
-                    && other.revision != prior.and_then(|p| p.revision.clone()) =>
+            // Unchanged here, renamed elsewhere.
+            (Some(_), Some(other))
+                if !changed_here && item.host == other.host && item.port == other.port =>
             {
-                return Err(Conflict);
-            }
-            // Unchanged here, renamed elsewhere. A new address there is never
-            // given the certificate trusted for the old one.
-            (Some(prior), Some(other)) if item.same(prior) => {
-                if item.host != other.host || item.port != other.port {
-                    return Err(Conflict);
-                }
                 result.push(Public {
                     name: other.name.clone(),
                     ..item.with(&other.revision)
                 });
             }
-            (prior, _) => {
-                let sent = item.with(&prior.and_then(|p| p.revision.clone()));
+            // Changed on both sides, or moved to another address there (never
+            // taken without asking, as a new address is not the one trusted).
+            (prior, Some(other)) if !changed_here || other.revision != last => {
+                match chosen(&item.server_id, &other.revision) {
+                    Some(true) => {
+                        let sent = item.with(&other.revision);
+                        steps.push(Step::Put(sent.clone()));
+                        result.push(sent);
+                    }
+                    Some(false) => result.push(other.clone()),
+                    None => {
+                        result.push(item.with(&last));
+                        if let Some(prior) = prior {
+                            kept.push(prior.clone());
+                        }
+                        conflicts.push(Conflict {
+                            server_id: item.server_id.clone(),
+                            here: Some(item.into()),
+                            there: Some(other.into()),
+                            revision: other.revision.clone(),
+                        });
+                    }
+                }
+            }
+            (_, _) => {
+                let sent = item.with(&last);
                 steps.push(Step::Put(sent.clone()));
                 result.push(sent);
             }
         }
     }
+    let mut skipped = 0;
     for other in cloud {
-        if current.contains_key(other.server_id.as_str()) {
+        if current.contains_key(other.server_id.as_str())
+            || result.iter().any(|x| x.server_id == other.server_id)
+        {
             continue;
         }
         if result.len() >= MAX
@@ -141,11 +250,28 @@ pub(crate) fn plan(local: &[Public], base: &[Public], remote: &[Public]) -> Resu
                 .iter()
                 .any(|x| x.host == other.host && x.port == other.port)
         {
-            return Err(Conflict);
+            skipped += 1;
+            continue;
         }
         result.push(other.clone());
     }
-    Ok(Plan { steps, result })
+    let mut base: Vec<Public> = result
+        .iter()
+        .filter(|x| {
+            !conflicts
+                .iter()
+                .any(|c: &Conflict| c.server_id == x.server_id)
+        })
+        .cloned()
+        .collect();
+    base.extend(kept);
+    Plan {
+        steps,
+        result,
+        base,
+        conflicts,
+        skipped,
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -153,6 +279,15 @@ struct Stored {
     account: u64,
     enabled: bool,
     base: Vec<Public>,
+    /// Waiting for the person to choose.
+    #[serde(default)]
+    conflicts: Vec<Conflict>,
+    /// Chosen, to apply on the next round.
+    #[serde(default)]
+    choices: Vec<Choice>,
+    /// Servers from another device that did not fit on the last round.
+    #[serde(default)]
+    skipped: usize,
 }
 
 fn load(root: &Path) -> std::io::Result<Stored> {
@@ -182,7 +317,8 @@ fn save(root: &Path, stored: &Stored) -> std::io::Result<()> {
 pub enum SyncError {
     /// Nobody is signed in, or the sign-in has expired.
     SignedOut,
-    /// A saved server changed here and on another device.
+    /// The account refused a change made since it was read: another device
+    /// wrote at the same moment. The next round settles it.
     Conflict,
     Network,
     Storage,
@@ -233,7 +369,47 @@ fn valid(remote: &[Public]) -> bool {
         })
 }
 
+/// What the last round left for the person: conflicts to settle, and how
+/// many servers from another device did not fit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Pending {
+    pub conflicts: Vec<Conflict>,
+    pub skipped: usize,
+}
+
 impl NativeProfile {
+    /// The conflicts the last round found, less those already chosen.
+    pub fn sync_pending(&self) -> Pending {
+        match load(&self.root) {
+            Ok(stored) => Pending {
+                conflicts: stored
+                    .conflicts
+                    .into_iter()
+                    .filter(|c| !stored.choices.iter().any(|x| x.server_id == c.server_id))
+                    .collect(),
+                skipped: stored.skipped,
+            },
+            Err(_) => Pending::default(),
+        }
+    }
+
+    /// Settle a conflict on the next round: keep this computer's copy (or
+    /// its removal), or take the account's.
+    pub fn choose(&self, server_id: &str, keep_here: bool) -> std::io::Result<()> {
+        let mut stored = load(&self.root)?;
+        let Some(conflict) = stored.conflicts.iter().find(|c| c.server_id == server_id) else {
+            return Ok(());
+        };
+        let choice = Choice {
+            server_id: server_id.to_owned(),
+            keep_here,
+            revision: conflict.revision.clone(),
+        };
+        stored.choices.retain(|c| c.server_id != server_id);
+        stored.choices.push(choice);
+        save(&self.root, &stored)
+    }
+
     /// One round. Keep a remotely removed active bookmark until its session ends.
     pub(crate) async fn sync_servers(
         self: &Arc<Self>,
@@ -251,7 +427,7 @@ impl NativeProfile {
             stored = Stored {
                 account: user.id,
                 enabled: true,
-                base: Vec::new(),
+                ..Default::default()
             };
         }
         let servers = self.servers();
@@ -263,8 +439,13 @@ impl NativeProfile {
         if !valid(&remote) {
             return Err(SyncError::Invalid);
         }
-        let Plan { steps, mut result } =
-            plan(&publics(&servers), &stored.base, &remote).map_err(|_| SyncError::Conflict)?;
+        let Plan {
+            steps,
+            mut result,
+            mut base,
+            conflicts,
+            skipped,
+        } = plan(&publics(&servers), &stored.base, &remote, &stored.choices);
         for step in steps {
             match step {
                 Step::Delete {
@@ -299,6 +480,9 @@ impl NativeProfile {
                     if let Some(entry) = result.iter_mut().find(|x| x.server_id == item.server_id) {
                         entry.revision = Some(revision.to_owned());
                     }
+                    if let Some(entry) = base.iter_mut().find(|x| x.server_id == item.server_id) {
+                        entry.revision = Some(revision.to_owned());
+                    }
                 }
             }
         }
@@ -316,6 +500,7 @@ impl NativeProfile {
         {
             // Keep the old sync base too, so the next pass doesn't re-upload it.
             result.push(previous.clone());
+            base.push(previous.clone());
         }
         let next = servers
             .synced(result.iter().map(|x| {
@@ -327,11 +512,17 @@ impl NativeProfile {
                 )
             }))
             .map_err(|_| SyncError::Invalid)?;
-        let changed = next.to_json() != servers.to_json();
-        stored.base = result;
+        let changed = next.to_json() != servers.to_json()
+            || stored.conflicts != conflicts
+            || stored.skipped != skipped;
+        stored.base = base;
+        stored.conflicts = conflicts;
+        stored.choices.clear();
+        stored.skipped = skipped;
         let profile = self.clone();
+        let replace = next.to_json() != servers.to_json();
         tokio::task::spawn_blocking(move || {
-            if changed {
+            if replace {
                 profile.replace_servers(next)?;
             }
             save(&profile.root, &stored)
@@ -365,8 +556,8 @@ mod tests {
             std::slice::from_ref(&home),
             &[],
             std::slice::from_ref(&work),
-        )
-        .unwrap();
+            &[],
+        );
         assert_eq!(plan.steps, [Step::Put(home.clone())]);
         assert_eq!(plan.result, [home, work]);
     }
@@ -377,7 +568,7 @@ mod tests {
         let work = entry("work", "Work", "work.example", Some("w1"));
         let base = [home.clone(), work.clone()];
         // Removed here: deleted from the account with the revision last seen.
-        let here = plan(std::slice::from_ref(&work), &base, &base).unwrap();
+        let here = plan(std::slice::from_ref(&work), &base, &base, &[]);
         assert_eq!(
             here.steps,
             [Step::Delete {
@@ -387,7 +578,7 @@ mod tests {
         );
         assert_eq!(here.result, std::slice::from_ref(&work));
         // Removed elsewhere and untouched here: removed here, not uploaded again.
-        let there = plan(&base, &base, std::slice::from_ref(&work)).unwrap();
+        let there = plan(&base, &base, std::slice::from_ref(&work), &[]);
         assert!(there.steps.is_empty());
         assert_eq!(there.result, std::slice::from_ref(&work));
         // Changed on the account since: the removal waits for the person.
@@ -395,17 +586,21 @@ mod tests {
             entry("home", "House", "home.example", Some("h2")),
             work.clone(),
         ];
-        assert_eq!(
-            plan(std::slice::from_ref(&work), &base, &newer),
-            Err(Conflict)
-        );
+        let waits = plan(std::slice::from_ref(&work), &base, &newer, &[]);
+        assert!(waits.steps.is_empty());
+        assert_eq!(waits.result, std::slice::from_ref(&work));
+        assert_eq!(waits.conflicts.len(), 1);
+        assert_eq!(waits.conflicts[0].here, None);
+        assert_eq!(waits.conflicts[0].there.as_ref().unwrap().name, "House");
+        // The old base is kept, so the next round asks again.
+        assert!(waits.base.contains(&base[0]));
     }
 
     #[test]
     fn rebuilt_server_replaces_its_old_entry() {
         let base = [entry("old", "Home", "home.example", Some("h1"))];
         let rebuilt = entry("new", "Home", "home.example", None);
-        let plan = plan(std::slice::from_ref(&rebuilt), &base, &base).unwrap();
+        let plan = plan(std::slice::from_ref(&rebuilt), &base, &base, &[]);
         assert_eq!(
             plan.steps,
             [
@@ -423,36 +618,127 @@ mod tests {
     fn renames_merge_and_double_changes_conflict() {
         let base = [entry("home", "Home", "home.example", Some("h1"))];
         let renamed = [entry("home", "House", "home.example", Some("h2"))];
-        let taken = plan(&base, &base, &renamed).unwrap();
+        let taken = plan(&base, &base, &renamed, &[]);
         assert!(taken.steps.is_empty());
         assert_eq!(taken.result, renamed);
         // Renamed here only: sent with the revision last seen.
         let mine = entry("home", "Den", "home.example", None);
-        let sent = plan(std::slice::from_ref(&mine), &base, &base).unwrap();
+        let sent = plan(std::slice::from_ref(&mine), &base, &base, &[]);
         assert_eq!(sent.steps, [Step::Put(mine.with(&Some("h1".into())))]);
         // Renamed on both, or moved to another address there: left alone.
-        assert_eq!(
-            plan(std::slice::from_ref(&mine), &base, &renamed),
-            Err(Conflict)
-        );
+        let both = plan(std::slice::from_ref(&mine), &base, &renamed, &[]);
+        assert!(both.steps.is_empty());
+        assert_eq!(both.result, [mine.with(&Some("h1".into()))]);
+        assert_eq!(both.conflicts.len(), 1);
         let moved = [entry("home", "Home", "other.example", Some("h2"))];
-        assert_eq!(plan(&base, &base, &moved), Err(Conflict));
+        let asked = plan(&base, &base, &moved, &[]);
+        assert_eq!(asked.result, base);
+        assert_eq!(
+            asked.conflicts[0].there.as_ref().unwrap().host,
+            "other.example"
+        );
     }
 
     #[test]
-    fn limits_and_shared_addresses_conflict() {
+    fn a_conflict_waits_while_the_others_sync() {
+        let home = entry("home", "Home", "home.example", Some("h1"));
+        let work = entry("work", "Work", "work.example", Some("w1"));
+        let base = [home.clone(), work.clone()];
+        let mine = [
+            entry("home", "Den", "home.example", None),
+            entry("work", "Office", "work.example", None),
+        ];
+        let remote = [
+            entry("home", "House", "home.example", Some("h2")),
+            work.clone(),
+        ];
+        let plan = plan(&mine, &base, &remote, &[]);
+        // Work's rename is sent; Home waits.
+        assert_eq!(plan.steps, [Step::Put(mine[1].with(&Some("w1".into())))]);
+        assert_eq!(plan.conflicts.len(), 1);
+        assert_eq!(plan.conflicts[0].server_id, "home");
+        assert_eq!(plan.conflicts[0].revision.as_deref(), Some("h2"));
+    }
+
+    #[test]
+    fn a_choice_settles_its_conflict() {
+        let base = [entry("home", "Home", "home.example", Some("h1"))];
+        let mine = entry("home", "Den", "home.example", None);
+        let remote = [entry("home", "House", "home.example", Some("h2"))];
+        let choose = |keep_here: bool, revision: &str| {
+            [Choice {
+                server_id: "home".into(),
+                keep_here,
+                revision: Some(revision.into()),
+            }]
+        };
+        // This computer's: sent over the account's revision.
+        let kept = plan(
+            std::slice::from_ref(&mine),
+            &base,
+            &remote,
+            &choose(true, "h2"),
+        );
+        assert_eq!(kept.steps, [Step::Put(mine.with(&Some("h2".into())))]);
+        assert!(kept.conflicts.is_empty());
+        // The other device's: taken here, nothing sent.
+        let taken = plan(
+            std::slice::from_ref(&mine),
+            &base,
+            &remote,
+            &choose(false, "h2"),
+        );
+        assert!(taken.steps.is_empty());
+        assert_eq!(taken.result, remote);
+        // Chosen against an older revision: asked again.
+        let stale = plan(
+            std::slice::from_ref(&mine),
+            &base,
+            &remote,
+            &choose(true, "h1"),
+        );
+        assert_eq!(stale.conflicts.len(), 1);
+        // Removed here, changed there: Remove it deletes, Keep it brings it back.
+        let gone = plan(&[], &base, &remote, &choose(true, "h2"));
+        assert_eq!(
+            gone.steps,
+            [Step::Delete {
+                server_id: "home".into(),
+                revision: "h2".into()
+            }]
+        );
+        let back = plan(&[], &base, &remote, &choose(false, "h2"));
+        assert_eq!(back.result, remote);
+        // Changed here, removed there: Keep it sends it as new.
+        let none = |keep_here| {
+            [Choice {
+                server_id: "home".into(),
+                keep_here,
+                revision: None,
+            }]
+        };
+        let asked = plan(std::slice::from_ref(&mine), &base, &[], &[]);
+        assert_eq!(asked.conflicts[0].there, None);
+        let resent = plan(std::slice::from_ref(&mine), &base, &[], &none(true));
+        assert_eq!(resent.steps, [Step::Put(mine.clone())]);
+        let dropped = plan(std::slice::from_ref(&mine), &base, &[], &none(false));
+        assert!(dropped.result.is_empty() && dropped.steps.is_empty());
+    }
+
+    #[test]
+    fn servers_that_do_not_fit_are_skipped() {
         let many: Vec<_> = (0..20)
             .map(|n| entry(&format!("s{n}"), "S", &format!("s{n}.example"), Some("r")))
             .collect();
         let mut remote = many.clone();
         remote.push(entry("extra", "Extra", "extra.example", Some("e1")));
-        assert_eq!(plan(&many, &many, &remote), Err(Conflict));
+        let full = plan(&many, &many, &remote, &[]);
+        assert_eq!((full.result.len(), full.skipped), (20, 1));
         let home = entry("home", "Home", "home.example", None);
         let clash = [entry("other", "Other", "home.example", Some("o1"))];
-        assert_eq!(
-            plan(std::slice::from_ref(&home), &[], &clash),
-            Err(Conflict)
-        );
+        let shared = plan(std::slice::from_ref(&home), &[], &clash, &[]);
+        assert_eq!(shared.skipped, 1);
+        assert_eq!(shared.result, [home]);
     }
 
     /// The website's side of the contract in docs/voice/bookmark-sync.md.

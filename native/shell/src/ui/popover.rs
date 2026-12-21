@@ -237,6 +237,7 @@ pub struct MenuRow {
     text_colour: Option<Rgba>,
     icon_colour: Option<Rgba>,
     icon_size: Option<Rems>,
+    disabled: bool,
     on_click: Option<Click>,
 }
 
@@ -256,8 +257,15 @@ impl MenuRow {
             icon_colour: None,
             icon_size: None,
             checked: false,
+            disabled: false,
             on_click: None,
         }
+    }
+
+    /// Drawn dimmed, and clicking does nothing.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
     }
 
     pub fn icon(mut self, name: impl Into<SharedString>) -> Self {
@@ -342,7 +350,9 @@ impl RenderOnce for MenuRow {
         let handle = focus::handle(self.id.clone(), window, cx);
         let ring = focus::visible(&handle, window);
         let lit = self.active || ring;
-        let rest: Rgba = if self.checked {
+        let rest: Rgba = if self.disabled {
+            theme::DISABLED
+        } else if self.checked {
             theme::WHITE
         } else if self.danger {
             theme::DANGER_TEXT
@@ -357,7 +367,8 @@ impl RenderOnce for MenuRow {
             theme::TEXT
         };
         let group = SharedString::from(format!("menu-row-{:?}", self.id));
-        let on_click = self.on_click;
+        let on_click = self.on_click.filter(|_| !self.disabled);
+        let disabled = self.disabled;
         div()
             .id(self.id)
             .group(group.clone())
@@ -374,10 +385,10 @@ impl RenderOnce for MenuRow {
             .text_size(self.text_size.unwrap_or(theme::TEXT_CONTROL))
             .font_weight(FontWeight::MEDIUM)
             .text_color(rest)
-            .cursor_pointer()
+            .when(!disabled, |d| d.cursor_pointer())
             .when(self.checked, |d| d.bg(theme::ACCENT))
-            .when(lit && !self.checked, |d| d.bg(theme::RAISED))
-            .when(!self.checked, |d| {
+            .when(lit && !self.checked && !disabled, |d| d.bg(theme::RAISED))
+            .when(!self.checked && !disabled, |d| {
                 d.hover(move |s| s.bg(theme::RAISED).text_color(hover))
             })
             .when_some(self.icon, |d, (name, fill)| {
@@ -386,7 +397,9 @@ impl RenderOnce for MenuRow {
                         .fill(fill)
                         .when_some(self.icon_size, |i, size| i.size(size))
                         .color(self.icon_colour.unwrap_or(rest))
-                        .when(self.icon_colour.is_none(), |i| i.hover_color(group, hover)),
+                        .when(self.icon_colour.is_none() && !disabled, |i| {
+                            i.hover_color(group, hover)
+                        }),
                 )
             })
             .child(div().flex_1().min_w_0().truncate().child(self.label))

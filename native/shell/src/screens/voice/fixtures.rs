@@ -322,6 +322,10 @@ pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
         "voice-empty" => (Vec::new(), None, None),
         "voice-connect" => (Vec::new(), None, None),
         "voice-saved" => (servers(), None, None),
+        "voice-bookmarks" | "voice-bookmarks-conflict" | "voice-switcher-bookmarks" => {
+            (bookmarked(), Some(live(Some(server_view()), None)), None)
+        }
+        "voice-bookmarks-empty" => (Vec::new(), None, None),
         "voice-server" | "voice-switcher" => {
             (servers(), Some(live(Some(server_view()), None)), None)
         }
@@ -451,7 +455,125 @@ pub fn session(state: &str, cx: &mut App) -> Entity<VoiceSession> {
     if state == "voice-connect" {
         entity.update(cx, |s, cx| s.open_connect(None, cx));
     }
+    if state.starts_with("voice-bookmarks") || state == "voice-switcher-bookmarks" {
+        entity.update(cx, |s, _| s.bookmarks = bookmarks(state));
+    }
     entity
+}
+
+/// The bookmarks in the design: three folders, one connected and on
+/// startup, one changed on two devices, one never connected.
+fn bookmarked() -> Vec<Saved> {
+    let mut list = vec![
+        saved("Invid Comms", "voice.invid.au:9987"),
+        saved("Dota 2 Launch Cup", "cup.voice.invid.au:9987"),
+        saved("Scrim server", "scrims.example.net:9987"),
+        saved("Team practice", "203.0.113.24:9987"),
+        saved("Home", "home.example:9987"),
+        saved("Work", "work.example:9987"),
+    ];
+    list[0].startup = true;
+    list
+}
+
+fn bookmarks(state: &str) -> super::session::Bookmarks {
+    use invid_core::{
+        bookmark_layout::{Channel, Layout, Spot},
+        bookmarks_sync::{Conflict, Pending, Side},
+        discovery::BookmarkInfo,
+    };
+    if state == "voice-bookmarks-empty" {
+        return super::session::Bookmarks {
+            signed_in: true,
+            account: Some("ben".into()),
+            ..Default::default()
+        };
+    }
+    let addresses: Vec<String> = bookmarked().into_iter().map(|s| s.address).collect();
+    let mut layout = Layout::default();
+    for (name, members) in [
+        ("Invid events", &addresses[0..2]),
+        ("Teams & scrims", &addresses[2..4]),
+        ("Friends", &addresses[4..6]),
+    ] {
+        let id = layout.add_folder(name).unwrap_or_default();
+        for a in members {
+            layout.move_bookmark(a, Spot::End(Some(id.clone())), &addresses);
+        }
+    }
+    let lobby = Channel {
+        id: "lobby".into(),
+        name: "Lobby".into(),
+    };
+    layout.channels.insert(addresses[0].clone(), lobby.clone());
+    layout.saw(
+        &addresses[0],
+        vec![
+            lobby,
+            Channel {
+                id: "raid-night".into(),
+                name: "Raid Night".into(),
+            },
+        ],
+    );
+    let selected = if state == "voice-bookmarks-conflict" {
+        2
+    } else {
+        0
+    };
+    layout.selected = Some(addresses[selected].clone());
+    let pins = [
+        "4F:A2:91:0C:7E:33:B8:5D:12:E0:6A:C4:9B:21:F7:08:4F:A2:91:0C:7E:33:B8:5D:12:E0:6A:C4:9B:21:F7:08",
+        "B1:07:5E:CC:42:9A:13:F6:80:2D:71:E4:5B:0A:96:3F:B1:07:5E:CC:42:9A:13:F6:80:2D:71:E4:5B:0A:96:3F",
+        "9D:64:0F:A8:27:C1:5E:B3:4A:E9:02:7B:D6:18:C5:F0:9D:64:0F:A8:27:C1:5E:B3:4A:E9:02:7B:D6:18:C5:F0",
+        "",
+        "2C:F8:6B:14:D0:93:7A:E5:31:0F:BC:48:69:A2:D7:5E:2C:F8:6B:14:D0:93:7A:E5:31:0F:BC:48:69:A2:D7:5E",
+        "E7:3A:C2:59:08:D4:6F:91:BB:25:40:7E:1C:F3:86:A0:E7:3A:C2:59:08:D4:6F:91:BB:25:40:7E:1C:F3:86:A0",
+    ];
+    let ids = [
+        "srv_7c2e91a4d0b8",
+        "srv_3a51d0be93f1",
+        "srv_e94f2c0761aa",
+        "",
+        "srv_10b8f6d39c42",
+        "srv_c4d27e95a07e",
+    ];
+    let saved = bookmarked();
+    let info = saved
+        .iter()
+        .enumerate()
+        .map(|(i, s)| BookmarkInfo {
+            name: s.name.clone(),
+            address: s.address.clone(),
+            startup: s.startup,
+            pin: (!pins[i].is_empty()).then(|| pins[i].to_owned()),
+            server_id: (!ids[i].is_empty()).then(|| ids[i].to_owned()),
+        })
+        .collect();
+    let pending = Pending {
+        conflicts: vec![Conflict {
+            server_id: ids[2].into(),
+            here: Some(Side {
+                name: "Scrim server".into(),
+                host: "scrims.example.net".into(),
+                port: 9987,
+            }),
+            there: Some(Side {
+                name: "Scrims (EU)".into(),
+                host: "eu.scrims.example.net".into(),
+                port: 9987,
+            }),
+            revision: Some("r2".into()),
+        }],
+        skipped: 0,
+    };
+    super::session::Bookmarks {
+        layout,
+        info,
+        pending,
+        signed_in: true,
+        account: Some("ben".into()),
+    }
 }
 
 /// The vstate references are of Outage Server, as ana.
@@ -504,8 +626,12 @@ pub fn states() -> Vec<&'static str> {
 }
 
 /// The voice states the preview can show.
-pub const STATES: [&str; 21] = [
+pub const STATES: [&str; 25] = [
     "voice-empty",
+    "voice-bookmarks",
+    "voice-bookmarks-conflict",
+    "voice-bookmarks-empty",
+    "voice-switcher-bookmarks",
     "voice-connect",
     "voice-saved",
     "voice-server",

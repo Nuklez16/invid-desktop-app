@@ -10,6 +10,17 @@ use tokio::{task::AbortHandle, time::timeout};
 
 const MAX_RESPONSE: usize = 64 * 1024;
 
+/// A bookmark as the manager shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BookmarkInfo {
+    pub name: String,
+    pub address: String,
+    pub startup: bool,
+    /// The trusted certificate's fingerprint, as colon-separated hex.
+    pub pin: Option<String>,
+    pub server_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
     InvalidBookmark,
@@ -349,6 +360,8 @@ impl Discovery {
 
     /// Save a server a person typed in, then report its position. Connecting
     /// to it asks them to confirm its certificate before anything is trusted.
+    /// It goes last, so an open session (which finds its server by address)
+    /// is not disturbed.
     pub fn add(
         &self,
         address: &str,
@@ -356,10 +369,9 @@ impl Discovery {
     ) -> impl Future<Output = Result<usize, crate::AddError>> + use<> {
         use crate::AddError;
         let profile = self.profile.clone();
-        let (slot, edits) = (self.slot.clone(), self.edits.clone());
+        let edits = self.edits.clone();
         let (address, name) = (address.to_owned(), name.to_owned());
         let job = self.runtime.spawn(async move {
-            let _guard = slot.try_lock_owned().map_err(|_| AddError::Busy)?;
             let _edit = edits.lock_owned().await;
             profile.add_server(&address, &name)
         });
@@ -411,6 +423,163 @@ impl Discovery {
                 .await
         });
         async move { job.await.map_err(|_| SyncError::Network)? }
+    }
+
+    /// How bookmarks are arranged on this computer.
+    pub fn layout(&self) -> crate::bookmark_layout::Layout {
+        self.profile.bookmark_layout()
+    }
+
+    /// Saves how bookmarks are arranged, keeping only those saved now.
+    pub fn save_layout(
+        &self,
+        layout: crate::bookmark_layout::Layout,
+    ) -> impl Future<Output = Result<(), Failure>> + use<> {
+        let profile = self.profile.clone();
+        let edits = self.edits.clone();
+        let job = self.runtime.spawn(async move {
+            let _edit = edits.lock_owned().await;
+            profile
+                .save_bookmark_layout(&layout)
+                .map_err(|_| Failure::Storage)
+        });
+        async move { job.await.map_err(|_| Failure::Transport)? }
+    }
+
+    /// The channel to join on connecting to the bookmark at `address`.
+    pub fn default_channel(&self, address: &str) -> Option<String> {
+        self.profile
+            .bookmark_layout()
+            .channels
+            .get(address)
+            .map(|c| c.id.clone())
+    }
+
+    /// Remembers the channels the server at `address` has, for its
+    /// default-channel picker. Writes only when they changed.
+    pub fn saw_channels(
+        &self,
+        address: String,
+        channels: Vec<crate::bookmark_layout::Channel>,
+    ) -> impl Future<Output = ()> + use<> {
+        let profile = self.profile.clone();
+        let edits = self.edits.clone();
+        let job = self.runtime.spawn(async move {
+            let _edit = edits.lock_owned().await;
+            let mut layout = profile.bookmark_layout();
+            if layout.seen.get(&address) != Some(&channels) {
+                layout.saw(&address, channels);
+                let _ = profile.save_bookmark_layout(&layout);
+            }
+        });
+        async move {
+            let _ = job.await;
+        }
+    }
+
+    /// Changes the name and address of the bookmark at `address`. Its trust
+    /// stays, and so does everything arranged for it here. Returns its new
+    /// address.
+    pub fn edit(
+        &self,
+        address: &str,
+        name: &str,
+        new_address: &str,
+    ) -> impl Future<Output = Result<String, crate::AddError>> + use<> {
+        use crate::{AddError, ImportError};
+        let profile = self.profile.clone();
+        let edits = self.edits.clone();
+        let (address, name, new_address) =
+            (address.to_owned(), name.to_owned(), new_address.to_owned());
+        let job = self.runtime.spawn(async move {
+            let _edit = edits.lock_owned().await;
+            let (host, port) = crate::parse_address(&new_address).ok_or(AddError::Invalid)?;
+            let servers = profile.servers();
+            let index = servers.at(&address).ok_or(AddError::Invalid)?;
+            let next = servers
+                .edited(index, &name, &host, port)
+                .map_err(|e| match e {
+                    ImportError::Ambiguous => AddError::Duplicate,
+                    _ => AddError::Invalid,
+                })?;
+            let b = &next.bookmarks()[index];
+            let moved = format!("{}:{}", b.host, b.port);
+            profile
+                .replace_servers(next)
+                .map_err(|_| AddError::Storage)?;
+            if moved != address {
+                let mut layout = profile.bookmark_layout();
+                layout.readdress(&address, &moved);
+                profile
+                    .save_bookmark_layout(&layout)
+                    .map_err(|_| AddError::Storage)?;
+            }
+            Ok(moved)
+        });
+        async move { job.await.map_err(|_| AddError::Busy)? }
+    }
+
+    /// Forgets the certificate and identity of the bookmark at `address`:
+    /// its next connection asks about it as a new server.
+    pub fn forget(&self, address: &str) -> impl Future<Output = Result<(), Failure>> + use<> {
+        let profile = self.profile.clone();
+        let edits = self.edits.clone();
+        let address = address.to_owned();
+        let job = self.runtime.spawn(async move {
+            let _edit = edits.lock_owned().await;
+            let servers = profile.servers();
+            let next = servers
+                .at(&address)
+                .ok_or(Failure::InvalidBookmark)
+                .and_then(|i| servers.forgotten(i).map_err(|_| Failure::InvalidBookmark))?;
+            profile.replace_servers(next).map_err(|_| Failure::Storage)
+        });
+        async move { job.await.map_err(|_| Failure::Transport)? }
+    }
+
+    /// Bookmarks changed here and on another device, and how many from
+    /// another device did not fit.
+    pub fn sync_pending(&self) -> crate::bookmarks_sync::Pending {
+        self.profile.sync_pending()
+    }
+
+    /// Settles a sync conflict on the next round.
+    pub fn choose(
+        &self,
+        server_id: &str,
+        keep_here: bool,
+    ) -> impl Future<Output = Result<(), Failure>> + use<> {
+        let profile = self.profile.clone();
+        let edits = self.edits.clone();
+        let server_id = server_id.to_owned();
+        let job = self.runtime.spawn(async move {
+            let _edit = edits.lock_owned().await;
+            profile
+                .choose(&server_id, keep_here)
+                .map_err(|_| Failure::Storage)
+        });
+        async move { job.await.map_err(|_| Failure::Transport)? }
+    }
+
+    /// Every bookmark with what the manager shows about it, in the list's order.
+    pub fn bookmarks(&self) -> Vec<BookmarkInfo> {
+        self.profile
+            .servers()
+            .bookmarks()
+            .iter()
+            .map(|b| BookmarkInfo {
+                name: b.name.clone(),
+                address: format!("{}:{}", b.host, b.port),
+                startup: b.startup,
+                pin: b.pin.map(|pin| {
+                    pin.iter()
+                        .map(|x| format!("{x:02X}"))
+                        .collect::<Vec<_>>()
+                        .join(":")
+                }),
+                server_id: b.server_id.clone(),
+            })
+            .collect()
     }
 
     pub fn names(&self) -> Vec<String> {

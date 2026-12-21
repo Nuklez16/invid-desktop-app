@@ -3,6 +3,7 @@ add
 add_circle
 add_photo_alternate
 archive
+arrow_back
 arrow_downward
 arrow_forward
 arrow_upward
@@ -13,6 +14,7 @@ block
 bolt
 bomb
 bookmark_remove
+bookmarks
 broken_image
 browse
 calendar_month
@@ -30,6 +32,7 @@ check_circle
 chevron_left
 chevron_right
 close
+cloud_done
 coffee
 content_copy
 content_cut

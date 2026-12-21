@@ -105,7 +105,7 @@ pub fn register(list: Entity<ServerList>, voice: &Entity<VoiceSession>, cx: &mut
         ];
         if let Some(error) = sync_error {
             groups.push(group(
-                "Saved servers",
+                "Bookmarks",
                 [note(debug::error(
                     cx,
                     sync_error_message(error),
@@ -201,7 +201,7 @@ fn debug_diagnostics(
         None => "Waiting for a signed-in account".into(),
     };
     let mut text = format!(
-        "Invid Desktop {}\nSaved servers: {}\nServer sync: {sync}\n",
+        "Invid Desktop {}\nBookmarks: {}\nBookmark sync: {sync}\n",
         env!("CARGO_PKG_VERSION"),
         servers.discovery.names().len()
     );
@@ -229,14 +229,12 @@ fn sync_error_message(error: invid_core::bookmarks_sync::SyncError) -> &'static 
     use invid_core::bookmarks_sync::SyncError;
     match error {
         SyncError::Conflict => {
-            "Saved servers changed on another device. Review the saved lists before trying again."
+            "Bookmarks changed on another device at the same moment. They sync again shortly."
         }
-        SyncError::SignedOut => "Sign in to sync saved servers.",
-        SyncError::Network => "Couldn't sync saved servers. Check your connection and try again.",
-        SyncError::Storage => "Couldn't save synced servers on this device.",
-        SyncError::Invalid => {
-            "Couldn't sync saved servers because the account returned invalid data."
-        }
+        SyncError::SignedOut => "Sign in to sync bookmarks.",
+        SyncError::Network => "Couldn't sync bookmarks. Check your connection and try again.",
+        SyncError::Storage => "Couldn't save synced bookmarks on this device.",
+        SyncError::Invalid => "Couldn't sync bookmarks because the account returned invalid data.",
     }
 }
 

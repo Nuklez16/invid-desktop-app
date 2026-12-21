@@ -4,6 +4,7 @@ pub mod account;
 pub mod audio_profile;
 pub mod avatars;
 pub mod away;
+pub mod bookmark_layout;
 pub mod bookmarks_sync;
 pub mod community;
 mod device;
@@ -255,8 +256,10 @@ impl Servers {
     }
 
     /// The list after a sync with the account: servers without an identity
-    /// stay as they are, synced ones keep their place and local trust, ones
-    /// removed elsewhere go, and new ones arrive last with no trust.
+    /// stay as they are, synced ones keep their place and local trust (an
+    /// address taken from the account keeps it too: the server's identity
+    /// is still checked on connect), ones removed elsewhere go, and new ones
+    /// arrive last with no trust.
     pub(crate) fn synced<'a>(
         &self,
         result: impl Iterator<Item = (&'a str, &'a str, &'a str, u16)> + Clone,
@@ -266,9 +269,13 @@ impl Servers {
             match &b.server_id {
                 None => saved.push(b.clone()),
                 Some(id) => {
-                    if let Some((_, name, ..)) = result.clone().find(|(other, ..)| other == id) {
+                    if let Some((_, name, host, port)) =
+                        result.clone().find(|(other, ..)| other == id)
+                    {
                         saved.push(Bookmark {
                             name: name.to_owned(),
+                            host: host.to_owned(),
+                            port: NonZeroU16::new(port).ok_or(ImportError::InvalidRecord)?,
                             ..b.clone()
                         });
                     }
@@ -346,6 +353,51 @@ impl Servers {
     /// The position of the server at `host:port`.
     pub(crate) fn at(&self, address: &str) -> Option<usize> {
         (self.saved.iter()).position(|b| format!("{}:{}", b.host, b.port) == address)
+    }
+
+    /// The list with one server's name and address changed. Its certificate
+    /// pin and identity stay: if the new address answers as another server,
+    /// connecting is refused until the person forgets the old identity. A
+    /// blank name shows the address. An address another server holds is
+    /// `Ambiguous`.
+    pub fn edited(
+        &self,
+        index: usize,
+        name: &str,
+        host: &str,
+        port: u16,
+    ) -> Result<Self, ImportError> {
+        let host = host.trim().to_ascii_lowercase();
+        valid_endpoint(&host).ok_or(ImportError::InvalidRecord)?;
+        let name = name.trim();
+        let name = if name.is_empty() {
+            if port == DEFAULT_PORT {
+                host.clone()
+            } else {
+                format!("{host}:{port}")
+            }
+        } else {
+            name.to_owned()
+        };
+        if name.chars().count() > 128 || name.chars().any(char::is_control) {
+            return Err(ImportError::InvalidRecord);
+        }
+        let mut saved = self.saved.clone();
+        let entry = saved.get_mut(index).ok_or(ImportError::InvalidRecord)?;
+        entry.host = host;
+        entry.port = NonZeroU16::new(port).ok_or(ImportError::InvalidRecord)?;
+        entry.name = name;
+        Self::checked(saved, self.resume.clone())
+    }
+
+    /// The list with one server's certificate pin and identity forgotten:
+    /// its next connection asks about it as a new server.
+    pub fn forgotten(&self, index: usize) -> Result<Self, ImportError> {
+        let mut saved = self.saved.clone();
+        let entry = saved.get_mut(index).ok_or(ImportError::InvalidRecord)?;
+        entry.pin = None;
+        entry.server_id = None;
+        Self::checked(saved, self.resume.clone())
     }
 
     pub fn without(&self, index: usize) -> Result<Self, ImportError> {
@@ -601,6 +653,51 @@ mod tests {
         assert_eq!(next.bookmarks()[0].name, "Work 2");
         assert!(next.without(1).is_err());
         assert!(next.without(0).unwrap().bookmarks().is_empty());
+    }
+
+    #[test]
+    fn edits_keep_trust_and_forgetting_clears_it() {
+        let servers = Servers::read(SAVED, None).unwrap();
+        let trusted = servers.trusted(1, [0xcd; 32], "work-id", "Work").unwrap();
+        let moved = trusted.edited(1, " Office ", "NEW.example", 9000).unwrap();
+        let moved = Servers::read(&moved.to_json(), None).unwrap();
+        let b = &moved.bookmarks()[1];
+        assert_eq!(
+            (b.name.as_str(), b.host.as_str(), b.port.get()),
+            ("Office", "new.example", 9000)
+        );
+        assert_eq!(
+            (b.pin, b.server_id.as_deref()),
+            (Some([0xcd; 32]), Some("work-id"))
+        );
+        // A blank name shows the address; another server's address is refused.
+        assert_eq!(
+            moved.edited(1, "", "lan", 9987).unwrap().bookmarks()[1].name,
+            "lan"
+        );
+        let other = moved.bookmarks()[0].host.clone();
+        let port = moved.bookmarks()[0].port.get();
+        assert_eq!(
+            moved.edited(1, "x", &other, port).err(),
+            Some(ImportError::Ambiguous)
+        );
+        assert_eq!(
+            moved.edited(1, "x", "bad host", 1).err(),
+            Some(ImportError::InvalidRecord)
+        );
+        assert_eq!(
+            moved.edited(9, "x", "lan", 1).err(),
+            Some(ImportError::InvalidRecord)
+        );
+        let forgot = moved.forgotten(1).unwrap();
+        assert_eq!(
+            (
+                forgot.bookmarks()[1].pin,
+                forgot.bookmarks()[1].server_id.as_deref()
+            ),
+            (None, None)
+        );
+        assert_eq!(forgot.bookmarks()[1].name, "Office");
     }
 
     #[test]

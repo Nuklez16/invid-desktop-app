@@ -184,7 +184,7 @@ impl VoiceScreen {
             .then(|| model::connection_view(phase.as_ref(), ended.as_ref(), &name, &address))
             .flatten();
         let sub = if session.viewed().is_none() {
-            "No saved servers yet".to_string()
+            "No bookmarks yet".to_string()
         } else if let Some(view) = session.connected_view() {
             let off = view.community.service != invid_core::community::Service::Running;
             format!(
@@ -195,7 +195,7 @@ impl VoiceScreen {
         } else if let Some(b) = &brief {
             b.sub.clone()
         } else {
-            format!("Saved server · {address}")
+            format!("Bookmark · {address}")
         };
         let sub_danger = brief
             .as_ref()
@@ -346,6 +346,8 @@ impl VoiceScreen {
             }
             None => Vec::new(),
         };
+        let groups = super::bookmarks::menu_groups(session);
+        let full = saved.len() >= super::bookmarks::MAX;
         let mut list = div().flex().flex_col().w(theme::sp(283.)).p(theme::sp(4.));
         if !saved.is_empty() {
             list = list.child(
@@ -353,10 +355,42 @@ impl VoiceScreen {
                     .px(theme::sp(8.))
                     .pt(theme::sp(6.))
                     .pb(theme::sp(4.))
-                    .child(overline("Saved servers")),
+                    .child(overline("Bookmarks")),
             );
         }
-        for (i, server) in saved.iter().enumerate() {
+        let folders = groups.iter().any(|(f, _)| f.is_some());
+        let order: Vec<(Option<String>, usize)> = groups
+            .iter()
+            .flat_map(|(folder, items)| {
+                items
+                    .iter()
+                    .enumerate()
+                    .map(move |(n, i)| ((n == 0).then(|| folder.clone()).flatten(), *i))
+            })
+            .collect();
+        for (heading, i) in order {
+            let server = &saved[i];
+            if let Some(heading) = heading {
+                list = list.child(
+                    div()
+                        .px(theme::sp(8.))
+                        .pt(theme::sp(8.))
+                        .pb(theme::sp(2.))
+                        .child(overline(heading).size(theme::sp(10.))),
+                );
+            } else if folders
+                && groups
+                    .last()
+                    .is_some_and(|(f, items)| f.is_none() && items.first() == Some(&i))
+            {
+                list = list.child(
+                    div()
+                        .mx(theme::sp(8.))
+                        .my(theme::sp(4.))
+                        .h(theme::sp(1.))
+                        .bg(theme::BORDER),
+                );
+            }
             let label = server.label().to_owned();
             let live_word =
                 live.as_ref()
@@ -366,7 +400,7 @@ impl VoiceScreen {
                         Some(model::Phase::Reconnecting(_)) => ("Reconnecting", theme::WARN),
                         Some(model::Phase::Connecting) => ("Connecting", theme::WARN),
                     });
-            let remove_label = format!("Remove {label} from saved servers");
+            let remove_label = format!("Remove {label} from bookmarks");
             let row = div()
                 .id(("vswitcher-row", i))
                 .group("vswitcher-row")
@@ -467,11 +501,32 @@ impl VoiceScreen {
             list = list.child(menu_rule());
         }
         list = list.child(
-            MenuRow::new("vswitcher-connect", "Connect to a server…")
-                .icon("add")
+            div()
+                .id("vswitcher-connect-tip")
+                .when(full, |d| {
+                    d.tooltip(crate::ui::tooltip(super::bookmarks::FULL))
+                })
+                .child(
+                    MenuRow::new("vswitcher-connect", "Connect to a server…")
+                        .icon("add")
+                        .disabled(full)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.switcher = false;
+                            this.open_connect(None, window, cx);
+                        })),
+                ),
+        );
+        list = list.child(
+            MenuRow::new("vswitcher-manage", "Manage bookmarks…")
+                .icon("bookmarks")
+                .trailing(
+                    Icon::new("chevron_right")
+                        .size(theme::sp(16.))
+                        .color(theme::TEXT_3),
+                )
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.switcher = false;
-                    this.open_connect(None, window, cx);
+                    this.open_bookmarks(window, cx);
                 })),
         );
         if let Some((i, server)) = startup {

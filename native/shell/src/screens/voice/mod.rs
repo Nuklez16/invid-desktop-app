@@ -1,6 +1,7 @@
 //! Voice mode (`src/features/voice` in 1.0.0): the session with one voice
 //! server at a time, its screen, the voice bar shown on every screen, and
 //! the voice tabs of Settings.
+pub mod bookmarks;
 pub mod channel_form;
 pub mod channels;
 pub mod chat;
