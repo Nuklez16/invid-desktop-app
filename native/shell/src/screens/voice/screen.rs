@@ -1632,6 +1632,19 @@ impl Render for VoiceScreen {
                     this.session.update(cx, |s, cx| s.hotkey(action, false, cx));
                 }
             }))
+            // Hotkeys on the middle and side mouse buttons.
+            .on_any_mouse_down(cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
+                let actions = (this.session.read(cx).hotkeys).button(e.button, e.modifiers, true);
+                for action in actions {
+                    this.session.update(cx, |s, cx| s.hotkey(action, true, cx));
+                }
+            }))
+            .capture_any_mouse_up(cx.listener(|this, e: &gpui::MouseUpEvent, _, cx| {
+                let actions = (this.session.read(cx).hotkeys).button(e.button, e.modifiers, false);
+                for action in actions {
+                    this.session.update(cx, |s, cx| s.hotkey(action, false, cx));
+                }
+            }))
             .relative()
             .flex()
             .size_full()

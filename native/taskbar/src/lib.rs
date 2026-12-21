@@ -1,4 +1,6 @@
 //! The shell passes a borrowed window handle on its COM-initialized GPUI thread.
+pub mod hotkeys;
+
 #[cfg(windows)]
 use raw_window_handle::{RawWindowHandle, WindowHandle};
 #[cfg(windows)]
