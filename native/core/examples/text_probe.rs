@@ -693,6 +693,13 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
     assert!(!last.mentioned && last.seq == alert.seq + 1);
     // The muted message was never counted.
     assert_eq!(unread(&b.view), before + 2);
+    // Mark as read, from the menu of a channel that isn't open, clears
+    // its unread messages and mentions.
+    b.feed.voice(Command::MarkChannelRead(child.clone()));
+    b.until("a channel marked read from its menu", 20, |v| {
+        !v.text.badges.contains_key(&child)
+    })
+    .await?;
     // Searching every channel: words, filters, and a stop.
     b.feed.voice(Command::Search("rekey".into()));
     b.until("a word search", 60, |v| {

@@ -12,6 +12,7 @@ pub mod dialog;
 pub mod edge;
 pub mod empty;
 pub mod focus;
+pub mod history;
 pub mod icon;
 pub mod icon_button;
 pub mod images;

@@ -265,6 +265,10 @@ impl VoiceScreen {
                     s.window_blurred(cx);
                 }
             });
+            // Back in front: what the open channel shows is read now.
+            if active {
+                this.chat.update(cx, |c, cx| c.mark_seen(cx));
+            }
         }));
         let mut this = Self {
             session,

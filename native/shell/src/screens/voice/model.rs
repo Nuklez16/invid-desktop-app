@@ -967,6 +967,7 @@ pub fn tidy<A>(entries: Vec<MenuEntry<A>>) -> Vec<MenuEntry<A>> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChannelAction {
+    MarkRead,
     Leave,
     Join,
     Files,
@@ -984,10 +985,23 @@ pub struct ChannelMenu {
     pub service_running: bool,
     pub manage: bool,
     pub is_default: bool,
+    /// It has unread messages or mentions.
+    pub unread: bool,
 }
 
 pub fn channel_menu(c: &ChannelMenu) -> Vec<MenuEntry<ChannelAction>> {
-    let mut out = Vec::new();
+    // First, as Discord has it; greyed with nothing to mark.
+    let mut out = vec![
+        MenuEntry::Item {
+            action: ChannelAction::MarkRead,
+            icon: "mark_chat_read",
+            label: "Mark as read".into(),
+            danger: false,
+            disabled: !c.unread,
+            hint: None,
+        },
+        MenuEntry::Rule,
+    ];
     if c.voice {
         if c.mine {
             out.push(item(ChannelAction::Leave, "logout", "Leave channel"));
@@ -2160,12 +2174,17 @@ mod tests {
             service_running: true,
             manage: false,
             is_default: false,
+            unread: false,
         };
-        assert_eq!(actions(&channel_menu(&c)), [Join, Files, Notifications]);
+        assert_eq!(
+            actions(&channel_menu(&c)),
+            [MarkRead, Join, Files, Notifications]
+        );
         let m = channel_menu(&ChannelMenu { manage: true, ..c });
         assert_eq!(
             actions(&m),
             [
+                MarkRead,
                 Join,
                 Files,
                 Notifications,
@@ -2183,14 +2202,14 @@ mod tests {
         });
         assert_eq!(
             actions(&m),
-            [Leave, Files, Notifications, Edit, Permissions]
+            [MarkRead, Leave, Files, Notifications, Edit, Permissions]
         );
         let m = channel_menu(&ChannelMenu {
             may_join: false,
             ..c
         });
         assert!(matches!(
-            &m[0],
+            &m[2],
             MenuEntry::Item {
                 disabled: true,
                 icon: "lock",
@@ -2204,8 +2223,21 @@ mod tests {
         });
         assert_eq!(
             actions(&m),
-            [Files, Notifications, Edit, Permissions, Delete]
+            [MarkRead, Files, Notifications, Edit, Permissions, Delete]
         );
+        // Mark as read is greyed with nothing unread.
+        let greyed = |m: &[MenuEntry<ChannelAction>]| {
+            matches!(
+                &m[0],
+                MenuEntry::Item {
+                    action: MarkRead,
+                    disabled: true,
+                    ..
+                }
+            )
+        };
+        assert!(greyed(&channel_menu(&c)));
+        assert!(!greyed(&channel_menu(&ChannelMenu { unread: true, ..c })));
     }
 
     #[test]

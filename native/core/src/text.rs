@@ -451,6 +451,8 @@ pub enum Request {
     Open(String, Option<String>),
     Older(String),
     Mark(String, u64),
+    /// Mark a channel read up to its newest message, open or not.
+    MarkLatest(String),
     Send {
         channel: String,
         body: String,
@@ -1113,6 +1115,52 @@ impl Text {
                 };
                 shared.publish();
                 self.spawn(async move { shared.load_history(channel, Some(before), owner).await });
+            }
+            Request::MarkLatest(channel) => {
+                let known = {
+                    let state = shared.lock();
+                    let open = state
+                        .open
+                        .as_ref()
+                        .filter(|o| o.channel == channel)
+                        .and_then(|o| o.raw.keys().next_back().copied());
+                    let unseen = state.activity.newest(&channel);
+                    open.max(unseen)
+                };
+                self.spawn(async move {
+                    let id = match known {
+                        Some(id) => Some(id),
+                        // Only a mention count is known: ask for the newest.
+                        None => shared
+                            .ask(json!({"op":"text.history","channelId":channel,"limit":1}))
+                            .await
+                            .ok()
+                            .and_then(|reply| {
+                                reply["messages"]
+                                    .as_array()?
+                                    .iter()
+                                    .filter_map(|m| m["id"].as_u64())
+                                    .max()
+                            }),
+                    };
+                    let Some(id) = id else { return };
+                    let marked = shared
+                        .ask(json!({"op":"read.mark","channelId":channel,"messageId":id}))
+                        .await
+                        .is_ok_and(|reply| reply["ok"] == true);
+                    // The server's `read` event clears the count; without
+                    // one, clear it here so the mark doesn't stay.
+                    if marked {
+                        let mut state = shared.lock();
+                        let value = state.reads.entry(channel.clone()).or_default();
+                        if id > *value {
+                            *value = id;
+                        }
+                        state.activity.read(&channel, id, 0);
+                        drop(state);
+                        shared.publish();
+                    }
+                });
             }
             Request::Mark(channel, id) => {
                 let state = shared.lock();
