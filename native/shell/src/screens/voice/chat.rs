@@ -258,6 +258,9 @@ pub struct Chat {
     pub(super) log_menu: bool,
     /// Entries up to this one were cleared from the panel.
     pub(super) log_cleared: u64,
+    /// The Server log `log_seen` and `log_cleared` are about. A reconnect
+    /// that carries the log on keeps them.
+    log_source: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -394,6 +397,7 @@ impl Chat {
             log_prefs: Default::default(),
             log_menu: false,
             log_cleared: 0,
+            log_source: 0,
             _subscriptions: subscriptions,
         };
         if let Some(prefs) = this.session.read(cx).profile().map(|p| p.log_preferences()) {
@@ -423,10 +427,15 @@ impl Chat {
         };
         if self.connection.follow(view.voice.connection) {
             self.notices_seen.borrow_mut().clear();
-            self.log_seen = 0;
-            self.log_cleared = 0;
             // A new connection never brings back an unread line.
             self.unread_line = UnreadLine::Off;
+        }
+        // A new log numbers from 1 again. A reconnect that carried the log
+        // on keeps what was seen and cleared of it.
+        if self.log_source != view.board.log.source {
+            self.log_source = view.board.log.source;
+            self.log_seen = 0;
+            self.log_cleared = 0;
         }
         // The log open counts nothing: what it lists is seen.
         if self.panel == Some(Panel::Log) {
@@ -4928,6 +4937,67 @@ mod tests {
             c.set_log_muted(false, cx);
         });
         assert!(chat.read_with(cx, |c, _| c.log_shows(&left) && c.log_seen >= 9));
+    }
+
+    #[gpui::test]
+    fn a_reconnect_that_carries_the_log_keeps_what_was_seen_and_cleared(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        let entry = |seq| invid_core::moderation::LogEntry {
+            seq,
+            at: 0,
+            kind: invid_core::moderation::LogKind::Server,
+            icon: "link",
+            who: None,
+            text: "Reconnected to Test".into(),
+        };
+        let reconnect = |chat: &Entity<Chat>, cx: &mut VisualTestContext, source: Option<u64>| {
+            chat.update(cx, |c, cx| {
+                c.session.update(cx, |s, cx| {
+                    let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+                    view.voice.connection += 1;
+                    let log = &mut view.board.log;
+                    let entries = std::sync::Arc::make_mut(&mut log.entries);
+                    match source {
+                        // Carried on: the same numbers go on.
+                        None => {
+                            let next = entries.back().map_or(1, |e| e.seq + 1);
+                            entries.push_back(entry(next));
+                        }
+                        // A new log starts from 1.
+                        Some(source) => {
+                            log.source = source;
+                            entries.clear();
+                            entries.push_back(entry(1));
+                        }
+                    }
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+        };
+        let last = chat.read_with(cx, |c, cx| c.last_log(cx));
+        assert!(last > 0);
+        chat.update(cx, |c, cx| {
+            c.log_seen = last as usize;
+            c.clear_log(cx);
+        });
+        reconnect(&chat, cx, None);
+        let counted = |c: &Chat, cx: &App| {
+            let view = c.session.read(cx).connected_view().unwrap();
+            (view.board.log.entries.iter())
+                .filter(|e| e.seq as usize > c.log_seen && c.log_shows(e))
+                .count()
+        };
+        chat.read_with(cx, |c, cx| {
+            assert_eq!((c.log_seen, c.log_cleared), (last as usize, last));
+            // Only the reconnect's own line is new and listed.
+            assert_eq!(counted(c, cx), 1);
+        });
+        reconnect(&chat, cx, Some(999));
+        chat.read_with(cx, |c, cx| {
+            assert_eq!((c.log_seen, c.log_cleared), (0, 0));
+            assert_eq!(counted(c, cx), 1);
+        });
     }
 
     #[gpui::test]

@@ -746,18 +746,35 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
     b.feed.voice(Command::ClearSearch);
     b.until("a cleared search", 20, |v| v.text.search.query.is_empty())
         .await?;
-    // Someone whose connection drops (a crash, a lost network) shows as
-    // disconnected in the server log, as someone who closes the app does.
+    // Someone whose connection drops (a crash, a lost network) shows in the
+    // server log: as having lost connection on a server that says how
+    // people went (`member.gone`), else as disconnected.
+    let gone = b.view.community.server.has("member.gone");
+    eprintln!("The server lists member.gone: {gone}");
+    let line = if gone {
+        "keeper lost connection"
+    } else {
+        "keeper disconnected"
+    };
     println!("Drop");
     assert_eq!(go(), "dropped");
     b.until("a dropped connection in the server log", 60, |v| {
-        v.board
-            .log
-            .entries
-            .iter()
-            .any(|e| e.line(0) == "keeper disconnected")
+        v.board.log.entries.iter().any(|e| e.line(0) == line)
     })
     .await?;
+    if gone {
+        // Told once: the presence after it adds no second line.
+        b.until("the keeper's presence", 60, |v| {
+            !v.members.iter().any(|m| m.username == "keeper")
+        })
+        .await?;
+        let lines = b.view.board.log.entries.iter().map(|e| e.line(0));
+        assert!(
+            !lines.clone().any(|l| l == "keeper disconnected"),
+            "{:?}",
+            lines.collect::<Vec<_>>()
+        );
+    }
     for peer in [a, b] {
         peer.feed.disconnect().await?;
     }
