@@ -8,6 +8,7 @@ pub mod logic;
 pub mod login;
 pub mod model;
 pub mod notifications;
+pub mod outbox;
 pub mod photo;
 pub mod screen;
 pub mod spelling;

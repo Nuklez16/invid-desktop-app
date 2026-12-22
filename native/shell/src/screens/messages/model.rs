@@ -481,6 +481,10 @@ pub struct Messenger {
     seen_sent: HashMap<String, u64>,
     /// Who is typing in each conversation, by name, and when that was said.
     pub typing: HashMap<String, (Vec<String>, Instant)>,
+    /// Messages on their way, per conversation (`outbox`).
+    pub outbox: HashMap<String, super::outbox::DmOutbox>,
+    /// Sends messages some other way than through the website: tests.
+    pub send_hook: Option<super::outbox::SendHook>,
 }
 
 /// A typing list the website did not renew is dropped after this long
@@ -589,6 +593,8 @@ impl Messenger {
             known_list: Arc::default(),
             seen_sent: HashMap::new(),
             typing: HashMap::new(),
+            outbox: HashMap::new(),
+            send_hook: None,
         }
     }
 

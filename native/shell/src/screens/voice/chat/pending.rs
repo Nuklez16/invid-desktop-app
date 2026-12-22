@@ -1,0 +1,655 @@
+//! Messages on their way in a channel's chat (`crate::outbox`), as direct
+//! messages have them: the box empties on Enter, the message shows at once
+//! at the end of the chat as a pending row (its pictures read from this
+//! computer), and the server's message takes its place. Kept per server
+//! and channel while the app runs, so switching channels or reconnecting
+//! loses and repeats nothing; quitting drops any still pending.
+use super::*;
+use crate::outbox::{Outbox, Stage};
+use crate::ui::pending_media::{PendingStatus, PendingTile, Tile};
+use invid_core::text::{Post, Sending, VoiceUpload};
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Numbers for `Command::Post`, unique while the app runs.
+static NONCE: AtomicU64 = AtomicU64::new(1);
+/// Keys for pending messages, unique while the app runs.
+static KEY: AtomicU64 = AtomicU64::new(1);
+
+/// A file going with a pending message, and its picture decoded here.
+#[derive(Clone)]
+pub(super) struct PendingFile {
+    path: PathBuf,
+    name: String,
+    /// None for a file the core will refuse as of no kind it sends.
+    kind: Option<MediaKind>,
+    size: u64,
+    pub(super) image: Option<Arc<RenderImage>>,
+}
+
+/// What a pending channel message sends.
+#[derive(Clone)]
+pub(super) struct ChannelDraft {
+    body: String,
+    reply: Option<u64>,
+    pub(super) files: Vec<PendingFile>,
+    voice: Option<VoiceUpload>,
+    /// When it was written, in ms.
+    created_at: u64,
+    /// The attempt under way: its number and the connection it went on.
+    attempt: Option<(u64, u64)>,
+    /// The message the server made of it, once Sent.
+    sent_as: Option<u64>,
+}
+
+/// Pending messages by server address and channel.
+pub(super) type Outboxes = HashMap<(String, String), Outbox<u64, ChannelDraft>>;
+
+/// What kind of attachment a file will be, and its type, by extension
+/// (the core checks the bytes before sending).
+fn kind_of(path: &std::path::Path) -> (Option<MediaKind>, &'static str) {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => (Some(MediaKind::Image), "image/png"),
+        "jpg" | "jpeg" => (Some(MediaKind::Image), "image/jpeg"),
+        "gif" => (Some(MediaKind::Image), "image/gif"),
+        "webp" => (Some(MediaKind::Image), "image/webp"),
+        "mp4" => (Some(MediaKind::Video), "video/mp4"),
+        "webm" => (Some(MediaKind::Video), "video/webm"),
+        "m4a" => (Some(MediaKind::Audio), "audio/mp4"),
+        "mp3" => (Some(MediaKind::Audio), "audio/mpeg"),
+        "opus" | "ogg" => (Some(MediaKind::Audio), "audio/ogg"),
+        "wav" => (Some(MediaKind::Audio), "audio/wav"),
+        _ => (None, ""),
+    }
+}
+
+/// The largest picture read to show while it is sent; larger ones are
+/// refused by the core anyway.
+const READ_LIMIT: u64 = 64 * 1024 * 1024;
+
+impl Chat {
+    /// The pending messages of the channel on screen.
+    pub(super) fn pending_here(&self) -> Option<&Outbox<u64, ChannelDraft>> {
+        let place = (self.server.clone()?, self.shown.clone()?);
+        self.outbox.get(&place)
+    }
+
+    pub(super) fn pending_count(&self) -> usize {
+        self.pending_here().map_or(0, |out| out.items().len())
+    }
+
+    /// What the pending rows on screen look like, hashed: a change asks
+    /// for them to be measured again.
+    pub(super) fn pending_shape(&self) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for p in self.pending_here().map_or(&[][..], |out| out.items()) {
+            p.key.hash(&mut h);
+            std::mem::discriminant(&p.stage).hash(&mut h);
+            p.draft
+                .files
+                .iter()
+                .for_each(|f| f.image.is_some().hash(&mut h));
+        }
+        h.finish()
+    }
+
+    /// Enter on a new message or reply: the box empties and the message
+    /// waits its turn as a pending row.
+    pub(super) fn post(
+        &mut self,
+        channel: String,
+        body: String,
+        reply: Option<u64>,
+        paths: Vec<PathBuf>,
+        voice: Option<VoiceUpload>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server) = self.server.clone() else {
+            return;
+        };
+        let files: Vec<PendingFile> = paths
+            .into_iter()
+            .map(|path| {
+                let (kind, _) = kind_of(&path);
+                PendingFile {
+                    name: path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    size: std::fs::metadata(&path).map_or(0, |m| m.len()),
+                    kind,
+                    path,
+                    image: None,
+                }
+            })
+            .collect();
+        let key = KEY.fetch_add(1, Ordering::Relaxed);
+        let place = (server, channel);
+        // Pictures are read and decoded away from the window, as the sent
+        // message's will be, and shown once ready.
+        let still = cx.reduce_motion();
+        for (index, file) in files.iter().enumerate() {
+            let (kind, mime) = kind_of(&file.path);
+            if kind != Some(MediaKind::Image) || file.size > READ_LIMIT {
+                continue;
+            }
+            let path = file.path.clone();
+            let decode = cx.background_executor().spawn(async move {
+                let bytes = std::fs::read(&path).ok()?;
+                media::decode(&bytes, mime, still)
+            });
+            let place = place.clone();
+            cx.spawn(async move |this, cx| {
+                let image = decode.await;
+                let _ = this.update(cx, |chat, cx| {
+                    if let Some(file) = chat
+                        .outbox
+                        .get_mut(&place)
+                        .and_then(|out| out.get_mut(&key))
+                        .and_then(|p| p.draft.files.get_mut(index))
+                    {
+                        file.image = image;
+                        chat.sync(cx);
+                    }
+                });
+            })
+            .detach();
+        }
+        self.outbox.entry(place).or_default().push(
+            key,
+            ChannelDraft {
+                body,
+                reply,
+                files,
+                voice,
+                created_at: super::super::session::now_ms(),
+                attempt: None,
+                sent_as: None,
+            },
+        );
+        self.list.set_follow_mode(gpui::FollowMode::Tail);
+        self.sync(cx);
+    }
+
+    /// Retry on a pending message that couldn't be sent.
+    pub(super) fn retry_post(&mut self, key: u64, cx: &mut Context<Self>) {
+        let Some(out) = self.place().and_then(|p| self.outbox.get_mut(&p)) else {
+            return;
+        };
+        if out.retry(&key) {
+            self.sync(cx);
+        }
+    }
+
+    /// Remove on a pending message that couldn't be sent.
+    pub(super) fn remove_post(&mut self, key: u64, cx: &mut Context<Self>) {
+        let Some(place) = self.place() else {
+            return;
+        };
+        if let Some(out) = self.outbox.get_mut(&place)
+            && out.get(&key).is_some_and(|p| !p.stage.going())
+        {
+            out.remove(&key);
+            if out.is_empty() {
+                self.outbox.remove(&place);
+            }
+            self.sync(cx);
+        }
+    }
+
+    fn place(&self) -> Option<(String, String)> {
+        Some((self.server.clone()?, self.shown.clone()?))
+    }
+
+    /// Follows the core's word on each message going (`TextView::sends`),
+    /// replaces those the chat now lists, and starts the next of each
+    /// channel. Called whenever the session changes.
+    pub(super) fn track_sends(&mut self, session: &VoiceSession, messages: &[Message]) {
+        let Some(view) = session.connected_view() else {
+            return;
+        };
+        let server = session.live_address();
+        let connection = view.voice.connection;
+        let sends = view.text.sends.clone();
+        let shown = self.place();
+        let mut replaced: Vec<(u64, Vec<Option<Arc<RenderImage>>>)> = Vec::new();
+        for (place, out) in self.outbox.iter_mut() {
+            let here = server.as_ref() == Some(&place.0);
+            let keys: Vec<u64> = out.items().iter().map(|p| p.key).collect();
+            for key in keys {
+                let Some(p) = out.get(&key) else { continue };
+                if p.stage == Stage::Sent {
+                    let id = p.draft.sent_as.unwrap_or(0);
+                    let listed = messages.iter().any(|m| m.id == id)
+                        || messages.last().is_some_and(|m| m.id > id);
+                    if shown.as_ref() != Some(place) || listed {
+                        let gone = out.remove(&key);
+                        if shown.as_ref() == Some(place)
+                            && let Some(gone) = gone
+                        {
+                            let images = gone.draft.files.into_iter().map(|f| f.image);
+                            replaced.push((id, images.collect()));
+                        }
+                    }
+                    continue;
+                }
+                let Some((nonce, on)) = p.draft.attempt.filter(|_| p.stage.going()) else {
+                    continue;
+                };
+                if !here {
+                    out.failed(
+                        &key,
+                        Some("The connection to the server ended before it was sent.".into()),
+                    );
+                    continue;
+                }
+                match sends.get(&nonce) {
+                    Some(Sending::Uploading(percent)) => {
+                        out.progress(&key, *percent);
+                    }
+                    Some(Sending::Confirming) => {
+                        out.uploaded(&key);
+                    }
+                    Some(Sending::Sent(id)) => {
+                        let id = *id;
+                        out.sent(&key);
+                        if let Some(p) = out.get_mut(&key) {
+                            p.draft.sent_as = Some(id);
+                        }
+                    }
+                    Some(Sending::Failed(why)) => {
+                        out.failed(&key, Some(why.clone()));
+                    }
+                    // Not heard of on this connection: it went on one that
+                    // dropped.
+                    None if on != connection => {
+                        out.failed(
+                            &key,
+                            Some("The connection dropped before it was sent.".into()),
+                        );
+                    }
+                    None => {}
+                }
+            }
+        }
+        self.outbox.retain(|_, out| !out.is_empty());
+        // The pictures decoded here stand for the sent ones, so they don't
+        // load again.
+        for (id, images) in replaced {
+            for (index, image) in images.into_iter().enumerate() {
+                if let Some(image) = image {
+                    self.pictures
+                        .entry((id, index))
+                        .or_insert(Picture::Ready(image));
+                }
+            }
+        }
+        // The next of each channel on this server goes.
+        let Some(server) = server else {
+            return;
+        };
+        for (place, out) in self.outbox.iter_mut() {
+            if place.0 != server {
+                continue;
+            }
+            let Some(next) = out.start() else {
+                continue;
+            };
+            let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
+            next.draft.attempt = Some((nonce, connection));
+            let (key, draft) = (next.key, &next.draft);
+            session.send(Command::Post(Post {
+                nonce,
+                channel: place.1.clone(),
+                body: draft.body.clone(),
+                reply: draft.reply,
+                paths: draft.files.iter().map(|f| f.path.clone()).collect(),
+                voice: draft.voice.clone(),
+            }));
+            // Nothing to count up: a spinner until the server has it.
+            if draft.files.is_empty() {
+                out.uploaded(&key);
+            }
+        }
+    }
+
+    /// A pending message's row, drawn as the user's own message will be:
+    /// its text, and its pictures from this computer with how far they have
+    /// got, then where it is or Retry and Remove.
+    pub(super) fn pending_line(&mut self, n: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(p) = self
+            .pending_here()
+            .and_then(|out| out.items().get(n))
+            .cloned()
+        else {
+            return div().into_any_element();
+        };
+        let session = self.session.read(cx);
+        let Some(view) = session.connected_view().cloned() else {
+            return div().into_any_element();
+        };
+        let me = view.board.standing.me;
+        let member = view.members.iter().find(|m| m.id == me);
+        let author = member.map_or_else(|| "You".to_owned(), |m| m.username.clone());
+        let avatar_url = member.and_then(|m| m.avatar.clone());
+        let key = p.key;
+        let stage = p.stage.clone();
+        let draft = &p.draft;
+        // Grouped with the message before it as the sent one will be.
+        let before: Option<(u64, u64, bool)> = if n == 0 {
+            (self.messages.last()).map(|m| {
+                (
+                    m.author_id,
+                    m.created_at,
+                    matches!(m.content, Content::Deleted),
+                )
+            })
+        } else {
+            (self.pending_here().and_then(|out| out.items().get(n - 1)))
+                .map(|q| (me, q.draft.created_at, false))
+        };
+        let grouped = draft.reply.is_none()
+            && before.is_some_and(|(author, at, deleted)| {
+                author == me && draft.created_at.saturating_sub(at) < 7 * 60 * 1000 && !deleted
+            });
+        let colour = view
+            .community
+            .author_colour(me, &view.members)
+            .as_deref()
+            .and_then(style::hex_colour);
+        // The text as it will read, formatted.
+        let id = u64::MAX - key;
+        let line = Message {
+            id,
+            author: author.clone(),
+            author_id: me,
+            author_avatar: avatar_url.clone(),
+            created_at: draft.created_at,
+            edited: false,
+            mine: true,
+            reply_to: draft.reply,
+            quote: None,
+            filenames: Vec::new(),
+            pinned: false,
+            reactions: Vec::new(),
+            reactors: Vec::new(),
+            attachments: Vec::new(),
+            content: Content::Text {
+                body: draft.body.clone(),
+                verified: true,
+                attachments: draft.files.len(),
+            },
+            poll: None,
+        };
+        let custom: Vec<String> = view
+            .community
+            .emojis
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
+        let text = (!draft.body.is_empty()).then(|| {
+            let parts = lines::formatted(&draft.body, &|n: &str| custom.iter().any(|c| c == n));
+            let pieces: Vec<Piece> = lines::read_pieces(&parts).cloned().collect();
+            let emoji_pictures = self.emoji_pictures(&pieces, &view, cx);
+            let rich = self.rich(
+                &line,
+                &parts,
+                false,
+                &view,
+                emoji_pictures,
+                cx.entity().downgrade(),
+            );
+            div().opacity(0.6).child(rich)
+        });
+        // The pictures at the size the sent message gives them.
+        let images = draft
+            .files
+            .iter()
+            .filter(|f| f.kind == Some(MediaKind::Image))
+            .count();
+        let many = images > 1;
+        let mut gallery = Vec::new();
+        let mut others = Vec::new();
+        for (i, file) in draft.files.iter().enumerate() {
+            let element = (id as usize).wrapping_mul(8) + i;
+            if file.kind == Some(MediaKind::Image) {
+                let size = match &file.image {
+                    Some(image) => {
+                        let s = image.size(0);
+                        let (mw, mh) = if many { (240., 180.) } else { (400., 300.) };
+                        media::fit(s.width.0 as f32, s.height.0 as f32, mw, mh)
+                    }
+                    None if many => (240., 180.),
+                    None => (320., 180.),
+                };
+                gallery.push(
+                    PendingTile::new(
+                        ("vpending-img", element),
+                        Tile::Picture(file.image.clone()),
+                        &stage,
+                        size,
+                    )
+                    .radius(theme::RADIUS_PANEL),
+                );
+            } else {
+                let icon = match file.kind {
+                    Some(MediaKind::Video) => "movie",
+                    Some(_) => "graphic_eq",
+                    None => "attach_file",
+                };
+                others.push(PendingTile::new(
+                    ("vpending-file", element),
+                    Tile::File {
+                        icon: icon.into(),
+                        name: file.name.clone().into(),
+                        detail: model::format_bytes(file.size).into(),
+                    },
+                    &stage,
+                    (0., 0.),
+                ));
+            }
+        }
+        if let Some(voice) = &draft.voice {
+            others.push(PendingTile::new(
+                ("vpending-voice", id as usize),
+                Tile::File {
+                    icon: "mic".into(),
+                    name: "Voice message".into(),
+                    detail: crate::ui::voice_note::clock(f64::from(voice.info.duration_ms) / 1000.)
+                        .into(),
+                },
+                &stage,
+                (0., 0.),
+            ));
+        }
+        let status = PendingStatus::new(("vpending-status", id as usize), &stage)
+            .on_retry({
+                let this = cx.entity().downgrade();
+                move |_, cx| {
+                    let _ = this.update(cx, |c, cx| c.retry_post(key, cx));
+                }
+            })
+            .on_remove({
+                let this = cx.entity().downgrade();
+                move |_, cx| {
+                    let _ = this.update(cx, |c, cx| c.remove_post(key, cx));
+                }
+            });
+        let replying = draft.reply.and_then(|rid| {
+            let original = self.messages.iter().find(|m| m.id == rid)?;
+            let words = match &original.content {
+                Content::Text { body, .. } => markup::plain(body).chars().take(160).collect(),
+                _ => String::new(),
+            };
+            Some(format!("Replying to {}: {words}", original.author))
+        });
+        let picture = (!grouped)
+            .then(|| self.avatar(avatar_url.as_deref(), cx))
+            .flatten();
+        let mut avatar = Avatar::new(author.clone()).size(theme::sp(32.)).round(true);
+        if let Some(p) = picture {
+            avatar = avatar.picture(p);
+        }
+        let time = invid_core::local_time::clock_time((draft.created_at / 1000) as i64);
+        let row = div()
+            .id(("vpending", id as usize))
+            .role(gpui::Role::ListItem)
+            .aria_label(SharedString::from(format!(
+                "{author}: {}. {}",
+                draft.body,
+                crate::ui::pending_media::spoken(&stage)
+            )))
+            .relative()
+            .w_full()
+            .min_h(theme::sp(34.))
+            .flex()
+            .flex_col()
+            .pl(theme::sp(8.))
+            .pr(theme::sp(8.))
+            .pt(theme::sp(2.))
+            .pb(theme::sp(2.))
+            .rounded(theme::RADIUS_CONTROL)
+            .border_l_2()
+            .border_color(gpui::transparent_black())
+            .children(replying.map(|words| {
+                div()
+                    .ml(theme::sp(16.))
+                    .mb(theme::sp(2.))
+                    .pl(theme::sp(28.))
+                    .h(theme::sp(20.))
+                    .text_size(theme::TEXT_META)
+                    .text_color(theme::TEXT_3)
+                    .truncate()
+                    .child(words)
+            }))
+            .child(
+                div()
+                    .flex()
+                    .gap(theme::sp(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .justify_end()
+                            .w(theme::sp(32.))
+                            .when(!grouped, |d| d.child(avatar)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .when(!grouped, |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_baseline()
+                                        .gap(theme::sp(8.))
+                                        .h(theme::sp(21.))
+                                        .text_size(theme::sp(14.))
+                                        .line_height(theme::sp(21.))
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(colour.unwrap_or(theme::TEXT))
+                                                .child(author.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .whitespace_nowrap()
+                                                .text_size(theme::TEXT_META)
+                                                .text_color(theme::TEXT_3)
+                                                .child(time),
+                                        ),
+                                )
+                            })
+                            .children(text)
+                            .when(!gallery.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .mt(theme::sp(6.))
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(theme::sp(4.))
+                                        .max_w(theme::sp(520.))
+                                        .children(gallery),
+                                )
+                            })
+                            .when(!others.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .mt(theme::sp(6.))
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(theme::sp(8.))
+                                        .children(others),
+                                )
+                            })
+                            .child(div().mt(theme::sp(4.)).child(status)),
+                    ),
+            );
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .px(theme::sp(20.))
+            .pt(theme::sp(if grouped { 0. } else { 12. }))
+            .child(row)
+            .into_any_element()
+    }
+
+    /// The preview's states: a pending message with a picture, at `stage`.
+    pub fn fixture_pending(
+        &mut self,
+        body: &str,
+        picture: Option<(PathBuf, Arc<RenderImage>)>,
+        stage: Stage,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(server), Some(channel)) = (self.server.clone(), self.shown.clone()) else {
+            return;
+        };
+        let files = picture
+            .map(|(path, image)| PendingFile {
+                name: path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                size: 0,
+                kind: Some(MediaKind::Image),
+                path,
+                image: Some(image),
+            })
+            .into_iter()
+            .collect();
+        let key = KEY.fetch_add(1, Ordering::Relaxed);
+        let out = self.outbox.entry((server, channel)).or_default();
+        out.push(
+            key,
+            ChannelDraft {
+                body: body.to_owned(),
+                reply: None,
+                files,
+                voice: None,
+                created_at: self
+                    .messages
+                    .last()
+                    .map_or_else(super::super::session::now_ms, |m| m.created_at + 60_000),
+                attempt: None,
+                sent_as: None,
+            },
+        );
+        if let Some(p) = out.get_mut(&key) {
+            p.stage = stage;
+        }
+        self.list.set_follow_mode(gpui::FollowMode::Tail);
+        self.sync(cx);
+    }
+}

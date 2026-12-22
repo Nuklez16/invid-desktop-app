@@ -99,6 +99,9 @@ pub enum Command {
     Together(crate::watch::Op),
     /// Send a recorded voice message to a text channel.
     SendVoice(String, crate::text::Write, crate::text::VoiceUpload),
+    /// A new message or reply followed by its number, whichever channel is
+    /// open meanwhile (`TextView::sends`).
+    Post(crate::text::Post),
     OlderText(String),
     TextPins(String, bool),
     Threads(String, crate::text::Threads),
@@ -1081,6 +1084,22 @@ impl Session<'_> {
                         paths: Vec::new(),
                         voice: Some(voice),
                     });
+                }
+                return Ok(());
+            }
+            Command::Post(post) => {
+                match self.text.as_mut() {
+                    Some(text) => text.request(crate::text::Request::Post(post)),
+                    None => {
+                        let sends = std::sync::Arc::make_mut(&mut self.view.text.sends);
+                        sends.insert(
+                            post.nonce,
+                            crate::text::Sending::Failed(
+                                "Encrypted text is unavailable on this device.".into(),
+                            ),
+                        );
+                        return self.publish();
+                    }
                 }
                 return Ok(());
             }

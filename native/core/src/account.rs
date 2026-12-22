@@ -466,6 +466,7 @@ impl Site {
                 bytes: Bytes::from_owner(data),
                 limit,
                 deadline: Duration::from_secs(15),
+                progress: None,
             },
             access,
         )
@@ -488,6 +489,7 @@ impl Site {
             bytes,
             limit,
             deadline,
+            progress,
         } = request;
         let uri: hyper::Uri = path.parse().map_err(|_| Error::Invalid)?;
         if uri.scheme().is_some()
@@ -501,7 +503,7 @@ impl Site {
             method,
             accept,
             content_type,
-            bytes,
+            SiteBody::new(bytes, progress),
             limit,
             deadline,
             access,
@@ -526,7 +528,7 @@ impl Site {
             hyper::Method::GET,
             "image/png,image/jpeg,image/webp,image/gif",
             "application/octet-stream".into(),
-            Bytes::new(),
+            SiteBody::new(Bytes::new(), None),
             limit,
             Duration::from_secs(15),
             None,
@@ -561,7 +563,7 @@ impl Site {
                 "text/html"
             },
             "application/octet-stream".into(),
-            Bytes::new(),
+            SiteBody::new(Bytes::new(), None),
             limit,
             Duration::from_secs(6),
             None,
@@ -575,7 +577,7 @@ impl Site {
         method: hyper::Method,
         accept: &'static str,
         content_type: String,
-        bytes: Bytes,
+        body: SiteBody,
         limit: usize,
         deadline: Duration,
         access: Option<&str>,
@@ -602,7 +604,7 @@ impl Site {
                 value.set_sensitive(true);
                 request = request.header("Authorization", value);
             }
-            let mut request = request.body(Full::new(bytes)).map_err(|_| Error::Invalid)?;
+            let mut request = request.body(body).map_err(|_| Error::Invalid)?;
             // An idle connection first; one the website closed meanwhile
             // gives the request back unsent, and it goes on a new one.
             let (mut conn, reply) = loop {
@@ -684,6 +686,66 @@ pub(crate) struct SiteRequest {
     pub bytes: Bytes,
     pub limit: usize,
     pub deadline: Duration,
+    /// Told how much of `bytes` has gone, for an upload someone watches.
+    pub progress: Option<UploadProgress>,
+}
+
+/// How much of an upload to the website has gone: `(sent, total)` bytes.
+pub type UploadProgress = Arc<dyn Fn(u64, u64) + Send + Sync>;
+
+/// A request body for the website: whole, or in pieces that say how much
+/// has gone when someone follows the upload.
+pub(crate) struct SiteBody {
+    data: Bytes,
+    sent: usize,
+    progress: Option<UploadProgress>,
+}
+
+impl SiteBody {
+    const PIECE: usize = 64 * 1024;
+
+    fn new(data: Bytes, progress: Option<UploadProgress>) -> Self {
+        Self {
+            data,
+            sent: 0,
+            progress,
+        }
+    }
+}
+
+impl hyper::body::Body for SiteBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+        let total = self.data.len();
+        // A piece is asked for once the one before it has been written.
+        if let Some(progress) = &self.progress {
+            progress(self.sent as u64, total as u64);
+        }
+        if self.sent >= total {
+            return std::task::Poll::Ready(None);
+        }
+        let end = if self.progress.is_some() {
+            (self.sent + Self::PIECE).min(total)
+        } else {
+            total
+        };
+        let piece = self.data.slice(self.sent..end);
+        self.sent = end;
+        std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(piece))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.sent >= self.data.len()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        hyper::body::SizeHint::with_exact((self.data.len() - self.sent) as u64)
+    }
 }
 
 struct Driver(tokio::task::AbortHandle);
@@ -1350,9 +1412,8 @@ pub(crate) async fn storage_exchange(
 /// Open HTTPS connections to the website, kept for the next request rather
 /// than closed after each one.
 mod pool {
-    use super::{Driver, Error, site_tls};
-    use http_body_util::Full;
-    use hyper::{body::Bytes, client::conn::http1};
+    use super::{Driver, Error, SiteBody, site_tls};
+    use hyper::client::conn::http1;
     use hyper_util::rt::TokioIo;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
@@ -1363,7 +1424,7 @@ mod pool {
     const IDLE: Duration = Duration::from_secs(30);
 
     pub(super) struct Conn {
-        pub tx: http1::SendRequest<Full<Bytes>>,
+        pub tx: http1::SendRequest<SiteBody>,
         last: Instant,
         _driver: Driver,
     }
@@ -1414,6 +1475,50 @@ mod tests {
     use super::*;
     use invid_engine::handoff;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn uploads_to_the_website_say_how_much_has_gone() {
+        use hyper::body::Body;
+        let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = heard.clone();
+        let data = Bytes::from(vec![7u8; SiteBody::PIECE * 2 + 5]);
+        let mut body = SiteBody::new(
+            data.clone(),
+            Some(Arc::new(move |sent, total| {
+                log.lock().unwrap().push((sent, total))
+            })),
+        );
+        assert_eq!(body.size_hint().exact(), Some(data.len() as u64));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut got = Vec::new();
+        while let std::task::Poll::Ready(Some(Ok(frame))) =
+            std::pin::Pin::new(&mut body).poll_frame(&mut cx)
+        {
+            got.extend_from_slice(frame.data_ref().unwrap());
+        }
+        assert_eq!(got, data);
+        let total = data.len() as u64;
+        let piece = SiteBody::PIECE as u64;
+        assert_eq!(
+            *heard.lock().unwrap(),
+            [
+                (0, total),
+                (piece, total),
+                (piece * 2, total),
+                (total, total)
+            ]
+        );
+        // Nobody listening: one piece.
+        let mut whole = SiteBody::new(data.clone(), None);
+        let std::task::Poll::Ready(Some(Ok(frame))) =
+            std::pin::Pin::new(&mut whole).poll_frame(&mut cx)
+        else {
+            panic!("no frame");
+        };
+        assert_eq!(frame.data_ref().unwrap().len(), data.len());
+        assert!(whole.is_end_stream());
+    }
 
     #[test]
     fn reject_incomplete_sign_in() {

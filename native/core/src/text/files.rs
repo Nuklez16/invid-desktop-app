@@ -254,6 +254,12 @@ impl Endpoint {
         );
         match tokio::time::timeout(Duration::from_secs(120), job).await {
             Ok(Ok((status, bytes, ..))) if status.is_success() => Ok(bytes),
+            Ok(Ok((status, ..))) if status.as_u16() == 413 => {
+                fail("The file is too large for this server.")
+            }
+            Ok(Ok((status, ..))) if status.as_u16() == 429 => {
+                fail("Too many uploads. Try again in a minute.")
+            }
             _ => fail("The file transfer failed."),
         }
     }
