@@ -899,6 +899,12 @@ impl VoicePrefs {
                         .into_any_element(),
                     );
                 }
+                transmit.push(
+                    Switch::new("vs-ptt-toggle", audio.ptt_toggle, "Toggle mode")
+                        .hint("Press the key once to talk and again to stop.")
+                        .on_change(toggle(|a, on| a.ptt_toggle = on))
+                        .into_any_element(),
+                );
                 transmit.push(field(
                     format!(
                         "Keep transmitting after release: {} ms",
