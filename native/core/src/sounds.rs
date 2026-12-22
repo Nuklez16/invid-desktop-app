@@ -235,7 +235,8 @@ impl NativeProfile {
         list.extend(import::local(self.folder()));
         list
     }
-    fn clip(&self, pack: &str, event: &str) -> Option<Vec<f32>> {
+    /// The base64 audio an imported pack holds for an event.
+    fn clip_data(&self, pack: &str, event: &str) -> Option<String> {
         let id = pack.strip_prefix("custom:")?;
         let file = self
             .imported
@@ -246,10 +247,7 @@ impl NativeProfile {
             .files
             .iter()
             .find(|f| f.event == event)?;
-        if file.data.len() > MAX * 4 / 3 + 4 {
-            return None;
-        }
-        decode::decode(B64.decode(&file.data).ok()?)
+        (file.data.len() <= MAX * 4 / 3 + 4).then(|| file.data.clone())
     }
 }
 
@@ -260,36 +258,208 @@ struct Request {
     pack: String,
     volume: f32,
     output: String,
+    /// When the event asked for the sound, for the timing figures.
+    at: Instant,
 }
-pub struct Player(Option<mpsc::SyncSender<Request>>);
+enum Message {
+    Play(Request),
+    /// Decode these events' sounds and open the output ahead of the first.
+    Warm {
+        pack: String,
+        events: Vec<&'static Event>,
+        output: String,
+    },
+}
+
+/// Decoded sounds, kept so each is decoded once. Keyed by what they are made
+/// from, so a changed pack or a re-imported file is decoded afresh.
+#[derive(Default)]
+struct Clips {
+    map: std::collections::HashMap<String, Arc<Vec<f32>>>,
+    /// How many decodes were done, for tests.
+    decodes: usize,
+}
+impl Clips {
+    /// More than every event of a few packs: start again rather than grow.
+    const MAX: usize = 96;
+
+    fn get(
+        &mut self,
+        key: String,
+        make: impl FnOnce() -> Option<Vec<f32>>,
+    ) -> Option<Arc<Vec<f32>>> {
+        if let Some(hit) = self.map.get(&key) {
+            return Some(hit.clone());
+        }
+        let decoded = Arc::new(make()?);
+        self.decodes += 1;
+        if self.map.len() >= Self::MAX {
+            self.map.clear();
+        }
+        self.map.insert(key, decoded.clone());
+        Some(decoded)
+    }
+}
+
+fn digest(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
+}
+
+/// The output kept open between sounds: opening one is the slow part of a
+/// sound. Dropped after a quiet spell.
+struct Open {
+    id: String,
+    stream: invid_devices::Stream,
+    used: Instant,
+}
+const KEEP_OPEN: Duration = Duration::from_secs(20);
+
+#[derive(Default)]
+struct Worker {
+    cache: import::Cache,
+    clips: Clips,
+    open: Option<Open>,
+}
+impl Worker {
+    fn samples(
+        &mut self,
+        profile: &NativeProfile,
+        pack: &str,
+        event: &'static Event,
+        clip: Option<&'static [u8]>,
+    ) -> Arc<Vec<f32>> {
+        let key = |kind: &str| format!("{kind}/{pack}/{}", event.id);
+        let found = if let Some(clip) = clip {
+            self.clips.get(
+                format!("bundled/{:p}/{}", clip.as_ptr(), clip.len()),
+                || decode::decode(clip.to_vec()),
+            )
+        } else if pack == "spoken" {
+            self.clips.get(key("spoken"), || speak(event.phrase))
+        } else if let Some(local) = pack.strip_prefix("local:") {
+            let cache = &mut self.cache;
+            self.clips.get(key("local"), || {
+                cache.clip(profile.folder(), local, event.id)
+            })
+        } else if let Some(data) = profile.clip_data(pack, event.id) {
+            self.clips
+                .get(format!("{}/{:x}", key("custom"), digest(&data)), || {
+                    decode::decode(B64.decode(&data).ok()?)
+                })
+        } else {
+            None
+        };
+        found.unwrap_or_else(|| {
+            self.clips
+                .get(format!("tones/{}", event.id), || {
+                    Some(decode::tones(event.hz))
+                })
+                .unwrap_or_default()
+        })
+    }
+
+    /// The output for `id`, opened now if it is not already.
+    fn output(&mut self, id: &str) -> Option<&invid_devices::Stream> {
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|o| o.id != id || !o.stream.current(1))
+        {
+            self.open = None;
+        }
+        if self.open.is_none() {
+            let stream = invid_devices::Stream::start(id.into(), false, |_| {}).ok()?;
+            stream.authorise(true);
+            self.open = Some(Open {
+                id: id.into(),
+                stream,
+                used: Instant::now(),
+            });
+        }
+        let open = self.open.as_mut()?;
+        open.used = Instant::now();
+        Some(&open.stream)
+    }
+
+    fn handle(&mut self, profile: &NativeProfile, message: Message) {
+        match message {
+            Message::Warm {
+                pack,
+                events,
+                output,
+            } => {
+                for event in events {
+                    self.samples(profile, &pack, event, None);
+                }
+                self.output(&output);
+            }
+            Message::Play(r) => {
+                let samples = self.samples(profile, &r.pack, r.event, r.clip);
+                if let Some(stream) = self.output(&r.output) {
+                    play(stream, &samples, r.volume, r.at);
+                }
+            }
+        }
+    }
+
+    fn idle(&mut self) {
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|o| o.used.elapsed() > KEEP_OPEN)
+        {
+            self.open = None;
+        }
+    }
+}
+
+/// Microseconds from the event asking for a sound to its first audio being
+/// handed to the output, for the last sound played (0 before any).
+pub static LAST_START_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub struct Player(Option<mpsc::SyncSender<Message>>);
 impl Player {
     pub fn start(profile: &Arc<NativeProfile>) -> Self {
         let profile = Arc::downgrade(profile);
-        let (tx, rx) = mpsc::sync_channel::<Request>(2);
+        let (tx, rx) = mpsc::sync_channel::<Message>(8);
         let worker = std::thread::Builder::new()
             .name("invid-sounds".into())
             .spawn(move || {
-                let mut cache = import::Cache::default();
-                while let Ok(r) = rx.recv() {
-                    let Some(profile) = profile.upgrade() else {
-                        break;
-                    };
-                    let samples = if let Some(clip) = r.clip {
-                        decode::decode(clip.to_vec())
-                    } else if r.pack == "spoken" {
-                        speak(r.event.phrase)
-                    } else if let Some(key) = r.pack.strip_prefix("local:") {
-                        cache.clip(profile.folder(), key, r.event.id)
-                    } else {
-                        profile.clip(&r.pack, r.event.id)
+                let mut worker = Worker::default();
+                loop {
+                    match rx.recv_timeout(Duration::from_secs(5)) {
+                        Ok(message) => {
+                            let Some(profile) = profile.upgrade() else {
+                                break;
+                            };
+                            worker.handle(&profile, message);
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => worker.idle(),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
-                    .unwrap_or_else(|| decode::tones(r.event.hz));
-                    drop(profile);
-                    play(&r.output, &samples, r.volume);
                 }
             });
         Self(worker.ok().map(|_| tx))
     }
+
+    /// Get ready for the first sound: decode the enabled events' sounds and
+    /// open the output, so that sound starts at once.
+    pub fn warm(&self, p: &Preferences, output: &str) {
+        if p.sound_pack == "off" || p.sound_volume <= 0. {
+            return;
+        }
+        if let Some(tx) = &self.0 {
+            let _ = tx.try_send(Message::Warm {
+                pack: p.sound_pack.clone(),
+                events: EVENTS.iter().filter(|e| p.enabled(e.id)).collect(),
+                output: output.into(),
+            });
+        }
+    }
+
     pub fn play(&self, p: &Preferences, id: &str, preview: bool, output: &str) {
         let Some(event) = EVENTS.iter().find(|e| e.id == id) else {
             return;
@@ -305,13 +475,14 @@ impl Player {
         if volume > 0.
             && let Some(tx) = &self.0
         {
-            let _ = tx.try_send(Request {
+            let _ = tx.try_send(Message::Play(Request {
                 event,
                 clip: None,
                 pack: p.sound_pack.clone(),
                 volume,
                 output: output.into(),
-            });
+                at: Instant::now(),
+            }));
         }
     }
 }
@@ -324,13 +495,14 @@ impl Player {
         if volume > 0.
             && let (Some(tx), Some(event)) = (&self.0, EVENTS.iter().find(|e| e.id == "message"))
         {
-            let _ = tx.try_send(Request {
+            let _ = tx.try_send(Message::Play(Request {
                 event,
                 clip: Some(clip),
                 pack: String::new(),
                 volume: volume.min(1.),
                 output: output.into(),
-            });
+                at: Instant::now(),
+            }));
         }
     }
 }
@@ -586,12 +758,9 @@ fn run(state: &PlayState, output: &str, mut source: decode::Streaming) {
     }
 }
 
-fn play(id: &str, samples: &[f32], level: f32) {
-    let Ok(stream) = invid_devices::Stream::start(id.into(), false, |_| {}) else {
-        return;
-    };
-    stream.authorise(true);
+fn play(stream: &invid_devices::Stream, samples: &[f32], level: f32, asked: Instant) {
     let mut due = Instant::now();
+    let mut first = true;
     for chunk in samples.chunks(480) {
         if !stream.current(1) {
             return;
@@ -601,14 +770,49 @@ fn play(id: &str, samples: &[f32], level: f32) {
             *v = s.clamp(-1., 1.) * level;
         }
         stream.write(frame);
+        if std::mem::take(&mut first) {
+            let us = asked.elapsed().as_micros() as u64;
+            LAST_START_US.store(us, std::sync::atomic::Ordering::Relaxed);
+            if std::env::var_os("INVID_SOUND_TIMING").is_some() {
+                eprintln!("sound: first audio {us} us after the event");
+            }
+        }
         due += Duration::from_millis(5);
         std::thread::sleep(due.saturating_duration_since(Instant::now()));
     }
-    std::thread::sleep(Duration::from_millis(60));
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sound_is_decoded_once_and_again_when_its_source_changes() {
+        let mut clips = Clips::default();
+        let make = || Some(vec![0.5; 4]);
+        let a = clips.get("spoken/connected".into(), make).unwrap();
+        let b = clips
+            .get("spoken/connected".into(), || panic!("decoded twice"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(clips.decodes, 1);
+        // Another pack, or the same pack with other audio: decoded afresh.
+        clips.get("custom/p/connected/1".into(), make).unwrap();
+        clips.get("custom/p/connected/2".into(), make).unwrap();
+        assert_eq!(clips.decodes, 3);
+        assert_ne!(digest("AAA"), digest("AAB"));
+        // One that fails to decode is tried again, not remembered.
+        assert!(clips.get("bad".into(), || None).is_none());
+        assert!(clips.get("bad".into(), || Some(vec![0.])).is_some());
+    }
+
+    #[test]
+    fn the_cache_does_not_grow_without_end() {
+        let mut clips = Clips::default();
+        for i in 0..(Clips::MAX * 2) {
+            clips.get(format!("k{i}"), || Some(vec![0.])).unwrap();
+        }
+        assert!(clips.map.len() <= Clips::MAX);
+    }
     #[test]
     fn legacy_switches_and_levels() {
         let mut p: Preferences =
