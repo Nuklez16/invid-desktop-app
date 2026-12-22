@@ -43,6 +43,21 @@ struct Remote {
     #[cfg(devices)]
     viewer: Option<Viewer>,
 }
+/// The share's sound: 10 ms stereo Opus at 128 kbps, with in-band FEC once
+/// loss is reported (`loss`). On a clean link Opus codes it as CELT, which
+/// carries no FEC, exactly as before. Told of loss, it moves to hybrid
+/// packets, which carry FEC for the frame before (in every other 10 ms
+/// packet, as SILK codes 20 ms), when it judges the sound worth it: a
+/// steady tone, which SILK's voice detector calls inactive, gets none.
+fn sound_encoder() -> opus::Result<Encoder> {
+    let mut encoder = Encoder::new(48000, Channels::Stereo, Application::Audio)?;
+    encoder.set_bitrate(Bitrate::Bits(128000))?;
+    encoder.set_complexity(10)?;
+    encoder.set_inband_fec(true)?;
+    encoder.set_packet_loss_perc(0)?;
+    Ok(encoder)
+}
+
 /// The most video may hold of the datagram send buffer, as the relay
 /// allows each receiver: voice queues behind no more than this.
 pub const VIDEO_QUEUE: usize = 256 * 1024;
@@ -97,13 +112,10 @@ impl Shares {
                 },
             );
         }
-        let mut encoder = Encoder::new(48000, Channels::Stereo, Application::Audio)?;
-        encoder.set_bitrate(Bitrate::Bits(128000))?;
-        encoder.set_complexity(10)?;
         Ok(Self {
             video: Sender::new(group, device, local, 3)?,
             sound: Sender::new(group, device, local, 2)?,
-            encoder,
+            encoder: sound_encoder()?,
             source: Weak::new(),
             peers,
             #[cfg(devices)]
@@ -114,6 +126,13 @@ impl Shares {
             quality: 100,
             need_keyframe: true,
         })
+    }
+
+    /// Smoothed upload loss in percent, for the sound's in-band FEC. Unlike
+    /// voice there is no 5 % minimum: on a clean link the sound spends
+    /// nothing on FEC, as before.
+    pub fn loss(&mut self, percent: i32) {
+        let _ = self.encoder.set_packet_loss_perc(percent.clamp(0, 30));
     }
 
     // Adjust at the next IDR, never interrupt a chain of predicted frames.
@@ -267,5 +286,38 @@ mod tests {
         assert!(!video_fits(empty - 40_000, 600_000));
         // Never beyond the buffer itself.
         assert!(!video_fits(empty, 1_000_000));
+    }
+
+    /// Frames of music-like sound from the share's encoder at `loss` percent:
+    /// how many carried in-band FEC.
+    fn sound_fec(loss: i32) -> usize {
+        let mut encoder = sound_encoder().unwrap();
+        encoder.set_packet_loss_perc(loss).unwrap();
+        (0..200)
+            .filter(|frame| {
+                let pcm: Vec<f32> = (0..960)
+                    .map(|i| {
+                        let t = (frame * 480 + i / 2) as f32;
+                        // Louder and softer every 200 ms, as music is.
+                        let level = if frame / 20 % 2 == 0 { 1. } else { 0.6 };
+                        ((t * 0.03).sin() * 0.3 + (t * 0.11).sin() * 0.1) * level
+                    })
+                    .collect();
+                let mut out = [0; 1500];
+                let n = encoder.encode_float(&pcm, &mut out).unwrap();
+                let len = n as i32;
+                unsafe { opusic_sys::opus_packet_has_lbrr(out.as_ptr(), len) > 0 }
+            })
+            .count()
+    }
+
+    #[test]
+    fn share_sound_carries_fec_once_loss_is_high() {
+        // A clean link: CELT, nothing spent on FEC.
+        assert_eq!(sound_fec(0), 0);
+        // Under heavy loss, hybrid with FEC in every other 10 ms packet
+        // (of 200, once the encoder has settled).
+        let fec = sound_fec(15);
+        assert!(fec >= 80, "{fec}");
     }
 }

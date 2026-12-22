@@ -1394,6 +1394,7 @@ dependencies = [
  "openmls_basic_credential",
  "openmls_libcrux_crypto",
  "opus",
+ "opusic-sys",
  "quinn",
  "rustls",
  "serde",

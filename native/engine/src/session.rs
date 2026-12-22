@@ -65,6 +65,12 @@ struct Config {
     /// The voice profile: the playout delay voice starts from.
     #[serde(default)]
     profile: crate::profile::Profile,
+    /// This device declared `voice.red` (the server lists it): read RED.
+    #[serde(default)]
+    red_caps: bool,
+    /// Everyone else in the channel declared it too: RED may be sent.
+    #[serde(default)]
+    red_peers: bool,
 }
 struct Audio {
     shares: crate::share::Shares,
@@ -122,9 +128,14 @@ struct State {
     retry_at: [Option<Instant>; 2],
     processing_us: u128,
     uplink: (u64, u64),
+    /// Path MTU probes sent so far, left out of the loss measured.
+    probes: u64,
     downlink: (u64, u64),
     /// Smoothed upload loss in percent, for the encoder's in-band FEC.
     loss: f64,
+    /// Lower bitrate and redundancy for voice on a bad uplink. Kept across
+    /// generations, as the link is the same.
+    protection: crate::protection::Protection,
     /// Ticks this second that ran more than one block (the timer was late),
     /// and the most blocks one tick ran.
     late_ticks: u32,
@@ -417,6 +428,7 @@ impl State {
                 .audio
                 .mixer
                 .jitter_target(config.profile.jitter_target());
+            previous.audio.mixer.red(config.red_caps);
         }
         let config = self.config.as_ref();
         let (audio, room) = match (&mut self.audio, &self.room, &mut self.previous) {
@@ -428,6 +440,11 @@ impl State {
             return Ok(());
         };
         let joined = config.channel_id == self.channel;
+        self.protection
+            .set_grant(audio.bitrate, audio.mic.frame_ms() as u32);
+        self.protection
+            .allow_red(config.red_caps && config.red_peers);
+        audio.mixer.red(config.red_caps);
         let permission = Permission {
             joined,
             can_speak: audio.allowed && config.may_talk,
@@ -454,9 +471,12 @@ impl State {
             config.noise_suppression,
             config.echo_cancellation,
             config.auto_gain_control,
-            audio.bitrate,
+            self.protection.bitrate(),
             self.channel_audio == Some(ChannelAudio::Music),
         )?;
+        audio
+            .mic
+            .protect(self.protection.bitrate(), self.protection.red_budget())?;
         volumes(&mut audio.mixer, room, config);
         audio.mixer.jitter_target(config.profile.jitter_target());
         let _capture = match audio.mic.authorise(permission) {
@@ -645,7 +665,7 @@ fn levels(config: &Config, user: u64) -> (f32, f32) {
 /// Upload loss for FEC, from each second's measurement: up at once when loss
 /// rises, so protection arrives with the trouble, and down over about five
 /// seconds, so one clean second doesn't drop it mid-burst. Percent, 0 to 30.
-fn smoothed_loss(previous: f64, measured: f64) -> f64 {
+pub(crate) fn smoothed_loss(previous: f64, measured: f64) -> f64 {
     let measured = measured.clamp(0., 30.);
     if measured >= previous {
         measured
@@ -1002,15 +1022,24 @@ impl State {
         let sent = current.0.saturating_sub(self.uplink.0);
         let lost = current.1.saturating_sub(self.uplink.1);
         self.uplink = current;
-        audio.shares.adapt(
-            sent,
-            lost,
-            crate::share::queued(connection.datagram_send_buffer_space())
-                > crate::share::VIDEO_QUEUE / 2,
-        );
+        let backlog = crate::share::queued(connection.datagram_send_buffer_space())
+            > crate::share::VIDEO_QUEUE / 2;
+        audio.shares.adapt(sent, lost, backlog);
+        // Voice loss is the path's packet loss. QUIC detects loss per packet
+        // and quinn does not record what a lost packet carried, so it can't
+        // be split by kind; on one path every packet meets the same loss.
+        // Path MTU probes are left out: they count as sent, never as lost.
+        let probes = totals.path.sent_plpmtud_probes;
+        let sent = sent.saturating_sub(probes.saturating_sub(self.probes));
+        self.probes = probes;
         if sent >= 20 {
             self.loss = smoothed_loss(self.loss, lost as f64 * 100. / sent as f64);
             audio.mic.loss(self.loss.round() as i32);
+            audio.shares.loss(self.loss.round() as i32);
+            self.protection.second(self.loss, backlog);
+            let _ = audio
+                .mic
+                .protect(self.protection.bitrate(), self.protection.red_budget());
         }
         #[cfg(devices)]
         for (i, stream) in [audio.output.as_ref(), audio.input.as_ref()]
@@ -1027,20 +1056,28 @@ impl State {
             "packetsSent":current.0,"lostSent":current.1,
             "packetsReceived":self.downlink.0,"lostReceived":self.downlink.1,
             "audioMode":self.channel_audio,
-            "voiceBitrate":if audio.mic.activity().open {bitrate}else{0}
+            "voiceBitrate":if audio.mic.activity().open {audio.mic.bitrate()}else{0}
         });
         // Developer statistics (or any debug build): local only, never sent on.
         if cfg!(debug_assertions) || self.config.as_ref().is_some_and(|c| c.debug) {
-            let (target, held, concealed, late) = audio.mixer.diagnostics();
+            let mixed = audio.mixer.diagnostics();
+            let (target, held) = (mixed.target_ms, mixed.held_ms);
             counters["diagnostics"] = json!({"maxAudioTickUs":self.processing_us,"jitterTargetMs":target,
-                "concealmentRequests":concealed,"latePackets":late,"rttMs":totals.path.rtt.as_millis(),
+                "concealmentRequests":mixed.concealed,"latePackets":mixed.late,"rttMs":totals.path.rtt.as_millis(),
                 "lateTicks":self.late_ticks,"mostBlocksPerTick":self.most_blocks,
                 "fecLossPercent":(self.loss * 10.).round() / 10.,"frameMs":audio.mic.frame_ms(),
                 "audioMode":self.channel_audio,
                 "timer1ms":self.timer_1ms,"audioPriority":self.audio_priority,
                 "playoutQueueMs":held,"bitrate":bitrate,"stereo":audio.mic.stereo(),
-                // Opus pauses in silence and repairs loss at this packet length only.
-                "dtx":audio.mic.frame_ms() == 10,"inbandFec":audio.mic.frame_ms() == 10});
+                // Opus pauses in silence at this packet length only, and
+                // carries in-band FEC only there: 5 ms packets are CELT.
+                "dtx":audio.mic.frame_ms() == 10,"inbandFec":audio.mic.frame_ms() == 10,
+                // Protection on a bad uplink: what is encoded now, the step
+                // down from the grant (0 to 2), whether datagrams carry the
+                // previous frame, and lost frames heard again from FEC or RED.
+                "encodeBitrate":audio.mic.bitrate(),"bitrateStep":self.protection.step(),
+                "red":audio.mic.red(),"fecRecoveries":mixed.fec_recovered,
+                "redRecoveries":mixed.red_recovered});
             #[cfg(devices)]
             for (name, stream) in [
                 ("output", audio.output.as_ref()),

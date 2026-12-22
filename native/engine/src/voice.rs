@@ -58,6 +58,12 @@ pub struct Microphone {
     active: Weak<()>,
     capturing: bool,
     mode: Mode,
+    /// The bitrate encoded at now: the grant, or less while protecting.
+    bitrate: u32,
+    /// With RED on, the most one payload may hold (a frame of the grant).
+    red_budget: Option<usize>,
+    /// The last frame sent and its timestamp, for the next one to carry.
+    last: Option<(u32, Vec<u8>)>,
 }
 
 impl Microphone {
@@ -83,6 +89,9 @@ impl Microphone {
             stopped: None,
             capturing: false,
             mode: Mode::Activation,
+            bitrate,
+            red_budget: None,
+            last: None,
         })
     }
 
@@ -114,7 +123,27 @@ impl Microphone {
         self.mode = settings.mode;
         self.gate.configure(settings);
         self.encoder.bitrate(bitrate)?;
+        self.bitrate = bitrate;
         Ok(())
+    }
+
+    /// Encode at `bitrate` from the next frame, and with `red_budget` carry
+    /// the previous frame in each datagram while both fit it.
+    pub fn protect(&mut self, bitrate: u32, red_budget: Option<usize>) -> Result<()> {
+        if bitrate != self.bitrate {
+            self.encoder.bitrate(bitrate)?;
+            self.bitrate = bitrate;
+        }
+        self.red_budget = red_budget;
+        Ok(())
+    }
+    /// The bitrate encoded at now.
+    pub fn bitrate(&self) -> u32 {
+        self.bitrate
+    }
+    /// Whether datagrams carry the previous frame now.
+    pub fn red(&self) -> bool {
+        self.red_budget.is_some()
     }
 
     fn close(&mut self) -> Result<()> {
@@ -123,6 +152,7 @@ impl Microphone {
         }
         self.capturing = false;
         self.pending = None;
+        self.last = None;
         self.duplex = None;
         self.gate.authorise(false, false);
         if self.suppression.is_some() {
@@ -257,13 +287,31 @@ impl Microphone {
             if frame.iter().any(|s| *s != 0.) || self.gate.activity.open {
                 let mut encoded = [0; 512];
                 let n = self.encoder.encode(frame, &mut encoded)?;
-                self.sender
-                    .seal(&encoded[..n], timestamp, false, |packet| {
+                let current = &encoded[..n];
+                let samples = self.size.samples() as u32;
+                // The frame just before, sent in the datagram before this
+                // one, while both fit one frame of the grant.
+                let red = match (&self.last, self.red_budget) {
+                    (Some((stamp, previous)), Some(budget))
+                        if stamp.wrapping_add(samples) == timestamp
+                            && crate::protection::RED_HEADER + previous.len() + n <= budget =>
+                    {
+                        crate::protection::red_pack(previous, current)
+                    }
+                    _ => None,
+                };
+                self.sender.seal(
+                    red.as_deref().unwrap_or(current),
+                    timestamp,
+                    false,
+                    |packet| {
                         if valid() {
                             connection.send_datagram(packet.to_vec().into())?
                         }
                         Ok(())
-                    })?;
+                    },
+                )?;
+                self.last = self.red_budget.map(|_| (timestamp, current.to_vec()));
             }
             if !self.gate.eligible() || !valid() {
                 return self.close();
@@ -294,6 +342,25 @@ pub struct Mixer {
     streams: HashMap<(u64, u8), Incoming>,
     size: FrameSize,
     mono_voice: bool,
+    /// This device declared `voice.red`: voice payloads may be RED.
+    red: bool,
+}
+
+/// What the mixer's playouts did, across every stream that has played.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Diagnostics {
+    /// The longest playout delay aimed for, in milliseconds.
+    pub target_ms: u128,
+    /// The most sound held, in milliseconds.
+    pub held_ms: usize,
+    /// Frames synthesized in place of missing packets.
+    pub concealed: u64,
+    /// Packets that came too late to play.
+    pub late: u64,
+    /// Lost frames rebuilt from in-band FEC.
+    pub fec_recovered: u64,
+    /// Lost frames played whole from a RED copy.
+    pub red_recovered: u64,
 }
 impl Mixer {
     pub fn new(group: &mut Group, device: &Device, peers: &[u64], size: FrameSize) -> Result<Self> {
@@ -314,7 +381,14 @@ impl Mixer {
                     Incoming {
                         receiver: Receiver::new(group, device, peer, kind)?,
                         // Opus places mono packets in both output channels.
-                        audio: Playout::new(if kind == 2 { FrameSize::Ten } else { size }, true)?,
+                        audio: {
+                            let mut audio =
+                                Playout::new(if kind == 2 { FrameSize::Ten } else { size }, true)?;
+                            if kind == 2 {
+                                audio.set_ceiling(crate::audio::SHARE_CEILING);
+                            }
+                            audio
+                        },
                         volume: 1.,
                         meter,
                         second: None,
@@ -328,7 +402,13 @@ impl Mixer {
             streams,
             size,
             mono_voice: false,
+            red: false,
         })
+    }
+    /// Whether this device declared `voice.red`, so voice payloads that
+    /// start with the RED magic are read as RED.
+    pub fn red(&mut self, declared: bool) {
+        self.red = declared;
     }
     /// Voice mode also centers legacy stereo senders. Screen-share audio
     /// remains stereo in either mode.
@@ -360,28 +440,28 @@ impl Mixer {
             .get_mut(&(id, packet[0]))
             .ok_or("unknown stream")?;
         if let Some(frame) = stream.receiver.receive(packet, now)? {
+            // Screen-share sound never carries RED.
+            let red = self.red && packet[0] == 1;
             stream
                 .audio
-                .push(frame.sequence, frame.timestamp, frame.payload, now);
+                .receive(frame.sequence, frame.timestamp, &frame.payload, now, red);
         }
         Ok(())
     }
     pub fn timing(&self, peer: u64) -> Option<(u32, Instant)> {
         self.streams.get(&(peer, 2))?.audio.played
     }
-    /// The longest playout delay aimed for and sound held, in milliseconds,
-    /// the packets concealed, and those that came too late to play.
-    pub fn diagnostics(&self) -> (u128, usize, u64, u64) {
+    pub fn diagnostics(&self) -> Diagnostics {
         self.streams
             .values()
             .filter(|s| s.audio.played.is_some())
-            .fold((0, 0, 0, 0), |(delay, held, lost, late), s| {
-                (
-                    delay.max(s.audio.target().as_millis()),
-                    held.max(s.audio.held_ms()),
-                    lost + s.audio.concealed,
-                    late + s.audio.discarded,
-                )
+            .fold(Diagnostics::default(), |d, s| Diagnostics {
+                target_ms: d.target_ms.max(s.audio.target().as_millis()),
+                held_ms: d.held_ms.max(s.audio.held_ms()),
+                concealed: d.concealed + s.audio.concealed,
+                late: d.late + s.audio.discarded,
+                fec_recovered: d.fec_recovered + s.audio.fec_recovered,
+                red_recovered: d.red_recovered + s.audio.red_recovered,
             })
     }
     pub fn render(

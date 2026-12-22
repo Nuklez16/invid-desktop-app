@@ -4,6 +4,7 @@ pub mod audio;
 pub mod groups;
 pub mod media;
 pub mod profile;
+pub mod protection;
 pub mod room;
 pub mod session;
 pub mod transport;
