@@ -12,7 +12,7 @@
 //! packages are built on so they run on older systems too.
 use std::{
     os::fd::OwnedFd,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -49,8 +49,11 @@ impl Video {
     /// person closed the picker.
     pub async fn start(bounds: (u32, u32), fps: u32, feed: Feed) -> Result<Option<(Self, (u32, u32), Kind)>, String> {
         let failed = |error: ashpd::Error| format!("Your desktop couldn't share the screen ({error}).");
-        super::register_app().await;
-        let proxy = Screencast::new().await.map_err(|_| "Your desktop doesn't offer screen sharing to apps (no ScreenCast portal).".to_string())?;
+        let proxy = match super::portal_connection().await {
+            Some(connection) => Screencast::with_connection(connection).await,
+            None => Screencast::new().await,
+        };
+        let proxy = proxy.map_err(|_| "Your desktop doesn't offer screen sharing to apps (no ScreenCast portal).".to_string())?;
         let session = proxy.create_session(Default::default()).await.map_err(failed)?;
         let cursor = proxy.available_cursor_modes().await.unwrap_or(CursorMode::HIDDEN);
         let options = SelectSourcesOptions::default()
@@ -80,18 +83,37 @@ impl Video {
         let quit = running.clone();
         let (ready, started) = std::sync::mpsc::channel();
         let interval = Duration::from_secs(1) / fps;
+        let seen = Arc::new(Seen::default());
+        let (seen_by_thread, seen_by_check, feed_for_check) = (seen.clone(), seen.clone(), feed.clone());
         let thread = std::thread::Builder::new()
             .name("invid-capture".into())
             .spawn(move || {
                 let window = kind == Kind::Window;
-                if let Err(error) = read(fd, node, Frames::new(bounds, interval, window, feed.clone()), &quit, &ready) {
+                let frames = Frames::new(bounds, interval, window, feed.clone(), seen_by_thread.clone());
+                if let Err(error) = read(fd, node, frames, &quit, &ready) {
                     let _ = ready.send(Err(error));
                     feed.end("Screen capture failed.");
                 }
+                super::diagnostics::set_capture(seen_by_thread.summary());
             })
             .map_err(|error| error.to_string())?;
         // The stream is set up, or failed to be.
         started.recv_timeout(Duration::from_secs(10)).map_err(|_| "The screen capture didn't start.".to_string())??;
+        // No usable picture soon after the stream started would otherwise
+        // be a black share without a word: end it, saying what came.
+        let checked = running.clone();
+        let _ = std::thread::Builder::new().name("invid-capture-check".into()).spawn(move || {
+            let deadline = Instant::now() + NO_PICTURE;
+            while Instant::now() < deadline {
+                if seen_by_check.used.load(Ordering::Relaxed) > 0 || checked.lock().map_or(true, |r| r.is_none()) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let why = seen_by_check.no_picture();
+            super::diagnostics::set_capture(format!("{why} {}", seen_by_check.summary()));
+            feed_for_check.end(&why);
+        });
         Ok(Some((Self { running, thread: Some(thread), portal: Some((proxy, session)) }, fit(source, bounds), kind)))
     }
 
@@ -112,6 +134,83 @@ impl Video {
     }
 }
 
+/// How long a share may go without a usable picture after its stream starts.
+const NO_PICTURE: Duration = Duration::from_secs(10);
+
+/// The negotiated format, when it isn't one asked for.
+const UNREADABLE_FORMAT: &str = "a picture format Invid can't read";
+
+/// What the desktop's stream delivered, counted on the capture thread: for
+/// the no-picture check and the diagnostics.
+#[derive(Default)]
+struct Seen {
+    /// Buffers that arrived.
+    buffers: AtomicU64,
+    /// Frames converted and sent on.
+    used: AtomicU64,
+    /// Buffers with an empty chunk (only the cursor moved, or nothing).
+    empty: AtomicU64,
+    /// Buffers in GPU memory (DMA-BUF), which the CPU can't read here.
+    gpu: AtomicU64,
+    /// Buffers of another kind, or not mapped.
+    unreadable: AtomicU64,
+    /// Buffers smaller than their picture, or with too short rows.
+    bad_layout: AtomicU64,
+    /// The negotiated picture, or why there is none.
+    format: Mutex<Option<String>>,
+    /// The stream's error, as PipeWire gave it.
+    error: Mutex<Option<String>>,
+}
+
+impl Seen {
+    fn count(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn get(counter: &AtomicU64) -> u64 {
+        counter.load(Ordering::Relaxed)
+    }
+
+    /// Why no picture came, in words for the person.
+    fn no_picture(&self) -> String {
+        let start = "No picture came from your desktop's screen share";
+        let format = self.format.lock().ok().and_then(|f| f.clone());
+        if let Some(error) = self.error.lock().ok().and_then(|e| e.clone()) {
+            return format!("{start}: {error}.");
+        }
+        match format.as_deref() {
+            None => return format!("{start}: it and Invid found no picture format in common."),
+            Some(UNREADABLE_FORMAT) => return format!("{start}: it chose {UNREADABLE_FORMAT}."),
+            Some(_) => {}
+        }
+        if Self::get(&self.gpu) > 0 {
+            return format!("{start}: it sent GPU buffers (DMA-BUF), which Invid can't read.");
+        }
+        if Self::get(&self.unreadable) > 0 || Self::get(&self.bad_layout) > 0 {
+            return format!("{start}: Invid couldn't read the buffers it sent.");
+        }
+        if Self::get(&self.buffers) > 0 {
+            return format!("{start}: it sent only empty frames.");
+        }
+        format!("{start}.")
+    }
+
+    /// The counts, for the diagnostics.
+    fn summary(&self) -> String {
+        let format = self.format.lock().ok().and_then(|f| f.clone()).unwrap_or_else(|| "no format".into());
+        let error = self.error.lock().ok().and_then(|e| e.clone()).map(|e| format!(", error: {e}")).unwrap_or_default();
+        format!(
+            "[{format}; buffers {}, used {}, empty {}, GPU {}, unreadable {}, bad layout {}{error}]",
+            Self::get(&self.buffers),
+            Self::get(&self.used),
+            Self::get(&self.empty),
+            Self::get(&self.gpu),
+            Self::get(&self.unreadable),
+            Self::get(&self.bad_layout),
+        )
+    }
+}
+
 /// A running main loop, shared with `stop` until the thread destroys it.
 struct Running(*mut pw::pw_main_loop);
 // Only pw_main_loop_quit is called on it from elsewhere, which is thread safe.
@@ -128,14 +227,16 @@ struct Frames {
     converter: Converter,
     tight: Vec<u8>,
     last: Option<Instant>,
+    seen: Arc<Seen>,
 }
 
 impl Frames {
-    fn new(bounds: (u32, u32), interval: Duration, window: bool, feed: Feed) -> Self {
-        Self { stream: std::ptr::null_mut(), shape: None, bounds, interval, window, feed, converter: Converter::default(), tight: Vec::new(), last: None }
+    fn new(bounds: (u32, u32), interval: Duration, window: bool, feed: Feed, seen: Arc<Seen>) -> Self {
+        Self { stream: std::ptr::null_mut(), shape: None, bounds, interval, window, feed, converter: Converter::default(), tight: Vec::new(), last: None, seen }
     }
 
     fn frame(&mut self, buffer: &spa::spa_buffer) {
+        Seen::count(&self.seen.buffers);
         // A frame a little early still counts, as on Windows.
         let now = Instant::now();
         if self.last.is_some_and(|last| now - last < self.interval.mul_f32(0.85)) {
@@ -143,17 +244,24 @@ impl Frames {
         }
         let Some(shape) = self.shape else { return };
         if buffer.n_datas == 0 || buffer.datas.is_null() {
+            Seen::count(&self.seen.empty);
             return;
         }
         let data = unsafe { &*buffer.datas };
         // Mapped shared memory only (no GPU buffers were offered).
+        if data.type_ == spa::SPA_DATA_DmaBuf {
+            Seen::count(&self.seen.gpu);
+            return;
+        }
         if data.data.is_null() || data.chunk.is_null() || !matches!(data.type_, spa::SPA_DATA_MemPtr | spa::SPA_DATA_MemFd) {
+            Seen::count(&self.seen.unreadable);
             return;
         }
         let chunk = unsafe { &*data.chunk };
         let (width, height) = (shape.width as usize, shape.height as usize);
         // An empty chunk is a frame where only the cursor moved.
         if width == 0 || height == 0 || chunk.size == 0 {
+            Seen::count(&self.seen.empty);
             return;
         }
         let row = width * 4;
@@ -161,6 +269,7 @@ impl Frames {
         let offset = (chunk.offset % data.maxsize.max(1)) as usize;
         let needed = stride * (height - 1) + row;
         if stride < row || offset + needed > data.maxsize as usize {
+            Seen::count(&self.seen.bad_layout);
             return;
         }
         let pixels = unsafe { std::slice::from_raw_parts((data.data as *const u8).add(offset), needed) };
@@ -177,6 +286,7 @@ impl Frames {
         let source = (shape.width, shape.height);
         match self.converter.video_message(&self.tight, source, fit(source, self.bounds)) {
             Ok(message) => {
+                Seen::count(&self.seen.used);
                 self.feed.video.send_replace(Some(Arc::new(message)));
             }
             Err(_) => self.feed.end("Screen capture failed."),
@@ -184,10 +294,21 @@ impl Frames {
     }
 }
 
-unsafe extern "C" fn state_changed(data: *mut std::ffi::c_void, _old: pw::pw_stream_state, state: pw::pw_stream_state, _error: *const std::ffi::c_char) {
+unsafe extern "C" fn state_changed(data: *mut std::ffi::c_void, _old: pw::pw_stream_state, state: pw::pw_stream_state, error: *const std::ffi::c_char) {
     let frames = unsafe { &mut *(data as *mut Frames) };
     match state {
-        pw::pw_stream_state_PW_STREAM_STATE_ERROR => frames.feed.end("Screen capture failed."),
+        pw::pw_stream_state_PW_STREAM_STATE_ERROR => {
+            // PipeWire's reason ("no more input formats", ...), kept for the
+            // person and the diagnostics.
+            let why = (!error.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(error) }.to_string_lossy().chars().take(200).collect::<String>());
+            if let (Some(why), Ok(mut kept)) = (&why, frames.seen.error.lock()) {
+                *kept = Some(why.clone());
+            }
+            frames.feed.end(&match why {
+                Some(why) => format!("Screen capture failed (PipeWire: {why})."),
+                None => "Screen capture failed.".into(),
+            })
+        }
         pw::pw_stream_state_PW_STREAM_STATE_UNCONNECTED => {
             frames.feed.end(if frames.window { "The window was closed." } else { "Screen sharing was stopped." })
         }
@@ -202,7 +323,14 @@ unsafe extern "C" fn param_changed(data: *mut std::ffi::c_void, id: u32, param: 
     }
     let size = unsafe { (*param).size } as usize + 8;
     let bytes = unsafe { std::slice::from_raw_parts(param as *const u8, size) };
-    if let Some(shape) = parse_format(bytes) {
+    let shape = parse_format(bytes);
+    if let Ok(mut format) = frames.seen.format.lock() {
+        *format = Some(match shape {
+            Some(shape) => format!("{}x{} {}", shape.width, shape.height, if shape.swap { "RGBx/RGBA" } else { "BGRx/BGRA" }),
+            None => UNREADABLE_FORMAT.into(),
+        });
+    }
+    if let Some(shape) = shape {
         frames.shape = Some(shape);
     }
 }
@@ -399,6 +527,29 @@ mod tests {
         let whole = negotiated(spa::SPA_VIDEO_FORMAT_BGRx, 1280, 720);
         assert_eq!(parse_format(&whole[..whole.len() - 16]), None);
         assert_eq!(parse_format(&pod(spa::SPA_TYPE_Id, &words(&[1]))), None);
+    }
+
+    #[test]
+    fn a_share_without_a_picture_says_what_came() {
+        let seen = Seen::default();
+        assert!(seen.no_picture().ends_with("no picture format in common."));
+        *seen.format.lock().unwrap() = Some(UNREADABLE_FORMAT.into());
+        assert!(seen.no_picture().ends_with("it chose a picture format Invid can't read."));
+        *seen.format.lock().unwrap() = Some("1920x1080 BGRx/BGRA".into());
+        assert_eq!(seen.no_picture(), "No picture came from your desktop's screen share.");
+        Seen::count(&seen.buffers);
+        Seen::count(&seen.empty);
+        assert!(seen.no_picture().ends_with("it sent only empty frames."));
+        Seen::count(&seen.bad_layout);
+        assert!(seen.no_picture().ends_with("Invid couldn't read the buffers it sent."));
+        Seen::count(&seen.gpu);
+        assert!(seen.no_picture().ends_with("it sent GPU buffers (DMA-BUF), which Invid can't read."));
+        *seen.error.lock().unwrap() = Some("no more input formats".into());
+        assert!(seen.no_picture().ends_with(": no more input formats."));
+        assert_eq!(
+            seen.summary(),
+            "[1920x1080 BGRx/BGRA; buffers 1, used 0, empty 1, GPU 1, unreadable 0, bad layout 1, error: no more input formats]"
+        );
     }
 
     #[test]

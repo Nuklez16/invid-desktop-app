@@ -13,6 +13,7 @@ async fn main() {
         .flatten()
         .find(|e| e.file_name().to_string_lossy().starts_with("sway-ipc."))
         .expect("private Sway socket");
+    invid_capture::probe_portal().await;
     let (tx, _rx) = feed();
     let mut frames = tx.video.subscribe();
     let media = invid_capture::start(None, None, (640, 360), 15, tx)
@@ -49,6 +50,9 @@ async fn main() {
         .expect("did not receive the requested compositor colour");
     }
     media.stop();
+    for (label, value) in invid_capture::diagnostics::lines() {
+        println!("{label}: {value}");
+    }
     println!("Portal delivered white and black 640x360 I420 frames.");
 }
 
