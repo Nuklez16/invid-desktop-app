@@ -59,8 +59,14 @@ impl Video {
         let options = SelectSourcesOptions::default()
             .set_cursor_mode(if cursor.contains(CursorMode::EMBEDDED) { CursorMode::EMBEDDED } else { CursorMode::HIDDEN })
             .set_sources(SourceType::MONITOR | SourceType::WINDOW)
-            .set_multiple(false)
-            .set_persist_mode(PersistMode::DoNot);
+            .set_multiple(false);
+        // A headless check (scripts/smoke-kde-wayland.sh) has no one to answer
+        // the desktop's picker: it stores the choice beforehand as a restore
+        // token. People always get the picker.
+        let options = match std::env::var("INVID_SCREENCAST_RESTORE_TOKEN") {
+            Ok(token) if !token.is_empty() => options.set_persist_mode(PersistMode::Application).set_restore_token(token.as_str()),
+            _ => options.set_persist_mode(PersistMode::DoNot),
+        };
         proxy.select_sources(&session, options).await.map_err(failed)?;
         let streams = match proxy.start(&session, None, Default::default()).await.map_err(failed)?.response() {
             Ok(streams) => streams,
