@@ -1032,8 +1032,17 @@ impl State {
         let probes = totals.path.sent_plpmtud_probes;
         let sent = sent.saturating_sub(probes.saturating_sub(self.probes));
         self.probes = probes;
-        if sent >= 20 {
-            self.loss = smoothed_loss(self.loss, lost as f64 * 100. / sent as f64);
+        let measured = (sent >= 20).then(|| lost as f64 * 100. / sent as f64);
+        // Test builds only: an uplink loss to act on (INVID_TEST_UPLINK_LOSS,
+        // percent). A relay that drops datagrams on purpose (its loss rig)
+        // drops them after QUIC delivered them, so the sender never sees it.
+        #[cfg(feature = "testing")]
+        let measured = std::env::var("INVID_TEST_UPLINK_LOSS")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .or(measured);
+        if let Some(measured) = measured {
+            self.loss = smoothed_loss(self.loss, measured);
             audio.mic.loss(self.loss.round() as i32);
             audio.shares.loss(self.loss.round() as i32);
             self.protection.second(self.loss, backlog);

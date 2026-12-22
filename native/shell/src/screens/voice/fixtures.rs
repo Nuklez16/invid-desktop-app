@@ -33,6 +33,7 @@ pub fn member(id: u64, name: &str, channel: Option<&str>) -> Member {
         avatar: None,
         away_message: String::new(),
         timeout_until: None,
+        caps: Vec::new(),
     }
 }
 

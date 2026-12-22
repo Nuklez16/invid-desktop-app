@@ -1682,6 +1682,7 @@ mod members_panel_tests {
             avatar: None,
             away_message: String::new(),
             timeout_until: None,
+            caps: Vec::new(),
         }
     }
 
@@ -2019,6 +2020,7 @@ mod tests {
             avatar: None,
             away_message: String::new(),
             timeout_until: None,
+            caps: Vec::new(),
         }
     }
 

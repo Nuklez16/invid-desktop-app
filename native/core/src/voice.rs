@@ -5,7 +5,7 @@
 use crate::{
     audio_profile::{AudioDevice, AudioPrefs},
     pins::Verdict,
-    session::{Connected, Error, Update, View, apply_event, members},
+    session::{Connected, Error, Member, Update, View, apply_event, members},
     share::{Area, Choice, Event as ShareEvent, Permit, ShareView, Sharing},
     sidebar::{Row, snapshot},
 };
@@ -352,6 +352,27 @@ struct Named {
     names: std::collections::HashMap<String, String>,
 }
 
+/// The server feature, and the capability this app declares, for voice
+/// redundancy (`docs/native/voice-redundancy.md`).
+const RED: &str = "voice.red";
+
+/// What this app tells a server it can do, right after hello: only to a
+/// server that lists the feature.
+fn caps_record(server: &crate::community::ServerInfo) -> Option<Value> {
+    server
+        .has(RED)
+        .then(|| json!({"op":"client.caps","caps":[RED]}))
+}
+
+/// Whether everyone else in `channel` declared `voice.red`, so RED sent
+/// there can be read by all who hear it.
+fn red_peers(members: &[Member], me: u64, channel: &str) -> bool {
+    members
+        .iter()
+        .filter(|m| m.id != me && m.channel_id.as_deref() == Some(channel))
+        .all(|m| m.caps.iter().any(|c| c == RED))
+}
+
 struct Session<'a> {
     reorder: Option<u64>,
     change: Option<(u64, u64, &'static str, crate::sidebar::Change)>,
@@ -383,7 +404,8 @@ struct Session<'a> {
     password: Option<(String, zeroize::Zeroizing<String>)>,
     /// Who the server was told this device watches (`share.watch`).
     told: crate::share::Told,
-    /// `share.watch` requests not yet answered: their answers are ignored.
+    /// `share.watch` and `client.caps` requests not yet answered: their
+    /// answers are ignored.
     watch_requests: std::collections::HashSet<u64>,
     /// Watch together requests waiting for an answer.
     together: std::collections::HashMap<u64, crate::watch::Op>,
@@ -500,8 +522,13 @@ impl Session<'_> {
         let may_talk = self.settling.is_none()
             && self.row(channel).is_some_and(|(_, speak)| speak)
             && !voice.server_muted;
+        let red_caps = self.view.community.server.has(RED);
+        let red_peers = red_caps && red_peers(&self.view.members, self.me, channel);
         let mut config = json!({"op":"local.config","channelId":channel,
             "muted":voice.muted,"deafened":voice.deafened,"mayTalk":may_talk,
+            // Voice redundancy: read it (this device declared it), and send
+            // it (everyone else in the channel declared it too).
+            "redCaps":red_caps,"redPeers":red_peers,
             "held":self.hold == Some(true),"pushMuted":self.push_mute || (voice.audio.activation == crate::audio_profile::Activation::Ptt && self.hold.is_none()),
             // The figures stay on this computer, for Copy diagnostics.
             "debug":true});
@@ -1765,6 +1792,12 @@ impl Session<'_> {
         match event["event"].as_str().unwrap_or("") {
             "presence" => {
                 let next = members(&event["members"])?;
+                let red_before = self
+                    .view
+                    .voice
+                    .channel
+                    .as_deref()
+                    .map(|channel| red_peers(&self.view.members, self.me, channel));
                 if let Some(channel) = &self.view.voice.channel {
                     let ended: Vec<_> =
                         self.view
@@ -1818,12 +1851,23 @@ impl Session<'_> {
                 self.rejoin(true)?;
                 let me = self.view.members.iter().find(|m| m.id == self.me);
                 let muted = me.is_some_and(|m| m.server_muted);
+                let red_after = self
+                    .view
+                    .voice
+                    .channel
+                    .as_deref()
+                    .map(|channel| red_peers(&self.view.members, self.me, channel));
                 if muted != self.view.voice.server_muted {
                     self.hold = None;
                     self.view.voice.server_muted = muted;
                     if let Some(channel) = self.view.voice.channel.clone() {
                         self.configure(&channel)?;
                     }
+                } else if red_after != red_before
+                    && let Some(channel) = self.view.voice.channel.clone()
+                {
+                    // Someone who can't read RED came in, or the last left.
+                    self.configure(&channel)?;
                 }
             }
             "share.viewers" => {
@@ -2302,6 +2346,11 @@ impl Connected {
         session
             .community
             .hello(&mut session.view.community, session.hello);
+        if let Some(record) = caps_record(&session.view.community.server) {
+            // The answer says nothing worth showing.
+            let id = session.request(record)?;
+            session.watch_requests.insert(id);
+        }
         if let Some(profile) = session.profile {
             let saved = profile.voice_settings();
             session.view.community.away_message = saved.away_message;
@@ -2507,5 +2556,67 @@ mod tests {
         for other in ["full", "forbidden"] {
             assert_eq!(password_ask(&refused(other), "den", true), None);
         }
+    }
+
+    fn in_channel(id: u64, channel: Option<&str>, caps: &[&str]) -> Member {
+        Member {
+            id,
+            username: format!("user{id}"),
+            devices: 1,
+            channel_id: channel.map(Into::into),
+            caps: caps.iter().map(|c| c.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn caps_are_declared_only_to_a_server_that_lists_voice_red() {
+        let mut server = crate::community::ServerInfo::default();
+        assert_eq!(caps_record(&server), None);
+        server.features = vec!["members.list".into(), "share.viewers".into()];
+        assert_eq!(caps_record(&server), None);
+        server.features.push("voice.red".into());
+        assert_eq!(
+            caps_record(&server),
+            Some(json!({"op":"client.caps","caps":["voice.red"]}))
+        );
+    }
+
+    #[test]
+    fn red_is_sent_only_when_everyone_else_in_the_channel_declared_it() {
+        let red = ["voice.red"];
+        // Me (1) without caps does not count: I read what I declared.
+        let mut members = vec![
+            in_channel(1, Some("a"), &[]),
+            in_channel(2, Some("a"), &red),
+            in_channel(3, Some("a"), &["other", "voice.red"]),
+            // Elsewhere, or in no channel: never in the way.
+            in_channel(4, Some("b"), &[]),
+            in_channel(5, None, &[]),
+        ];
+        assert!(red_peers(&members, 1, "a"));
+        // Alone: nobody to refuse it.
+        assert!(red_peers(&members, 1, "c"));
+        // One member who cannot read it, or a near miss, stops it.
+        members.push(in_channel(6, Some("a"), &[]));
+        assert!(!red_peers(&members, 1, "a"));
+        members.pop();
+        members.push(in_channel(6, Some("a"), &["voice.RED", "voice.red2"]));
+        assert!(!red_peers(&members, 1, "a"));
+    }
+
+    #[test]
+    fn member_caps_are_read_leniently() {
+        let list = members(&json!([
+            {"id":2,"username":"ana","devices":1,"muted":false,"deafened":false,"serverMuted":false,
+             "away":false,"admin":false,"caps":["voice.red", 7, "", "has space", "x".repeat(33)]},
+            {"id":3,"username":"ben","devices":1,"muted":false,"deafened":false,"serverMuted":false,
+             "away":false,"admin":false,"caps":"voice.red"},
+            {"id":4,"username":"cal","devices":1,"muted":false,"deafened":false,"serverMuted":false,
+             "away":false,"admin":false}
+        ]))
+        .unwrap();
+        assert_eq!(list[0].caps, ["voice.red"]);
+        assert!(list[1].caps.is_empty() && list[2].caps.is_empty());
     }
 }

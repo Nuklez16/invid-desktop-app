@@ -253,6 +253,19 @@ fn lenient_away<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Err
     Ok(crate::community::display(&v, crate::community::AWAY_MAX))
 }
 
+/// Capability names: up to 16 short printable names; anything else is dropped.
+fn lenient_caps<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c.as_str())
+        .filter(|c| (1..=32).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_graphic()))
+        .take(16)
+        .map(str::to_owned)
+        .collect())
+}
+
 fn lenient_time<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
     let v = serde_json::Value::deserialize(d)?;
     Ok(v.as_u64())
@@ -285,6 +298,10 @@ pub struct Member {
     /// When their time-out ends (ms since the epoch), or None.
     #[serde(default, deserialize_with = "lenient_time")]
     pub timeout_until: Option<u64>,
+    /// What their app declared it can do (`client.caps`), such as
+    /// `voice.red`. Servers without the feature send none.
+    #[serde(default, deserialize_with = "lenient_caps")]
+    pub caps: Vec<String>,
 }
 
 #[derive(Clone)]
