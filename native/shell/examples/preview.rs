@@ -135,6 +135,16 @@ const STATES: &[(&str, &str, Build)] = &[
         screens::voice_settings_playback,
     ),
     (
+        "voice-settings-sounds-pack",
+        "extra-voice-settings-sounds-pack.png",
+        screens::voice_settings_sounds_pack,
+    ),
+    (
+        "voice-settings-sounds-events",
+        "extra-voice-settings-sounds-events.png",
+        screens::voice_settings_sounds_events,
+    ),
+    (
         "voice-settings-sounds-off",
         "33-voice-settings-sounds-off.png",
         screens::voice_settings_sounds_off,

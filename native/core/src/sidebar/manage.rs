@@ -312,14 +312,39 @@ pub struct Setup {
     pub password: Option<String>,
 }
 
+/// What kind of change a channel-management answer is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChangeKind {
+    Create,
+    Delete,
+    #[default]
+    Edit,
+    /// Listing or deleting a channel's files.
+    Files,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChangeResult {
     pub ticket: u64,
+    pub kind: ChangeKind,
     pub error: Option<&'static str>,
     pub files: Option<ChannelFiles>,
 }
 
 impl Change {
+    pub fn kind(&self) -> ChangeKind {
+        match self {
+            Self::CreateChannel { .. } | Self::CreateCategory { .. } => ChangeKind::Create,
+            Self::DeleteChannel { .. } | Self::DeleteCategory { .. } => ChangeKind::Delete,
+            Self::ListFiles { .. } | Self::DeleteFile { .. } => ChangeKind::Files,
+            Self::EditChannel { .. }
+            | Self::UpdateChannel { .. }
+            | Self::Permissions { .. }
+            | Self::RenameCategory { .. }
+            | Self::CategoryIcon { .. } => ChangeKind::Edit,
+        }
+    }
+
     pub fn requires_channel_manager(&self) -> bool {
         !matches!(self, Self::ListFiles { .. } | Self::DeleteFile { .. })
     }

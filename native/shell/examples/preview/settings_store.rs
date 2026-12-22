@@ -7,7 +7,11 @@ use invid_core::{
     voice_settings::{Hotkey, HotkeyAction, ServerNotify, VoiceSettings},
 };
 use invid_shell::screens::voice::settings::Store;
-use std::{cell::RefCell, path::PathBuf, rc::Rc};
+use std::{cell::RefCell, path::Path, rc::Rc};
+
+/// The id of [`Sample::named_pack`]'s pack.
+pub const NAMED_PACK: &str =
+    "local:3fa9c1d2e4b5a6978877665544332211ffeeddccbbaa99887766554433221100";
 
 pub struct Sample {
     audio: RefCell<AudioPrefs>,
@@ -70,6 +74,14 @@ impl Sample {
         self.voice.get_mut().developer_stats = true;
     }
 
+    /// A TeamSpeak pack just added, by its own name, chosen.
+    pub fn named_pack(&mut self) {
+        self.packs
+            .push((NAMED_PACK.into(), "Teamspeak 2 SoundPack".into()));
+        self.sounds.get_mut().sound_pack = NAMED_PACK.into();
+        self.sounds.get_mut().set("file_done", true);
+    }
+
     /// 33: no sounds.
     pub fn sounds_off(&mut self) {
         self.sounds.get_mut().sound_pack = "off".into();
@@ -92,8 +104,15 @@ impl Store for Sample {
     fn sound_packs(&self) -> Vec<(String, String)> {
         self.packs.clone()
     }
-    fn import_pack(&self, _: Vec<PathBuf>) -> Result<String, &'static str> {
-        Err("Previews don't add packs.")
+    fn import_pack(&self, _: &Path) -> Result<sounds::Imported, String> {
+        Err("Previews don't add packs.".into())
+    }
+    fn pack_info(&self, id: &str) -> Option<sounds::PackInfo> {
+        (id == NAMED_PACK).then(|| sounds::PackInfo {
+            name: "Teamspeak 2 SoundPack".into(),
+            version: "1.0".into(),
+            author: "Hunterpl".into(),
+        })
     }
     fn remove_pack(&self, _: &str) -> Result<(), &'static str> {
         Err("Previews don't remove packs.")

@@ -1,12 +1,12 @@
 //! A channel's files (`FilesDialog.tsx`): the list, uploads and downloads.
 //! Uploads still going when it closes are cancelled.
-use super::{model, screen::VoiceScreen};
+use super::{model, screen::VoiceScreen, session::VoiceSession};
 use crate::{
     theme,
     ui::{Button, Dialog, EmptyState, Icon, IconButton, toast},
 };
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, App, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
 };
 use invid_core::{
@@ -296,6 +296,7 @@ impl VoiceScreen {
                         if let Some(row) = this.uploads.iter_mut().find(|u| u.key == key) {
                             row.failure = Some(describe(&message, row.size));
                         }
+                        cue(&this.session, "file_failed", cx);
                     }
                 }
                 this.pump_uploads(cx);
@@ -314,6 +315,7 @@ impl VoiceScreen {
         row.finished = true;
         row.done = 1.;
         let (channel, name) = (row.channel.clone(), row.name.clone());
+        cue(&self.session, "file_done", cx);
         toast::show(
             toast::Toast::done(format!("Uploaded {name}"), "It's in this channel's files."),
             cx,
@@ -379,6 +381,14 @@ impl VoiceScreen {
     }
 }
 
+/// A transfer's sound (Files in Voice sounds), unless the connection is
+/// settling.
+fn cue(session: &gpui::Entity<VoiceSession>, id: &str, cx: &App) {
+    if let Some(s) = &session.read(cx).sounds {
+        s.cue(id);
+    }
+}
+
 /// Saves a file where the person picks, then says so.
 fn download(screen: &VoiceScreen, file: ChannelFile, cx: &mut Context<VoiceScreen>) {
     let Some(dir) = dirs::download_dir()
@@ -407,22 +417,33 @@ fn download(screen: &VoiceScreen, file: ChannelFile, cx: &mut Context<VoiceScree
         let result = reply
             .await
             .unwrap_or_else(|_| Err("The connection closed.".into()));
-        cx.update(|cx| match result {
-            Ok(()) => toast::show(
-                toast::Toast::done(
-                    format!("Downloaded {name}"),
-                    if saved == name {
-                        String::new()
-                    } else {
-                        format!("Saved as {saved}.")
-                    },
+        cx.update(|cx| {
+            cue(
+                &session,
+                if result.is_ok() {
+                    "file_done"
+                } else {
+                    "file_failed"
+                },
+                cx,
+            );
+            match result {
+                Ok(()) => toast::show(
+                    toast::Toast::done(
+                        format!("Downloaded {name}"),
+                        if saved == name {
+                            String::new()
+                        } else {
+                            format!("Saved as {saved}.")
+                        },
+                    ),
+                    cx,
                 ),
-                cx,
-            ),
-            Err(e) => toast::show(
-                toast::Toast::danger(format!("Couldn't download {name}"), e),
-                cx,
-            ),
+                Err(e) => toast::show(
+                    toast::Toast::danger(format!("Couldn't download {name}"), e),
+                    cx,
+                ),
+            }
         });
     })
     .detach();

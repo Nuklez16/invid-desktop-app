@@ -4,7 +4,7 @@
 //! The server decides; this only hides what it would refuse.
 mod log;
 pub(crate) use log::Carried;
-pub use log::{LogEntry, LogKind, LogPreferences, LogWho, ServerLog};
+pub use log::{Happened, LogEntry, LogKind, LogPreferences, LogWho, ServerLog};
 
 use crate::{
     e2ee::{POKE_TEXT_MAX, SealedPoke},
