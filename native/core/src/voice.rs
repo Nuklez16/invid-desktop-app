@@ -283,6 +283,9 @@ pub struct Voice {
     pub share: Box<ShareView>,
     /// Watch together in this voice channel.
     pub watch: Box<crate::watch::View>,
+    /// The media connection's smoothed round trip in ms, from the engine's
+    /// figures once a second while in voice.
+    pub rtt_ms: Option<u32>,
     /// Which connection this view is from: each one opened, a reconnect
     /// included, has a new number (from 1). The numbers that tell things
     /// once (alerts, results, pokes, the Server log, Watch together's
@@ -360,6 +363,13 @@ const RED: &str = "voice.red";
 
 /// What this app tells a server it can do, right after hello: only to a
 /// server that lists the feature.
+/// This device's clock, in ms since 1970.
+fn local_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
 fn caps_record(server: &crate::community::ServerInfo) -> Option<Value> {
     server
         .has(RED)
@@ -576,6 +586,7 @@ impl Session<'_> {
         let voice = &mut self.view.voice;
         voice.channel = None;
         voice.watch.left();
+        voice.rtt_ms = None;
         voice.audio_mode = None;
         voice.joining = false;
         voice.secured = false;
@@ -1390,6 +1401,10 @@ impl Session<'_> {
     /// StatsReporter did, and keep the developer figures when asked.
     fn stats(&mut self, counters: &Value) -> Result<(), Error> {
         self.view.voice.audio_mode = serde_json::from_value(counters["audioMode"].clone()).ok();
+        self.view.voice.rtt_ms = counters["rttMs"]
+            .as_u64()
+            .filter(|ms| *ms > 0)
+            .map(|ms| ms.min(60_000) as u32);
         let (sending, arriving) = crate::share::figures(&counters["share"]);
         let share = &mut self.view.voice.share;
         share.sending =
@@ -1449,6 +1464,17 @@ impl Session<'_> {
             "rateReceived":stats.rate_received,"lossSent":stats.loss_sent,
             "lossReceived":stats.loss_received,"voiceBitrate":stats.voice_bitrate}))?;
         Ok(())
+    }
+
+    /// The round trip to the server in ms, for Watch together's clock: the
+    /// engine's smoothed figure, else the server's ping of this person, else
+    /// nothing known (0).
+    fn round_trip(&self) -> u32 {
+        self.view
+            .voice
+            .rtt_ms
+            .or_else(|| (self.view.community.quality.get(&self.me)).and_then(|q| q.ping))
+            .unwrap_or(0)
     }
 
     fn standing(&mut self) {
@@ -1931,13 +1957,29 @@ impl Session<'_> {
                     .as_ref()
                     .map(|(_, c)| c.clone())
                     .or_else(|| self.view.voice.channel.clone());
-                let local_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_millis() as i64);
+                let rtt = self.round_trip();
                 self.view
                     .voice
                     .watch
-                    .state(&event, channel.as_deref(), local_ms);
+                    .state(&event, channel.as_deref(), local_ms(), rtt);
+            }
+            "watch.sync" => {
+                // Not while this device's own play, pause or seek is on its
+                // way: the state that answers it is newer.
+                let changing = (self.together.values()).any(|op| {
+                    matches!(
+                        op,
+                        crate::watch::Op::Play(_)
+                            | crate::watch::Op::Pause(_)
+                            | crate::watch::Op::Seek(_)
+                    )
+                });
+                let rtt = self.round_trip();
+                let channel = self.view.voice.channel.clone();
+                self.view
+                    .voice
+                    .watch
+                    .sync(&event, channel.as_deref(), local_ms(), rtt, changing);
             }
             "watch.notice" => self.view.voice.watch.notice(&event),
             "devices" => return self.devices(&event["devices"]),

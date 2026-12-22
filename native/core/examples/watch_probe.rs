@@ -185,6 +185,7 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     })
     .await?;
     println!("Started");
+    println!("{}", synced(&mut a, &mut b).await?);
 
     // Only the person in control adds.
     b.ask(Op::Add {
@@ -318,6 +319,70 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     println!("{}", if ends { "Ended" } else { "Stopped" });
     a.feed.disconnect().await?;
     b.feed.disconnect().await
+}
+
+fn local_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// On a server with `watch.sync`: the sync reaches b while a's item plays,
+/// both agree where playback is, and b's player, knocked 2 s
+/// ahead (the item has only just started), is brought back after a sync,
+/// by a jump (no speeds offered) or a quarter slower (YouTube's speeds). "Unsynced" on older servers.
+async fn synced(a: &mut Peer, b: &mut Peer) -> Result<&'static str, Error> {
+    use invid_core::watch::{Action, Follow, Report, SETTLE_MS, SYNC};
+    if !a.view.community.server.has(SYNC) {
+        return Ok("Unsynced");
+    }
+    let seen = b.view.voice.watch.syncs;
+    b.until("a watch.sync", |v| v.voice.watch.syncs > seen)
+        .await?;
+    let now = local_ms();
+    let (at_a, at_b) = (
+        a.view.voice.watch.position_now(now).unwrap_or(0),
+        b.view.voice.watch.position_now(now).unwrap_or(0),
+    );
+    if at_a.abs_diff(at_b) > 250 {
+        eprintln!("a at {at_a} ms, b at {at_b} ms");
+        return Err(Error::Invalid);
+    }
+    // b's player is 2 s ahead of where the sync says playback is.
+    let expected = b.view.voice.watch.position_now(local_ms()).unwrap_or(0);
+    let ahead = Report {
+        ms: expected + 2_000,
+        playing: true,
+        buffering: false,
+    };
+    let youtube = [25, 50, 75, 100, 125, 150, 175, 200];
+    let nudged = Follow::new(0).heard(SETTLE_MS, ahead, true, expected, &youtube, false);
+    let mut follow = Follow::new(0);
+    let Action::Seek(to) = follow.heard(SETTLE_MS, ahead, true, expected, &[], false) else {
+        return Err(Error::Invalid);
+    };
+    if nudged != Action::Rate(75) || to != expected {
+        eprintln!("{nudged:?} {to} {expected}");
+        return Err(Error::Invalid);
+    }
+    // The jump held: at the next sync b's player, running since, is on time.
+    let jumped = std::time::Instant::now();
+    let seen = b.view.voice.watch.syncs;
+    b.until("the next watch.sync", |v| v.voice.watch.syncs > seen)
+        .await?;
+    let ran = jumped.elapsed().as_millis() as u64;
+    let expected = b.view.voice.watch.position_now(local_ms()).unwrap_or(0);
+    let on_time = Report {
+        ms: to + ran,
+        playing: true,
+        buffering: false,
+    };
+    let after = follow.heard(SETTLE_MS * 2, on_time, true, expected, &[], false);
+    if after != Action::None {
+        eprintln!("{after:?}: player {} ms, shared {expected} ms", to + ran);
+        return Err(Error::Invalid);
+    }
+    Ok("Synced")
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
