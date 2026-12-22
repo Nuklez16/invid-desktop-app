@@ -106,6 +106,46 @@ impl LogEntry {
     }
 }
 
+/// What a People or Moves line says happened to the person it is about,
+/// for the voice sounds (`LogEntry::happened`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Happened {
+    Connected,
+    /// Left the server, or went without the server saying how.
+    Disconnected,
+    LostConnection,
+    Kicked,
+    Banned,
+    /// Moved, or taken out of a channel, by a moderator or for being away.
+    MovedByOther,
+    /// Joined or left a channel themselves.
+    Switched,
+}
+
+impl LogEntry {
+    /// What happened to the person this line is about, if it is one of the
+    /// lines about coming, going or moving.
+    pub fn happened(&self) -> Option<Happened> {
+        self.who.as_ref()?;
+        Some(match (self.kind, self.icon) {
+            (LogKind::People, "person_add") => Happened::Connected,
+            (LogKind::People, "person_remove" | "logout") => Happened::Disconnected,
+            (LogKind::People, "wifi_off") => Happened::LostConnection,
+            (LogKind::People, "gavel") => Happened::Kicked,
+            (LogKind::People, "block") => Happened::Banned,
+            // `log_moved`'s lines, and `log_presence`'s own moves.
+            (LogKind::Moves, "swap_horiz")
+                if self.text.starts_with("was moved to ")
+                    || self.text.starts_with("was removed from the channel") =>
+            {
+                Happened::MovedByOther
+            }
+            (LogKind::Moves, "swap_horiz" | "logout") => Happened::Switched,
+            _ => return None,
+        })
+    }
+}
+
 /// "is away" reads "are away" after "You" (`youVerb`).
 fn you_verb(text: &str) -> String {
     if let Some(rest) = text.strip_prefix("is ") {
@@ -945,6 +985,28 @@ mod tests {
                 .skip(1)
                 .all(|e| e.kind == LogKind::People)
         );
+        // Told apart for the voice sounds.
+        let happened: Vec<_> = view
+            .board
+            .log
+            .entries
+            .iter()
+            .map(LogEntry::happened)
+            .collect();
+        use Happened::*;
+        assert_eq!(
+            happened,
+            [
+                None,
+                Some(Disconnected),
+                Some(LostConnection),
+                Some(Disconnected),
+                Some(Kicked),
+                Some(Banned),
+                Some(Kicked),
+                Some(Disconnected),
+            ]
+        );
         // What was told goes with the presence after it: a later leaving
         // is logged as before.
         assert!(log.log_gone.is_empty());
@@ -996,6 +1058,21 @@ mod tests {
                 "Ana was moved to Lobby by Mod",
                 "Ana was removed from the channel by Mod",
                 "Ana joined a channel",
+            ]
+        );
+        let happened: Vec<_> = view
+            .board
+            .log
+            .entries
+            .iter()
+            .map(LogEntry::happened)
+            .collect();
+        assert_eq!(
+            happened[1..],
+            [
+                Some(Happened::MovedByOther),
+                Some(Happened::MovedByOther),
+                Some(Happened::Switched),
             ]
         );
         assert_eq!(

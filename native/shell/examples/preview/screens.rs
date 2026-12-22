@@ -265,6 +265,68 @@ pub fn voice_settings_sounds(state: &Entity<AppState>, window: &mut Window, cx: 
     )
 }
 
+/// A TeamSpeak pack just added by its own name: what it brought and left
+/// out, and the events by group.
+pub fn voice_settings_sounds_pack(
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    sounds_pack(None, state, window, cx)
+}
+
+/// The same, scrolled down the grouped events.
+pub fn voice_settings_sounds_events(
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    sounds_pack(Some(1130.), state, window, cx)
+}
+
+fn sounds_pack(
+    scroll: Option<f32>,
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    use invid_shell::screens::voice::settings as voice_settings;
+    let (screen, _) = messages::screen(state, None, window, cx);
+    let session = invid_shell::screens::voice::fixtures::session("voice-settings-capture", cx);
+    let store = crate::settings_store::sample(|s| s.named_pack());
+    let prefs = cx.new(|cx| voice_settings::VoicePrefs::new(session, cx).with_store(store));
+    prefs.update(cx, |p, _| {
+        p.show_import(
+            invid_core::sounds::Imported {
+                id: crate::settings_store::NAMED_PACK.into(),
+                events: vec!["connected"; 15],
+                teamspeak: true,
+                unmatched: vec!["OTHER_WHISPERLIST_EMPTY".into()],
+                skipped: vec![
+                    "CLIENT_MOVED_TO_CURRENT_CHANNEL_APPEARS: cannot find neutral_moved_tocurrentchannel.wav".into(),
+                ],
+                ..Default::default()
+            },
+            true,
+        )
+    });
+    for t in voice_settings::tabs_of(prefs) {
+        settings::register(t.id, t.panel, cx);
+    }
+    screen.update(cx, |s, cx| s.open_settings("sounds", window, cx));
+    let mut built = Built::view(view(&screen));
+    if let Some(down) = scroll {
+        built.after = Some(Box::new(move |window: &mut Window, cx: &mut App| {
+            if let Some(settings) = screen.read(cx).settings_dialog() {
+                let scroll = settings.read(cx).scroll().clone();
+                scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(-down)));
+            }
+            window.refresh();
+        }));
+    }
+    built
+}
+
 /// 31: Voice audio scrolled to Playback and Troubleshooting.
 pub fn voice_settings_playback(
     state: &Entity<AppState>,

@@ -13,6 +13,11 @@ static TICKET: AtomicU64 = AtomicU64::new(1);
 /// when the server answers.
 pub fn manage(session: &VoiceSession, change: Change) -> u64 {
     let ticket = TICKET.fetch_add(1, Ordering::Relaxed);
+    if let Some(sounds) = &session.sounds
+        && !matches!(change, Change::ListFiles { .. })
+    {
+        sounds.changing();
+    }
     session.send(Command::ManageChannels {
         snapshot: session.rows(),
         ticket,

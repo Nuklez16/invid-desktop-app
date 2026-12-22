@@ -898,13 +898,7 @@ impl VoiceSession {
         self.record_channels(&view);
         let connection = view.voice.connection;
         if let Some(s) = &mut self.sounds {
-            s.voice_feedback(
-                &view.voice,
-                &view.members,
-                &view.board,
-                old.map(|o| (&o.voice, o.members.as_slice())),
-                self.quiet,
-            );
+            s.voice_feedback(&view, old, self.quiet);
         }
         // The channel followed: into the one joined.
         if old.and_then(|o| o.voice.channel.as_ref()) != view.voice.channel.as_ref()
@@ -1066,10 +1060,10 @@ impl VoiceSession {
         let opened = live.opened;
         if let Some(s) = &mut self.sounds {
             s.end(
-                if matches!(error, Error::Kicked(_)) {
-                    "kicked"
-                } else {
-                    "disconnected"
+                match error {
+                    Error::Kicked(_) => "kicked",
+                    Error::Banned(_) => "banned",
+                    _ => "disconnected",
                 },
                 self.quiet,
             );

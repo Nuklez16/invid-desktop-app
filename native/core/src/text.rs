@@ -77,6 +77,9 @@ pub struct TextView {
     pub completed: u64,
     /// Success of the last completed write, independent of unrelated notices.
     pub write_ok: bool,
+    /// New messages (not edits) the server accepted from this device in
+    /// the open channel: the Message sent sound plays as it grows.
+    pub sent: u64,
     pub can_manage: bool,
     pub can_react: bool,
     /// Polls may be posted here (`poll.create`, on a server that has polls).
@@ -679,6 +682,7 @@ struct Open {
     sending: bool,
     completed: u64,
     write_ok: bool,
+    sent: u64,
 }
 
 /// Only unpin may use the separately loaded pins list: other actions must
@@ -1327,6 +1331,7 @@ impl Text {
                         sending: false,
                         completed: 0,
                         write_ok: false,
+                        sent: 0,
                     });
                 }
                 shared.publish();
@@ -1532,6 +1537,7 @@ impl Text {
                     open.owner.clone()
                 };
                 shared.publish();
+                let new = !matches!(mode, Write::Edit(_));
                 self.spawn(async move {
                     let result = if body.chars().count() > MAX_BODY {
                         fail("The message is too long.")
@@ -1545,6 +1551,9 @@ impl Text {
                         .filter(|o| Arc::ptr_eq(&o.owner, &owner))
                     {
                         open.write_ok = result.is_ok();
+                        if result.is_ok() && new {
+                            open.sent += 1;
+                        }
                         open.sending = false;
                         open.completed = open.completed.wrapping_add(1);
                         open.notice = result.err().map(|Fail(text)| text);
@@ -1814,6 +1823,7 @@ impl Shared {
             sends: state.sends.clone(),
             completed: open.completed,
             write_ok: open.write_ok,
+            sent: open.sent,
             can_manage: false,
             can_react: false,
             can_poll: false,
@@ -2835,6 +2845,7 @@ mod tests {
             sending: false,
             completed: 0,
             write_ok: false,
+            sent: 0,
         };
         assert_eq!(
             action_record(&open, 42, Action::Pin(false), 7),
@@ -2902,6 +2913,7 @@ mod tests {
             sending: false,
             completed: 0,
             write_ok: false,
+            sent: 0,
         };
         open.raw
             .insert(5, json!({"id": 5, "author": {"id": 7}, "poll": raw}));

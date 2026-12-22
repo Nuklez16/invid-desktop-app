@@ -826,6 +826,7 @@ impl Session<'_> {
                         self.view.voice.channel_change =
                             Some(Box::new(crate::sidebar::ChangeResult {
                                 ticket,
+                                kind: change.kind(),
                                 error: Some(error),
                                 files: None,
                             }));
@@ -1626,6 +1627,7 @@ impl Session<'_> {
             };
             self.view.voice.channel_change = Some(Box::new(crate::sidebar::ChangeResult {
                 ticket,
+                kind: change.kind(),
                 error,
                 files,
             }));

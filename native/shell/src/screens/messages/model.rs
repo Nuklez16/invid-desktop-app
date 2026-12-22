@@ -934,8 +934,13 @@ impl Messenger {
             crate::assets::get(crate::assets::NOTIFICATION_SOUND),
             &self.backend,
         ) {
-            b.player
-                .play_clip(clip, 0.6, &b.profile.audio_prefs().output_id);
+            // The sound pack's own direct message sound, if it has one.
+            b.player.play_direct(
+                &b.profile.sounds(),
+                clip,
+                0.6,
+                &b.profile.audio_prefs().output_id,
+            );
         }
     }
 
