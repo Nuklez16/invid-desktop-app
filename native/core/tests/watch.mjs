@@ -38,7 +38,8 @@ try {
   writeFileSync(join(dir, "tls/cert"), pair.cert);
   writeFileSync(join(dir, "tls/key"), pair.key, { mode: 0o600 });
   child = spawn(program, ["serve-staged-admission", db, join(dir, "tls/cert"), join(dir, "tls/key"), issuer.keysFile],
-    { stdio: ["ignore", "pipe", "inherit"] });
+    // watch.sync every 600 ms instead of 10 s (debug servers only).
+    { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, INVID_TEST_WATCH_SYNC_MS: "600" } });
   const [line] = await once(child.stdout, "data", { signal: AbortSignal.timeout(10000) });
   const port = Number(String(line).split(":")[1]);
 
@@ -55,6 +56,11 @@ try {
   };
   assert.equal(await word(), "Started");
   console.log("A native client started Watch together; the other saw the session and its notice");
+  const synced = await word();
+  assert(["Synced", "Unsynced"].includes(synced), synced);
+  console.log(synced === "Synced"
+    ? "watch.sync reached the other client, both agreed where playback was, and a player knocked 2 s ahead was corrected (a jump, or a quarter slower where speeds are offered)"
+    : "The server has no watch.sync: skipped the periodic sync check");
   assert.equal(await word(), "Followed");
   console.log("Only the person in control could add or play; pause and seek reached the viewer");
   assert.equal(await word(), "Queued");

@@ -744,6 +744,13 @@ impl Render for Stage {
             let quiet = quiet(&view, user);
             let is_first = first == Some(user);
             let names = viewers::watching(&view, user);
+            // How it arrives here, from the engine's figures each second.
+            let arriving = share.arriving.get(&user).filter(|_| !in_pip).map(|a| {
+                (
+                    super::share::arriving_text(a),
+                    super::share::arriving_poor(a),
+                )
+            });
             let focus = crate::ui::focus::handle(("vstage-focus", user as usize), window, cx);
             let ring = crate::ui::focus::visible(&focus, window);
             let tile_focus = focus.clone();
@@ -805,6 +812,18 @@ impl Render for Stage {
                     ("vstage-viewers", user as usize),
                     names.as_deref(),
                 ))
+                .when_some(arriving, |d, (figures, poor)| {
+                    d.child(
+                        div()
+                            .id(("vstage-arriving", user as usize))
+                            .flex_none()
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(if poor { theme::WARN } else { theme::TEXT_2 })
+                            .role(gpui::Role::Status)
+                            .aria_label(SharedString::from(format!("Arriving at {figures}")))
+                            .child(figures),
+                    )
+                })
                 .child(
                     IconButton::new(
                         ("vstage-mute", user as usize),

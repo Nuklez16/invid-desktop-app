@@ -1096,7 +1096,10 @@ impl State {
             "packetsSent":current.0,"lostSent":current.1,
             "packetsReceived":self.downlink.0,"lostReceived":self.downlink.1,
             "audioMode":self.channel_audio,
-            "voiceBitrate":if audio.mic.activity().open {audio.mic.bitrate()}else{0}
+            "voiceBitrate":if audio.mic.activity().open {audio.mic.bitrate()}else{0},
+            // The media connection's smoothed round trip, for Watch
+            // together's clock and the voice bar's connection notice.
+            "rttMs":totals.path.rtt.as_millis() as u64
         });
         // Developer statistics (or any debug build): local only, never sent on.
         if cfg!(debug_assertions) || self.config.as_ref().is_some_and(|c| c.debug) {

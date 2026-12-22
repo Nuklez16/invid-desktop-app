@@ -90,6 +90,11 @@ pub const SCENES: &[&str] = &[
     "share-full",
     "share-pip",
     "share-sharing-viewers",
+    // No 1.0.0 pictures: what a share is sent at and how it arrives, and
+    // the voice bar's "Unstable connection" (after desktop 1.7.0).
+    "voice-share-reduced",
+    "voice-watching-lossy",
+    "voice-unstable",
     "channel-password",
     "channel-password-form",
     // No 1.0.0 pictures: the AFK channel (channel.afk), its menu and form.
@@ -703,6 +708,9 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         | "share-full"
         | "share-pip"
         | "share-sharing-viewers"
+        | "voice-share-reduced"
+        | "voice-watching-lossy"
+        | "voice-unstable"
         | "channel-password"
         | "channel-password-form"
         | "voice-afk"
@@ -723,7 +731,28 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                     audio.set_share_volume(BEN, 1.5);
                     view.voice.audio = audio.into();
                 }
-                "share-sharing-viewers" => {
+                "voice-unstable" => {
+                    // Ana's own connection, as the server last measured it.
+                    view.community.quality.insert(
+                        ANA,
+                        invid_core::community::Quality {
+                            ping: Some(310),
+                            loss: Some(7.),
+                        },
+                    );
+                }
+                "voice-watching-lossy" => {
+                    // Ben's share arrives with 7% loss, late.
+                    view.voice.share.arriving.insert(
+                        BEN,
+                        invid_core::share::Arriving {
+                            fps: 24,
+                            loss_tenths: 72,
+                            delay_ms: 310,
+                        },
+                    );
+                }
+                "share-sharing-viewers" | "voice-share-reduced" => {
                     // Ana shares; ben and cara watch.
                     view.voice.share.sharers = Vec::new();
                     view.voice.share.watching = None;
@@ -733,6 +762,19 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                         name: "Your screen".into(),
                         audio: false,
                     };
+                    if state == "voice-share-reduced" {
+                        // Chosen 1080p at 60 fps; her upload can't keep up.
+                        view.voice.share.sending = Some(invid_core::share::Sending {
+                            kbps: 900,
+                            cap_kbps: 6_000,
+                            fps: 15,
+                            chosen_fps: 60,
+                            height: 720,
+                            source_height: 1080,
+                            level: 3,
+                            reason: Some(invid_core::share::Reduced::Upload),
+                        });
+                    }
                 }
                 "channel-password" => {
                     view.voice.share = Default::default();
@@ -1455,7 +1497,12 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             });
         }
     }
-    if state.starts_with("share-") {
+    if state.starts_with("share-")
+        || matches!(
+            state,
+            "voice-share-reduced" | "voice-watching-lossy" | "voice-unstable"
+        )
+    {
         if let Some(frame) = screen_frame() {
             super::stage::put(BEN, frame);
         }
@@ -1473,6 +1520,25 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             "share-sharing-viewers" => {
                 let bar = screen.read(cx).bar().clone();
                 bar.update(cx, |b, cx| b.open_share(window, cx));
+            }
+            "voice-share-reduced" => {
+                let bar = screen.read(cx).bar().clone();
+                bar.update(cx, |b, cx| {
+                    b.open_share(window, cx);
+                    if let Some(panel) = b.share_panel() {
+                        panel.update(cx, |p, _| p.choose(1080, 60, false));
+                    }
+                });
+            }
+            "voice-unstable" => {
+                let bar = screen.read(cx).bar().clone();
+                bar.update(cx, |b, cx| {
+                    b.fixture_unstable(invid_core::community::Quality {
+                        ping: Some(310),
+                        loss: Some(7.),
+                    });
+                    cx.notify();
+                });
             }
             _ => {}
         }

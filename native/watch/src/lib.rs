@@ -38,6 +38,9 @@ pub enum Command {
     Seek(u64),
     /// 0 to 100.
     Volume(u8),
+    /// Play at this speed, in percent (100 is normal), where the player
+    /// allows it: Watch together's catch-up.
+    Rate(u16),
     Stop(bool),
     /// Linux: the window's title.
     Title(String),
@@ -69,9 +72,15 @@ pub enum Event {
     /// Where playback is, and how long the item is (0 for live or unknown).
     Time {
         ms: u64,
+        /// Playing, or meaning to: buffering counts.
         playing: bool,
+        /// Waiting for data, its position held.
+        buffering: bool,
         duration: u64,
     },
+    /// The speeds the player offers, in percent; empty when it can't
+    /// change speed (SoundCloud).
+    Rates(Vec<u16>),
     Ended,
     /// The item can't be played here (embedding off, removed, region).
     Error(String),
@@ -98,8 +107,19 @@ impl Event {
             Some(Event::Time {
                 ms: time.max(0.0) as u64,
                 playing: value["playing"] == true,
+                buffering: value["buffering"] == true,
                 duration: value["duration"].as_f64().map_or(0, |d| d.max(0.0) as u64),
             })
+        } else if let Some(rates) = value["rates"].as_array() {
+            Some(Event::Rates(
+                rates
+                    .iter()
+                    .filter_map(serde_json::Value::as_f64)
+                    .filter(|r| r.is_finite() && *r > 0.0 && *r <= 16.0)
+                    .map(|r| (r * 100.0).round() as u16)
+                    .take(16)
+                    .collect(),
+            ))
         } else if let Some(error) = value["error"].as_str() {
             Some(Event::Error(error.into()))
         } else if let Some(closed) = value.get("closed") {
@@ -122,8 +142,13 @@ impl Event {
             Event::Time {
                 ms,
                 playing,
+                buffering,
                 duration,
-            } => serde_json::json!({"time":ms,"playing":playing,"duration":duration}),
+            } => serde_json::json!({"time":ms,"playing":playing,"buffering":buffering,
+                "duration":duration}),
+            Event::Rates(rates) => serde_json::json!({
+                "rates": rates.iter().map(|r| f64::from(*r) / 100.0).collect::<Vec<_>>()
+            }),
             Event::Ended => serde_json::json!({"ended":true}),
             Event::Error(e) => serde_json::json!({"error":e}),
             Event::UserPlay(ms) => serde_json::json!({"user":"play","ms":ms}),
@@ -389,6 +414,10 @@ mod tests {
             Command::Seek(5).script().unwrap(),
             "window.invid && window.invid.run({\"seek\":5});"
         );
+        assert_eq!(
+            Command::Rate(125).script().unwrap(),
+            "window.invid && window.invid.run({\"rate\":125});"
+        );
         assert_eq!(Command::Quit(true).script(), None);
         let line = serde_json::to_string(&Command::Title("A".into())).unwrap();
         assert_eq!(
@@ -405,8 +434,17 @@ mod tests {
             Event::Time {
                 ms: 1200,
                 playing: true,
+                buffering: false,
                 duration: 60_000,
             },
+            Event::Time {
+                ms: 1300,
+                playing: true,
+                buffering: true,
+                duration: 60_000,
+            },
+            Event::Rates(vec![25, 50, 75, 100, 125, 150, 175, 200]),
+            Event::Rates(vec![]),
             Event::Ended,
             Event::Error("youtube-150".into()),
             Event::UserPlay(5),
@@ -422,8 +460,14 @@ mod tests {
             Some(Event::Time {
                 ms: 12,
                 playing: false,
+                buffering: false,
                 duration: 0,
             })
+        );
+        // YouTube's getAvailablePlaybackRates(), as the page passes it on.
+        assert_eq!(
+            Event::parse("{\"rates\":[0.25,0.5,1,1.25,\"x\",-1,1e9]}"),
+            Some(Event::Rates(vec![25, 50, 100, 125]))
         );
         assert_eq!(Event::parse("{\"user\":\"dance\"}"), None);
         assert_eq!(Event::parse("nope"), None);

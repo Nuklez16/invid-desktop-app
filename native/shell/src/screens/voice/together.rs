@@ -2,9 +2,11 @@
 //! controls and its queue, under the screen shares.
 //!
 //! The server's state is the truth (`invid_core::watch`). This device's
-//! player follows it: the item, playing or paused, and the position, with a
-//! jump when it drifts. What the person does in the provider's own controls
-//! steers the session if they are in control, and is undone if not.
+//! player follows it: the item, playing or paused, and the position. Small
+//! drift is caught up by playing a little faster or slower where the player
+//! allows it, larger drift by a jump (`watch::Follow`). What the person does
+//! in the provider's own controls steers the session if they are in
+//! control, and is undone if not.
 //!
 //! On Windows the player is a web view laid over the tile; a native child
 //! window draws above everything, so it hides while a menu or dialog is
@@ -29,7 +31,7 @@ use gpui::{
 use invid_core::{
     session::View,
     voice::Command,
-    watch::{DRIFT_MS, Item as WatchItem, Op, Provider},
+    watch::{Action, Follow, Item as WatchItem, Op, Provider, Report},
 };
 use invid_watch::{Command as Play, Event, Load};
 use std::{
@@ -53,6 +55,19 @@ fn voice_shown(cx: &App) -> bool {
 pub struct NoPlayer;
 
 impl Global for NoPlayer {}
+
+/// What of the session the player was last given: the item, playing, and
+/// the line its position runs on (where it was at the server's 0 while
+/// playing, else where it is held). A `watch.sync` that only moves the
+/// anchor along the same line is the same state.
+fn shape(item: &str, playing: bool, position: u64, at: i64) -> (String, bool, i64) {
+    let line = if playing {
+        position as i64 - at
+    } else {
+        position as i64
+    };
+    (item.to_owned(), playing, line)
+}
 
 /// This device's clock, in ms since 1970, as the core reads it.
 fn now_ms() -> i64 {
@@ -97,11 +112,15 @@ pub struct Together {
     page_up: bool,
     /// The item the player has.
     loaded: Option<String>,
-    /// The session as last put to the player: item, playing, position, at.
-    applied: Option<(String, bool, u64, i64)>,
+    /// The session as last put to the player ([`shape`]).
+    applied: Option<(String, bool, i64)>,
     heard: Option<Heard>,
-    /// The last jump made to fix drift.
-    fixed: Instant,
+    /// Keeps the player on the shared position.
+    follow: Follow,
+    /// The speeds the player offers for the loaded item, in percent.
+    rates: Vec<u16>,
+    /// Where [`Together::mono`] counts from.
+    born: Instant,
     /// The item whose end this device told.
     ended: Option<String>,
     /// Why the current item doesn't play here.
@@ -139,7 +158,9 @@ impl Together {
             loaded: None,
             applied: None,
             heard: None,
-            fixed: Instant::now(),
+            follow: Follow::new(0),
+            rates: Vec::new(),
+            born: Instant::now(),
             ended: None,
             error: None,
             dismissed: false,
@@ -160,6 +181,11 @@ impl Together {
     /// Fills the voice screen, in place of the shares and the chat.
     pub fn full(&self) -> bool {
         self.full
+    }
+
+    /// Ms since this view was made, for [`Follow`]: never goes back.
+    fn mono(&self) -> i64 {
+        self.born.elapsed().as_millis() as i64
     }
 
     fn view<'a>(&self, cx: &'a App) -> Option<&'a View> {
@@ -210,7 +236,7 @@ impl Together {
         else {
             return;
         };
-        let shape = (item.id.clone(), playing, position, at);
+        let shape = shape(&item.id, playing, position, at);
         if self.loaded.as_deref() != Some(&item.id) {
             self.run(Play::Load(Load {
                 provider: item.provider.clone(),
@@ -223,18 +249,22 @@ impl Together {
             self.loaded = Some(item.id.clone());
             self.error = None;
             self.heard = None;
+            self.rates.clear();
             self.applied = Some(shape);
-            self.fixed = Instant::now();
+            // A new item plays at normal speed.
+            self.follow.changed(self.mono());
             return;
         }
         if self.applied.as_ref() != Some(&shape) {
+            if self.follow.changed(self.mono()) {
+                self.run(Play::Rate(100));
+            }
             self.run(if playing {
                 Play::Play(now)
             } else {
                 Play::Pause(now)
             });
             self.applied = Some(shape);
-            self.fixed = Instant::now();
         }
     }
 
@@ -257,6 +287,8 @@ impl Together {
                 self.page_up = false;
                 self.loaded = None;
                 self.applied = None;
+                self.follow = Follow::new(self.mono());
+                self.rates.clear();
                 self._events = Some(cx.spawn(async move |this, cx| {
                     use futures_util::StreamExt;
                     while let Some(event) = receive.next().await {
@@ -388,12 +420,21 @@ impl Together {
             Event::Time {
                 ms,
                 playing,
+                buffering,
                 duration,
             } => {
                 self.heard = Some(Heard { duration });
-                self.fix_drift(ms, playing, cx);
+                self.fix_drift(
+                    Report {
+                        ms,
+                        playing,
+                        buffering,
+                    },
+                    cx,
+                );
                 cx.notify();
             }
+            Event::Rates(rates) => self.rates = rates,
             Event::Ended => {
                 if let Some((item, ..)) = self.watched(cx)
                     && self.ended.as_deref() != Some(&item.id)
@@ -436,8 +477,10 @@ impl Together {
         }
     }
 
-    /// Jumps to the shared position when the player has wandered from it.
-    fn fix_drift(&mut self, ms: u64, playing: bool, cx: &mut Context<Self>) {
+    /// Brings the player back to the shared position when it has wandered
+    /// from it: faster or slower for a small drift, a jump for a large one.
+    /// The person in control's player only jumps, as before.
+    fn fix_drift(&mut self, report: Report, cx: &mut Context<Self>) {
         let Some((_, shared_playing, ..)) = self.watched(cx) else {
             return;
         };
@@ -447,20 +490,23 @@ impl Together {
         else {
             return;
         };
-        if self.fixed.elapsed() < Duration::from_secs(3) {
-            return;
-        }
-        if playing != shared_playing {
-            // Still loading or buffering; say again if it holds.
-            if self.fixed.elapsed() > Duration::from_secs(6) {
+        let controller = self.controller(cx);
+        let now = self.mono();
+        match (self.follow).heard(
+            now,
+            report,
+            shared_playing,
+            expected,
+            &self.rates,
+            controller,
+        ) {
+            Action::None => {}
+            Action::Rate(rate) => self.run(Play::Rate(rate)),
+            Action::Seek(to) => self.run(Play::Seek(to)),
+            Action::Reapply => {
                 self.applied = None;
                 self.follow(cx);
             }
-            return;
-        }
-        if ms.abs_diff(expected) > DRIFT_MS {
-            self.run(Play::Seek(expected));
-            self.fixed = Instant::now();
         }
     }
 
@@ -1147,6 +1193,30 @@ mod tests {
             t.heard(Event::Closed(None), cx);
             assert!(t.dismissed && t.unavailable.is_none());
         });
+    }
+
+    #[test]
+    fn a_sync_along_the_same_line_is_the_same_state() {
+        // Playing from 60 s at 10 s on the server's clock, then the same
+        // playback anchored 10 s later (a watch.sync): nothing to apply.
+        assert_eq!(
+            shape("w1", true, 60_000, 10_000),
+            shape("w1", true, 70_000, 20_000)
+        );
+        assert_ne!(
+            shape("w1", true, 60_000, 10_000),
+            shape("w1", true, 72_000, 20_000)
+        );
+        // Paused, only the position held counts.
+        assert_ne!(
+            shape("w1", false, 60_000, 10_000),
+            shape("w1", false, 61_000, 10_000)
+        );
+        assert_eq!(
+            shape("w1", false, 60_000, 10_000),
+            shape("w1", false, 60_000, 20_000)
+        );
+        assert_ne!(shape("w1", true, 0, 0), shape("w2", true, 0, 0));
     }
 
     #[test]
