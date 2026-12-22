@@ -504,7 +504,9 @@ impl Session<'_> {
             "muted":voice.muted,"deafened":voice.deafened,"mayTalk":may_talk,
             "held":self.hold == Some(true),"pushMuted":self.push_mute || (voice.audio.activation == crate::audio_profile::Activation::Ptt && self.hold.is_none()),
             // The figures stay on this computer, for Copy diagnostics.
-            "debug":true});
+            "debug":true,
+            // Viewers ask for keyframes and report how shares arrive.
+            "shareFeedback":self.view.community.server.has("share.feedback")});
         if let (Some(base), Some(audio)) = (
             config.as_object_mut(),
             voice
@@ -559,6 +561,7 @@ impl Session<'_> {
         share.watching = None;
         share.tiles.clear();
         share.viewers.clear();
+        share.arriving.clear();
         self.area = None;
         self.tiles.clear();
     }
@@ -566,6 +569,7 @@ impl Session<'_> {
     fn end_remote_share(&mut self, user: u64) -> Result<(), Error> {
         let share = &mut self.view.voice.share;
         share.sharers.retain(|id| *id != user);
+        share.arriving.remove(&user);
         let watching = share.watching == Some(user);
         let tiled = share.tiles.contains(&user);
         if watching {
@@ -1338,6 +1342,11 @@ impl Session<'_> {
     /// StatsReporter did, and keep the developer figures when asked.
     fn stats(&mut self, counters: &Value) -> Result<(), Error> {
         self.view.voice.audio_mode = serde_json::from_value(counters["audioMode"].clone()).ok();
+        let (sending, arriving) = crate::share::figures(&counters["share"]);
+        let share = &mut self.view.voice.share;
+        share.sending =
+            sending.filter(|_| matches!(share.local, crate::share::Local::Sharing { .. }));
+        share.arriving = arriving;
         let now = std::time::Instant::now();
         let n = |key: &str| counters[key].as_u64().unwrap_or(0);
         let last = self.counters.replace((now, counters.clone()));

@@ -8,7 +8,10 @@
 //! thread and hands BGRA frames to the presenter the app installs
 //! (`set_presenter`), which draws them over the page with GTK. GTK lives on
 //! the app's main thread, so it stays out of this crate.
-use crate::Result;
+use crate::{
+    Result,
+    encoding::{Control, Pacing, ViewerStatus, fit_height, scale_i420},
+};
 use openh264::{
     OpenH264API,
     decoder::{Decoder, DecoderConfig},
@@ -19,10 +22,10 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, OnceLock, RwLock,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         mpsc::{SyncSender, sync_channel},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 /// Where a tile sits, in the window's device pixels. `parent` is Windows'
@@ -119,13 +122,18 @@ enum Work {
 
 /// An attached tile, as on Windows: delta frames are ignored until the
 /// decoder has a clean starting point, and a sequence gap forces the same.
-pub struct Viewer(SyncSender<Work>);
+/// Baseline H.264 here is one chain of predicted frames, so nothing after
+/// a lost frame decodes correctly until the next IDR: the last good picture
+/// stays up meanwhile, and `status` tells the engine to ask for one.
+pub struct Viewer(SyncSender<Work>, Arc<ViewerStatus>);
 impl Viewer {
     pub fn open(rect: Surface) -> Result<Self> {
         let presenter = PRESENTER.get().cloned().ok_or("no presenter")?;
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = sync_channel(3);
+        let status = Arc::new(ViewerStatus::default());
+        let seen = status.clone();
         presenter.place(id, rect);
         std::thread::Builder::new().name("invid-display".into()).spawn(move || {
             let mut decoder: Option<((u32, u32, u32), Decode)> = None;
@@ -150,18 +158,31 @@ impl Viewer {
                         if decoder.is_none() && keyframe {
                             decoder = Decode::new().ok().map(|codec| ((w, h, fps), codec));
                         }
-                        let Some((_, codec)) = &mut decoder else { continue };
+                        let Some((_, codec)) = &mut decoder else {
+                            seen.stalled();
+                            continue;
+                        };
                         match codec.push(&bytes[5..]) {
-                            Ok(Some((width, height))) => presenter.show(id, width, height, codec.pixels.clone()),
+                            Ok(Some((width, height))) => {
+                                presenter.show(id, width, height, codec.pixels.clone());
+                                seen.shown();
+                            }
                             Ok(None) => {}
-                            Err(_) => decoder = None,
+                            Err(_) => {
+                                decoder = None;
+                                seen.stalled();
+                            }
                         }
                     }
                 }
             }
             presenter.close(id);
         })?;
-        Ok(Self(tx))
+        Ok(Self(tx, status))
+    }
+    /// What the engine reads for keyframe requests and reports.
+    pub fn status(&self) -> &ViewerStatus {
+        &self.1
     }
     pub fn place(&self, rect: Surface) {
         let _ = self.0.try_send(Work::Place(rect));
@@ -178,6 +199,19 @@ pub struct Frame {
     pub keyframe: bool,
 }
 
+/// OpenH264's `SBitrateInfo`, for `SetOption`.
+#[repr(C)]
+struct BitrateInfo {
+    layer: std::os::raw::c_int,
+    bitrate: std::os::raw::c_int,
+}
+/// `ENCODER_OPTION_FRAME_RATE`, `_BITRATE`, `_MAX_BITRATE` and
+/// `SPATIAL_LAYER_ALL` in OpenH264's codec_app_def.h.
+const OPTION_FRAME_RATE: std::os::raw::c_int = 4;
+const OPTION_BITRATE: std::os::raw::c_int = 5;
+const OPTION_MAX_BITRATE: std::os::raw::c_int = 6;
+const ALL_LAYERS: std::os::raw::c_int = 4;
+
 /// One H.264 encoder for frames of one size.
 struct Encode {
     encoder: openh264::encoder::Encoder,
@@ -185,6 +219,35 @@ struct Encode {
     height: u32,
 }
 impl Encode {
+    /// Changes the bitrate of a running encoder (one that has encoded a
+    /// picture), without a new IDR. OpenH264 applies it from the next frame.
+    fn set_bitrate(&mut self, bitrate: u32) -> Result<()> {
+        let bitrate = bitrate.clamp(250_000, 6_000_000) as std::os::raw::c_int;
+        for option in [OPTION_MAX_BITRATE, OPTION_BITRATE] {
+            let mut info = BitrateInfo { layer: ALL_LAYERS, bitrate };
+            // SAFETY: the encoder is initialised (it encoded a picture) and
+            // reads an SBitrateInfo for these options, during the call only.
+            let code = unsafe { self.encoder.raw_api().set_option(option, (&raw mut info).cast()) };
+            if code != 0 {
+                return Err("bitrate not changed".into());
+            }
+        }
+        Ok(())
+    }
+    /// The frame rate the rate control budgets for, when pictures are left out.
+    fn set_rate(&mut self, fps: u32) -> Result<()> {
+        let mut rate = fps as f32;
+        // SAFETY: as above; this option reads a float.
+        let code = unsafe { self.encoder.raw_api().set_option(OPTION_FRAME_RATE, (&raw mut rate).cast()) };
+        if code != 0 {
+            return Err("frame rate not changed".into());
+        }
+        Ok(())
+    }
+    /// The next picture an IDR, from the running encoder.
+    fn force_keyframe(&mut self) {
+        self.encoder.force_intra_frame();
+    }
     fn new(width: u32, height: u32, fps: u32, bitrate: u32) -> Result<Self> {
         if width % 2 != 0 || height % 2 != 0 || !(16..=3840).contains(&width) || !(16..=2160).contains(&height) || !(1..=60).contains(&fps) {
             return Err("unsupported video format".into());
@@ -223,39 +286,73 @@ impl Encode {
 
 /// The share's encoder thread, as on Windows: samples are `[1, width (LE),
 /// height (LE), I420…]`; frames come out with a 5-byte header (width and
-/// height big-endian, fps). A new encoder every 2 s (and on a size change)
-/// brings parameter sets and an IDR for late joiners and loss, and takes up
-/// the current quality.
+/// height big-endian, fps as chosen). `control` carries the quality ladder's
+/// bitrate, frame rate and height and keyframe requests; [`Pacing`] decides
+/// when a new encoder is made (a size change, and every 2 s on a server
+/// without keyframe requests) and when an IDR is forced instead. Bitrate
+/// and frame rate change on the running encoder.
 pub struct Encoder(SyncSender<(Arc<Vec<u8>>, u32)>);
 impl Encoder {
     pub fn start(
         fps: u32,
         bitrate: u32,
-        quality: Arc<AtomicU32>,
+        control: Arc<Control>,
         mut output: impl FnMut(Result<Frame>) -> bool + Send + 'static,
     ) -> Result<Self> {
         let (tx, rx) = sync_channel::<(Arc<Vec<u8>>, u32)>(1);
+        let cap = bitrate.min(6_000_000);
+        control.started(cap, fps);
         std::thread::Builder::new().name("invid-encode".into()).spawn(move || {
-            let mut encoder: Option<((u32, u32), Encode, Instant)> = None;
+            let mut encoder: Option<Encode> = None;
+            let mut pacing = Pacing::default();
             for (sample, time) in rx {
                 if sample.len() <= 9 || sample[0] != 1 {
                     continue;
                 }
                 let w = u32::from_le_bytes(sample[1..5].try_into().unwrap());
                 let h = u32::from_le_bytes(sample[5..9].try_into().unwrap());
-                if encoder.as_ref().is_none_or(|(size, _, born)| *size != (w, h) || born.elapsed() >= Duration::from_secs(2)) {
-                    let percent = quality.load(Ordering::Relaxed).clamp(20, 100);
-                    let limit = bitrate.min(6_000_000) * percent / 100;
-                    match Encode::new(w, h, fps, limit) {
-                        Ok(codec) => encoder = Some(((w, h), codec, Instant::now())),
+                control.set_source_height(h);
+                let (tw, th) = fit_height((w, h), control.targets().height);
+                let now = Instant::now();
+                let plan = pacing.plan(now, (tw, th), time, fps, cap, &control);
+                if plan.skip {
+                    continue;
+                }
+                let scaled;
+                let planes = if (tw, th) == (w, h) {
+                    &sample[9..]
+                } else {
+                    let Some(smaller) = scale_i420(&sample[9..], (w, h), (tw, th)) else { continue };
+                    scaled = smaller;
+                    &scaled[..]
+                };
+                if plan.rebuild || encoder.is_none() {
+                    match Encode::new(tw, th, plan.fps.unwrap_or(fps), plan.bitrate.unwrap_or(cap)) {
+                        Ok(codec) => encoder = Some(codec),
                         Err(error) => {
                             output(Err(error));
                             break;
                         }
                     }
+                } else if let Some(codec) = encoder.as_mut() {
+                    if let Some(bitrate) = plan.bitrate
+                        && codec.set_bitrate(bitrate).is_err()
+                    {
+                        pacing.rebuild_next();
+                    }
+                    if let Some(rate) = plan.fps {
+                        let _ = codec.set_rate(rate);
+                    }
+                    if plan.force {
+                        codec.force_keyframe();
+                    }
                 }
-                match encoder.as_mut().unwrap().1.push(&sample[9..], time) {
+                match encoder.as_mut().unwrap().push(planes, time) {
                     Ok(Some(mut frame)) => {
+                        if frame.keyframe {
+                            pacing.keyframe(now);
+                        }
+                        let (w, h) = (tw, th);
                         let mut payload = Vec::with_capacity(5 + frame.bytes.len());
                         payload.extend_from_slice(&(w as u16).to_be_bytes());
                         payload.extend_from_slice(&(h as u16).to_be_bytes());

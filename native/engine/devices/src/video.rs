@@ -42,6 +42,19 @@ pub struct Frame {
     pub keyframe: bool,
 }
 
+/// A UINT32 VARIANT, for ICodecAPI.
+fn variant(value: u32) -> windows::Win32::System::Variant::VARIANT {
+    use windows::Win32::System::Variant::{VARIANT, VT_UI4};
+    let mut variant = VARIANT::default();
+    // SAFETY: a zeroed VARIANT given the VT_UI4 tag and its value.
+    unsafe {
+        let inner = &mut *variant.Anonymous.Anonymous;
+        inner.vt = VT_UI4;
+        inner.Anonymous.ulVal = value;
+    }
+    variant
+}
+
 fn pair(a: u32, b: u32) -> u64 {
     (u64::from(a) << 32) | u64::from(b)
 }
@@ -193,6 +206,27 @@ impl Codec {
             Err("repeated video format changes".into())
         }
     }
+
+    /// The encoder's codec settings (Windows 8 and later).
+    fn codec_api(&self) -> Result<ICodecAPI> {
+        Ok(windows::core::Interface::cast(&self.transform)?)
+    }
+
+    /// Changes a running encoder's average bitrate without a new IDR.
+    pub fn set_bitrate(&mut self, bitrate: u32) -> Result<()> {
+        let value = variant(bitrate.clamp(250_000, 6_000_000));
+        // SAFETY: a COM call on this thread's transform with a valid VARIANT.
+        unsafe { self.codec_api()?.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &value)? };
+        Ok(())
+    }
+
+    /// The next picture an IDR, from the running encoder.
+    pub fn force_keyframe(&mut self) -> Result<()> {
+        let value = variant(1);
+        // SAFETY: as above.
+        unsafe { self.codec_api()?.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &value)? };
+        Ok(())
+    }
 }
 
 use windows::{
@@ -324,6 +358,7 @@ impl Drop for Display {
     }
 }
 
+use crate::encoding::{Control, Pacing, ViewerStatus, fit_height, scale_i420};
 use std::{
     sync::{
         Arc,
@@ -333,12 +368,14 @@ use std::{
 };
 
 /// An attached tile. Ignore delta frames until the decoder has a clean
-/// starting point. A sequence gap forces the same recovery.
+/// starting point. A sequence gap forces the same recovery: baseline H.264
+/// is one chain of predicted frames, so the last good picture stays up and
+/// `status` tells the engine to ask the sharer for an IDR.
 enum Work {
     Place(Surface),
     Frame(u64, bool, Vec<u8>),
 }
-pub struct Viewer(SyncSender<Work>);
+pub struct Viewer(SyncSender<Work>, Arc<ViewerStatus>);
 
 type FrameSink = dyn Fn(u64, u32, u32, Vec<u8>) + Send + Sync;
 static FRAME_SINK: std::sync::OnceLock<Box<FrameSink>> = std::sync::OnceLock::new();
@@ -356,6 +393,8 @@ pub fn has_frame_sink() -> bool {
 impl Viewer {
     pub fn open(rect: Surface) -> Result<Self> {
         let (tx, rx) = sync_channel(3);
+        let status = Arc::new(ViewerStatus::default());
+        let seen = status.clone();
         let trace = cfg!(debug_assertions) && std::env::var_os("INVID_TRACE_VIEWER").is_some();
         std::thread::Builder::new()
             .name("invid-display".into())
@@ -431,11 +470,13 @@ impl Viewer {
                                 }
                             }
                             let Some((_, codec)) = &mut decoder else {
+                                seen.stalled();
                                 continue;
                             };
                             match codec.push(&bytes[5..]) {
                                 Ok(pictures) => {
                                     for picture in pictures {
+                                        seen.shown();
                                         let result = if let Some(sink) = sink {
                                             let mut pixels = Vec::new();
                                             picture.to_bgra(&mut pixels).map(|()| {
@@ -462,13 +503,18 @@ impl Viewer {
                                         eprintln!("share viewer: decode failed: {error}");
                                     }
                                     decoder = None;
+                                    seen.stalled();
                                 }
                             }
                         }
                     }
                 }
             })?;
-        Ok(Self(tx))
+        Ok(Self(tx, status))
+    }
+    /// What the engine reads for keyframe requests and reports.
+    pub fn status(&self) -> &ViewerStatus {
+        &self.1
     }
     pub fn place(&self, rect: Surface) {
         let _ = self.0.try_send(Work::Place(rect));
@@ -478,43 +524,79 @@ impl Viewer {
     }
 }
 
+/// The share's encoder thread: samples are `[1, width (LE), height (LE),
+/// I420…]`; frames come out with a 5-byte header (width and height
+/// big-endian, fps as chosen). `control` carries the quality ladder's
+/// bitrate, frame rate and height and keyframe requests; [`Pacing`] decides
+/// when a new encoder is made (a size change, and every 2 s on a server
+/// without keyframe requests) and when an IDR is forced instead. The
+/// bitrate changes on the running encoder (`CODECAPI_AVEncCommonMeanBitRate`);
+/// the frame rate only by leaving pictures out, so the encoder's budget per
+/// picture stays as chosen and fewer pictures use less of the bitrate.
 pub struct Encoder(SyncSender<(Arc<Vec<u8>>, u32)>);
 impl Encoder {
     pub fn start(
         fps: u32,
         bitrate: u32,
-        quality: Arc<std::sync::atomic::AtomicU32>,
+        control: Arc<Control>,
         mut output: impl FnMut(Result<Frame>) -> bool + Send + 'static,
     ) -> Result<Self> {
         let (tx, rx) = sync_channel::<(Arc<Vec<u8>>, u32)>(1);
+        let cap = bitrate.min(6_000_000);
+        control.started(cap, fps);
         std::thread::Builder::new()
             .name("invid-encode".into())
             .spawn(move || {
-                let mut encoder: Option<((u32, u32), Codec, Instant)> = None;
+                let mut encoder: Option<Codec> = None;
+                let mut pacing = Pacing::default();
                 for (sample, time) in rx {
                     if sample.len() <= 9 || sample[0] != 1 {
                         continue;
                     }
                     let w = u32::from_le_bytes(sample[1..5].try_into().unwrap());
                     let h = u32::from_le_bytes(sample[5..9].try_into().unwrap());
-                    // Refresh parameter sets and an IDR for late joins and loss.
-                    if encoder.as_ref().is_none_or(|(size, _, born)| {
-                        *size != (w, h) || born.elapsed() >= Duration::from_secs(2)
-                    }) {
-                        let percent = quality
-                            .load(std::sync::atomic::Ordering::Relaxed)
-                            .clamp(20, 100);
-                        let limit = bitrate.min(6_000_000) * percent / 100;
-                        match Codec::new(true, w, h, fps, limit) {
-                            Ok(codec) => encoder = Some(((w, h), codec, Instant::now())),
+                    control.set_source_height(h);
+                    let (tw, th) = fit_height((w, h), control.targets().height);
+                    let now = Instant::now();
+                    let plan = pacing.plan(now, (tw, th), time, fps, cap, &control);
+                    if plan.skip {
+                        continue;
+                    }
+                    let scaled;
+                    let planes = if (tw, th) == (w, h) {
+                        &sample[9..]
+                    } else {
+                        let Some(smaller) = scale_i420(&sample[9..], (w, h), (tw, th)) else {
+                            continue;
+                        };
+                        scaled = smaller;
+                        &scaled[..]
+                    };
+                    if plan.rebuild || encoder.is_none() {
+                        match Codec::new(true, tw, th, fps, plan.bitrate.unwrap_or(cap)) {
+                            Ok(codec) => encoder = Some(codec),
                             Err(error) => {
                                 output(Err(error));
                                 break;
                             }
                         }
+                    } else if let Some(codec) = encoder.as_mut() {
+                        if let Some(bitrate) = plan.bitrate
+                            && codec.set_bitrate(bitrate).is_err()
+                        {
+                            pacing.rebuild_next();
+                        }
+                        // Without forcing, the next IDR is the 10 s one.
+                        if plan.force && codec.force_keyframe().is_err() {
+                            pacing.rebuild_next();
+                        }
                     }
-                    match encoder.as_mut().unwrap().1.push(&sample[9..], time) {
+                    match encoder.as_mut().unwrap().push(planes, time) {
                         Ok(Some(mut frame)) => {
+                            if frame.keyframe {
+                                pacing.keyframe(now);
+                            }
+                            let (w, h) = (tw, th);
                             let mut payload = Vec::with_capacity(5 + frame.bytes.len());
                             payload.extend_from_slice(&(w as u16).to_be_bytes());
                             payload.extend_from_slice(&(h as u16).to_be_bytes());

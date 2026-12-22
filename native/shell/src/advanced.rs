@@ -219,6 +219,33 @@ fn debug_diagnostics(
     {
         text.push_str(&format!("{label}: {value}\n"));
     }
+    let share = &view.voice.share;
+    if let Some(sending) = share.sending {
+        let reduced = match sending.reason {
+            Some(invid_core::share::Reduced::Upload) => ", reduced for upload",
+            Some(invid_core::share::Reduced::Viewers) => ", reduced for viewers",
+            None => "",
+        };
+        text.push_str(&format!(
+            "Share sent at: {} of {} kbps, {} of {} fps, {}p of {}p, level {}{reduced}\n",
+            sending.kbps,
+            sending.cap_kbps,
+            sending.fps,
+            sending.chosen_fps,
+            sending.height,
+            sending.source_height,
+            sending.level
+        ));
+    }
+    for arriving in share.arriving.values() {
+        text.push_str(&format!(
+            "Share watched: {} fps, {}.{}% loss, {} ms delay\n",
+            arriving.fps,
+            arriving.loss_tenths / 10,
+            arriving.loss_tenths % 10,
+            arriving.delay_ms
+        ));
+    }
     if let Some(stats) = view.community.stats {
         text.push_str(&format!("\nTransport\nBytes sent: {}\nBytes received: {}\nSend rate: {:.0} B/s\nReceive rate: {:.0} B/s\nSend loss: {:.2}%\nReceive loss: {:.2}%\nVoice bitrate: {} bps\n", stats.bytes_sent, stats.bytes_received, stats.rate_sent, stats.rate_received, stats.loss_sent, stats.loss_received, stats.voice_bitrate));
     }

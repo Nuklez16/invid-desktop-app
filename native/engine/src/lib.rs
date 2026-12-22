@@ -14,6 +14,12 @@ pub mod share;
 pub mod text;
 #[cfg(devices)]
 pub use invid_devices::video;
+/// The share encoder's controls (devices/src/encoding.rs, pure Rust).
+#[cfg(devices)]
+pub use invid_devices::encoding;
+#[cfg(not(devices))]
+#[path = "../devices/src/encoding.rs"]
+pub mod encoding;
 pub mod identity;
 #[cfg(devices)]
 pub mod monitor;

@@ -11,7 +11,7 @@ zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.28"
-windows = { version = "0.62", features = ["Win32_Media_MediaFoundation","Win32_System_Com","Win32_UI_WindowsAndMessaging","Win32_Graphics_Gdi","Win32_System_Threading"] }
+windows = { version = "0.62", features = ["Win32_Media_MediaFoundation","Win32_System_Com","Win32_System_Ole","Win32_System_Variant","Win32_UI_WindowsAndMessaging","Win32_Graphics_Gdi","Win32_System_Threading"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation","Win32_Security_Cryptography"] }
 
 # Audio through PulseAudio's API (pulse.rs), which PipeWire also serves; the
