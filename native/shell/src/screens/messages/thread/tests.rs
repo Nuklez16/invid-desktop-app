@@ -359,3 +359,29 @@ fn leaving_the_conversation_keeps_what_is_on_its_way(cx: &mut TestAppContext) {
     );
     assert!(stages(&messenger, cx).is_empty());
 }
+
+#[gpui::test]
+fn one_given_up_on_but_listed_by_the_website_is_dropped(cx: &mut TestAppContext) {
+    let (view, messenger, jobs, cx) = open(cx);
+    cx.simulate_input("lost answer");
+    cx.simulate_keystrokes("enter");
+    let client = jobs.borrow()[0].client.clone();
+    // The answer was lost, but the website kept it.
+    answer(&jobs, 0, Err(Error::Network), cx);
+    assert!(matches!(stages(&messenger, cx)[..], [Stage::Failed(_)]));
+    let mut listed = saved(80, "lost answer", 0);
+    listed.client_msg_id = Some(client);
+    view.update(cx, |t, cx| {
+        t.loaded(
+            thread(vec![message(1, &person(1, "ana"), "hi"), listed]),
+            cx,
+        )
+    });
+    assert_eq!(
+        rows(&view, cx),
+        [("hi".into(), false), ("lost answer".into(), false)]
+    );
+    // Nothing left to retry: later listings without it can't bring it back.
+    assert!(stages(&messenger, cx).is_empty());
+    assert_eq!(jobs.borrow().len(), 1);
+}

@@ -1267,6 +1267,11 @@ impl ThreadView {
                     message: pending_message(&me, &p.key, &p.draft),
                     sending: true,
                 });
+            } else if !p.stage.going() {
+                // Given up on (or queued again by Retry), yet the website
+                // lists it by its client id: it was sent. Dropped, so it
+                // can't come back with Retry once the listing moves on.
+                shown.push(p.key.clone());
             }
         }
         let _ = m;

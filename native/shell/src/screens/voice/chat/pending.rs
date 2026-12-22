@@ -74,6 +74,55 @@ fn kind_of(path: &std::path::Path) -> (Option<MediaKind>, &'static str) {
 /// refused by the core anyway.
 const READ_LIMIT: u64 = 64 * 1024 * 1024;
 
+/// Moves one pending row by the core's word on its attempt (`sends`),
+/// on the server it was written for (`here`) and the connection now up.
+/// A row given up on (Failed, or queued again by Retry) keeps its last
+/// attempt: the live record may yet say it was taken.
+fn follow(
+    out: &mut Outbox<u64, ChannelDraft>,
+    key: u64,
+    sends: &std::collections::BTreeMap<u64, Sending>,
+    here: bool,
+    connection: u64,
+) {
+    let Some((nonce, on)) = out.get(&key).and_then(|p| p.draft.attempt) else {
+        return;
+    };
+    if !here {
+        out.failed(
+            &key,
+            Some("The connection to the server ended before it was sent.".into()),
+        );
+        return;
+    }
+    match sends.get(&nonce) {
+        Some(Sending::Uploading(percent)) => {
+            out.progress(&key, *percent);
+        }
+        Some(Sending::Confirming) => {
+            out.uploaded(&key);
+        }
+        Some(Sending::Sent(id)) => {
+            if out.sent(&key)
+                && let Some(p) = out.get_mut(&key)
+            {
+                p.draft.sent_as = Some(*id);
+            }
+        }
+        Some(Sending::Failed(why)) => {
+            out.failed(&key, Some(why.clone()));
+        }
+        // Not heard of on this connection: it went on one that dropped.
+        None if on != connection => {
+            out.failed(
+                &key,
+                Some("The connection dropped before it was sent.".into()),
+            );
+        }
+        None => {}
+    }
+}
+
 impl Chat {
     /// The pending messages of the channel on screen.
     pub(super) fn pending_here(&self) -> Option<&Outbox<u64, ChannelDraft>> {
@@ -249,43 +298,7 @@ impl Chat {
                     }
                     continue;
                 }
-                let Some((nonce, on)) = p.draft.attempt.filter(|_| p.stage.going()) else {
-                    continue;
-                };
-                if !here {
-                    out.failed(
-                        &key,
-                        Some("The connection to the server ended before it was sent.".into()),
-                    );
-                    continue;
-                }
-                match sends.get(&nonce) {
-                    Some(Sending::Uploading(percent)) => {
-                        out.progress(&key, *percent);
-                    }
-                    Some(Sending::Confirming) => {
-                        out.uploaded(&key);
-                    }
-                    Some(Sending::Sent(id)) => {
-                        let id = *id;
-                        out.sent(&key);
-                        if let Some(p) = out.get_mut(&key) {
-                            p.draft.sent_as = Some(id);
-                        }
-                    }
-                    Some(Sending::Failed(why)) => {
-                        out.failed(&key, Some(why.clone()));
-                    }
-                    // Not heard of on this connection: it went on one that
-                    // dropped.
-                    None if on != connection => {
-                        out.failed(
-                            &key,
-                            Some("The connection dropped before it was sent.".into()),
-                        );
-                    }
-                    None => {}
-                }
+                follow(out, key, &sends, here, connection);
             }
         }
         self.outbox.retain(|_, out| !out.is_empty());
@@ -678,5 +691,71 @@ impl Chat {
         }
         self.list.set_follow_mode(gpui::FollowMode::Tail);
         self.sync(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn draft(attempt: Option<(u64, u64)>) -> ChannelDraft {
+        ChannelDraft {
+            body: "hi".into(),
+            reply: None,
+            files: Vec::new(),
+            voice: None,
+            created_at: 0,
+            attempt,
+            sent_as: None,
+            preview: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_row_given_up_on_becomes_the_message_the_live_record_says() {
+        let mut out: Outbox<u64, ChannelDraft> = Outbox::default();
+        out.push(1, draft(None));
+        out.start();
+        out.get_mut(&1).unwrap().draft.attempt = Some((10, 3));
+        let mut sends = BTreeMap::new();
+        sends.insert(10, Sending::Confirming);
+        follow(&mut out, 1, &sends, true, 3);
+        assert_eq!(out.get(&1).unwrap().stage, Stage::Confirming);
+        // No answer in time.
+        sends.insert(10, Sending::Failed("No answer.".into()));
+        follow(&mut out, 1, &sends, true, 3);
+        assert!(matches!(out.get(&1).unwrap().stage, Stage::Failed(_)));
+        // Then its live record: the row is the message, not a Retry.
+        sends.insert(10, Sending::Sent(77));
+        follow(&mut out, 1, &sends, true, 3);
+        let row = out.get(&1).unwrap();
+        assert_eq!(row.stage, Stage::Sent);
+        assert_eq!(row.draft.sent_as, Some(77));
+    }
+
+    #[test]
+    fn a_row_queued_again_is_not_sent_twice_when_word_comes() {
+        let mut out: Outbox<u64, ChannelDraft> = Outbox::default();
+        out.push(1, draft(Some((11, 3))));
+        let mut sends = BTreeMap::new();
+        sends.insert(11, Sending::Failed("No answer.".into()));
+        // Failed, and Retry pressed before the live record came.
+        out.get_mut(&1).unwrap().stage = Stage::Failed(None);
+        out.retry(&1);
+        follow(&mut out, 1, &sends, true, 3);
+        assert_eq!(out.get(&1).unwrap().stage, Stage::Queued);
+        sends.insert(11, Sending::Sent(78));
+        follow(&mut out, 1, &sends, true, 3);
+        assert_eq!(out.get(&1).unwrap().stage, Stage::Sent);
+        assert!(out.start().is_none(), "nothing left to post");
+        // A failed row is not failed again by a dropped connection.
+        out.push(2, draft(Some((12, 2))));
+        out.get_mut(&2).unwrap().stage = Stage::Failed(Some("Refused.".into()));
+        follow(&mut out, 2, &BTreeMap::new(), true, 3);
+        assert_eq!(
+            out.get(&2).unwrap().stage,
+            Stage::Failed(Some("Refused.".into()))
+        );
     }
 }
