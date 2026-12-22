@@ -141,7 +141,7 @@ pub fn lock_key(keys: &str) -> bool {
 /// other keys. `bound` is every bound combination, `on` whether the lock
 /// is on now.
 pub fn lock_note(keys: &str, bound: &[&str], on: bool) -> Option<String> {
-    use invid_taskbar::hotkeys::{CONTROL, SHIFT, parse, pass_modifiers};
+    use invid_taskbar::hotkeys::{parse, pass_modifiers};
     if !lock_key(keys) {
         return None;
     }
@@ -152,10 +152,12 @@ pub fn lock_note(keys: &str, bound: &[&str], on: bool) -> Option<String> {
         .filter(|b| key_of(b) == key)
         .filter_map(|b| parse(b))
         .map(|(m, _)| m);
+    // The pass is Ctrl + Shift, unless that is a binding too.
     let mut note = match pass_modifiers(mods) {
-        Some(SHIFT) => format!("Shift + {name} still {job}."),
-        Some(m) if m == CONTROL | SHIFT => format!("Ctrl + Shift + {name} still {job}."),
-        _ => format!("While these keys are bound, {name} can't be switched."),
+        Some(_) => format!("Ctrl + Shift + {name} still {job}."),
+        None => format!(
+            "Ctrl + Shift + {name} is bound too, so to switch {name}, turn on \"{name} also {job}\"."
+        ),
     };
     if on {
         note.push_str(&format!(" {name} is on now."));
@@ -799,21 +801,21 @@ mod tests {
     fn a_bound_lock_key_says_how_to_switch_its_lock() {
         assert_eq!(
             lock_note("CapsLock", &["CapsLock", "Control+KeyM"], false).as_deref(),
-            Some("Shift + Caps Lock still turns capitals on and off.")
+            Some("Ctrl + Shift + Caps Lock still turns capitals on and off.")
         );
         assert_eq!(
             lock_note("CapsLock", &["CapsLock"], true).as_deref(),
-            Some("Shift + Caps Lock still turns capitals on and off. Caps Lock is on now.")
+            Some("Ctrl + Shift + Caps Lock still turns capitals on and off. Caps Lock is on now.")
         );
         assert_eq!(
             lock_note("Alt+NumLock", &["Alt+NumLock"], false).as_deref(),
-            Some("Shift + Num Lock still turns the number pad on and off.")
+            Some("Ctrl + Shift + Num Lock still turns the number pad on and off.")
         );
         assert_eq!(
             lock_note("ScrollLock", &["ScrollLock"], true).as_deref(),
-            Some("Shift + Scroll Lock still toggles Scroll Lock. Scroll Lock is on now.")
+            Some("Ctrl + Shift + Scroll Lock still toggles Scroll Lock. Scroll Lock is on now.")
         );
-        // Shift + Caps Lock is a binding: Ctrl + Shift + Caps Lock switches.
+        // Shift + Caps Lock bound changes nothing.
         for keys in ["Shift+CapsLock", "CapsLock"] {
             assert_eq!(
                 lock_note(keys, &["Shift+CapsLock", "CapsLock"], false).as_deref(),
@@ -827,7 +829,10 @@ mod tests {
                 false
             )
             .as_deref(),
-            Some("While these keys are bound, Caps Lock can't be switched.")
+            Some(
+                "Ctrl + Shift + Caps Lock is bound too, so to switch Caps Lock, \
+                 turn on \"Caps Lock also turns capitals on and off\"."
+            )
         );
         assert_eq!(lock_note("F8", &["F8"], true), None);
         assert_eq!(lock_virtual_key("Shift+CapsLock"), Some(0x14));

@@ -8,8 +8,9 @@
 //! front. The one exception is a lock key that sets off a hotkey, which is
 //! kept from Windows so it doesn't switch its lock, unless the person chose
 //! to keep the lock working ([`Tracker::keeping`]). While it is kept from
-//! Windows, Shift and that key (see [`pass_modifiers`]) still reach Windows
-//! untouched, so the lock and its light can be switched by hand.
+//! Windows, Ctrl + Shift and that key (see [`pass_modifiers`]) still reach
+//! Windows untouched, so the lock and its light can be switched by hand.
+//! (Not Shift alone: a player holding Shift to sprint must still talk.)
 //!
 //! The rules ([`Tracker`]) are plain code, tested on every platform; the
 //! hooks ([`Hook`]) are Windows only.
@@ -56,14 +57,15 @@ fn lock(key: u16) -> bool {
 
 /// The modifiers that, held alone with a lock key bound as a hotkey, let
 /// that key through to Windows to switch its lock instead of setting off
-/// the hotkey: Shift, or Ctrl+Shift when a combination on that key is
-/// Shift and the key itself. `None` when both are taken.
+/// the hotkey: exactly Ctrl+Shift. Not Shift alone, which a game may hold
+/// (to sprint) while push to talk must still work. `None` when Ctrl+Shift
+/// and the key is itself a combination: only the keep-the-lock switch
+/// ([`Tracker::keeping`]) is left.
 ///
 /// `bound` is the modifiers of every combination on the key.
-pub fn pass_modifiers(bound: impl IntoIterator<Item = u8> + Clone) -> Option<u8> {
-    [SHIFT, CONTROL | SHIFT]
-        .into_iter()
-        .find(|pass| !bound.clone().into_iter().any(|m| m == *pass))
+pub fn pass_modifiers(bound: impl IntoIterator<Item = u8>) -> Option<u8> {
+    const PASS: u8 = CONTROL | SHIFT;
+    (!bound.into_iter().any(|m| m == PASS)).then_some(PASS)
 }
 
 /// A stored combination ("Control+Shift+KeyT", "CapsLock", "Alt+Mouse4") as
@@ -201,7 +203,7 @@ impl Tracker {
     ///   down, so it doesn't switch its lock, unless it is kept
     ///   ([`Tracker::keeping`]). Nothing else is.
     /// - A swallowed lock key pressed with exactly its pass modifiers
-    ///   ([`pass_modifiers`]: Shift) sets off nothing and reaches Windows,
+    ///   ([`pass_modifiers`]: Ctrl+Shift) sets off nothing and reaches Windows,
     ///   which switches the lock. Its repeats and its release do the same,
     ///   whatever is let go of first.
     pub fn key(&mut self, key: u16, pressed: bool, modifiers: u8) -> Seen {
@@ -554,9 +556,16 @@ mod tests {
     #[test]
     fn push_to_talk_starts_whatever_else_is_held_and_ends_with_its_key() {
         let mut t = Tracker::new(vec![combo("CapsLock", true)]);
-        // Alt, Ctrl and Shift with another held in a game don't block it.
-        // (Shift alone switches capitals: see the passing tests.)
-        for modifiers in [0, ALT, CONTROL, SHIFT | ALT, ALT | SHIFT | CONTROL | SUPER] {
+        // Alt, Ctrl and Shift (sprinting) held in a game don't block it.
+        // (Ctrl + Shift alone switches capitals: see the passing tests.)
+        for modifiers in [
+            0,
+            ALT,
+            CONTROL,
+            SHIFT,
+            SHIFT | ALT,
+            ALT | SHIFT | CONTROL | SUPER,
+        ] {
             assert_eq!(t.key(0x14, true, modifiers).changes, [(0, true)]);
             assert_eq!(t.key(0x14, false, modifiers).changes, [(0, false)]);
         }
@@ -637,7 +646,7 @@ mod tests {
     }
 
     #[test]
-    fn shift_and_a_bound_lock_key_switch_the_lock_and_set_off_nothing() {
+    fn ctrl_shift_and_a_bound_lock_key_switch_the_lock_and_set_off_nothing() {
         for keys in ["CapsLock", "NumLock", "ScrollLock"] {
             let (_, key) = parse(keys).unwrap();
             let mut t = Tracker::new(vec![combo(keys, true), combo("Alt+KeyV", false)]);
@@ -652,10 +661,11 @@ mod tests {
                 (up.changes.as_slice(), up.swallow),
                 (&[(0, false)][..], true)
             );
-            // With either Shift (the state says Shift, not which), both
-            // edges reach Windows and nothing starts.
-            assert!(passes(t.key(key, true, SHIFT)), "{keys}");
-            assert!(passes(t.key(key, false, SHIFT)), "{keys}");
+            // With Ctrl + Shift (either of each: the state says which
+            // modifiers, not which side), both edges reach Windows and
+            // nothing starts.
+            assert!(passes(t.key(key, true, CONTROL | SHIFT)), "{keys}");
+            assert!(passes(t.key(key, false, CONTROL | SHIFT)), "{keys}");
             assert!(!t.watching());
             // The key alone is the hotkey again.
             assert_eq!(t.key(key, true, 0).changes, [(0, true)]);
@@ -666,26 +676,27 @@ mod tests {
     #[test]
     fn a_passing_lock_key_passes_until_it_goes_up() {
         let mut t = Tracker::new(vec![combo("CapsLock", true)]);
-        // Shift let go before Caps Lock: the release still passes.
-        assert!(passes(t.key(CAPS_LOCK, true, SHIFT)));
+        // Ctrl and Shift let go before Caps Lock: the release still passes.
+        assert!(passes(t.key(CAPS_LOCK, true, CONTROL | SHIFT)));
+        assert!(passes(t.key(0x11, false, SHIFT)));
         assert!(passes(t.key(0x10, false, 0)));
         assert!(passes(t.key(CAPS_LOCK, false, 0)));
-        // Held with auto-repeat, Shift let go meanwhile: every repeat
-        // passes (Windows switches the lock only on the first) and none
-        // starts push to talk.
-        assert!(passes(t.key(CAPS_LOCK, true, SHIFT)));
-        for modifiers in [SHIFT, SHIFT, 0, 0] {
+        // Held with auto-repeat, the modifiers let go meanwhile: every
+        // repeat passes (Windows switches the lock only on the first) and
+        // none starts push to talk.
+        assert!(passes(t.key(CAPS_LOCK, true, CONTROL | SHIFT)));
+        for modifiers in [CONTROL | SHIFT, SHIFT, 0, 0] {
             assert!(passes(t.key(CAPS_LOCK, true, modifiers)));
         }
         assert!(t.watching() && !t.any_down());
         assert!(passes(t.key(CAPS_LOCK, false, 0)));
         assert!(!t.watching());
-        // Talking, then Shift pressed while Caps Lock is still held: its
-        // repeats stay the hotkey's and stay swallowed.
+        // Talking, then Ctrl + Shift pressed while Caps Lock is still
+        // held: its repeats stay the hotkey's and stay swallowed.
         assert_eq!(t.key(CAPS_LOCK, true, 0).changes, [(0, true)]);
-        let repeat = t.key(CAPS_LOCK, true, SHIFT);
+        let repeat = t.key(CAPS_LOCK, true, CONTROL | SHIFT);
         assert!(repeat.changes.is_empty() && repeat.swallow);
-        let up = t.key(CAPS_LOCK, false, SHIFT);
+        let up = t.key(CAPS_LOCK, false, CONTROL | SHIFT);
         assert_eq!(
             (up.changes.as_slice(), up.swallow),
             (&[(0, false)][..], true)
@@ -693,15 +704,18 @@ mod tests {
     }
 
     #[test]
-    fn only_shift_alone_passes_a_lock_key() {
+    fn only_ctrl_shift_alone_passes_a_lock_key() {
         let mut t = Tracker::new(vec![combo("CapsLock", true)]);
+        // Shift alone (sprinting in a game) talks: it never passes.
         for modifiers in [
+            SHIFT,
             CONTROL,
             ALT,
             SUPER,
-            SHIFT | CONTROL,
             SHIFT | ALT,
             SHIFT | SUPER,
+            CONTROL | SHIFT | ALT,
+            CONTROL | SHIFT | SUPER,
         ] {
             let down = t.key(CAPS_LOCK, true, modifiers);
             assert_eq!(
@@ -717,10 +731,13 @@ mod tests {
     }
 
     #[test]
-    fn a_binding_with_shift_moves_the_pass_to_ctrl_shift() {
-        assert_eq!(pass_modifiers([0]), Some(SHIFT));
-        assert_eq!(pass_modifiers([SHIFT | ALT]), Some(SHIFT));
-        assert_eq!(pass_modifiers([0, SHIFT]), Some(CONTROL | SHIFT));
+    fn a_ctrl_shift_binding_on_the_key_leaves_no_pass() {
+        assert_eq!(pass_modifiers([0]), Some(CONTROL | SHIFT));
+        assert_eq!(pass_modifiers([SHIFT]), Some(CONTROL | SHIFT));
+        assert_eq!(
+            pass_modifiers([0, SHIFT, CONTROL | SHIFT | ALT]),
+            Some(CONTROL | SHIFT)
+        );
         assert_eq!(pass_modifiers([SHIFT, CONTROL | SHIFT]), None);
         let mut t = Tracker::new(vec![
             combo("Shift+CapsLock", true),
@@ -736,7 +753,8 @@ mod tests {
         // Ctrl + Shift + Caps Lock switches capitals.
         assert!(passes(t.key(CAPS_LOCK, true, CONTROL | SHIFT)));
         assert!(passes(t.key(CAPS_LOCK, false, CONTROL)));
-        // Both taken: nothing passes; Ctrl + Shift + Caps Lock is its own.
+        // Ctrl + Shift + Caps Lock is a binding: nothing passes; it is
+        // its own, and Shift + Caps Lock still talks.
         let mut t = Tracker::new(vec![
             combo("Shift+CapsLock", false),
             combo("Control+Shift+CapsLock", false),
@@ -744,10 +762,16 @@ mod tests {
         assert!(t.key(CAPS_LOCK, true, SHIFT).swallow);
         assert!(t.key(CAPS_LOCK, false, SHIFT).swallow);
         assert_eq!(t.key(CAPS_LOCK, true, CONTROL | SHIFT).changes, [(1, true)]);
+        let mut t = Tracker::new(vec![combo("Control+Shift+CapsLock", true)]);
+        let down = t.key(CAPS_LOCK, true, CONTROL | SHIFT);
+        assert_eq!(
+            (down.changes.as_slice(), down.swallow),
+            (&[(0, true)][..], true)
+        );
     }
 
     #[test]
-    fn the_shift_rule_leaves_other_keys_and_buttons_alone() {
+    fn the_pass_rule_leaves_other_keys_and_buttons_alone() {
         let mut t = Tracker::new(vec![
             combo("KeyV", true),
             combo("F8", true),
@@ -755,12 +779,12 @@ mod tests {
             combo("Pause", true),
         ]);
         for (index, key) in [(0, 0x56), (1, 0x77), (2, MOUSE_BACK), (3, PAUSE)] {
-            let down = t.key(key, true, SHIFT);
+            let down = t.key(key, true, CONTROL | SHIFT);
             assert_eq!(
                 (down.changes.as_slice(), down.swallow),
                 (&[(index, true)][..], false)
             );
-            assert_eq!(t.key(key, false, SHIFT).changes, [(index, false)]);
+            assert_eq!(t.key(key, false, CONTROL | SHIFT).changes, [(index, false)]);
         }
         // An unbound lock key is Windows' whatever is held.
         assert!(passes(t.key(CAPS_LOCK, true, 0)));
@@ -773,7 +797,7 @@ mod tests {
         let mut t = Tracker::new(vec![combo("CapsLock", true), combo("NumLock", true)])
             .keeping([CAPS_LOCK, 0x56]);
         // Caps Lock: the hotkey runs and Windows sees every edge.
-        for modifiers in [0, SHIFT, ALT] {
+        for modifiers in [0, SHIFT, CONTROL | SHIFT, ALT] {
             let down = t.key(CAPS_LOCK, true, modifiers);
             assert_eq!(
                 (down.changes.as_slice(), down.swallow),
@@ -787,11 +811,11 @@ mod tests {
                 (&[(0, false)][..], false)
             );
         }
-        // Num Lock wasn't kept: swallowed, with Shift to pass.
+        // Num Lock wasn't kept: swallowed, with Ctrl + Shift to pass.
         assert!(t.key(NUM_LOCK, true, 0).swallow);
         assert!(t.key(NUM_LOCK, false, 0).swallow);
-        assert!(passes(t.key(NUM_LOCK, true, SHIFT)));
-        assert!(passes(t.key(NUM_LOCK, false, SHIFT)));
+        assert!(passes(t.key(NUM_LOCK, true, CONTROL | SHIFT)));
+        assert!(passes(t.key(NUM_LOCK, false, CONTROL | SHIFT)));
         // Windows notes a kept key as down, so a missed release is found.
         t.key(CAPS_LOCK, true, 0);
         assert!(t.stale(|_| false).is_empty());
@@ -801,7 +825,7 @@ mod tests {
     #[test]
     fn a_missed_release_of_a_passing_key_is_forgotten() {
         let mut t = Tracker::new(vec![combo("CapsLock", true)]);
-        assert!(passes(t.key(CAPS_LOCK, true, SHIFT)));
+        assert!(passes(t.key(CAPS_LOCK, true, CONTROL | SHIFT)));
         assert!(t.stale(|_| true).is_empty());
         assert!(t.stale(|_| false).is_empty());
         assert!(t.watching());
