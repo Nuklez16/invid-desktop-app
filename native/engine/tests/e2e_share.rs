@@ -89,6 +89,7 @@ impl Server {
             "INVID_TEST_LOSS_KINDS",
             "INVID_TEST_DELAY_MS",
             "INVID_TEST_JITTER_MS",
+            "INVID_TEST_RATE_KBPS",
         ] {
             command.env_remove(name);
         }
@@ -451,6 +452,60 @@ fn share(client: &Client, channel: String) -> Screen {
     }
 }
 
+/// A detailed 1080p screen (encoding::detailed_screen: small text, a
+/// photograph's grain) at `fps` and at most `bitrate`, as the 1080p
+/// settings send one. Its keyframes are as large as a busy desktop's.
+fn share_detailed(client: &Client, channel: String, fps: u32, bitrate: u32) -> Screen {
+    let (width, height) = (1920u32, 1080u32);
+    let life = Arc::new(AtomicBool::new(true));
+    let active = Arc::downgrade(&life);
+    let control = Arc::new(Control::default());
+    let tx = client.capture.clone();
+    let encoder_control = control.clone();
+    let encoder = Encoder::start(fps, bitrate, control.clone(), move |frame| {
+        let Ok(frame) = frame else { return false };
+        let _ = tx.try_send(Capture {
+            channel: channel.clone(),
+            active: active.clone(),
+            control: encoder_control.clone(),
+            time: frame.timestamp,
+            keyframe: frame.keyframe,
+            video: true,
+            data: frame.bytes,
+        });
+        !tx.is_closed()
+    })
+    .expect("encoder");
+    // The text scrolls a line a second and a cursor blinks: four pictures.
+    let pictures: Vec<Arc<Vec<u8>>> = (0..4u32)
+        .map(|i| {
+            let mut sample = vec![1u8];
+            sample.extend(width.to_le_bytes());
+            sample.extend(height.to_le_bytes());
+            sample.extend(invid_engine::encoding::detailed_screen(
+                width,
+                height,
+                i * fps / 2,
+            ));
+            Arc::new(sample)
+        })
+        .collect();
+    let task = tokio::spawn(async move {
+        let start = Instant::now();
+        let mut tick = tokio::time::interval(Duration::from_secs(1) / fps);
+        for frame in 0u64..=u64::MAX {
+            tick.tick().await;
+            let picture = pictures[(frame / u64::from(fps / 2).max(1)) as usize % 4].clone();
+            encoder.push(picture, (start.elapsed().as_micros() * 90 / 1000) as u32);
+        }
+    });
+    Screen {
+        _life: life,
+        task,
+        control,
+    }
+}
+
 /// Picture freezes in `shown`: gaps between pictures above 100 ms, sorted.
 fn freezes(shown: &[Instant]) -> Vec<u64> {
     let mut gaps: Vec<u64> = shown
@@ -585,6 +640,13 @@ fn codec() -> bool {
 async fn a_lost_frame_is_repaired_by_a_requested_keyframe() {
     let _serial = SERIAL.lock().await;
     if !codec() {
+        return;
+    }
+    // A relay whose debug rig predates link rates (INVID_TEST_RATE_KBPS)
+    // would give an unlimited link, which proves nothing here.
+    let relay = std::fs::read(control_binary().unwrap()).unwrap_or_default();
+    if !relay.windows(20).any(|w| w == b"INVID_TEST_RATE_KBPS") {
+        eprintln!("skipped: the relay's test rig has no INVID_TEST_RATE_KBPS");
         return;
     }
     invid_engine::share::test_loss::set(0);
@@ -734,4 +796,170 @@ async fn the_ladder_steps_down_under_loss_and_climbs_back() {
     );
     drop(screen);
     drop((ana, ben, server));
+}
+
+/// What a viewer saw of a detailed share over a slow link.
+struct FirstPicture {
+    /// After opening the tile, if one came.
+    first_ms: Option<u64>,
+    pictures: usize,
+}
+
+/// Ana shares a detailed 1080p screen at 30 fps and 4 Mbps (the 1080p30
+/// setting); ben watches through a relay that gives him a `kbps` link
+/// 20 ms away, as an old viewer (150 ms to put a frame's datagrams
+/// together) or not, with or without keyframe requests.
+async fn detailed_over_a_slow_link(
+    kbps: u32,
+    feedback: bool,
+    old_viewer: bool,
+    seconds: u64,
+) -> FirstPicture {
+    let rate = kbps.to_string();
+    let server = Server::start(&[
+        ("INVID_TEST_RATE_KBPS", &rate),
+        ("INVID_TEST_DELAY_MS", "20"),
+    ])
+    .expect("server");
+    invid_engine::media::test_window::old_viewer(old_viewer);
+    let recorder = recorder();
+    let mut ana = Client::connect(&server, 1, "ana").await;
+    let mut ben = Client::connect(&server, 2, "ben").await;
+    ana.join(feedback).await;
+    ben.join(feedback).await;
+    let screen = share_detailed(&ana, ana.lobby.clone(), 30, 4_000_000);
+    ben.next(|f| f["event"] == "native.share" && f["active"] == true && f["user"] == ana.user)
+        .await;
+    // Not just as the share starts with a keyframe: one has to come for
+    // this viewer (asked for, or the next of the 2 s cadence).
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let tile = Surface {
+        parent: ana.user as isize,
+        x: 0,
+        y: 0,
+        width: 960,
+        height: 540,
+    };
+    let opened = Instant::now();
+    ben.local
+        .send(Input::Surface(ana.user, Some(tile)))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(seconds)).await;
+    let shown: Vec<Instant> = recorder
+        .shown
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(u, at)| *u == 1 && *at >= opened)
+        .map(|(_, at)| *at)
+        .collect();
+    let seen = FirstPicture {
+        first_ms: shown
+            .first()
+            .map(|at| at.duration_since(opened).as_millis() as u64),
+        pictures: shown.len(),
+    };
+    let sending = ana.sending();
+    let watching = ben.stats.lock().unwrap()["share"]["watching"].clone();
+    println!(
+        "DETAILED | 1080p30 4 Mbps | link {kbps} kbps + 20 ms | feedback {feedback} | old viewer {old_viewer} | first picture {} | {} pictures in {seconds} s | sending {sending} | watching {watching}",
+        seen.first_ms
+            .map_or("never".into(), |ms| format!("{ms} ms")),
+        seen.pictures,
+    );
+    ben.local
+        .send(Input::Surface(ana.user, None))
+        .await
+        .unwrap();
+    drop(screen);
+    drop((ana, ben, server));
+    invid_engine::media::test_window::old_viewer(false);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    seen
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_detailed_screen_shows_within_a_second_over_a_slow_link() {
+    let _serial = SERIAL.lock().await;
+    if !codec() {
+        return;
+    }
+    invid_engine::share::test_loss::set(0);
+    let mut results = Vec::new();
+    for (feedback, old_viewer) in [(false, false), (true, false), (false, true), (true, true)] {
+        let seen = detailed_over_a_slow_link(12_000, feedback, old_viewer, 6).await;
+        results.push((feedback, old_viewer, seen));
+    }
+    for (feedback, old_viewer, seen) in &results {
+        // The first keyframe is asked for (or comes with the 2 s cadence)
+        // once the tile opens: within about a second, and pictures after.
+        let first = seen.first_ms.unwrap_or(u64::MAX);
+        let limit = if *feedback { 1000 } else { 2600 };
+        assert!(
+            first <= limit,
+            "first picture after {first} ms (feedback {feedback}, old viewer {old_viewer})"
+        );
+        assert!(
+            seen.pictures >= 30,
+            "{} pictures (feedback {feedback}, old viewer {old_viewer})",
+            seen.pictures
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sharers_own_preview_shows_when_opened_mid_share() {
+    let _serial = SERIAL.lock().await;
+    if !codec() {
+        return;
+    }
+    invid_engine::share::test_loss::set(0);
+    let server = Server::start(&[]).expect("server");
+    let recorder = recorder();
+    let mut ana = Client::connect(&server, 1, "ana").await;
+    let mut ben = Client::connect(&server, 2, "ben").await;
+    // Keyframes only when asked for (every 10 s otherwise).
+    ana.join(true).await;
+    ben.join(true).await;
+    let screen = share(&ana, ana.lobby.clone());
+    ben.next(|f| f["event"] == "native.share" && f["active"] == true)
+        .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // The share popover opens: the engine's preview (user 0), its tile
+    // named for ana as the core names it.
+    let tile = Surface {
+        parent: 1,
+        x: 0,
+        y: 0,
+        width: 320,
+        height: 180,
+    };
+    let opened = Instant::now();
+    ana.local.send(Input::Surface(0, Some(tile))).await.unwrap();
+    let first = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some((_, at)) = recorder
+                .shown
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(u, at)| *u == 1 && *at >= opened)
+            {
+                return *at;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("no preview picture");
+    let ms = first.duration_since(opened).as_millis();
+    println!(
+        "PREVIEW | opened 1.5 s into a share with keyframes on request | first picture {ms} ms"
+    );
+    assert!(ms < 1000, "{ms} ms");
+    ana.local.send(Input::Surface(0, None)).await.unwrap();
+    drop(screen);
+    drop((ana, ben, server));
+    tokio::time::sleep(Duration::from_millis(300)).await;
 }

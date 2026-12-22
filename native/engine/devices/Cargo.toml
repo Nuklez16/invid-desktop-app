@@ -29,6 +29,8 @@ sha2 = "0.11"
 # Screen share video (video_linux.rs): Cisco's OpenH264 binary, loaded at run
 # time and checked against its known SHA-256. Never compiled in.
 openh264 = { version = "0.9", default-features = false, features = ["libloading"] }
+# Its encoder parameters (`SEncParamExt`), to set the keyframe's QP.
+openh264-sys2 = { version = "0.9", default-features = false, features = ["libloading"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 openh264 = { version = "0.9", default-features = false, features = ["libloading"] }

@@ -57,6 +57,8 @@ struct Remote {
     late: feedback::Lateness,
     /// Pictures shown at the last report.
     shown: u64,
+    /// Frames given up on this second, not all their datagrams in time.
+    expired: crate::media::Expired,
     /// The last second's figures, for the view.
     figures: Option<Watched>,
 }
@@ -110,6 +112,9 @@ pub struct Shares {
     peers: HashMap<u64, Remote>,
     #[cfg(devices)]
     preview: Option<Viewer>,
+    /// The preview's own keyframe requests, to this device's encoder.
+    #[cfg(devices)]
+    preview_keys: feedback::KeyRequests,
     #[cfg(devices)]
     sequence: u64,
     pub allowed: bool,
@@ -131,7 +136,17 @@ pub struct Shares {
     pub viewers_ask: bool,
     /// Requests for the server: keyframes and reports.
     outbox: Vec<Value>,
+    /// Since when delta frames have been held back for want of a keyframe
+    /// that fits the send buffer, and the largest keyframe sent.
+    keyframe_wait: Option<Instant>,
+    largest_keyframe: usize,
+    /// Seconds in a row that a viewer reported frames but no pictures.
+    blind: u32,
 }
+
+/// How long keyframes may go wanting, or a viewer see no picture, before
+/// the sharer is told viewers can't see the share.
+const TROUBLE_AFTER: Duration = Duration::from_secs(5);
 impl Shares {
     pub fn new(
         group: &mut Group,
@@ -154,6 +169,7 @@ impl Shares {
                     frames: Default::default(),
                     late: Default::default(),
                     shown: 0,
+                    expired: Default::default(),
                     figures: None,
                 },
             );
@@ -167,6 +183,8 @@ impl Shares {
             #[cfg(devices)]
             preview: None,
             #[cfg(devices)]
+            preview_keys: Default::default(),
+            #[cfg(devices)]
             sequence: 0,
             allowed: false,
             need_keyframe: true,
@@ -179,6 +197,9 @@ impl Shares {
             feedback: false,
             viewers_ask: false,
             outbox: Vec::new(),
+            keyframe_wait: None,
+            largest_keyframe: 0,
+            blind: 0,
         })
     }
 
@@ -208,6 +229,18 @@ impl Shares {
                 .get_or_insert_with(|| ladder::Ladder::resume(control.level() as usize));
             let (sent, lost) = self.upload;
             let viewers = std::mem::take(&mut self.reports);
+            // A viewer who gets frames but shows no picture: no keyframe
+            // has reached them whole.
+            let blind = viewers.iter().any(|v| v.fps == 0 && v.received > 0);
+            self.blind = if blind { self.blind.saturating_add(1) } else { 0 };
+            let held = self.keyframe_wait.map_or(Duration::ZERO, |since| since.elapsed());
+            let trouble = if held >= TROUBLE_AFTER {
+                Some("keyframes")
+            } else if Duration::from_secs(self.blind.into()) >= TROUBLE_AFTER {
+                Some("viewers")
+            } else {
+                None
+            };
             self.reported = if viewers.is_empty() {
                 self.reported.saturating_add(1)
             } else {
@@ -238,9 +271,12 @@ impl Shares {
             };
             local = json!({"kbps":kbps(cap, targets.percent),"capKbps":cap / 1000,
                 "fps":effective_fps,"chosenFps":fps,"height":effective_height,"sourceHeight":height,
-                "level":ladder.level(),"reason":ladder.reason().map(ladder::Reason::as_str)});
+                "level":ladder.level(),"reason":ladder.reason().map(ladder::Reason::as_str),
+                "largestKeyframe":self.largest_keyframe,"keyframeHeldMs":held.as_millis() as u64,
+                "trouble":trouble});
         } else {
             self.reports.clear();
+            self.blind = 0;
         }
         self.datagrams = 0;
         let mut watching = Vec::new();
@@ -251,6 +287,7 @@ impl Shares {
             let shown: Option<u64> = None;
             let (received, lost) = remote.frames.take();
             let late_ms = remote.late.take();
+            let expired = std::mem::take(&mut remote.expired);
             let Some(shown) = shown.filter(|_| remote.last.is_some()) else {
                 remote.figures = None;
                 remote.shown = 0;
@@ -269,7 +306,8 @@ impl Shares {
             };
             remote.figures = Some(figures);
             watching.push(json!({"userId":remote.user,"fps":fps,
-                "lossPercent":(figures.loss * 10.).round() / 10.,"delayMs":late_ms}));
+                "lossPercent":(figures.loss * 10.).round() / 10.,"delayMs":late_ms,
+                "keyframesExpired":expired.keyframes,"deltasExpired":expired.deltas}));
             if self.feedback {
                 self.outbox.push(json!({"op":"share.report","userId":remote.user,
                     "received":received.min(1_000_000),"lost":lost.min(1_000_000),
@@ -302,8 +340,22 @@ impl Shares {
             .collect();
     }
 
-    /// Asks for keyframes for shares watched here that wait for one, paced.
+    /// Asks for keyframes for shares watched here that wait for one, paced,
+    /// and for this device's own preview (opened while a share runs, it
+    /// needs one too, which may otherwise be up to 10 s away).
     pub fn poll(&mut self, now: Instant) {
+        #[cfg(devices)]
+        {
+            let waiting = self
+                .preview
+                .as_ref()
+                .is_some_and(|viewer| viewer.status().is_waiting());
+            if self.preview_keys.poll(now, waiting)
+                && let Some(control) = &self.control
+            {
+                control.request_keyframe();
+            }
+        }
         if !self.feedback {
             return;
         }
@@ -335,6 +387,8 @@ impl Shares {
             self.encoder.reset_state()?;
             self.source = frame.active.clone();
             self.need_keyframe = true;
+            self.keyframe_wait = None;
+            self.largest_keyframe = 0;
         }
         let transmit = |bytes: &[u8]| -> Result<()> {
             if frame.valid() {
@@ -358,12 +412,17 @@ impl Shares {
                 // A new group, a new source or a frame left out: viewers
                 // need an IDR before the next delta means anything.
                 frame.control.request_keyframe();
+                self.keyframe_wait.get_or_insert_with(Instant::now);
                 return Ok(());
             }
             if frame.data.len() < 2048 * 1120 - 64
                 && video_fits(connection.datagram_send_buffer_space(), frame.data.len())
             {
                 self.need_keyframe = false;
+                if frame.keyframe {
+                    self.keyframe_wait = None;
+                    self.largest_keyframe = self.largest_keyframe.max(frame.data.len());
+                }
                 self.datagrams += (frame.data.len() as u64 + 64).div_ceil(1120);
                 self.video
                     .seal(&frame.data, frame.time, frame.keyframe, transmit)?;
@@ -376,6 +435,7 @@ impl Shares {
                 // Deltas are left out until an IDR fits, so the send buffer
                 // drains for it; ask for one rather than wait for the next.
                 self.need_keyframe = true;
+                self.keyframe_wait.get_or_insert_with(Instant::now);
                 frame.control.request_keyframe();
             }
         } else if frame.data.len() == 960 * 4 && connection.datagram_send_buffer_space() > 16384 {
@@ -399,7 +459,16 @@ impl Shares {
         }
         let id = u64::from_be_bytes(bytes.get(8..16).ok_or("missing sender")?.try_into()?);
         let remote = self.peers.get_mut(&id).ok_or("unknown sender")?;
-        if let Some(_frame) = remote.rx.receive(bytes, now)? {
+        let received = remote.rx.receive(bytes, now);
+        let expired = remote.rx.take_expired();
+        remote.expired.deltas += expired.deltas;
+        if expired.keyframes > 0 {
+            remote.expired.keyframes += expired.keyframes;
+            crate::encoding::KEYFRAMES
+                .expired
+                .fetch_add(expired.keyframes, Ordering::Relaxed);
+        }
+        if let Some(_frame) = received? {
             if remote.last.replace(now).is_none() {
                 emit(json!({"event":"native.share","user":remote.user,"active":true}));
             }

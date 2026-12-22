@@ -258,6 +258,203 @@ impl Pacing {
     }
 }
 
+/// The largest keyframe sent at `bitrate`: a quarter second of it, from
+/// 32 kB to 128 kB. Every datagram of a frame must arrive for it to show,
+/// and earlier apps give a frame 150 ms from its first datagram, so a
+/// keyframe has to cross the sharer's upload, the relay and each viewer's
+/// link that fast; the relay also queues no more than 256 KiB of video for
+/// a viewer. 128 kB is 115 datagrams: 100 ms at 10 Mbit/s.
+pub fn keyframe_budget(bitrate: u32) -> usize {
+    (bitrate as usize / 32).clamp(32_000, 128_000)
+}
+
+/// The finest quantiser any frame gets (OpenH264's own floor for screen
+/// content), and the coarsest H.264 has.
+pub const QP_FINEST: u8 = 26;
+pub const QP_COARSEST: u8 = 51;
+/// QP steps that halve a frame's size, about, for screen content.
+const QP_HALVING: f64 = 8.;
+
+/// Linux's rate control (OpenH264 runs with its own off): chooses each
+/// frame's quantiser so that a keyframe always fits [`keyframe_budget`]
+/// and delta frames keep to the bitrate. OpenH264's own rate control
+/// can't: it starts a keyframe at a QP of 26 to 40 whatever the picture,
+/// and a detailed 1080p screen then takes 300 kB or more.
+///
+/// A keyframe's QP comes from the last one's size, scaled to the picture's
+/// pixels; one that comes out too large is made again coarser (the encoder
+/// loop does that, a few times at most). After it, delta frames refine the
+/// picture a QP step at a time while the bitrate allows, so detail comes
+/// back within a second or so; a burst of change raises the QP again.
+#[derive(Clone, Debug)]
+pub struct Quantiser {
+    bitrate: u32,
+    fps: u32,
+    /// The next delta frame's QP.
+    qp: u8,
+    /// The last keyframe tried: its QP, size and pixels.
+    keyframe: Option<(u8, usize, u64)>,
+    /// Bytes sent beyond the bitrate lately (a leaky bucket).
+    fullness: i64,
+}
+
+impl Quantiser {
+    pub fn new(bitrate: u32, fps: u32) -> Self {
+        Self {
+            bitrate: bitrate.max(1),
+            fps: fps.max(1),
+            qp: 32,
+            keyframe: None,
+            fullness: 0,
+        }
+    }
+    /// The bitrate and frame rate to keep to.
+    pub fn set_rate(&mut self, bitrate: u32, fps: u32) {
+        self.bitrate = bitrate.max(1);
+        self.fps = fps.max(1);
+    }
+    /// The largest keyframe (and so any frame) to send now.
+    pub fn budget(&self) -> usize {
+        keyframe_budget(self.bitrate)
+    }
+    fn per_frame(&self) -> i64 {
+        i64::from(self.bitrate / 8 / self.fps)
+    }
+    /// Half a second of the bitrate: how far frames may run ahead of it.
+    fn bucket(&self) -> i64 {
+        i64::from(self.bitrate / 16).max(1)
+    }
+    /// The QP that should bring a keyframe of `pixels` to 85 % of the
+    /// budget, from the last keyframe; 32 with none to go by.
+    pub fn keyframe_qp(&self, pixels: u64) -> u8 {
+        let Some((qp, bytes, seen)) = self.keyframe else {
+            return 32;
+        };
+        let expected = bytes as f64 * pixels as f64 / seen.max(1) as f64;
+        let target = self.budget() as f64 * 0.85;
+        let qp = f64::from(qp) + QP_HALVING * (expected.max(1.) / target).log2();
+        qp.ceil()
+            .clamp(f64::from(QP_FINEST), f64::from(QP_COARSEST)) as u8
+    }
+    /// A keyframe of `pixels` came out `bytes` at `qp`. `Ok` when it fits
+    /// the budget; otherwise the QP to make it again at, or `None` when it
+    /// was already at the coarsest and only a smaller picture will do.
+    pub fn keyframe_tried(&mut self, qp: u8, bytes: usize, pixels: u64) -> Result<(), Option<u8>> {
+        self.keyframe = Some((qp, bytes, pixels));
+        if bytes <= self.budget() {
+            return Ok(());
+        }
+        if qp >= QP_COARSEST {
+            return Err(None);
+        }
+        Err(Some(self.keyframe_qp(pixels).max(qp + 3).min(QP_COARSEST)))
+    }
+    /// A keyframe went out at `qp`: delta frames carry on from its QP.
+    pub fn keyframe_sent(&mut self, qp: u8, bytes: usize) {
+        self.qp = qp;
+        self.fullness = (bytes as i64 - self.per_frame()).max(0);
+    }
+    /// The QP for the next delta frame.
+    pub fn delta_qp(&self) -> u8 {
+        self.qp
+    }
+    /// A delta frame came out `bytes`: whether it may go. One larger than
+    /// the budget may not (the encoder loop makes a keyframe instead).
+    pub fn delta_made(&mut self, bytes: usize) -> bool {
+        if bytes > self.budget() {
+            return false;
+        }
+        let bytes = bytes as i64;
+        self.fullness = (self.fullness + bytes - self.per_frame()).max(0);
+        let bucket = self.bucket();
+        let step: i16 = if self.fullness * 10 > bucket * 6 {
+            3
+        } else if self.fullness * 10 > bucket * 3 {
+            1
+        } else if self.fullness * 10 < bucket && bytes < self.per_frame() {
+            -1
+        } else {
+            0
+        };
+        self.qp =
+            (i16::from(self.qp) + step).clamp(i16::from(QP_FINEST), i16::from(QP_COARSEST)) as u8;
+        true
+    }
+}
+
+/// How this process's shares have fared, for the app's diagnostics: the
+/// sender's keyframes, and the keyframes viewers here gave up on.
+#[derive(Debug, Default)]
+pub struct KeyframeStats {
+    /// The largest keyframe sent, in bytes.
+    pub largest: std::sync::atomic::AtomicUsize,
+    /// Keyframes sent, and those made again coarser (or smaller) first.
+    pub sent: std::sync::atomic::AtomicU64,
+    pub remade: std::sync::atomic::AtomicU64,
+    /// The QP of the last keyframe sent.
+    pub last_qp: AtomicU32,
+    /// Pictures made smaller so a keyframe fits: the height, 0 when not.
+    pub shrunk_to: AtomicU32,
+    /// Keyframes that viewers here gave up on, not all their datagrams in time.
+    pub expired: std::sync::atomic::AtomicU64,
+}
+
+/// This process's keyframe figures.
+pub static KEYFRAMES: KeyframeStats = KeyframeStats {
+    largest: std::sync::atomic::AtomicUsize::new(0),
+    sent: std::sync::atomic::AtomicU64::new(0),
+    remade: std::sync::atomic::AtomicU64::new(0),
+    last_qp: AtomicU32::new(0),
+    shrunk_to: AtomicU32::new(0),
+    expired: std::sync::atomic::AtomicU64::new(0),
+};
+
+impl KeyframeStats {
+    pub fn sent(&self, bytes: usize, qp: u8) {
+        self.largest.fetch_max(bytes, Ordering::Relaxed);
+        self.sent.fetch_add(1, Ordering::Relaxed);
+        self.last_qp.store(u32::from(qp), Ordering::Relaxed);
+    }
+    /// The diagnostics lines.
+    pub fn lines(&self) -> Vec<(&'static str, String)> {
+        let sent = self.sent.load(Ordering::Relaxed);
+        let mut lines = Vec::new();
+        if sent > 0 {
+            lines.push((
+                "Share keyframes sent",
+                format!(
+                    "{sent}, largest {} kB, last at QP {}, {} made again smaller",
+                    self.largest.load(Ordering::Relaxed).div_ceil(1000),
+                    self.last_qp.load(Ordering::Relaxed),
+                    self.remade.load(Ordering::Relaxed)
+                ),
+            ));
+            let shrunk = self.shrunk_to.load(Ordering::Relaxed);
+            if shrunk > 0 {
+                lines.push((
+                    "Share picture reduced to fit keyframes",
+                    format!("{shrunk}p"),
+                ));
+            }
+        }
+        let expired = self.expired.load(Ordering::Relaxed);
+        if expired > 0 {
+            lines.push((
+                "Share keyframes that arrived too slowly",
+                expired.to_string(),
+            ));
+        }
+        lines
+    }
+}
+
+/// Frames waiting for a viewer's decoder. Frames held up behind a large
+/// keyframe arrive together; one that found the queue full was lost, and
+/// nothing decoded after it until the next keyframe (with 3, a viewer on a
+/// 12 Mbit/s link saw a 1080p share stall after every keyframe), so the
+/// queue takes a burst of them.
+pub const VIEWER_QUEUE: usize = 16;
+
 /// How a share viewer is doing, read by the engine for keyframe requests
 /// and receiver reports.
 #[derive(Debug, Default)]
@@ -341,6 +538,96 @@ fn scale_plane(from: &[u8], (fw, fh): (usize, usize), to: &mut [u8], (tw, th): (
             *out = value.clamp(0, 255) as u8;
         }
     }
+}
+
+/// A detailed screen for tests and measurements, as I420 (no padding):
+/// a code editor's worth of small text on a dark gradient, a window of
+/// lighter text, a photograph's fine grain and a toolbar. The text scrolls
+/// a line every `frame` multiple of 30 and a cursor blinks, so delta frames
+/// stay small and keyframes are as hard as a busy desktop makes them. The
+/// same arguments always give the same picture.
+pub fn detailed_screen(width: u32, height: u32, frame: u32) -> Vec<u8> {
+    let (w, h) = (width as usize & !1, height as usize & !1);
+    let hash = |a: u64, b: u64| -> u64 {
+        let mut z = a
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .wrapping_add(b.wrapping_mul(0xbf58_476d_1ce4_e5b9));
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    // Glyph cells scale with the picture, as text does with the screen.
+    let cell_w = (w / 240).max(4);
+    let cell_h = cell_w * 2;
+    let scroll = (frame / 30) as usize;
+    let photo = (w * 5 / 8, h / 8, w * 15 / 16, h * 5 / 8);
+    let window = (w / 2, h * 9 / 16, w * 31 / 32, h * 15 / 16);
+    let mut out = vec![0u8; w * h * 3 / 2];
+    let (luma, chroma) = out.split_at_mut(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            // The background: a dark vertical gradient.
+            let mut value = 24 + (y * 40 / h) as i32;
+            if y < h / 24 {
+                // A toolbar with icons.
+                value = 70
+                    + ((x / (h / 24).max(1)) % 3) as i32
+                        * 30
+                        * i32::from((x % (h / 24).max(1)) > 3);
+            } else if (photo.0..photo.2).contains(&x) && (photo.1..photo.3).contains(&y) {
+                // A photograph: smooth shapes and fine grain.
+                let (px, py) = ((x - photo.0) as f32, (y - photo.1) as f32);
+                let smooth = ((px * 0.013).sin() * (py * 0.021).cos()
+                    + (px * 0.004 + py * 0.007).sin())
+                    * 50.;
+                let grain = (hash(x as u64, y as u64) % 41) as f32 - 20.;
+                value = (128. + smooth + grain) as i32;
+            } else {
+                let inside = (window.0..window.2).contains(&x) && (window.1..window.3).contains(&y);
+                let (ink, paper) = if inside { (30, 225) } else { (205, value) };
+                value = paper;
+                let (row, col) = (y / cell_h + scroll, x / cell_w);
+                let line = hash(row as u64, 7);
+                // Lines of varied length and indent, words of 2 to 9 letters.
+                let indent = (line % 6) as usize * 2;
+                let length = 20 + (line >> 8) as usize % (w / cell_w).max(21);
+                let word = hash(row as u64, (col / 6) as u64);
+                let space = col % 6 >= 2 + (word % 4) as usize;
+                if col >= indent && col < length && !space && row % 7 != 6 {
+                    let glyph = hash(row as u64 * 977 + col as u64, 3);
+                    let (gx, gy) = ((x % cell_w) * 5 / cell_w, (y % cell_h) * 10 / cell_h);
+                    if (1..9).contains(&gy) && gx < 4 && glyph >> (gy * 4 + gx) & 1 == 1 {
+                        value = ink;
+                    }
+                }
+            }
+            luma[y * w + x] = value.clamp(16, 235) as u8;
+        }
+    }
+    // A blinking cursor.
+    if (frame / 15).is_multiple_of(2) {
+        for y in h / 3..(h / 3 + cell_h).min(h) {
+            for x in w / 5..(w / 5 + 2).min(w) {
+                luma[y * w + x] = 235;
+            }
+        }
+    }
+    let (u, v) = chroma.split_at_mut(w * h / 4);
+    for y in 0..h / 2 {
+        for x in 0..w / 2 {
+            // Syntax colours by word, a tinted photograph.
+            let (cx, cy) = (x * 2, y * 2);
+            let tint = hash((cy / cell_h + scroll) as u64, (cx / cell_w / 6) as u64) % 5;
+            let (cu, cv) = if (photo.0..photo.2).contains(&cx) && (photo.1..photo.3).contains(&cy) {
+                (110 + (cx % 37) as u8, 140 - (cy % 29) as u8)
+            } else {
+                [(128, 128), (100, 150), (150, 110), (128, 170), (170, 128)][tint as usize]
+            };
+            u[y * (w / 2) + x] = cu;
+            v[y * (w / 2) + x] = cv;
+        }
+    }
+    out
 }
 
 #[cfg(test)]

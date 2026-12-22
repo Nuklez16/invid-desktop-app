@@ -137,6 +137,9 @@ pub enum Command {
         user: Option<u64>,
         area: Option<Area>,
     },
+    /// Show or stop showing this device's own share as the engine decodes
+    /// it (the share popover's preview), without watching it on the stage.
+    Preview(bool),
     /// Show or hide an additional share. Its area can arrive after layout.
     Tile {
         user: u64,
@@ -1287,6 +1290,19 @@ impl Session<'_> {
                     self.surface(old, false)?;
                 }
                 self.show()?;
+            }
+            Command::Preview(on) => {
+                let share = &self.view.voice.share;
+                let me = self.me;
+                if on {
+                    if matches!(share.local, crate::share::Local::Sharing { .. })
+                        && self.sharing.codec()
+                    {
+                        self.surface(me, true)?;
+                    }
+                } else if share.watching != Some(me) && !share.tiles.contains(&me) {
+                    self.surface(me, false)?;
+                }
             }
             Command::Tile { user, shown, area } => {
                 let share = &mut self.view.voice.share;
