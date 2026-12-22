@@ -72,6 +72,35 @@ fn keep_only(users: &[u64]) {
     if let Ok(mut store) = store().lock() {
         store.retain(|user, _| users.contains(user));
     }
+    if let Ok(mut failures) = failures().lock() {
+        failures.retain(|user, _| users.contains(user));
+    }
+}
+
+/// Why a share watched can't be shown, by whose share it is: the engine's
+/// viewer says so rather than leave its tile black.
+fn failures() -> &'static Mutex<HashMap<u64, String>> {
+    static ONE: OnceLock<Mutex<HashMap<u64, String>>> = OnceLock::new();
+    ONE.get_or_init(Default::default)
+}
+
+/// Notes (or with `None`, clears) why `user`'s share can't be shown.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn set_failure(user: u64, why: Option<&str>) {
+    if let Ok(mut failures) = failures().lock() {
+        match why {
+            Some(why) => failures.insert(user, format!("This screen share can't be shown. {why}")),
+            None => failures.remove(&user),
+        };
+    }
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
+/// What a tile without a picture says: why it can't show one, or that
+/// it waits for the first.
+pub fn waiting_text(user: u64, name: &str) -> String {
+    let failed = failures().lock().ok().and_then(|f| f.get(&user).cloned());
+    failed.unwrap_or_else(|| format!("Waiting for {name}'s screen…"))
 }
 
 /// A decoded BGRA picture from a viewer thread, made drawable there.
@@ -103,8 +132,16 @@ impl invid_core::share::Presenter for Presenter {
         }
     }
     fn close(&self, id: u64) {
-        if let Ok(mut tiles) = self.tiles.lock() {
-            tiles.remove(&id);
+        if let Ok(mut tiles) = self.tiles.lock()
+            && let Some(user) = tiles.remove(&id)
+        {
+            set_failure(user, None);
+        }
+    }
+    fn failed(&self, id: u64, why: Option<&str>) {
+        let user = self.tiles.lock().ok().and_then(|t| t.get(&id).copied());
+        if let Some(user) = user {
+            set_failure(user, why);
         }
     }
 }
@@ -654,7 +691,7 @@ impl Stage {
                     .justify_center()
                     .text_size(theme::TEXT_BODY)
                     .text_color(theme::TEXT_3)
-                    .child(format!("Waiting for {name}'s screen…"))
+                    .child(waiting_text(user, &name))
                     .when(controls, |d| d.child(bar))
                     .into_any_element(),
             });
@@ -790,7 +827,7 @@ impl Render for Stage {
                         .p(theme::sp(12.))
                         .text_size(theme::TEXT_META)
                         .text_color(theme::TEXT_3)
-                        .child(format!("Waiting for {name}'s screen…")),
+                        .child(waiting_text(user, &name)),
                 });
             let caption = div()
                 .absolute()
@@ -1018,6 +1055,22 @@ mod tests {
         assert_eq!(fitted(wide, room), (px(1280.), px(720.)));
         let tall = gpui::size(gpui::DevicePixels(1000), gpui::DevicePixels(1000));
         assert_eq!(fitted(tall, room), (px(800.), px(800.)));
+    }
+
+    #[test]
+    fn a_share_that_cant_be_shown_says_why_instead_of_waiting() {
+        let user = 9_000_002;
+        assert_eq!(waiting_text(user, "Sam"), "Waiting for Sam's screen…");
+        let before = generation();
+        set_failure(user, Some("The video codec couldn't start: no library"));
+        assert!(generation() > before);
+        assert_eq!(
+            waiting_text(user, "Sam"),
+            "This screen share can't be shown. The video codec couldn't start: no library"
+        );
+        // A picture again: waiting for the next.
+        set_failure(user, None);
+        assert_eq!(waiting_text(user, "Sam"), "Waiting for Sam's screen…");
     }
 
     #[test]
