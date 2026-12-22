@@ -22,11 +22,13 @@ zeroize = "1"
 unicode-segmentation = "=1.14.0"
 gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
 tempfile = "3"
+# Windows' taskbar and hotkey hooks; its hotkey rules are plain code, which
+# the Hotkeys tab reads on every system.
+invid-taskbar = { path = "../taskbar" }
 
 # The window's handle, for the engine's share window (src/screens/voice/stage.rs).
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
-invid-taskbar = { path = "../taskbar" }
 tray-icon = { version = "=0.27.0", default-features = false }
 windows-registry = "=0.6.1"
 

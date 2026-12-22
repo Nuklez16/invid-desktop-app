@@ -136,6 +136,57 @@ pub fn lock_key(keys: &str) -> bool {
     matches!(key_of(keys), "CapsLock" | "ScrollLock" | "NumLock")
 }
 
+/// What a bound lock key's note under its row says, on Windows, where the
+/// hooks keep the key from Windows (`invid_taskbar::hotkeys`). `None` for
+/// other keys. `bound` is every bound combination, `on` whether the lock
+/// is on now.
+pub fn lock_note(keys: &str, bound: &[&str], on: bool) -> Option<String> {
+    use invid_taskbar::hotkeys::{CONTROL, SHIFT, parse, pass_modifiers};
+    if !lock_key(keys) {
+        return None;
+    }
+    let key = key_of(keys);
+    let (name, job) = lock_job(key);
+    let mods = bound
+        .iter()
+        .filter(|b| key_of(b) == key)
+        .filter_map(|b| parse(b))
+        .map(|(m, _)| m);
+    let mut note = match pass_modifiers(mods) {
+        Some(SHIFT) => format!("Shift + {name} still {job}."),
+        Some(m) if m == CONTROL | SHIFT => format!("Ctrl + Shift + {name} still {job}."),
+        _ => format!("While these keys are bound, {name} can't be switched."),
+    };
+    if on {
+        note.push_str(&format!(" {name} is on now."));
+    }
+    Some(note)
+}
+
+/// A lock key's name and what it does ("turns capitals on and off").
+pub fn lock_job(key: &str) -> (&'static str, &'static str) {
+    match key {
+        "NumLock" => ("Num Lock", "turns the number pad on and off"),
+        "ScrollLock" => ("Scroll Lock", "toggles Scroll Lock"),
+        _ => ("Caps Lock", "turns capitals on and off"),
+    }
+}
+
+/// A lock key's Windows virtual key ("CapsLock" is 0x14).
+pub fn lock_virtual_key(key: &str) -> Option<u16> {
+    lock_key(key)
+        .then(|| invid_taskbar::hotkeys::parse(key_of(key)))
+        .flatten()
+        .map(|(_, vk)| vk)
+}
+
+/// Whether the global-hotkey crate grabs this combination's own key on
+/// X11. It grabs F1 for Num Lock, so Num Lock is left to the window.
+#[cfg_attr(windows, allow(dead_code))]
+fn x11_grabs(keys: &str) -> bool {
+    key_of(keys) != "NumLock"
+}
+
 #[cfg_attr(windows, allow(dead_code))]
 struct Grab {
     manager: GlobalHotKeyManager,
@@ -156,6 +207,8 @@ impl Drop for Grab {
 pub struct Hotkeys {
     bound: Vec<(String, HotkeyAction)>,
     global: bool,
+    /// Lock keys that still switch their lock while bound (Windows).
+    keep_locks: Vec<String>,
     grab: Option<Grab>,
     /// Windows' keyboard and mouse hooks, and the task that runs what they
     /// hear.
@@ -203,7 +256,10 @@ impl Hotkeys {
         {
             bound.push((ptt_key.to_owned(), HotkeyAction::PushToTalk));
         }
-        if bound == self.bound && settings.global_hotkeys == self.global {
+        if bound == self.bound
+            && settings.global_hotkeys == self.global
+            && settings.keep_locks == self.keep_locks
+        {
             return;
         }
         let released = self.release();
@@ -220,6 +276,7 @@ impl Hotkeys {
         }
         self.bound = bound;
         self.global = settings.global_hotkeys;
+        self.keep_locks = settings.keep_locks.clone();
         self.grab = None;
         #[cfg(windows)]
         {
@@ -253,7 +310,7 @@ impl Hotkeys {
     /// Binds every combination through Windows' keyboard and mouse hooks.
     #[cfg(windows)]
     fn bind_hooks(&mut self, cx: &mut Context<VoiceSession>) {
-        use invid_taskbar::hotkeys::{Combo, Hook, parse};
+        use invid_taskbar::hotkeys::{Combo, Hook, Tracker, parse};
         let mut combos = Vec::new();
         let mut actions = Vec::new();
         for (keys, action) in &self.bound {
@@ -273,7 +330,8 @@ impl Hotkeys {
         let (send, mut heard) = futures_channel::mpsc::unbounded();
         let hook = (!combos.is_empty())
             .then(|| {
-                Hook::start(combos, move |index, pressed| {
+                let kept = self.keep_locks.iter().filter_map(|k| lock_virtual_key(k));
+                Hook::start(Tracker::new(combos).keeping(kept), move |index, pressed| {
                     let _ = send.unbounded_send((index, pressed));
                 })
             })
@@ -319,7 +377,7 @@ impl Hotkeys {
         }
         for k in combinations {
             match k.parse::<HotKey>() {
-                Ok(h) if manager.register(h).is_ok() => {
+                Ok(h) if x11_grabs(k) && manager.register(h).is_ok() => {
                     keys.push(h);
                     ids.extend(
                         self.bound
@@ -736,6 +794,53 @@ impl VoiceSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bound_lock_key_says_how_to_switch_its_lock() {
+        assert_eq!(
+            lock_note("CapsLock", &["CapsLock", "Control+KeyM"], false).as_deref(),
+            Some("Shift + Caps Lock still turns capitals on and off.")
+        );
+        assert_eq!(
+            lock_note("CapsLock", &["CapsLock"], true).as_deref(),
+            Some("Shift + Caps Lock still turns capitals on and off. Caps Lock is on now.")
+        );
+        assert_eq!(
+            lock_note("Alt+NumLock", &["Alt+NumLock"], false).as_deref(),
+            Some("Shift + Num Lock still turns the number pad on and off.")
+        );
+        assert_eq!(
+            lock_note("ScrollLock", &["ScrollLock"], true).as_deref(),
+            Some("Shift + Scroll Lock still toggles Scroll Lock. Scroll Lock is on now.")
+        );
+        // Shift + Caps Lock is a binding: Ctrl + Shift + Caps Lock switches.
+        for keys in ["Shift+CapsLock", "CapsLock"] {
+            assert_eq!(
+                lock_note(keys, &["Shift+CapsLock", "CapsLock"], false).as_deref(),
+                Some("Ctrl + Shift + Caps Lock still turns capitals on and off.")
+            );
+        }
+        assert_eq!(
+            lock_note(
+                "Shift+CapsLock",
+                &["Shift+CapsLock", "Control+Shift+CapsLock"],
+                false
+            )
+            .as_deref(),
+            Some("While these keys are bound, Caps Lock can't be switched.")
+        );
+        assert_eq!(lock_note("F8", &["F8"], true), None);
+        assert_eq!(lock_virtual_key("Shift+CapsLock"), Some(0x14));
+        assert_eq!(lock_virtual_key("NumLock"), Some(0x90));
+        assert_eq!(lock_virtual_key("F8"), None);
+    }
+
+    #[test]
+    fn num_lock_is_not_grabbed_on_x11() {
+        // global-hotkey 0.8 grabs F1 for it.
+        assert!(!x11_grabs("NumLock") && !x11_grabs("Control+NumLock"));
+        assert!(x11_grabs("CapsLock") && x11_grabs("F1") && x11_grabs("ScrollLock"));
+    }
 
     #[test]
     fn lock_hotkeys_capture_match_and_release() {

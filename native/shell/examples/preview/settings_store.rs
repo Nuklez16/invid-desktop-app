@@ -53,6 +53,22 @@ impl Sample {
         ];
     }
 
+    /// Push to talk on Caps Lock; mute on Num Lock, which keeps its lock.
+    pub fn lock_keys(&mut self) {
+        let voice = self.voice.get_mut();
+        voice.hotkeys = vec![
+            Hotkey {
+                action: HotkeyAction::PushToTalk,
+                keys: "CapsLock".into(),
+            },
+            Hotkey {
+                action: HotkeyAction::ToggleMute,
+                keys: "NumLock".into(),
+            },
+        ];
+        voice.set_keep_lock("NumLock", true);
+    }
+
     /// 30: an added pack, chosen.
     pub fn tournament_pack(&mut self) {
         self.packs
