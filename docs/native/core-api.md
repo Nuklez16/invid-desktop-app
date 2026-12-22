@@ -94,4 +94,4 @@ for `examples/community_probe.rs` only.
 | Watching several shares | `Command::Watch` for the main one; `Command::Tile { user, area }` for more (`ShareView::tiles`) |
 | Share quality on a bad connection (new) | `ShareView::sending` (`Sending`: kbps, fps, height now and as chosen, ladder `level`, `reason` `Reduced::{Upload, Viewers}`; `reduced()` for "Reduced for connection"); the engine's ladder in `engine/src/share/ladder.rs` |
 | How watched shares arrive (new) | `ShareView::arriving`: sharer → `Arriving { fps, loss_tenths, delay_ms }`, each second |
-| Keyframe requests and receiver reports (new) | Engine only, on servers with `share.feedback` (`local.config` `shareFeedback`); `engine/src/share/feedback.rs` |
+| Keyframe requests and receiver reports (new) | Engine only, on servers with `share.feedback` (`local.config` `shareFeedback`); `engine/src/share/feedback.rs`. This app declares `share.keyframe` in `client.caps` there; only while every other member of the channel lists it (`shareKeyframePeers`) does the encoder drop its 2 s rebuild for requested IDRs and one every 10 s, so viewers on older apps never wait long for a picture |

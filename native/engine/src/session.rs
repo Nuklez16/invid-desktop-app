@@ -60,6 +60,10 @@ struct Config {
     /// The server relays share keyframe requests and reports (`share.feedback`).
     #[serde(default)]
     share_feedback: bool,
+    /// Everyone else in the channel declared `share.keyframe` (they ask
+    /// for keyframes): the encoder may drop its 2 s rebuild.
+    #[serde(default)]
+    share_keyframe_peers: bool,
     input_id: String,
     output_id: String,
     /// Developer statistics: timing figures in native.stats in release builds too.
@@ -1151,9 +1155,11 @@ impl State {
     /// server with `share.feedback`.
     fn flush(&mut self, control: &mpsc::Sender<String>) {
         let feedback = self.config.as_ref().is_some_and(|c| c.share_feedback);
+        let viewers_ask = (self.config.as_ref()).is_some_and(|c| c.share_keyframe_peers);
         let requests = match self.sending() {
             Some((audio, _)) => {
                 audio.shares.feedback = feedback;
+                audio.shares.viewers_ask = viewers_ask;
                 audio.shares.poll(Instant::now());
                 audio.shares.take_requests()
             }
