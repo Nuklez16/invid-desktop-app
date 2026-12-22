@@ -11,7 +11,7 @@ zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.28"
-windows = { version = "0.62", features = ["Win32_Media_MediaFoundation","Win32_System_Com","Win32_UI_WindowsAndMessaging","Win32_Graphics_Gdi","Win32_System_Threading"] }
+windows = { version = "0.62", features = ["Win32_Media_MediaFoundation","Win32_System_Com","Win32_System_Ole","Win32_System_Variant","Win32_UI_WindowsAndMessaging","Win32_Graphics_Gdi","Win32_System_Threading"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation","Win32_Security_Cryptography"] }
 
 # Audio through PulseAudio's API (pulse.rs), which PipeWire also serves; the
@@ -29,6 +29,8 @@ sha2 = "0.11"
 # Screen share video (video_linux.rs): Cisco's OpenH264 binary, loaded at run
 # time and checked against its known SHA-256. Never compiled in.
 openh264 = { version = "0.9", default-features = false, features = ["libloading"] }
+# Its encoder parameters (`SEncParamExt`), to set the keyframe's QP.
+openh264-sys2 = { version = "0.9", default-features = false, features = ["libloading"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 openh264 = { version = "0.9", default-features = false, features = ["libloading"] }

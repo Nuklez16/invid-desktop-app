@@ -829,6 +829,75 @@ pub fn quality_text(q: &Quality) -> String {
     parts.join(" · ")
 }
 
+/// This device's own connection while in voice: the engine's round trip
+/// and packet loss, refreshed every second, else the server's `quality`
+/// figures for this person (every 5 seconds). Loss is the worse of sending
+/// and receiving, as the server counts it, to one decimal.
+pub fn own_quality(view: &View) -> Option<Quality> {
+    view.voice.channel.as_ref()?;
+    let server = view.community.quality.get(&view.board.standing.me);
+    let ping = view.voice.rtt_ms.or(server.and_then(|q| q.ping));
+    let loss = (view.community.stats.as_ref())
+        .map(|s| s.loss_sent.max(s.loss_received) as f32)
+        .or(server.and_then(|q| q.loss))
+        .map(|l| (l * 10.).round() / 10.);
+    (ping.is_some() || loss.is_some()).then_some(Quality { ping, loss })
+}
+
+/// How long the connection must be poor before the voice bar says
+/// "Unstable connection", and fair or better before it stops.
+pub const UNSTABLE_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether the voice bar says "Unstable connection": once this device's
+/// connection has been poor (one bar of [`signal_level`]) for
+/// [`UNSTABLE_AFTER`] running, until it has been fair or better as long.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Unstable {
+    shown: bool,
+    /// Since when the figures have said the other thing.
+    turning: Option<std::time::Instant>,
+    /// The figures last seen, for the tooltip.
+    pub last: Option<Quality>,
+}
+
+impl Unstable {
+    /// Takes the figures at `now` (`None` outside voice or before any) and
+    /// returns whether the notice shows.
+    pub fn observe(&mut self, q: Option<Quality>, now: std::time::Instant) -> bool {
+        let poor = signal_level(q.as_ref()) == Some(1);
+        if q.is_none() {
+            // Out of voice: nothing to say, at once.
+            self.shown = false;
+            self.turning = None;
+        } else if poor == self.shown {
+            self.turning = None;
+        } else {
+            let since = *self.turning.get_or_insert(now);
+            if now.duration_since(since) >= UNSTABLE_AFTER {
+                self.shown = poor;
+                self.turning = None;
+            }
+        }
+        self.last = q;
+        self.shown
+    }
+
+    pub fn shown(&self) -> bool {
+        self.shown
+    }
+}
+
+/// The voice bar's notice tooltip: "Ping 310 ms · 7% packet loss. Voice
+/// and screen shares may break up."
+pub fn unstable_text(q: &Quality) -> String {
+    let figures = quality_text(q);
+    if figures.is_empty() {
+        "Voice and screen shares may break up.".into()
+    } else {
+        format!("{figures}. Voice and screen shares may break up.")
+    }
+}
+
 fn trim_float(v: f32) -> String {
     let s = format!("{v}");
     s.strip_suffix(".0").map(str::to_owned).unwrap_or(s)
@@ -965,6 +1034,15 @@ pub fn tidy<A>(entries: Vec<MenuEntry<A>>) -> Vec<MenuEntry<A>> {
     out
 }
 
+/// "after 15 min": how long idle before the AFK channel, in Channel info.
+pub fn afk_after(minutes: u32) -> String {
+    match minutes {
+        60 => "after 1 hour".into(),
+        m if m > 60 && m % 60 == 0 => format!("after {} hours", m / 60),
+        m => format!("after {m} min"),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChannelAction {
     MarkRead,
@@ -976,6 +1054,8 @@ pub enum ChannelAction {
     Edit,
     Permissions,
     MakeDefault,
+    MakeAfk,
+    StopAfk,
     Delete,
 }
 
@@ -986,6 +1066,11 @@ pub struct ChannelMenu {
     pub service_running: bool,
     pub manage: bool,
     pub is_default: bool,
+    /// The server has an AFK channel to offer (`channel.afk`).
+    pub afk_feature: bool,
+    /// This is the server's AFK channel.
+    pub is_afk: bool,
+    pub has_password: bool,
     /// It has unread messages or mentions.
     pub unread: bool,
     /// Muted on this computer: no notifications and no unread count.
@@ -1039,11 +1124,41 @@ pub fn channel_menu(c: &ChannelMenu) -> Vec<MenuEntry<ChannelAction>> {
         out.push(item(ChannelAction::Edit, "edit", "Edit channel"));
         out.push(item(ChannelAction::Permissions, "lock", "Permissions"));
         if c.voice && !c.is_default {
-            out.push(item(
-                ChannelAction::MakeDefault,
-                "star",
-                "Make default channel",
-            ));
+            out.push(MenuEntry::Item {
+                action: ChannelAction::MakeDefault,
+                icon: "star",
+                label: "Make default channel".into(),
+                danger: false,
+                disabled: c.is_afk,
+                hint: c.is_afk.then(|| "AFK channel".into()),
+            });
+        }
+        if c.voice && c.afk_feature {
+            if c.is_afk {
+                out.push(item(
+                    ChannelAction::StopAfk,
+                    "bedtime",
+                    "Stop using as AFK channel",
+                ));
+            } else {
+                // The server refuses the default channel and a channel with
+                // a password; say which instead of hiding it.
+                let why = if c.is_default {
+                    Some("Default channel")
+                } else if c.has_password {
+                    Some("Has a password")
+                } else {
+                    None
+                };
+                out.push(MenuEntry::Item {
+                    action: ChannelAction::MakeAfk,
+                    icon: "bedtime",
+                    label: "Make AFK channel".into(),
+                    danger: false,
+                    disabled: why.is_some(),
+                    hint: why.map(Into::into),
+                });
+            }
         }
         if !c.is_default {
             out.push(danger(ChannelAction::Delete, "delete", "Delete channel"));
@@ -1682,6 +1797,7 @@ mod members_panel_tests {
             avatar: None,
             away_message: String::new(),
             timeout_until: None,
+            caps: Vec::new(),
         }
     }
 
@@ -2019,6 +2135,7 @@ mod tests {
             avatar: None,
             away_message: String::new(),
             timeout_until: None,
+            caps: Vec::new(),
         }
     }
 
@@ -2071,6 +2188,51 @@ mod tests {
         assert_eq!(
             signal_label(&q(Some(42), Some(0.5))).unwrap(),
             "Connection good: Ping 42 ms · 0.5% packet loss"
+        );
+    }
+
+    #[test]
+    fn the_unstable_notice_waits_five_seconds_each_way() {
+        use std::time::{Duration, Instant};
+        let q = |ping, loss| {
+            Some(Quality {
+                ping: Some(ping),
+                loss: Some(loss),
+            })
+        };
+        let t0 = Instant::now();
+        let at = |s: f32| t0 + Duration::from_secs_f32(s);
+        let mut u = Unstable::default();
+        assert!(!u.observe(q(40, 0.), at(0.)));
+        // Poor for under 5 s, with a good second between: nothing.
+        for s in 1..5 {
+            assert!(!u.observe(q(310, 7.), at(s as f32)));
+        }
+        assert!(!u.observe(q(40, 4.9), at(5.)));
+        assert!(!u.observe(q(260, 0.), at(6.)));
+        assert!(!u.observe(q(40, 5.), at(10.9)));
+        // Poor 5 s running (ping or loss).
+        assert!(u.observe(q(40, 5.), at(11.)));
+        assert_eq!(u.last, q(40, 5.));
+        // Fair counts as better; a poor second starts the wait again.
+        assert!(u.observe(q(130, 1.), at(12.)));
+        assert!(u.observe(q(40, 0.), at(16.)));
+        assert!(u.observe(q(300, 0.), at(16.5)));
+        assert!(u.observe(q(40, 0.), at(17.)));
+        assert!(u.observe(q(40, 0.), at(21.9)));
+        assert!(!u.observe(q(40, 0.), at(22.)));
+        // Out of voice clears it at once.
+        for s in 30..=35 {
+            u.observe(q(400, 20.), at(s as f32));
+        }
+        assert!(u.shown());
+        assert!(!u.observe(None, at(36.)));
+        assert_eq!(
+            unstable_text(&Quality {
+                ping: Some(310),
+                loss: Some(7.)
+            }),
+            "Ping 310 ms · 7% packet loss. Voice and screen shares may break up."
         );
     }
 
@@ -2191,6 +2353,9 @@ mod tests {
             service_running: true,
             manage: false,
             is_default: false,
+            afk_feature: false,
+            is_afk: false,
+            has_password: false,
             unread: false,
             muted: false,
         };
@@ -2290,6 +2455,83 @@ mod tests {
         };
         assert!(greyed(&channel_menu(&c)));
         assert!(!greyed(&channel_menu(&ChannelMenu { unread: true, ..c })));
+        // The AFK channel, on servers that have one, for managers only.
+        let afk = ChannelMenu {
+            manage: true,
+            afk_feature: true,
+            ..c
+        };
+        assert!(actions(&channel_menu(&afk)).contains(&MakeAfk));
+        assert!(
+            !actions(&channel_menu(&ChannelMenu {
+                manage: false,
+                ..afk
+            }))
+            .contains(&MakeAfk)
+        );
+        assert!(
+            !actions(&channel_menu(&ChannelMenu {
+                voice: false,
+                ..afk
+            }))
+            .contains(&MakeAfk)
+        );
+        assert!(
+            !actions(&channel_menu(&ChannelMenu {
+                afk_feature: false,
+                ..afk
+            }))
+            .contains(&MakeAfk)
+        );
+        let entry = |m: Vec<MenuEntry<ChannelAction>>, wanted: ChannelAction| {
+            m.into_iter().find_map(|e| match e {
+                MenuEntry::Item {
+                    action,
+                    disabled,
+                    hint,
+                    ..
+                } if action == wanted => Some((disabled, hint)),
+                _ => None,
+            })
+        };
+        assert_eq!(entry(channel_menu(&afk), MakeAfk), Some((false, None)));
+        assert_eq!(
+            entry(
+                channel_menu(&ChannelMenu {
+                    is_default: true,
+                    ..afk
+                }),
+                MakeAfk
+            ),
+            Some((true, Some("Default channel".into())))
+        );
+        assert_eq!(
+            entry(
+                channel_menu(&ChannelMenu {
+                    has_password: true,
+                    ..afk
+                }),
+                MakeAfk
+            ),
+            Some((true, Some("Has a password".into())))
+        );
+        let on = channel_menu(&ChannelMenu {
+            is_afk: true,
+            ..afk
+        });
+        assert!(actions(&on).contains(&StopAfk) && !actions(&on).contains(&MakeAfk));
+        assert_eq!(
+            entry(on, MakeDefault),
+            Some((true, Some("AFK channel".into())))
+        );
+    }
+
+    #[test]
+    fn afk_timeouts_read_naturally() {
+        assert_eq!(afk_after(15), "after 15 min");
+        assert_eq!(afk_after(90), "after 90 min");
+        assert_eq!(afk_after(60), "after 1 hour");
+        assert_eq!(afk_after(240), "after 4 hours");
     }
 
     #[test]

@@ -2,9 +2,10 @@
 mod manage;
 pub(crate) use manage::refusal;
 pub use manage::{
-    CATEGORY_ICONS, CHANNEL_PERMISSIONS, Change, ChangeResult, ChannelEdit, ChannelFile,
-    ChannelFiles, FileLimit, FileTransfer, FileUploader, Kind, NumberField, Override, PASSWORD_MAX,
-    Setup, TextField, UploadProgress, channel_password, upload_progress,
+    AFK_MINUTES_DEFAULT, AFK_MINUTES_MAX, CATEGORY_ICONS, CHANNEL_PERMISSIONS, Change, ChangeKind,
+    ChangeResult, ChannelEdit, ChannelFile, ChannelFiles, FileLimit, FileTransfer, FileUploader,
+    Kind, NumberField, Override, PASSWORD_MAX, Setup, TextField, UploadProgress, channel_password,
+    upload_progress,
 };
 
 use crate::session::{Connected, Error};
@@ -37,6 +38,12 @@ struct Channel {
     /// The server never sends the password itself, only that there is one.
     #[serde(default)]
     has_password: bool,
+    /// The server's one AFK channel (`channel.afk`), and its timeout.
+    #[serde(default)]
+    is_afk: bool,
+    /// Read leniently: an odd value means the default, not a bad list.
+    #[serde(default)]
+    afk_minutes: Value,
 }
 #[derive(Deserialize)]
 struct Category {
@@ -58,6 +65,9 @@ pub struct Details {
     pub audio_mode: Option<ChannelAudio>,
     /// A voice channel that asks for a password to join (`channel.password`).
     pub has_password: bool,
+    /// The server's AFK channel (`channel.afk`): minutes idle before
+    /// someone is moved here. `None` on every other channel.
+    pub afk: Option<u32>,
     pub can_manage_files: bool,
     pub can_upload_files: bool,
     pub overrides: Vec<Override>,
@@ -151,6 +161,13 @@ pub(crate) fn snapshot(hello: &Value, events: &[Value]) -> Result<Vec<Row>, Erro
             screenshare: ch.screenshare,
             audio_mode: ch.audio_mode,
             has_password: ch.has_password && ch.kind == Kind::Voice,
+            afk: (ch.is_afk && ch.kind == Kind::Voice).then(|| {
+                ch.afk_minutes
+                    .as_u64()
+                    .and_then(|m| u32::try_from(m).ok())
+                    .filter(|m| (1..=AFK_MINUTES_MAX).contains(m))
+                    .unwrap_or(AFK_MINUTES_DEFAULT)
+            }),
             can_manage_files: keys.contains("text.manage"),
             can_upload_files: keys.contains("text.attach"),
             overrides: overrides.remove(&ch.id).unwrap_or_default(),
@@ -243,6 +260,21 @@ mod tests {
         assert!(matches!(&rows[1], Row::Voice { details, .. } if details.has_password));
         assert!(matches!(&snapshot(&hello, &[]).unwrap()[1],
             Row::Voice { details, .. } if !details.has_password));
+        // The AFK channel and its timeout; a voice channel only, and an odd
+        // timeout reads as the default.
+        let mut afk = hello.clone();
+        afk["channels"][0]["isAfk"] = json!(true);
+        afk["channels"][0]["afkMinutes"] = json!(30);
+        let rows = snapshot(&afk, &[]).unwrap();
+        assert!(matches!(&rows[1], Row::Voice { details, .. } if details.afk == Some(30)));
+        afk["channels"][0]["afkMinutes"] = json!("soon");
+        let rows = snapshot(&afk, &[]).unwrap();
+        assert!(matches!(&rows[1], Row::Voice { details, .. } if details.afk == Some(15)));
+        afk["channels"][0]["kind"] = json!("text");
+        let rows = snapshot(&afk, &[]).unwrap();
+        assert!(matches!(&rows[1], Row::Text { details, .. } if details.afk.is_none()));
+        assert!(matches!(&snapshot(&hello, &[]).unwrap()[1],
+            Row::Voice { details, .. } if details.afk.is_none()));
         let duplicate = hello["channels"][0].clone();
         hello["channels"].as_array_mut().unwrap().push(duplicate);
         assert!(snapshot(&hello, &[]).is_err());

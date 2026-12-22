@@ -52,6 +52,7 @@ Links added while something is playing wait in **Up next**, under the player. Wh
 ## Good to know
 
 - Each person watches through YouTube's or SoundCloud's own player, so ads and sign-in rules are theirs, and everyone may see different ads. After an ad, the player catches up with the others.
+- Everyone stays within about a second of the person in control. A YouTube video that falls a little behind or ahead plays slightly faster or slower for a few seconds to catch up; further off, or on SoundCloud, it jumps to the right place. If your player stops to load, it catches up as soon as it plays again.
 - Some videos can't be played outside YouTube, at their owner's choice. The card shows that, and the person in control can skip.
 - The voice server only passes on the link, its title and where playback is. It keeps nothing, and a session ends if the server restarts.
 - Watch together needs a voice server version that has it, and the **Watch together** permission in that channel, which everyone has unless an admin turns it off.

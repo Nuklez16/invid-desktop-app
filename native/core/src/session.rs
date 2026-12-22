@@ -107,6 +107,9 @@ pub struct Connected {
     pub(crate) kept: Option<(bool, bool)>,
     /// Text epoch secrets this computer holds for the account.
     pub(crate) epochs: std::collections::HashMap<(String, u64), crate::e2ee::Secret>,
+    /// In: the Server log of the last session of this feed, to carry on.
+    /// Out: this session's, when it ended.
+    pub(crate) log: Option<crate::moderation::Carried>,
 }
 
 impl Verified<'_> {
@@ -232,6 +235,7 @@ impl Pending {
                 first: true,
                 kept: None,
                 epochs: Default::default(),
+                log: None,
             })
         })
         .await
@@ -247,6 +251,19 @@ fn lenient_avatar<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Strin
 fn lenient_away<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     let v = serde_json::Value::deserialize(d)?;
     Ok(crate::community::display(&v, crate::community::AWAY_MAX))
+}
+
+/// Capability names: up to 16 short printable names; anything else is dropped.
+fn lenient_caps<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c.as_str())
+        .filter(|c| (1..=32).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_graphic()))
+        .take(16)
+        .map(str::to_owned)
+        .collect())
 }
 
 fn lenient_time<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
@@ -281,6 +298,10 @@ pub struct Member {
     /// When their time-out ends (ms since the epoch), or None.
     #[serde(default, deserialize_with = "lenient_time")]
     pub timeout_until: Option<u64>,
+    /// What their app declared it can do (`client.caps`), such as
+    /// `voice.red`. Servers without the feature send none.
+    #[serde(default, deserialize_with = "lenient_caps")]
+    pub caps: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -490,6 +511,8 @@ impl Feed {
         let mut rejoin_password = None;
         // Mute and deafen as the last session left them, for the next.
         let mut kept = None;
+        // The Server log goes on from one session to the next.
+        let mut carried = None;
         let job = runtime.spawn(async move {
             let stop = async move {
                 let Some(mut stopping) = stopping else {
@@ -532,6 +555,7 @@ impl Feed {
                         peer.rejoin = rejoin.take();
                         peer.rejoin_password = rejoin_password.take();
                         peer.kept = kept.take();
+                        peer.log = carried.take();
                         let result = tokio::select! {
                             biased;
                             _ = &mut stop=>Ok(()),
@@ -542,6 +566,7 @@ impl Feed {
                         rejoin = peer.rejoin.take();
                         rejoin_password = peer.rejoin_password.take();
                         kept = peer.kept.take();
+                        carried = peer.log.take();
                         match result {
                             Ok(()) => return,
                             Err(error) => error,
@@ -579,6 +604,9 @@ impl Feed {
                 if let Error::Closing(message) = &error {
                     *waits.restarting.lock().unwrap_or_else(|p| p.into_inner()) =
                         Some(message.clone());
+                }
+                if let Some(carried) = carried.as_mut() {
+                    carried.log.reconnecting(waiting.number());
                 }
                 if tx
                     .send(Some(Update::Reconnecting(waiting.number())))

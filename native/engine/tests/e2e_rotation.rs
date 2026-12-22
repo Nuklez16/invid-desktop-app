@@ -62,6 +62,8 @@ struct Server {
     id: String,
     cert: CertificateDer<'static>,
     initial_key: String,
+    /// The default voice channel, for a control plane whose hello lists none.
+    lobby: String,
 }
 
 impl Server {
@@ -92,6 +94,7 @@ impl Server {
                 .unwrap()
                 .into_owned(),
             initial_key: ready["initialKey"].as_str().unwrap().into(),
+            lobby: ready["lobby"].as_str().unwrap_or_default().into(),
         })
     }
 
@@ -114,7 +117,18 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        drop(self.io.lock().map(|mut io| io.0.flush()));
+        // Asked to stop, the script stops what it started (with
+        // INVID_VOICE_NATIVE, an invid-control process) before exiting.
+        drop(self.io.lock().map(|mut io| {
+            let _ = writeln!(io.0, "{}", json!({"op":"stop"}));
+            io.0.flush()
+        }));
+        for _ in 0..50 {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -200,6 +214,8 @@ struct Client {
     stats: Arc<Mutex<Value>>,
     _task: JoinHandle<Result<()>>,
     lobby: String,
+    /// The server's optional features, from hello.
+    features: Vec<String>,
 }
 
 impl Client {
@@ -283,9 +299,20 @@ impl Client {
             stats,
             _task: task,
             lobby: String::new(),
+            features: Vec::new(),
         };
         let hello = client.next(|f| f["event"] == "hello").await;
-        client.lobby = hello["channels"][0]["id"].as_str().expect("a channel").to_owned();
+        client.lobby = hello["channels"][0]["id"]
+            .as_str()
+            .unwrap_or(&server.lobby)
+            .to_owned();
+        assert!(!client.lobby.is_empty(), "no channel: {hello}");
+        client.features = hello["features"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|f| f.as_str().map(str::to_owned))
+            .collect();
         let key = SigningKey::from_bytes(&B64.decode(&client.seed).unwrap().try_into().unwrap());
         let signed = format!(
             "invid-device-proof-v2\n{}",
@@ -325,13 +352,21 @@ impl Client {
     }
 
     async fn join(&mut self, channel: &str) {
+        self.join_with(channel, json!({})).await
+    }
+
+    /// Joins with further `local.config` fields.
+    async fn join_with(&mut self, channel: &str, extra: Value) {
         let joined = self.ask(json!({"op":"channel.join","channelId":channel})).await;
         assert_eq!(joined["ok"], true, "{joined}");
-        let config = json!({"op":"local.config","channelId":channel,"muted":false,"deafened":false,
+        let mut config = json!({"op":"local.config","channelId":channel,"muted":false,"deafened":false,
             "mayTalk":true,"held":false,"pushMuted":false,"transmit":"continuous","sensitivity":-50,
             "voiceReleaseMs":300,"pttReleaseMs":100,"noiseSuppression":false,"echoCancellation":false,
             "autoGainControl":false,"outputVolume":1.0,"userVolume":{},"mutedUsers":[],"quietShares":[],
             "quietAll":false,"inputId":"","outputId":""});
+        for (key, value) in extra.as_object().into_iter().flatten() {
+            config[key] = value.clone();
+        }
         self.local.send(Input::Local(config.to_string())).await.unwrap();
     }
 
@@ -661,4 +696,111 @@ async fn latency_from_microphone_to_playout() {
         std::env::remove_var("INVID_TEST_TICK_US");
         std::env::remove_var("INVID_TEST_ONE_BLOCK");
     }
+}
+
+/// The relay's loss rig (`INVID_TEST_LOSS`, a test build of the server)
+/// and the variables this test sets, cleared again when it ends.
+struct TestEnv(&'static [&'static str]);
+impl TestEnv {
+    /// Safety: tests in this file run one at a time (`SERIAL`).
+    fn set(vars: &'static [(&'static str, &'static str)]) -> Self {
+        static NAMES: [&str; 4] =
+            ["INVID_TEST_LOSS", "INVID_TEST_LOSS_KINDS", "INVID_TEST_UPLINK_LOSS", "INVID_TEST_JITTER_MS"];
+        for (name, value) in vars {
+            unsafe { std::env::set_var(name, value) };
+        }
+        Self(&NAMES)
+    }
+}
+impl Drop for TestEnv {
+    fn drop(&mut self) {
+        for name in self.0 {
+            unsafe { std::env::remove_var(name) };
+        }
+    }
+}
+
+/// Voice redundancy end to end: with RED on, each voice datagram carries
+/// the frame before it. It must pass the relay's per-datagram size bound
+/// and rate limit for the grant, so the listener hears every frame. Where
+/// the server lists `voice.red`, both clients declare it (`client.caps`)
+/// and presence shows it. Where the relay runs its loss rig, the listener
+/// rebuilds frames the relay dropped from the copies.
+///
+/// The sender is told it loses 15 % (INVID_TEST_UPLINK_LOSS): the rig drops
+/// datagrams after QUIC delivered them, which no sender can measure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn red_passes_the_relay_and_repairs_what_it_drops() {
+    let _serial = SERIAL.lock().await;
+    let _env = TestEnv::set(&[
+        ("INVID_TEST_UPLINK_LOSS", "15"),
+        ("INVID_TEST_LOSS", "15"),
+        ("INVID_TEST_LOSS_KINDS", "voice"),
+    ]);
+    let Some(server) = Server::start() else { return };
+    let mut ana = Client::connect(&server, 1, "ana", Voice::Honest).await;
+    let mut ben = Client::connect(&server, 2, "ben", Voice::Honest).await;
+    let lobby = ana.lobby.clone();
+    let negotiated = ana.features.iter().any(|f| f == "voice.red");
+    if negotiated {
+        for client in [&mut ana, &mut ben] {
+            let answer = client.ask(json!({"op":"client.caps","caps":["voice.red"]})).await;
+            assert_eq!(answer["ok"], true, "{answer}");
+        }
+    } else {
+        eprintln!("note: this server does not list voice.red; RED is forced on in both engines to check the relay passes it");
+    }
+    // Both read and may send RED, as the app configures them where everyone can.
+    let red = json!({"redCaps":true,"redPeers":true});
+    ana.join_with(&lobby, red.clone()).await;
+    ana.secured().await;
+    ben.join_with(&lobby, red).await;
+    ben.secured().await;
+    if negotiated {
+        // Presence lists each member's capabilities.
+        let presence = ben
+            .next(|f| {
+                f["event"] == "presence"
+                    && f["members"].as_array().is_some_and(|members| {
+                        members.len() >= 2
+                            && members.iter().all(|m| m["caps"].as_array().is_some_and(|c| c.contains(&json!("voice.red"))))
+                    })
+            })
+            .await;
+        assert!(presence["members"].is_array());
+    }
+    let speaking = ana.speak();
+    ben.hears_since(1, now_ms()).await;
+    // RED starts with the first stats second that reports the loss.
+    settle(2500).await;
+    let from = now_ms();
+    let before = ben.stats.lock().unwrap().clone();
+    settle(5000).await;
+    let to = now_ms();
+    let stats = ana.stats.lock().unwrap().clone();
+    let figures = &stats["diagnostics"];
+    assert_eq!(figures["red"], true, "{stats}");
+    let grant = figures["bitrate"].as_u64().unwrap() as u32;
+    let frame_ms = figures["frameMs"].as_u64().unwrap() as u32;
+    let expected = invid_engine::protection::red_bitrate(grant, frame_ms).expect("a grant with room for RED");
+    assert_eq!(figures["encodeBitrate"], expected, "{stats}");
+    // Every datagram is a frame of the grant or less: the relay passes them.
+    let heard = ben.heard(1).iter().filter(|f| f.at >= from && f.at < to).count();
+    let sent = ((to - from) / u64::from(frame_ms)) as usize;
+    let share = heard as f64 / sent as f64;
+    assert!(share > 0.5, "the relay dropped RED datagrams: {heard} of about {sent}");
+    let listener = ben.stats.lock().unwrap().clone();
+    let repaired = listener["diagnostics"]["redRecoveries"].as_u64().unwrap_or(0)
+        - before["diagnostics"]["redRecoveries"].as_u64().unwrap_or(0);
+    if share > 0.97 {
+        eprintln!("note: the relay dropped no voice ({heard} of about {sent} frames): no loss rig, so no repair to check");
+        let gap = ben.longest_gap(1, from, to);
+        assert!(gap <= MAX_GAP_MS, "ben stopped hearing ana for {gap} ms");
+    } else {
+        // About 15 % dropped: most single drops come back from the copies.
+        let dropped = sent.saturating_sub(heard) as u64;
+        println!("RED e2e: heard {heard} of about {sent} frames, {dropped} dropped, {repaired} rebuilt from copies");
+        assert!(repaired * 2 >= dropped, "only {repaired} of {dropped} dropped frames rebuilt: {listener}");
+    }
+    speaking.abort();
 }

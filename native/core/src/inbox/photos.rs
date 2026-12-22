@@ -232,6 +232,7 @@ impl Client for Transfer {
             bytes: bytes.into(),
             limit: 1 << 20,
             deadline: Duration::from_secs(15),
+            progress: None,
         })
         .await
     }
@@ -293,6 +294,7 @@ impl Inbox {
                         bytes: Bytes::new(),
                         limit: DOWNLOAD_BYTES,
                         deadline: Duration::from_secs(15),
+                        progress: None,
                     },
                 )
                 .await?
@@ -301,6 +303,9 @@ impl Inbox {
         })
     }
 
+    /// Uploads the photos, then sends the message with them. `progress`
+    /// hears how much of the upload has gone, `(sent, total)` bytes.
+    #[allow(clippy::too_many_arguments)]
     pub fn send_photos(
         &self,
         user: u64,
@@ -309,6 +314,7 @@ impl Inbox {
         reply: Option<u64>,
         client_id: String,
         photos: Vec<Photo>,
+        progress: Option<crate::account::UploadProgress>,
     ) -> impl Future<Output = Result<Message, Error>> + use<> {
         self.transfer(user, move |c| async move {
             thread_path(&id)?;
@@ -333,6 +339,7 @@ impl Inbox {
                     bytes,
                     limit: 65536,
                     deadline: Duration::from_secs(120),
+                    progress,
                 })
                 .await?;
             let urls = upload_urls(&upload, count)?;

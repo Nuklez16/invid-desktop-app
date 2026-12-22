@@ -155,6 +155,7 @@ mod protected {
                     "invid-e2ee-msg-sig-v1\0",
                     "invid-e2ee-file-sig-v1\0",
                     "invid-e2ee-poke-v1\0",
+                    "invid-e2ee-preview-sig-v1\0",
                 ]
                 .iter()
                 .any(|prefix| input.starts_with(prefix.as_bytes()))

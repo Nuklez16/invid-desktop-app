@@ -160,6 +160,7 @@ jobs:
           node-version: 24
       - run: cargo build --locked -p invid-core --example probe
       - run: node ../scripts/test-direct-discovery.mjs
+      - run: node watch/tests/player.mjs
       - name: Import through a disposable Secret Service
         run: |
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"

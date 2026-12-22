@@ -64,9 +64,15 @@ pub fn input(cx: &mut App) {
     }
 }
 
+/// How long since input in the app's window, or None before any.
+pub fn since_window_input(cx: &App) -> Option<Duration> {
+    cx.try_global::<LastInput>().map(|l| l.0.get().elapsed())
+}
+
+/// How long since input anywhere on the computer where the system says
+/// (`crate::idle`), else in the window; none seen yet counts as active.
 fn idle(cx: &App) -> Duration {
-    cx.try_global::<LastInput>()
-        .map_or(Duration::ZERO, |l| l.0.get().elapsed())
+    crate::idle::since_input(cx).0.unwrap_or(Duration::ZERO)
 }
 
 /// Whether a heartbeat is due, and whether it says active (the 1.0 rules:
@@ -475,6 +481,10 @@ pub struct Messenger {
     seen_sent: HashMap<String, u64>,
     /// Who is typing in each conversation, by name, and when that was said.
     pub typing: HashMap<String, (Vec<String>, Instant)>,
+    /// Messages on their way, per conversation (`outbox`).
+    pub outbox: HashMap<String, super::outbox::DmOutbox>,
+    /// Sends messages some other way than through the website: tests.
+    pub send_hook: Option<super::outbox::SendHook>,
 }
 
 /// A typing list the website did not renew is dropped after this long
@@ -583,6 +593,8 @@ impl Messenger {
             known_list: Arc::default(),
             seen_sent: HashMap::new(),
             typing: HashMap::new(),
+            outbox: HashMap::new(),
+            send_hook: None,
         }
     }
 
@@ -922,8 +934,13 @@ impl Messenger {
             crate::assets::get(crate::assets::NOTIFICATION_SOUND),
             &self.backend,
         ) {
-            b.player
-                .play_clip(clip, 0.6, &b.profile.audio_prefs().output_id);
+            // The sound pack's own direct message sound, if it has one.
+            b.player.play_direct(
+                &b.profile.sounds(),
+                clip,
+                0.6,
+                &b.profile.audio_prefs().output_id,
+            );
         }
     }
 

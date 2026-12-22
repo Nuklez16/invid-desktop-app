@@ -98,6 +98,7 @@ async fn download(c: &Transfer, url: &str) -> Result<Vec<u8>, Error> {
                         bytes: Bytes::new(),
                         limit: MAX_BYTES,
                         deadline: Duration::from_secs(30),
+                        progress: None,
                     },
                 )
                 .await?

@@ -99,6 +99,12 @@ pub fn picture(data: &[u8]) -> Result<Avatar, Error> {
     bounded(data, 64 * 1024 * 1024, 8192, PICTURE)
 }
 
+/// Decode a link preview's picture (`crate::link_preview`): up to 5 MiB
+/// and 4096 pixels a side in, scaled to at most 960 a side.
+pub(crate) fn preview_source(data: &[u8]) -> Result<Avatar, Error> {
+    bounded(data, 5 * 1024 * 1024, 4096, 960)
+}
+
 fn bounded(data: &[u8], max_bytes: usize, max_side: u32, out: u32) -> Result<Avatar, Error> {
     use image::{ImageFormat, ImageReader, Limits};
     if data.len() > max_bytes {

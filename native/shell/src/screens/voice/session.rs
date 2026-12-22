@@ -156,6 +156,16 @@ pub enum SessionEvent {
     },
 }
 
+/// How often the activity rules are checked.
+const ACTIVITY_TICK: Duration = Duration::from_secs(5);
+
+/// The activity reports on one connection (`Voice::connection`).
+struct Reports {
+    connection: u64,
+    opened: Instant,
+    last: Option<Instant>,
+}
+
 pub struct VoiceSession {
     backend: Option<Backend>,
     pub saved: Vec<Saved>,
@@ -178,6 +188,9 @@ pub struct VoiceSession {
     pub hotkeys: super::hotkeys::Hotkeys,
     generation: u64,
     task: Option<Task<()>>,
+    /// Tells a server with an AFK channel the person is active.
+    activity: Option<Task<()>>,
+    reports: Option<Reports>,
     /// The window has the focus, and the channel shown on screen.
     pub focused: bool,
     pub visible: Option<String>,
@@ -206,6 +219,12 @@ pub struct VoiceSession {
     /// The messages a fixture's screens asked the core to send.
     #[cfg(test)]
     pub asked: std::cell::RefCell<Vec<(String, invid_core::text::Write)>>,
+    /// The new messages a fixture's chat asked the core to send.
+    #[cfg(test)]
+    pub posts: std::cell::RefCell<Vec<invid_core::text::Post>>,
+    /// The messages whose link preview a fixture's chat took away.
+    #[cfg(test)]
+    pub previews_removed: std::cell::RefCell<Vec<u64>>,
     #[cfg(test)]
     pub thread_lists: std::cell::RefCell<Vec<(String, bool)>>,
     #[cfg(test)]
@@ -219,6 +238,9 @@ pub struct VoiceSession {
     pub joins: std::cell::RefCell<Vec<String>>,
     #[cfg(test)]
     pub marked: std::cell::RefCell<Vec<String>>,
+    /// The share previews opened (true) and closed, for tests.
+    #[cfg(test)]
+    pub previews: std::cell::RefCell<Vec<bool>>,
 }
 
 impl EventEmitter<SessionEvent> for VoiceSession {}
@@ -263,6 +285,8 @@ impl VoiceSession {
             sounds: None,
             generation: 0,
             task: None,
+            activity: None,
+            reports: None,
             focused: true,
             visible: None,
             quiet: false,
@@ -280,6 +304,10 @@ impl VoiceSession {
             #[cfg(test)]
             asked: Default::default(),
             #[cfg(test)]
+            posts: Default::default(),
+            #[cfg(test)]
+            previews_removed: Default::default(),
+            #[cfg(test)]
             thread_lists: Default::default(),
             #[cfg(test)]
             unpins: Default::default(),
@@ -291,6 +319,8 @@ impl VoiceSession {
             joins: Default::default(),
             #[cfg(test)]
             marked: Default::default(),
+            #[cfg(test)]
+            previews: Default::default(),
         }
     }
 
@@ -556,6 +586,45 @@ impl VoiceSession {
         self.live.is_some()
     }
 
+    /// Tells a server with an AFK channel (`channel.afk`) that the person
+    /// is active, by `crate::idle::activity_due`'s rules; nothing on others.
+    fn tell_activity(&mut self, cx: &App) {
+        let Some(view) = self.connected_view() else {
+            return;
+        };
+        if !view.community.server.has("channel.afk") {
+            return;
+        }
+        let voice = &view.voice;
+        let talking = voice.talking && !voice.muted && !voice.deafened && voice.channel.is_some();
+        let sharing = matches!(voice.share.local, invid_core::share::Local::Sharing { .. });
+        let connection = voice.connection;
+        let now = Instant::now();
+        let reports = match self.reports.take() {
+            Some(r) if r.connection == connection => r,
+            _ => Reports {
+                connection,
+                opened: now,
+                last: None,
+            },
+        };
+        let (idle, _) = crate::idle::since_input(cx);
+        let due = crate::idle::activity_due(
+            reports.last.map(|at| now - at),
+            now - reports.opened,
+            idle,
+            talking,
+            sharing,
+        );
+        self.reports = Some(Reports {
+            last: if due { Some(now) } else { reports.last },
+            ..reports
+        });
+        if due {
+            self.send(Command::Activity);
+        }
+    }
+
     /// Sends a command over the live session; nothing happens without one.
     pub fn send(&self, command: Command) {
         #[cfg(test)]
@@ -577,6 +646,10 @@ impl VoiceSession {
             self.together.borrow_mut().push(op.clone());
         }
         #[cfg(test)]
+        if let Command::Preview(on) = &command {
+            self.previews.borrow_mut().push(*on);
+        }
+        #[cfg(test)]
         if let Command::MarkChannelRead(channel) = &command {
             self.marked.borrow_mut().push(channel.clone());
         }
@@ -587,6 +660,21 @@ impl VoiceSession {
         #[cfg(test)]
         if let Command::WriteText(_, body, mode) = &command {
             self.asked.borrow_mut().push((body.clone(), *mode));
+        }
+        #[cfg(test)]
+        if let Command::RemovePreview { body, id, .. } = &command {
+            self.asked
+                .borrow_mut()
+                .push((body.clone(), invid_core::text::Write::Edit(*id)));
+            self.previews_removed.borrow_mut().push(*id);
+        }
+        #[cfg(test)]
+        if let Command::Post(post) = &command {
+            let mode = post
+                .reply
+                .map_or(invid_core::text::Write::New, invid_core::text::Write::Reply);
+            self.asked.borrow_mut().push((post.body.clone(), mode));
+            self.posts.borrow_mut().push(post.clone());
         }
         if let Some(remote) = self.live.as_ref().and_then(|l| l.remote.as_ref()) {
             remote.voice(command);
@@ -641,6 +729,10 @@ impl VoiceSession {
     /// Shows and follows a connection the core is opening.
     fn follow(&mut self, index: usize, mut feed: Feed, land: bool, cx: &mut Context<Self>) {
         self.task = None;
+        // The Connected sound is moments away: decode it and open the output.
+        if let Some(s) = &self.sounds {
+            s.warm();
+        }
         self.generation += 1;
         let generation = self.generation;
         if self.ended.as_ref().is_some_and(|e| e.index == index) {
@@ -661,6 +753,23 @@ impl VoiceSession {
             launch: false,
         });
         self.viewed = Some(index);
+        let timer = cx.background_executor().clone();
+        self.activity = Some(cx.spawn(async move |this, cx| {
+            loop {
+                timer.timer(ACTIVITY_TICK).await;
+                let more = this
+                    .update(cx, |session, cx| {
+                        session.generation == generation && {
+                            session.tell_activity(cx);
+                            true
+                        }
+                    })
+                    .unwrap_or(false);
+                if !more {
+                    break;
+                }
+            }
+        }));
         self.task = Some(cx.spawn(async move |this, cx| {
             loop {
                 let update = feed.next().await;
@@ -700,8 +809,12 @@ impl VoiceSession {
                         self.flow = None;
                     }
                     self.refresh_saved();
-                    if land {
-                        self.land();
+                    if land
+                        && self.land()
+                        && let Some(s) = &mut self.sounds
+                    {
+                        // Part of connecting: the Connected sound covers it.
+                        s.expect_join();
                     }
                     if let Some(old) = self.pending_removal.take() {
                         self.request(Request::RemoveDevice(old));
@@ -757,15 +870,17 @@ impl VoiceSession {
     /// Lands in the default channel after a fresh connect, unless this
     /// account is already in voice on another device (joining would take
     /// voice from it) or voice is offline.
-    fn land(&self) {
-        let Some(view) = self.view() else { return };
+    fn land(&self) -> bool {
+        let Some(view) = self.view() else {
+            return false;
+        };
         let me = view.board.standing.me;
         let elsewhere = view
             .members
             .iter()
             .any(|m| m.id == me && m.channel_id.is_some());
         if elsewhere || view.community.service != Service::Running {
-            return;
+            return false;
         }
         // The bookmark's own default channel first, if it is still there
         // and can be joined without a password.
@@ -780,7 +895,7 @@ impl VoiceSession {
             })
         {
             self.send(Command::Join(chosen.id.clone(), None));
-            return;
+            return true;
         }
         if let Some(c) = view
             .channels
@@ -790,7 +905,9 @@ impl VoiceSession {
         {
             // The default channel never has a password.
             self.send(Command::Join(c.id.to_owned(), None));
+            return true;
         }
+        false
     }
 
     /// What follows a new view: sounds, results, pokes, notifications and
@@ -802,13 +919,7 @@ impl VoiceSession {
         self.record_channels(&view);
         let connection = view.voice.connection;
         if let Some(s) = &mut self.sounds {
-            s.voice_feedback(
-                &view.voice,
-                &view.members,
-                &view.board,
-                old.map(|o| (&o.voice, o.members.as_slice())),
-                self.quiet,
-            );
+            s.voice_feedback(&view, old, self.quiet);
         }
         // The channel followed: into the one joined.
         if old.and_then(|o| o.voice.channel.as_ref()) != view.voice.channel.as_ref()
@@ -970,10 +1081,10 @@ impl VoiceSession {
         let opened = live.opened;
         if let Some(s) = &mut self.sounds {
             s.end(
-                if matches!(error, Error::Kicked(_)) {
-                    "kicked"
-                } else {
-                    "disconnected"
+                match error {
+                    Error::Kicked(_) => "kicked",
+                    Error::Banned(_) => "banned",
+                    _ => "disconnected",
                 },
                 self.quiet,
             );
@@ -1079,6 +1190,7 @@ impl VoiceSession {
     pub fn disconnect(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
         self.task = None;
+        self.activity = None;
         if self.live.take().is_some()
             && let Some(s) = &mut self.sounds
         {
@@ -1256,6 +1368,18 @@ impl VoiceSession {
             }
         })
         .detach();
+    }
+
+    /// A link preview's card for `url`, made by the core on its runtime
+    /// (`invid_core::link_preview`). Nothing without a backend.
+    pub fn link_preview(
+        &self,
+        url: String,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Option<invid_core::link_preview::Card>>>> {
+        match self.backend.as_ref() {
+            Some(backend) => Box::pin(backend.discovery.link_preview(url)),
+            None => Box::pin(std::future::ready(None)),
+        }
     }
 
     /// Adds a Watch together link in this device's voice channel: reads

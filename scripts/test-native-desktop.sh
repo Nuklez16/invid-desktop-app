@@ -31,6 +31,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo build --locked -p invid-core --examples
 node ../scripts/test-direct-discovery.mjs
+node watch/tests/player.mjs
 cargo build --locked -p invid-core --example share_probe --features test-source
 
 # Keep secrets and test identities out of the running desktop session.

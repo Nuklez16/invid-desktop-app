@@ -78,7 +78,28 @@ pub enum ChannelEdit {
     /// (`channel.password`). Without this edit the password stays as it is.
     Password(Option<String>),
     Default,
+    /// Make this voice channel the server's AFK channel, or stop using it
+    /// as that (`channel.afk`). Making one keeps the server's timeout.
+    Afk(bool),
+    /// The AFK channel's timeout in minutes (`AFK_MINUTES_MAX` at most).
+    AfkMinutes(u32),
 }
+
+/// The AFK timeout a server starts with, and the longest it takes.
+pub const AFK_MINUTES_DEFAULT: u32 = 15;
+pub const AFK_MINUTES_MAX: u32 = 240;
+
+/// The AFK refusals the server words itself (`invalid`), shown as it says
+/// them; anything else it says is not repeated.
+const AFK_REFUSALS: [&str; 7] = [
+    "Only a voice channel can be the AFK channel.",
+    "The default channel can't be the AFK channel; everyone lands there when they connect.",
+    "A channel with a password can't be the AFK channel. Remove its password first.",
+    "The AFK channel can't have a password.",
+    "The AFK channel can't be the default. Stop using it as the AFK channel first.",
+    "The AFK timeout must be a whole number from 1 to 240.",
+    "Only the AFK channel has an AFK timeout.",
+];
 
 /// The longest channel password, in UTF-16 units as the server counts.
 pub const PASSWORD_MAX: usize = 128;
@@ -168,6 +189,10 @@ pub struct ChannelFile {
     /// When it went up, in milliseconds; 0 when the server did not say.
     #[serde(default)]
     pub created_at: u64,
+    /// The name to show: the opened record's for an encrypted file (see
+    /// `file_list::display_name`). Empty until core has put it there.
+    #[serde(skip)]
+    pub display: String,
 }
 
 /// Where an upload says how much has gone: `(sent, total)` bytes.
@@ -287,14 +312,39 @@ pub struct Setup {
     pub password: Option<String>,
 }
 
+/// What kind of change a channel-management answer is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChangeKind {
+    Create,
+    Delete,
+    #[default]
+    Edit,
+    /// Listing or deleting a channel's files.
+    Files,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChangeResult {
     pub ticket: u64,
+    pub kind: ChangeKind,
     pub error: Option<&'static str>,
     pub files: Option<ChannelFiles>,
 }
 
 impl Change {
+    pub fn kind(&self) -> ChangeKind {
+        match self {
+            Self::CreateChannel { .. } | Self::CreateCategory { .. } => ChangeKind::Create,
+            Self::DeleteChannel { .. } | Self::DeleteCategory { .. } => ChangeKind::Delete,
+            Self::ListFiles { .. } | Self::DeleteFile { .. } => ChangeKind::Files,
+            Self::EditChannel { .. }
+            | Self::UpdateChannel { .. }
+            | Self::Permissions { .. }
+            | Self::RenameCategory { .. }
+            | Self::CategoryIcon { .. } => ChangeKind::Edit,
+        }
+    }
+
     pub fn requires_channel_manager(&self) -> bool {
         !matches!(self, Self::ListFiles { .. } | Self::DeleteFile { .. })
     }
@@ -497,6 +547,9 @@ impl ChannelEdit {
             Self::Password(_) if !voice => {
                 return Err("Only voice channels can have a password.");
             }
+            Self::Password(Some(text)) if details.afk.is_some() && !text.is_empty() => {
+                return Err(AFK_REFUSALS[3]);
+            }
             Self::Password(_) if details.is_default => {
                 return Err(
                     "The default channel can't have a password, as everyone arrives there.",
@@ -509,6 +562,7 @@ impl ChannelEdit {
                     None => None,
                 });
             }
+            Self::Default if details.afk.is_some() => return Err(AFK_REFUSALS[4]),
             Self::Default if voice && details.user_limit == 0 && !details.has_password => {
                 request["isDefault"] = json!(true)
             }
@@ -518,6 +572,17 @@ impl ChannelEdit {
             Self::Default => {
                 return Err("Choose a voice channel with no user limit.");
             }
+            Self::Afk(true) if !voice => return Err(AFK_REFUSALS[0]),
+            Self::Afk(true) if details.is_default => return Err(AFK_REFUSALS[1]),
+            Self::Afk(true) if details.has_password => return Err(AFK_REFUSALS[2]),
+            Self::Afk(on) => request["isAfk"] = json!(on),
+            Self::AfkMinutes(minutes) if !(1..=AFK_MINUTES_MAX).contains(minutes) => {
+                return Err(AFK_REFUSALS[5]);
+            }
+            Self::AfkMinutes(minutes) if details.afk.is_some() || request["isAfk"] == true => {
+                request["afkMinutes"] = json!(minutes)
+            }
+            Self::AfkMinutes(_) => return Err(AFK_REFUSALS[6]),
         }
         Ok(())
     }
@@ -529,6 +594,11 @@ pub(crate) fn refusal(reply: &Value) -> &'static str {
         Some("not_found") => "The channel or category no longer exists.",
         Some("slow_down" | "busy") => "The server is busy. Try again shortly.",
         Some("full") => "The server has reached its category limit.",
+        Some("invalid") => reply["message"]
+            .as_str()
+            .and_then(|said| AFK_REFUSALS.iter().find(|known| **known == said))
+            .copied()
+            .unwrap_or("The server refused the change."),
         _ => "The server refused the change.",
     }
 }
@@ -733,5 +803,107 @@ mod tests {
         };
         assert!(default.record(&locked).is_err());
         assert!(default.record(&rows[1..2]).is_ok());
+    }
+
+    #[test]
+    fn the_afk_channel_is_set_cleared_and_timed() {
+        let voice = |id: &str, details: Details| Row::Voice {
+            id: id.into(),
+            name: id.into(),
+            details,
+            can_connect: true,
+            can_speak: true,
+        };
+        let rows = [
+            voice(
+                "lobby",
+                Details {
+                    is_default: true,
+                    ..Details::default()
+                },
+            ),
+            voice("den", Details::default()),
+            voice(
+                "away",
+                Details {
+                    afk: Some(15),
+                    ..Details::default()
+                },
+            ),
+            voice(
+                "vault",
+                Details {
+                    has_password: true,
+                    ..Details::default()
+                },
+            ),
+            Row::Text {
+                id: "chat".into(),
+                name: "chat".into(),
+                details: Details::default(),
+                can_send: true,
+            },
+        ];
+        let edit = |id: &str, edits: Vec<ChannelEdit>| {
+            Change::UpdateChannel {
+                id: id.into(),
+                edits,
+            }
+            .record(&rows)
+            .map(|(request, _)| request)
+        };
+        assert_eq!(
+            edit("den", vec![ChannelEdit::Afk(true)]).unwrap(),
+            json!({"op":"channel.update","channelId":"den","isAfk":true})
+        );
+        // A timeout with it, or alone on the AFK channel.
+        assert_eq!(
+            edit(
+                "den",
+                vec![ChannelEdit::Afk(true), ChannelEdit::AfkMinutes(30)]
+            )
+            .unwrap(),
+            json!({"op":"channel.update","channelId":"den","isAfk":true,"afkMinutes":30})
+        );
+        assert_eq!(
+            edit("away", vec![ChannelEdit::AfkMinutes(240)]).unwrap(),
+            json!({"op":"channel.update","channelId":"away","afkMinutes":240})
+        );
+        assert_eq!(
+            edit("away", vec![ChannelEdit::Afk(false)]).unwrap(),
+            json!({"op":"channel.update","channelId":"away","isAfk":false})
+        );
+        // Refused before asking, in the server's words.
+        let refused = |id: &str, e: ChannelEdit| edit(id, vec![e]).unwrap_err();
+        assert_eq!(refused("chat", ChannelEdit::Afk(true)), AFK_REFUSALS[0]);
+        assert_eq!(refused("lobby", ChannelEdit::Afk(true)), AFK_REFUSALS[1]);
+        assert_eq!(refused("vault", ChannelEdit::Afk(true)), AFK_REFUSALS[2]);
+        assert_eq!(refused("away", ChannelEdit::AfkMinutes(0)), AFK_REFUSALS[5]);
+        assert_eq!(
+            refused("away", ChannelEdit::AfkMinutes(241)),
+            AFK_REFUSALS[5]
+        );
+        assert_eq!(refused("den", ChannelEdit::AfkMinutes(20)), AFK_REFUSALS[6]);
+        assert_eq!(refused("away", ChannelEdit::Default), AFK_REFUSALS[4]);
+        assert_eq!(
+            refused("away", ChannelEdit::Password(Some("pw".into()))),
+            AFK_REFUSALS[3]
+        );
+        assert!(edit("away", vec![ChannelEdit::Password(None)]).is_ok());
+        // The server's own words come through only when known.
+        for said in AFK_REFUSALS {
+            assert_eq!(
+                refusal(&json!({"ok":false,"error":"invalid","message":said})),
+                said
+            );
+        }
+        assert_eq!(
+            refusal(&json!({"ok":false,"error":"invalid","message":"\u{202e}anything"})),
+            "The server refused the change."
+        );
+        assert_eq!(
+            refusal(&json!({"ok":false,"error":"invalid"})),
+            "The server refused the change."
+        );
     }
 }

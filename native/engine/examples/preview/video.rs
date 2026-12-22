@@ -12,7 +12,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32},
+        atomic::AtomicBool,
     },
     time::Duration,
 };
@@ -72,13 +72,13 @@ pub fn init() -> Result<()> {
 pub fn start(channel: String, tx: mpsc::Sender<Capture>) -> Result<JoinHandle<()>> {
     let life = Arc::new(AtomicBool::new(true));
     let active = Arc::downgrade(&life);
-    let quality = Arc::new(AtomicU32::new(100));
-    let encoder = video::Encoder::start(10, 500000, quality.clone(), move |frame| {
+    let control = Arc::new(invid_engine::encoding::Control::default());
+    let encoder = video::Encoder::start(10, 500000, control.clone(), move |frame| {
         let Ok(frame) = frame else { return false };
         let _ = tx.try_send(Capture {
             active: active.clone(),
             channel: channel.clone(),
-            quality: quality.clone(),
+            control: control.clone(),
             time: frame.timestamp,
             keyframe: frame.keyframe,
             video: true,

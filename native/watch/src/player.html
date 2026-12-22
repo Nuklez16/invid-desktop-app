@@ -18,7 +18,9 @@
 // Watch together's player: the app sends commands through invid.run(), the
 // page answers through window.ipc. Changes the person makes in the
 // provider's own controls are told as {"user": ...}; the app decides what
-// they mean (only the person in control steers the session).
+// they mean (only the person in control steers the session). Reports say
+// whether the player is buffering, and which speeds it offers ({"rates"}),
+// so the app can let a stall pass and catch up by speed ({"rate": 125}).
 const say = (m) => window.ipc.postMessage(JSON.stringify(m));
 const now = () => Date.now();
 
@@ -75,13 +77,22 @@ async function loadYoutube(item) {
     else yt.cueVideoById({ videoId: item.mediaId, startSeconds: start });
   }
   yt.setVolume(volume);
+  if (yt.setPlaybackRate) yt.setPlaybackRate(1);
   if (item.startMs % 1000) yt.seekTo(item.startMs / 1000, true);
   if (item.playing) yt.playVideo(); else yt.pauseVideo();
   say({ ready: true });
+  youtubeRates();
+}
+
+// The speeds this video offers: usually 0.25 to 2.
+function youtubeRates() {
+  const rates = yt && yt.getAvailablePlaybackRates ? yt.getAvailablePlaybackRates() : [];
+  say({ rates: Array.isArray(rates) ? rates : [] });
 }
 
 function youtubeState(state) {
   if (state === YT.PlayerState.ENDED) { say({ ended: true }); return; }
+  if (state === YT.PlayerState.PLAYING) youtubeRates();
   if (state === YT.PlayerState.PLAYING) settled(true, youtubeMs());
   if (state === YT.PlayerState.PAUSED) settled(false, youtubeMs());
 }
@@ -101,7 +112,7 @@ function soundcloudApi() {
   return scApi;
 }
 
-let scState = { playing: false, ms: 0, duration: 0 };
+let scState = { playing: false, ms: 0, duration: 0, progressAt: 0 };
 let scLoading = false;    // the widget plays and pauses as it loads
 async function loadSoundcloud(item) {
   await soundcloudApi();
@@ -117,6 +128,8 @@ async function loadSoundcloud(item) {
     if (item.playing) sc.play(); else sc.pause();
     setTimeout(() => { scLoading = false; }, 1500);
     say({ ready: true });
+    // The widget has no speed control: the app jumps instead.
+    say({ rates: [] });
   };
   if (!sc) {
     frame.src = src + "&auto_play=" + (item.playing ? "true" : "false");
@@ -129,9 +142,16 @@ async function loadSoundcloud(item) {
     const held = (playing) => setTimeout(() => {
       if (!scLoading && scState.playing === playing) settled(playing, scState.ms);
     }, 800);
-    sc.bind(SC.Widget.Events.PLAY, () => { scState.playing = true; held(true); });
+    sc.bind(SC.Widget.Events.PLAY, () => {
+      if (!scState.playing) scState.progressAt = now();
+      scState.playing = true;
+      held(true);
+    });
     sc.bind(SC.Widget.Events.PAUSE, () => { scState.playing = false; held(false); });
-    sc.bind(SC.Widget.Events.PLAY_PROGRESS, (e) => { scState.ms = Math.round(e.currentPosition); });
+    sc.bind(SC.Widget.Events.PLAY_PROGRESS, (e) => {
+      scState.ms = Math.round(e.currentPosition);
+      scState.progressAt = now();
+    });
   } else {
     sc.load(item.url, { auto_play: item.playing, visual: true, show_comments: false, callback: start });
   }
@@ -161,10 +181,24 @@ function isPlaying() {
   if (kind === "soundcloud") return scState.playing;
   return false;
 }
+// Meaning to play but waiting for data. SoundCloud's widget doesn't say:
+// playing without progress for a second is taken as buffering.
+function isBuffering() {
+  if (kind === "youtube" && yt && yt.getPlayerState) {
+    return yt.getPlayerState() === YT.PlayerState.BUFFERING;
+  }
+  if (kind === "soundcloud") return scState.playing && now() - scState.progressAt > 1000;
+  return false;
+}
+function rate() {
+  if (kind === "youtube" && yt && yt.getPlaybackRate) return yt.getPlaybackRate() || 1;
+  return 1;
+}
 
 const invid = {
   run(command) {
-    quiet();
+    // A change of speed is not a jump: the person's seeks still count.
+    if (!("rate" in command)) quiet();
     try {
       if (command.load) {
         const item = command.load;
@@ -190,6 +224,9 @@ const invid = {
         invid.seek(command.pause);
       } else if ("seek" in command) {
         invid.seek(command.seek);
+      } else if ("rate" in command) {
+        const r = Math.max(25, Math.min(200, command.rate)) / 100;
+        if (kind === "youtube" && yt && yt.setPlaybackRate) yt.setPlaybackRate(r);
       } else if ("volume" in command) {
         volume = Math.max(0, Math.min(100, command.volume));
         if (yt && yt.setVolume) yt.setVolume(volume);
@@ -216,14 +253,17 @@ window.invid = invid;
 // Reports: where playback is, twice a second; and the person's seeks.
 setInterval(() => {
   if (!kind) return;
-  const ms = position(), playing = isPlaying(), at = now();
-  // A jump while nothing of ours is settling is the person seeking.
+  const ms = position(), playing = isPlaying(), buffering = isBuffering(), at = now();
+  // A jump while nothing of ours is settling is the person seeking. While
+  // the app has the player faster or slower, time runs at that speed.
+  // Buffering holds the position for at most a report's half second, far
+  // under the 2 s that counts, and a seek that buffers is still seen.
   if (last && at >= quietUntil && playing === wantPlaying && last.playing === playing) {
-    const expected = last.ms + (playing ? at - last.at : 0);
+    const expected = last.ms + (playing ? (at - last.at) * rate() : 0);
     if (Math.abs(ms - expected) > 2000) { quiet(); say({ user: "seek", ms }); }
   }
   last = { ms, at, playing };
-  say({ time: ms, playing, duration: duration() });
+  say({ time: ms, playing, buffering, duration: duration() });
 }, 500);
 
 say({ loaded: true });

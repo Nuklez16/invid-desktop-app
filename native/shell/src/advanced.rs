@@ -219,8 +219,66 @@ fn debug_diagnostics(
     {
         text.push_str(&format!("{label}: {value}\n"));
     }
+    let share = &view.voice.share;
+    if let Some(sending) = share.sending {
+        let reduced = match sending.reason {
+            Some(invid_core::share::Reduced::Upload) => ", reduced for upload",
+            Some(invid_core::share::Reduced::Viewers) => ", reduced for viewers",
+            None => "",
+        };
+        text.push_str(&format!(
+            "Share sent at: {} of {} kbps, {} of {} fps, {}p of {}p, level {}{reduced}\n",
+            sending.kbps,
+            sending.cap_kbps,
+            sending.fps,
+            sending.chosen_fps,
+            sending.height,
+            sending.source_height,
+            sending.level
+        ));
+    }
+    for arriving in share.arriving.values() {
+        text.push_str(&format!(
+            "Share watched: {} fps, {}.{}% loss, {} ms delay\n",
+            arriving.fps,
+            arriving.loss_tenths / 10,
+            arriving.loss_tenths % 10,
+            arriving.delay_ms
+        ));
+    }
     if let Some(stats) = view.community.stats {
         text.push_str(&format!("\nTransport\nBytes sent: {}\nBytes received: {}\nSend rate: {:.0} B/s\nReceive rate: {:.0} B/s\nSend loss: {:.2}%\nReceive loss: {:.2}%\nVoice bitrate: {} bps\n", stats.bytes_sent, stats.bytes_received, stats.rate_sent, stats.rate_received, stats.loss_sent, stats.loss_received, stats.voice_bitrate));
+    }
+    text.push_str(&protection_lines(&view.community.developer));
+    text
+}
+
+/// Voice protection on a bad uplink, from the engine's figures
+/// (`native.stats` diagnostics): only those it reported.
+fn protection_lines(figures: &[(String, f64)]) -> String {
+    let figure = |key: &str| figures.iter().find(|(k, _)| k == key).map(|(_, v)| *v);
+    let mut text = String::new();
+    for (key, label) in [
+        ("encodeBitrate", "Encode bitrate"),
+        ("bitrateStep", "Bitrate step"),
+        ("red", "Redundancy (RED)"),
+        ("fecRecoveries", "FEC recoveries"),
+        ("redRecoveries", "RED recoveries"),
+    ] {
+        let Some(value) = figure(key) else {
+            continue;
+        };
+        let value = match key {
+            "encodeBitrate" => format!("{value:.0} bps"),
+            "bitrateStep" => match value as u8 {
+                0 => "full grant".into(),
+                1 => "75% of grant".into(),
+                _ => "50% of grant".into(),
+            },
+            "red" => if value > 0. { "on" } else { "off" }.into(),
+            _ => format!("{value:.0}"),
+        };
+        text.push_str(&format!("{label}: {value}\n"));
     }
     text
 }
@@ -292,5 +350,29 @@ fn blend(from: Rgba, to: Rgba, t: f32) -> Rgba {
         g: mix(from.g, to.g),
         b: mix(from.b, to.b),
         a: mix(from.a, to.a),
+    }
+}
+
+#[cfg(test)]
+mod protection_tests {
+    #[test]
+    fn protection_figures_join_the_transport_block() {
+        let figures: Vec<(String, f64)> = [
+            ("encodeBitrate", 29600.),
+            ("bitrateStep", 2.),
+            ("red", 1.),
+            ("fecRecoveries", 12.),
+            ("redRecoveries", 40.),
+            ("rttMs", 80.),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+        assert_eq!(
+            super::protection_lines(&figures),
+            "Encode bitrate: 29600 bps\nBitrate step: 50% of grant\nRedundancy (RED): on\nFEC recoveries: 12\nRED recoveries: 40\n"
+        );
+        // An older engine reports none of them: nothing is added.
+        assert_eq!(super::protection_lines(&figures[5..]), "");
     }
 }

@@ -125,6 +125,11 @@ const STATES: &[(&str, &str, Build)] = &[
         screens::voice_settings_hotkeys,
     ),
     (
+        "voice-settings-lock-keys",
+        "no 1.0.0 picture: lock keys bound, as on Windows",
+        screens::voice_settings_lock_keys,
+    ),
+    (
         "voice-settings-sounds",
         "30-voice-settings-sounds.png",
         screens::voice_settings_sounds,
@@ -133,6 +138,16 @@ const STATES: &[(&str, &str, Build)] = &[
         "voice-settings-playback",
         "31-voice-settings-playback.png",
         screens::voice_settings_playback,
+    ),
+    (
+        "voice-settings-sounds-pack",
+        "extra-voice-settings-sounds-pack.png",
+        screens::voice_settings_sounds_pack,
+    ),
+    (
+        "voice-settings-sounds-events",
+        "extra-voice-settings-sounds-events.png",
+        screens::voice_settings_sounds_events,
     ),
     (
         "voice-settings-sounds-off",
@@ -205,6 +220,21 @@ const STATES: &[(&str, &str, Build)] = &[
         "dm-photo-tray",
         "Photos of every shape in the message box",
         screens::dm_photo_tray,
+    ),
+    (
+        "dm-jump",
+        "The conversation scrolled back, with the Jump to present pill",
+        screens::dm_jump,
+    ),
+    (
+        "dm-photo-sending",
+        "A photo just sent, going up (42%), the box already empty",
+        screens::dm_photo_sending,
+    ),
+    (
+        "dm-photo-failed",
+        "A photo that couldn't be sent, with Retry and Remove",
+        screens::dm_photo_failed,
     ),
     ("drop", "14-drop.png", screens::drop),
     (

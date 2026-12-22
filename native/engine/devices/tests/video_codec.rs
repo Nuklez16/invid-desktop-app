@@ -112,8 +112,7 @@ fn wait(recorder: &Recorder, count: usize) -> usize {
 #[test]
 #[ignore = "needs Cisco's OpenH264 binary (INVID_OPENH264)"]
 fn encoder_thread_round_trip() {
-    use invid_devices::video::Encoder;
-    use std::sync::atomic::AtomicU32;
+    use invid_devices::{encoding::Control, video::Encoder};
     let library = std::env::var("INVID_OPENH264").expect("INVID_OPENH264");
     set_codec_library(library.into());
     let recorder = recorder();
@@ -122,7 +121,7 @@ fn encoder_thread_round_trip() {
     let frames = Arc::new(Mutex::new(Vec::<(bool, usize)>::new()));
     let seen = frames.clone();
     let mut sequence = 0u64;
-    let encoder = Encoder::start(30, 2_000_000, Arc::new(AtomicU32::new(100)), move |result| {
+    let encoder = Encoder::start(30, 2_000_000, Arc::new(Control::default()), move |result| {
         let frame = result.expect("encoded");
         assert_eq!(&frame.bytes[..5], &[2, 128, 1, 104, 30], "header: 640, 360, 30 fps");
         seen.lock().unwrap().push((frame.keyframe, frame.bytes.len()));
@@ -158,4 +157,95 @@ fn encoder_thread_round_trip() {
     assert_eq!((width, height), (640, 360));
     // Y 100, U 150, V 70 in BT.709 limited range is about rgb(31, 123, 165).
     assert!(r < 60 && (100..150).contains(&g) && (140..190).contains(&b), "teal, got r{r} g{g} b{b}");
+}
+
+/// Busy 640×360 I420 pictures, so the encoder spends its whole budget: a
+/// still page with a band through the middle that changes every frame, like
+/// a video playing (a whole picture changing at once reads as a scene cut).
+fn busy(frame: u32) -> Arc<Vec<u8>> {
+    let (w, h) = (640u32, 360u32);
+    let mut sample = vec![1u8];
+    sample.extend(w.to_le_bytes());
+    sample.extend(h.to_le_bytes());
+    let mut state = 0x2545_f491_u32 ^ frame.wrapping_mul(0x9e37_79b9);
+    for y in 0..h {
+        for x in 0..w {
+            let page = ((x / 4).wrapping_mul(0x9e37_79b9) ^ (y / 4).wrapping_mul(0x85eb_ca6b)) >> 26;
+            let grain = if (120..240).contains(&y) {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state >> 27
+            } else {
+                0
+            };
+            sample.push((96 + page + grain) as u8);
+        }
+    }
+    sample.extend(std::iter::repeat_n(128u8, (w * h / 2) as usize));
+    Arc::new(sample)
+}
+
+#[test]
+#[ignore = "needs Cisco's OpenH264 binary (INVID_OPENH264)"]
+fn bitrate_and_keyframes_change_on_the_running_encoder() {
+    use invid_devices::{
+        encoding::{Control, Targets},
+        video::Encoder,
+    };
+    let library = std::env::var("INVID_OPENH264").expect("INVID_OPENH264");
+    set_codec_library(library.into());
+    let control = Arc::new(Control::default());
+    // A server with keyframe requests, and viewers who all ask: no encoder
+    // rebuild every 2 s.
+    control.set_feedback(true);
+    control.set_viewers_ask(true);
+    let frames = Arc::new(Mutex::new(Vec::<(Instant, bool, usize)>::new()));
+    let seen = frames.clone();
+    let encoder = Encoder::start(30, 2_000_000, control.clone(), move |result| {
+        let frame = result.expect("encoded");
+        seen.lock().unwrap().push((Instant::now(), frame.keyframe, frame.bytes.len()));
+        true
+    })
+    .unwrap();
+    let start = Instant::now();
+    let push = |from: u32, to: u32| {
+        for frame in from..to {
+            encoder.push(busy(frame), frame * 3000);
+            std::thread::sleep(Duration::from_millis(33));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    push(0, 60);
+    let lowered = Instant::now();
+    control.set_targets(Targets { percent: 20, fps: 0, height: 0 });
+    push(60, 120);
+    let asked = Instant::now();
+    control.request_keyframe();
+    push(120, 150);
+    let frames = frames.lock().unwrap();
+    let bytes = |from: Instant, to: Instant| {
+        let sizes: Vec<usize> = (frames.iter())
+            .filter(|(at, key, _)| *at > from && *at <= to && !key)
+            .map(|(_, _, len)| *len)
+            .collect();
+        sizes.iter().sum::<usize>() / sizes.len().max(1)
+    };
+    // Let rate control settle for half a second after each change.
+    let before = bytes(start + Duration::from_millis(500), lowered);
+    let after = bytes(lowered + Duration::from_millis(500), asked);
+    let keys: Vec<f64> = (frames.iter())
+        .filter(|(_, key, _)| *key)
+        .map(|(at, ..)| at.duration_since(start).as_secs_f64())
+        .collect();
+    eprintln!("delta frames {before} bytes at 2 Mbps, {after} at 20 %; keyframes at {keys:?} s");
+    assert!(after * 3 < before * 2, "the lower bitrate took no effect: {before} → {after}");
+    // The first keyframe, then only the one asked for: lowering the bitrate
+    // made no new encoder, and no 2 s rebuild came.
+    assert_eq!(keys.len(), 2, "{keys:?}");
+    let forced = (frames.iter())
+        .find(|(at, key, _)| *key && *at > asked)
+        .map(|(at, ..)| at.duration_since(asked))
+        .expect("the requested keyframe");
+    assert!(forced < Duration::from_millis(150), "{forced:?}");
 }

@@ -642,7 +642,7 @@ fn threads(view: &View, cx: &mut Context<Chat>) -> AnyElement {
     }
 }
 
-/// The Server log's muted mark and options button with its menu: the four
+/// The Server log's muted mark and options button with its menu: the five
 /// filters, Mute the feed and Clear the log.
 fn log_options(chat: &Chat, cx: &mut Context<Chat>) -> Vec<AnyElement> {
     use crate::ui::{MenuRow, Popover, menu_rule, popover::Placement, popover_surface};
@@ -792,6 +792,7 @@ fn log(chat: &Chat, view: &View) -> AnyElement {
                 LogKind::Moves => gpui::rgb(0x5b8def),
                 LogKind::Status => gpui::rgb(0xf0a73a),
                 LogKind::Files => gpui::rgb(0xa77bf3),
+                LogKind::Server => theme::ACCENT_TEXT,
             };
             // `.vlogline__text`: the name bold in the text colour, then
             // the rest ("You are away" for oneself).
@@ -1326,11 +1327,11 @@ fn info(view: &View, cx: &mut Context<Chat>) -> AnyElement {
     } else {
         format!("{people} people in this channel")
     };
-    let mut rows: Vec<(&str, &str)> = Vec::new();
+    let mut rows: Vec<(&str, SharedString)> = Vec::new();
     if c.voice {
         rows.push((
             "Screen sharing",
-            if c.details.screenshare { "On" } else { "Off" },
+            if c.details.screenshare { "On" } else { "Off" }.into(),
         ));
         let keyed = c.details.has_password && server.has("channel.password");
         rows.push((
@@ -1339,14 +1340,18 @@ fn info(view: &View, cx: &mut Context<Chat>) -> AnyElement {
                 (false, _) => "Locked",
                 (true, true) => "Password",
                 (true, false) => "Open",
-            },
+            }
+            .into(),
         ));
-        rows.push(("Encryption", "End-to-end"));
+        rows.push(("Encryption", "End-to-end".into()));
         if c.details.is_default {
-            rows.push(("Default channel", "Yes"));
+            rows.push(("Default channel", "Yes".into()));
+        }
+        if let Some(minutes) = c.details.afk.filter(|_| server.has("channel.afk")) {
+            rows.push(("AFK channel", model::afk_after(minutes).into()));
         }
     } else {
-        rows.push(("Encryption", "End-to-end"));
+        rows.push(("Encryption", "End-to-end".into()));
     }
     // Servers from before descriptions had only the topic.
     let description = if server.has("channel.description") {

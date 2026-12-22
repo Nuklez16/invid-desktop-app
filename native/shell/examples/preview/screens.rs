@@ -265,6 +265,68 @@ pub fn voice_settings_sounds(state: &Entity<AppState>, window: &mut Window, cx: 
     )
 }
 
+/// A TeamSpeak pack just added by its own name: what it brought and left
+/// out, and the events by group.
+pub fn voice_settings_sounds_pack(
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    sounds_pack(None, state, window, cx)
+}
+
+/// The same, scrolled down the grouped events.
+pub fn voice_settings_sounds_events(
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    sounds_pack(Some(1130.), state, window, cx)
+}
+
+fn sounds_pack(
+    scroll: Option<f32>,
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    use invid_shell::screens::voice::settings as voice_settings;
+    let (screen, _) = messages::screen(state, None, window, cx);
+    let session = invid_shell::screens::voice::fixtures::session("voice-settings-capture", cx);
+    let store = crate::settings_store::sample(|s| s.named_pack());
+    let prefs = cx.new(|cx| voice_settings::VoicePrefs::new(session, cx).with_store(store));
+    prefs.update(cx, |p, _| {
+        p.show_import(
+            invid_core::sounds::Imported {
+                id: crate::settings_store::NAMED_PACK.into(),
+                events: vec!["connected"; 15],
+                teamspeak: true,
+                unmatched: vec!["OTHER_WHISPERLIST_EMPTY".into()],
+                skipped: vec![
+                    "CLIENT_MOVED_TO_CURRENT_CHANNEL_APPEARS: cannot find neutral_moved_tocurrentchannel.wav".into(),
+                ],
+                ..Default::default()
+            },
+            true,
+        )
+    });
+    for t in voice_settings::tabs_of(prefs) {
+        settings::register(t.id, t.panel, cx);
+    }
+    screen.update(cx, |s, cx| s.open_settings("sounds", window, cx));
+    let mut built = Built::view(view(&screen));
+    if let Some(down) = scroll {
+        built.after = Some(Box::new(move |window: &mut Window, cx: &mut App| {
+            if let Some(settings) = screen.read(cx).settings_dialog() {
+                let scroll = settings.read(cx).scroll().clone();
+                scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(-down)));
+            }
+            window.refresh();
+        }));
+    }
+    built
+}
+
 /// 31: Voice audio scrolled to Playback and Troubleshooting.
 pub fn voice_settings_playback(
     state: &Entity<AppState>,
@@ -316,6 +378,27 @@ pub fn voice_settings_hotkeys(
     cx: &mut App,
 ) -> Built {
     settings_over_voice("voice-settings-hotkeys", "hotkeys", state, window, cx)
+}
+
+/// Push to talk on Caps Lock (on now) and mute on Num Lock, which keeps
+/// its lock, as Windows shows them.
+pub fn voice_settings_lock_keys(
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    cx.set_global(invid_shell::screens::voice::settings::LocksForTest {
+        on: vec!["CapsLock"],
+    });
+    settings_over_voice_with(
+        "voice-settings-hotkeys",
+        "hotkeys",
+        |s| s.lock_keys(),
+        None,
+        state,
+        window,
+        cx,
+    )
 }
 
 pub fn settings_audio(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
@@ -695,6 +778,49 @@ pub fn dm_photo_tray(state: &Entity<AppState>, window: &mut Window, cx: &mut App
     Built::view(view(&screen))
 }
 
+/// A photo and a line sent from the box, shown pending at `stage`.
+fn dm_photo_at(
+    stage: invid_shell::outbox::Stage,
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    let (screen, _) = messages::screen(
+        state,
+        Some((GROUP, messages::group_thread(), Some(14))),
+        window,
+        cx,
+    );
+    if let Some(t) = screen.read(cx).thread().cloned() {
+        t.update(cx, |t, cx| {
+            t.fixture_attach(
+                vec![shaped_photo("lineup.png", 1200, 800)],
+                "lineup for tonight, check the bracket",
+                cx,
+            );
+            t.fixture_send(stage, cx);
+        });
+        let focus = t.read(cx).composer_focus(cx);
+        window.focus(&focus, cx);
+    }
+    Built::view(view(&screen))
+}
+
+pub fn dm_photo_sending(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    dm_photo_at(invid_shell::outbox::Stage::Uploading(42), state, window, cx)
+}
+
+pub fn dm_photo_failed(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    dm_photo_at(
+        invid_shell::outbox::Stage::Failed(Some(
+            "Upload limit reached. Try again in 30 seconds.".into(),
+        )),
+        state,
+        window,
+        cx,
+    )
+}
+
 /// Files dragged over the conversation, after a photo over the limit.
 pub fn drop(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
     let (screen, _) = messages::screen(
@@ -811,4 +937,24 @@ pub fn upgrade_paused(state: &Entity<AppState>, _: &mut Window, cx: &mut App) ->
         },
         cx,
     )
+}
+
+/// A long conversation, scrolled back from its newest message.
+pub fn dm_jump(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    let mut thread = messages::group_thread();
+    let people = [messages::lockjaw(), messages::snowman(), messages::me()];
+    for i in 0..40u64 {
+        let from = &people[(i % 3) as usize];
+        thread.messages.push(messages::message(
+            100 + i,
+            from,
+            1_700_000_000 + (i as i64) * 60,
+            "a message that fills the conversation so it can be scrolled back",
+        ));
+    }
+    let (screen, _) = messages::screen(state, Some((GROUP, thread, None)), window, cx);
+    if let Some(t) = screen.read(cx).thread().cloned() {
+        t.update(cx, |t, cx| t.fixture_scroll_back(cx));
+    }
+    Built::view(view(&screen))
 }

@@ -5,7 +5,7 @@
 use crate::{
     audio_profile::{AudioDevice, AudioPrefs},
     pins::Verdict,
-    session::{Connected, Error, Update, View, apply_event, members},
+    session::{Connected, Error, Member, Update, View, apply_event, members},
     share::{Area, Choice, Event as ShareEvent, Permit, ShareView, Sharing},
     sidebar::{Row, snapshot},
 };
@@ -25,6 +25,10 @@ pub enum Command {
         ticket: u64,
         change: crate::sidebar::Change,
     },
+    /// The Files dialog opened on a channel (or asked again), or closed
+    /// (None): core lists the channel, keeps the list current as the server
+    /// reports changes and decrypts the names. See `Voice::files`.
+    WatchFiles(Option<String>),
     ChannelFileNames {
         channel: String,
         files: Vec<crate::sidebar::ChannelFile>,
@@ -40,6 +44,8 @@ pub enum Command {
         crate::sidebar::Destination,
     ),
     Away(crate::away::Status, bool),
+    /// The person is at the computer, talking or sharing: sent to a server
+    /// with `channel.afk`, so it doesn't move them to the AFK channel.
     Activity,
     Meter(std::sync::Weak<std::sync::atomic::AtomicU32>),
     /// Join a voice channel, with its password when it has one. The password
@@ -93,12 +99,21 @@ pub enum Command {
     Together(crate::watch::Op),
     /// Send a recorded voice message to a text channel.
     SendVoice(String, crate::text::Write, crate::text::VoiceUpload),
+    /// A new message or reply followed by its number, whichever channel is
+    /// open meanwhile (`TextView::sends`).
+    Post(crate::text::Post),
     OlderText(String),
     TextPins(String, bool),
     Threads(String, crate::text::Threads),
     MarkRead(String, u64),
     /// Mark a channel read up to its newest message, open or not.
     MarkChannelRead(String),
+    /// Edit a message to `body` and take its link preview away.
+    RemovePreview {
+        channel: String,
+        id: u64,
+        body: String,
+    },
     /// Encrypt and send a message to the open text channel.
     SendText {
         channel: String,
@@ -122,6 +137,9 @@ pub enum Command {
         user: Option<u64>,
         area: Option<Area>,
     },
+    /// Show or stop showing this device's own share as the engine decodes
+    /// it (the share popover's preview), without watching it on the stage.
+    Preview(bool),
     /// Show or hide an additional share. Its area can arrive after layout.
     Tile {
         user: u64,
@@ -244,6 +262,8 @@ pub struct Return {
 pub struct Voice {
     /// The latest channel-management answer and its local form ticket.
     pub channel_change: Option<Box<crate::sidebar::ChangeResult>>,
+    /// The open Files dialog's channel and list (`Command::WatchFiles`).
+    pub files: Option<Box<crate::file_list::FilesView>>,
     pub away: crate::away::Status,
     /// The channel this device is in, once the server has admitted it.
     pub channel: Option<String>,
@@ -275,6 +295,9 @@ pub struct Voice {
     pub share: Box<ShareView>,
     /// Watch together in this voice channel.
     pub watch: Box<crate::watch::View>,
+    /// The media connection's smoothed round trip in ms, from the engine's
+    /// figures once a second while in voice.
+    pub rtt_ms: Option<u32>,
     /// Which connection this view is from: each one opened, a reconnect
     /// included, has a new number (from 1). The numbers that tell things
     /// once (alerts, results, pokes, the Server log, Watch together's
@@ -338,9 +361,87 @@ fn back(view: &View, me: u64, channel: &str, settled: bool) -> Back {
     }
 }
 
+/// A channel's file list with its names, from the task that opened them.
+struct Named {
+    channel: String,
+    seq: u64,
+    list: crate::sidebar::ChannelFiles,
+    names: std::collections::HashMap<String, String>,
+}
+
+/// The server feature, and the capability this app declares, for voice
+/// redundancy (`docs/native/voice-redundancy.md`).
+const RED: &str = "voice.red";
+
+/// What this app tells a server it can do, right after hello: only to a
+/// server that lists the feature.
+/// This device's clock, in ms since 1970.
+fn local_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+fn caps_record(server: &crate::community::ServerInfo) -> Option<Value> {
+    let caps: Vec<&str> = [(RED, RED), (FEEDBACK, KEYFRAMES)]
+        .into_iter()
+        .filter(|(feature, _)| server.has(feature))
+        .map(|(_, cap)| cap)
+        .collect();
+    (!caps.is_empty()).then(|| json!({"op":"client.caps","caps":caps}))
+}
+
+/// The server feature for share keyframe requests and reports.
+const FEEDBACK: &str = "share.feedback";
+/// The capability this app declares on such a server: as a viewer it asks
+/// for keyframes (`share.keyframe`), so a sharer whose viewers all declared
+/// it may drop the 2 s encoder rebuild. Older apps never ask.
+const KEYFRAMES: &str = "share.keyframe";
+
+/// Whether everyone else in `channel` declared `cap`.
+fn peers_declared(members: &[Member], me: u64, channel: &str, cap: &str) -> bool {
+    members
+        .iter()
+        .filter(|m| m.id != me && m.channel_id.as_deref() == Some(channel))
+        .all(|m| m.caps.iter().any(|c| c == cap))
+}
+
+/// Whether everyone else in `channel` declared `voice.red`, so RED sent
+/// there can be read by all who hear it.
+fn red_peers(members: &[Member], me: u64, channel: &str) -> bool {
+    peers_declared(members, me, channel, RED)
+}
+
+/// Whether everyone else in `channel` declared `share.keyframe`, so all who
+/// may watch this device's share ask for the keyframes they miss.
+fn keyframe_peers(members: &[Member], me: u64, channel: &str) -> bool {
+    peers_declared(members, me, channel, KEYFRAMES)
+}
+
+/// The worst loss (percent) the server reports among the others in
+/// `channel`: what the people hearing this device may be losing. The
+/// server's figure is per connection and the worse of both directions.
+fn listener_loss(
+    quality: &std::collections::HashMap<u64, crate::community::Quality>,
+    members: &[Member],
+    me: u64,
+    channel: &str,
+) -> f64 {
+    members
+        .iter()
+        .filter(|m| m.id != me && m.channel_id.as_deref() == Some(channel))
+        .filter_map(|m| quality.get(&m.id)?.loss)
+        .map(f64::from)
+        .fold(0., f64::max)
+}
+
 struct Session<'a> {
     reorder: Option<u64>,
     change: Option<(u64, u64, &'static str, crate::sidebar::Change)>,
+    /// The channel whose Files dialog is open.
+    files: Option<crate::file_list::Watch>,
+    /// Where decrypted file names come back from.
+    named: mpsc::Sender<Named>,
     away: &'a mut crate::away::Away,
     hold: Option<bool>,
     /// The push-to-mute key is held.
@@ -365,7 +466,8 @@ struct Session<'a> {
     password: Option<(String, zeroize::Zeroizing<String>)>,
     /// Who the server was told this device watches (`share.watch`).
     told: crate::share::Told,
-    /// `share.watch` requests not yet answered: their answers are ignored.
+    /// `share.watch` and `client.caps` requests not yet answered: their
+    /// answers are ignored.
     watch_requests: std::collections::HashSet<u64>,
     /// Watch together requests waiting for an answer.
     together: std::collections::HashMap<u64, crate::watch::Op>,
@@ -482,11 +584,21 @@ impl Session<'_> {
         let may_talk = self.settling.is_none()
             && self.row(channel).is_some_and(|(_, speak)| speak)
             && !voice.server_muted;
+        let red_caps = self.view.community.server.has(RED);
+        let red_peers = red_caps && red_peers(&self.view.members, self.me, channel);
+        let feedback = self.view.community.server.has(FEEDBACK);
         let mut config = json!({"op":"local.config","channelId":channel,
             "muted":voice.muted,"deafened":voice.deafened,"mayTalk":may_talk,
+            // Voice redundancy: read it (this device declared it), and send
+            // it (everyone else in the channel declared it too).
+            "redCaps":red_caps,"redPeers":red_peers,
             "held":self.hold == Some(true),"pushMuted":self.push_mute || (voice.audio.activation == crate::audio_profile::Activation::Ptt && self.hold.is_none()),
             // The figures stay on this computer, for Copy diagnostics.
-            "debug":true});
+            "debug":true,
+            // Viewers ask for keyframes and report how shares arrive.
+            "shareFeedback":feedback,
+            // And every one who may watch here does: no 2 s rebuild.
+            "shareKeyframePeers":feedback && keyframe_peers(&self.view.members, self.me, channel)});
         if let (Some(base), Some(audio)) = (
             config.as_object_mut(),
             voice
@@ -510,6 +622,7 @@ impl Session<'_> {
         let voice = &mut self.view.voice;
         voice.channel = None;
         voice.watch.left();
+        voice.rtt_ms = None;
         voice.audio_mode = None;
         voice.joining = false;
         voice.secured = false;
@@ -541,6 +654,7 @@ impl Session<'_> {
         share.watching = None;
         share.tiles.clear();
         share.viewers.clear();
+        share.arriving.clear();
         self.area = None;
         self.tiles.clear();
     }
@@ -548,6 +662,7 @@ impl Session<'_> {
     fn end_remote_share(&mut self, user: u64) -> Result<(), Error> {
         let share = &mut self.view.voice.share;
         share.sharers.retain(|id| *id != user);
+        share.arriving.remove(&user);
         let watching = share.watching == Some(user);
         let tiled = share.tiles.contains(&user);
         if watching {
@@ -755,12 +870,14 @@ impl Session<'_> {
                         self.view.voice.channel_change =
                             Some(Box::new(crate::sidebar::ChangeResult {
                                 ticket,
+                                kind: change.kind(),
                                 error: Some(error),
                                 files: None,
                             }));
                     }
                 }
             }
+            Command::WatchFiles(channel) => self.watch_files(channel)?,
             Command::ChannelFileNames {
                 channel,
                 files,
@@ -818,8 +935,10 @@ impl Session<'_> {
                         Some("Move within the same channel type and category.".into());
                 }
             }
+            // The shell decides when (`idle::activity_due`); only a server
+            // with an AFK channel to move people to is told.
             Command::Activity => {
-                if self.view.voice.talking {
+                if self.view.community.server.has("channel.afk") {
                     self.request(json!({"op":"activity"}))?;
                 }
                 return Ok(());
@@ -899,6 +1018,7 @@ impl Session<'_> {
                         mode,
                         paths,
                         voice: None,
+                        drop_preview: false,
                     });
                 }
                 return Ok(());
@@ -980,6 +1100,19 @@ impl Session<'_> {
                 }
                 return Ok(());
             }
+            Command::RemovePreview { channel, id, body } => {
+                if let Some(text) = self.text.as_mut() {
+                    text.request(crate::text::Request::Send {
+                        paths: Vec::new(),
+                        channel,
+                        body,
+                        mode: crate::text::Write::Edit(id),
+                        voice: None,
+                        drop_preview: true,
+                    });
+                }
+                return Ok(());
+            }
             Command::WriteText(channel, body, mode) => {
                 if let Some(text) = self.text.as_mut() {
                     text.request(crate::text::Request::Send {
@@ -988,6 +1121,7 @@ impl Session<'_> {
                         body,
                         mode,
                         voice: None,
+                        drop_preview: false,
                     });
                 }
                 return Ok(());
@@ -1009,7 +1143,24 @@ impl Session<'_> {
                         mode,
                         paths: Vec::new(),
                         voice: Some(voice),
+                        drop_preview: false,
                     });
+                }
+                return Ok(());
+            }
+            Command::Post(post) => {
+                match self.text.as_mut() {
+                    Some(text) => text.request(crate::text::Request::Post(post)),
+                    None => {
+                        let sends = std::sync::Arc::make_mut(&mut self.view.text.sends);
+                        sends.insert(
+                            post.nonce,
+                            crate::text::Sending::Failed(
+                                "Encrypted text is unavailable on this device.".into(),
+                            ),
+                        );
+                        return self.publish();
+                    }
                 }
                 return Ok(());
             }
@@ -1065,6 +1216,7 @@ impl Session<'_> {
                         body,
                         mode: crate::text::Write::New,
                         voice: None,
+                        drop_preview: false,
                     });
                 }
                 return Ok(());
@@ -1138,6 +1290,19 @@ impl Session<'_> {
                     self.surface(old, false)?;
                 }
                 self.show()?;
+            }
+            Command::Preview(on) => {
+                let share = &self.view.voice.share;
+                let me = self.me;
+                if on {
+                    if matches!(share.local, crate::share::Local::Sharing { .. })
+                        && self.sharing.codec()
+                    {
+                        self.surface(me, true)?;
+                    }
+                } else if share.watching != Some(me) && !share.tiles.contains(&me) {
+                    self.surface(me, false)?;
+                }
             }
             Command::Tile { user, shown, area } => {
                 let share = &mut self.view.voice.share;
@@ -1319,6 +1484,15 @@ impl Session<'_> {
     /// StatsReporter did, and keep the developer figures when asked.
     fn stats(&mut self, counters: &Value) -> Result<(), Error> {
         self.view.voice.audio_mode = serde_json::from_value(counters["audioMode"].clone()).ok();
+        self.view.voice.rtt_ms = counters["rttMs"]
+            .as_u64()
+            .filter(|ms| *ms > 0)
+            .map(|ms| ms.min(60_000) as u32);
+        let (sending, arriving) = crate::share::figures(&counters["share"]);
+        let share = &mut self.view.voice.share;
+        share.sending =
+            sending.filter(|_| matches!(share.local, crate::share::Local::Sharing { .. }));
+        share.arriving = arriving;
         let now = std::time::Instant::now();
         let n = |key: &str| counters[key].as_u64().unwrap_or(0);
         let last = self.counters.replace((now, counters.clone()));
@@ -1375,11 +1549,145 @@ impl Session<'_> {
         Ok(())
     }
 
+    /// The round trip to the server in ms, for Watch together's clock: the
+    /// engine's smoothed figure, else the server's ping of this person, else
+    /// nothing known (0).
+    fn round_trip(&self) -> u32 {
+        self.view
+            .voice
+            .rtt_ms
+            .or_else(|| (self.view.community.quality.get(&self.me)).and_then(|q| q.ping))
+            .unwrap_or(0)
+    }
+
     fn standing(&mut self) {
         self.view.board.standing = crate::moderation::Standing::read(self.hello, self.me);
     }
 
+    /// Starts or ends watching a channel's files.
+    fn watch_files(&mut self, channel: Option<String>) -> Result<(), Error> {
+        let Some(channel) = channel else {
+            self.files = None;
+            self.view.voice.files = None;
+            return self.publish();
+        };
+        let visible = self.view.channels.iter().any(
+            |row| matches!(row, Row::Voice { id, .. } | Row::Text { id, .. } if id == &channel),
+        );
+        if !visible {
+            self.files = None;
+            self.view.voice.files = Some(Box::new(crate::file_list::FilesView {
+                channel,
+                files: None,
+                error: Some("The channel is no longer available."),
+            }));
+            return self.publish();
+        }
+        if self
+            .view
+            .voice
+            .files
+            .as_ref()
+            .is_none_or(|f| f.channel != channel)
+        {
+            self.view.voice.files = Some(Box::new(crate::file_list::FilesView {
+                channel: channel.clone(),
+                files: None,
+                error: None,
+            }));
+        } else if let Some(view) = self.view.voice.files.as_mut() {
+            view.error = None;
+        }
+        if self.files.as_ref().is_none_or(|w| w.channel != channel) {
+            self.files = Some(crate::file_list::Watch::new(channel));
+        }
+        self.list_files()?;
+        self.publish()
+    }
+
+    /// Asks the server for the watched channel's files.
+    fn list_files(&mut self) -> Result<(), Error> {
+        let Some(channel) = self.files.as_ref().map(|w| w.channel.clone()) else {
+            return Ok(());
+        };
+        let id = self.request(json!({"op":"files.list","channelId":channel}))?;
+        if let Some(watch) = &mut self.files {
+            watch.sent(id, Instant::now());
+        }
+        Ok(())
+    }
+
+    /// The answer to `list_files`: the names are opened before the list is shown.
+    fn files_answered(&mut self, reply: &Value) -> Result<(), Error> {
+        let Some(watch) = &mut self.files else {
+            return Ok(());
+        };
+        watch.answered(Instant::now());
+        let (channel, seq) = (watch.channel.clone(), watch.seq);
+        let listed = (reply["ok"] == true)
+            .then(|| serde_json::from_value::<crate::sidebar::ChannelFiles>(reply.clone()).ok())
+            .flatten()
+            .filter(|l| l.files.iter().all(|f| f.channel_id == channel));
+        let Some(list) = listed else {
+            let error = if reply["ok"] == true {
+                "The server returned an invalid file list."
+            } else {
+                crate::sidebar::refusal(reply)
+            };
+            self.view.voice.files = Some(Box::new(crate::file_list::FilesView {
+                channel,
+                files: self.view.voice.files.take().and_then(|f| f.files),
+                error: Some(error),
+            }));
+            return self.publish();
+        };
+        let (done, names) = tokio::sync::oneshot::channel();
+        match self.text.as_mut() {
+            Some(text) if list.files.iter().any(|f| !f.meta.is_null()) => {
+                text.file_names(channel.clone(), list.files.clone(), done);
+            }
+            _ => drop(done),
+        }
+        let back = self.named.clone();
+        tokio::spawn(async move {
+            let names = names.await.unwrap_or_default();
+            let _ = back
+                .send(Named {
+                    channel,
+                    seq,
+                    list,
+                    names,
+                })
+                .await;
+        });
+        Ok(())
+    }
+
+    /// Names are open: the list is shown, unless the dialog moved on.
+    fn files_named(&mut self, named: Named) -> Result<(), Error> {
+        if self
+            .files
+            .as_ref()
+            .is_none_or(|w| w.channel != named.channel || w.seq != named.seq)
+        {
+            return Ok(());
+        }
+        self.view.voice.files = Some(Box::new(crate::file_list::FilesView {
+            channel: named.channel,
+            files: Some(crate::file_list::named(named.list, &named.names)),
+            error: None,
+        }));
+        self.publish()
+    }
+
     fn answered(&mut self, reply: &Value) -> Result<(), Error> {
+        if self
+            .files
+            .as_ref()
+            .is_some_and(|w| w.inflight.is_some() && w.inflight == reply["re"].as_u64())
+        {
+            return self.files_answered(reply);
+        }
         if let Some((_, ticket, success, change)) =
             self.change.take_if(|(id, _, _, _)| reply["re"] == *id)
         {
@@ -1408,6 +1716,7 @@ impl Session<'_> {
             };
             self.view.voice.channel_change = Some(Box::new(crate::sidebar::ChangeResult {
                 ticket,
+                kind: change.kind(),
                 error,
                 files,
             }));
@@ -1623,6 +1932,12 @@ impl Session<'_> {
         match event["event"].as_str().unwrap_or("") {
             "presence" => {
                 let next = members(&event["members"])?;
+                let peers_before = self.view.voice.channel.as_deref().map(|channel| {
+                    (
+                        red_peers(&self.view.members, self.me, channel),
+                        keyframe_peers(&self.view.members, self.me, channel),
+                    )
+                });
                 if let Some(channel) = &self.view.voice.channel {
                     let ended: Vec<_> =
                         self.view
@@ -1676,12 +1991,37 @@ impl Session<'_> {
                 self.rejoin(true)?;
                 let me = self.view.members.iter().find(|m| m.id == self.me);
                 let muted = me.is_some_and(|m| m.server_muted);
+                let peers_after = self.view.voice.channel.as_deref().map(|channel| {
+                    (
+                        red_peers(&self.view.members, self.me, channel),
+                        keyframe_peers(&self.view.members, self.me, channel),
+                    )
+                });
                 if muted != self.view.voice.server_muted {
                     self.hold = None;
                     self.view.voice.server_muted = muted;
                     if let Some(channel) = self.view.voice.channel.clone() {
                         self.configure(&channel)?;
                     }
+                } else if peers_after != peers_before
+                    && let Some(channel) = self.view.voice.channel.clone()
+                {
+                    // Someone who can't read RED (or doesn't ask for share
+                    // keyframes) came in, or the last left.
+                    self.configure(&channel)?;
+                }
+            }
+            // Every 5 s: the worst loss among the others in this channel,
+            // for the engine's FEC and RED (it forgets it after 15 s).
+            "quality" => {
+                if let Some(channel) = self.view.voice.channel.as_deref() {
+                    let loss = listener_loss(
+                        &self.view.community.quality,
+                        &self.view.members,
+                        self.me,
+                        channel,
+                    );
+                    self.engine(json!({"op":"local.listeners","loss":loss}))?;
                 }
             }
             "share.viewers" => {
@@ -1702,13 +2042,29 @@ impl Session<'_> {
                     .as_ref()
                     .map(|(_, c)| c.clone())
                     .or_else(|| self.view.voice.channel.clone());
-                let local_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_millis() as i64);
+                let rtt = self.round_trip();
                 self.view
                     .voice
                     .watch
-                    .state(&event, channel.as_deref(), local_ms);
+                    .state(&event, channel.as_deref(), local_ms(), rtt);
+            }
+            "watch.sync" => {
+                // Not while this device's own play, pause or seek is on its
+                // way: the state that answers it is newer.
+                let changing = (self.together.values()).any(|op| {
+                    matches!(
+                        op,
+                        crate::watch::Op::Play(_)
+                            | crate::watch::Op::Pause(_)
+                            | crate::watch::Op::Seek(_)
+                    )
+                });
+                let rtt = self.round_trip();
+                let channel = self.view.voice.channel.clone();
+                self.view
+                    .voice
+                    .watch
+                    .sync(&event, channel.as_deref(), local_ms(), rtt, changing);
             }
             "watch.notice" => self.view.voice.watch.notice(&event),
             "devices" => return self.devices(&event["devices"]),
@@ -1807,7 +2163,15 @@ impl Session<'_> {
                     300,
                 )));
             }
-            "files" | "voice" if logged => {}
+            "files" => {
+                if let Some(watch) = &mut self.files
+                    && event["channelId"].as_str() == Some(watch.channel.as_str())
+                    && watch.changed(Instant::now())
+                {
+                    self.list_files()?;
+                }
+            }
+            "voice" if logged => {}
             "native.secured" => {
                 if !here(&self.view.voice) {
                     return Ok(());
@@ -1925,6 +2289,7 @@ impl Session<'_> {
             self.settling,
             self.roster.as_ref().map(|(_, until)| *until),
             self.rejoin.as_ref().map(|r| r.until),
+            self.files.as_ref().and_then(|w| w.deadline()),
         ]
         .into_iter()
         .flatten()
@@ -1932,6 +2297,9 @@ impl Session<'_> {
     }
 
     fn overdue(&mut self) -> Result<(), Error> {
+        if self.files.as_ref().is_some_and(|w| w.ready(Instant::now())) {
+            self.list_files()?;
+        }
         if self.settling.is_some_and(|at| at <= Instant::now()) {
             return Err(Error::Invalid);
         }
@@ -2033,6 +2401,7 @@ impl Connected {
         let audio = (self.profile.as_deref()).map_or_else(AudioPrefs::default, |p| p.audio_prefs());
         let (control, control_rx) = mpsc::channel(256);
         let (text_tx, text_rx) = mpsc::channel(256);
+        let (named, mut named_rx) = mpsc::channel::<Named>(8);
         let (local, local_rx) = mpsc::channel(1024);
         let (capture, capture_rx) = mpsc::channel(8);
         let (share_events, mut shares) = mpsc::channel(16);
@@ -2087,6 +2456,8 @@ impl Connected {
             me,
             server,
             next: 1,
+            files: None,
+            named,
             asked: None,
             asked_password: None,
             password: self
@@ -2145,6 +2516,11 @@ impl Connected {
         session
             .community
             .hello(&mut session.view.community, session.hello);
+        if let Some(record) = caps_record(&session.view.community.server) {
+            // The answer says nothing worth showing.
+            let id = session.request(record)?;
+            session.watch_requests.insert(id);
+        }
         if let Some(profile) = session.profile {
             let saved = profile.voice_settings();
             session.view.community.away_message = saved.away_message;
@@ -2156,7 +2532,7 @@ impl Connected {
         }
         session
             .moderation
-            .log_start(&mut session.view, session.hello);
+            .log_start(&mut session.view, session.hello, self.log.take());
         session.view.voice.server_muted =
             (session.view.members.iter()).any(|m| m.id == me && m.server_muted);
         session.away.restore(&mut session.view.voice);
@@ -2226,6 +2602,7 @@ impl Connected {
                         session.publish()?;
                     }
                     Some(event) = shares.recv() => session.share_event(event)?,
+                    Some(named) = named_rx.recv() => session.files_named(named)?,
                     command = commands.recv() => match command {
                         Some(command) => session.command(command)?,
                         None => break Ok(()),
@@ -2239,6 +2616,14 @@ impl Connected {
         .await;
         // How to come back if this session is reopened.
         self.kept = Some((session.view.voice.muted, session.view.voice.deafened));
+        if let Err(error) = &result {
+            session.moderation.log_end(&mut session.view, error);
+        }
+        self.log = Some(crate::moderation::Carried::from_view(
+            &session.view,
+            &session.server,
+            result.as_ref().err(),
+        ));
         let asked_password = session.asked_password.take();
         self.rejoin_password = match (&session.view.voice.channel, &session.asked) {
             (Some(_), _) => session.password.take().map(|(_, p)| p),
@@ -2341,5 +2726,145 @@ mod tests {
         for other in ["full", "forbidden"] {
             assert_eq!(password_ask(&refused(other), "den", true), None);
         }
+    }
+
+    fn in_channel(id: u64, channel: Option<&str>, caps: &[&str]) -> Member {
+        Member {
+            id,
+            username: format!("user{id}"),
+            devices: 1,
+            channel_id: channel.map(Into::into),
+            caps: caps.iter().map(|c| c.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn caps_are_declared_only_to_a_server_that_lists_their_features() {
+        let mut server = crate::community::ServerInfo::default();
+        assert_eq!(caps_record(&server), None);
+        server.features = vec!["members.list".into(), "share.viewers".into()];
+        assert_eq!(caps_record(&server), None);
+        server.features.push("voice.red".into());
+        assert_eq!(
+            caps_record(&server),
+            Some(json!({"op":"client.caps","caps":["voice.red"]}))
+        );
+        server.features.push("share.feedback".into());
+        assert_eq!(
+            caps_record(&server),
+            Some(json!({"op":"client.caps","caps":["voice.red","share.keyframe"]}))
+        );
+        server.features = vec!["share.feedback".into()];
+        assert_eq!(
+            caps_record(&server),
+            Some(json!({"op":"client.caps","caps":["share.keyframe"]}))
+        );
+    }
+
+    #[test]
+    fn share_keyframes_wait_for_requests_only_when_everyone_else_asks() {
+        let asks = ["share.keyframe"];
+        let mut members = vec![
+            in_channel(1, Some("a"), &[]),
+            in_channel(2, Some("a"), &asks),
+            in_channel(3, Some("a"), &["voice.red", "share.keyframe"]),
+            in_channel(4, Some("b"), &["voice.red"]),
+            in_channel(5, None, &[]),
+        ];
+        assert!(keyframe_peers(&members, 1, "a"));
+        // Someone on an older app (voice.red alone) joins: back to 2 s.
+        members.push(in_channel(6, Some("a"), &["voice.red"]));
+        assert!(!keyframe_peers(&members, 1, "a"));
+        assert!(red_peers(&members, 1, "b"));
+        // They left: requests again.
+        members.pop();
+        assert!(keyframe_peers(&members, 1, "a"));
+        members.push(in_channel(7, Some("a"), &[]));
+        assert!(!keyframe_peers(&members, 1, "a"));
+    }
+
+    #[test]
+    fn red_is_sent_only_when_everyone_else_in_the_channel_declared_it() {
+        let red = ["voice.red"];
+        // Me (1) without caps does not count: I read what I declared.
+        let mut members = vec![
+            in_channel(1, Some("a"), &[]),
+            in_channel(2, Some("a"), &red),
+            in_channel(3, Some("a"), &["other", "voice.red"]),
+            // Elsewhere, or in no channel: never in the way.
+            in_channel(4, Some("b"), &[]),
+            in_channel(5, None, &[]),
+        ];
+        assert!(red_peers(&members, 1, "a"));
+        // Alone: nobody to refuse it.
+        assert!(red_peers(&members, 1, "c"));
+        // One member who cannot read it, or a near miss, stops it.
+        members.push(in_channel(6, Some("a"), &[]));
+        assert!(!red_peers(&members, 1, "a"));
+        members.pop();
+        members.push(in_channel(6, Some("a"), &["voice.RED", "voice.red2"]));
+        assert!(!red_peers(&members, 1, "a"));
+    }
+
+    #[test]
+    fn member_caps_are_read_leniently() {
+        let list = members(&json!([
+            {"id":2,"username":"ana","devices":1,"muted":false,"deafened":false,"serverMuted":false,
+             "away":false,"admin":false,"caps":["voice.red", 7, "", "has space", "x".repeat(33)]},
+            {"id":3,"username":"ben","devices":1,"muted":false,"deafened":false,"serverMuted":false,
+             "away":false,"admin":false,"caps":"voice.red"},
+            {"id":4,"username":"cal","devices":1,"muted":false,"deafened":false,"serverMuted":false,
+             "away":false,"admin":false}
+        ]))
+        .unwrap();
+        assert_eq!(list[0].caps, ["voice.red"]);
+        assert!(list[1].caps.is_empty() && list[2].caps.is_empty());
+    }
+
+    #[test]
+    fn listener_loss_is_the_worst_among_the_others_in_the_channel() {
+        use crate::community::Quality;
+        let members = vec![
+            in_channel(1, Some("a"), &[]),
+            in_channel(2, Some("a"), &[]),
+            in_channel(3, Some("a"), &[]),
+            in_channel(4, Some("b"), &[]),
+            in_channel(5, Some("a"), &[]),
+        ];
+        let q = |loss: Option<f32>| Quality {
+            ping: Some(40),
+            loss,
+        };
+        let quality = std::collections::HashMap::from([
+            // Mine and another channel's do not count.
+            (1, q(Some(40.))),
+            (4, q(Some(30.))),
+            (2, q(Some(3.5))),
+            (3, q(Some(12.))),
+            (5, q(None)),
+        ]);
+        assert_eq!(listener_loss(&quality, &members, 1, "a"), 12.);
+        assert_eq!(listener_loss(&quality, &members, 1, "c"), 0.);
+        assert_eq!(listener_loss(&Default::default(), &members, 1, "a"), 0.);
+    }
+
+    #[test]
+    fn a_quality_event_reaches_the_community_view_listener_loss_reads() {
+        // The event as the server sends it, through the parser core uses.
+        let mut view = crate::community::Community::default();
+        let mut tracker = crate::community::Tracker::default();
+        let mut relist = false;
+        tracker.event(
+            &mut view,
+            &json!({"event":"quality","members":[{"id":2,"ping":40,"loss":7.5},{"id":3,"ping":90,"loss":null}]}),
+            &mut relist,
+        );
+        let members = vec![
+            in_channel(1, Some("a"), &[]),
+            in_channel(2, Some("a"), &[]),
+            in_channel(3, Some("a"), &[]),
+        ];
+        assert_eq!(listener_loss(&view.quality, &members, 1, "a"), 7.5);
     }
 }

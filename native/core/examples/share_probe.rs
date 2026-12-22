@@ -42,8 +42,8 @@ struct Client {
     passes: Vec<String>,
 }
 
-/// Whose share, the picture's width and height, and its centre (BGRA).
-type Shown = (isize, u32, u32, [u8; 4]);
+/// Whose share, the picture's width and height, its centre (BGRA), and when.
+type Shown = (isize, u32, u32, [u8; 4], std::time::Instant);
 
 /// What the engine's viewers presented: for each tile, whose share it
 /// shows (the tile's parent on Linux), and its pictures' size and centre.
@@ -65,7 +65,7 @@ impl Presenter for Recorder {
         self.shown
             .lock()
             .unwrap()
-            .push((user, width, height, pixel));
+            .push((user, width, height, pixel, std::time::Instant::now()));
     }
     fn close(&self, id: u64) {
         self.tiles.lock().unwrap().remove(&id);
@@ -214,6 +214,12 @@ async fn run(fixture: Fixture, recorder: Arc<Recorder>) -> Result<String, Error>
         v.voice.share.sharers.contains(&first)
     })
     .await?;
+    // Join mid-share, well after the share's first keyframe: on a server
+    // with share.feedback the viewer asks for one and has a picture within
+    // a second; without, it waits for the next 2 s encoder rebuild.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let feedback = b.view.community.server.has("share.feedback");
+    let watched = std::time::Instant::now();
     b.feed.voice(Command::Watch {
         user: Some(first),
         area: None,
@@ -228,17 +234,47 @@ async fn run(fixture: Fixture, recorder: Arc<Recorder>) -> Result<String, Error>
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let pictures = count();
-    let (_, width, height, [blue, green, red, _]) = *(recorder.shown.lock().unwrap().iter())
+    let (_, width, height, [blue, green, red, _], _) = *(recorder.shown.lock().unwrap().iter())
         .rfind(|(user, ..)| *user == first as isize)
         .ok_or(Error::Timeout)?;
+    let first_picture = (recorder.shown.lock().unwrap().iter())
+        .find(|(user, ..)| *user == first as isize)
+        .map(|shown| shown.4.duration_since(watched))
+        .ok_or(Error::Timeout)?;
+    let limit = Duration::from_millis(if feedback { 1000 } else { 3000 });
+    if first_picture > limit {
+        eprintln!("first picture {first_picture:?} after watching (share.feedback: {feedback})");
+        return Err(Error::Timeout);
+    }
     // Y 100, U 150, V 70 in BT.709 limited range is about rgb(31, 123, 165).
     let teal = red < 60 && (100..150).contains(&green) && (140..190).contains(&blue);
     if pictures < 10 || (width, height) != (1280, 720) || !teal {
         eprintln!("{pictures} pictures, {width}x{height}, r{red} g{green} b{blue}");
         return Err(Error::Invalid);
     }
-    let summary =
-        format!("{pictures} pictures of {width}x{height}, centre rgb({red}, {green}, {blue})");
+    let summary = format!(
+        "{pictures} pictures of {width}x{height}, centre rgb({red}, {green}, {blue}), first {} ms after watching mid-share ({})",
+        first_picture.as_millis(),
+        if feedback {
+            "keyframe requested, share.feedback"
+        } else {
+            "waited for the 2 s rebuild, no share.feedback"
+        }
+    );
+    // The sharer's view has the quality ladder's figures (on every server),
+    // at the chosen setting on this clean link, and the watcher's has how
+    // the share arrives.
+    a.until("the ladder's figures", |v| v.voice.share.sending.is_some())
+        .await?;
+    let sending = a.view.voice.share.sending.ok_or(Error::Invalid)?;
+    if sending.reduced() || sending.fps != 15 || sending.height != 720 {
+        eprintln!("sending {sending:?}");
+        return Err(Error::Invalid);
+    }
+    b.until("the watched figures", |v| {
+        v.voice.share.arriving.contains_key(&first)
+    })
+    .await?;
     // Stopping ends the share for the watcher too.
     a.feed.voice(Command::StopShare);
     a.until("the share stopping", |v| v.voice.share.local == Local::Idle)

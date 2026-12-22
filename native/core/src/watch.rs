@@ -179,6 +179,14 @@ pub async fn title(media: &Media) -> Option<String> {
     clean_title(answer["title"].as_str()?)
 }
 
+/// The provider's whole oEmbed answer for `media` (a link preview's title,
+/// author and picture), or `None` if it couldn't be read.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) async fn oembed(media: &Media) -> Option<Value> {
+    let (host, path) = media.provider.oembed(media);
+    crate::account::oembed(host, &path).await.ok()
+}
+
 /// A title as the server keeps it: no control characters, trimmed, at most
 /// [`TITLE_MAX`] characters; `None` if nothing is left.
 pub fn clean_title(title: &str) -> Option<String> {
@@ -293,8 +301,13 @@ pub struct View {
     pub can_start: bool,
     /// May take control from someone else.
     pub can_take: bool,
-    /// The server's clock minus this device's, in ms.
+    /// The server's clock minus this device's, in ms ([`Clock`]).
     pub offset_ms: i64,
+    /// Readings of the server's clock, for `offset_ms`.
+    pub clock: Clock,
+    /// How many `watch.sync` events were followed (servers with
+    /// [`SYNC`]), so a view can tell a new one.
+    pub syncs: u64,
     /// The latest chat notices, oldest first.
     pub notices: Vec<Notice>,
     pub refusal: Option<Refusal>,
@@ -313,17 +326,71 @@ impl View {
     }
 
     /// Follows a `watch.state` for `voice_channel` (this device's), received
-    /// at `local_ms`. Others' channels are ignored.
-    pub(crate) fn state(&mut self, event: &Value, voice_channel: Option<&str>, local_ms: i64) {
+    /// at `local_ms` with a round trip of `rtt_ms`. Others' channels are
+    /// ignored.
+    pub(crate) fn state(
+        &mut self,
+        event: &Value,
+        voice_channel: Option<&str>,
+        local_ms: i64,
+        rtt_ms: u32,
+    ) {
         let channel = event["channelId"].as_str();
         if channel.is_none() || channel != voice_channel {
             return;
         }
         if let Some(now) = event["nowMs"].as_i64() {
-            self.offset_ms = now - local_ms;
+            self.offset_ms = self.clock.read(now, local_ms, rtt_ms);
         }
         self.channel = channel.map(str::to_owned);
         self.session = serde_json::from_value(event["session"].clone()).ok();
+    }
+
+    /// Follows a `watch.sync` (servers with [`SYNC`]): a reading of the
+    /// server's clock, and where the current item plays. The position is
+    /// passed over for another channel or item, while paused here, while
+    /// this device's own play, pause or seek is on its way (`changing`),
+    /// and when the state already held is newer. Returns whether it was
+    /// followed.
+    pub(crate) fn sync(
+        &mut self,
+        event: &Value,
+        voice_channel: Option<&str>,
+        local_ms: i64,
+        rtt_ms: u32,
+        changing: bool,
+    ) -> bool {
+        let channel = event["channelId"].as_str();
+        if channel.is_none() || channel != voice_channel || self.channel.as_deref() != channel {
+            return false;
+        }
+        // The clock reading holds whatever the rest says.
+        if let Some(now) = event["nowMs"].as_i64() {
+            self.offset_ms = self.clock.read(now, local_ms, rtt_ms);
+        }
+        let (Some(item), Some(position), Some(at)) = (
+            event["itemId"].as_str(),
+            event["positionMs"].as_u64(),
+            event["atMs"].as_i64(),
+        ) else {
+            return false;
+        };
+        let Some(session) = self.session.as_mut() else {
+            return false;
+        };
+        let current = session.current.as_ref().map(|i| i.id.as_str());
+        if changing
+            || current != Some(item)
+            || !session.playing
+            || event["playing"] != true
+            || at < session.at_ms
+        {
+            return false;
+        }
+        session.position_ms = position;
+        session.at_ms = at;
+        self.syncs += 1;
+        true
     }
 
     /// A `watch.notice`, kept with the last [`NOTICES`].
@@ -350,6 +417,7 @@ impl View {
     pub(crate) fn left(&mut self) {
         self.channel = None;
         self.session = None;
+        self.clock = Clock::default();
     }
 
     pub(crate) fn refused(&mut self, words: String) {
@@ -433,8 +501,269 @@ impl Op {
 /// everyone ([`Op::Stop`]).
 pub const STOP: &str = "watch.stop";
 
-/// How far a player may drift from the shared position before it jumps.
-pub const DRIFT_MS: u64 = 1_500;
+/// The server feature that re-sends where playback is every 10 seconds
+/// while something plays (`watch.sync`).
+pub const SYNC: &str = "watch.sync";
+
+/// How long readings of the server's clock are kept.
+const CLOCK_WINDOW_MS: i64 = 30_000;
+/// The most readings kept.
+const CLOCK_READINGS: usize = 16;
+/// A reading this much below the best kept means this device's clock was
+/// set forward (or the route changed): the older readings no longer hold.
+const CLOCK_STEP_MS: i64 = 1_000;
+
+/// The server's clock against this device's, from the `nowMs` of watch
+/// events. A reading arrives some time after the server took it, never
+/// before, so each one is the true offset less its trip. The least delayed
+/// reading of the last 30 seconds is the closest, and half the measured
+/// round trip stands for its one-way trip.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Clock {
+    /// This device's clock at each reading, and the server's less it.
+    readings: std::collections::VecDeque<(i64, i64)>,
+}
+
+impl Clock {
+    /// Takes a reading of the server's clock `server_ms`, received at
+    /// `local_ms` with the round trip now `rtt_ms` (0 when not known), and
+    /// returns the offset to use: the server's clock minus this device's.
+    pub fn read(&mut self, server_ms: i64, local_ms: i64, rtt_ms: u32) -> i64 {
+        let raw = server_ms - local_ms;
+        // Older than the window, or "later" than now: this clock went back.
+        self.readings
+            .retain(|(at, _)| *at <= local_ms && local_ms - *at <= CLOCK_WINDOW_MS);
+        if self.best().is_some_and(|best| raw < best - CLOCK_STEP_MS) {
+            self.readings.clear();
+        }
+        self.readings.push_back((local_ms, raw));
+        while self.readings.len() > CLOCK_READINGS {
+            self.readings.pop_front();
+        }
+        self.best().unwrap_or(raw) + i64::from(rtt_ms / 2)
+    }
+
+    /// The least delayed reading kept.
+    fn best(&self) -> Option<i64> {
+        self.readings.iter().map(|(_, raw)| *raw).max()
+    }
+}
+
+/// How far a viewer's player may drift from the shared position before it
+/// is corrected.
+pub const DRIFT_MS: u64 = 750;
+/// The person in control's player is the session's reference: it is never
+/// sped up or slowed down, and jumps only this far off, as before.
+pub const CONTROLLER_DRIFT_MS: u64 = 1_500;
+/// Up to this far off, a player that can change speed catches up by
+/// playing faster or slower; further, it jumps.
+pub const NUDGE_MAX_MS: u64 = 3_000;
+/// The longest a change of speed may last; a slower catch-up jumps instead.
+pub const NUDGE_LONGEST_MS: u64 = 20_000;
+/// After the player is changed, how long before its drift counts.
+pub const SETTLE_MS: i64 = 3_000;
+/// A player still in the other state (playing or paused) this long after
+/// it was told is told again.
+const REAPPLY_MS: i64 = 6_000;
+/// The most a jump is aimed ahead to make up for the player's time to
+/// resume after it.
+const LEAD_MAX_MS: i64 = 2_000;
+
+/// How a player off the shared position is brought back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Correction {
+    None,
+    /// Play at `rate` percent for `for_ms`, then at 100 again.
+    Nudge {
+        rate: u16,
+        for_ms: u64,
+    },
+    Seek,
+}
+
+/// How to correct `drift_ms` (the player's position less the shared one):
+/// nothing within the tolerance; a change of speed for a small drift while
+/// playing, if the player offers a speed that catches up within
+/// [`NUDGE_LONGEST_MS`] (the one nearest normal; `rates` in percent); a
+/// jump otherwise. The person in control is never nudged.
+pub fn correction(drift_ms: i64, rates: &[u16], controller: bool, playing: bool) -> Correction {
+    let off = drift_ms.unsigned_abs();
+    let tolerance = if controller {
+        CONTROLLER_DRIFT_MS
+    } else {
+        DRIFT_MS
+    };
+    if off <= tolerance {
+        return Correction::None;
+    }
+    if controller || !playing || off > NUDGE_MAX_MS {
+        return Correction::Seek;
+    }
+    // Behind needs a faster speed, ahead a slower one, within half again.
+    let fits = |r: u16| {
+        if drift_ms < 0 {
+            (101..=150).contains(&r)
+        } else {
+            (50..=99).contains(&r)
+        }
+    };
+    let mut usable: Vec<u16> = rates.iter().copied().filter(|r| fits(*r)).collect();
+    usable.sort_by_key(|r| r.abs_diff(100));
+    usable
+        .into_iter()
+        .map(|rate| Correction::Nudge {
+            rate,
+            for_ms: off * 100 / u64::from(rate.abs_diff(100)),
+        })
+        .find(|c| matches!(c, Correction::Nudge { for_ms, .. } if *for_ms <= NUDGE_LONGEST_MS))
+        .unwrap_or(Correction::Seek)
+}
+
+/// What the player said of itself (`invid_watch::Event::Time`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Report {
+    pub ms: u64,
+    /// Playing, or meaning to (buffering counts).
+    pub playing: bool,
+    /// Waiting for data: its position doesn't move.
+    pub buffering: bool,
+}
+
+/// What to do to the player.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    None,
+    /// Play at this speed, in percent.
+    Rate(u16),
+    Seek(u64),
+    /// Tell it the shared state (playing or paused) again.
+    Reapply,
+}
+
+/// Keeps one player on the shared position: waits for it to settle after
+/// each change, leaves it alone while it buffers, corrects drift by speed
+/// or by a jump, and backs off when jumps don't hold so a player that
+/// can't keep up isn't sent jumping over and over. Times are ms on a
+/// clock that only goes forward.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Follow {
+    /// The last change to the player: loaded, played, paused, jumped.
+    changed_at: i64,
+    /// Jumps in a row that didn't bring it within the tolerance.
+    seeks: u32,
+    /// How far ahead a jump aims, learned from where the last ones landed.
+    lead_ms: i64,
+    /// The last change was a corrective jump while playing.
+    seeked: bool,
+    /// A change of speed is running until then.
+    nudge_until: Option<i64>,
+    buffering: bool,
+    /// The buffering began on its own, not after a change of ours.
+    stalled: bool,
+    /// Check at the next report without waiting to settle.
+    now_please: bool,
+}
+
+impl Follow {
+    pub fn new(now: i64) -> Self {
+        Self {
+            changed_at: now,
+            ..Default::default()
+        }
+    }
+
+    /// The player was just given the shared state (an item, play, pause or
+    /// a position). Returns whether a change of speed was running, to be
+    /// undone with `Rate(100)`.
+    pub fn changed(&mut self, now: i64) -> bool {
+        self.changed_at = now;
+        self.seeked = false;
+        self.buffering = false;
+        self.stalled = false;
+        self.now_please = false;
+        self.nudge_until.take().is_some()
+    }
+
+    /// Whether a change of speed is running.
+    pub fn nudging(&self) -> bool {
+        self.nudge_until.is_some()
+    }
+
+    /// The player reported `report` at `now`; the session is
+    /// `shared_playing` at `expected` ms. `rates` are the speeds the
+    /// player offers, in percent (empty: none).
+    pub fn heard(
+        &mut self,
+        now: i64,
+        report: Report,
+        shared_playing: bool,
+        expected: u64,
+        rates: &[u16],
+        controller: bool,
+    ) -> Action {
+        if let Some(until) = self.nudge_until {
+            if now < until && report.playing && !report.buffering && shared_playing {
+                return Action::None;
+            }
+            self.nudge_until = None;
+            self.changed_at = now;
+            return Action::Rate(100);
+        }
+        if report.buffering {
+            if !self.buffering {
+                self.buffering = true;
+                self.stalled = now - self.changed_at >= SETTLE_MS;
+            }
+            return Action::None;
+        }
+        if self.buffering {
+            self.buffering = false;
+            if std::mem::take(&mut self.stalled) {
+                // It stalled and lost time: catch up at once.
+                self.now_please = true;
+            } else {
+                // Our own change: let it settle from when it plays.
+                self.changed_at = now;
+            }
+        }
+        let settle = SETTLE_MS << self.seeks.saturating_sub(1).min(3);
+        if !std::mem::take(&mut self.now_please) && now - self.changed_at < settle {
+            return Action::None;
+        }
+        if report.playing != shared_playing {
+            // Still loading; say again if it holds.
+            if now - self.changed_at > REAPPLY_MS {
+                self.changed_at = now;
+                return Action::Reapply;
+            }
+            return Action::None;
+        }
+        let drift = report.ms as i64 - expected as i64;
+        if std::mem::take(&mut self.seeked) && drift.unsigned_abs() < NUDGE_MAX_MS {
+            // Where the last jump landed says how long the player takes to
+            // resume: aim that much further next time.
+            self.lead_ms = (self.lead_ms - drift).clamp(0, LEAD_MAX_MS);
+        }
+        match correction(drift, rates, controller, shared_playing) {
+            Correction::None => {
+                self.seeks = 0;
+                Action::None
+            }
+            Correction::Nudge { rate, for_ms } => {
+                self.seeks = 0;
+                self.nudge_until = Some(now + for_ms as i64);
+                Action::Rate(rate)
+            }
+            Correction::Seek => {
+                self.seeks += 1;
+                self.changed_at = now;
+                self.seeked = shared_playing;
+                let lead = if shared_playing { self.lead_ms } else { 0 };
+                Action::Seek(expected + lead as u64)
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -556,17 +885,18 @@ mod tests {
     fn the_position_runs_on_the_servers_clock() {
         let mut view = View::default();
         // This clock is 500 ms behind the server's.
-        view.state(&state(true), Some("12"), 10_000);
+        view.state(&state(true), Some("12"), 10_000, 0);
         assert_eq!(view.offset_ms, 500);
         assert_eq!(view.position_now(10_000), Some(60_500));
         assert_eq!(view.position_now(12_000), Some(62_500));
         assert!(view.controller(42) && !view.controller(7));
-        view.state(&state(false), Some("12"), 20_000);
+        view.state(&state(false), Some("12"), 20_000, 0);
         assert_eq!(view.position_now(30_000), Some(60_000));
         // Another channel's state is not this device's.
         view.state(
             &json!({"event":"watch.state","channelId":"13","session":null}),
             Some("12"),
+            0,
             0,
         );
         assert!(view.session.is_some());
@@ -574,8 +904,291 @@ mod tests {
             &json!({"event":"watch.state","channelId":"12","session":null}),
             Some("12"),
             0,
+            0,
         );
         assert_eq!(view.position_now(0), None);
+    }
+
+    #[test]
+    fn half_the_round_trip_is_added_to_the_clock() {
+        let mut view = View::default();
+        // Sent at 10_500 by the server, here 100 ms later by its clock.
+        view.state(&state(true), Some("12"), 10_100, 200);
+        assert_eq!(view.offset_ms, 400 + 100);
+        assert_eq!(view.position_now(10_100), Some(60_600));
+    }
+
+    #[test]
+    fn the_least_delayed_reading_wins() {
+        // The server's clock is 5 s ahead; each reading takes 20 ms plus
+        // up to 400 ms of jitter on its way.
+        let mut clock = Clock::default();
+        let mut seed = 7u64;
+        let mut worst = 0;
+        for n in 0..30 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let jitter = (seed >> 33) as i64 % 400;
+            let sent = 1_000_000 + n * 1_000;
+            let local = sent - 5_000 + 20 + if n == 3 { 0 } else { jitter };
+            let offset = clock.read(sent, local, 40);
+            if n > 3 {
+                worst = worst.max((offset - 5_000).abs());
+            }
+        }
+        // Each reading alone is off by up to 400 ms; the best of the
+        // window is within a few ms.
+        assert!(worst <= 40, "{worst}");
+    }
+
+    #[test]
+    fn old_readings_are_dropped_and_a_clock_step_starts_again() {
+        let mut clock = Clock::default();
+        assert_eq!(clock.read(10_000, 9_000, 0), 1_000);
+        // A slower reading keeps the faster one.
+        assert_eq!(clock.read(20_000, 19_300, 0), 1_000);
+        // 30 s later the first one is gone.
+        assert_eq!(clock.read(41_000, 40_300, 0), 700);
+        // This clock was set 5 s forward: start again at once.
+        assert_eq!(clock.read(42_000, 46_300, 0), -4_300);
+        // Set back: the higher reading is taken at once too.
+        assert_eq!(clock.read(43_000, 42_000, 0), 1_000);
+    }
+
+    fn sync(item: &str, at: i64, position: u64) -> Value {
+        json!({"event":"watch.sync","channelId":"12","itemId":item,"playing":true,
+            "positionMs":position,"atMs":at,"nowMs":30_000})
+    }
+
+    #[test]
+    fn a_sync_is_followed_only_for_the_playing_current_item() {
+        let mut view = View::default();
+        view.state(&state(true), Some("12"), 10_000, 0);
+        // Another channel, or not in one.
+        assert!(!view.sync(&sync("w1", 20_000, 70_000), Some("13"), 30_000, 0, false));
+        assert!(!view.sync(&sync("w1", 20_000, 70_000), None, 30_000, 0, false));
+        // Another item.
+        assert!(!view.sync(&sync("w2", 20_000, 70_000), Some("12"), 30_000, 0, false));
+        // This device's own change is on its way.
+        assert!(!view.sync(&sync("w1", 20_000, 70_000), Some("12"), 30_000, 0, true));
+        // Older than the state held.
+        assert!(!view.sync(&sync("w1", 9_000, 59_000), Some("12"), 30_000, 0, false));
+        assert_eq!(view.syncs, 0);
+        assert_eq!(view.session.as_ref().unwrap().position_ms, 60_000);
+        // The clock readings were taken all the same.
+        assert_eq!(view.offset_ms, 500);
+        // A good one moves the position and counts.
+        assert!(view.sync(&sync("w1", 20_000, 70_100), Some("12"), 29_500, 0, false));
+        assert_eq!(view.syncs, 1);
+        assert_eq!(view.offset_ms, 500);
+        assert_eq!(view.position_now(29_500), Some(80_100));
+        // Paused here: a sync can't start it again.
+        view.state(&state(false), Some("12"), 10_000, 0);
+        assert!(!view.sync(&sync("w1", 20_000, 70_000), Some("12"), 30_000, 0, false));
+        assert_eq!(view.position_now(40_000), Some(60_000));
+        // With nothing current.
+        view.state(
+            &json!({"event":"watch.state","channelId":"12","nowMs":10_500,"session":{
+                "controllerId":42,"viewers":[42],"current":null,"playing":false,
+                "positionMs":0,"atMs":0,"queue":[]}}),
+            Some("12"),
+            10_000,
+            0,
+        );
+        assert!(!view.sync(&sync("w1", 20_000, 70_000), Some("12"), 30_000, 0, false));
+    }
+
+    #[test]
+    fn drift_is_left_nudged_or_jumped() {
+        let youtube = [25, 50, 75, 100, 125, 150, 175, 200];
+        assert_eq!(correction(700, &youtube, false, true), Correction::None);
+        assert_eq!(correction(-750, &youtube, false, true), Correction::None);
+        // Behind 2 s: a quarter faster for 8 s.
+        assert_eq!(
+            correction(-2_000, &youtube, false, true),
+            Correction::Nudge {
+                rate: 125,
+                for_ms: 8_000
+            }
+        );
+        // Ahead 1 s: a quarter slower for 4 s.
+        assert_eq!(
+            correction(1_000, &youtube, false, true),
+            Correction::Nudge {
+                rate: 75,
+                for_ms: 4_000
+            }
+        );
+        // 5 % at most would take 40 s: the next speed out does it.
+        assert_eq!(
+            correction(-2_000, &[95, 100, 105, 150], false, true),
+            Correction::Nudge {
+                rate: 150,
+                for_ms: 4_000
+            }
+        );
+        assert_eq!(
+            correction(-2_000, &[100, 105], false, true),
+            Correction::Seek
+        );
+        // Further than 3 s, no speeds (SoundCloud), or paused: a jump.
+        assert_eq!(correction(-3_500, &youtube, false, true), Correction::Seek);
+        assert_eq!(correction(-2_000, &[], false, true), Correction::Seek);
+        assert_eq!(correction(-2_000, &youtube, false, false), Correction::Seek);
+        // The person in control only jumps, and only past 1.5 s.
+        assert_eq!(correction(-1_400, &youtube, true, true), Correction::None);
+        assert_eq!(correction(-2_000, &youtube, true, true), Correction::Seek);
+    }
+
+    fn playing(ms: u64) -> Report {
+        Report {
+            ms,
+            playing: true,
+            buffering: false,
+        }
+    }
+
+    #[test]
+    fn a_nudge_runs_its_time_then_speed_comes_back() {
+        let mut follow = Follow::new(0);
+        let rates = [75, 100, 125];
+        // Settling after the load.
+        assert_eq!(
+            follow.heard(1_000, playing(0), true, 2_000, &rates, false),
+            Action::None
+        );
+        assert_eq!(
+            follow.heard(3_000, playing(1_000), true, 3_000, &rates, false),
+            Action::Rate(125)
+        );
+        assert!(follow.nudging());
+        assert_eq!(
+            follow.heard(6_000, playing(4_750), true, 6_000, &rates, false),
+            Action::None
+        );
+        assert_eq!(
+            follow.heard(11_000, playing(11_000), true, 11_000, &rates, false),
+            Action::Rate(100)
+        );
+        assert!(!follow.nudging());
+        // A new shared state ends a nudge at once.
+        assert_eq!(
+            follow.heard(20_000, playing(18_000), true, 20_000, &rates, false),
+            Action::Rate(125)
+        );
+        assert!(follow.changed(21_000));
+        assert!(!follow.changed(21_500));
+    }
+
+    #[test]
+    fn buffering_doesnt_count_and_a_stall_catches_up_at_once() {
+        let mut follow = Follow::new(0);
+        let buffering = |ms| Report {
+            ms,
+            playing: true,
+            buffering: true,
+        };
+        // Settled; then it stalls for 4 s, its position stuck.
+        assert_eq!(
+            follow.heard(5_000, playing(5_000), true, 5_000, &[], false),
+            Action::None
+        );
+        for t in [5_500, 7_000, 9_000] {
+            assert_eq!(
+                follow.heard(t, buffering(5_400), true, t as u64, &[], false),
+                Action::None
+            );
+        }
+        // It plays again 4 s behind: a jump at once, not after 3 s.
+        assert_eq!(
+            follow.heard(9_500, playing(5_500), true, 9_500, &[], false),
+            Action::Seek(9_500)
+        );
+        // Buffering after our own jump is not a stall: it settles first.
+        assert_eq!(
+            follow.heard(10_000, buffering(9_500), true, 10_000, &[], false),
+            Action::None
+        );
+        assert_eq!(
+            follow.heard(10_500, playing(9_600), true, 10_500, &[], false),
+            Action::None
+        );
+        assert_eq!(
+            follow.heard(12_000, playing(11_100), true, 12_000, &[], false),
+            Action::None
+        );
+    }
+
+    #[test]
+    fn the_player_that_lags_after_each_jump_does_not_loop() {
+        // No watch.sync and no speeds: a player that lands 1.2 s behind
+        // every jump, and then keeps time. The tolerance is 0.75 s.
+        let mut follow = Follow::new(0);
+        let mut offset: i64 = -2_000; // player less shared
+        let mut seeks = Vec::new();
+        let mut t = 0;
+        while t < 120_000 {
+            t += 500;
+            let shared = t as u64 + 100_000;
+            let ms = (shared as i64 + offset) as u64;
+            match follow.heard(t, playing(ms), true, shared, &[], false) {
+                Action::Seek(to) => {
+                    seeks.push(t);
+                    offset = to as i64 - shared as i64 - 1_200;
+                }
+                Action::None => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        // Two jumps: the second aims 1.2 s ahead and holds.
+        assert_eq!(seeks.len(), 2, "{seeks:?}");
+        assert!(offset.abs() <= DRIFT_MS as i64);
+    }
+
+    #[test]
+    fn jumps_that_never_hold_back_off() {
+        // A player that lands anywhere 1-2 s off: jumps get further apart.
+        let mut follow = Follow::new(0);
+        let mut seeks = Vec::new();
+        let mut t = 0;
+        let mut n = 0u64;
+        while t < 120_000 {
+            t += 500;
+            n += 1;
+            let shared = t as u64 + 100_000;
+            let off = if n.is_multiple_of(2) { 1_800 } else { 1_100 };
+            if let Action::Seek(_) =
+                follow.heard(t, playing(shared + off), true, shared, &[], false)
+            {
+                seeks.push(t);
+            }
+        }
+        assert!(seeks.len() <= 8, "{seeks:?}");
+        let gaps: Vec<i64> = seeks.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(gaps.last().is_some_and(|g| *g >= 24_000), "{gaps:?}");
+    }
+
+    #[test]
+    fn a_player_in_the_wrong_state_is_told_again() {
+        let mut follow = Follow::new(0);
+        let paused = Report {
+            ms: 0,
+            playing: false,
+            buffering: false,
+        };
+        assert_eq!(
+            follow.heard(4_000, paused, true, 4_000, &[], false),
+            Action::None
+        );
+        assert_eq!(
+            follow.heard(6_500, paused, true, 6_500, &[], false),
+            Action::Reapply
+        );
+        assert_eq!(
+            follow.heard(7_000, paused, true, 7_000, &[], false),
+            Action::None
+        );
     }
 
     #[test]

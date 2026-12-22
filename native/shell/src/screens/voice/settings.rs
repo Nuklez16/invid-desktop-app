@@ -32,7 +32,39 @@ use invid_core::{
     voice::Command,
     voice_settings::{Hotkey, HotkeyAction, NotifyLevel, ServerNotify, VoiceSettings},
 };
-use std::{path::PathBuf, rc::Rc, sync::Arc};
+use std::{path::Path, rc::Rc, sync::Arc};
+
+/// Lock keys as the Hotkeys tab would show them on Windows, for previews
+/// and tests on other systems: the locks named here are on.
+#[cfg(any(test, feature = "preview"))]
+#[derive(Default)]
+pub struct LocksForTest {
+    pub on: Vec<&'static str>,
+}
+
+#[cfg(any(test, feature = "preview"))]
+impl gpui::Global for LocksForTest {}
+
+/// Whether bound lock keys are kept from their lock system-wide (Windows'
+/// hooks), so the Hotkeys tab offers to keep it and says how to switch it.
+fn locks_kept_from_system(cx: &App) -> bool {
+    #[cfg(any(test, feature = "preview"))]
+    if cx.has_global::<LocksForTest>() {
+        return true;
+    }
+    let _ = cx;
+    cfg!(windows)
+}
+
+/// Whether a lock key's lock ("CapsLock": capitals) is on now.
+fn lock_is_on(key: &str, cx: &App) -> bool {
+    #[cfg(any(test, feature = "preview"))]
+    if let Some(test) = cx.try_global::<LocksForTest>() {
+        return test.on.contains(&key);
+    }
+    let _ = cx;
+    hotkeys::lock_virtual_key(key).is_some_and(invid_taskbar::hotkeys::lock_on)
+}
 
 /// Draws a tab's panel.
 pub type Panel = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
@@ -63,9 +95,14 @@ pub trait Store {
     fn save_sounds(&self, prefs: &sounds::Preferences);
     /// Every pack by id and name: the built-in ones, then added ones.
     fn sound_packs(&self) -> Vec<(String, String)>;
-    /// Adds a pack from audio files named after the events; its id.
-    fn import_pack(&self, files: Vec<PathBuf>) -> Result<String, &'static str>;
+    /// Adds the pack in a folder (its `pack.ini`, TeamSpeak's
+    /// `settings.ini`, or files named after the events).
+    fn import_pack(&self, folder: &Path) -> Result<sounds::Imported, String>;
     fn remove_pack(&self, id: &str) -> Result<(), &'static str>;
+    /// An added pack's name, version and author, from its pack file.
+    fn pack_info(&self, _id: &str) -> Option<sounds::PackInfo> {
+        None
+    }
     fn voice(&self) -> VoiceSettings;
     fn save_voice(&self, settings: &VoiceSettings);
     fn away(&self) -> away::Preferences;
@@ -93,11 +130,14 @@ impl Store for ProfileStore {
     fn sound_packs(&self) -> Vec<(String, String)> {
         self.0.sound_packs()
     }
-    fn import_pack(&self, files: Vec<PathBuf>) -> Result<String, &'static str> {
-        self.0.import_sounds(files)
+    fn import_pack(&self, folder: &Path) -> Result<sounds::Imported, String> {
+        self.0.import_sound_folder(folder)
     }
     fn remove_pack(&self, id: &str) -> Result<(), &'static str> {
         self.0.remove_sound_pack(id)
+    }
+    fn pack_info(&self, id: &str) -> Option<sounds::PackInfo> {
+        self.0.sound_pack_info(id)
     }
     fn voice(&self) -> VoiceSettings {
         self.0.voice_settings()
@@ -359,6 +399,10 @@ pub struct VoicePrefs {
     store: Option<Rc<dyn Store>>,
     away_message: Option<Entity<TextField>>,
     ask: Option<Ask>,
+    /// The last pack added, for what it brought and left out.
+    imported: Option<sounds::Imported>,
+    /// Whether the TeamSpeak sounds it left out are listed.
+    left_out: bool,
     _observe: Subscription,
     _subscriptions: Vec<Subscription>,
 }
@@ -375,6 +419,8 @@ impl VoicePrefs {
                     return crate::lock_keys::Handled::Gone;
                 };
                 if view.read(cx).capturing.is_none() {
+                    // A lock switched: the Hotkeys tab says whether it's on.
+                    view.update(cx, |_, cx| cx.notify());
                     return crate::lock_keys::Handled::Passed;
                 }
                 if down {
@@ -395,6 +441,8 @@ impl VoicePrefs {
             store: None,
             away_message: None,
             ask: None,
+            imported: None,
+            left_out: false,
             _observe: observe,
             _subscriptions: Vec::new(),
         }
@@ -447,6 +495,7 @@ impl VoicePrefs {
         self.session.update(cx, |s, _| {
             if let Some(sounds) = s.sounds.as_mut() {
                 sounds.prefs = p;
+                sounds.warm();
             }
         });
         cx.notify();
@@ -569,6 +618,12 @@ impl VoicePrefs {
     }
 
     /// Previews: the test as if running, at `level` dB, transmitting or not.
+    /// Previews: a pack just added, and whether its left-out sounds show.
+    pub fn show_import(&mut self, imported: sounds::Imported, left_out: bool) {
+        self.imported = Some(imported);
+        self.left_out = left_out;
+    }
+
     pub fn show_test(&mut self, level: f32, open: bool) {
         self.test = Some(MicTest {
             meter: Default::default(),
@@ -998,7 +1053,7 @@ impl VoicePrefs {
                             .icon("volume_up")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(s) = this.session.read(cx).sounds.as_ref() {
-                                    s.player.play(&s.prefs, "connected", true, &s.output);
+                                    s.player.play(&s.prefs, "test", true, &s.output);
                                 }
                             })),
                     )
@@ -1130,10 +1185,11 @@ impl VoicePrefs {
         let ids: Vec<String> = packs.iter().map(|(i, _)| i.clone()).collect();
         let at = ids.iter().position(|i| *i == prefs.sound_pack).unwrap_or(0);
         let off = prefs.sound_pack == "off";
-        // Added packs (not the 1.0.0 ones carried over) can be removed.
-        let custom = packs
+        // Packs added on this computer can be removed (not the 1.0.0 ones
+        // carried over).
+        let added = packs
             .iter()
-            .find(|(i, _)| *i == prefs.sound_pack && i.starts_with("custom:"))
+            .find(|(i, _)| *i == prefs.sound_pack && i.starts_with("local:"))
             .cloned();
         let mut pack_row = div()
             .flex()
@@ -1156,10 +1212,11 @@ impl VoicePrefs {
                     .small()
                     .icon("folder_open")
                     .icon_size(theme::sp(18.))
-                    .title("Choose a folder of audio files named after the events, such as mic_muted.wav. Events without a file use the tone.")
+                    .title("Choose a pack folder: one with a pack.ini or a TeamSpeak settings.ini, or audio files named after the events, such as mic_muted.wav.")
                     .on_click(cx.listener(|this, _, _, cx| this.add_pack(cx))),
             );
-        if let Some((id, name)) = custom {
+        if let Some((id, name)) = &added {
+            let id = id.clone();
             pack_row = pack_row.child(
                 IconButton::new("vs-pack-remove", "delete", format!("Remove {name}"))
                     .medium()
@@ -1170,17 +1227,82 @@ impl VoicePrefs {
                             toast::show(Toast::danger("Couldn't remove the sound pack", e), cx);
                             return;
                         }
+                        this.imported = None;
                         this.change_sounds(|p| p.sound_pack = "tones".into(), cx);
                     })),
             );
         }
+        let mut pack_rows = vec![select_field("Sound pack", pack_row)];
+        // The chosen pack's own description.
+        if let Some(info) = added.as_ref().and_then(|(id, _)| store.pack_info(id)) {
+            let mut line = vec![info.name.clone()];
+            if !info.version.is_empty() {
+                line.push(format!("version {}", info.version));
+            }
+            if !info.author.is_empty() {
+                line.push(format!("by {}", info.author));
+            }
+            line.retain(|l| !l.is_empty());
+            pack_rows.push(small(line.join(" · ")));
+        }
+        // What the last pack added brought, and what it left out.
+        if let Some(imported) = self.imported.as_ref().filter(|i| i.id == prefs.sound_pack) {
+            pack_rows.push(small(imported.summary()));
+            let left: Vec<String> = imported
+                .unmatched
+                .iter()
+                .map(|k| format!("{k}: no matching event"))
+                .chain(imported.skipped.iter().cloned())
+                .collect();
+            if !left.is_empty() {
+                let open = self.left_out;
+                pack_rows.push(
+                    div()
+                        .flex()
+                        .child(
+                            Button::new(
+                                "vs-pack-left-out",
+                                if open {
+                                    "Hide what was left out"
+                                } else {
+                                    "Show what was left out"
+                                },
+                            )
+                            .small()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.left_out = !this.left_out;
+                                cx.notify();
+                            })),
+                        )
+                        .into_any_element(),
+                );
+                if open {
+                    pack_rows.push(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(theme::sp(2.))
+                            .children(left.into_iter().map(small))
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+        pack_rows.push(settings_row(
+            "Make your own pack from a template with every event listed.",
+            [Button::new("vs-pack-template", "Save a pack template…")
+                .small()
+                .icon("description")
+                .icon_size(theme::sp(18.))
+                .on_click(cx.listener(|this, _, _, cx| this.save_template(cx)))
+                .into_any_element()],
+        ));
 
         // `everyEvent`: what differs from each event's default.
-        let events: Vec<&sounds::Event> = sounds::EVENTS
+        let all_on = sounds::EVENTS
             .iter()
-            .filter(|e| e.id != "mention")
-            .collect();
-        let all_on = events.iter().all(|e| prefs.enabled(e.id));
+            .filter(|e| !matches!(e.id, "mention" | "test"))
+            .all(|e| prefs.enabled(e.id));
         let mut list = div()
             .id("vs-sound-events")
             .aria_label("Sound events")
@@ -1188,44 +1310,85 @@ impl VoicePrefs {
             .flex_col()
             .gap(theme::sp(4.))
             .when(off, |d| d.opacity(0.5));
-        for (i, e) in events.iter().enumerate() {
-            let id = e.id;
+        for group in sounds::Group::ALL {
             list = list.child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(theme::sp(8.))
-                    .min_h(theme::sp(44.))
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Switch::new(("vs-sound", i), prefs.enabled(id) && !off, e.label)
-                                .disabled(off)
-                                .on_change(style::owned(cx.listener(
-                                    move |this, _: &bool, _, cx| {
-                                        this.change_sounds(|p| p.toggle(id), cx);
-                                    },
-                                ))),
-                        ),
-                    )
-                    .when(!off, |d| {
-                        d.child(
-                            IconButton::new(
-                                ("vs-sound-play", i),
-                                "play_arrow",
-                                format!("Play: {}", e.label),
-                            )
-                            .medium()
-                            .on_click(cx.listener(move |this, _, _, cx| this.play(id, cx))),
-                        )
-                    }),
+                    .mt(theme::sp(if group == sounds::Group::Connection {
+                        0.
+                    } else {
+                        12.
+                    }))
+                    .text_size(theme::sp(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::TEXT_2)
+                    .child(group.label()),
             );
+            for (i, e) in sounds::EVENTS
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.group == group && e.id != "mention")
+            {
+                let id = e.id;
+                let hint = match e.fallback {
+                    sounds::Fallback::Parent(_) if id == "test" => {
+                        Some("Play test sound in Voice audio".to_owned())
+                    }
+                    sounds::Fallback::Parent(parent) => {
+                        let label = sounds::event(parent).map_or(parent, |p| p.label);
+                        Some(format!("Like “{label}” unless the pack has its own"))
+                    }
+                    sounds::Fallback::Silent => Some("Only a pack can give it a sound".into()),
+                    sounds::Fallback::Bundled => {
+                        Some("The standard message sound unless the pack has its own".into())
+                    }
+                    sounds::Fallback::Tone => None,
+                };
+                let label: AnyElement = if id == "test" {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(div().text_size(theme::sp(14.)).child(e.label))
+                        .children(hint.map(small))
+                        .into_any_element()
+                } else {
+                    let mut switch =
+                        Switch::new(("vs-sound", i), prefs.enabled(id) && !off, e.label)
+                            .disabled(off)
+                            .on_change(style::owned(cx.listener(move |this, _: &bool, _, cx| {
+                                this.change_sounds(|p| p.toggle(id), cx);
+                            })));
+                    if let Some(hint) = hint {
+                        switch = switch.hint(hint);
+                    }
+                    switch.into_any_element()
+                };
+                list = list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(theme::sp(8.))
+                        .min_h(theme::sp(44.))
+                        .child(div().flex_1().min_w_0().child(label))
+                        .when(!off, |d| {
+                            d.child(
+                                IconButton::new(
+                                    ("vs-sound-play", i),
+                                    "play_arrow",
+                                    format!("Play: {}", e.label),
+                                )
+                                .medium()
+                                .on_click(cx.listener(move |this, _, _, cx| this.play(id, cx))),
+                            )
+                        }),
+                );
+            }
         }
         let mention = prefs.mention_sound;
         div()
             .flex()
             .flex_col()
             .gap(theme::sp(24.))
-            .child(group("Sound pack", [select_field("Sound pack", pack_row)]))
+            .child(group("Sound pack", pack_rows))
             .child(group(
                 "Events",
                 [
@@ -1294,11 +1457,20 @@ impl VoicePrefs {
     /// Plays an event's sound as a preview, whatever is switched off.
     fn play(&self, id: &str, cx: &App) {
         if let Some(s) = self.session.read(cx).sounds.as_ref() {
+            if id == "dm_received" {
+                if let Some(clip) = crate::assets::get(crate::assets::NOTIFICATION_SOUND) {
+                    let mut prefs = s.prefs.clone();
+                    prefs.set(id, true);
+                    s.player.play_direct(&prefs, clip, 0.6, &s.output);
+                }
+                return;
+            }
             s.player.play(&s.prefs, id, true, &s.output);
         }
     }
 
-    /// `Add a pack…`: a folder of audio files named after the events.
+    /// `Add a pack…`: a folder with a pack file, TeamSpeak's settings, or
+    /// audio files named after the events.
     fn add_pack(&mut self, cx: &mut Context<Self>) {
         let Some(store) = self.store(cx) else {
             return;
@@ -1316,18 +1488,86 @@ impl VoicePrefs {
             let Some(folder) = paths.into_iter().next() else {
                 return;
             };
-            let files: Vec<PathBuf> = std::fs::read_dir(&folder)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_file())
-                .take(256)
-                .collect();
-            let added = store.import_pack(files);
+            let added = store.import_pack(&folder);
             let _ = this.update(cx, |this, cx| match added {
-                Ok(id) => this.change_sounds(|p| p.sound_pack = id, cx),
+                Ok(imported) => {
+                    let id = imported.id.clone();
+                    // Events that are quiet without a pack, switched on
+                    // where this pack gives them a sound.
+                    let quiet: Vec<&'static str> = imported
+                        .events
+                        .iter()
+                        .copied()
+                        .filter(|e| {
+                            sounds::event(e).is_some_and(|e| e.fallback == sounds::Fallback::Silent)
+                        })
+                        .collect();
+                    toast::show(Toast::done("Sound pack added", imported.summary()), cx);
+                    this.left_out = false;
+                    this.imported = Some(imported);
+                    this.change_sounds(
+                        |p| {
+                            p.sound_pack = id;
+                            for e in quiet {
+                                p.set(e, true);
+                            }
+                        },
+                        cx,
+                    );
+                }
                 Err(e) => toast::show(Toast::danger("Couldn't add the sound pack", e), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// `Save a pack template…`: writes a `pack.ini` listing every event into
+    /// a folder the person picks.
+    fn save_template(&mut self, cx: &mut Context<Self>) {
+        let dialog = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Save template here".into()),
+        });
+        cx.spawn(async move |_, cx| {
+            let Ok(Ok(Some(paths))) = dialog.await else {
+                return;
+            };
+            let Some(folder) = paths.into_iter().next() else {
+                return;
+            };
+            let path = folder.join(sounds::PACK_FILE);
+            let written = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .and_then(|mut f| {
+                    use std::io::Write;
+                    f.write_all(sounds::pack_template().as_bytes())
+                });
+            cx.update(|cx| match written {
+                Ok(()) => toast::show(
+                    Toast::done(
+                        "Pack template saved",
+                        format!("{} is in {}.", sounds::PACK_FILE, folder.display()),
+                    ),
+                    cx,
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => toast::show(
+                    Toast::danger(
+                        "Couldn't save the pack template",
+                        "That folder already has a pack.ini. Choose another folder.",
+                    ),
+                    cx,
+                ),
+                Err(_) => toast::show(
+                    Toast::danger(
+                        "Couldn't save the pack template",
+                        "Choose a folder you can write to.",
+                    ),
+                    cx,
+                ),
             });
         })
         .detach();
@@ -1352,6 +1592,12 @@ impl VoicePrefs {
             .map(|(i, h)| (i, h.keys.as_str()))
             .collect();
         let clashes = model::hotkey_conflicts(&refs);
+        let all_keys: Vec<&str> = rows
+            .iter()
+            .map(|h| h.keys.as_str())
+            .filter(|k| !k.is_empty())
+            .collect();
+        let locks_kept = locks_kept_from_system(cx);
         let session = self.session.read(cx);
         let connected = session.connected_view().is_some();
         let bound = &session.hotkeys;
@@ -1413,12 +1659,33 @@ impl VoicePrefs {
                     "A single key is taken from other apps while you are connected. Pick a key you don't type with, or add Ctrl, Alt or Shift.".into()
                 });
             }
-            if cfg!(windows) && global && hotkeys::lock_key(&row.keys) {
+            // A lock key kept from its lock: a switch to keep the lock
+            // working, and while it's off, how to switch the lock anyway.
+            let lock = (locks_kept && global && hotkeys::lock_key(&row.keys))
+                .then(|| row.keys.rsplit('+').next().unwrap_or_default().to_owned());
+            let keep = lock.as_deref().is_some_and(|k| settings.keeps_lock(k));
+            if let Some(key) = lock.as_deref()
+                && !keep
+                && let Some(note) = hotkeys::lock_note(&row.keys, &all_keys, lock_is_on(key, cx))
+            {
                 notes.push(format!(
-                    "While you are connected, {} doesn't switch its lock when it sets this off.",
-                    model::hotkey_label(row.keys.rsplit('+').next().unwrap_or_default())
+                    "While you are connected, {} sets this off without switching its lock. {note}",
+                    model::hotkey_label(key)
                 ));
             }
+            let keep_switch = lock.map(|key| {
+                let (name, job) = hotkeys::lock_job(&key);
+                Switch::new(
+                    ("vs-hotkey-keep-lock", index),
+                    keep,
+                    format!("{name} also {job}"),
+                )
+                .on_change(style::owned(cx.listener(
+                    move |this, on: &bool, _, cx| {
+                        this.change_voice(|s| s.set_keep_lock(&key, *on), cx);
+                    },
+                )))
+            });
             let edit = rows.clone();
             let remove = rows.clone();
             list = list.child(
@@ -1518,6 +1785,7 @@ impl VoicePrefs {
                                 )),
                             ),
                     )
+                    .children(keep_switch)
                     .children(notes.into_iter().map(|n| {
                         div()
                             .text_size(theme::sp(12.))

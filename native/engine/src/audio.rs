@@ -288,7 +288,10 @@ impl VoiceEncoder {
         // is said even though the packets are encrypted.
         encoder.set_vbr(false)?;
         encoder.set_dtx(matches!(size, FrameSize::Ten))?;
-        encoder.set_inband_fec(matches!(size, FrameSize::Ten))?;
+        // In-band FEC at every packet length. Opus only carries it in SILK
+        // and hybrid packets: 5 ms packets are always CELT and carry none,
+        // so there it costs nothing and redundancy (RED) protects instead.
+        encoder.set_inband_fec(true)?;
         encoder.set_packet_loss_perc(5)?;
         let mut result = Self {
             encoder,
@@ -305,9 +308,7 @@ impl VoiceEncoder {
         self.stereo
     }
     pub fn loss(&mut self, percent: i32) {
-        if matches!(self.size, FrameSize::Ten) {
-            let _ = self.encoder.set_packet_loss_perc(percent.clamp(5, 30));
-        }
+        let _ = self.encoder.set_packet_loss_perc(percent.clamp(5, 30));
     }
     pub fn bitrate(&mut self, bitrate: u32) -> opus::Result<()> {
         self.encoder
@@ -323,6 +324,12 @@ impl VoiceEncoder {
 
 /// The most delay playout adds to absorb a path's jitter.
 pub const CEILING: Duration = Duration::from_millis(300);
+/// The most a screen share's sound may wait: as long as its picture waits
+/// for it (`share.rs`, 120 ms after a frame arrives) and one frame more.
+/// Sound held any longer than video's longest wait plays behind the
+/// picture, so on a bad link sound gives way (it conceals or skips) rather
+/// than drift out of step with the lips.
+pub const SHARE_CEILING: Duration = Duration::from_millis(130);
 /// Seconds of arrivals the delay estimate remembers, one bucket each.
 const HISTORY: usize = 8;
 /// Concealment longer than this fades to silence; Opus's own fades by then.
@@ -339,6 +346,17 @@ struct Queued {
     /// The timestamp unwrapped, in samples.
     media: i64,
     packet: Vec<u8>,
+    /// A copy carried by the next packet (RED), not the packet itself.
+    redundant: bool,
+}
+
+/// Whether an Opus packet carries in-band FEC for the frame before it.
+fn has_fec(packet: &[u8]) -> bool {
+    let Ok(len) = i32::try_from(packet.len()) else {
+        return false;
+    };
+    // SAFETY: reads `len` bytes of `packet`, which outlives the call.
+    !packet.is_empty() && unsafe { opusic_sys::opus_packet_has_lbrr(packet.as_ptr(), len) } > 0
 }
 
 /// Transit time of recent packets relative to the sender's clock, as the
@@ -406,6 +424,12 @@ pub struct Playout {
     /// Frames added to deepen the queue, and frames merged to shorten it.
     pub stretched: u64,
     pub dropped: u64,
+    /// Lost frames rebuilt from the next packet's in-band FEC.
+    pub fec_recovered: u64,
+    /// Lost frames played whole from the copy the next packet carried.
+    pub red_recovered: u64,
+    /// The most delay this playout adds: `CEILING`, less for share sound.
+    ceiling: Duration,
     /// The delay playout starts from, before measured jitter is added.
     base: Duration,
     origin: Option<Instant>,
@@ -444,6 +468,9 @@ impl Playout {
             discarded: 0,
             stretched: 0,
             dropped: 0,
+            fec_recovered: 0,
+            red_recovered: 0,
+            ceiling: CEILING,
             size,
             queued: BTreeMap::new(),
             base: Self::BASE,
@@ -464,11 +491,18 @@ impl Playout {
     pub fn set_base(&mut self, base: Duration) {
         self.base = base.clamp(Duration::from_millis(20), Duration::from_millis(120));
     }
+    /// Lower the most delay this playout adds (share sound follows video).
+    pub fn set_ceiling(&mut self, ceiling: Duration) {
+        self.ceiling = ceiling.clamp(Duration::from_millis(40), CEILING);
+        self.base = self.base.min(self.ceiling);
+    }
     /// The delay aimed for: the base plus the latest any packet arrived
     /// in the last few seconds, up to the ceiling.
     pub fn target(&self) -> Duration {
         let base = self.base.as_secs_f64();
-        Duration::from_secs_f64((base + self.transit.depth()).clamp(base, CEILING.as_secs_f64()))
+        Duration::from_secs_f64(
+            (base + self.transit.depth()).clamp(base, self.ceiling.as_secs_f64().max(base)),
+        )
     }
     fn frame(&self) -> f64 {
         self.size.duration().as_secs_f64()
@@ -476,10 +510,40 @@ impl Playout {
     /// The most a packet may lag the fastest transit and still play, with
     /// a frame's slack, as pulls come a frame apart.
     fn limit(&self) -> f64 {
-        CEILING.as_secs_f64() + self.frame()
+        self.ceiling.as_secs_f64() + self.frame()
     }
     fn seconds(&self, media: i64) -> f64 {
         media as f64 / f64::from(RATE)
+    }
+    /// Queue a voice payload. With `red` (this device declared `voice.red`)
+    /// a RED payload's current frame is queued, and its copy of the frame
+    /// before fills that frame's place if it is missing and still to play.
+    /// A RED copy never replaces a packet that came, and a frame whose turn
+    /// has passed is never queued again, so nothing plays twice.
+    pub fn receive(&mut self, seq: u64, timestamp: u32, payload: &[u8], now: Instant, red: bool) {
+        use crate::protection::{Payload, red_unpack};
+        let (previous, current) = match red.then(|| red_unpack(payload)) {
+            None | Some(Payload::Plain(_)) => (None, payload),
+            Some(Payload::Red(previous, current)) => (Some(previous), current),
+            Some(Payload::Malformed) => return,
+        };
+        self.push(seq, timestamp, current.to_vec(), now);
+        let Some(previous) = previous.filter(|p| !p.is_empty() && p.len() <= 1120) else {
+            return;
+        };
+        let (Some(seq), Some((stamp, media))) = (seq.checked_sub(1), self.last) else {
+            return;
+        };
+        if stamp != timestamp || self.next.is_some_and(|next| seq < next) {
+            return;
+        }
+        let samples = self.size.samples();
+        self.queued.entry(seq).or_insert(Queued {
+            stamp: timestamp.wrapping_sub(samples as u32),
+            media: media - samples as i64,
+            packet: previous.to_vec(),
+            redundant: true,
+        });
     }
     pub fn push(&mut self, seq: u64, timestamp: u32, packet: Vec<u8>, now: Instant) {
         if packet.is_empty() || packet.len() > 1120 {
@@ -510,11 +574,21 @@ impl Playout {
             self.discarded += 1;
             return;
         }
-        self.queued.entry(seq).or_insert(Queued {
+        let queued = self.queued.entry(seq).or_insert(Queued {
             stamp: timestamp,
             media,
-            packet,
+            packet: Vec::new(),
+            redundant: true,
         });
+        // The packet itself is preferred to a copy that came first.
+        if queued.redundant {
+            *queued = Queued {
+                stamp: timestamp,
+                media,
+                packet,
+                redundant: false,
+            };
+        }
         // Only a sender far ahead of the clock fills this.
         while self.queued.len()
             > 4 * (CEILING.as_millis() / self.size.duration().as_millis()) as usize
@@ -574,7 +648,12 @@ impl Playout {
         }
         self.concealed += 1;
         match fec.and_then(|seq| self.queued.get(&seq)) {
-            Some(q) => self.decoder.decode_float(&q.packet, out, true),
+            Some(q) => {
+                if has_fec(&q.packet) {
+                    self.fec_recovered += 1;
+                }
+                self.decoder.decode_float(&q.packet, out, true)
+            }
             None => self.decoder.decode_float(&[], out, false),
         }
     }
@@ -610,7 +689,7 @@ impl Playout {
         let floor = self.transit.floor();
         let delay = offset - floor;
         let target = self.target().as_secs_f64();
-        let ceiling = CEILING.as_secs_f64();
+        let ceiling = self.ceiling.as_secs_f64();
         self.since += 1;
         if self.queued.contains_key(&next) {
             // Deepen the queue toward the target in quiet sound.
@@ -621,6 +700,7 @@ impl Playout {
                 return self.decoder.decode_float(&[], out, false);
             }
             let q = self.queued.remove(&next).unwrap();
+            self.red_recovered += u64::from(q.redundant);
             let n = self.decoder.decode_float(&q.packet, out, false)?;
             self.played = Some((q.stamp, now));
             self.missing = 0;
@@ -637,6 +717,7 @@ impl Playout {
                 && !self.new_spurt(next + 1)
                 && let Some(q) = self.queued.remove(&(next + 1))
             {
+                self.red_recovered += u64::from(q.redundant);
                 let mut second = [0.; 960];
                 let second = &mut second[..out.len()];
                 if self.decoder.decode_float(&q.packet, second, false)? == n {
@@ -786,6 +867,67 @@ mod playout_tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// Packets of a speech-like tone at `loss` percent carrying in-band FEC.
+    fn with_fec(size: FrameSize, loss: i32) -> usize {
+        let mut encoder = VoiceEncoder::new(size, 48_000).unwrap();
+        encoder.loss(loss);
+        let samples = size.samples();
+        (0..200)
+            .filter(|frame| {
+                let level = if frame * samples / 9600 % 2 == 0 {
+                    1.
+                } else {
+                    0.5
+                };
+                let pcm: Vec<f32> = (0..samples)
+                    .map(|i| ((frame * samples + i) as f32 * 0.05).sin() * 0.3 * level)
+                    .collect();
+                let mut out = [0; 512];
+                let n = encoder.encode(&pcm, &mut out).unwrap();
+                super::has_fec(&out[..n])
+            })
+            .count()
+    }
+
+    #[test]
+    fn only_10_ms_packets_can_carry_in_band_fec() {
+        // FEC is on at both lengths, but 5 ms packets are always CELT.
+        assert_eq!(with_fec(FrameSize::Five, 15), 0);
+        // Hybrid 10 ms packets carry it in every other packet.
+        let ten = with_fec(FrameSize::Ten, 15);
+        assert!((80..=100).contains(&ten), "{ten}");
+    }
+
+    #[test]
+    fn red_payloads_are_read_only_when_declared() -> opus::Result<()> {
+        let start = Instant::now();
+        let (first, second) = (packet(), packet());
+        let red = crate::protection::red_pack(&first, &second).unwrap();
+        // Undeclared: the payload is queued as it is (and would not decode).
+        let mut playout = Playout::new(FrameSize::Ten, false)?;
+        playout.receive(1, 480, &red, start, false);
+        assert_eq!(playout.queued.len(), 1);
+        assert_eq!(playout.queued[&1].packet, red);
+        // Declared: the frame and its predecessor, in their places.
+        let mut playout = Playout::new(FrameSize::Ten, false)?;
+        playout.receive(1, 480, &red, start, true);
+        assert_eq!(playout.queued.len(), 2);
+        assert_eq!(
+            (playout.queued[&0].stamp, playout.queued[&0].redundant),
+            (0, true)
+        );
+        assert_eq!(playout.queued[&0].packet, first);
+        assert_eq!(playout.queued[&1].packet, second);
+        // The packet itself replaces its copy; a later copy changes nothing.
+        playout.receive(0, 0, &first, start, true);
+        assert!(!playout.queued[&0].redundant);
+        // Malformed RED plays nothing.
+        let mut playout = Playout::new(FrameSize::Ten, false)?;
+        playout.receive(5, 2400, &red[..7], start, true);
+        assert!(playout.queued.is_empty());
         Ok(())
     }
 

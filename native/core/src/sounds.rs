@@ -1,6 +1,8 @@
 //! Local voice feedback. Event identifiers are shared with the 1.0.0 bridge.
 mod decode;
+mod events;
 mod import;
+mod pack;
 #[cfg(target_os = "windows")]
 mod speech;
 mod stretch;
@@ -8,7 +10,7 @@ use crate::migration::NativeProfile;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::{self, Read, Write},
     sync::{Arc, mpsc},
     time::{Duration, Instant},
@@ -16,128 +18,9 @@ use std::{
 
 const PREF: &str = "native-sounds-v1.json";
 const MAX: usize = 20 * 1024 * 1024;
-pub struct Event {
-    pub id: &'static str,
-    pub label: &'static str,
-    phrase: &'static str,
-    hz: &'static [u16],
-}
-pub const EVENTS: &[Event] = &[
-    Event {
-        id: "connected",
-        label: "Connected to a server",
-        phrase: "Connected",
-        hz: &[523, 659, 784],
-    },
-    Event {
-        id: "disconnected",
-        label: "Disconnected",
-        phrase: "Disconnected",
-        hz: &[784, 659, 523],
-    },
-    Event {
-        id: "connection_lost",
-        label: "Connection lost",
-        phrase: "Connection lost",
-        hz: &[440, 330, 220],
-    },
-    Event {
-        id: "mic_muted",
-        label: "Microphone muted",
-        phrase: "Microphone muted",
-        hz: &[520, 390],
-    },
-    Event {
-        id: "mic_unmuted",
-        label: "Microphone unmuted",
-        phrase: "Microphone activated",
-        hz: &[390, 520],
-    },
-    Event {
-        id: "sound_muted",
-        label: "Deafened",
-        phrase: "Sound muted",
-        hz: &[440, 294],
-    },
-    Event {
-        id: "sound_unmuted",
-        label: "Undeafened",
-        phrase: "Sound resumed",
-        hz: &[294, 440],
-    },
-    Event {
-        id: "user_joined",
-        label: "Someone joined your channel",
-        phrase: "User joined your channel",
-        hz: &[660, 880],
-    },
-    Event {
-        id: "user_left",
-        label: "Someone left your channel",
-        phrase: "User left your channel",
-        hz: &[880, 660],
-    },
-    Event {
-        id: "channel_switched",
-        label: "You changed channel",
-        phrase: "Channel switched",
-        hz: &[587, 740],
-    },
-    Event {
-        id: "moved",
-        label: "You were moved",
-        phrase: "You were moved",
-        hz: &[587, 494, 587],
-    },
-    Event {
-        id: "kicked",
-        label: "You were kicked",
-        phrase: "You were kicked from the server",
-        hz: &[392, 311, 233],
-    },
-    Event {
-        id: "server_muted",
-        label: "Muted by an admin",
-        phrase: "You were muted",
-        hz: &[349, 262],
-    },
-    Event {
-        id: "poke",
-        label: "You were poked",
-        phrase: "You were poked",
-        hz: &[988, 1319, 988, 1319],
-    },
-    Event {
-        id: "message",
-        label: "New text message",
-        phrase: "Message received",
-        hz: &[988],
-    },
-    Event {
-        id: "share_started",
-        label: "A screen share started",
-        phrase: "Screen share started",
-        hz: &[698, 880, 1047],
-    },
-    Event {
-        id: "ptt_on",
-        label: "Push-to-talk pressed",
-        phrase: "",
-        hz: &[1175],
-    },
-    Event {
-        id: "ptt_off",
-        label: "Push-to-talk released",
-        phrase: "",
-        hz: &[880],
-    },
-    Event {
-        id: "mention",
-        label: "You were mentioned",
-        phrase: "You were mentioned",
-        hz: &[784, 1175, 1568],
-    },
-];
+pub use events::{EVENTS, Event, Fallback, Group, event};
+pub use import::Imported;
+pub use pack::{Info as PackInfo, PACK_FILE, template as pack_template};
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Preferences {
@@ -145,7 +28,12 @@ pub struct Preferences {
     pub sound_volume: f32,
     pub mention_volume: f32,
     pub mention_sound: bool,
+    /// Events switched away from their default (for most, off; for the
+    /// ones off by default, on).
     pub sounds_off: BTreeSet<String>,
+    /// Events with a parent switched by themselves; the rest follow their
+    /// parent's switch.
+    pub sounds_set: BTreeMap<String, bool>,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -155,6 +43,7 @@ impl Default for Preferences {
             mention_volume: 0.8,
             mention_sound: true,
             sounds_off: Default::default(),
+            sounds_set: Default::default(),
         }
     }
 }
@@ -163,22 +52,49 @@ impl Preferences {
         if id == "mention" {
             return self.mention_sound;
         }
-        matches!(id, "message" | "ptt_on" | "ptt_off") == self.sounds_off.contains(id)
+        let Some(e) = event(id) else {
+            return false;
+        };
+        if let Some(parent) = e.parent() {
+            return self
+                .sounds_set
+                .get(id)
+                .copied()
+                .unwrap_or_else(|| self.enabled(parent.id));
+        }
+        e.on_by_default() != self.sounds_off.contains(id)
+    }
+    /// Whether an event with a parent was switched by itself rather than
+    /// following its parent.
+    pub fn follows_parent(&self, id: &str) -> bool {
+        event(id).is_some_and(|e| e.parent().is_some()) && !self.sounds_set.contains_key(id)
     }
     /// Every event on or off (1.0.0's `everyEvent`): what differs from
-    /// each event's default is listed. The mention sound has its own switch.
+    /// each event's default is listed. The mention sound has its own switch;
+    /// events with a parent follow it again.
     pub fn set_all(&mut self, on: bool) {
         self.sounds_off = EVENTS
             .iter()
-            .map(|e| e.id)
-            .filter(|id| *id != "mention" && matches!(*id, "message" | "ptt_on" | "ptt_off") == on)
-            .map(str::to_owned)
+            .filter(|e| e.id != "mention" && e.parent().is_none() && e.on_by_default() != on)
+            .map(|e| e.id.to_owned())
             .collect();
+        self.sounds_set.clear();
     }
     pub fn toggle(&mut self, id: &str) {
+        let on = self.enabled(id);
+        self.set(id, !on);
+    }
+    pub fn set(&mut self, id: &str, on: bool) {
+        let Some(e) = event(id) else {
+            return;
+        };
         if id == "mention" {
-            self.mention_sound = !self.mention_sound;
-        } else if !self.sounds_off.remove(id) {
+            self.mention_sound = on;
+        } else if e.parent().is_some() {
+            self.sounds_set.insert(id.into(), on);
+        } else if on == e.on_by_default() {
+            self.sounds_off.remove(id);
+        } else {
             self.sounds_off.insert(id.into());
         }
     }
@@ -232,10 +148,26 @@ impl NativeProfile {
                 )
             }));
         }
-        list.extend(import::local(self.folder()));
+        let local = import::local(self.folder());
+        // A pack's own name, with its id's start only where two share one.
+        for (id, name) in &local {
+            let shared = list.iter().chain(&local).filter(|(_, n)| n == name).count() > 1;
+            let key = id.strip_prefix("local:").unwrap_or(id);
+            let name = if shared && !name.starts_with("Imported pack ") {
+                format!("{name} ({})", &key[..6.min(key.len())])
+            } else {
+                name.clone()
+            };
+            list.push((id.clone(), name));
+        }
         list
     }
-    fn clip(&self, pack: &str, event: &str) -> Option<Vec<f32>> {
+    /// An added pack's name, version and author as its pack file gave them.
+    pub fn sound_pack_info(&self, id: &str) -> Option<PackInfo> {
+        import::info(self.folder(), id.strip_prefix("local:")?)
+    }
+    /// The base64 audio an imported pack holds for an event.
+    fn clip_data(&self, pack: &str, event: &str) -> Option<String> {
         let id = pack.strip_prefix("custom:")?;
         let file = self
             .imported
@@ -246,10 +178,7 @@ impl NativeProfile {
             .files
             .iter()
             .find(|f| f.event == event)?;
-        if file.data.len() > MAX * 4 / 3 + 4 {
-            return None;
-        }
-        decode::decode(B64.decode(&file.data).ok()?)
+        (file.data.len() <= MAX * 4 / 3 + 4).then(|| file.data.clone())
     }
 }
 
@@ -257,39 +186,283 @@ struct Request {
     event: &'static Event,
     /// Bundled audio to play instead of the event's clip (the message sound).
     clip: Option<&'static [u8]>,
+    /// Bundled audio for an event whose fallback is [`Fallback::Bundled`].
+    bundled: Option<&'static [u8]>,
     pack: String,
     volume: f32,
     output: String,
+    /// When the event asked for the sound, for the timing figures.
+    at: Instant,
 }
-pub struct Player(Option<mpsc::SyncSender<Request>>);
+enum Message {
+    Play(Request),
+    /// Decode these events' sounds and open the output ahead of the first.
+    Warm {
+        pack: String,
+        events: Vec<&'static Event>,
+        output: String,
+    },
+}
+
+/// Decoded sounds, kept so each is decoded once. Keyed by what they are made
+/// from, so a changed pack or a re-imported file is decoded afresh.
+#[derive(Default)]
+struct Clips {
+    map: std::collections::HashMap<String, Arc<Vec<f32>>>,
+    /// How many decodes were done, for tests.
+    decodes: usize,
+}
+impl Clips {
+    /// More than every event of a few packs: start again rather than grow.
+    const MAX: usize = 96;
+
+    fn get(
+        &mut self,
+        key: String,
+        make: impl FnOnce() -> Option<Vec<f32>>,
+    ) -> Option<Arc<Vec<f32>>> {
+        if let Some(hit) = self.map.get(&key) {
+            return Some(hit.clone());
+        }
+        let decoded = Arc::new(make()?);
+        self.decodes += 1;
+        if self.map.len() >= Self::MAX {
+            self.map.clear();
+        }
+        self.map.insert(key, decoded.clone());
+        Some(decoded)
+    }
+}
+
+fn digest(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
+}
+
+/// The output kept open between sounds: opening one is the slow part of a
+/// sound. Dropped after a quiet spell.
+struct Open {
+    id: String,
+    stream: invid_devices::Stream,
+    used: Instant,
+}
+const KEEP_OPEN: Duration = Duration::from_secs(20);
+
+#[derive(Default)]
+struct Worker {
+    cache: import::Cache,
+    clips: Clips,
+    open: Option<Open>,
+}
+/// What a pack itself says for one event.
+enum Own<T> {
+    Clip(T),
+    /// The pack makes this event silent.
+    Silent,
+    /// Nothing: the event's fallback decides.
+    Unset,
+}
+
+/// Where an event's sound comes from, once its fallbacks are followed.
+#[derive(Debug, PartialEq)]
+enum Resolved<T> {
+    Clip(T),
+    Tone(&'static Event),
+    Bundled,
+    Silent,
+}
+
+/// Follows an event's fallbacks until the pack (`own`) or a fallback gives
+/// a sound or silence.
+fn resolve<T>(start: &'static Event, mut own: impl FnMut(&'static Event) -> Own<T>) -> Resolved<T> {
+    let mut at = start;
+    // Parents have tones, so this ends by the second step.
+    for _ in 0..EVENTS.len() {
+        match own(at) {
+            Own::Clip(found) => return Resolved::Clip(found),
+            Own::Silent => return Resolved::Silent,
+            Own::Unset => {}
+        }
+        match at.fallback {
+            Fallback::Tone => return Resolved::Tone(at),
+            Fallback::Parent(id) => match event(id) {
+                Some(parent) => at = parent,
+                None => return Resolved::Silent,
+            },
+            Fallback::Silent => return Resolved::Silent,
+            Fallback::Bundled => return Resolved::Bundled,
+        }
+    }
+    Resolved::Silent
+}
+
+impl Worker {
+    /// The sound for an event: the pack's own, else its fallback's. None
+    /// for silence.
+    fn samples(
+        &mut self,
+        profile: &NativeProfile,
+        pack: &str,
+        event: &'static Event,
+        clip: Option<&'static [u8]>,
+        bundled: Option<&'static [u8]>,
+    ) -> Option<Arc<Vec<f32>>> {
+        if let Some(clip) = clip {
+            return self.bundled(clip);
+        }
+        match resolve(event, |at| self.own(profile, pack, at)) {
+            Resolved::Clip(samples) => Some(samples),
+            Resolved::Tone(at) => self
+                .clips
+                .get(format!("tones/{}", at.id), || Some(decode::tones(at.hz))),
+            Resolved::Bundled => self.bundled(bundled?),
+            Resolved::Silent => None,
+        }
+    }
+
+    fn bundled(&mut self, clip: &'static [u8]) -> Option<Arc<Vec<f32>>> {
+        self.clips.get(
+            format!("bundled/{:p}/{}", clip.as_ptr(), clip.len()),
+            || decode::decode(clip.to_vec()),
+        )
+    }
+
+    /// What the pack has for this event itself.
+    fn own(
+        &mut self,
+        profile: &NativeProfile,
+        pack: &str,
+        event: &'static Event,
+    ) -> Own<Arc<Vec<f32>>> {
+        let key = |kind: &str| format!("{kind}/{pack}/{}", event.id);
+        let found = if pack == "spoken" {
+            self.clips.get(key("spoken"), || speak(event.phrase))
+        } else if let Some(local) = pack.strip_prefix("local:") {
+            let cache = &mut self.cache;
+            match cache.lookup(profile.folder(), local, event.id) {
+                import::Lookup::Silent => return Own::Silent,
+                import::Lookup::Unset => None,
+                import::Lookup::Clip(data) => self
+                    .clips
+                    .get(format!("{}/{:x}", key("local"), digest(data)), || {
+                        decode::decode(B64.decode(data).ok()?)
+                    }),
+            }
+        } else if let Some(data) = profile.clip_data(pack, event.id) {
+            self.clips
+                .get(format!("{}/{:x}", key("custom"), digest(&data)), || {
+                    decode::decode(B64.decode(&data).ok()?)
+                })
+        } else {
+            None
+        };
+        found.map_or(Own::Unset, Own::Clip)
+    }
+
+    /// The output for `id`, opened now if it is not already.
+    fn output(&mut self, id: &str) -> Option<&invid_devices::Stream> {
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|o| o.id != id || !o.stream.current(1))
+        {
+            self.open = None;
+        }
+        if self.open.is_none() {
+            let stream = invid_devices::Stream::start(id.into(), false, |_| {}).ok()?;
+            stream.authorise(true);
+            self.open = Some(Open {
+                id: id.into(),
+                stream,
+                used: Instant::now(),
+            });
+        }
+        let open = self.open.as_mut()?;
+        open.used = Instant::now();
+        Some(&open.stream)
+    }
+
+    fn handle(&mut self, profile: &NativeProfile, message: Message) {
+        match message {
+            Message::Warm {
+                pack,
+                events,
+                output,
+            } => {
+                for event in events {
+                    self.samples(profile, &pack, event, None, None);
+                }
+                self.output(&output);
+            }
+            Message::Play(r) => {
+                let Some(samples) = self.samples(profile, &r.pack, r.event, r.clip, r.bundled)
+                else {
+                    return;
+                };
+                if let Some(stream) = self.output(&r.output) {
+                    play(stream, &samples, r.volume, r.at);
+                }
+            }
+        }
+    }
+
+    fn idle(&mut self) {
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|o| o.used.elapsed() > KEEP_OPEN)
+        {
+            self.open = None;
+        }
+    }
+}
+
+/// Microseconds from the event asking for a sound to its first audio being
+/// handed to the output, for the last sound played (0 before any).
+pub static LAST_START_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub struct Player(Option<mpsc::SyncSender<Message>>);
 impl Player {
     pub fn start(profile: &Arc<NativeProfile>) -> Self {
         let profile = Arc::downgrade(profile);
-        let (tx, rx) = mpsc::sync_channel::<Request>(2);
+        let (tx, rx) = mpsc::sync_channel::<Message>(8);
         let worker = std::thread::Builder::new()
             .name("invid-sounds".into())
             .spawn(move || {
-                let mut cache = import::Cache::default();
-                while let Ok(r) = rx.recv() {
-                    let Some(profile) = profile.upgrade() else {
-                        break;
-                    };
-                    let samples = if let Some(clip) = r.clip {
-                        decode::decode(clip.to_vec())
-                    } else if r.pack == "spoken" {
-                        speak(r.event.phrase)
-                    } else if let Some(key) = r.pack.strip_prefix("local:") {
-                        cache.clip(profile.folder(), key, r.event.id)
-                    } else {
-                        profile.clip(&r.pack, r.event.id)
+                let mut worker = Worker::default();
+                loop {
+                    match rx.recv_timeout(Duration::from_secs(5)) {
+                        Ok(message) => {
+                            let Some(profile) = profile.upgrade() else {
+                                break;
+                            };
+                            worker.handle(&profile, message);
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => worker.idle(),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
-                    .unwrap_or_else(|| decode::tones(r.event.hz));
-                    drop(profile);
-                    play(&r.output, &samples, r.volume);
                 }
             });
         Self(worker.ok().map(|_| tx))
     }
+
+    /// Get ready for the first sound: decode the enabled events' sounds and
+    /// open the output, so that sound starts at once.
+    pub fn warm(&self, p: &Preferences, output: &str) {
+        if p.sound_pack == "off" || p.sound_volume <= 0. {
+            return;
+        }
+        if let Some(tx) = &self.0 {
+            let _ = tx.try_send(Message::Warm {
+                pack: p.sound_pack.clone(),
+                events: EVENTS.iter().filter(|e| p.enabled(e.id)).collect(),
+                output: output.into(),
+            });
+        }
+    }
+
     pub fn play(&self, p: &Preferences, id: &str, preview: bool, output: &str) {
         let Some(event) = EVENTS.iter().find(|e| e.id == id) else {
             return;
@@ -305,13 +478,15 @@ impl Player {
         if volume > 0.
             && let Some(tx) = &self.0
         {
-            let _ = tx.try_send(Request {
+            let _ = tx.try_send(Message::Play(Request {
                 event,
                 clip: None,
+                bundled: None,
                 pack: p.sound_pack.clone(),
                 volume,
                 output: output.into(),
-            });
+                at: Instant::now(),
+            }));
         }
     }
 }
@@ -324,13 +499,43 @@ impl Player {
         if volume > 0.
             && let (Some(tx), Some(event)) = (&self.0, EVENTS.iter().find(|e| e.id == "message"))
         {
-            let _ = tx.try_send(Request {
+            let _ = tx.try_send(Message::Play(Request {
                 event,
                 clip: Some(clip),
+                bundled: None,
                 pack: String::new(),
                 volume: volume.min(1.),
                 output: output.into(),
-            });
+                at: Instant::now(),
+            }));
+        }
+    }
+}
+
+impl Player {
+    /// A direct message's sound: the pack's `dm_received` sound when it has
+    /// one and the event is on, else `bundled`, as before, at `volume`.
+    pub fn play_direct(&self, p: &Preferences, bundled: &'static [u8], volume: f32, output: &str) {
+        let Some(event) = event("dm_received") else {
+            return;
+        };
+        let pack = if p.enabled(event.id) && p.sound_pack != "off" {
+            p.sound_pack.clone()
+        } else {
+            String::new()
+        };
+        if volume > 0.
+            && let Some(tx) = &self.0
+        {
+            let _ = tx.try_send(Message::Play(Request {
+                event,
+                clip: None,
+                bundled: Some(bundled),
+                pack,
+                volume: volume.min(1.),
+                output: output.into(),
+                at: Instant::now(),
+            }));
         }
     }
 }
@@ -586,12 +791,9 @@ fn run(state: &PlayState, output: &str, mut source: decode::Streaming) {
     }
 }
 
-fn play(id: &str, samples: &[f32], level: f32) {
-    let Ok(stream) = invid_devices::Stream::start(id.into(), false, |_| {}) else {
-        return;
-    };
-    stream.authorise(true);
+fn play(stream: &invid_devices::Stream, samples: &[f32], level: f32, asked: Instant) {
     let mut due = Instant::now();
+    let mut first = true;
     for chunk in samples.chunks(480) {
         if !stream.current(1) {
             return;
@@ -601,14 +803,49 @@ fn play(id: &str, samples: &[f32], level: f32) {
             *v = s.clamp(-1., 1.) * level;
         }
         stream.write(frame);
+        if std::mem::take(&mut first) {
+            let us = asked.elapsed().as_micros() as u64;
+            LAST_START_US.store(us, std::sync::atomic::Ordering::Relaxed);
+            if std::env::var_os("INVID_SOUND_TIMING").is_some() {
+                eprintln!("sound: first audio {us} us after the event");
+            }
+        }
         due += Duration::from_millis(5);
         std::thread::sleep(due.saturating_duration_since(Instant::now()));
     }
-    std::thread::sleep(Duration::from_millis(60));
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sound_is_decoded_once_and_again_when_its_source_changes() {
+        let mut clips = Clips::default();
+        let make = || Some(vec![0.5; 4]);
+        let a = clips.get("spoken/connected".into(), make).unwrap();
+        let b = clips
+            .get("spoken/connected".into(), || panic!("decoded twice"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(clips.decodes, 1);
+        // Another pack, or the same pack with other audio: decoded afresh.
+        clips.get("custom/p/connected/1".into(), make).unwrap();
+        clips.get("custom/p/connected/2".into(), make).unwrap();
+        assert_eq!(clips.decodes, 3);
+        assert_ne!(digest("AAA"), digest("AAB"));
+        // One that fails to decode is tried again, not remembered.
+        assert!(clips.get("bad".into(), || None).is_none());
+        assert!(clips.get("bad".into(), || Some(vec![0.])).is_some());
+    }
+
+    #[test]
+    fn the_cache_does_not_grow_without_end() {
+        let mut clips = Clips::default();
+        for i in 0..(Clips::MAX * 2) {
+            clips.get(format!("k{i}"), || Some(vec![0.])).unwrap();
+        }
+        assert!(clips.map.len() <= Clips::MAX);
+    }
     #[test]
     fn legacy_switches_and_levels() {
         let mut p: Preferences =
@@ -620,7 +857,93 @@ mod tests {
         p.toggle("message");
         assert!(p.enabled("message"));
         assert_eq!(p.sound_volume, 0.3);
-        assert_eq!(EVENTS.len(), 19);
+        assert_eq!(EVENTS.len(), 41);
+    }
+
+    #[test]
+    fn preferences_from_before_keep_every_sound_as_it_was() {
+        // Saved before the new events: user_left and kicked off.
+        let mut p: Preferences =
+            serde_json::from_str(r#"{"soundsOff":["user_left","kicked"],"soundPack":"tones"}"#)
+                .unwrap();
+        // Their more precise events follow them; the rest keep theirs.
+        assert!(!p.enabled("member_lost_connection") && !p.enabled("banned"));
+        assert!(p.enabled("member_moved_in") && p.enabled("test"));
+        // Events with no sound but a pack's start off.
+        assert!(!p.enabled("file_done") && !p.enabled("message_sent"));
+        assert!(p.enabled("dm_received"));
+        // Switching one by itself leaves its parent alone, and stays.
+        p.toggle("member_kicked");
+        assert!(p.enabled("member_kicked") && !p.enabled("user_left"));
+        assert!(!p.follows_parent("member_kicked") && p.follows_parent("member_banned"));
+        p.toggle("file_done");
+        assert!(p.enabled("file_done"));
+        let saved = serde_json::to_string(&p).unwrap();
+        let back: Preferences = serde_json::from_str(&saved).unwrap();
+        assert!(back.enabled("member_kicked") && back.enabled("file_done"));
+        assert!(!back.enabled("member_banned"));
+        // All on: everything, and the precise events follow again.
+        p.set_all(true);
+        assert!(p.follows_parent("member_kicked"));
+        assert!(EVENTS.iter().all(|e| p.enabled(e.id)));
+        p.set_all(false);
+        assert!(
+            EVENTS
+                .iter()
+                .filter(|e| e.id != "mention")
+                .all(|e| !p.enabled(e.id))
+        );
+    }
+
+    #[test]
+    fn fallbacks_keep_old_packs_sounding_the_same() {
+        let ev = |id| event(id).unwrap();
+        // The standard pack: new events with a parent play its tone, the
+        // others nothing, direct messages the bundled sound.
+        let none = |_: &'static Event| Own::<&str>::Unset;
+        assert_eq!(
+            resolve(ev("member_lost_connection"), none),
+            Resolved::Tone(ev("user_left"))
+        );
+        assert_eq!(resolve(ev("banned"), none), Resolved::Tone(ev("kicked")));
+        assert_eq!(resolve(ev("test"), none), Resolved::Tone(ev("connected")));
+        assert_eq!(
+            resolve(ev("user_left"), none),
+            Resolved::Tone(ev("user_left"))
+        );
+        assert_eq!(resolve(ev("file_done"), none), Resolved::Silent);
+        assert_eq!(resolve(ev("dm_received"), none), Resolved::Bundled);
+        // An old pack with a user_left sound: it plays for every departure.
+        let old = |e: &'static Event| match e.id {
+            "user_left" => Own::Clip("left.wav"),
+            _ => Own::Unset,
+        };
+        for id in [
+            "member_kicked",
+            "member_disconnected",
+            "member_moved_out",
+            "user_left",
+        ] {
+            assert_eq!(resolve(ev(id), old), Resolved::Clip("left.wav"), "{id}");
+        }
+        assert_eq!(
+            resolve(ev("member_moved_in"), old),
+            Resolved::Tone(ev("user_joined"))
+        );
+        // A new pack's own sound wins; its silence is silence, also for
+        // the events that fall back to a silenced one.
+        let new = |e: &'static Event| match e.id {
+            "member_kicked" => Own::Clip("kick.wav"),
+            "user_left" => Own::Silent,
+            "file_done" => Own::Clip("done.wav"),
+            _ => Own::Unset,
+        };
+        assert_eq!(
+            resolve(ev("member_kicked"), new),
+            Resolved::Clip("kick.wav")
+        );
+        assert_eq!(resolve(ev("member_banned"), new), Resolved::Silent);
+        assert_eq!(resolve(ev("file_done"), new), Resolved::Clip("done.wav"));
     }
 
     #[test]

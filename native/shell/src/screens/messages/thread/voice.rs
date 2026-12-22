@@ -32,19 +32,10 @@ pub(super) struct Taking {
     _tick: Task<()>,
 }
 
-/// A voice note that did not send, kept to try again.
-#[derive(Clone)]
-pub(super) struct Unsent {
-    note: VoiceNote,
-    reply: Option<Message>,
-}
-
 #[derive(Default)]
 pub(super) struct Notes {
     pub playing: Option<Playing>,
     pub taking: Option<Taking>,
-    /// By client id.
-    pub unsent: HashMap<String, Unsent>,
 }
 
 /// `barHeights` for a note's media.
@@ -206,21 +197,16 @@ impl ThreadView {
         }
     }
 
-    /// `.dm-voice`: one note in a message. `state` is the website's: a note
-    /// sending, one that did not send (with its client id), or a sent one.
+    /// `.dm-voice`: one note in a sent message. One still on its way is a
+    /// pending tile (`pending_attachments`).
     pub(super) fn voice_note(
         &mut self,
         key: NoteKey,
         media: &Media,
-        sending: Option<(bool, String)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let element = key.0.wrapping_mul(16).wrapping_add(key.1 as u64) as usize;
-        let active = self
-            .notes
-            .playing
-            .as_ref()
-            .filter(|p| p.key == key && sending.is_none());
+        let active = self.notes.playing.as_ref().filter(|p| p.key == key);
         let playback = active.and_then(|p| p.playback.as_ref());
         let (at, total) = playback.map_or((0., 0.), |p| p.times());
         let note = shared::Note {
@@ -232,15 +218,10 @@ impl ThreadView {
             at,
             total,
             duration: media.duration_ms.map(|ms| ms as f64 / 1000.),
-            sending: sending.as_ref().map(|(failed, _)| *failed),
         };
         let this = cx.entity().downgrade();
-        let toggle: shared::Click = match sending {
-            Some((true, client)) => {
-                Box::new(cx.listener(move |t, _, window, cx| t.retry_note(&client, window, cx)))
-            }
-            _ => Box::new(cx.listener(move |t, _, _, cx| t.toggle_note(key, None, cx))),
-        };
+        let toggle: shared::Click =
+            Box::new(cx.listener(move |t, _, _, cx| t.toggle_note(key, None, cx)));
         shared::note(
             note,
             shared::Handlers {
@@ -346,7 +327,7 @@ impl ThreadView {
             .spawn(async move { recorder.finish() });
         cx.spawn_in(window, async move |this, cx| {
             let recording: Option<Recording> = encoding.await;
-            let _ = this.update_in(cx, |t, window, cx| match recording {
+            let _ = this.update_in(cx, |t, _, cx| match recording {
                 Some(r) if r.seconds >= MIN_SECONDS => {
                     let reply = t.banner.take().filter(|b| !b.edit).map(|b| b.message);
                     let note = VoiceNote {
@@ -354,7 +335,9 @@ impl ThreadView {
                         seconds: r.seconds.min(MAX_SECONDS),
                         waveform: r.waveform,
                     };
-                    t.send_note(note, reply, None, window, cx);
+                    let mut draft = DmDraft::new(String::new(), reply, chrono_now());
+                    draft.note = Some(note);
+                    t.queue(draft, cx);
                 }
                 Some(_) => toast::show(
                     crate::ui::Toast::info("Recording too short", "Record for at least a second."),
@@ -372,115 +355,6 @@ impl ThreadView {
         .detach();
         window.focus(&self.composer.focus_handle(cx), cx);
         cx.notify();
-    }
-
-    fn retry_note(&mut self, client: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(unsent) = self.notes.unsent.remove(client) else {
-            return;
-        };
-        self.send_note(
-            unsent.note,
-            unsent.reply,
-            Some(client.to_owned()),
-            window,
-            cx,
-        );
-    }
-
-    /// Shows the note as sending at the end of the conversation and sends
-    /// it; one that fails stays, to try again.
-    fn send_note(
-        &mut self,
-        note: VoiceNote,
-        reply: Option<Message>,
-        retry: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(inbox) = self.messenger.read(cx).inbox().cloned() else {
-            return;
-        };
-        let me = self.messenger.read(cx).me.clone();
-        let client = retry.clone().unwrap_or_else(client_msg_id);
-        if retry.is_none() {
-            let message = Message {
-                id: u64::MAX,
-                text: String::new(),
-                deleted: false,
-                edited_at: None,
-                media: vec![Media {
-                    path: None,
-                    attachment_id: None,
-                    kind: MediaKind::Audio,
-                    url: None,
-                    duration_ms: Some((note.seconds * 1000.) as u32),
-                    waveform: note.waveform.clone(),
-                }],
-                sender_id: Some(me.id),
-                sender: Some(me.username.clone()),
-                sender_avatar: None,
-                created_at: chrono_now(),
-                system: false,
-                client_msg_id: Some(client.clone()),
-                reactions: Vec::new(),
-                reply_to: reply.as_ref().map(|r| Reply {
-                    id: r.id,
-                    sender: r.sender.clone(),
-                    preview: r.text.clone(),
-                    deleted: r.deleted,
-                }),
-                pending_attachments: 0,
-            };
-            self.entries.push(Entry {
-                message,
-                sending: true,
-            });
-            self.list.set_follow_mode(gpui::FollowMode::Tail);
-        }
-        self.relayout(cx);
-        let job = inbox.send_voice_note(
-            me.id,
-            self.id.clone(),
-            note.clone(),
-            reply.as_ref().map(|r| r.id),
-            client.clone(),
-        );
-        cx.spawn_in(window, async move |this, cx| {
-            let result = job.await;
-            let _ = this.update_in(cx, |t, _, cx| {
-                match result {
-                    Ok(mut saved) => {
-                        saved.client_msg_id = Some(client.clone());
-                        let landed = t.entries.iter().any(|e| {
-                            !e.sending && e.message.client_msg_id.as_deref() == Some(&client)
-                        });
-                        if landed {
-                            t.entries.retain(|e| {
-                                !(e.sending && e.message.client_msg_id.as_deref() == Some(&client))
-                            });
-                        } else if let Some(e) = t.entries.iter_mut().find(|e| {
-                            e.sending && e.message.client_msg_id.as_deref() == Some(&client)
-                        }) {
-                            t.newest = t.newest.max(saved.id);
-                            *e = Entry {
-                                message: saved,
-                                sending: false,
-                            };
-                        }
-                        t.unread_from = None;
-                        t.messenger.update(cx, |m, cx| m.changed(cx));
-                    }
-                    Err(e) => {
-                        fail("Voice message not sent", e, cx);
-                        t.notes
-                            .unsent
-                            .insert(client.clone(), Unsent { note, reply });
-                    }
-                }
-                t.relayout(cx);
-            });
-        })
-        .detach();
     }
 
     /// `.inbox-composer-recording`: in place of the box while recording.

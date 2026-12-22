@@ -3,7 +3,7 @@
 use super::Moderation;
 use crate::{
     migration::NativeProfile,
-    session::{Member, View},
+    session::{Error, Member, View},
     sidebar::Row,
 };
 use serde::{Deserialize, Serialize};
@@ -32,10 +32,19 @@ pub enum LogKind {
     Moves,
     Status,
     Files,
+    /// The server and this connection: connecting, drops, reconnects, the
+    /// server closing, and being removed from it.
+    Server,
 }
 
 impl LogKind {
-    pub const ALL: [Self; 4] = [Self::People, Self::Moves, Self::Status, Self::Files];
+    pub const ALL: [Self; 5] = [
+        Self::People,
+        Self::Moves,
+        Self::Status,
+        Self::Files,
+        Self::Server,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -43,6 +52,7 @@ impl LogKind {
             Self::Moves => "Moves",
             Self::Status => "Status",
             Self::Files => "Files",
+            Self::Server => "Server",
         }
     }
 }
@@ -96,6 +106,46 @@ impl LogEntry {
     }
 }
 
+/// What a People or Moves line says happened to the person it is about,
+/// for the voice sounds (`LogEntry::happened`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Happened {
+    Connected,
+    /// Left the server, or went without the server saying how.
+    Disconnected,
+    LostConnection,
+    Kicked,
+    Banned,
+    /// Moved, or taken out of a channel, by a moderator or for being away.
+    MovedByOther,
+    /// Joined or left a channel themselves.
+    Switched,
+}
+
+impl LogEntry {
+    /// What happened to the person this line is about, if it is one of the
+    /// lines about coming, going or moving.
+    pub fn happened(&self) -> Option<Happened> {
+        self.who.as_ref()?;
+        Some(match (self.kind, self.icon) {
+            (LogKind::People, "person_add") => Happened::Connected,
+            (LogKind::People, "person_remove" | "logout") => Happened::Disconnected,
+            (LogKind::People, "wifi_off") => Happened::LostConnection,
+            (LogKind::People, "gavel") => Happened::Kicked,
+            (LogKind::People, "block") => Happened::Banned,
+            // `log_moved`'s lines, and `log_presence`'s own moves.
+            (LogKind::Moves, "swap_horiz")
+                if self.text.starts_with("was moved to ")
+                    || self.text.starts_with("was removed from the channel") =>
+            {
+                Happened::MovedByOther
+            }
+            (LogKind::Moves, "swap_horiz" | "logout") => Happened::Switched,
+            _ => return None,
+        })
+    }
+}
+
 /// "is away" reads "are away" after "You" (`youVerb`).
 fn you_verb(text: &str) -> String {
     if let Some(rest) = text.strip_prefix("is ") {
@@ -109,7 +159,8 @@ fn you_verb(text: &str) -> String {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ServerLog {
-    /// Changes with each core connection, including automatic reconnects.
+    /// Changes with each connection the person makes. An automatic
+    /// reconnect to the same server keeps the log, and so its source.
     pub source: u64,
     pub entries: Arc<VecDeque<LogEntry>>,
 }
@@ -120,9 +171,7 @@ impl ServerLog {
     }
 
     fn push_about(&mut self, kind: LogKind, icon: &'static str, who: Option<LogWho>, text: String) {
-        let at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |now| now.as_millis() as u64);
+        let at = now_ms();
         let entries = Arc::make_mut(&mut self.entries);
         let seq = entries.back().map_or(1, |entry| entry.seq + 1);
         if entries.len() == MAX_ENTRIES {
@@ -136,6 +185,53 @@ impl ServerLog {
             who,
             text,
         });
+    }
+
+    /// "Reconnecting (attempt n)": one line for a whole run of attempts,
+    /// its number and time brought up to date by each.
+    pub(crate) fn reconnecting(&mut self, attempt: u8) {
+        let text = format!("Reconnecting (attempt {attempt})");
+        let entries = Arc::make_mut(&mut self.entries);
+        if let Some(last) = entries.back_mut()
+            && last.kind == LogKind::Server
+            && last.icon == RECONNECTING
+        {
+            last.text = text;
+            last.at = now_ms();
+            return;
+        }
+        self.push(LogKind::Server, RECONNECTING, text);
+    }
+}
+
+const RECONNECTING: &str = "sync";
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |now| now.as_millis() as u64)
+}
+
+/// The log of a session that ended, for the next session of the same feed
+/// to carry on (`Connected::log`).
+#[derive(Clone, Default)]
+pub(crate) struct Carried {
+    /// The server's id, from its hello: another server starts a new log.
+    pub(crate) server: String,
+    pub(crate) log: ServerLog,
+    /// Who was here when it ended. None after the server closed, when
+    /// everyone went with it and the difference says nothing.
+    pub(crate) members: Option<Arc<Vec<Member>>>,
+}
+
+impl Carried {
+    /// What `view`'s session leaves for the next, ended by `error`.
+    pub(crate) fn from_view(view: &View, server: &str, error: Option<&Error>) -> Self {
+        Self {
+            server: server.to_owned(),
+            log: view.board.log.clone(),
+            members: (!matches!(error, Some(Error::Closing(_)))).then(|| view.members.clone()),
+        }
     }
 }
 
@@ -159,6 +255,62 @@ fn detail(value: &Value) -> String {
     }
 }
 
+/// " by {name}" for whoever did it, or nothing when not given.
+fn by(event: &Value) -> String {
+    let name = event["by"].as_str().map(clean).unwrap_or_default();
+    if name.is_empty() {
+        name
+    } else {
+        format!(" by {name}")
+    }
+}
+
+/// The line for `closing`: by its `kind`, or by the reason older servers
+/// give without one.
+fn closing(event: &Value) -> (&'static str, String) {
+    let reason = event["reason"].as_str().map(clean).unwrap_or_default();
+    let kind = match event["kind"].as_str() {
+        Some(kind @ ("shutdown" | "restart" | "update" | "voice_off")) => kind,
+        _ => match reason.as_str() {
+            "The server is shutting down." => "shutdown",
+            "The server is restarting." => "restart",
+            "Voice was stopped from the panel." => "voice_off",
+            _ => "",
+        },
+    };
+    match kind {
+        "shutdown" => ("link_off", "The server is shutting down".into()),
+        "restart" => ("restart_alt", "The server is restarting".into()),
+        "update" => ("update", "The server is updating".into()),
+        "voice_off" => ("volume_off", "Voice was stopped by an admin".into()),
+        _ => (
+            "link_off",
+            format!("The server is closing{}", detail(&event["reason"])),
+        ),
+    }
+}
+
+/// Who came and went while this connection was down, from the lists
+/// before and after. Moves and status are left out; oneself too.
+fn log_outage(view: &mut View, me: u64, before: &[Member], after: &[Member]) {
+    let was: HashSet<_> = before.iter().map(|m| m.id).collect();
+    let is: HashSet<_> = after.iter().map(|m| m.id).collect();
+    let came = after.iter().filter(|m| m.id != me && !was.contains(&m.id));
+    let went = before.iter().filter(|m| m.id != me && !is.contains(&m.id));
+    for (member, icon, text) in came
+        .map(|m| (m, "person_add", "connected"))
+        .chain(went.map(|m| (m, "person_remove", "disconnected")))
+    {
+        let who = LogWho {
+            id: member.id,
+            name: clean(&member.username),
+        };
+        view.board
+            .log
+            .push_about(LogKind::People, icon, Some(who), text.into());
+    }
+}
+
 fn channel_name<'a>(rows: &'a [Row], channel: &str) -> Option<&'a str> {
     rows.iter().find_map(|row| match row {
         Row::Voice { id, name, .. } | Row::Text { id, name, .. } if id == channel => {
@@ -169,24 +321,60 @@ fn channel_name<'a>(rows: &'a [Row], channel: &str) -> Option<&'a str> {
 }
 
 impl Moderation {
-    pub(crate) fn log_start(&mut self, view: &mut View, hello: &Value) {
-        view.board.log.source = NEXT_SOURCE.fetch_add(1, Ordering::Relaxed);
+    /// Starts the log of a new session: a new one, or `carried` on from the
+    /// last session of the same feed when it was with the same server.
+    /// `view.members` already holds the hello's list.
+    pub(crate) fn log_start(&mut self, view: &mut View, hello: &Value, carried: Option<Carried>) {
         let name = hello["server"]["name"]
             .as_str()
             .map(clean)
             .unwrap_or_default();
         let name = if name.is_empty() { "the server" } else { &name };
-        view.board
-            .log
-            .push(LogKind::People, "link", format!("Connected to {name}"));
-        self.log_known = hello["members"]
+        let listed = hello["members"]
             .as_array()
             .is_some_and(|members| !members.is_empty());
+        self.log_known = listed;
+        self.log_gone.clear();
+        self.log_moved.clear();
+        self.log_before = None;
+        let carried = carried.filter(|c| {
+            c.log.source != 0 && hello["server"]["id"].as_str() == Some(c.server.as_str())
+        });
+        let Some(carried) = carried else {
+            view.board.log.source = NEXT_SOURCE.fetch_add(1, Ordering::Relaxed);
+            view.board
+                .log
+                .push(LogKind::Server, "link", format!("Connected to {name}"));
+            return;
+        };
+        view.board.log = carried.log;
+        view.board
+            .log
+            .push(LogKind::Server, "link", format!("Reconnected to {name}"));
+        let me = hello["me"]["id"].as_u64().unwrap_or(0);
+        match carried.members {
+            // Compared now with who the hello lists.
+            Some(before) if listed => {
+                let after = view.members.clone();
+                log_outage(view, me, &before, &after);
+            }
+            // Or with the first presence, which lists everyone.
+            Some(before) => self.log_before = Some(before),
+            None => {}
+        }
     }
 
     pub(crate) fn log_presence(&mut self, view: &mut View, next: Arc<Vec<Member>>, event: &Value) {
+        let gone = std::mem::take(&mut self.log_gone);
+        let moved = std::mem::take(&mut self.log_moved);
         if !std::mem::replace(&mut self.log_known, true) {
-            // Everyone here was already here: nobody connected or joined.
+            // Everyone here was already here: nobody connected or joined,
+            // unless it is a reconnect, which tells who came and went
+            // while this connection was down.
+            if let Some(before) = self.log_before.take() {
+                let me = view.board.standing.me;
+                log_outage(view, me, &before, &next);
+            }
             view.members = next;
             return;
         }
@@ -209,6 +397,13 @@ impl Moderation {
             };
             let (kind, icon, change) = match before.get(&member.id) {
                 None => (LogKind::People, "person_add", "connected".into()),
+                // Logged with who moved them (`member.moved`).
+                Some(old)
+                    if old.channel_id != member.channel_id
+                        && moved.get(&member.id) == Some(&member.channel_id) =>
+                {
+                    continue;
+                }
                 Some(old) if old.channel_id != member.channel_id => {
                     let (icon, movement) = match (&member.channel_id, &old.channel_id) {
                         (Some(channel), _) => ("swap_horiz", format!("joined {}", name(channel))),
@@ -243,7 +438,7 @@ impl Moderation {
         for member in view
             .members
             .iter()
-            .filter(|member| !after.contains(&member.id))
+            .filter(|member| !after.contains(&member.id) && !gone.contains(&member.id))
         {
             view.board.log.push_about(
                 LogKind::People,
@@ -290,25 +485,45 @@ impl Moderation {
                 } else {
                     "You were removed from the channel".into()
                 };
-                (
-                    LogKind::Moves,
-                    "swap_horiz",
-                    format!("{change}{}", detail(&event["reason"])),
-                )
+                // The AFK channel's move (`channel.afk`) says why in its own words.
+                let why = if event["cause"] == "afk" {
+                    " for being away".to_owned()
+                } else {
+                    detail(&event["reason"])
+                };
+                (LogKind::Moves, "swap_horiz", format!("{change}{why}"))
             }
             Some("voice.elsewhere") => (
                 LogKind::Moves,
                 "devices",
                 "Voice moved to your other device".into(),
             ),
-            Some("closing") => (
-                LogKind::People,
-                "link_off",
-                format!("The server is closing{}", detail(&event["reason"])),
+            Some("closing") => {
+                let (icon, text) = closing(event);
+                (LogKind::Server, icon, text)
+            }
+            Some("member.gone") => return self.log_gone(view, event),
+            Some("member.moved") if visible_channels => return self.log_moved(view, event),
+            // Own removals, kept for a log still on screen after it ends.
+            Some("kicked") => (
+                LogKind::Server,
+                "gavel",
+                format!("You were kicked{}{}", by(event), detail(&event["reason"])),
             ),
+            Some("banned") => (
+                LogKind::Server,
+                "block",
+                format!("You were banned{}{}", by(event), detail(&event["reason"])),
+            ),
+            Some("replaced") => (
+                LogKind::Server,
+                "devices",
+                "You connected from another device".into(),
+            ),
+            Some("left") => (LogKind::Server, "logout", "You left the server".into()),
             // Service changes are sent by older Protocol 2 servers.
             Some("voice") if event["voice"] == "stopped" => (
-                LogKind::Status,
+                LogKind::Server,
                 "volume_off",
                 "The server's voice service stopped. Text chat still works.".into(),
             ),
@@ -316,6 +531,87 @@ impl Moderation {
         };
         view.board.log.push(kind, icon, change);
         true
+    }
+
+    /// `member.gone`: someone's last session ended, and how.
+    fn log_gone(&mut self, view: &mut View, event: &Value) -> bool {
+        let Some(id) = event["userId"].as_u64() else {
+            return false;
+        };
+        let name = event["username"].as_str().map(clean).unwrap_or_default();
+        let name = if name.is_empty() {
+            let known = view.members.iter().find(|m| m.id == id);
+            clean(known.map_or("Someone", |m| m.username.as_str()))
+        } else {
+            name
+        };
+        let (icon, text) = match event["cause"].as_str() {
+            Some("lost") => ("wifi_off", "lost connection".into()),
+            Some("left") => ("logout", "left the server".into()),
+            Some("kicked") => (
+                "gavel",
+                format!("was kicked{}{}", by(event), detail(&event["reason"])),
+            ),
+            Some("banned") => (
+                "block",
+                format!("was banned{}{}", by(event), detail(&event["reason"])),
+            ),
+            _ => ("person_remove", "disconnected".into()),
+        };
+        self.log_gone.insert(id);
+        view.board
+            .log
+            .push_about(LogKind::People, icon, Some(LogWho { id, name }), text);
+        true
+    }
+
+    /// `member.moved`: a moderator moved someone, told to everyone else.
+    /// Only a move from or to a channel this person can see.
+    fn log_moved(&mut self, view: &mut View, event: &Value) -> bool {
+        let Some(id) = event["userId"].as_u64() else {
+            return false;
+        };
+        let Some(member) = view.members.iter().find(|m| m.id == id) else {
+            return false;
+        };
+        let to = event["channelId"].as_str();
+        let text = match to {
+            Some(channel) => match channel_name(&view.channels, channel) {
+                Some(name) if event["cause"] == "afk" => {
+                    format!("was moved to {}: away too long", clean(name))
+                }
+                Some(name) => format!("was moved to {}{}", clean(name), by(event)),
+                None => return false,
+            },
+            None => {
+                let from = member.channel_id.as_deref();
+                if from.and_then(|c| channel_name(&view.channels, c)).is_none() {
+                    return false;
+                }
+                format!("was removed from the channel{}", by(event))
+            }
+        };
+        let who = LogWho {
+            id,
+            name: clean(&member.username),
+        };
+        self.log_moved.insert(id, to.map(str::to_owned));
+        view.board
+            .log
+            .push_about(LogKind::Moves, "swap_horiz", Some(who), text);
+        true
+    }
+
+    /// The line for a session that ended with `error`, if it says something
+    /// no event already said: a lost connection.
+    pub(crate) fn log_end(&mut self, view: &mut View, error: &Error) {
+        if matches!(error, Error::Transport | Error::Timeout) {
+            view.board.log.push(
+                LogKind::Server,
+                "link_off",
+                "Connection to the server lost".into(),
+            );
+        }
     }
 
     pub(super) fn log_poke(&mut self, view: &mut View) {
@@ -431,7 +727,7 @@ mod tests {
             community: Default::default(),
         };
         let mut mod_actions = Moderation::default();
-        mod_actions.log_start(&mut view, &json!({"server":{"name":"Test"}}));
+        mod_actions.log_start(&mut view, &json!({"server":{"name":"Test"}}), None);
         // The first list is who was already here, with nobody in it yet.
         mod_actions.log_presence(
             &mut view,
@@ -466,7 +762,7 @@ mod tests {
             .map(|entry| (entry.kind, entry.icon, entry.line(0)))
             .collect::<Vec<_>>();
         let expected = [
-            (LogKind::People, "link", "Connected to Test"),
+            (LogKind::Server, "link", "Connected to Test"),
             (LogKind::People, "person_add", "Sam connected"),
             (LogKind::Moves, "swap_horiz", "Sam joined a channel"),
             (LogKind::Status, "schedule", "Sam is away"),
@@ -530,7 +826,11 @@ mod tests {
         };
         // The native server's hello lists nobody; its first presence lists
         // everyone, Ana and Ben already sitting in Lobby.
-        log.log_start(&mut view, &json!({"server":{"name":"Test"},"members":[]}));
+        log.log_start(
+            &mut view,
+            &json!({"server":{"name":"Test"},"members":[]}),
+            None,
+        );
         let here = json!([
             person(1, "Me", None),
             person(2, "Ana", Some("lobby")),
@@ -555,6 +855,7 @@ mod tests {
         log.log_start(
             &mut view,
             &json!({"server":{"name":"Test"},"members":here.clone()}),
+            None,
         );
         let before = view.board.log.entries.len();
         let mut back = here.clone();
@@ -578,5 +879,425 @@ mod tests {
         write_preferences(dir.path(), &prefs).unwrap();
         let stored = read_preferences(&dir.path().join(LOG_PREFS)).unwrap();
         assert_eq!(LogPreferences::read(&stored), prefs);
+    }
+
+    fn lobby_view() -> View {
+        View {
+            channels: vec![Row::Voice {
+                id: "lobby".into(),
+                name: "Lobby".into(),
+                details: Default::default(),
+                can_connect: true,
+                can_speak: true,
+            }]
+            .into(),
+            members: Default::default(),
+            board: Default::default(),
+            text: Default::default(),
+            voice: Default::default(),
+            community: Default::default(),
+        }
+    }
+
+    fn person(id: u64, name: &str, channel: Option<&str>) -> Value {
+        json!({"id":id, "username":name, "channelId":channel, "devices":1,
+            "muted":false, "deafened":false, "serverMuted":false, "away":false,
+            "admin":false})
+    }
+
+    fn presence(log: &mut Moderation, view: &mut View, members: &Value) {
+        let event = json!({"event":"presence","members":members});
+        let next = crate::session::members(&event["members"]).unwrap();
+        log.log_presence(view, next, &event);
+    }
+
+    fn lines(view: &View, me: u64) -> Vec<String> {
+        (view.board.log.entries.iter())
+            .map(|entry| entry.line(me))
+            .collect()
+    }
+
+    fn hello(members: &Value) -> Value {
+        json!({"server":{"id":"s1","name":"Test"},"me":{"id":1},"members":members})
+    }
+
+    /// A session already going, with `members` here, and its log.
+    fn started(members: &Value) -> (Moderation, View) {
+        let mut view = lobby_view();
+        view.board.standing.me = 1;
+        view.members = crate::session::members(members).unwrap();
+        let mut log = Moderation::default();
+        log.log_start(&mut view, &hello(members), None);
+        (log, view)
+    }
+
+    #[test]
+    fn member_gone_tells_how_each_person_went_and_only_once() {
+        let mut here = json!([
+            person(1, "Me", None),
+            person(2, "Ana", Some("lobby")),
+            person(3, "Ben", None),
+            person(4, "Cara", None),
+            person(5, "Dee", None),
+            person(6, "Eve", None),
+            person(7, "Fay", None),
+            person(8, "Gil", None),
+        ]);
+        let (mut log, mut view) = started(&here);
+        let gone = [
+            (2, json!({"cause":"closed"})),
+            (3, json!({"cause":"lost"})),
+            (4, json!({"cause":"left"})),
+            (
+                5,
+                json!({"cause":"kicked","by":"Mod","reason":"spam\u{202e}"}),
+            ),
+            (6, json!({"cause":"banned","by":"Mod"})),
+            (7, json!({"cause":"kicked","reason":"spam"})),
+            (8, json!({"cause":"vanished"})),
+        ];
+        for (id, mut event) in gone {
+            event["event"] = json!("member.gone");
+            event["userId"] = json!(id);
+            let names = ["Me", "Ana", "Ben", "Cara", "Dee", "Eve", "Fay", "Gil"];
+            event["username"] = json!(names[id as usize - 1]);
+            assert!(log.log_event(&mut view, &event, true));
+            here.as_array_mut().unwrap().retain(|m| m["id"] != id);
+            presence(&mut log, &mut view, &here);
+        }
+        assert_eq!(
+            lines(&view, 1)[1..],
+            [
+                "Ana disconnected",
+                "Ben lost connection",
+                "Cara left the server",
+                "Dee was kicked by Mod: spam",
+                "Eve was banned by Mod",
+                "Fay was kicked: spam",
+                "Gil disconnected",
+            ]
+        );
+        assert!(
+            view.board
+                .log
+                .entries
+                .iter()
+                .skip(1)
+                .all(|e| e.kind == LogKind::People)
+        );
+        // Told apart for the voice sounds.
+        let happened: Vec<_> = view
+            .board
+            .log
+            .entries
+            .iter()
+            .map(LogEntry::happened)
+            .collect();
+        use Happened::*;
+        assert_eq!(
+            happened,
+            [
+                None,
+                Some(Disconnected),
+                Some(LostConnection),
+                Some(Disconnected),
+                Some(Kicked),
+                Some(Banned),
+                Some(Kicked),
+                Some(Disconnected),
+            ]
+        );
+        // What was told goes with the presence after it: a later leaving
+        // is logged as before.
+        assert!(log.log_gone.is_empty());
+        let mut later = here.clone();
+        later.as_array_mut().unwrap().push(person(9, "Hal", None));
+        presence(&mut log, &mut view, &later);
+        presence(&mut log, &mut view, &here);
+        assert_eq!(lines(&view, 1)[8..], ["Hal connected", "Hal disconnected"]);
+    }
+
+    #[test]
+    fn without_member_gone_a_leaving_reads_as_before() {
+        let here = json!([person(1, "Me", None), person(2, "Ana", None)]);
+        let (mut log, mut view) = started(&here);
+        presence(&mut log, &mut view, &json!([person(1, "Me", None)]));
+        assert_eq!(lines(&view, 1), ["Connected to Test", "Ana disconnected"]);
+        // `member.moved` is never sent either: moves read as before.
+        let (mut log, mut view) = started(&here);
+        let moved = json!([person(1, "Me", None), person(2, "Ana", Some("lobby"))]);
+        presence(&mut log, &mut view, &moved);
+        assert_eq!(lines(&view, 1)[1..], ["Ana joined Lobby"]);
+    }
+
+    #[test]
+    fn moves_by_a_moderator_name_them_once() {
+        let here = json!([person(1, "Me", None), person(2, "Ana", None)]);
+        let (mut log, mut view) = started(&here);
+        let moved = |channel: Value| json!({"event":"member.moved","userId":2,"channelId":channel,"by":"Mod"});
+        assert!(log.log_event(&mut view, &moved(json!("lobby")), true));
+        presence(
+            &mut log,
+            &mut view,
+            &json!([person(1, "Me", None), person(2, "Ana", Some("lobby"))]),
+        );
+        assert!(log.log_event(&mut view, &moved(Value::Null), true));
+        presence(&mut log, &mut view, &here);
+        // A channel this person can't see is left to the presence line.
+        assert!(!log.log_event(&mut view, &moved(json!("hidden")), true));
+        presence(
+            &mut log,
+            &mut view,
+            &json!([person(1, "Me", None), person(2, "Ana", Some("hidden"))]),
+        );
+        // And nothing while the channels are settling.
+        assert!(!log.log_event(&mut view, &moved(Value::Null), false));
+        assert_eq!(
+            lines(&view, 1)[1..],
+            [
+                "Ana was moved to Lobby by Mod",
+                "Ana was removed from the channel by Mod",
+                "Ana joined a channel",
+            ]
+        );
+        let happened: Vec<_> = view
+            .board
+            .log
+            .entries
+            .iter()
+            .map(LogEntry::happened)
+            .collect();
+        assert_eq!(
+            happened[1..],
+            [
+                Some(Happened::MovedByOther),
+                Some(Happened::MovedByOther),
+                Some(Happened::Switched),
+            ]
+        );
+        assert_eq!(
+            view.board.log.entries[1].parts(2),
+            (Some("You".into()), "were moved to Lobby by Mod".into())
+        );
+    }
+
+    #[test]
+    fn afk_moves_say_why() {
+        let here = json!([person(1, "Me", None), person(2, "Ana", None)]);
+        let (mut log, mut view) = started(&here);
+        let afk = json!({"event":"member.moved","userId":2,"channelId":"lobby",
+            "by":"AFK timeout","cause":"afk"});
+        assert!(log.log_event(&mut view, &afk, true));
+        let own = |cause: Value| {
+            json!({"event":"moved","channelId":"lobby",
+                "reason":"AFK timeout moved you to Lobby.","cause":cause})
+        };
+        assert!(log.log_event(&mut view, &own(json!("afk")), true));
+        // Without a cause, as before.
+        assert!(log.log_event(&mut view, &own(Value::Null), true));
+        assert_eq!(
+            lines(&view, 1)[1..],
+            [
+                "Ana was moved to Lobby: away too long",
+                "You were moved to Lobby for being away",
+                "You were moved to Lobby: AFK timeout moved you to Lobby.",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_server_closing_says_why_with_or_without_a_kind() {
+        let cases = [
+            (
+                json!({"kind":"shutdown","reason":"x"}),
+                "The server is shutting down",
+            ),
+            (json!({"kind":"restart"}), "The server is restarting"),
+            (json!({"kind":"update"}), "The server is updating"),
+            (json!({"kind":"voice_off"}), "Voice was stopped by an admin"),
+            (
+                json!({"reason":"The server is shutting down."}),
+                "The server is shutting down",
+            ),
+            (
+                json!({"reason":"The server is restarting."}),
+                "The server is restarting",
+            ),
+            (
+                json!({"reason":"Voice was stopped from the panel."}),
+                "Voice was stopped by an admin",
+            ),
+            (
+                json!({"reason":"Back soon\n"}),
+                "The server is closing: Back soon",
+            ),
+            (
+                json!({"kind":"later","reason":"Back soon"}),
+                "The server is closing: Back soon",
+            ),
+            (json!({}), "The server is closing"),
+        ];
+        for (mut event, line) in cases {
+            let (mut log, mut view) = started(&json!([]));
+            event["event"] = json!("closing");
+            assert!(log.log_event(&mut view, &event, true));
+            let last = view.board.log.entries.back().unwrap();
+            assert_eq!(
+                (last.kind, last.line(1)),
+                (LogKind::Server, line.to_owned())
+            );
+        }
+        let (mut log, mut view) = started(&json!([]));
+        log.log_event(&mut view, &json!({"event":"voice","voice":"stopped"}), true);
+        assert_eq!(view.board.log.entries.back().unwrap().kind, LogKind::Server);
+    }
+
+    #[test]
+    fn own_removals_and_a_lost_connection_are_logged() {
+        let (mut log, mut view) = started(&json!([]));
+        for event in [
+            json!({"event":"kicked","by":"Mod","reason":"spam"}),
+            json!({"event":"kicked"}),
+            json!({"event":"banned","by":"Mod","reason":"spam"}),
+            json!({"event":"replaced"}),
+            json!({"event":"left"}),
+        ] {
+            assert!(log.log_event(&mut view, &event, true));
+        }
+        log.log_end(&mut view, &Error::Transport);
+        log.log_end(&mut view, &Error::Timeout);
+        // A closing already said why; a kick, a refusal or leaving too.
+        log.log_end(&mut view, &Error::Closing("Bye".into()));
+        log.log_end(&mut view, &Error::Kicked("spam".into()));
+        log.log_end(&mut view, &Error::Left);
+        assert_eq!(
+            lines(&view, 1)[1..],
+            [
+                "You were kicked by Mod: spam",
+                "You were kicked",
+                "You were banned by Mod: spam",
+                "You connected from another device",
+                "You left the server",
+                "Connection to the server lost",
+                "Connection to the server lost",
+            ]
+        );
+        assert!(
+            view.board
+                .log
+                .entries
+                .iter()
+                .all(|e| e.kind == LogKind::Server)
+        );
+    }
+
+    #[test]
+    fn a_reconnect_carries_the_log_on() {
+        let here = json!([
+            person(1, "Me", Some("lobby")),
+            person(2, "Ana", None),
+            person(3, "Ben", None),
+        ]);
+        let (mut log, mut view) = started(&here);
+        presence(&mut log, &mut view, &here);
+        log.log_end(&mut view, &Error::Transport);
+        let source = view.board.log.source;
+        let mut carried = Carried::from_view(&view, "s1", Some(&Error::Transport));
+        for attempt in 1..=3 {
+            carried.log.reconnecting(attempt);
+        }
+        // The native server's hello lists nobody: its first presence is
+        // compared with who was here before the drop. Ana went and Cara
+        // came; this device, out of voice for now, is not news.
+        let mut next = lobby_view();
+        next.board.standing.me = 1;
+        let mut log = Moderation::default();
+        log.log_start(&mut next, &hello(&json!([])), Some(carried.clone()));
+        presence(
+            &mut log,
+            &mut next,
+            &json!([
+                person(1, "Me", None),
+                person(3, "Ben", None),
+                person(4, "Cara", None)
+            ]),
+        );
+        assert_eq!(next.board.log.source, source);
+        assert_eq!(
+            lines(&next, 1),
+            [
+                "Connected to Test",
+                "Connection to the server lost",
+                "Reconnecting (attempt 3)",
+                "Reconnected to Test",
+                "Cara connected",
+                "Ana disconnected",
+            ]
+        );
+        let seqs: Vec<_> = next.board.log.entries.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, [1, 2, 3, 4, 5, 6]);
+        // A hello that lists everyone is compared at once.
+        let mut listed = lobby_view();
+        listed.members = crate::session::members(&json!([person(1, "Me", None)])).unwrap();
+        Moderation::default().log_start(
+            &mut listed,
+            &hello(&json!([person(1, "Me", None)])),
+            Some(carried.clone()),
+        );
+        assert_eq!(
+            lines(&listed, 1)[3..],
+            [
+                "Reconnected to Test",
+                "Ana disconnected",
+                "Ben disconnected"
+            ]
+        );
+        // After the server closed, everyone went with it: nothing to compare.
+        let mut closed = carried.clone();
+        closed.members = None;
+        let mut after = lobby_view();
+        let mut log = Moderation::default();
+        log.log_start(&mut after, &hello(&json!([])), Some(closed));
+        presence(&mut log, &mut after, &json!([person(1, "Me", None)]));
+        assert_eq!(lines(&after, 1).last().unwrap(), "Reconnected to Test");
+        // Another server starts a log of its own.
+        let mut other = lobby_view();
+        carried.server = "s2".into();
+        Moderation::default().log_start(&mut other, &hello(&json!([])), Some(carried));
+        assert_eq!(lines(&other, 1), ["Connected to Test"]);
+        assert_ne!(other.board.log.source, source);
+    }
+
+    #[test]
+    fn a_carried_log_still_keeps_the_latest_two_hundred() {
+        let (mut log, mut view) = started(&json!([]));
+        let files = json!({"event":"files","channelId":"lobby"});
+        for _ in 0..250 {
+            log.log_event(&mut view, &files, true);
+        }
+        log.log_end(&mut view, &Error::Transport);
+        let mut carried = Carried::from_view(&view, "s1", Some(&Error::Transport));
+        carried.log.reconnecting(1);
+        carried.log.reconnecting(2);
+        let mut next = lobby_view();
+        Moderation::default().log_start(&mut next, &hello(&json!([])), Some(carried));
+        let entries = &next.board.log.entries;
+        assert_eq!(entries.len(), 200);
+        assert_eq!(entries.back().unwrap().seq, 254);
+        assert_eq!(entries.front().unwrap().seq, 55);
+    }
+
+    #[test]
+    fn old_preferences_show_the_server_kind() {
+        let old = LogPreferences::read(&json!({"logMuted":false,"logHidden":["moves","people"]}));
+        assert!(old.shows(LogKind::Server));
+        assert!(!old.shows(LogKind::Moves));
+        let hidden = LogPreferences::read(&json!({"logHidden":["server"]}));
+        assert_eq!(hidden.hidden, [LogKind::Server]);
+        let dir = tempfile::tempdir().unwrap();
+        write_preferences(dir.path(), &hidden).unwrap();
+        let stored = read_preferences(&dir.path().join(LOG_PREFS)).unwrap();
+        assert_eq!(stored["logHidden"], json!(["server"]));
+        assert_eq!(LogPreferences::read(&stored), hidden);
     }
 }

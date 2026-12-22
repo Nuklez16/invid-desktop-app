@@ -69,11 +69,17 @@ pub struct TextView {
     pub can_attach: bool,
     pub saving: bool,
     pub last_read: u64,
-    /// A message is on its way.
+    /// An edit or a message without a number is on its way.
     pub sending: bool,
+    /// What became of each `Request::Post`, by its number, whichever
+    /// channel is open: the latest few finished ones are kept.
+    pub sends: Arc<BTreeMap<u64, Sending>>,
     pub completed: u64,
     /// Success of the last completed write, independent of unrelated notices.
     pub write_ok: bool,
+    /// New messages (not edits) the server accepted from this device in
+    /// the open channel: the Message sent sound plays as it grows.
+    pub sent: u64,
     pub can_manage: bool,
     pub can_react: bool,
     /// Polls may be posted here (`poll.create`, on a server that has polls).
@@ -116,6 +122,25 @@ pub struct Message {
     /// A poll posted in place of a message: not encrypted, and who voted
     /// for what is public, as Discord's.
     pub poll: Option<Poll>,
+    /// Its link preview, checked against its signature and its body. The
+    /// picture, if any, is fetched with `voice::Command::media` at index
+    /// [`PREVIEW`].
+    pub preview: Option<LinkPreview>,
+}
+
+/// The `voice::Command::media` index of a message's link preview picture.
+pub const PREVIEW: usize = usize::MAX;
+
+/// A link preview as a message carries it (docs/native/link-previews.md).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkPreview {
+    /// The link in the message's text that it describes.
+    pub url: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub site: Option<String>,
+    /// The picture's size in pixels, when it has one.
+    pub image: Option<(u32, u32)>,
 }
 
 /// A poll as the server reports it.
@@ -369,6 +394,44 @@ pub enum Content {
     Deleted,
 }
 
+/// A new message or reply, numbered by the app so that what becomes of it
+/// can be followed in `TextView::sends` while other channels are open.
+#[derive(Clone, Debug)]
+pub struct Post {
+    pub nonce: u64,
+    pub channel: String,
+    pub body: String,
+    pub reply: Option<u64>,
+    pub paths: Vec<PathBuf>,
+    /// A recorded voice message, sent in place of `paths`.
+    pub voice: Option<VoiceUpload>,
+    /// A link preview for its first link, made by this app
+    /// (`crate::link_preview`). Left out where the server can't carry one.
+    pub preview: Option<crate::link_preview::Card>,
+}
+
+/// What became of a `Post`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Sending {
+    /// Its attachments going up: how much of them has gone, in percent.
+    Uploading(u8),
+    /// Uploaded, or nothing to upload: being sealed and sent.
+    Confirming,
+    /// The server took it as this message.
+    Sent(u64),
+    /// Refused or lost, in words for the person.
+    Failed(String),
+}
+
+impl Sending {
+    fn finished(&self) -> bool {
+        matches!(self, Self::Sent(_) | Self::Failed(_))
+    }
+}
+
+/// Finished sends kept for the app to read, beyond those still going.
+const SENDS_KEPT: usize = 64;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Write {
     New,
@@ -461,7 +524,21 @@ pub enum Request {
         paths: Vec<PathBuf>,
         /// A recorded voice message, sent in place of `paths`.
         voice: Option<VoiceUpload>,
+        /// An edit that takes the message's link preview away.
+        drop_preview: bool,
     },
+    /// A new message or reply followed by its number (`TextView::sends`).
+    Post(Post),
+}
+
+/// What a send carries beyond the message itself.
+struct Extra {
+    /// The `Post` it is, by number.
+    nonce: Option<u64>,
+    /// A new message's link preview.
+    preview: Option<crate::link_preview::Card>,
+    /// An edit takes the preview away.
+    drop_preview: bool,
 }
 
 #[derive(Debug)]
@@ -474,6 +551,30 @@ impl From<e2ee::Invalid> for Fail {
 type Result<T> = std::result::Result<T, Fail>;
 fn fail<T>(text: &str) -> Result<T> {
     Err(Fail(text.into()))
+}
+
+/// How much of a message's attachments has gone, in percent: the one at
+/// `index` of `count` has `sent` of its `total` bytes up.
+fn uploaded(index: u64, count: u64, sent: u64, total: u64) -> u8 {
+    let part = (sent * 100).checked_div(total).unwrap_or(0).min(100);
+    ((index * 100 + part) / count.max(1)).min(100) as u8
+}
+
+/// A refused send in words for the person: a rate limit says how long to
+/// wait.
+fn refusal(reply: &Value) -> String {
+    let said = reply["message"]
+        .as_str()
+        .unwrap_or("The message was refused.");
+    let wait = reply["retryAfter"]
+        .as_u64()
+        .map(|ms| ms.div_ceil(1000).max(1));
+    match (reply["error"].as_str(), wait) {
+        (Some("slow_down"), Some(s)) => format!("Too many requests, try again in {s} s."),
+        (Some("slow_mode" | "timed_out"), Some(s)) => format!("{said} Try again in {s} s."),
+        (Some("too_large"), _) => "The message is too large for this server.".into(),
+        _ => said.to_owned(),
+    }
 }
 
 fn now_ms() -> u64 {
@@ -615,6 +716,7 @@ struct Open {
     sending: bool,
     completed: u64,
     write_ok: bool,
+    sent: u64,
 }
 
 /// Only unpin may use the separately loaded pins list: other actions must
@@ -674,14 +776,57 @@ struct State {
     failed: HashSet<(String, String)>,
     /// Own live records, which MLS does not decrypt for their sender.
     sent: HashMap<String, (String, String, u64, [u8; 48])>,
+    /// The `Post` each of those live records came from, by its number.
+    posted: HashMap<String, u64>,
+    /// What became of each `Post` (`TextView::sends`).
+    sends: Arc<BTreeMap<u64, Sending>>,
     uids: HashMap<String, u64>,
     open: Option<Open>,
     search: Arc<search::Status>,
     /// Bumped to stop the search running.
     search_run: u64,
+    /// The server carries link previews' pictures (feature `link.preview`).
+    link_previews: bool,
 }
 
 impl State {
+    /// Says what became of a `Post`; a send already known to be taken
+    /// stays so. Only the latest finished ones are kept.
+    fn sending(&mut self, nonce: u64, now: Sending) {
+        let sends = Arc::make_mut(&mut self.sends);
+        if matches!(sends.get(&nonce), Some(Sending::Sent(_))) && !matches!(now, Sending::Sent(_)) {
+            return;
+        }
+        sends.insert(nonce, now);
+        self.trim_sends();
+    }
+
+    /// A `Post` to `channel` became message `id`, said by the reply or the
+    /// live record, whichever came first. The first time, the open channel
+    /// counts it for the Message sent sound: a `Post` is never an edit.
+    fn taken(&mut self, nonce: u64, channel: &str, id: u64) {
+        let known = matches!(self.sends.get(&nonce), Some(Sending::Sent(_)));
+        self.sending(nonce, Sending::Sent(id));
+        if !known && let Some(open) = self.open.as_mut().filter(|o| o.channel == channel) {
+            open.sent += 1;
+        }
+    }
+
+    fn trim_sends(&mut self) {
+        let sends = Arc::make_mut(&mut self.sends);
+        let finished = sends.values().filter(|s| s.finished()).count();
+        if finished > SENDS_KEPT {
+            let old: Vec<u64> = (sends.iter())
+                .filter(|(_, s)| s.finished())
+                .map(|(n, _)| *n)
+                .take(finished - SENDS_KEPT)
+                .collect();
+            old.iter().for_each(|n| {
+                sends.remove(n);
+            });
+        }
+    }
+
     fn markers(&mut self, list: &Value) {
         for entry in list.as_array().into_iter().flatten() {
             if let (Some(id), Some(last)) =
@@ -849,6 +994,8 @@ impl Text {
         state.access.roles(&hello["roles"]);
         state.access.overrides(&hello["overrides"], None);
         state.access.members(&hello["members"]);
+        state.link_previews =
+            (hello["features"].as_array()).is_some_and(|f| f.iter().any(|f| f == "link.preview"));
         drop(state);
         self.history(&hello["history"]);
     }
@@ -1238,6 +1385,7 @@ impl Text {
                         sending: false,
                         completed: 0,
                         write_ok: false,
+                        sent: 0,
                     });
                 }
                 shared.publish();
@@ -1419,6 +1567,7 @@ impl Text {
                 mode,
                 paths,
                 voice,
+                drop_preview,
             } => {
                 let body = body.trim().to_owned();
                 // An edit may take a caption away (its files stay); `send`
@@ -1443,11 +1592,19 @@ impl Text {
                     open.owner.clone()
                 };
                 shared.publish();
+                let new = !matches!(mode, Write::Edit(_));
                 self.spawn(async move {
                     let result = if body.chars().count() > MAX_BODY {
                         fail("The message is too long.")
                     } else {
-                        shared.send(&channel, &body, mode, paths, voice).await
+                        let extra = Extra {
+                            nonce: None,
+                            preview: None,
+                            drop_preview,
+                        };
+                        shared
+                            .send(&channel, &body, mode, paths, voice, extra)
+                            .await
                     };
                     let mut state = shared.lock();
                     if let Some(open) = state
@@ -1456,11 +1613,62 @@ impl Text {
                         .filter(|o| Arc::ptr_eq(&o.owner, &owner))
                     {
                         open.write_ok = result.is_ok();
+                        if result.is_ok() && new {
+                            open.sent += 1;
+                        }
                         open.sending = false;
                         open.completed = open.completed.wrapping_add(1);
                         open.notice = result.err().map(|Fail(text)| text);
                     }
                     drop(state);
+                    shared.publish();
+                });
+            }
+            Request::Post(post) => {
+                let Post {
+                    nonce,
+                    channel,
+                    body,
+                    reply,
+                    paths,
+                    voice,
+                    preview,
+                } = post;
+                let body = body.trim().to_owned();
+                let files = !paths.is_empty() || voice.is_some();
+                let refused = if body.is_empty() && !files {
+                    Some("There is nothing to send.")
+                } else if body.chars().count() > MAX_BODY {
+                    Some("The message is too long.")
+                } else {
+                    None
+                };
+                // A voice message says nothing of its upload: sending it is
+                // one step.
+                let first = match refused {
+                    Some(why) => Sending::Failed(why.into()),
+                    None if !paths.is_empty() => Sending::Uploading(0),
+                    None => Sending::Confirming,
+                };
+                shared.lock().sending(nonce, first);
+                shared.publish();
+                if refused.is_some() {
+                    return;
+                }
+                let mode = reply.map_or(Write::New, Write::Reply);
+                self.spawn(async move {
+                    let extra = Extra {
+                        nonce: Some(nonce),
+                        preview,
+                        drop_preview: false,
+                    };
+                    let result = shared
+                        .send(&channel, &body, mode, paths, voice, extra)
+                        .await;
+                    match result {
+                        Ok(id) => shared.lock().taken(nonce, &channel, id),
+                        Err(Fail(why)) => shared.lock().sending(nonce, Sending::Failed(why)),
+                    }
                     shared.publish();
                 });
             }
@@ -1594,11 +1802,13 @@ impl Shared {
             let badges = state.activity.badges.clone();
             let search = state.search.clone();
             let alert = state.activity.alert.clone();
+            let sends = state.sends.clone();
             drop(state);
             self.view.send_replace(TextView {
                 badges,
                 search,
                 alert,
+                sends,
                 ..Default::default()
             });
             return;
@@ -1677,8 +1887,10 @@ impl Shared {
             has_before: open.before.is_some(),
             last_read: state.reads.get(&channel).copied().unwrap_or_default(),
             sending: open.sending,
+            sends: state.sends.clone(),
             completed: open.completed,
             write_ok: open.write_ok,
+            sent: open.sent,
             can_manage: false,
             can_react: false,
             can_poll: false,
@@ -1728,6 +1940,7 @@ impl Shared {
             attachments: Vec::new(),
             content: Content::Unreadable,
             poll: None,
+            preview: None,
         };
         for r in message["reactions"].as_array().into_iter().flatten() {
             let (Some(ids), Some(emoji)) = (r["userIds"].as_array(), r["emoji"].as_str()) else {
@@ -1823,6 +2036,18 @@ impl Shared {
                 })
                 .collect();
         }
+        if !quote
+            && let Some(card) = opened.preview.as_ref()
+            && previewed(card, message)
+        {
+            line.preview = Some(LinkPreview {
+                url: card.url.clone(),
+                title: card.title.clone(),
+                description: card.description.clone(),
+                site: card.site.clone(),
+                image: card.image.as_ref().map(|i| (i.w, i.h)),
+            });
+        }
         line.content = Content::Text {
             body: opened.body,
             verified: opened.signed,
@@ -1830,6 +2055,25 @@ impl Shared {
         };
         (line, false)
     }
+}
+
+/// The largest link preview picture the server keeps, as ciphertext.
+const PREVIEW_BYTES: u64 = 512 * 1024;
+
+/// Whether a sealed preview's picture is the one the message carries in
+/// `previews` (a card without one needs nothing of the server).
+fn previewed(card: &e2ee::SealedPreview, message: &Value) -> bool {
+    let Some(image) = &card.image else {
+        return true;
+    };
+    message["previews"].as_array().is_some_and(|rows| {
+        rows.len() == 1
+            && rows[0]["id"] == image.id.as_str()
+            && rows[0]["kind"] == "image"
+            && rows[0]["size"]
+                .as_u64()
+                .is_some_and(|n| (17..=PREVIEW_BYTES).contains(&n))
+    })
 }
 
 /// Run a device-key operation off the async workers: the protected key
@@ -2166,6 +2410,14 @@ impl Shared {
             .and_then(|o| o.raw.get(&id))
             .ok_or_else(|| Fail("The message is unavailable.".into()))?;
         let opened = Self::verified(&state, channel, id, m)?;
+        if index == PREVIEW {
+            let image = (opened.preview.as_ref())
+                .filter(|p| previewed(p, m))
+                .and_then(|p| p.image.as_ref())
+                .ok_or_else(|| Fail("Attachment unavailable.".into()))?;
+            let size = m["previews"][0]["size"].as_u64().unwrap_or(0) as usize;
+            return Ok(files::File::preview(image, size.saturating_sub(16)));
+        }
         files::verified(&opened, m)?
             .into_iter()
             .nth(index)
@@ -2173,9 +2425,11 @@ impl Shared {
     }
 
     fn original(&self, channel: &str, mode: Write) -> Result<Option<e2ee::Opened>> {
+        // A reply needs nothing of the original here: the server checks it
+        // is in the channel, which need not be open any more.
         let id = match mode {
-            Write::New => return Ok(None),
-            Write::Reply(id) | Write::Edit(id) => id,
+            Write::New | Write::Reply(_) => return Ok(None),
+            Write::Edit(id) => id,
         };
         let state = self.lock();
         let m = state
@@ -2185,9 +2439,6 @@ impl Shared {
             .and_then(|o| o.raw.get(&id))
             .filter(|m| m["deleted"] != true)
             .ok_or_else(|| Fail("The original message is unavailable.".into()))?;
-        if matches!(mode, Write::Reply(_)) {
-            return Ok(None);
-        }
         if m["author"]["id"] != self.me {
             return fail("You can only edit your own messages.");
         }
@@ -2237,7 +2488,13 @@ impl Shared {
         mode: Write,
         paths: Vec<PathBuf>,
         voice: Option<VoiceUpload>,
-    ) -> Result<()> {
+        extra: Extra,
+    ) -> Result<u64> {
+        let Extra {
+            nonce,
+            preview,
+            drop_preview,
+        } = extra;
         let original = self.original(channel, mode)?;
         if original.is_some() && (!paths.is_empty() || voice.is_some()) {
             return fail("Cannot add attachments to an edit.");
@@ -2250,8 +2507,70 @@ impl Shared {
         }
         let files = match voice {
             Some(v) => vec![self.media.upload_voice(channel, v.ogg, v.info).await?],
-            None => self.media.upload(channel, paths).await?,
+            None => {
+                let count = paths.len() as u64;
+                let progress = nonce.map(|nonce| {
+                    let shared = self.clone();
+                    let progress: files::Progress = Arc::new(move |index, sent, total| {
+                        let percent = uploaded(index as u64, count, sent, total);
+                        {
+                            let mut state = shared.lock();
+                            if state.sends.get(&nonce) == Some(&Sending::Uploading(percent)) {
+                                return;
+                            }
+                            state.sending(nonce, Sending::Uploading(percent));
+                        }
+                        shared.publish();
+                    });
+                    progress
+                });
+                self.media.upload(channel, paths, progress).await?
+            }
         };
+        // A new card's picture goes up as the files did; an edit keeps the
+        // card it had while its link is still there, or takes it away.
+        let (supported, had_preview) = {
+            let state = self.lock();
+            let had = match mode {
+                Write::Edit(id) => (state.open.as_ref())
+                    .and_then(|o| o.raw.get(&id))
+                    .and_then(|m| m["previews"].as_array())
+                    .is_some_and(|rows| !rows.is_empty()),
+                _ => false,
+            };
+            (state.link_previews, had)
+        };
+        let links = crate::link_preview::body_links(body);
+        let card = match (&original, preview) {
+            (Some(old), _) => old
+                .preview
+                .clone()
+                .filter(|p| !drop_preview && links.contains(&p.url)),
+            (None, Some(card)) if supported && links.contains(&card.url) => {
+                let image = match &card.image {
+                    Some(t) => self
+                        .media
+                        .upload_preview(channel, t.jpeg.clone())
+                        .await
+                        .ok()
+                        .map(|file| file.sealed_image(t.width, t.height)),
+                    None => None,
+                };
+                Some(e2ee::SealedPreview {
+                    url: card.url,
+                    title: card.title,
+                    description: card.description,
+                    site: card.site,
+                    image,
+                })
+            }
+            (None, _) => None,
+        };
+        let removed = original.as_ref().is_some_and(|o| o.preview.is_some()) || had_preview;
+        if let Some(nonce) = nonce {
+            self.lock().sending(nonce, Sending::Confirming);
+            self.publish();
+        }
         let ids: Vec<_> = files.iter().map(|f| f.id.clone()).collect();
         let descriptors = Zeroizing::new(
             serde_json::to_string(&files).map_err(|_| Fail("Invalid attachments.".into()))?,
@@ -2270,26 +2589,21 @@ impl Shared {
             body.to_owned(),
             self.me,
         );
-        let draft = blocking(move || match original {
-            Some(old) => e2ee::write_draft(
+        let draft = blocking(move || {
+            let source = match &original {
+                Some(old) => e2ee::Source::Edit(old),
+                None => e2ee::Source::Fresh(&descriptors),
+            };
+            e2ee::write_draft(
                 &*keys,
                 &owned,
                 epoch,
                 me,
                 &text,
                 now_ms(),
-                e2ee::Source::Edit(&old),
-            ),
-            None if !files.is_empty() => e2ee::write_draft(
-                &*keys,
-                &owned,
-                epoch,
-                me,
-                &text,
-                now_ms(),
-                e2ee::Source::Fresh(&descriptors),
-            ),
-            None => e2ee::draft(&*keys, &owned, epoch, me, &text, now_ms()),
+                source,
+                card.as_ref(),
+            )
         })
         .await??;
         let digest = e2ee::sha384(&draft.plaintext);
@@ -2315,6 +2629,11 @@ impl Shared {
                 mls.clone(),
                 (channel.to_owned(), generation.clone(), epoch, digest),
             );
+            let State { sent, posted, .. } = &mut *state;
+            posted.retain(|k, _| sent.contains_key(k));
+            if let Some(nonce) = nonce {
+                posted.insert(mls.clone(), nonce);
+            }
         }
         let sealed = e2ee::seal(
             &key,
@@ -2338,18 +2657,22 @@ impl Shared {
         if !ids.is_empty() {
             request["attachmentIds"] = json!(ids);
         }
+        match (mode, draft.preview.as_ref().and_then(|p| p.image.as_ref())) {
+            (Write::Edit(_), _) if removed && draft.preview.is_none() && supported => {
+                request["previewIds"] = json!([]);
+            }
+            (Write::Edit(_), _) => {}
+            (_, Some(image)) => request["previewIds"] = json!([image.id]),
+            (_, None) => {}
+        }
         if let Some(tags) = draft.mentions {
             request["mentions"] = json!(tags);
         }
         let reply = self.ask(request).await?;
         if reply["ok"] != true {
-            return fail(
-                reply["message"]
-                    .as_str()
-                    .unwrap_or("The message was refused."),
-            );
+            return Err(Fail(refusal(&reply)));
         }
-        Ok(())
+        Ok(reply["message"]["id"].as_u64().unwrap_or(0))
     }
 
     /// Group negotiation and live messages, one at a time in arrival order.
@@ -2504,7 +2827,11 @@ impl Shared {
             if sealed.device == self.keys.device {
                 match state.sent.remove(mls) {
                     Some((c, g, e, d)) if c == channel && &g == generation && e == sealed.epoch => {
-                        digest = Some(d)
+                        digest = Some(d);
+                        // The message a `Post` became: shown with it.
+                        if let Some(nonce) = state.posted.remove(mls) {
+                            state.taken(nonce, channel, id);
+                        }
                     }
                     _ => forged = true,
                 }
@@ -2611,6 +2938,128 @@ mod tests {
     use super::*;
 
     #[test]
+    fn posts_say_how_far_they_got_and_keep_a_taken_one_taken() {
+        // Two of four files: half way; the last whole: all of it.
+        assert_eq!(uploaded(2, 4, 0, 10), 50);
+        assert_eq!(uploaded(0, 1, 5, 10), 50);
+        assert_eq!(uploaded(3, 4, 10, 10), 100);
+        assert_eq!(uploaded(0, 1, 0, 0), 0);
+        let mut state = State::default();
+        state.sending(7, Sending::Uploading(40));
+        state.sending(7, Sending::Confirming);
+        // The live message said it was taken before the reply came.
+        state.sending(7, Sending::Sent(90));
+        state.sending(7, Sending::Failed("The connection was lost.".into()));
+        assert_eq!(state.sends.get(&7), Some(&Sending::Sent(90)));
+        // Only the latest finished ones are kept; one still going stays.
+        state.sending(1, Sending::Confirming);
+        for n in 100..100 + SENDS_KEPT as u64 + 5 {
+            state.sending(n, Sending::Sent(n));
+        }
+        assert_eq!(state.sends.get(&1), Some(&Sending::Confirming));
+        assert!(!state.sends.contains_key(&7));
+        assert_eq!(
+            state.sends.values().filter(|s| s.finished()).count(),
+            SENDS_KEPT
+        );
+    }
+
+    fn open_on(channel: &str) -> Open {
+        Open {
+            saving: false,
+            thread: None,
+            parent: None,
+            threads: None,
+            archived: false,
+            listing: None,
+            pins: None,
+            pin_request: None,
+            owner: Arc::new(()),
+            before: None,
+            channel: channel.into(),
+            raw: BTreeMap::new(),
+            live: HashMap::new(),
+            notice: None,
+            loading: false,
+            sending: false,
+            completed: 0,
+            write_ok: false,
+            sent: 0,
+        }
+    }
+
+    #[test]
+    fn a_taken_post_counts_once_for_the_sent_sound_in_its_open_channel() {
+        let mut state = State {
+            open: Some(open_on("c1")),
+            ..State::default()
+        };
+        let sent = |state: &State| state.open.as_ref().unwrap().sent;
+        state.sending(1, Sending::Confirming);
+        assert_eq!(sent(&state), 0);
+        // The reply, then the live record: one message, one sound.
+        state.taken(1, "c1", 50);
+        state.taken(1, "c1", 50);
+        assert_eq!(sent(&state), 1);
+        // The live record after the reply wait gave up still counts.
+        state.sending(2, Sending::Failed("No answer.".into()));
+        state.taken(2, "c1", 51);
+        assert_eq!(sent(&state), 2);
+        assert_eq!(state.sends.get(&2), Some(&Sending::Sent(51)));
+        // A post to another channel is not this one's.
+        state.taken(3, "c2", 52);
+        assert_eq!(sent(&state), 2);
+        // Nothing is open: nothing to count.
+        state.open = None;
+        state.taken(4, "c1", 53);
+        assert_eq!(state.sends.get(&4), Some(&Sending::Sent(53)));
+    }
+
+    #[test]
+    fn a_preview_picture_must_be_the_one_the_message_carries() {
+        let image = e2ee::SealedImage {
+            id: "att_1".into(),
+            key: B64.encode([7; 32]),
+            iv: B64.encode([1; 12]),
+            w: 10,
+            h: 10,
+        };
+        let mut card = e2ee::SealedPreview {
+            url: "https://example.com".into(),
+            title: "t".into(),
+            description: None,
+            site: None,
+            image: None,
+        };
+        // A card without a picture needs nothing of the server.
+        assert!(previewed(&card, &json!({})));
+        card.image = Some(image);
+        let row = |id: &str, size: u64| json!({"previews":[{"id":id,"kind":"image","size":size}]});
+        assert!(previewed(&card, &row("att_1", 1000)));
+        assert!(!previewed(&card, &row("att_2", 1000)));
+        assert!(!previewed(&card, &row("att_1", PREVIEW_BYTES + 1)));
+        assert!(!previewed(&card, &json!({})));
+        assert!(!previewed(
+            &card,
+            &json!({"previews":[{"id":"att_1","kind":"video","size":10}]})
+        ));
+    }
+
+    #[test]
+    fn refusals_say_how_long_to_wait() {
+        let slow = json!({"ok":false,"error":"slow_down","message":"You're sending messages too quickly.","retryAfter":4200});
+        assert_eq!(refusal(&slow), "Too many requests, try again in 5 s.");
+        let mode = json!({"ok":false,"error":"slow_mode","message":"Slow mode is on: one message every 30 seconds.","retryAfter":12000});
+        assert_eq!(
+            refusal(&mode),
+            "Slow mode is on: one message every 30 seconds. Try again in 12 s."
+        );
+        let other = json!({"ok":false,"error":"forbidden","message":"You can't post here."});
+        assert_eq!(refusal(&other), "You can't post here.");
+        assert_eq!(refusal(&json!({"ok":false})), "The message was refused.");
+    }
+
+    #[test]
     fn unpin_accepts_a_pinned_message_outside_loaded_history_only() {
         let pin = json!({"id": 42, "pinnedAt": "2026-12-01", "author": {"id": 7}});
         let mut open = Open {
@@ -2632,6 +3081,7 @@ mod tests {
             sending: false,
             completed: 0,
             write_ok: false,
+            sent: 0,
         };
         assert_eq!(
             action_record(&open, 42, Action::Pin(false), 7),
@@ -2699,6 +3149,7 @@ mod tests {
             sending: false,
             completed: 0,
             write_ok: false,
+            sent: 0,
         };
         open.raw
             .insert(5, json!({"id": 5, "author": {"id": 7}, "poll": raw}));

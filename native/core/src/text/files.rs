@@ -12,6 +12,9 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+/// Says how far an attachment upload is: `(index, bytes sent, bytes in all)`.
+pub(super) type Progress = std::sync::Arc<dyn Fn(usize, u64, u64) + Send + Sync>;
+
 pub(super) const LIMIT: usize = 64 * 1024 * 1024;
 #[derive(Clone)]
 pub(crate) struct Endpoint {
@@ -43,7 +46,7 @@ impl Drop for File {
     }
 }
 
-pub(super) fn valid_id(s: &str) -> bool {
+pub(crate) fn valid_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && s.bytes()
@@ -140,6 +143,32 @@ fn matches(mime: &str, data: &[u8]) -> bool {
 }
 
 impl File {
+    /// A link preview's picture as its sealed card names it: always a
+    /// JPEG, `size` plain bytes by the server's account of it.
+    pub(super) fn preview(image: &e2ee::SealedImage, size: usize) -> Self {
+        Self {
+            id: image.id.clone(),
+            key: image.key.clone(),
+            iv: image.iv.clone(),
+            name: "preview.jpg".into(),
+            mime: "image/jpeg".into(),
+            kind: "image".into(),
+            size,
+            voice: None,
+        }
+    }
+
+    /// How a link preview's card names this upload as its picture.
+    pub(super) fn sealed_image(&self, w: u32, h: u32) -> e2ee::SealedImage {
+        e2ee::SealedImage {
+            id: self.id.clone(),
+            key: self.key.clone(),
+            iv: self.iv.clone(),
+            w,
+            h,
+        }
+    }
+
     /// `image`, `audio` or `video`, as checked by `verified`.
     pub(super) fn kind(&self) -> &str {
         &self.kind
@@ -251,10 +280,23 @@ impl Endpoint {
         );
         match tokio::time::timeout(Duration::from_secs(120), job).await {
             Ok(Ok((status, bytes, ..))) if status.is_success() => Ok(bytes),
+            Ok(Ok((status, ..))) if status.as_u16() == 413 => {
+                fail("The file is too large for this server.")
+            }
+            Ok(Ok((status, ..))) if status.as_u16() == 429 => {
+                fail("Too many uploads. Try again in a minute.")
+            }
             _ => fail("The file transfer failed."),
         }
     }
-    pub(super) async fn upload(&self, channel: &str, paths: Vec<PathBuf>) -> Result<Vec<File>> {
+    /// Uploads the files in turn; `progress` hears of each as
+    /// `(index, bytes sent, bytes in all)`.
+    pub(super) async fn upload(
+        &self,
+        channel: &str,
+        paths: Vec<PathBuf>,
+        progress: Option<Progress>,
+    ) -> Result<Vec<File>> {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
@@ -262,9 +304,10 @@ impl Endpoint {
             return fail("Choose up to four attachments.");
         }
         let mut files = Vec::new();
-        for path in paths {
+        for (index, path) in paths.into_iter().enumerate() {
             let (file, ct) = blocking(move || prepare(path)).await??;
-            files.push(self.upload_one(channel, file, ct).await?);
+            let heard = progress.clone().map(|p| (index, p));
+            files.push(self.upload_one(channel, file, ct, heard).await?);
         }
         Ok(files)
     }
@@ -287,10 +330,31 @@ impl Endpoint {
         let (mut file, ct) =
             blocking(move || seal_file("voice-message.ogg", "audio/ogg", &ogg)).await??;
         file.voice = Some(info);
-        self.upload_one(channel, file, ct).await
+        self.upload_one(channel, file, ct, None).await
     }
 
-    async fn upload_one(&self, channel: &str, mut file: File, ct: Vec<u8>) -> Result<File> {
+    /// A link preview's picture (a JPEG made by `crate::link_preview`),
+    /// encrypted like an attachment, within the server's 512 KiB.
+    pub(super) async fn upload_preview(
+        &self,
+        channel: &str,
+        jpeg: std::sync::Arc<Vec<u8>>,
+    ) -> Result<File> {
+        if !valid_id(channel) || !jpeg.starts_with(b"\xff\xd8\xff") || jpeg.len() + 16 > 512 * 1024
+        {
+            return fail("The link preview's picture couldn't be prepared.");
+        }
+        let (file, ct) = blocking(move || seal_file("preview.jpg", "image/jpeg", &jpeg)).await??;
+        self.upload_one(channel, file, ct, None).await
+    }
+
+    async fn upload_one(
+        &self,
+        channel: &str,
+        mut file: File,
+        ct: Vec<u8>,
+        progress: Option<(usize, Progress)>,
+    ) -> Result<File> {
         {
             let size = ct.len();
             let req = Request::post(format!(
@@ -298,7 +362,21 @@ impl Endpoint {
                 file.kind
             ))
             .header("Content-Type", "application/octet-stream");
-            let response = self.request(req, ct.into(), 65536).await?;
+            let response = match progress {
+                None => self.request(req, ct.into(), 65536).await?,
+                Some((index, hear)) => {
+                    let (tx, mut rx) = tokio::sync::watch::channel((0, 0));
+                    let watcher = tokio::spawn(async move {
+                        while rx.changed().await.is_ok() {
+                            let (sent, total) = *rx.borrow_and_update();
+                            hear(index, sent, total);
+                        }
+                    });
+                    let response = self.request_counted(req, ct.into(), 65536, tx).await;
+                    watcher.abort();
+                    response?
+                }
+            };
             let v: Value = serde_json::from_slice(&response)
                 .map_err(|_| Fail("Invalid upload response.".into()))?;
             let meta = &v["attachment"];

@@ -59,19 +59,157 @@ pub mod session {
     }
 }
 
-/// portal.rs: registers the app's ID with the portal once per run, so the
-/// desktop can remember what the person allowed (not sandboxed).
+/// The D-Bus connection the app's portal requests go on, registered with
+/// the portal under the app's ID first (xdg-desktop-portal 1.19 and later),
+/// so the desktop names the app in its picker and can remember what the
+/// person allowed. A connection of its own: the portal refuses to register
+/// one that has already made a request, and GPUI's (ashpd's shared one)
+/// reads the desktop's settings at start. Registering also fails where the
+/// app's desktop file isn't installed (the AppImage); the requests then go
+/// unregistered, as before. None without a session bus.
 #[cfg(target_os = "linux")]
-async fn register_app() {
-    static REGISTERED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
-    REGISTERED
+pub async fn portal_connection() -> Option<ashpd::zbus::Connection> {
+    static CONNECTION: tokio::sync::OnceCell<Option<ashpd::zbus::Connection>> =
+        tokio::sync::OnceCell::const_new();
+    CONNECTION
         .get_or_init(|| async {
-            if let Ok(id) = ashpd::AppID::try_from("au.invid.desktop") {
-                let _ = ashpd::register_host_app(id).await;
-            }
+            let connection = match ashpd::zbus::Connection::session().await {
+                Ok(connection) => connection,
+                Err(error) => {
+                    diagnostics::set_registration(format!("No session bus ({error})"));
+                    return None;
+                }
+            };
+            let registered = match ashpd::AppID::try_from(APP_ID) {
+                Ok(id) => ashpd::register_host_app_with_connection(connection.clone(), id)
+                    .await
+                    .map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            diagnostics::set_registration(match registered {
+                Ok(()) => format!("Registered as {APP_ID}"),
+                Err(error) => format!("Not registered ({error})"),
+            });
+            Some(connection)
         })
-        .await;
+        .await
+        .clone()
 }
+
+/// The app's ID, as its desktop file is named.
+#[cfg(target_os = "linux")]
+const APP_ID: &str = "au.invid.desktop";
+
+/// Reads what the desktop's ScreenCast portal offers, for the diagnostics.
+/// Nothing is shared or asked. Linux only; elsewhere it does nothing.
+pub async fn probe_portal() {
+    #[cfg(target_os = "linux")]
+    {
+        use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
+        let proxy = match portal_connection().await {
+            Some(connection) => Screencast::with_connection(connection).await,
+            None => Screencast::new().await,
+        };
+        let found = match proxy {
+            Ok(proxy) => {
+                let sources = proxy
+                    .available_source_types()
+                    .await
+                    .unwrap_or(SourceType::empty());
+                let cursors = proxy
+                    .available_cursor_modes()
+                    .await
+                    .unwrap_or(CursorMode::empty());
+                let names = |pairs: &[(bool, &str)]| {
+                    let named: Vec<&str> = pairs
+                        .iter()
+                        .filter(|(on, _)| *on)
+                        .map(|(_, name)| *name)
+                        .collect();
+                    if named.is_empty() {
+                        "none".to_string()
+                    } else {
+                        named.join("+")
+                    }
+                };
+                format!(
+                    "version {}, sources {}, cursor {}",
+                    proxy.version(),
+                    names(&[
+                        (sources.contains(SourceType::MONITOR), "screen"),
+                        (sources.contains(SourceType::WINDOW), "window"),
+                        (sources.contains(SourceType::VIRTUAL), "virtual"),
+                    ]),
+                    names(&[
+                        (cursors.contains(CursorMode::HIDDEN), "hidden"),
+                        (cursors.contains(CursorMode::EMBEDDED), "embedded"),
+                        (cursors.contains(CursorMode::METADATA), "metadata"),
+                    ]),
+                )
+            }
+            Err(error) => format!("Not available ({error})"),
+        };
+        diagnostics::set_portal(found);
+    }
+}
+
+/// What the diagnostics report says of screen capture: the desktop's
+/// portal, and how the last capture went. Only the app's own words and the
+/// desktop's error messages; nothing about what was shared.
+pub mod diagnostics {
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Notes {
+        portal: Option<String>,
+        registration: Option<String>,
+        capture: Option<String>,
+    }
+
+    static NOTES: Mutex<Notes> = Mutex::new(Notes {
+        portal: None,
+        registration: None,
+        capture: None,
+    });
+
+    fn note(write: impl FnOnce(&mut Notes)) {
+        if let Ok(mut notes) = NOTES.lock() {
+            write(&mut notes);
+        }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn set_portal(text: String) {
+        note(|n| n.portal = Some(text));
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn set_registration(text: String) {
+        note(|n| n.registration = Some(text));
+    }
+
+    /// How the last capture went (started, failed, or why it ended).
+    pub fn set_capture(text: impl Into<String>) {
+        let text = text.into();
+        note(|n| n.capture = Some(text));
+    }
+
+    /// The report's lines, those known so far.
+    pub fn lines() -> Vec<(&'static str, String)> {
+        let Ok(notes) = NOTES.lock() else {
+            return Vec::new();
+        };
+        [
+            ("ScreenCast portal", notes.portal.clone()),
+            ("Portal app ID", notes.registration.clone()),
+            ("Last screen capture", notes.capture.clone()),
+        ]
+        .into_iter()
+        .filter_map(|(label, value)| Some((label, value?)))
+        .collect()
+    }
+}
+
 #[cfg(target_os = "linux")]
 use tokio::spawn;
 
@@ -224,7 +362,13 @@ pub async fn start(
     if source.as_deref() == Some(TEST_SOURCE) {
         return Ok(Some(pattern(bounds, fps, feed)));
     }
-    platform(source, sound_from, bounds, fps, feed).await
+    let started = platform(source, sound_from, bounds, fps, feed).await;
+    match &started {
+        Ok(Some(_)) => {}
+        Ok(None) => diagnostics::set_capture("The picker was closed"),
+        Err(error) => diagnostics::set_capture(format!("Couldn't start: {error}")),
+    }
+    started
 }
 
 #[cfg(target_os = "linux")]

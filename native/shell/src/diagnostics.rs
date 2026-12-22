@@ -50,7 +50,85 @@ pub fn report(
     ]
     .into_iter()
     .chain(website_requests())
+    .chain(invid_core::share::keyframe_diagnostics())
+    .chain(desktop_lines())
     .collect()
+}
+
+/// The desktop session and how its screen sharing, share viewing and Watch
+/// together player have fared (Linux): fixed words, the desktop's and
+/// libraries' error messages, the home folder left out.
+fn desktop_lines() -> Vec<(&'static str, String)> {
+    #[cfg(target_os = "linux")]
+    {
+        let env = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
+        let mut rows = session_lines(env);
+        rows.push((
+            "Watch together player",
+            match invid_watch::linux::program() {
+                Some(_) => "Installed".into(),
+                None => "Missing".into(),
+            },
+        ));
+        let errors = [
+            ("Last player error", invid_watch::linux::last_error()),
+            (
+                "Last share view error",
+                invid_core::share::viewer_last_error(),
+            ),
+        ];
+        rows.extend(invid_core::share::capture_diagnostics::lines());
+        rows.extend(
+            errors
+                .into_iter()
+                .filter_map(|(label, value)| Some((label, value?))),
+        );
+        rows.into_iter()
+            .map(|(label, value)| (label, without_home(&value)))
+            .collect()
+    }
+    #[cfg(not(target_os = "linux"))]
+    Vec::new()
+}
+
+/// The session's kind and desktop, from its environment.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn session_lines(env: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, String)> {
+    let kind = match (env("WAYLAND_DISPLAY"), env("DISPLAY")) {
+        (Some(_), Some(_)) => "Wayland (with XWayland)",
+        (Some(_), None) => "Wayland (no XWayland)",
+        (None, Some(_)) => "X11",
+        (None, None) => "No display",
+    };
+    let short = |value: Option<String>| {
+        value
+            .map(|v| v.chars().take(60).collect::<String>())
+            .unwrap_or_else(|| "Not set".into())
+    };
+    vec![
+        ("Session", kind.into()),
+        ("XDG_SESSION_TYPE", short(env("XDG_SESSION_TYPE"))),
+        ("Desktop", short(env("XDG_CURRENT_DESKTOP"))),
+        (
+            "Package",
+            if env("APPIMAGE").is_some() {
+                "AppImage"
+            } else {
+                "Installed"
+            }
+            .into(),
+        ),
+        ("GDK_BACKEND", short(env("GDK_BACKEND"))),
+    ]
+}
+
+/// `text` with the home folder's path as "~", so no user name shows.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn without_home(text: &str) -> String {
+    match std::env::var("HOME") {
+        Ok(home) if home.len() > 1 => text.replace(&home, "~"),
+        _ => text.to_string(),
+    }
 }
 
 /// Requests to invid.au over the last minute, by kind: counts only.
@@ -115,5 +193,32 @@ mod tests {
         assert!(rows.contains(&("Speakers listed", "0".into())));
         assert!(rows.iter().all(|(_, value)| !value.contains("private")));
         assert_eq!(voice_state(&Voice::default()), "No voice channel joined");
+    }
+
+    #[test]
+    fn the_session_is_named_from_its_environment() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        let rows = session_lines(env(&[
+            ("WAYLAND_DISPLAY", "wayland-0"),
+            ("XDG_SESSION_TYPE", "wayland"),
+            ("XDG_CURRENT_DESKTOP", "KDE"),
+            ("APPIMAGE", "/home/someone/Invid.AppImage"),
+        ]));
+        assert!(rows.contains(&("Session", "Wayland (no XWayland)".into())));
+        assert!(rows.contains(&("Desktop", "KDE".into())));
+        assert!(rows.contains(&("Package", "AppImage".into())));
+        assert!(rows.contains(&("GDK_BACKEND", "Not set".into())));
+        // The AppImage's path (and so the user's name) never shows.
+        assert!(rows.iter().all(|(_, value)| !value.contains("someone")));
+        let x11 = session_lines(env(&[("DISPLAY", ":0")]));
+        assert!(x11.contains(&("Session", "X11".into())));
+        assert!(x11.contains(&("Package", "Installed".into())));
     }
 }

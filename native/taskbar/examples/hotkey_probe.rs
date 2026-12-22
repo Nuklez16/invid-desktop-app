@@ -6,7 +6,8 @@
 //!   cargo run -p invid-taskbar --example hotkey_probe
 //!
 //! It presses Caps Lock, V, M, Shift, Alt, Ctrl and the side mouse button,
-//! so run it with nothing important in front.
+//! so run it with nothing important in front. It switches capitals on and
+//! off on purpose, and puts them back as they were before it ends.
 
 #[cfg(not(windows))]
 fn main() {
@@ -15,7 +16,7 @@ fn main() {
 
 #[cfg(windows)]
 fn main() {
-    use invid_taskbar::hotkeys::{Combo, Hook, parse};
+    use invid_taskbar::hotkeys::{Combo, Hook, Tracker, parse};
     use std::sync::mpsc;
     use std::time::Duration;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -97,10 +98,15 @@ fn main() {
         combo("Control+Shift+KeyM", false),
         combo("Mouse4", true),
     ];
-    let (send, events) = mpsc::channel();
-    let Some(hook) = Hook::start(combos, move |index, pressed| {
-        let _ = send.send((index, pressed));
-    }) else {
+    type Heard = mpsc::Receiver<(usize, bool)>;
+    let start = |tracker: Tracker| -> Option<(Hook, Heard)> {
+        let (send, events) = mpsc::channel();
+        let hook = Hook::start(tracker, move |index, pressed| {
+            let _ = send.send((index, pressed));
+        })?;
+        Some((hook, events))
+    };
+    let Some((hook, events)) = start(Tracker::new(combos)) else {
         println!("FAIL: Windows refused the hooks");
         return;
     };
@@ -149,7 +155,8 @@ fn main() {
         String::new(),
     );
 
-    for (name, modifier) in [("Alt", ALT), ("Shift", SHIFT), ("Ctrl", CONTROL)] {
+    // Shift too: a player holding it to sprint still talks.
+    for (name, modifier) in [("Alt", ALT), ("Ctrl", CONTROL), ("Shift", SHIFT)] {
         key(modifier, true);
         key(CAPS, true);
         let down = heard();
@@ -166,6 +173,46 @@ fn main() {
         "capitals still did not switch",
         caps_on() == caps_before,
         String::new(),
+    );
+
+    // Ctrl + Shift + Caps Lock is Windows': capitals switch, nothing talks.
+    key(CONTROL, true);
+    key(SHIFT, true);
+    key(CAPS, true);
+    let reached = seen_down(CAPS);
+    key(CAPS, false);
+    key(SHIFT, false);
+    key(CONTROL, false);
+    let e = heard();
+    check(
+        "Ctrl + Shift + Caps Lock switches capitals and doesn't talk",
+        reached && caps_on() != caps_before && e.is_empty(),
+        format!(" {e:?}"),
+    );
+    // Ctrl and Shift let go first, with repeats: still one switch, back
+    // as before.
+    key(CONTROL, true);
+    key(SHIFT, true);
+    key(CAPS, true);
+    key(SHIFT, false);
+    key(CONTROL, false);
+    key(CAPS, true);
+    key(CAPS, true);
+    key(CAPS, false);
+    let e = heard();
+    check(
+        "Ctrl + Shift let go before Caps Lock: one switch, back, no talking",
+        caps_on() == caps_before && e.is_empty(),
+        format!(" {e:?}"),
+    );
+    key(CAPS, true);
+    let e = heard();
+    key(CAPS, false);
+    let up = heard();
+    check(
+        "Caps Lock alone talks again, without switching",
+        e == [(0, true)] && up == [(0, false)] && caps_on() == caps_before,
+        format!(" {e:?} {up:?}"),
     );
 
     key(V, true);
@@ -219,5 +266,84 @@ fn main() {
         key(CAPS, true);
         key(CAPS, false);
     }
+
+    // Ctrl + Shift + Caps Lock bound itself: no gesture passes, so it
+    // talks without switching (the keep-the-lock switch is the way).
+    let bound = vec![
+        combo("Control+Shift+CapsLock", true),
+        combo("CapsLock", true),
+    ];
+    if let Some((hook, events)) = start(Tracker::new(bound)) {
+        let heard = || -> Vec<(usize, bool)> { events.try_iter().collect() };
+        key(CONTROL, true);
+        key(SHIFT, true);
+        key(CAPS, true);
+        let down = heard();
+        key(CAPS, false);
+        let up = heard();
+        key(SHIFT, false);
+        key(CONTROL, false);
+        check(
+            "bound Ctrl + Shift + Caps Lock talks without switching",
+            down.contains(&(0, true)) && up.contains(&(0, false)) && caps_on() == caps_before,
+            format!(" {down:?} {up:?}"),
+        );
+        key(SHIFT, true);
+        key(CAPS, true);
+        let down = heard();
+        key(CAPS, false);
+        let up = heard();
+        key(SHIFT, false);
+        check(
+            "and Shift + Caps Lock talks too, without switching",
+            down == [(1, true)] && up == [(1, false)] && caps_on() == caps_before,
+            format!(" {down:?} {up:?}"),
+        );
+        drop(hook);
+    } else {
+        check("hooks for Ctrl + Shift + Caps Lock", false, String::new());
+    }
+    if caps_on() != caps_before {
+        key(CAPS, true);
+        key(CAPS, false);
+    }
+
+    // Kept: Caps Lock talks and switches capitals on every press.
+    let kept = Tracker::new(vec![combo("CapsLock", true)]).keeping([CAPS]);
+    if let Some((hook, events)) = start(kept) {
+        let heard = || -> Vec<(usize, bool)> { events.try_iter().collect() };
+        key(CAPS, true);
+        let down = heard();
+        let reached = seen_down(CAPS);
+        key(CAPS, false);
+        let up = heard();
+        check(
+            "kept: Caps Lock talks and switches capitals",
+            down == [(0, true)] && up == [(0, false)] && reached && caps_on() != caps_before,
+            format!(" {down:?} {up:?}"),
+        );
+        key(CAPS, true);
+        key(CAPS, false);
+        let e = heard();
+        check(
+            "kept: and again, back as before",
+            e == [(0, true), (0, false)] && caps_on() == caps_before,
+            format!(" {e:?}"),
+        );
+        drop(hook);
+    } else {
+        check("hooks that keep Caps Lock", false, String::new());
+    }
+
+    // Leave capitals as they were.
+    if caps_on() != caps_before {
+        key(CAPS, true);
+        key(CAPS, false);
+    }
+    check(
+        "capitals are as they were before the probe",
+        caps_on() == caps_before,
+        String::new(),
+    );
     println!("{}", if ok { "PASS" } else { "FAIL" });
 }

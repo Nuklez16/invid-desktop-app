@@ -6,6 +6,7 @@ use super::{
     logic::{self, Entry, Line, MessageAction, MessageMenuContext, ThreadAction, ThreadFacts},
     menu_items, menu_key,
     model::{Messenger, MessengerEvent, View, fail, open_site, profile_path},
+    outbox::{DmDraft, PendingPhoto},
     photo, presence,
     spelling::Speller,
 };
@@ -42,6 +43,8 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(test)]
+mod tests;
 mod voice;
 
 /// The quick emoji under the composer (`EMOJIS`).
@@ -156,8 +159,9 @@ pub struct ThreadView {
     pictures: HashMap<String, Picture>,
     /// Waiting out the website's rate limit before asking for photos again.
     pictures_retry: Option<Task<()>>,
-    /// Previews of photos in messages still sending, by client id.
-    sending_photos: HashMap<String, Vec<Arc<RenderImage>>>,
+    /// The conversation's pending messages as last shown: their keys and
+    /// stages, hashed.
+    outbox_seen: u64,
     mention: Option<Mention>,
     ask: Option<(Ask, bool)>,
     newest: u64,
@@ -279,7 +283,11 @@ impl ThreadView {
             _ => cx.notify(),
         })
         .detach();
-        cx.observe(&messenger, |_, _, cx| cx.notify()).detach();
+        cx.observe(&messenger, |this, _, cx| {
+            this.sync_outbox(false, cx);
+            cx.notify();
+        })
+        .detach();
         // The website said this conversation changed: fetch it now.
         cx.subscribe(&messenger, |this, _, event: &MessengerEvent, cx| {
             if let MessengerEvent::Changed(id) = event
@@ -321,7 +329,7 @@ impl ThreadView {
             poll: None,
             pictures: HashMap::new(),
             pictures_retry: None,
-            sending_photos: HashMap::new(),
+            outbox_seen: 0,
             mention: None,
             ask: None,
             newest: 0,
@@ -333,6 +341,7 @@ impl ThreadView {
             notes: Default::default(),
         };
         view.list.set_follow_mode(gpui::FollowMode::Tail);
+        view.sync_outbox(true, cx);
         view.watch(cx);
         view
     }
@@ -353,6 +362,15 @@ impl ThreadView {
         if let Some(key) = media_key(media) {
             self.pictures.insert(key, Picture::Ready(image, photo));
         }
+    }
+
+    /// Scrolls the list back from its newest message (the preview's dm-jump).
+    pub fn fixture_scroll_back(&mut self, cx: &mut Context<Self>) {
+        self.list.scroll_to(ListOffset {
+            item_ix: 5,
+            offset_in_item: gpui::px(0.),
+        });
+        cx.notify();
     }
 
     /// The right-click menu of a message, at `at` (the preview's 11-menu-message).
@@ -377,7 +395,7 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) {
         for (name, photo) in photos {
-            let image = photo::decode(&photo, 176, true);
+            let image = photo::decode(&photo, photo::INLINE_SIDE, false);
             self.pending.push(Pending {
                 key: client_msg_id(),
                 name,
@@ -387,6 +405,26 @@ impl ThreadView {
         }
         self.composer.update(cx, |f, cx| f.set_value(text, cx));
         cx.notify();
+    }
+
+    /// Sends what the box holds and shows it at `stage`, sending nothing
+    /// (the preview's dm-photo-sending and dm-photo-failed).
+    pub fn fixture_send(&mut self, stage: crate::outbox::Stage, cx: &mut Context<Self>) {
+        let id = self.id.clone();
+        self.messenger.update(cx, |m, _| {
+            m.active = Some(id);
+            m.send_hook = Some(Rc::new(|_, _, _| Box::pin(futures_util::future::pending())));
+        });
+        let text = self.composer_text(cx).trim().to_owned();
+        self.send_new(text, None, cx);
+        let id = self.id.clone();
+        self.messenger.update(cx, |m, cx| {
+            if let Some(client) = m.pending(&id).last().map(|p| p.key.clone()) {
+                m.fixture_stage(&id, &client, stage);
+            }
+            cx.notify();
+        });
+        self.sync_outbox(true, cx);
     }
 
     /// Files are being dragged over the conversation (the preview's 14-drop).
@@ -507,6 +545,7 @@ impl ThreadView {
             }
         }
         logic::merge(&mut self.entries, thread.messages.clone());
+        self.sync_outbox(true, cx);
         let first = std::mem::replace(&mut self.first_load, false);
         if first && self.messenger.read(cx).row(&self.id).is_none() {
             // Opened from outside the list (a notification): name the box now.
@@ -1079,12 +1118,12 @@ impl ThreadView {
             return;
         }
         let text = self.composer_text(cx).trim().to_owned();
-        let Some(inbox) = self.messenger.read(cx).inbox().cloned() else {
-            return;
-        };
         self.messenger.read(cx).stop_typing();
         let current = self.banner.clone();
         if let Some(banner) = current.clone().filter(|b| b.edit) {
+            let Some(inbox) = self.messenger.read(cx).inbox().cloned() else {
+                return;
+            };
             self.banner = None;
             self.end_edit(window, cx);
             if text.is_empty() {
@@ -1125,13 +1164,15 @@ impl ThreadView {
             cx.notify();
             return;
         }
-        let photos: Vec<Pending> = std::mem::take(&mut self.pending);
-        if text.is_empty() && photos.is_empty() {
-            self.pending = photos;
+        self.send_new(text, current.map(|b| b.message), cx);
+    }
+
+    /// A new message or reply from what the box holds.
+    fn send_new(&mut self, text: String, reply: Option<Message>, cx: &mut Context<Self>) {
+        if text.is_empty() && self.pending.is_empty() {
             return;
         }
         if text.chars().count() > logic::MAX_LENGTH {
-            self.pending = photos;
             toast::show(
                 crate::ui::Toast::danger(
                     "Message not sent",
@@ -1141,116 +1182,129 @@ impl ThreadView {
             );
             return;
         }
+        // The box empties at once: what was in it is now a pending message
+        // at the end of the conversation, and can't be sent twice.
+        let photos = std::mem::take(&mut self.pending);
         self.banner = None;
         self.composer.update(cx, |f, cx| f.clear(cx));
-        let me = self.messenger.read(cx).me.clone();
-        let reply = current.map(|b| b.message);
-        let client = client_msg_id();
-        let message = Message {
-            id: u64::MAX,
-            text: text.clone(),
-            deleted: false,
-            edited_at: None,
-            media: Vec::new(),
-            sender_id: Some(me.id),
-            sender: Some(me.username.clone()),
-            sender_avatar: None,
-            created_at: chrono_now(),
-            system: false,
-            client_msg_id: Some(client.clone()),
-            reactions: Vec::new(),
-            reply_to: reply.as_ref().map(|r| Reply {
-                id: r.id,
-                sender: r.sender.clone(),
-                preview: r.text.clone(),
-                deleted: r.deleted,
-            }),
-            pending_attachments: 0,
-        };
-        self.sending_photos.insert(
-            client.clone(),
-            photos.iter().filter_map(|p| p.image.clone()).collect(),
-        );
-        self.entries.push(Entry {
-            message,
-            sending: true,
-        });
+        let mut draft = DmDraft::new(text, reply, chrono_now());
+        draft.photos = photos
+            .into_iter()
+            .map(|p| PendingPhoto {
+                key: p.key,
+                photo: p.photo,
+                image: p.image,
+            })
+            .collect();
+        self.queue(draft, cx);
+    }
+
+    /// Shows a message as pending at the end of the conversation and sends
+    /// it once those before it have gone.
+    pub(super) fn queue(&mut self, draft: DmDraft, cx: &mut Context<Self>) {
+        self.unread_from = None;
         self.list.set_follow_mode(gpui::FollowMode::Tail);
-        self.relayout(cx);
-        let reply_id = reply.as_ref().map(|r| r.id);
-        let attached: Vec<Photo> = photos.iter().map(|p| p.photo.clone()).collect();
-        let job: std::pin::Pin<Box<dyn Future<Output = Result<Message, Error>>>> =
-            if attached.is_empty() {
-                Box::pin(inbox.send_as(self.id.clone(), text.clone(), reply_id, client.clone()))
-            } else {
-                Box::pin(inbox.send_photos(
-                    me.id,
-                    self.id.clone(),
-                    text.clone(),
-                    reply_id,
-                    client.clone(),
-                    attached,
-                ))
-            };
-        let had_photos = !photos.is_empty();
-        cx.spawn_in(window, async move |this, cx| {
-            let result = job.await;
-            let _ = this.update_in(cx, |t, window, cx| {
-                match result {
-                    Ok(mut saved) => {
-                        saved.client_msg_id = Some(client.clone());
-                        let landed = t.entries.iter().any(|e| {
-                            !e.sending && e.message.client_msg_id.as_deref() == Some(&client)
-                        });
-                        if landed {
-                            t.entries.retain(|e| {
-                                !(e.sending && e.message.client_msg_id.as_deref() == Some(&client))
-                            });
-                        } else if let Some(e) = t.entries.iter_mut().find(|e| {
-                            e.sending && e.message.client_msg_id.as_deref() == Some(&client)
-                        }) {
-                            t.newest = t.newest.max(saved.id);
-                            *e = Entry {
-                                message: saved,
-                                sending: false,
-                            };
-                        }
-                        t.unread_from = None;
-                        t.fetch_pictures(cx);
-                        t.messenger.update(cx, |m, cx| m.changed(cx));
-                    }
-                    Err(e) => {
-                        t.entries.retain(|e| {
-                            !(e.sending && e.message.client_msg_id.as_deref() == Some(&client))
-                        });
-                        fail(
-                            if had_photos {
-                                "Photos not sent"
-                            } else {
-                                "Message not sent"
-                            },
-                            e,
-                            cx,
-                        );
-                        if let Some(message) = reply.clone() {
-                            t.banner = Some(Banner {
-                                edit: false,
-                                message,
-                            });
-                        }
-                        if t.composer_text(cx).is_empty() {
-                            t.fill(&text, window, cx);
-                        }
-                        if t.pending.is_empty() {
-                            t.pending = photos;
-                        }
+        let id = self.id.clone();
+        self.messenger
+            .update(cx, |m, cx| m.queue_send(id, client_msg_id(), draft, cx));
+        self.sync_outbox(true, cx);
+    }
+
+    /// Brings the conversation's pending messages in from the Messenger:
+    /// each shows as a pending row at the end, until the website's message
+    /// takes its place (the photos already decoded kept for it).
+    fn sync_outbox(&mut self, force: bool, cx: &mut Context<Self>) {
+        let messenger = self.messenger.clone();
+        let m = messenger.read(cx);
+        let pending = m.pending(&self.id);
+        let seen = {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for p in pending {
+                (&p.key, &p.stage, p.draft.sent.is_some()).hash(&mut h);
+                p.draft
+                    .photos
+                    .iter()
+                    .for_each(|ph| ph.image.is_some().hash(&mut h));
+            }
+            h.finish()
+        };
+        if !force && seen == self.outbox_seen {
+            return;
+        }
+        self.outbox_seen = seen;
+        let me = m.me.clone();
+        let landed: std::collections::HashSet<String> = self
+            .entries
+            .iter()
+            .filter(|e| !e.sending)
+            .filter_map(|e| e.message.client_msg_id.clone())
+            .collect();
+        self.entries.retain(|e| !e.sending);
+        let mut shown = Vec::new();
+        for p in pending {
+            if let Some(saved) = &p.draft.sent {
+                shown.push(p.key.clone());
+                if landed.contains(&p.key) {
+                    continue;
+                }
+                // The photos as decoded here stand for the sent ones, so the
+                // picture doesn't load again.
+                let images = saved.media.iter().filter(|m| m.kind == MediaKind::Image);
+                for (media, sent) in images.zip(&p.draft.photos) {
+                    if let (Some(key), Some(image)) = (media_key(media), sent.image.clone()) {
+                        self.pictures
+                            .entry(key)
+                            .or_insert(Picture::Ready(image, sent.photo.clone()));
                     }
                 }
-                t.sending_photos.remove(&client);
-                t.relayout(cx);
+                self.newest = self.newest.max(saved.id);
+                self.entries.push(Entry {
+                    message: saved.clone(),
+                    sending: false,
+                });
+            } else if !landed.contains(&p.key) {
+                self.entries.push(Entry {
+                    message: pending_message(&me, &p.key, &p.draft),
+                    sending: true,
+                });
+            } else if !p.stage.going() {
+                // Given up on (or queued again by Retry), yet the website
+                // lists it by its client id: it was sent. Dropped, so it
+                // can't come back with Retry once the listing moves on.
+                shown.push(p.key.clone());
+            }
+        }
+        let _ = m;
+        if !shown.is_empty() {
+            let id = self.id.clone();
+            messenger.update(cx, |m, cx| {
+                for key in &shown {
+                    m.remove_send(&id, key, cx);
+                }
             });
-        })
-        .detach();
+            self.fetch_pictures(cx);
+        }
+        self.relayout(cx);
+        // A stage that failed or came back changes the row's height.
+        for (ix, (key, _)) in self.keys.iter().enumerate() {
+            if matches!(key, LineKey::Message(k) if k.starts_with('c')) {
+                self.list.remeasure_items(ix..ix + 1);
+            }
+        }
+    }
+
+    /// Retry on a pending message that couldn't be sent.
+    fn retry_send(&mut self, client: &str, cx: &mut Context<Self>) {
+        let id = self.id.clone();
+        self.messenger
+            .update(cx, |m, cx| m.retry_send(&id, client, cx));
+    }
+
+    /// Remove on a pending message that couldn't be sent.
+    fn remove_send(&mut self, client: &str, cx: &mut Context<Self>) {
+        let id = self.id.clone();
+        self.messenger
+            .update(cx, |m, cx| m.remove_send(&id, client, cx));
     }
 
     fn insert_emoji(&mut self, emoji: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1314,13 +1368,21 @@ impl ThreadView {
             let decode = photo.clone();
             let task = cx
                 .background_executor()
-                .spawn(async move { photo::decode(&decode, 176, true) });
+                .spawn(async move { photo::decode(&decode, photo::INLINE_SIDE, false) });
             let k = key.clone();
             cx.spawn(async move |this, cx| {
                 let image = task.await;
                 let _ = this.update(cx, |t, cx| {
                     if let Some(p) = t.pending.iter_mut().find(|p| p.key == k) {
                         p.image = image;
+                    } else {
+                        // Sent before it was decoded: the pending message
+                        // shows it now.
+                        let id = t.id.clone();
+                        t.messenger.update(cx, |m, cx| {
+                            m.photo_decoded(&id, &k, image);
+                            cx.notify();
+                        });
                     }
                     cx.notify();
                 });
@@ -2107,11 +2169,7 @@ impl ThreadView {
                         .whitespace_nowrap()
                         .text_size(theme::TEXT_META)
                         .text_color(theme::TEXT_3)
-                        .child(if entry.sending {
-                            "Sending…".to_owned()
-                        } else {
-                            local_time::message_time(m.created_at)
-                        }),
+                        .child(local_time::message_time(m.created_at)),
                 )
         });
         let text = (!m.text.is_empty() || m.deleted).then(|| {
@@ -2395,29 +2453,13 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let m = &entry.message;
-        let local = m
-            .client_msg_id
-            .as_ref()
-            .and_then(|c| self.sending_photos.get(c))
-            .cloned()
-            .unwrap_or_default();
-        if m.media.is_empty() && m.pending_attachments == 0 && local.is_empty() {
+        if entry.sending {
+            return self.pending_attachments(i, entry, cx);
+        }
+        if m.media.is_empty() && m.pending_attachments == 0 {
             return None;
         }
         let mut children: Vec<AnyElement> = Vec::new();
-        for (n, image) in local.into_iter().enumerate() {
-            let (w, h) = photo::fitted(&image, 320., 280.);
-            children.push(
-                img(ImageSource::Render(image))
-                    .id(("sending-photo", i * 16 + n))
-                    .w(sp(w))
-                    .h(sp(h))
-                    .border_1()
-                    .border_color(theme::BORDER)
-                    .rounded(theme::RADIUS_CONTROL)
-                    .into_any_element(),
-            );
-        }
         for (n, media) in m.media.iter().enumerate() {
             let id = i * 16 + n;
             if media.kind == MediaKind::Image {
@@ -2477,11 +2519,7 @@ impl ThreadView {
                     ),
                 }
             } else if media.kind == MediaKind::Audio {
-                let state = entry.sending.then(|| {
-                    let client = m.client_msg_id.clone().unwrap_or_default();
-                    (self.notes.unsent.contains_key(&client), client)
-                });
-                let element = self.voice_note((m.id, n), media, state, cx);
+                let element = self.voice_note((m.id, n), media, cx);
                 children.push(element);
             } else {
                 let (icon, label) = match media.kind {
@@ -2501,6 +2539,79 @@ impl ThreadView {
                 .flex_wrap()
                 .gap(sp(6.))
                 .children(children)
+                .into_any_element(),
+        )
+    }
+
+    /// A pending message's photos or voice message, from this computer,
+    /// with how far they have got (`ui::pending_media`), and the line
+    /// saying where the message is.
+    fn pending_attachments(
+        &mut self,
+        i: usize,
+        entry: &Entry,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        use crate::ui::pending_media::{PendingStatus, PendingTile, Tile};
+        let client = entry.message.client_msg_id.clone()?;
+        let m = self.messenger.read(cx);
+        let p = m.pending(&self.id).iter().find(|p| p.key == client)?;
+        let stage = p.stage.clone();
+        let mut tiles: Vec<AnyElement> = Vec::new();
+        for (n, sent) in p.draft.photos.iter().enumerate() {
+            // The size the sent photo will have, so nothing moves.
+            let size = sent
+                .image
+                .as_ref()
+                .map_or((200., 140.), |image| photo::fitted(image, 320., 280.));
+            tiles.push(
+                PendingTile::new(
+                    ("pending-photo", i * 16 + n),
+                    Tile::Picture(sent.image.clone()),
+                    &stage,
+                    size,
+                )
+                .into_any_element(),
+            );
+        }
+        if let Some(note) = &p.draft.note {
+            tiles.push(
+                PendingTile::new(
+                    ("pending-note", i),
+                    Tile::File {
+                        icon: "mic".into(),
+                        name: "Voice message".into(),
+                        detail: crate::ui::voice_note::clock(note.seconds).into(),
+                    },
+                    &stage,
+                    (0., 0.),
+                )
+                .into_any_element(),
+            );
+        }
+        let (retry, remove) = (client.clone(), client);
+        let status = PendingStatus::new(("pending-status", i), &stage)
+            .on_retry({
+                let this = cx.entity().downgrade();
+                move |_, cx| {
+                    let _ = this.update(cx, |t, cx| t.retry_send(&retry, cx));
+                }
+            })
+            .on_remove({
+                let this = cx.entity().downgrade();
+                move |_, cx| {
+                    let _ = this.update(cx, |t, cx| t.remove_send(&remove, cx));
+                }
+            });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(sp(6.))
+                .when(!tiles.is_empty(), |d| {
+                    d.child(div().flex().flex_wrap().gap(sp(6.)).children(tiles))
+                })
+                .child(status)
                 .into_any_element(),
         )
     }
@@ -3147,6 +3258,32 @@ fn ix_of(keys: &[(LineKey, u64)], key: &str) -> usize {
     keys.iter().position(|(k, _)| *k == wanted).unwrap_or(0)
 }
 
+/// A pending message as the conversation shows it until the website's
+/// takes its place.
+fn pending_message(me: &invid_core::account::User, client: &str, draft: &DmDraft) -> Message {
+    Message {
+        id: u64::MAX,
+        text: draft.text.clone(),
+        deleted: false,
+        edited_at: None,
+        media: Vec::new(),
+        sender_id: Some(me.id),
+        sender: Some(me.username.clone()),
+        sender_avatar: None,
+        created_at: draft.created_at,
+        system: false,
+        client_msg_id: Some(client.to_owned()),
+        reactions: Vec::new(),
+        reply_to: draft.reply.as_ref().map(|r| Reply {
+            id: r.id,
+            sender: r.sender.clone(),
+            preview: r.text.clone(),
+            deleted: r.deleted,
+        }),
+        pending_attachments: 0,
+    }
+}
+
 fn chrono_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3411,6 +3548,17 @@ impl Render for ThreadView {
                 .into_any_element()
         };
         let composer = self.composer_view(window, cx);
+        let jump = (self.thread.is_some()
+            && self.error.is_none()
+            && !self.keys.is_empty()
+            && crate::ui::jump_pill::wanted(&self.list, 0))
+        .then(|| {
+            crate::ui::JumpPill::new("thread-jump", 0).on_click(cx.listener(|t, _, _, cx| {
+                t.list.set_follow_mode(gpui::FollowMode::Tail);
+                t.list.scroll_to_end();
+                cx.notify();
+            }))
+        });
         let dragging = self.dragging;
         let column = div()
             .id("thread-column")
@@ -3426,7 +3574,8 @@ impl Render for ThreadView {
                     .min_h_0()
                     .pt(sp(16.))
                     .pb(sp(12.))
-                    .child(scroll),
+                    .child(scroll)
+                    .children(jump),
             )
             .child(composer)
             .on_drag_move(

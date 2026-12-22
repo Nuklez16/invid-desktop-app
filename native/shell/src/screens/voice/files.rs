@@ -1,19 +1,26 @@
 //! A channel's files (`FilesDialog.tsx`): the list, uploads and downloads.
 //! Uploads still going when it closes are cancelled.
-use super::{model, screen::VoiceScreen};
+use super::{model, screen::VoiceScreen, session::VoiceSession};
 use crate::{
     theme,
     ui::{Button, Dialog, EmptyState, Icon, IconButton, toast},
 };
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, App, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
 };
 use invid_core::{
-    sidebar::{Change, ChannelFile, FileLimit, FileTransfer},
+    file_list,
+    sidebar::{ChannelFile, FileLimit, FileTransfer},
     voice::Command,
 };
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
+
+/// Uploads that go at the same time; the rest wait their turn.
+pub const AT_ONCE: usize = 2;
+
+/// How long a finished upload stays as "Uploaded" before the list shows it.
+const LINGER: Duration = Duration::from_secs(2);
 
 /// Bytes an encrypted file has beyond the file itself: AES-GCM's tag.
 pub const TAG_BYTES: u64 = 16;
@@ -86,6 +93,85 @@ pub struct Upload {
     /// How much has gone, 0 to 1.
     pub done: f64,
     pub failure: Option<Failure>,
+    /// Its turn has come (at most `AT_ONCE` go at a time).
+    pub started: bool,
+    /// The server has it.
+    pub finished: bool,
+}
+
+/// Where an upload is, for its row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Waiting,
+    Going,
+    /// Every byte is sent; the server's receipt has not come.
+    Finishing,
+    Uploaded,
+    Failed,
+}
+
+impl Upload {
+    pub fn phase(&self) -> Phase {
+        if self.failure.is_some() {
+            Phase::Failed
+        } else if self.finished {
+            Phase::Uploaded
+        } else if !self.started {
+            Phase::Waiting
+        } else if self.done >= 1. {
+            Phase::Finishing
+        } else {
+            Phase::Going
+        }
+    }
+
+    /// The line under the name for the phase, if it has no bar of its own.
+    pub fn line(&self) -> String {
+        match self.phase() {
+            Phase::Waiting => format!("Waiting… · {}", model::format_bytes(self.size)),
+            Phase::Going => progress_line(self.done, self.size),
+            Phase::Finishing => format!("Finishing… · {}", model::format_bytes(self.size)),
+            Phase::Uploaded => format!("Uploaded · {}", model::format_bytes(self.size)),
+            Phase::Failed => self
+                .failure
+                .as_ref()
+                .map(|f| f.line.clone())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// The block's header: "Uploading 2 files" while any are going or waiting,
+/// "Uploaded" when the rest are done.
+pub fn uploads_header(uploads: &[Upload]) -> Option<String> {
+    let active = uploads
+        .iter()
+        .filter(|u| matches!(u.phase(), Phase::Waiting | Phase::Going | Phase::Finishing))
+        .count();
+    if active > 0 {
+        Some(format!(
+            "Uploading {active} {}",
+            if active == 1 { "file" } else { "files" }
+        ))
+    } else if uploads.iter().any(|u| u.phase() == Phase::Uploaded) {
+        Some("Uploaded".into())
+    } else {
+        None
+    }
+}
+
+/// Uploads that may start now, in order, given how many are going.
+pub fn next_starts(uploads: &[Upload]) -> Vec<u64> {
+    let going = uploads
+        .iter()
+        .filter(|u| matches!(u.phase(), Phase::Going | Phase::Finishing))
+        .count();
+    uploads
+        .iter()
+        .filter(|u| u.phase() == Phase::Waiting)
+        .map(|u| u.key)
+        .take(AT_ONCE.saturating_sub(going))
+        .collect()
 }
 
 /// An upload's line while it goes: `0% · 0 B of 1.3 KB`.
@@ -99,6 +185,17 @@ pub fn progress_line(done: f64, size: u64) -> String {
     )
 }
 
+/// The name to show for a file.
+fn label(file: &ChannelFile) -> String {
+    if !file.display.is_empty() {
+        file.display.clone()
+    } else if file.meta.is_null() {
+        file.name.clone()
+    } else {
+        file_list::SEALED_NAME.into()
+    }
+}
+
 /// The file's size as written: an encrypted one less its tag.
 fn shown_size(file: &ChannelFile) -> u64 {
     if file.meta.is_null() {
@@ -109,32 +206,55 @@ fn shown_size(file: &ChannelFile) -> u64 {
 }
 
 impl VoiceScreen {
-    /// Starts an upload, or shows why the file cannot go up.
+    /// Adds an upload to the list, or shows why the file cannot go up. It
+    /// starts when fewer than `AT_ONCE` are going.
     pub(super) fn start_upload(&mut self, mut upload: Upload, cx: &mut Context<Self>) {
         upload.failure = None;
         upload.done = 0.;
-        let limit = self.session.read(cx).connected_view().and_then(|v| {
-            v.voice
-                .channel_change
-                .as_ref()?
-                .files
-                .as_ref()
-                .map(|f| f.limit.clone())
-        });
+        upload.started = false;
+        upload.finished = false;
+        let limit = self.file_limit(cx);
+        self.upload_tasks.remove(&upload.key);
         match self.uploads.iter_mut().find(|u| u.key == upload.key) {
             Some(row) => *row = upload.clone(),
             None => self.uploads.push(upload.clone()),
         }
         if let Some(limit) = &limit
             && let Some(failure) = refusal(upload.size, limit)
+            && let Some(row) = self.uploads.iter_mut().find(|u| u.key == upload.key)
         {
-            if let Some(row) = self.uploads.iter_mut().find(|u| u.key == upload.key) {
-                row.failure = Some(failure);
-            }
-            cx.notify();
-            return;
+            row.failure = Some(failure);
         }
-        let max_bytes = limit
+        self.pump_uploads(cx);
+        cx.notify();
+    }
+
+    fn file_limit(&self, cx: &Context<Self>) -> Option<FileLimit> {
+        let view = self.session.read(cx).connected_view()?;
+        view.voice
+            .files
+            .as_ref()?
+            .files
+            .as_ref()
+            .map(|f| f.limit.clone())
+    }
+
+    /// Starts the waiting uploads whose turn has come.
+    fn pump_uploads(&mut self, cx: &mut Context<Self>) {
+        for key in next_starts(&self.uploads) {
+            if let Some(row) = self.uploads.iter_mut().find(|u| u.key == key) {
+                row.started = true;
+            }
+            self.run_upload(key, cx);
+        }
+    }
+
+    fn run_upload(&mut self, key: u64, cx: &mut Context<Self>) {
+        let Some(upload) = self.uploads.iter().find(|u| u.key == key).cloned() else {
+            return;
+        };
+        let max_bytes = self
+            .file_limit(cx)
             .and_then(|l| l.max_bytes)
             .map_or(usize::MAX, |m| m as usize);
         let (progress, mut sent) = invid_core::sidebar::upload_progress();
@@ -145,7 +265,6 @@ impl VoiceScreen {
             progress: Some(progress),
         });
         self.session.read(cx).send(command);
-        let key = upload.key;
         let task = cx.spawn(async move |this, cx| {
             let watch = async {
                 while sent.changed().await.is_ok() {
@@ -172,44 +291,54 @@ impl VoiceScreen {
             let _ = this.update(cx, |this, cx| {
                 this.upload_tasks.remove(&key);
                 match result {
-                    Ok(()) => {
-                        let channel = this
-                            .uploads
-                            .iter()
-                            .find(|u| u.key == key)
-                            .map(|u| (u.channel.clone(), u.name.clone()));
-                        this.uploads.retain(|u| u.key != key);
-                        if let Some((channel, name)) = channel {
-                            toast::show(
-                                toast::Toast::done(
-                                    format!("Uploaded {name}"),
-                                    "It's in this channel's files.",
-                                ),
-                                cx,
-                            );
-                            super::channels::manage(
-                                this.session.read(cx),
-                                Change::ListFiles { channel },
-                            );
-                        }
-                    }
+                    Ok(()) => this.upload_done(key, cx),
                     Err(message) => {
                         if let Some(row) = this.uploads.iter_mut().find(|u| u.key == key) {
                             row.failure = Some(describe(&message, row.size));
                         }
+                        cue(&this.session, "file_failed", cx);
                     }
                 }
+                this.pump_uploads(cx);
                 cx.notify();
             });
         });
         self.upload_tasks.insert(key, task);
-        cx.notify();
+    }
+
+    /// The server has the file: the row says so for a moment, then the
+    /// refreshed list shows the file.
+    fn upload_done(&mut self, key: u64, cx: &mut Context<Self>) {
+        let Some(row) = self.uploads.iter_mut().find(|u| u.key == key) else {
+            return;
+        };
+        row.finished = true;
+        row.done = 1.;
+        let (channel, name) = (row.channel.clone(), row.name.clone());
+        cue(&self.session, "file_done", cx);
+        toast::show(
+            toast::Toast::done(format!("Uploaded {name}"), "It's in this channel's files."),
+            cx,
+        );
+        self.session
+            .read(cx)
+            .send(Command::WatchFiles(Some(channel)));
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(LINGER).await;
+            let _ = this.update(cx, |this, cx| {
+                this.upload_tasks.remove(&key);
+                this.uploads.retain(|u| u.key != key);
+                cx.notify();
+            });
+        });
+        self.upload_tasks.insert(key, task);
     }
 
     /// Stops an upload; a cancelled one just goes.
     fn cancel_upload(&mut self, key: u64, cx: &mut Context<Self>) {
         self.upload_tasks.remove(&key);
         self.uploads.retain(|u| u.key != key);
+        self.pump_uploads(cx);
         cx.notify();
     }
 
@@ -241,12 +370,22 @@ impl VoiceScreen {
                         size,
                         done: 0.,
                         failure: None,
+                        started: false,
+                        finished: false,
                     };
                     this.start_upload(upload, cx);
                 }
             });
         })
         .detach();
+    }
+}
+
+/// A transfer's sound (Files in Voice sounds), unless the connection is
+/// settling.
+fn cue(session: &gpui::Entity<VoiceSession>, id: &str, cx: &App) {
+    if let Some(s) = &session.read(cx).sounds {
+        s.cue(id);
     }
 }
 
@@ -258,13 +397,14 @@ fn download(screen: &VoiceScreen, file: ChannelFile, cx: &mut Context<VoiceScree
     else {
         return;
     };
-    let dialog = cx.prompt_for_new_path(&dir, Some(&file.name));
+    let shown = label(&file);
+    let dialog = cx.prompt_for_new_path(&dir, Some(&file_list::save_name(&shown)));
     let session = screen.session.clone();
     cx.spawn(async move |_, cx| {
         let Ok(Ok(Some(path))) = dialog.await else {
             return;
         };
-        let name = file.name.clone();
+        let name = shown;
         let saved = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -277,22 +417,33 @@ fn download(screen: &VoiceScreen, file: ChannelFile, cx: &mut Context<VoiceScree
         let result = reply
             .await
             .unwrap_or_else(|_| Err("The connection closed.".into()));
-        cx.update(|cx| match result {
-            Ok(()) => toast::show(
-                toast::Toast::done(
-                    format!("Downloaded {name}"),
-                    if saved == name {
-                        String::new()
-                    } else {
-                        format!("Saved as {saved}.")
-                    },
+        cx.update(|cx| {
+            cue(
+                &session,
+                if result.is_ok() {
+                    "file_done"
+                } else {
+                    "file_failed"
+                },
+                cx,
+            );
+            match result {
+                Ok(()) => toast::show(
+                    toast::Toast::done(
+                        format!("Downloaded {name}"),
+                        if saved == name {
+                            String::new()
+                        } else {
+                            format!("Saved as {saved}.")
+                        },
+                    ),
+                    cx,
                 ),
-                cx,
-            ),
-            Err(e) => toast::show(
-                toast::Toast::danger(format!("Couldn't download {name}"), e),
-                cx,
-            ),
+                Err(e) => toast::show(
+                    toast::Toast::danger(format!("Couldn't download {name}"), e),
+                    cx,
+                ),
+            }
         });
     })
     .detach();
@@ -312,14 +463,15 @@ pub fn render(
     let name = model::find_channel(&view.channels, &channel)
         .map(|c| c.name.to_owned())
         .unwrap_or_else(|| "channel".into());
-    let listed = view.voice.channel_change.clone().and_then(|r| r.files);
-    if listed.is_none() {
-        super::channels::manage(
-            session,
-            Change::ListFiles {
-                channel: channel.clone(),
-            },
-        );
+    // Only this channel's list counts, and it is asked for once per
+    // connection; the core keeps it current after that.
+    let here = view.voice.files.as_deref().filter(|f| f.channel == channel);
+    let listed = here.and_then(|f| f.files.clone());
+    let error = here.and_then(|f| f.error);
+    let asked = (channel.clone(), view.voice.connection);
+    if screen.files_asked.as_ref() != Some(&asked) {
+        session.send(Command::WatchFiles(Some(channel.clone())));
+        screen.files_asked = Some(asked);
     }
     let standing = &view.board.standing;
     let me = standing.me;
@@ -342,12 +494,41 @@ pub fn render(
         .flex_col()
         .gap(theme::sp(4.))
         .min_h(theme::sp(164.));
-    if listed.is_none() {
+    if listed.is_none() && error.is_none() {
         body = body.child(
             div()
                 .text_color(theme::TEXT_3)
                 .text_size(theme::TEXT_CONTROL)
                 .child("Loading files…"),
+        );
+    }
+    if let Some(error) = error {
+        let again = channel.clone();
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(theme::sp(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(theme::TEXT_CONTROL)
+                        .text_color(theme::DANGER_TEXT)
+                        .child(if listed.is_some() {
+                            format!("Couldn't refresh the list. {error}")
+                        } else {
+                            format!("Couldn't load files. {error}")
+                        }),
+                )
+                .child(
+                    Button::new("vfiles-retry", "Retry")
+                        .ghost()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.session
+                                .read(cx)
+                                .send(Command::WatchFiles(Some(again.clone())));
+                        })),
+                ),
         );
     }
     let row = |id: (&'static str, usize)| {
@@ -389,14 +570,29 @@ pub fn render(
             .border_color(theme::BORDER)
             .role(gpui::Role::List)
             .aria_label("Uploads");
-        for (i, up) in uploads.iter().enumerate() {
-            let small = match &up.failure {
-                Some(f) => div()
+        if let Some(header) = uploads_header(&uploads) {
+            list = list.child(
+                div()
+                    .px(theme::sp(10.))
                     .text_size(theme::sp(12.))
-                    .text_color(theme::DANGER_TEXT)
-                    .child(f.line.clone())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::TEXT_3)
+                    .child(header),
+            );
+        }
+        for (i, up) in uploads.iter().enumerate() {
+            let phase = up.phase();
+            let small = match phase {
+                Phase::Failed | Phase::Waiting | Phase::Uploaded => div()
+                    .truncate()
+                    .text_size(theme::sp(12.))
+                    .text_color(match phase {
+                        Phase::Failed => theme::DANGER_TEXT,
+                        _ => theme::TEXT_3,
+                    })
+                    .child(up.line())
                     .into_any_element(),
-                None => div()
+                Phase::Going | Phase::Finishing => div()
                     .flex()
                     .flex_col()
                     .child(
@@ -424,7 +620,7 @@ pub fn render(
                             .truncate()
                             .text_size(theme::sp(12.))
                             .text_color(theme::TEXT_3)
-                            .child(progress_line(up.done, up.size)),
+                            .child(up.line()),
                     )
                     .into_any_element(),
             };
@@ -439,33 +635,46 @@ pub fn render(
                 .medium()
                 .on_click(cx.listener(move |this, _, _, cx| this.start_upload(again.clone(), cx)))
             });
-            let failed = up.failure.is_some();
+            let failed = phase == Phase::Failed;
+            let uploaded = phase == Phase::Uploaded;
             list = list.child(
                 row(("vupload", i))
                     .child(
-                        Icon::new(if failed { "error" } else { "upload" })
-                            .size(theme::sp(20.))
-                            .color(if failed {
-                                theme::DANGER_TEXT
-                            } else {
-                                theme::TEXT_3
-                            }),
+                        Icon::new(if failed {
+                            "error"
+                        } else if uploaded {
+                            "check_circle"
+                        } else {
+                            "upload"
+                        })
+                        .size(theme::sp(20.))
+                        .color(if failed {
+                            theme::DANGER_TEXT
+                        } else if uploaded {
+                            theme::ONLINE
+                        } else {
+                            theme::TEXT_3
+                        }),
                     )
                     .child(text(up.name.clone(), small))
                     .children(retry)
-                    .child(
-                        IconButton::new(
-                            ("vupload-close", i),
-                            "close",
-                            if failed {
-                                format!("Dismiss {}", up.name)
-                            } else {
-                                format!("Cancel uploading {}", up.name)
-                            },
+                    .when(!uploaded, |d| {
+                        d.child(
+                            IconButton::new(
+                                ("vupload-close", i),
+                                "close",
+                                if failed {
+                                    format!("Dismiss {}", up.name)
+                                } else {
+                                    format!("Cancel uploading {}", up.name)
+                                },
+                            )
+                            .medium()
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.cancel_upload(key, cx)),
+                            ),
                         )
-                        .medium()
-                        .on_click(cx.listener(move |this, _, _, cx| this.cancel_upload(key, cx))),
-                    ),
+                    }),
             );
         }
         body = body.child(list);
@@ -512,7 +721,7 @@ pub fn render(
             let file = f.clone();
             let gone = f.clone();
             let may_delete = f.uploader.id == me || manage;
-            let fname = f.name.clone();
+            let fname = label(f);
             list = list.child(
                 row(("vfile", i))
                     .child(
@@ -520,12 +729,12 @@ pub fn render(
                             .size(theme::sp(20.))
                             .color(theme::TEXT_3),
                     )
-                    .child(text(f.name.clone(), small))
+                    .child(text(label(f), small))
                     .child(
                         IconButton::new(
                             ("vfile-save", i),
                             "download",
-                            format!("Download {}", f.name),
+                            format!("Download {}", label(f)),
                         )
                         .medium()
                         .on_click(
@@ -547,7 +756,7 @@ pub fn render(
                                             title: "Delete file".into(),
                                             body: format!(
                                                 "Delete {} for everyone on the server?",
-                                                gone.name
+                                                label(&gone)
                                             )
                                             .into(),
                                             label: "Delete".into(),
@@ -628,5 +837,104 @@ mod tests {
         assert!(lost.retry);
         assert_eq!(lost.line, "Upload failed · connection lost · 1.3 KB");
         assert!(!describe("Refused", 3).retry);
+    }
+
+    fn up(key: u64, done: f64, started: bool, finished: bool) -> Upload {
+        Upload {
+            key,
+            channel: "c".into(),
+            path: PathBuf::from("a"),
+            name: "a".into(),
+            size: 1_300,
+            done,
+            failure: None,
+            started,
+            finished,
+        }
+    }
+
+    #[test]
+    fn an_upload_goes_waiting_going_finishing_uploaded() {
+        assert_eq!(up(1, 0., false, false).phase(), Phase::Waiting);
+        assert_eq!(up(1, 0., false, false).line(), "Waiting… · 1.3 KB");
+        assert_eq!(up(1, 0.42, true, false).phase(), Phase::Going);
+        assert_eq!(up(1, 0.42, true, false).line(), "42% · 546 B of 1.3 KB");
+        assert_eq!(up(1, 1., true, false).phase(), Phase::Finishing);
+        assert_eq!(up(1, 1., true, false).line(), "Finishing… · 1.3 KB");
+        assert_eq!(up(1, 1., true, true).phase(), Phase::Uploaded);
+        assert_eq!(up(1, 1., true, true).line(), "Uploaded · 1.3 KB");
+        let mut failed = up(1, 0.5, true, false);
+        failed.failure = Some(describe("Refused", 1_300));
+        assert_eq!(failed.phase(), Phase::Failed);
+        assert_eq!(failed.line(), "Upload failed · Refused");
+    }
+
+    #[test]
+    fn the_header_counts_what_is_still_going() {
+        assert_eq!(uploads_header(&[]), None);
+        assert_eq!(
+            uploads_header(&[up(1, 0.2, true, false)]).as_deref(),
+            Some("Uploading 1 file")
+        );
+        assert_eq!(
+            uploads_header(&[
+                up(1, 0.2, true, false),
+                up(2, 0., false, false),
+                up(3, 1., true, true)
+            ])
+            .as_deref(),
+            Some("Uploading 2 files")
+        );
+        assert_eq!(
+            uploads_header(&[up(3, 1., true, true)]).as_deref(),
+            Some("Uploaded")
+        );
+    }
+
+    #[test]
+    fn two_uploads_go_at_a_time() {
+        let all = [
+            up(1, 0.3, true, false),
+            up(2, 0., false, false),
+            up(3, 0., false, false),
+        ];
+        assert_eq!(next_starts(&all), vec![2]);
+        let none = [
+            up(1, 0., false, false),
+            up(2, 0., false, false),
+            up(3, 0., false, false),
+        ];
+        assert_eq!(next_starts(&none), vec![1, 2]);
+        // A finished row does not hold a place.
+        let done = [
+            up(1, 1., true, true),
+            up(2, 1., true, false),
+            up(3, 0., false, false),
+        ];
+        assert_eq!(next_starts(&done), vec![3]);
+    }
+
+    #[test]
+    fn a_file_shows_its_real_name() {
+        let mut f = ChannelFile {
+            id: "1".into(),
+            channel_id: "c".into(),
+            name: "file".into(),
+            size: 10,
+            uploader: invid_core::sidebar::FileUploader {
+                id: 1,
+                username: "a".into(),
+            },
+            meta: serde_json::json!({"epoch": 1}),
+            created_at: 0,
+            display: String::new(),
+        };
+        assert_eq!(label(&f), "Encrypted file", "never the stored `file`");
+        f.display = "plan.pdf".into();
+        assert_eq!(label(&f), "plan.pdf");
+        f.display.clear();
+        f.meta = serde_json::Value::Null;
+        f.name = "old.txt".into();
+        assert_eq!(label(&f), "old.txt");
     }
 }

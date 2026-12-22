@@ -4030,6 +4030,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
+ "url",
  "webpki-roots",
  "windows 0.62.2",
  "x25519-dalek",
@@ -4048,6 +4049,7 @@ dependencies = [
  "libpulse-binding",
  "libpulse-simple-binding",
  "openh264",
+ "openh264-sys2",
  "secret-service",
  "sha2 0.11.3",
  "wasapi",
@@ -4074,6 +4076,7 @@ dependencies = [
  "openmls_basic_credential",
  "openmls_libcrux_crypto",
  "opus",
+ "opusic-sys",
  "quinn",
  "rustls",
  "serde",
@@ -4087,7 +4090,7 @@ dependencies = [
 
 [[package]]
 name = "invid-setup"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "embed-resource",
  "futures-channel",
@@ -4104,7 +4107,7 @@ dependencies = [
 
 [[package]]
 name = "invid-shell"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "ashpd 0.14.3",
  "dirs 6.0.0",
@@ -4130,6 +4133,7 @@ dependencies = [
  "tray-icon",
  "unicode-segmentation",
  "windows-registry",
+ "x11rb",
  "zeroize",
 ]
 
@@ -4168,6 +4172,9 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_json",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "wry",
 ]
 

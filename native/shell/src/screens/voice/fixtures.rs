@@ -33,6 +33,7 @@ pub fn member(id: u64, name: &str, channel: Option<&str>) -> Member {
         avatar: None,
         away_message: String::new(),
         timeout_until: None,
+        caps: Vec::new(),
     }
 }
 
@@ -87,6 +88,7 @@ pub fn message(
             attachments: 0,
         },
         poll: None,
+        preview: None,
     }
 }
 
@@ -752,6 +754,83 @@ pub const STATES: [&str; 30] = [
 
 /// A Server log line at 7:48 AM (UTC, as captures run), as the 1.0.0
 /// pictures show their log.
+/// A Server log with every kind: a drop and reconnect, the server's own
+/// lines, and how people went (`member.gone`, `member.moved`).
+pub fn server_log() -> VecDeque<LogEntry> {
+    use super::scenes::CARA;
+    let lines = [
+        (LogKind::Server, "link", None, "Connected to Modes Server"),
+        (
+            LogKind::Moves,
+            "swap_horiz",
+            Some((ANA, "ana")),
+            "joined Lobby",
+        ),
+        (
+            LogKind::People,
+            "person_add",
+            Some((CARA, "cara")),
+            "connected",
+        ),
+        (
+            LogKind::Server,
+            "link_off",
+            None,
+            "Connection to the server lost",
+        ),
+        (LogKind::Server, "sync", None, "Reconnecting (attempt 3)"),
+        (LogKind::Server, "link", None, "Reconnected to Modes Server"),
+        (
+            LogKind::People,
+            "wifi_off",
+            Some((CARA, "cara")),
+            "lost connection",
+        ),
+        (
+            LogKind::People,
+            "person_remove",
+            Some((7, "dee")),
+            "disconnected",
+        ),
+        (
+            LogKind::People,
+            "logout",
+            Some((8, "eve")),
+            "left the server",
+        ),
+        (
+            LogKind::Moves,
+            "swap_horiz",
+            Some((BEN, "ben")),
+            "was moved to Lobby by ana",
+        ),
+        (
+            LogKind::People,
+            "gavel",
+            Some((9, "fay")),
+            "was kicked by ana: spamming the lobby",
+        ),
+        (
+            LogKind::People,
+            "block",
+            Some((10, "gil")),
+            "was banned by ana",
+        ),
+        (LogKind::Files, "folder", None, "Files changed in Lobby"),
+        (
+            LogKind::Server,
+            "restart_alt",
+            None,
+            "The server is restarting",
+        ),
+    ];
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(seq, (kind, icon, who, text))| log_entry(seq as u64 + 1, kind, icon, who, text))
+        .collect()
+}
+
 pub fn log_entry(
     seq: u64,
     kind: LogKind,

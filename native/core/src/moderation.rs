@@ -3,14 +3,15 @@
 //! client reads them), the requests that do it, and their answers in words.
 //! The server decides; this only hides what it would refuse.
 mod log;
-pub use log::{LogEntry, LogKind, LogPreferences, LogWho, ServerLog};
+pub(crate) use log::Carried;
+pub use log::{Happened, LogEntry, LogKind, LogPreferences, LogWho, ServerLog};
 
 use crate::{
     e2ee::{POKE_TEXT_MAX, SealedPoke},
     session::{Member, View},
 };
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Longest reason for a kick or ban, in characters (as the 1.0.0 prompt).
 pub const NOTE_MAX: usize = POKE_TEXT_MAX;
@@ -287,6 +288,15 @@ pub(crate) struct Moderation {
     /// first `presence` instead, and that list is where the log starts, not
     /// a list of arrivals.
     log_known: bool,
+    /// People the server said had gone (`member.gone`), whose leaving the
+    /// next `presence` shows again: not logged twice.
+    log_gone: HashSet<u64>,
+    /// Moves a moderator made (`member.moved`), by person and destination,
+    /// already logged with who made them.
+    log_moved: HashMap<u64, Option<String>>,
+    /// Who was here before a dropped connection, when the reconnect's hello
+    /// listed nobody: the first `presence` is compared with it instead.
+    log_before: Option<std::sync::Arc<Vec<crate::session::Member>>>,
 }
 
 impl Moderation {

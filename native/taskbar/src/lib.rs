@@ -447,9 +447,41 @@ fn badges_follow_the_count_and_mask_matches_alpha() {
     assert_ne!(bitmap(9).1, bitmap(10).1);
 }
 
+/// How long since the last keyboard or mouse input anywhere in this
+/// Windows session (`GetLastInputInfo`), or None if Windows won't say.
+#[cfg(windows)]
+pub fn since_input() -> Option<std::time::Duration> {
+    use windows::Win32::{
+        System::SystemInformation::GetTickCount,
+        UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
+    };
+    let mut info = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: `info` is a sized, writable LASTINPUTINFO for the call.
+    let ok = unsafe { GetLastInputInfo(&raw mut info) }.as_bool();
+    // SAFETY: no arguments; reads the tick count.
+    let now = unsafe { GetTickCount() };
+    ok.then(|| std::time::Duration::from_millis(u64::from(input_age(now, info.dwTime))))
+}
+
+/// Milliseconds from `last` to `now` on the 32-bit tick count, which
+/// wraps after 49.7 days.
+pub fn input_age(now: u32, last: u32) -> u32 {
+    now.wrapping_sub(last)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_age_survives_the_tick_count_wrapping() {
+        assert_eq!(input_age(5_000, 2_000), 3_000);
+        assert_eq!(input_age(1_000, u32::MAX - 999), 2_000);
+        assert_eq!(input_age(7, 7), 0);
+    }
 
     #[test]
     fn accent_lines_match_windows_10() {

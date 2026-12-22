@@ -38,11 +38,15 @@ pub enum Command {
     Seek(u64),
     /// 0 to 100.
     Volume(u8),
+    /// Play at this speed, in percent (100 is normal), where the player
+    /// allows it: Watch together's catch-up.
+    Rate(u16),
     Stop(bool),
     /// Linux: the window's title.
     Title(String),
-    /// Linux: bring the window forward.
-    Show(bool),
+    /// Linux: bring the window forward, with the app's xdg-activation
+    /// token on Wayland (see `linux::activation`).
+    Show(Option<String>),
     /// Linux: close the window and end the program.
     Quit(bool),
 }
@@ -69,9 +73,15 @@ pub enum Event {
     /// Where playback is, and how long the item is (0 for live or unknown).
     Time {
         ms: u64,
+        /// Playing, or meaning to: buffering counts.
         playing: bool,
+        /// Waiting for data, its position held.
+        buffering: bool,
         duration: u64,
     },
+    /// The speeds the player offers, in percent; empty when it can't
+    /// change speed (SoundCloud).
+    Rates(Vec<u16>),
     Ended,
     /// The item can't be played here (embedding off, removed, region).
     Error(String),
@@ -98,8 +108,19 @@ impl Event {
             Some(Event::Time {
                 ms: time.max(0.0) as u64,
                 playing: value["playing"] == true,
+                buffering: value["buffering"] == true,
                 duration: value["duration"].as_f64().map_or(0, |d| d.max(0.0) as u64),
             })
+        } else if let Some(rates) = value["rates"].as_array() {
+            Some(Event::Rates(
+                rates
+                    .iter()
+                    .filter_map(serde_json::Value::as_f64)
+                    .filter(|r| r.is_finite() && *r > 0.0 && *r <= 16.0)
+                    .map(|r| (r * 100.0).round() as u16)
+                    .take(16)
+                    .collect(),
+            ))
         } else if let Some(error) = value["error"].as_str() {
             Some(Event::Error(error.into()))
         } else if let Some(closed) = value.get("closed") {
@@ -122,8 +143,13 @@ impl Event {
             Event::Time {
                 ms,
                 playing,
+                buffering,
                 duration,
-            } => serde_json::json!({"time":ms,"playing":playing,"duration":duration}),
+            } => serde_json::json!({"time":ms,"playing":playing,"buffering":buffering,
+                "duration":duration}),
+            Event::Rates(rates) => serde_json::json!({
+                "rates": rates.iter().map(|r| f64::from(*r) / 100.0).collect::<Vec<_>>()
+            }),
             Event::Ended => serde_json::json!({"ended":true}),
             Event::Error(e) => serde_json::json!({"error":e}),
             Event::UserPlay(ms) => serde_json::json!({"user":"play","ms":ms}),
@@ -257,6 +283,8 @@ pub mod linux {
     //! The invid-watch program: its own window, driven over stdin/stdout,
     //! one JSON message a line.
 
+    pub mod activation;
+
     use super::{Command, Event};
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Child, ChildStdin, Stdio};
@@ -266,19 +294,81 @@ pub mod linux {
         stdin: ChildStdin,
     }
 
-    /// Why the player went, when it ended before its page was up without
-    /// saying why: the program couldn't run at all, which is what a missing
-    /// WebKitGTK does (the system can't load it).
+    /// Why the player went, when it ended before its page was up and the
+    /// system couldn't load WebKitGTK (or said nothing at all).
     pub const NEEDS_WEBKIT: &str = "It needs WebKitGTK 4.1 (libwebkit2gtk-4.1).";
 
+    /// The most of the player's error output kept, from its end.
+    const KEPT: usize = 4096;
+
+    /// The last reason the player couldn't start or stopped, for the
+    /// diagnostics report.
+    static LAST_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+    /// The last reason the player couldn't start or stopped unexpectedly.
+    pub fn last_error() -> Option<String> {
+        LAST_ERROR.lock().ok()?.clone()
+    }
+
+    fn remember(why: &str) {
+        if let Ok(mut last) = LAST_ERROR.lock() {
+            *last = Some(why.to_string());
+        }
+    }
+
     /// The last word on a player that has gone quiet: `Closed` as it said,
-    /// else gone before its page was up means it couldn't start.
-    fn ended(closed: bool, loaded: bool) -> Option<Event> {
+    /// else gone before its page was up means it couldn't start, for the
+    /// reason its error output gives.
+    fn ended(closed: bool, loaded: bool, errors: &str) -> Option<Event> {
         match (closed, loaded) {
             (true, _) => None,
-            (false, false) => Some(Event::Closed(Some(NEEDS_WEBKIT.into()))),
-            (false, true) => Some(Event::Closed(None)),
+            (false, false) => Some(Event::Closed(Some(why_it_failed(errors)))),
+            (false, true) => {
+                // Gone without being closed: it crashed. Keep why for the
+                // diagnostics; the app says the window is closed.
+                if let Some(line) = last_line(errors) {
+                    remember(&line);
+                }
+                Some(Event::Closed(None))
+            }
         }
+    }
+
+    /// The reason in the player's error output: WebKitGTK missing when
+    /// the system couldn't load it or nothing was said, else its last line
+    /// (GTK couldn't open the display, a panic).
+    fn why_it_failed(errors: &str) -> String {
+        let missing = errors.contains("error while loading shared libraries")
+            && (errors.contains("webkit") || errors.contains("javascriptcore"));
+        match last_line(errors) {
+            Some(line) if !missing => line,
+            _ => NEEDS_WEBKIT.into(),
+        }
+    }
+
+    /// The last line worth showing, without file paths' home folders, cut
+    /// to a sentence's length. A Rust panic's message is the line after
+    /// "panicked at".
+    fn last_line(errors: &str) -> Option<String> {
+        let lines: Vec<&str> = errors
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("note: run with"))
+            .collect();
+        let line = match lines.iter().position(|l| l.contains("panicked at")) {
+            Some(at) => lines.get(at + 1).or(lines.get(at))?,
+            None => lines.last()?,
+        };
+        let mut line = line.to_string();
+        if let Some(home) = std::env::var_os("HOME").and_then(|h| h.into_string().ok())
+            && home.len() > 1
+        {
+            line = line.replace(&home, "~");
+        }
+        if line.chars().count() > 300 {
+            line = line.chars().take(300).collect::<String>() + "…";
+        }
+        Some(line)
     }
 
     /// The program beside the app's own.
@@ -288,21 +378,80 @@ pub mod linux {
         path.is_file().then_some(path)
     }
 
+    /// What the player's environment changes: WebKitGTK's DMA-BUF renderer
+    /// is turned off in Wayland sessions, where with many GPU drivers
+    /// (NVIDIA's above all) it shows a black or empty page or the window
+    /// closes with a Wayland protocol error. The player run through
+    /// XWayland there (GDK_BACKEND=x11) needs it off too: under KWin its
+    /// video stays black, buffering forever. Whatever the person set stays.
+    fn environment(get: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, &'static str)> {
+        let wayland = get("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty())
+            || get("XDG_SESSION_TYPE").is_some_and(|t| t == "wayland");
+        let mut env = Vec::new();
+        if wayland && get("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+            env.push(("WEBKIT_DISABLE_DMABUF_RENDERER", "1"));
+        }
+        env
+    }
+
     impl Helper {
-        /// Starts the player window titled `title`. `sink` gets its events
+        /// Starts the player window titled `title`, brought forward with
+        /// `token` on Wayland (see [`activation`]). `sink` gets its events
         /// on a reader thread, ending with `Closed`.
-        pub fn start(title: &str, sink: impl Fn(Event) + Send + 'static) -> Result<Self, String> {
+        pub fn start(
+            title: &str,
+            token: Option<&str>,
+            sink: impl Fn(Event) + Send + 'static,
+        ) -> Result<Self, String> {
+            let started = Self::spawn(title, token, sink);
+            if let Err(why) = &started {
+                remember(why);
+            }
+            started
+        }
+
+        fn spawn(
+            title: &str,
+            token: Option<&str>,
+            sink: impl Fn(Event) + Send + 'static,
+        ) -> Result<Self, String> {
             let program = program().ok_or("The Watch together player isn't installed.")?;
-            let mut child = std::process::Command::new(program)
+            let mut command = std::process::Command::new(program);
+            if let Some(token) = token {
+                command.arg("--activation-token").arg(token);
+            }
+            command
                 .arg("--title")
                 .arg(title)
+                .envs(environment(|key| std::env::var(key).ok()))
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| e.to_string())?;
+                .stderr(Stdio::piped());
+            let mut child = command.spawn().map_err(|e| e.to_string())?;
             let stdin = child.stdin.take().ok_or("no stdin")?;
             let stdout = child.stdout.take().ok_or("no stdout")?;
+            let stderr = child.stderr.take().ok_or("no stderr")?;
+            // Its error output, the last few lines kept, read until it ends.
+            let kept = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+            let errors = kept.clone();
+            let reader = std::thread::Builder::new()
+                .name("watch-player-errors".into())
+                .spawn(move || {
+                    for line in BufReader::new(stderr).lines() {
+                        let Ok(line) = line else { break };
+                        let Ok(mut kept) = errors.lock() else { break };
+                        kept.push_str(&line);
+                        kept.push('\n');
+                        if kept.len() > KEPT {
+                            let mut cut = kept.len() - KEPT;
+                            while !kept.is_char_boundary(cut) {
+                                cut += 1;
+                            }
+                            kept.drain(..cut);
+                        }
+                    }
+                })
+                .map_err(|e| e.to_string())?;
             std::thread::Builder::new()
                 .name("watch-player".into())
                 .spawn(move || {
@@ -312,10 +461,24 @@ pub mod linux {
                         if let Some(event) = Event::parse(&line) {
                             closed |= matches!(event, Event::Closed(_));
                             loaded |= matches!(event, Event::Loaded);
+                            if let Event::Closed(Some(why)) = &event {
+                                remember(why);
+                            }
                             sink(event);
                         }
                     }
-                    if let Some(last) = ended(closed, loaded) {
+                    // Its output has ended, so it has (or is about to). Its
+                    // web processes share the error output and may outlive
+                    // it briefly: wait a moment, not for them.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                    while !reader.is_finished() && std::time::Instant::now() < deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    let errors = kept.lock().map(|k| k.clone()).unwrap_or_default();
+                    if let Some(last) = ended(closed, loaded, &errors) {
+                        if let Event::Closed(Some(why)) = &last {
+                            remember(why);
+                        }
                         sink(last);
                     }
                 })
@@ -349,19 +512,75 @@ pub mod linux {
 
     #[cfg(test)]
     mod tests {
-        use super::{Event, NEEDS_WEBKIT, ended};
+        use super::{Event, NEEDS_WEBKIT, ended, environment, why_it_failed};
 
         #[test]
-        fn a_player_gone_before_its_page_couldnt_start() {
+        fn a_player_gone_before_its_page_says_why() {
+            // Nothing said: as before, WebKitGTK is the likely cause.
             assert_eq!(
-                ended(false, false),
+                ended(false, false, ""),
                 Some(Event::Closed(Some(NEEDS_WEBKIT.into())))
             );
+            // The loader couldn't find WebKitGTK.
+            let missing = "invid-watch: error while loading shared libraries: \
+                           libwebkit2gtk-4.1.so.0: cannot open shared object file\n";
+            assert_eq!(why_it_failed(missing), NEEDS_WEBKIT);
+            // GTK couldn't open the display (reproduced under Wayland
+            // without XWayland and GDK_BACKEND=x11): its words, not WebKit's.
+            let gtk = "thread 'main' (1466712) panicked at /x/tao-0.38.0/src/event_loop.rs:219:53:\n\
+                       Failed to initialize gtk backend!: BoolError { message: \"Failed to initialize GTK\" }\n\
+                       note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n";
+            assert_eq!(
+                ended(false, false, gtk),
+                Some(Event::Closed(Some(
+                    "Failed to initialize gtk backend!: BoolError { message: \"Failed to initialize GTK\" }".into()
+                )))
+            );
+            assert_eq!(
+                why_it_failed(
+                    "Gdk-Message: Error 71 (Protocol error) dispatching to Wayland display.\n"
+                ),
+                "Gdk-Message: Error 71 (Protocol error) dispatching to Wayland display."
+            );
             // Closed after the page was up without a word: closed.
-            assert_eq!(ended(false, true), Some(Event::Closed(None)));
+            assert_eq!(ended(false, true, "boom\n"), Some(Event::Closed(None)));
             // It said why (or that the window was closed): nothing more.
-            assert_eq!(ended(true, false), None);
-            assert_eq!(ended(true, true), None);
+            assert_eq!(ended(true, false, ""), None);
+            assert_eq!(ended(true, true, ""), None);
+        }
+
+        #[test]
+        fn wayland_turns_off_webkits_dmabuf_renderer_unless_set() {
+            let env = |pairs: &'static [(&'static str, &'static str)]| {
+                move |key: &str| {
+                    pairs
+                        .iter()
+                        .find(|(k, _)| *k == key)
+                        .map(|(_, v)| v.to_string())
+                }
+            };
+            assert_eq!(
+                environment(env(&[("WAYLAND_DISPLAY", "wayland-0")])),
+                [("WEBKIT_DISABLE_DMABUF_RENDERER", "1")]
+            );
+            // A Wayland session whose WAYLAND_DISPLAY didn't reach the app
+            // (the player then uses XWayland).
+            assert_eq!(
+                environment(env(&[("XDG_SESSION_TYPE", "wayland"), ("DISPLAY", ":0")])),
+                [("WEBKIT_DISABLE_DMABUF_RENDERER", "1")]
+            );
+            // X11 sessions are left as they were.
+            assert!(environment(env(&[("DISPLAY", ":0")])).is_empty());
+            assert!(environment(env(&[("XDG_SESSION_TYPE", "x11"), ("DISPLAY", ":0")])).is_empty());
+            assert!(environment(env(&[("WAYLAND_DISPLAY", "")])).is_empty());
+            // The person's own choice stays.
+            assert!(
+                environment(env(&[
+                    ("WAYLAND_DISPLAY", "wayland-0"),
+                    ("WEBKIT_DISABLE_DMABUF_RENDERER", "0")
+                ]))
+                .is_empty()
+            );
         }
     }
 }
@@ -389,11 +608,26 @@ mod tests {
             Command::Seek(5).script().unwrap(),
             "window.invid && window.invid.run({\"seek\":5});"
         );
+        assert_eq!(
+            Command::Rate(125).script().unwrap(),
+            "window.invid && window.invid.run({\"rate\":125});"
+        );
         assert_eq!(Command::Quit(true).script(), None);
         let line = serde_json::to_string(&Command::Title("A".into())).unwrap();
         assert_eq!(
             serde_json::from_str::<Command>(&line).unwrap(),
             Command::Title("A".into())
+        );
+        // Show carries the app's activation token to the player, or none.
+        let show = Command::Show(Some("kwin-7".into()));
+        assert_eq!(show.script(), None);
+        assert_eq!(
+            serde_json::to_string(&show).unwrap(),
+            r#"{"show":"kwin-7"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Command>(r#"{"show":null}"#).unwrap(),
+            Command::Show(None)
         );
     }
 
@@ -405,8 +639,17 @@ mod tests {
             Event::Time {
                 ms: 1200,
                 playing: true,
+                buffering: false,
                 duration: 60_000,
             },
+            Event::Time {
+                ms: 1300,
+                playing: true,
+                buffering: true,
+                duration: 60_000,
+            },
+            Event::Rates(vec![25, 50, 75, 100, 125, 150, 175, 200]),
+            Event::Rates(vec![]),
             Event::Ended,
             Event::Error("youtube-150".into()),
             Event::UserPlay(5),
@@ -422,8 +665,14 @@ mod tests {
             Some(Event::Time {
                 ms: 12,
                 playing: false,
+                buffering: false,
                 duration: 0,
             })
+        );
+        // YouTube's getAvailablePlaybackRates(), as the page passes it on.
+        assert_eq!(
+            Event::parse("{\"rates\":[0.25,0.5,1,1.25,\"x\",-1,1e9]}"),
+            Some(Event::Rates(vec![25, 50, 100, 125]))
         );
         assert_eq!(Event::parse("{\"user\":\"dance\"}"), None);
         assert_eq!(Event::parse("nope"), None);

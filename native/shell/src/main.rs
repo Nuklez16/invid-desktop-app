@@ -118,6 +118,11 @@ fn main() -> ExitCode {
         .with_assets(invid_shell::assets::Assets)
         .run(move |cx: &mut App| {
             cx.set_app_identity(integration::APP_ID, "Invid");
+            // What the desktop's ScreenCast portal offers, for the
+            // diagnostics report; nothing is shared or asked.
+            #[cfg(target_os = "linux")]
+            cx.background_spawn(invid_core::share::probe_portal())
+                .detach();
             invid_shell::ui::init(cx);
             cx.set_global(update::Updates(gate.clone()));
             // GPUI would quit with the last window, such as the tray's menu

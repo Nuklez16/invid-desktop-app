@@ -57,6 +57,13 @@ struct Config {
     /// Each sharer's screen sound, apart from their voice. Older apps send none.
     #[serde(default)]
     share_volume: HashMap<String, f32>,
+    /// The server relays share keyframe requests and reports (`share.feedback`).
+    #[serde(default)]
+    share_feedback: bool,
+    /// Everyone else in the channel declared `share.keyframe` (they ask
+    /// for keyframes): the encoder may drop its 2 s rebuild.
+    #[serde(default)]
+    share_keyframe_peers: bool,
     input_id: String,
     output_id: String,
     /// Developer statistics: timing figures in native.stats in release builds too.
@@ -65,6 +72,12 @@ struct Config {
     /// The voice profile: the playout delay voice starts from.
     #[serde(default)]
     profile: crate::profile::Profile,
+    /// This device declared `voice.red` (the server lists it): read RED.
+    #[serde(default)]
+    red_caps: bool,
+    /// Everyone else in the channel declared it too: RED may be sent.
+    #[serde(default)]
+    red_peers: bool,
 }
 struct Audio {
     shares: crate::share::Shares,
@@ -122,9 +135,16 @@ struct State {
     retry_at: [Option<Instant>; 2],
     processing_us: u128,
     uplink: (u64, u64),
+    /// Path MTU probes sent so far, left out of the loss measured.
+    probes: u64,
     downlink: (u64, u64),
     /// Smoothed upload loss in percent, for the encoder's in-band FEC.
     loss: f64,
+    /// Lower bitrate and redundancy for voice on a bad uplink. Kept across
+    /// generations, as the link is the same.
+    protection: crate::protection::Protection,
+    /// The worst loss among the others in the channel (`local.listeners`).
+    listeners: crate::protection::Listeners,
     /// Ticks this second that ran more than one block (the timer was late),
     /// and the most blocks one tick ran.
     late_ticks: u32,
@@ -220,9 +240,26 @@ impl State {
             .unwrap_or("")
             .to_owned();
         match op.as_str() {
+            // Core's worst loss among the others in the channel, from the
+            // server's `quality` broadcast.
+            "local.listeners" if local => {
+                let loss = frame["loss"].as_f64().unwrap_or(0.);
+                self.listeners.report(loss, Instant::now());
+            }
             "transport.stats" if !local => {
                 if let (Some(sent), Some(lost)) = (frame["sent"].as_u64(), frame["lost"].as_u64()) {
                     self.downlink = (sent.saturating_sub(lost), lost);
+                }
+            }
+            // A viewer of this device's share lost part of it, and how it arrives.
+            "share.keyframe" if !local => {
+                if let Some((audio, _)) = self.sending() {
+                    audio.shares.keyframe_requested();
+                }
+            }
+            "share.reports" if !local => {
+                if let Some((audio, _)) = self.sending() {
+                    audio.shares.reports(&frame);
                 }
             }
             "local.leave" if local => {
@@ -417,6 +454,7 @@ impl State {
                 .audio
                 .mixer
                 .jitter_target(config.profile.jitter_target());
+            previous.audio.mixer.red(config.red_caps);
         }
         let config = self.config.as_ref();
         let (audio, room) = match (&mut self.audio, &self.room, &mut self.previous) {
@@ -428,6 +466,11 @@ impl State {
             return Ok(());
         };
         let joined = config.channel_id == self.channel;
+        self.protection
+            .set_grant(audio.bitrate, audio.mic.frame_ms() as u32);
+        self.protection
+            .allow_red(config.red_caps && config.red_peers);
+        audio.mixer.red(config.red_caps);
         let permission = Permission {
             joined,
             can_speak: audio.allowed && config.may_talk,
@@ -454,9 +497,12 @@ impl State {
             config.noise_suppression,
             config.echo_cancellation,
             config.auto_gain_control,
-            audio.bitrate,
+            self.protection.bitrate(),
             self.channel_audio == Some(ChannelAudio::Music),
         )?;
+        audio
+            .mic
+            .protect(self.protection.bitrate(), self.protection.red_budget())?;
         volumes(&mut audio.mixer, room, config);
         audio.mixer.jitter_target(config.profile.jitter_target());
         let _capture = match audio.mic.authorise(permission) {
@@ -645,7 +691,7 @@ fn levels(config: &Config, user: u64) -> (f32, f32) {
 /// Upload loss for FEC, from each second's measurement: up at once when loss
 /// rises, so protection arrives with the trouble, and down over about five
 /// seconds, so one clean second doesn't drop it mid-burst. Percent, 0 to 30.
-fn smoothed_loss(previous: f64, measured: f64) -> f64 {
+pub(crate) fn smoothed_loss(previous: f64, measured: f64) -> f64 {
     let measured = measured.clamp(0., 30.);
     if measured >= previous {
         measured
@@ -866,6 +912,7 @@ pub async fn run(
                         }
                         _ = stats.tick(), if state.secured() => {
                             state.stats(&connection, &emit);
+                            state.flush(&control);
                             state.processing_us=0;
                             state.late_ticks=0;
                             state.most_blocks=0;
@@ -883,6 +930,7 @@ pub async fn run(
                             for _ in 0..due {
                                 state.tick(&connection,&emit)?;
                             }
+                            state.flush(&control);
                             state.processing_us=state.processing_us.max(start.elapsed().as_micros());
                         },
                         Some(frame) = capture.recv() => {
@@ -932,7 +980,10 @@ impl State {
                 Err(_) => return Ok(()),
             },
             Input::Server(record) => {
-                let stats = record["event"] == "transport.stats";
+                let stats = matches!(
+                    record["event"].as_str(),
+                    Some("transport.stats" | "share.keyframe" | "share.reports")
+                );
                 self.apply(record, false, control, emit);
                 if stats {
                     return Ok(());
@@ -1002,15 +1053,37 @@ impl State {
         let sent = current.0.saturating_sub(self.uplink.0);
         let lost = current.1.saturating_sub(self.uplink.1);
         self.uplink = current;
-        audio.shares.adapt(
-            sent,
-            lost,
-            crate::share::queued(connection.datagram_send_buffer_space())
-                > crate::share::VIDEO_QUEUE / 2,
-        );
-        if sent >= 20 {
-            self.loss = smoothed_loss(self.loss, lost as f64 * 100. / sent as f64);
-            audio.mic.loss(self.loss.round() as i32);
+        let backlog = crate::share::queued(connection.datagram_send_buffer_space())
+            > crate::share::VIDEO_QUEUE / 2;
+        audio.shares.adapt(sent, lost, backlog);
+        // Voice loss is the path's packet loss. QUIC detects loss per packet
+        // and quinn does not record what a lost packet carried, so it can't
+        // be split by kind; on one path every packet meets the same loss.
+        // Path MTU probes are left out: they count as sent, never as lost.
+        let probes = totals.path.sent_plpmtud_probes;
+        let sent = sent.saturating_sub(probes.saturating_sub(self.probes));
+        self.probes = probes;
+        let measured = (sent >= 20).then(|| lost as f64 * 100. / sent as f64);
+        // Test builds only: an uplink loss to act on (INVID_TEST_UPLINK_LOSS,
+        // percent). A relay that drops datagrams on purpose (its loss rig)
+        // drops them after QUIC delivered them, so the sender never sees it.
+        #[cfg(feature = "testing")]
+        let measured = std::env::var("INVID_TEST_UPLINK_LOSS")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .or(measured);
+        let listeners = self.listeners.loss(Instant::now());
+        if let Some(measured) = measured {
+            self.loss = smoothed_loss(self.loss, measured);
+            // FEC and RED cover what listeners lose too; only own loss
+            // and backlog lower the bitrate (Protection::second).
+            let fec = crate::protection::fec_loss(self.loss, listeners);
+            audio.mic.loss(fec.round() as i32);
+            audio.shares.loss(fec.round() as i32);
+            self.protection.second(self.loss, listeners, backlog);
+            let _ = audio
+                .mic
+                .protect(self.protection.bitrate(), self.protection.red_budget());
         }
         #[cfg(devices)]
         for (i, stream) in [audio.output.as_ref(), audio.input.as_ref()]
@@ -1027,20 +1100,32 @@ impl State {
             "packetsSent":current.0,"lostSent":current.1,
             "packetsReceived":self.downlink.0,"lostReceived":self.downlink.1,
             "audioMode":self.channel_audio,
-            "voiceBitrate":if audio.mic.activity().open {bitrate}else{0}
+            "voiceBitrate":if audio.mic.activity().open {audio.mic.bitrate()}else{0},
+            // The media connection's smoothed round trip, for Watch
+            // together's clock and the voice bar's connection notice.
+            "rttMs":totals.path.rtt.as_millis() as u64
         });
         // Developer statistics (or any debug build): local only, never sent on.
         if cfg!(debug_assertions) || self.config.as_ref().is_some_and(|c| c.debug) {
-            let (target, held, concealed, late) = audio.mixer.diagnostics();
+            let mixed = audio.mixer.diagnostics();
+            let (target, held) = (mixed.target_ms, mixed.held_ms);
             counters["diagnostics"] = json!({"maxAudioTickUs":self.processing_us,"jitterTargetMs":target,
-                "concealmentRequests":concealed,"latePackets":late,"rttMs":totals.path.rtt.as_millis(),
+                "concealmentRequests":mixed.concealed,"latePackets":mixed.late,"rttMs":totals.path.rtt.as_millis(),
                 "lateTicks":self.late_ticks,"mostBlocksPerTick":self.most_blocks,
                 "fecLossPercent":(self.loss * 10.).round() / 10.,"frameMs":audio.mic.frame_ms(),
                 "audioMode":self.channel_audio,
                 "timer1ms":self.timer_1ms,"audioPriority":self.audio_priority,
                 "playoutQueueMs":held,"bitrate":bitrate,"stereo":audio.mic.stereo(),
-                // Opus pauses in silence and repairs loss at this packet length only.
-                "dtx":audio.mic.frame_ms() == 10,"inbandFec":audio.mic.frame_ms() == 10});
+                // Opus pauses in silence at this packet length only, and
+                // carries in-band FEC only there: 5 ms packets are CELT.
+                "dtx":audio.mic.frame_ms() == 10,"inbandFec":audio.mic.frame_ms() == 10,
+                // Protection on a bad uplink: what is encoded now, the step
+                // down from the grant (0 to 2), whether datagrams carry the
+                // previous frame, and lost frames heard again from FEC or RED.
+                "encodeBitrate":audio.mic.bitrate(),"bitrateStep":self.protection.step(),
+                "red":audio.mic.red(),"fecRecoveries":mixed.fec_recovered,
+                "redRecoveries":mixed.red_recovered,
+                "listenerLossPercent":(listeners * 10.).round() / 10.});
             #[cfg(devices)]
             for (name, stream) in [
                 ("output", audio.output.as_ref()),
@@ -1057,7 +1142,32 @@ impl State {
                 }
             }
         }
+        // The share's quality ladder, and how watched shares arrive.
+        counters["share"] = audio.shares.second(
+            totals.path.rtt,
+            crate::share::queued(connection.datagram_send_buffer_space()),
+        );
         emit(json!({"event":"native.stats","channelId":self.channel,"counters":counters}));
+    }
+
+    /// Sends what the shares have for the server: keyframe requests for
+    /// stalled viewers, and once a second receiver reports. Only on a
+    /// server with `share.feedback`.
+    fn flush(&mut self, control: &mpsc::Sender<String>) {
+        let feedback = self.config.as_ref().is_some_and(|c| c.share_feedback);
+        let viewers_ask = (self.config.as_ref()).is_some_and(|c| c.share_keyframe_peers);
+        let requests = match self.sending() {
+            Some((audio, _)) => {
+                audio.shares.feedback = feedback;
+                audio.shares.viewers_ask = viewers_ask;
+                audio.shares.poll(Instant::now());
+                audio.shares.take_requests()
+            }
+            None => return,
+        };
+        for request in requests {
+            let _ = self.request(control, request);
+        }
     }
 
     fn receive(&mut self, packet: &[u8], emit: &impl Fn(Value)) {
@@ -1160,6 +1270,14 @@ pub async fn attach(
         // A refused group request fails only that generation; the server
         // retries with a fresh roster.
         if value["re"] == "native" {
+            return Ok(());
+        }
+        // Feedback on this device's share is the worker's alone.
+        if matches!(event, "share.keyframe" | "share.reports") {
+            if let Err(mpsc::error::TrySendError::Closed(_)) = local.try_send(Input::Server(value))
+            {
+                return Err("voice worker stopped".into());
+            }
             return Ok(());
         }
         if matches!(

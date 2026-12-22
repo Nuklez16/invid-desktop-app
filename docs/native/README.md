@@ -198,7 +198,7 @@ A launch with `--hidden` (at sign-in) runs the account, inbox, notifications and
 
 A private Linux StatusNotifier watcher exercised Open, Mute, Unmute and Quit, including late watcher registration and a hidden launch with no window yet. Check tray minimize and restore on real desktops. Tab and Shift+Tab move among Audio, Appearance, Sound, Shortcuts, Security, Away and Diagnostics. Clipboard diagnostics use an explicit list of fields without addresses, account names, device IDs or message contents.
 
-The Server log keeps 200 entries per connection. The protected three-client moderation fixture covered connections, signed pokes, mute and disconnect. Check filters, unread count, clear and mute controls on a display.
+The Server log keeps the latest 200 entries per connection, and an automatic reconnect to the same server carries them on with the drop, the attempts and the reconnect in between. On a server that lists `member.gone` it says how people went (disconnected, lost connection, left the server, kicked or banned and by whom) and who moved them. The protected three-client moderation fixture covered connections, signed pokes, mute and disconnect. Check filters, unread count, clear and mute controls on a display.
 
 ### Startup recovery
 

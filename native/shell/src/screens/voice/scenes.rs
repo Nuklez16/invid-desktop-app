@@ -12,7 +12,7 @@ use gpui::{App, AppContext, Entity, Window, point, px};
 use invid_core::{
     community::{MediaStats, MemberInfo, Role, Service},
     session::View,
-    sidebar::{ChangeResult, ChannelFile, ChannelFiles, Details, FileLimit, FileUploader, Row},
+    sidebar::{ChannelFile, ChannelFiles, Details, FileLimit, FileUploader, Row},
     text::Content,
 };
 use std::{cell::RefCell, rc::Rc, sync::Arc};
@@ -35,7 +35,10 @@ pub const SCENES: &[&str] = &[
     "voice-channel-description",
     "voice-channel-full",
     "voice-log",
+    "voice-log-server",
     "voice-files-uploading",
+    "voice-files-finishing",
+    "voice-files-queued",
     "voice-files-failed",
     "vstate-no-internet",
     "vstate-elsewhere",
@@ -87,8 +90,18 @@ pub const SCENES: &[&str] = &[
     "share-full",
     "share-pip",
     "share-sharing-viewers",
+    // No 1.0.0 pictures: what a share is sent at and how it arrives, and
+    // the voice bar's "Unstable connection" (after desktop 1.7.0).
+    "voice-share-reduced",
+    "voice-watching-lossy",
+    "voice-unstable",
     "channel-password",
     "channel-password-form",
+    // No 1.0.0 pictures: the AFK channel (channel.afk), its menu and form.
+    "voice-afk",
+    "voice-afk-menu",
+    "voice-afk-menu-on",
+    "voice-afk-form",
     // No 1.0.0 pictures: the + menu, polls, voice messages and the picture
     // viewer (desktop 1.5).
     "voice-plus-menu",
@@ -100,7 +113,95 @@ pub const SCENES: &[&str] = &[
     "viewer-paging",
     // No 1.0.0 pictures: text formatting and the unread line (after desktop 1.6.1).
     "voice-chat-formatting",
+    // After desktop 1.7.0: the "Jump to present" pill over a list scrolled back.
+    "voice-jump",
+    // After desktop 1.7.0: a picture on its way, and one that couldn't be sent.
+    "voice-image-sending",
+    "voice-image-failed",
+    // After desktop 1.7.0: link previews under messages, and the one made
+    // while a link is typed.
+    "voice-link-preview",
+    "voice-link-preview-composer",
 ];
+
+/// The messages with a wide and a small link preview picture in
+/// voice-link-preview.
+const LINK_WIDE: u64 = 71;
+const LINK_SMALL: u64 = 72;
+
+/// Lobby's chat with three link previews: a wide picture, a small square
+/// one and none, on a server with `link.preview`.
+fn link_preview_view(state: &str) -> View {
+    use invid_core::text::LinkPreview;
+    let mut view = server_view();
+    view.community.server.features.push("link.preview".into());
+    view.members = Arc::new(vec![
+        member(ANA, "ana", Some("lobby")),
+        member(BEN, "ben", Some("lobby")),
+        member(CARA, "cara", Some("lobby")),
+    ]);
+    if state == "voice-link-preview-composer" {
+        view.text.messages = Arc::new(vec![message(
+            70,
+            (ANA, "ana"),
+            "did the update land yet?",
+            6,
+            false,
+        )]);
+        as_me(&mut view, BEN);
+        return view;
+    }
+    let mut wide = message(
+        LINK_WIDE,
+        (ANA, "ana"),
+        "patch notes are up https://store.example.com/news/patch-12",
+        9,
+        false,
+    );
+    wide.preview = Some(LinkPreview {
+        url: "https://store.example.com/news/patch-12".into(),
+        title: "Patch 12: new maps, ranked changes and a fix for the long-standing audio bug"
+            .into(),
+        description: Some(
+            "Two new maps join the pool, ranked placements are shorter, and voice chat no longer cuts out after a round restart.".into(),
+        ),
+        site: Some("Example Games".into()),
+        image: Some((480, 252)),
+    });
+    let mut small = message(
+        LINK_SMALL,
+        (CARA, "cara"),
+        "this overlay is handy https://github.com/example/overlay",
+        6,
+        false,
+    );
+    small.preview = Some(LinkPreview {
+        url: "https://github.com/example/overlay".into(),
+        title: "example/overlay: a tiny in-game overlay for timers and notes".into(),
+        description: Some(
+            "Contribute to example/overlay development by creating an account on GitHub.".into(),
+        ),
+        site: Some("GitHub".into()),
+        image: Some((160, 160)),
+    });
+    let mut text_only = message(
+        73,
+        (BEN, "ben"),
+        "and the setup guide: https://docs.example.org/guide/setup",
+        2,
+        false,
+    );
+    text_only.preview = Some(LinkPreview {
+        url: "https://docs.example.org/guide/setup".into(),
+        title: "Setting up · Example docs".into(),
+        description: Some("Install, sign in and connect your first server in five minutes.".into()),
+        site: Some("docs.example.org".into()),
+        image: None,
+    });
+    view.text.messages = Arc::new(vec![wide, small, text_only]);
+    as_me(&mut view, BEN);
+    view
+}
 
 /// The id of the message whose second spoiler is open in
 /// voice-chat-formatting.
@@ -164,6 +265,39 @@ fn formatting_view() -> View {
             ..Default::default()
         },
     )]));
+    as_me(&mut view, BEN);
+    view
+}
+
+/// Ben in Lobby with a long, fully read conversation (voice-jump); the
+/// preview scrolls it back, see `Chat::scroll_back_for_test`.
+fn jump_view() -> View {
+    let mut view = server_view();
+    view.members = Arc::new(vec![
+        member(ANA, "ana", Some("lobby")),
+        member(BEN, "ben", Some("lobby")),
+        member(CARA, "cara", Some("lobby")),
+    ]);
+    let bodies = [
+        "anyone up for scrims tonight?",
+        "yes, after 8 works for me",
+        "a longer message that wraps across the line because it keeps going with more words than fit in one row at this width",
+        "gg",
+    ];
+    let people = [(ANA, "ana"), (BEN, "ben"), (CARA, "cara")];
+    let messages: Vec<_> = (0..60u64)
+        .map(|i| {
+            message(
+                100 + i,
+                people[(i % 3) as usize],
+                bodies[(i % 4) as usize],
+                200 - i,
+                false,
+            )
+        })
+        .collect();
+    view.text.last_read = 159;
+    view.text.messages = Arc::new(messages);
     as_me(&mut view, BEN);
     view
 }
@@ -301,6 +435,48 @@ fn share_view() -> View {
     view.voice.share.viewers.insert(BEN, vec![ANA, CARA]);
     view.voice.speaking = Vec::new();
     view
+}
+
+/// An AFK channel, Away, 30 minutes: cara was moved there. With `inside`,
+/// ana is in it too, and its Channel info is open.
+fn afk_view(view: &mut View, inside: bool) {
+    let mut away = voice_row("away", "Away", false);
+    if let Row::Voice {
+        details, can_speak, ..
+    } = &mut away
+    {
+        details.afk = Some(30);
+        details.screenshare = false;
+        *can_speak = false;
+    }
+    let mut den = voice_row("den", "Den", false);
+    if let Row::Voice { details, .. } = &mut den {
+        details.has_password = true;
+    }
+    view.channels = Arc::new(vec![
+        voice_row("lobby", "Lobby", true),
+        voice_row("gaming", "Gaming", false),
+        den,
+        away,
+    ]);
+    view.community.server.features.push("channel.afk".into());
+    *view.voice.share = Default::default();
+    let (ana, cara) = if inside {
+        (Some("away"), Some("away"))
+    } else {
+        (Some("lobby"), Some("away"))
+    };
+    view.members = Arc::new(vec![
+        member(ANA, "ana", ana),
+        member(BEN, "ben", Some("lobby")),
+        member(CARA, "cara", cara),
+    ]);
+    view.voice.speaking = Vec::new();
+    if inside {
+        view.voice.channel = Some("away".into());
+        view.text.channel = Some("away".into());
+        view.text.messages = Arc::new(Vec::new());
+    }
 }
 
 fn text_row(id: &str, category: Option<&str>) -> Row {
@@ -558,6 +734,7 @@ fn file(name: &str, size: u64, by: (u64, &str)) -> ChannelFile {
             username: by.1.into(),
         },
         meta: serde_json::Value::Null,
+        display: name.into(),
         // 7:48 AM today, as the references show.
         created_at: {
             let now = super::session::now_ms();
@@ -566,9 +743,9 @@ fn file(name: &str, size: u64, by: (u64, &str)) -> ChannelFile {
     }
 }
 
-fn files(view: &mut View, list: Vec<ChannelFile>) {
-    view.voice.channel_change = Some(Box::new(ChangeResult {
-        ticket: 0,
+fn files(view: &mut View, channel: &str, list: Vec<ChannelFile>) {
+    view.voice.files = Some(Box::new(invid_core::file_list::FilesView {
+        channel: channel.into(),
         error: None,
         files: Some(ChannelFiles {
             files: list,
@@ -614,17 +791,52 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         | "share-full"
         | "share-pip"
         | "share-sharing-viewers"
+        | "voice-share-reduced"
+        | "voice-watching-lossy"
+        | "voice-unstable"
         | "channel-password"
-        | "channel-password-form" => {
+        | "channel-password-form"
+        | "voice-afk"
+        | "voice-afk-menu"
+        | "voice-afk-menu-on"
+        | "voice-afk-form" => {
             let mut view = share_view();
             as_me(&mut view, ANA);
+            if state.starts_with("voice-afk") {
+                afk_view(&mut view, state == "voice-afk");
+                if state != "voice-afk" {
+                    make_admin(&mut view, ANA);
+                }
+            }
             match state {
                 "share-volume" => {
                     let mut audio = (*view.voice.audio).clone();
                     audio.set_share_volume(BEN, 1.5);
                     view.voice.audio = audio.into();
                 }
-                "share-sharing-viewers" => {
+                "voice-unstable" => {
+                    // Ana's own connection, as the server last measured it.
+                    view.community.quality.insert(
+                        ANA,
+                        invid_core::community::Quality {
+                            ping: Some(310),
+                            loss: Some(7.),
+                        },
+                    );
+                }
+                "voice-watching-lossy" => {
+                    // Ben's share arrives with 7% loss, late.
+                    view.voice.share.arriving.insert(
+                        BEN,
+                        invid_core::share::Arriving {
+                            fps: 24,
+                            loss_tenths: 72,
+                            delay_ms: 310,
+                            keyframes_expired: 0,
+                        },
+                    );
+                }
+                "share-sharing-viewers" | "voice-share-reduced" => {
                     // Ana shares; ben and cara watch.
                     view.voice.share.sharers = Vec::new();
                     view.voice.share.watching = None;
@@ -634,6 +846,21 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                         name: "Your screen".into(),
                         audio: false,
                     };
+                    if state == "voice-share-reduced" {
+                        // Chosen 1080p at 60 fps; her upload can't keep up.
+                        view.voice.share.sending = Some(invid_core::share::Sending {
+                            kbps: 900,
+                            cap_kbps: 6_000,
+                            fps: 15,
+                            chosen_fps: 60,
+                            height: 720,
+                            source_height: 1080,
+                            level: 3,
+                            reason: Some(invid_core::share::Reduced::Upload),
+                            largest_keyframe: 120_000,
+                            trouble: None,
+                        });
+                    }
                 }
                 "channel-password" => {
                     view.voice.share = Default::default();
@@ -707,6 +934,7 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                     log_badge(&mut view, 5);
                     files(
                         &mut view,
+                        "lobby",
                         vec![file("tuesday demo.txt", 8_500, (BEN, "ben"))],
                     );
                 }
@@ -790,7 +1018,10 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         | "voice-channel-description"
         | "voice-channel-full"
         | "voice-log"
+        | "voice-log-server"
         | "voice-files-uploading"
+        | "voice-files-finishing"
+        | "voice-files-queued"
         | "voice-files-failed"
         | "voice-saved-servers"
         | "voice-bar-menu"
@@ -808,8 +1039,12 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                 "voice-channel-info" => (ANA, 94),
                 "voice-channel-description" => (BEN, 94),
                 "voice-channel-full" => (CARA, 96),
-                "voice-log" => (ANA, 96),
-                "voice-files-uploading" | "voice-files-failed" | "voice-bar-menu" => (BEN, 98),
+                "voice-log" | "voice-log-server" => (ANA, 96),
+                "voice-files-uploading"
+                | "voice-files-finishing"
+                | "voice-files-queued"
+                | "voice-files-failed"
+                | "voice-bar-menu" => (BEN, 98),
                 "voice-share-popover" | "voice-sharing" | "voice-share-from-picker" => (BEN, 98),
                 "voice-saved-servers" => (CARA, 98),
                 _ => (ANA, 98),
@@ -856,6 +1091,14 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                     view.voice.channel = Some("lobby".into());
                     log_badge(&mut view, 3);
                 }
+                "voice-log-server" => {
+                    people(
+                        &mut view,
+                        &[(ANA, "ana", lobby), (BEN, "ben", None)],
+                        &[ANA],
+                    );
+                    view.board.log.entries = Arc::new(super::fixtures::server_log());
+                }
                 "voice-log" => {
                     people(
                         &mut view,
@@ -897,14 +1140,17 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                         .collect();
                     view.board.log.entries = Arc::new(entries);
                 }
-                "voice-files-uploading" | "voice-files-failed" => {
+                "voice-files-uploading"
+                | "voice-files-finishing"
+                | "voice-files-queued"
+                | "voice-files-failed" => {
                     people(&mut view, &[(BEN, "ben", lobby)], &[BEN]);
                     let list = if state == "voice-files-failed" {
                         vec![file("notes.txt", 1_300, (BEN, "ben"))]
                     } else {
                         Vec::new()
                     };
-                    files(&mut view, list);
+                    files(&mut view, "files-room", list);
                     log_badge(&mut view, if state == "voice-files-failed" { 3 } else { 2 });
                 }
                 "voice-saved-servers" => {
@@ -1008,6 +1254,7 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                     | "voice-category-folded"
                     | "voice-channel-info"
                     | "voice-log"
+                    | "voice-log-server"
                     | "voice-share-ended"
                     | "voice-old-server"
                     | "voice-channel-drag"
@@ -1162,6 +1409,15 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
             (fns(), Some(live(poll_view(state), None)), None)
         }
         "voice-chat-formatting" => (fns(), Some(live(formatting_view(), None)), None),
+        "voice-link-preview" | "voice-link-preview-composer" => {
+            (fns(), Some(live(link_preview_view(state), None)), None)
+        }
+        "voice-jump" => (fns(), Some(live(jump_view(), None)), None),
+        "voice-image-sending" | "voice-image-failed" => (
+            fns(),
+            Some(live(super::fixtures::server_view(), None)),
+            None,
+        ),
         "voice-custom-emoji" | "voice-emoji-suggestions" => {
             // No 1.0.0 reference: the server's own emoji in text, alone
             // (large), in a reaction and in the picker.
@@ -1330,7 +1586,12 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             });
         }
     }
-    if state.starts_with("share-") {
+    if state.starts_with("share-")
+        || matches!(
+            state,
+            "voice-share-reduced" | "voice-watching-lossy" | "voice-unstable"
+        )
+    {
         if let Some(frame) = screen_frame() {
             super::stage::put(BEN, frame);
         }
@@ -1348,6 +1609,25 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             "share-sharing-viewers" => {
                 let bar = screen.read(cx).bar().clone();
                 bar.update(cx, |b, cx| b.open_share(window, cx));
+            }
+            "voice-share-reduced" => {
+                let bar = screen.read(cx).bar().clone();
+                bar.update(cx, |b, cx| {
+                    b.open_share(window, cx);
+                    if let Some(panel) = b.share_panel() {
+                        panel.update(cx, |p, _| p.choose(1080, 60, false));
+                    }
+                });
+            }
+            "voice-unstable" => {
+                let bar = screen.read(cx).bar().clone();
+                bar.update(cx, |b, cx| {
+                    b.fixture_unstable(invid_core::community::Quality {
+                        ping: Some(310),
+                        loss: Some(7.),
+                    });
+                    cx.notify();
+                });
             }
             _ => {}
         }
@@ -1368,6 +1648,24 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         screen.update(cx, |s, cx| {
             s.open_ask(Ask::Channel("den".into()), window, cx)
         });
+    }
+    match state {
+        "voice-afk" => screen.update(cx, |s, cx| {
+            s.chat().update(cx, |c, cx| c.open_panel(Panel::Info, cx))
+        }),
+        "voice-afk-menu" | "voice-afk-menu-on" => screen.update(cx, |s, cx| {
+            let on = if state == "voice-afk-menu" {
+                "gaming"
+            } else {
+                "away"
+            };
+            let items = super::menus::channel_items(s, on, cx);
+            crate::ui::context_menu::open(point(px(120.), px(200.)), items, window, cx);
+        }),
+        "voice-afk-form" => screen.update(cx, |s, cx| {
+            s.open_ask(Ask::Channel("away".into()), window, cx)
+        }),
+        _ => {}
     }
     if matches!(state, "voice-stress" | "voice-stress-scroll") {
         let chat = screen.read(cx).chat().clone();
@@ -1406,6 +1704,66 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             });
         }
         chat.update(cx, |c, cx| c.arrange_for_test(state, window, cx));
+    }
+    if state == "voice-jump" {
+        let chat = screen.read(cx).chat().clone();
+        chat.update(cx, |c, cx| c.scroll_back_for_test(cx));
+    }
+    if matches!(state, "voice-image-sending" | "voice-image-failed") {
+        // Ben's picture, read from his computer, going up or refused.
+        let stage = if state == "voice-image-sending" {
+            crate::outbox::Stage::Uploading(42)
+        } else {
+            crate::outbox::Stage::Failed(Some("Too many requests, try again in 12 s.".into()))
+        };
+        let picture = gradient(1200, 800).map(|i| (std::path::PathBuf::from("lineup.png"), i));
+        let chat = screen.read(cx).chat().clone();
+        chat.update(cx, |c, cx| {
+            c.fixture_pending(
+                "lineup for tonight, **check the bracket**",
+                picture,
+                stage,
+                cx,
+            )
+        });
+    }
+    if state == "voice-link-preview" {
+        // The cards' pictures, as their thumbnails arrive.
+        let chat = screen.read(cx).chat().clone();
+        chat.update(cx, |c, _| {
+            if let Some(wide) = gradient(480, 252) {
+                c.fixture_picture(LINK_WIDE, invid_core::text::PREVIEW, wide);
+            }
+            if let Some(square) = solid(160, 160, [0x3a, 0x7a, 0x2a, 0xff]) {
+                c.fixture_picture(LINK_SMALL, invid_core::text::PREVIEW, square);
+            }
+        });
+    }
+    if state == "voice-link-preview-composer" {
+        // A link typed: its card above the box, ready to go with it.
+        let chat = screen.read(cx).chat().clone();
+        let card = invid_core::link_preview::Card {
+            url: "https://store.example.com/news/patch-12".into(),
+            title: "Patch 12: new maps, ranked changes and a fix for the long-standing audio bug".into(),
+            description: Some(
+                "Two new maps join the pool, ranked placements are shorter, and voice chat no longer cuts out after a round restart.".into(),
+            ),
+            site: Some("Example Games".into()),
+            image: Some(invid_core::link_preview::Thumbnail {
+                jpeg: Arc::new(Vec::new()),
+                width: 480,
+                height: 252,
+            }),
+        };
+        chat.update(cx, |c, cx| {
+            c.fixture_composer_card(
+                "patch notes are up https://store.example.com/news/patch-12",
+                card,
+                gradient(480, 252),
+                window,
+                cx,
+            )
+        });
     }
     if state == "voice-chat-formatting" {
         // One spoiler shown, the other still hidden.
@@ -1483,45 +1841,62 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             Toast::danger("Couldn't join the channel", "This channel is full."),
             cx,
         ),
+        // Every kind shown, the server's own lines and how people went.
+        "voice-log-server" => s.chat().update(cx, |c, cx| {
+            c.log_prefs.hidden.clear();
+            c.open_panel(Panel::Log, cx);
+        }),
         "voice-log" => s.chat().update(cx, |c, cx| {
             use invid_core::moderation::LogKind;
             c.open_panel(Panel::Log, cx);
             c.log_prefs.hidden = vec![LogKind::People, LogKind::Status];
             c.log_menu = true;
         }),
-        "voice-files-uploading" | "voice-files-failed" => {
+        "voice-files-uploading"
+        | "voice-files-finishing"
+        | "voice-files-queued"
+        | "voice-files-failed" => {
             s.open_ask(Ask::Files("files-room".into()), window, cx);
-            let upload = |key, name: &str, size, failure: Option<super::files::Failure>| {
-                super::files::Upload {
-                    key,
-                    channel: "files-room".into(),
-                    path: std::path::PathBuf::from(name),
-                    name: name.into(),
-                    size,
-                    done: 0.,
-                    failure,
-                }
+            let upload = |key, name: &str, size, done, started, finished| super::files::Upload {
+                key,
+                channel: "files-room".into(),
+                path: std::path::PathBuf::from(name),
+                name: name.into(),
+                size,
+                done,
+                failure: None,
+                started,
+                finished,
             };
-            if state == "voice-files-uploading" {
-                s.uploads = vec![upload(1, "notes.txt", 1_300, None)];
-            } else {
-                let limit = FileLimit {
-                    max_bytes: Some(1_048_576.),
-                    enabled: true,
-                };
-                s.uploads = vec![
-                    upload(
-                        1,
-                        "replay.bin",
-                        2_097_152,
-                        super::files::refusal(2_097_152, &limit),
-                    ),
-                    upload(2, "blank.txt", 0, super::files::refusal(0, &limit)),
-                ];
-                toast::show(
-                    Toast::done("Uploaded notes.txt", "It's in this channel's files."),
-                    cx,
-                );
+            match state {
+                "voice-files-uploading" => {
+                    s.uploads = vec![upload(1, "notes.txt", 1_300, 0.42, true, false)];
+                }
+                "voice-files-finishing" => {
+                    s.uploads = vec![upload(1, "notes.txt", 1_300, 1., true, false)];
+                }
+                "voice-files-queued" => {
+                    s.uploads = vec![
+                        upload(1, "notes.txt", 1_300, 1., true, true),
+                        upload(2, "replay.mp4", 5_242_880, 0.63, true, false),
+                        upload(3, "screenshot.png", 482_000, 0., false, false),
+                    ];
+                }
+                _ => {
+                    let limit = FileLimit {
+                        max_bytes: Some(1_048_576.),
+                        enabled: true,
+                    };
+                    let mut big = upload(1, "replay.bin", 2_097_152, 0., false, false);
+                    big.failure = super::files::refusal(2_097_152, &limit);
+                    let mut empty = upload(2, "blank.txt", 0, 0., false, false);
+                    empty.failure = super::files::refusal(0, &limit);
+                    s.uploads = vec![big, empty];
+                    toast::show(
+                        Toast::done("Uploaded notes.txt", "It's in this channel's files."),
+                        cx,
+                    );
+                }
             }
         }
         // Drags held still: the row being moved dimmed, where it would land,
@@ -1701,6 +2076,22 @@ fn stress_scroll(screen: Entity<VoiceScreen>, window: &mut Window) {
 }
 
 /// A picture of one colour (BGRA), for fixtures.
+/// A picture with a gradient, as a photo might be.
+fn gradient(width: u32, height: u32) -> Option<Arc<gpui::RenderImage>> {
+    let picture = image::RgbaImage::from_fn(width, height, |x, y| {
+        // BGRA, as the window draws it.
+        image::Rgba([
+            90,
+            (30 + y * 120 / height) as u8,
+            (40 + x * 180 / width) as u8,
+            255,
+        ])
+    });
+    Some(Arc::new(gpui::RenderImage::new([image::Frame::new(
+        picture,
+    )])))
+}
+
 fn solid(width: u32, height: u32, bgra: [u8; 4]) -> Option<Arc<gpui::RenderImage>> {
     let bytes = bgra
         .iter()

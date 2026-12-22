@@ -281,6 +281,8 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     })
     .await?;
     println!("Reordered");
+    afk(&mut a, &mut b, &mut c).await?;
+    println!("Afk");
     let initial = a.view.channels.clone();
     let create_group = Change::CreateCategory {
         name: "Fixture category".into(),
@@ -588,6 +590,17 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
             .is_empty()
     );
 
+    // b has the channel's Files dialog open before a uploads: its list must
+    // change on its own, without another listing.
+    b.feed
+        .voice(Command::WatchFiles(Some(fixture.file_channel.clone())));
+    b.until("the open files dialog's empty list", 12, |v| {
+        v.voice.files.as_ref().is_some_and(|f| {
+            f.channel == fixture.file_channel
+                && f.files.as_ref().is_some_and(|l| l.files.is_empty())
+        })
+    })
+    .await?;
     let content = b"shared channel file from the native desktop";
     let source = a._root.path().join("fixture-source.txt");
     std::fs::write(&source, content).unwrap();
@@ -598,29 +611,19 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
         progress: None,
     })
     .await?;
-    assert_eq!(
-        b.change(
-            b.view.channels.clone(),
-            20,
-            Change::ListFiles {
-                channel: fixture.file_channel.clone(),
-            }
-        )
-        .await?,
-        None
-    );
-    let listed = b
-        .view
-        .voice
-        .channel_change
-        .as_ref()
-        .unwrap()
-        .files
-        .as_ref()
-        .unwrap();
+    b.until("the upload to show in the open list", 12, |v| {
+        v.voice.files.as_ref().is_some_and(|f| {
+            f.channel == fixture.file_channel
+                && f.files.as_ref().is_some_and(|l| l.files.len() == 1)
+        })
+    })
+    .await?;
+    let listed = b.view.voice.files.as_ref().unwrap().files.as_ref().unwrap();
     assert_eq!(listed.files.len(), 1);
     let encrypted = listed.files[0].clone();
+    // The server stores the literal name `file`; people see the real one.
     assert_eq!(encrypted.name, "file");
+    assert_eq!(encrypted.display, "fixture-source.txt");
     assert!(!encrypted.meta.is_null());
     assert_eq!(encrypted.size, content.len() as u64 + 16);
     let mut wrong_uploader = encrypted.clone();
@@ -769,6 +772,17 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
         other => panic!("expected a kick, got {other:?}"),
     }
     println!("Kicked");
+    // A server that says how people went (`member.gone`) names who kicked
+    // them and why; others only show that they disconnected.
+    let gone = a.view.community.server.has("member.gone");
+    eprintln!("The server lists member.gone: {gone}");
+    let kicked = |line: &str| {
+        if gone {
+            line.starts_with("probe12 was kicked by ") && line.ends_with(": bye")
+        } else {
+            line == "probe12 disconnected"
+        }
+    };
     a.until("presence and server log entries", 20, |view| {
         view.board.log.entries.iter().any(|entry| {
             entry.kind == LogKind::Status && entry.line(0) == "probe13 was muted by an admin"
@@ -777,9 +791,26 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
             .log
             .entries
             .iter()
-            .any(|entry| entry.kind == LogKind::People && entry.line(0) == "probe12 disconnected")
+            .any(|entry| entry.kind == LogKind::People && kicked(&entry.line(0)))
     })
     .await?;
+    if gone {
+        a.until("the kicked member's presence", 20, |v| {
+            !v.members.iter().any(|m| m.id == victim)
+        })
+        .await?;
+        let lines: Vec<_> = a.view.board.log.entries.iter().map(|e| e.line(0)).collect();
+        assert!(
+            !lines.iter().any(|l| l == "probe12 disconnected"),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "probe12 was kicked by probe11: bye"),
+            "{lines:?}"
+        );
+    }
     println!("Logged");
     // Someone who simply leaves (closes the app) is logged too.
     c.feed.disconnect().await?;
@@ -791,8 +822,160 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
             .any(|entry| entry.kind == LogKind::People && entry.line(0) == "probe13 disconnected")
     })
     .await?;
+    if gone {
+        // The presence after `member.gone` adds no second line.
+        a.until("the leaver's presence", 20, |v| {
+            !v.members.iter().any(|m| m.id == third)
+        })
+        .await?;
+        let count = (a.view.board.log.entries.iter())
+            .filter(|e| e.line(0) == "probe13 disconnected")
+            .count();
+        assert_eq!(count, 1);
+    }
     println!("Left");
     a.feed.disconnect().await?;
+    Ok(())
+}
+
+/// The AFK channel (`channel.afk`), on servers that have it: the Admin
+/// makes one, a plain member may not. With `INVID_TEST_AFK_UNIT_MS` (a
+/// short test "minute"), a member who reported activity once and went
+/// quiet is moved there and told why, while one still reporting stays.
+async fn afk(a: &mut Peer, b: &mut Peer, c: &mut Peer) -> Result<(), Error> {
+    if !a.view.community.server.has("channel.afk") {
+        eprintln!("The server has no AFK channel; skipped.");
+        return Ok(());
+    }
+    let find = |v: &View, default: bool| {
+        v.channels.iter().find_map(|row| match row {
+            Row::Voice { id, details, .. }
+                if details.is_default == default && !details.has_password =>
+            {
+                Some(id.clone())
+            }
+            _ => None,
+        })
+    };
+    let (lobby, away) = (
+        find(&a.view, true).expect("a default channel"),
+        find(&a.view, false).expect("another voice channel"),
+    );
+    let make = |minutes| Change::UpdateChannel {
+        id: away.clone(),
+        edits: vec![ChannelEdit::Afk(true), ChannelEdit::AfkMinutes(minutes)],
+    };
+    assert_eq!(
+        b.change(b.view.channels.clone(), 901, make(2)).await?,
+        Some("You do not have permission to manage channels."),
+    );
+    assert_eq!(a.change(a.view.channels.clone(), 902, make(2)).await?, None);
+    let is_afk = |id: &str, minutes: u32| {
+        let id = id.to_owned();
+        move |v: &View| {
+            v.channels.iter().any(|row| {
+                matches!(row, Row::Voice { id: found, details, .. }
+                    if *found == id && details.afk == Some(minutes))
+            })
+        }
+    };
+    b.until("the AFK channel", 15, is_afk(&away, 2)).await?;
+    let unit = std::env::var("INVID_TEST_AFK_UNIT_MS")
+        .ok()
+        .and_then(|ms| ms.parse::<u64>().ok());
+    if let Some(unit) = unit {
+        let joined = |id: &str| {
+            let id = id.to_owned();
+            move |v: &View| v.voice.channel.as_deref() == Some(id.as_str())
+        };
+        b.feed.voice(Command::Join(lobby.clone(), None));
+        c.feed.voice(Command::Join(lobby.clone(), None));
+        b.until("b in voice", 30, joined(&lobby)).await?;
+        c.until("c in voice", 30, joined(&lobby)).await?;
+        // c reports once, then goes quiet; b keeps reporting.
+        c.feed.voice(Command::Activity);
+        let limit = Duration::from_millis(2 * unit);
+        let started = tokio::time::Instant::now();
+        let (quiet, busy) = (c.view.board.standing.me, b.view.board.standing.me);
+        let moved = |v: &View, who: u64| {
+            v.members
+                .iter()
+                .any(|m| m.id == who && m.channel_id.as_deref() == Some(away.as_str()))
+        };
+        loop {
+            b.feed.voice(Command::Activity);
+            let _ = tokio::time::timeout(Duration::from_millis(unit / 4), a.feed.next())
+                .await
+                .map(|update| {
+                    if let Some(Update::Ready(view)) = update {
+                        a.view = view;
+                    }
+                });
+            if moved(&a.view, quiet) {
+                break;
+            }
+            assert!(
+                started.elapsed() < limit * 10 + Duration::from_secs(20),
+                "the quiet member was never moved"
+            );
+        }
+        assert!(started.elapsed() >= limit, "moved before the timeout");
+        assert!(!moved(&a.view, busy), "the active member was moved");
+        let says = |v: &View, line: &str| {
+            v.board
+                .log
+                .entries
+                .iter()
+                .any(|e| e.kind == LogKind::Moves && e.line(0) == line)
+        };
+        let away_name = a
+            .view
+            .channels
+            .iter()
+            .find_map(|row| match row {
+                Row::Voice { id, name, .. } if *id == away => Some(name.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let theirs = format!("probe13 was moved to {away_name}: away too long");
+        a.until("the AFK move in the server log", 15, |v| says(v, &theirs))
+            .await?;
+        let own = format!("You were moved to {away_name} for being away");
+        c.until("c told why it was moved", 15, |v| says(v, &own))
+            .await?;
+        // Another stretch past the limit: still reporting, still here.
+        for _ in 0..8 {
+            b.feed.voice(Command::Activity);
+            tokio::time::sleep(Duration::from_millis(unit / 2)).await;
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(500), async {
+            while let Some(Update::Ready(view)) = a.feed.next().await {
+                a.view = view;
+            }
+        })
+        .await;
+        assert!(!moved(&a.view, busy), "the active member was moved");
+        for peer in [&mut *b, &mut *c] {
+            peer.feed.voice(Command::Leave);
+            peer.until("out of voice", 20, |v| v.voice.channel.is_none())
+                .await?;
+        }
+        eprintln!("AFK: the quiet member was moved, the active one stayed.");
+    } else {
+        eprintln!("INVID_TEST_AFK_UNIT_MS unset: the AFK move wasn't waited for.");
+    }
+    // Stop using it, so the checks that follow see plain channels.
+    let stop = Change::EditChannel {
+        id: away.clone(),
+        edit: ChannelEdit::Afk(false),
+    };
+    assert_eq!(a.change(a.view.channels.clone(), 903, stop).await?, None);
+    b.until("no AFK channel", 15, |v| {
+        v.channels
+            .iter()
+            .all(|row| !matches!(row, Row::Voice { details, .. } if details.afk.is_some()))
+    })
+    .await?;
     Ok(())
 }
 

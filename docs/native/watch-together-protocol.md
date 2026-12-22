@@ -88,6 +88,32 @@ Leaving or changing voice channel, or disconnecting, acts as `watch.leave`. If a
 - `atMs` is the server clock when `positionMs` was true. While `playing`, the current position is `positionMs + (now - atMs)`.
 - `nowMs` is the server clock when the event was sent, so apps can estimate their clock offset.
 
+### `watch.sync`
+
+```json
+{ "event": "watch.sync", "channelId": "12", "itemId": "w7", "playing": true,
+  "positionMs": 63000, "atMs": 1766300000000, "nowMs": 1766300010123 }
+```
+
+- Feature flag: `watch.sync` (servers later than 1.5.1). Every 10 seconds while something plays, to every session in the voice channel. Not sent while paused or with nothing current.
+- `positionMs`, `atMs` and `nowMs` mean what they do in `watch.state`; `itemId` is the current item's `id` and `playing` is always true.
+
+How the desktop uses it (`core/src/watch.rs`):
+- It is a fresh reading of the server's clock (`nowMs`), taken like the one in every `watch.state`, and the position of the current item.
+- The position is passed over when `itemId` isn't the current item, when the session held is paused, when this device's own play, pause or seek is still waiting for its answer, and when the state held is newer (its `atMs` is later than the sync's). The clock reading is kept in each case.
+- Servers without the feature: the desktop works as with it, from `watch.state` alone.
+
+### Keeping the players in step (desktop)
+
+These need no help from the server, so they work with every server that has `watch`.
+
+- **Clock.** Each `nowMs` (from `watch.state` and `watch.sync`) is a reading of the server's clock that arrived some time after it was taken. The desktop keeps the readings of the last 30 seconds and uses the least delayed one (the largest `nowMs - local time`), plus half the media connection's smoothed round trip (the engine's figure; the server's `quality` ping of this person until the engine has one; 0 before either). A reading more than a second below the best kept means this computer's clock was set forward, and the older readings are dropped.
+- **Drift.** Where the player should be is `positionMs + (server now - atMs)`. A viewer's player may be 0.75 seconds off. Between that and 3 seconds it plays a little faster or slower until it has caught up: the speed nearest normal that the video offers (YouTube usually offers 0.75 and 1.25) that catches up within 20 seconds, then normal speed again. SoundCloud's player can't change speed, so it jumps. Further than 3 seconds off, it jumps.
+- **After a change.** Drift counts 3 seconds after the player was changed (an item loaded, play, pause, a jump). A jump that doesn't hold doubles the wait, up to 24 seconds, so a player that can't keep up isn't sent jumping over and over. Where a jump lands says how long the player takes to resume, and the next jump aims that much further ahead (at most 2 seconds).
+- **Buffering.** The player tells buffering apart from playing. Drift doesn't count while it buffers. When a player that stalled on its own plays again, it is brought back at once, without the 3-second wait; buffering after the app's own jump waits as usual. The server is told nothing about buffering.
+- **The person in control.** Their player is the session's reference. It is never sped up or slowed down, and it jumps only when it is more than 1.5 seconds off, as before.
+- **The person's own changes.** A jump of more than 2 seconds in the player that the app didn't ask for is still the person seeking, at whatever speed the player runs.
+
 ### `watch.notice`
 
 ```json

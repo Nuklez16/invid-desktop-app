@@ -31,10 +31,13 @@ pub async fn run(
         global_shortcuts::{BindShortcutsOptions, GlobalShortcuts, NewShortcut},
     };
     use futures_util::{FutureExt, StreamExt, select_biased};
-    if let Ok(id) = ashpd::AppID::try_from("au.invid.desktop") {
-        let _ = ashpd::register_host_app(id).await;
-    }
-    let Ok(proxy) = GlobalShortcuts::new().await else {
+    // The connection registered under the app's ID: GPUI's own has made
+    // requests already, so the portal won't register it.
+    let proxy = match invid_core::share::portal_connection().await {
+        Some(connection) => GlobalShortcuts::with_connection(connection).await,
+        None => GlobalShortcuts::new().await,
+    };
+    let Ok(proxy) = proxy else {
         return bound(Bound::Unavailable);
     };
     let Ok(session) = proxy.create_session(CreateSessionOptions::default()).await else {

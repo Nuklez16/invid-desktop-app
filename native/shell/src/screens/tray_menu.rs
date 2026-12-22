@@ -217,8 +217,13 @@ impl Render for TrayMenu {
             .gap(sp(2.))
             .w(sp(WIDTH))
             .size_full()
-            .p(sp(6.))
-            .border_1()
+            .relative()
+            .pt(sp(7.))
+            .pb(sp(6.))
+            .px(sp(6.))
+            .border_l_1()
+            .border_r_1()
+            .border_b_1()
             .border_color(theme::CONTROL_BORDER)
             .bg(theme::SURFACE)
             .text_color(theme::TEXT)
@@ -272,6 +277,21 @@ impl Render for TrayMenu {
                     ),
             )
             .children(rows)
+            // The top edge is drawn by hand, not with `border_t`: the hidden
+            // title bar gives the client area the window's whole top frame
+            // (gpui's WM_NCCALCSIZE keeps `rgrc[0].top`), and on Windows the
+            // first row is not reliably shown as a layout border. The 1px
+            // line is a child at the first row, and the top padding is one
+            // more than the bottom's so the content sits where it did.
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(sp(1.))
+                    .bg(theme::CONTROL_BORDER),
+            )
     }
 }
 

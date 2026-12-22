@@ -31,6 +31,8 @@ pub struct VoiceBar {
     session: Entity<VoiceSession>,
     menu: bool,
     share: Option<Entity<SharePanel>>,
+    /// "Unstable connection" under the channel's name.
+    unstable: model::Unstable,
     _observe: Subscription,
 }
 
@@ -46,13 +48,26 @@ impl VoiceBar {
             if live_view(s).is_none_or(|v| v.voice.channel.is_none()) {
                 this.menu = false;
             }
+            // The engine's figures come every second while in voice.
+            let own = live_view(s).and_then(model::own_quality);
+            this.unstable.observe(own, std::time::Instant::now());
             cx.notify();
         });
         Self {
             session,
             menu: false,
             share: None,
+            unstable: Default::default(),
             _observe: observe,
+        }
+    }
+
+    /// Previews: the notice as if the connection had been poor for 5 s.
+    pub fn fixture_unstable(&mut self, q: invid_core::community::Quality) {
+        let start = std::time::Instant::now();
+        for s in 0..=5 {
+            self.unstable
+                .observe(Some(q), start + std::time::Duration::from_secs(s));
         }
     }
 
@@ -131,6 +146,15 @@ impl VoiceBar {
             model::find_channel(&v.channels, id).map(|c| c.name.to_owned())
         });
         let in_voice = channel.is_some();
+        // Nobody can talk in the AFK channel (`channel.afk`).
+        let in_afk = view.is_some_and(|v| {
+            v.community.server.has("channel.afk")
+                && v.voice
+                    .channel
+                    .as_deref()
+                    .and_then(|id| model::find_channel(&v.channels, id))
+                    .is_some_and(|c| c.details.afk.is_some())
+        });
         let voice_off = view.is_some_and(|v| v.community.service != Service::Running);
         let elsewhere = view.and_then(|v| {
             if v.voice.channel.is_some() {
@@ -142,6 +166,12 @@ impl VoiceBar {
         let joining = voice.is_some_and(|v| v.joining || (v.channel.is_some() && !v.secured));
         let waiting = phase.is_some() || voice_off || joining;
         let on = in_voice && !waiting;
+        // Your own connection has been poor for 5 s: the icon turns amber
+        // and the name has "Unstable connection" under it, the figures on
+        // hover.
+        let unstable = (self.unstable.shown() && on && !lost)
+            .then(|| self.unstable.last.as_ref().map(model::unstable_text))
+            .flatten();
         let where_ = model::voice_bar_where(
             lost,
             phase.as_ref(),
@@ -189,14 +219,16 @@ impl VoiceBar {
         let media_on = voice.is_some_and(|v| v.secured && v.channel.is_some());
         let icon_colour = if lost {
             theme::DANGER_TEXT
-        } else if waiting {
+        } else if waiting || unstable.is_some() {
             theme::WARN
         } else if on {
             theme::ONLINE
         } else {
             theme::TEXT_3
         };
-        let mic_label = if server_muted {
+        let mic_label = if in_afk {
+            "Nobody can talk in the AFK channel"
+        } else if server_muted {
             "Muted by an admin"
         } else if muted {
             "Unmute microphone"
@@ -243,19 +275,42 @@ impl VoiceBar {
             )
             .child(
                 div()
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_size(theme::TEXT_BODY)
-                    .line_height(theme::sp(21.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::TEXT)
-                    .child(if pending_mode {
-                        format!("{where_} · Rejoin for new audio mode")
-                    } else if let Some(mode) = audio_label {
-                        format!("{where_} · {mode} audio")
-                    } else {
-                        where_
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(theme::TEXT_BODY)
+                            .line_height(theme::sp(21.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::TEXT)
+                            .child(if pending_mode {
+                                format!("{where_} · Rejoin for new audio mode")
+                            } else if let Some(mode) = audio_label {
+                                format!("{where_} · {mode} audio")
+                            } else {
+                                where_
+                            }),
+                    )
+                    .when_some(unstable, |d, why| {
+                        d.child(
+                            div()
+                                .id("voicebar-unstable")
+                                .min_w_0()
+                                .truncate()
+                                .text_size(theme::TEXT_META)
+                                .line_height(theme::sp(15.))
+                                .text_color(theme::WARN)
+                                .role(gpui::Role::Status)
+                                .aria_label(SharedString::from(format!(
+                                    "Unstable connection. {why}"
+                                )))
+                                .tooltip(crate::ui::tooltip(why))
+                                .child("Unstable connection"),
+                        )
                     }),
             )
             .when(sharing, |d| {
@@ -301,9 +356,9 @@ impl VoiceBar {
         };
         let mic = off(
             IconButton::new("voicebar-mic", "mic", mic_label),
-            muted || server_muted,
+            muted || server_muted || in_afk,
         )
-        .disabled(server_muted || lost)
+        .disabled(server_muted || lost || in_afk)
         .on_click(cx.listener(|this, _, _, cx| {
             this.session.read(cx).toggle(Toggle::Mute);
         }));

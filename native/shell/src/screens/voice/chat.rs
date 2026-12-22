@@ -152,7 +152,9 @@ impl Pick {
     }
 }
 
+mod pending;
 mod poll;
+pub mod preview;
 
 /// The unread line: where reading had got to when the channel's text was
 /// opened, kept while the read marker moves on as messages are read.
@@ -207,9 +209,21 @@ pub struct Chat {
     /// A draft just put back in the box: not typing, so not told.
     restored: Option<String>,
     files: Vec<PathBuf>,
-    /// The message being sent: the box as it was, and the core's count of
+    /// An edit being saved: the box as it was, and the core's count of
     /// finished sends then. The box keeps its text until the server has it.
     outgoing: Option<(String, u64)>,
+    /// New messages on their way, per server and channel.
+    outbox: pending::Outboxes,
+    /// The link preview for the link being written.
+    composing: preview::Composing,
+    /// × took the edited message's link preview away.
+    edit_preview_removed: bool,
+    /// Link previews were shown when the list was last measured.
+    previews_on: bool,
+    /// How many pending rows the list holds after the messages, and their
+    /// shape when last measured (`pending_shape`).
+    pending_rows: usize,
+    pending_seen: u64,
     hovered: crate::ui::context_menu::MessageHover<u64>,
     pub panel: Option<Panel>,
     menu: bool,
@@ -258,6 +272,9 @@ pub struct Chat {
     pub(super) log_menu: bool,
     /// Entries up to this one were cleared from the panel.
     pub(super) log_cleared: u64,
+    /// The Server log `log_seen` and `log_cleared` are about. A reconnect
+    /// that carries the log on keeps them.
+    log_source: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -365,6 +382,12 @@ impl Chat {
             write: Write::New,
             files: Vec::new(),
             outgoing: None,
+            outbox: Default::default(),
+            composing: Default::default(),
+            edit_preview_removed: false,
+            previews_on: crate::link_previews::enabled(cx),
+            pending_rows: 0,
+            pending_seen: 0,
             hovered: Default::default(),
             panel: None,
             menu: false,
@@ -394,6 +417,7 @@ impl Chat {
             log_prefs: Default::default(),
             log_menu: false,
             log_cleared: 0,
+            log_source: 0,
             _subscriptions: subscriptions,
         };
         if let Some(prefs) = this.session.read(cx).profile().map(|p| p.log_preferences()) {
@@ -423,10 +447,15 @@ impl Chat {
         };
         if self.connection.follow(view.voice.connection) {
             self.notices_seen.borrow_mut().clear();
-            self.log_seen = 0;
-            self.log_cleared = 0;
             // A new connection never brings back an unread line.
             self.unread_line = UnreadLine::Off;
+        }
+        // A new log numbers from 1 again. A reconnect that carried the log
+        // on keeps what was seen and cleared of it.
+        if self.log_source != view.board.log.source {
+            self.log_source = view.board.log.source;
+            self.log_seen = 0;
+            self.log_cleared = 0;
         }
         // The log open counts nothing: what it lists is seen.
         if self.panel == Some(Panel::Log) {
@@ -447,7 +476,11 @@ impl Chat {
         } else {
             Arc::new(Vec::new())
         };
-        if open != self.shown || server != self.server {
+        let switched = open != self.shown || server != self.server;
+        if !switched {
+            self.track_sends(session, &messages);
+        }
+        if switched {
             let key = |server: &Option<String>, channel: Option<String>| {
                 Some((server.clone()?, channel?))
             };
@@ -476,6 +509,7 @@ impl Chat {
             self.audio = None;
             self.unseen = 0;
             self.list.reset(messages.len() + 1);
+            self.pending_rows = 0;
             self.list.set_follow_mode(gpui::FollowMode::Tail);
         } else if !Arc::ptr_eq(&messages, &self.messages) {
             let old = &self.messages;
@@ -496,8 +530,9 @@ impl Chat {
                 }
                 let below = messages.len() - old.len() - added_above;
                 if below > 0 {
-                    self.list
-                        .splice(self.list.item_count()..self.list.item_count(), below);
+                    // After the messages, before any pending rows.
+                    let end = 1 + added_above + old.len();
+                    self.list.splice(end..end, below);
                 }
             } else if messages.len() >= old.len()
                 && old.iter().zip(messages.iter()).all(|(a, b)| a.id == b.id)
@@ -507,15 +542,32 @@ impl Chat {
                 self.list.splice(1..n + 1, n);
                 if below > 0 {
                     self.list.splice(n + 1..n + 1, below);
+                    // One's own messages, sent from here, are not news.
+                    let theirs = messages[n..].iter().filter(|m| !m.mine).count();
                     if !self.list.is_following_tail() {
-                        self.unseen += below;
+                        self.unseen += theirs;
                     }
                 }
             } else {
                 self.list.reset(messages.len() + 1);
+                self.pending_rows = 0;
             }
         }
         self.messages = messages;
+        if switched {
+            let session = self.session.clone();
+            let messages = self.messages.clone();
+            self.track_sends(session.read(cx), &messages);
+        }
+        // Pending rows sit after the messages: measured again whenever one
+        // comes, goes or changes stage.
+        let (rows, shape) = (self.pending_count(), self.pending_shape());
+        if rows != self.pending_rows || shape != self.pending_seen {
+            let at = 1 + self.messages.len();
+            self.list.splice(at..at + self.pending_rows, rows);
+            self.pending_rows = rows;
+            self.pending_seen = shape;
+        }
         self.place_unread_line(cx);
         self.sent(cx);
         self.mark_seen(cx);
@@ -661,6 +713,7 @@ impl Chat {
                 .then(|| self.kept_draft.take())
                 .flatten();
             self.write = Write::New;
+            self.edit_preview_removed = false;
             self.files.clear();
             self.typing_sent = None;
             // The box no longer starting with the text sent means it was
@@ -734,6 +787,7 @@ impl Chat {
     /// Stops replying or editing. An edit puts back what was in the box
     /// before it began.
     fn cancel_write(&mut self, cx: &mut Context<Self>) {
+        self.edit_preview_removed = false;
         if matches!(self.write, Write::Edit(_)) {
             let draft = self.kept_draft.take().unwrap_or_default();
             self.composer.update(cx, |f, cx| f.set_value(&draft, cx));
@@ -823,6 +877,7 @@ impl Chat {
         match event {
             FieldEvent::Changed => {
                 self.update_picker(cx);
+                self.preview_typed(cx);
                 let now = Instant::now();
                 let value = self.composer.read(cx).value();
                 let restored = self.restored.take().is_some_and(|r| r == value);
@@ -978,9 +1033,6 @@ impl Chat {
         let Some(view) = session.connected_view() else {
             return;
         };
-        if view.text.sending {
-            return;
-        }
         if !self.files.is_empty() && !view.text.can_attach {
             toast::show(
                 Toast::danger("Couldn't send", "You can't attach files in this channel."),
@@ -988,15 +1040,47 @@ impl Chat {
             );
             return;
         }
-        let command = if self.files.is_empty() {
-            Command::WriteText(channel, body, self.write)
-        } else {
-            Command::Attach(channel, body, self.write, self.files.clone())
+        let reply = match self.write {
+            // An edit keeps the box until the server has it.
+            Write::Edit(_) => {
+                if view.text.sending {
+                    return;
+                }
+                let id = match self.write {
+                    Write::Edit(id) => id,
+                    _ => 0,
+                };
+                let had_preview = self
+                    .messages
+                    .iter()
+                    .any(|m| m.id == id && m.preview.is_some());
+                let command = if self.edit_preview_removed && had_preview {
+                    Command::RemovePreview { channel, id, body }
+                } else if self.files.is_empty() {
+                    Command::WriteText(channel, body, self.write)
+                } else {
+                    Command::Attach(channel, body, self.write, self.files.clone())
+                };
+                self.outgoing = Some((typed, view.text.completed));
+                session.send(command);
+                cx.notify();
+                return;
+            }
+            Write::Reply(id) => Some(id),
+            Write::New => None,
         };
-        self.outgoing = Some((typed, view.text.completed));
-        session.send(command);
-        self.list.set_follow_mode(gpui::FollowMode::Tail);
+        if self.server.is_none() {
+            return;
+        }
+        // A new message or reply: the box empties at once and the message
+        // shows as pending at the end of the chat, so it can't go twice.
+        let files = std::mem::take(&mut self.files);
+        let preview = self.take_preview(&body, cx);
+        self.write = Write::New;
+        self.typing_sent = None;
+        self.composer.update(cx, |f, cx| f.clear(cx));
         self.forget_unread_line(cx);
+        self.post(channel, body, reply, files, None, preview, cx);
         cx.notify();
     }
 
@@ -1241,10 +1325,19 @@ impl Chat {
                     if matches!(c.write, Write::Reply(_)) {
                         c.write = Write::New;
                     }
-                    c.session
-                        .read(cx)
-                        .send(Command::SendVoice(channel, mode, voice));
-                    c.list.set_follow_mode(gpui::FollowMode::Tail);
+                    let reply = match mode {
+                        Write::Reply(id) => Some(id),
+                        _ => None,
+                    };
+                    c.post(
+                        channel,
+                        String::new(),
+                        reply,
+                        Vec::new(),
+                        Some(voice),
+                        Default::default(),
+                        cx,
+                    );
                     cx.notify();
                 }
                 Some(_) => toast::show(
@@ -1372,6 +1465,7 @@ impl Chat {
                 self.kept_draft = Some(self.composer.read(cx).value().to_owned());
             }
             self.write = Write::Edit(m.id);
+            self.edit_preview_removed = false;
             self.composer.update(cx, |f, cx| f.set_value(body, cx));
             window.focus(&self.composer.focus_handle(cx), cx);
             cx.notify();
@@ -1429,6 +1523,20 @@ impl Chat {
                     edit.update(cx, |c, cx| c.edit(&message, w, cx))
                 })
                 .icon("edit"),
+            );
+        }
+        if m.mine
+            && m.preview.is_some()
+            && crate::link_previews::enabled(cx)
+            && matches!(m.content, Content::Text { verified: true, .. })
+        {
+            let remove = this.clone();
+            let message = m.clone();
+            items.push(
+                Item::action("Remove preview", move |_, cx| {
+                    remove.update(cx, |c, cx| c.remove_preview(&message, cx))
+                })
+                .icon("link_off"),
             );
         }
         if !self.selection.is_empty() {
@@ -2150,6 +2258,9 @@ impl Chat {
         if item == 0 {
             return self.start(cx);
         }
+        if item > self.messages.len() {
+            return self.pending_line(item - 1 - self.messages.len(), cx);
+        }
         let line = self.message_line(item, cx);
         match self.messages.get(item - 1) {
             Some(m) => self.fresh.wrap(&m.id.to_string(), line, cx),
@@ -2418,6 +2529,7 @@ impl Chat {
                         .child(words),
                 )
         });
+        let link_card = self.message_card(m, cx);
         let attachments = self.attachments(m, cx);
         let poll = m.poll.as_ref().map(|p| self.poll_card(m, p, &view, cx));
         let reactions = self.reactions(m, &view, cx);
@@ -2565,6 +2677,7 @@ impl Chat {
                             // A poll's card says its question.
                             .when(poll.is_none(), |d| d.child(text))
                             .children(poll)
+                            .children(link_card)
                             .children(attachments)
                             .children(reactions),
                     ),
@@ -3268,7 +3381,6 @@ impl Chat {
             at,
             total,
             duration: Some(info.duration_ms as f64 / 1000.).filter(|d| *d > 0.),
-            sending: None,
         };
         let this = cx.entity().downgrade();
         shared::note(
@@ -3711,6 +3823,16 @@ impl Chat {
         cx.notify();
     }
 
+    /// Scrolls the list back from its newest message (previews: voice-jump).
+    #[cfg(any(test, feature = "preview"))]
+    pub(super) fn scroll_back_for_test(&mut self, cx: &mut Context<Self>) {
+        self.list.scroll_to(gpui::ListOffset {
+            item_ix: 20,
+            offset_in_item: gpui::px(0.),
+        });
+        cx.notify();
+    }
+
     /// Puts `text` in the message box as if typed, opening any picker
     /// (previews).
     #[cfg(any(test, feature = "preview"))]
@@ -3978,6 +4100,7 @@ impl Chat {
                 cx.listener(|this, _, window, cx| this.finish_recording(window, cx)),
             )
         });
+        let link_card = self.composer_card(cx);
         let tray = (!self.files.is_empty()).then(|| {
             let mut tray = div()
                 .flex()
@@ -4097,6 +4220,7 @@ impl Chat {
                         .inset_0()
                     })
                     .children(picker)
+                    .children(link_card)
                     .children(tray)
                     .children(recording)
                     .child(
@@ -4234,6 +4358,14 @@ impl DisabledIf for IconButton {
 impl Render for Chat {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.shift.apply(&self.list, window);
+        // Link previews turned on or off: every message is measured again.
+        let previews = crate::link_previews::enabled(cx);
+        if previews != self.previews_on {
+            self.previews_on = previews;
+            let n = self.messages.len();
+            self.list.splice(1..n + 1, n);
+            self.composing = Default::default();
+        }
         let session = self.session.read(cx);
         let Some(view) = session.connected_view().cloned() else {
             return div().into_any_element();
@@ -4281,44 +4413,15 @@ impl Render for Chat {
         })
         .size_full();
         let unseen = self.unseen;
-        let jump = (!self.list.is_following_tail() && !self.messages.is_empty()).then(|| {
-            div()
-                .id("vjump")
-                .keyboard()
-                .absolute()
-                .bottom(theme::sp(8.))
-                .left(theme::sp(16.))
-                .right(theme::sp(16.))
-                .flex()
-                .items_center()
-                .justify_between()
-                .h(theme::sp(28.))
-                .px(theme::sp(12.))
-                .rounded(theme::RADIUS_PANEL)
-                .bg(if unseen > 0 {
-                    theme::ACCENT
-                } else {
-                    theme::RAISED
-                })
-                .text_size(theme::TEXT_META)
-                .font_weight(FontWeight::SEMIBOLD)
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
+        let jump = (!self.messages.is_empty() && crate::ui::jump_pill::wanted(&self.list, unseen))
+            .then(|| {
+                crate::ui::JumpPill::new("vjump", unseen).on_click(cx.listener(|this, _, _, cx| {
                     this.list.set_follow_mode(gpui::FollowMode::Tail);
                     this.list.scroll_to_end();
                     this.unseen = 0;
                     cx.notify();
                 }))
-                .child(if unseen > 0 {
-                    format!(
-                        "{unseen} new {}",
-                        if unseen == 1 { "message" } else { "messages" }
-                    )
-                } else {
-                    "You're viewing older messages".into()
-                })
-                .child("Jump to present")
-        });
+            });
         let composer = self.composer_box(&view, window, cx);
         let notices = self.watch_notices(&view, &shown, cx);
         let composer = div().flex().flex_col().children(notices).child(composer);
@@ -4931,6 +5034,67 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_reconnect_that_carries_the_log_keeps_what_was_seen_and_cleared(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        let entry = |seq| invid_core::moderation::LogEntry {
+            seq,
+            at: 0,
+            kind: invid_core::moderation::LogKind::Server,
+            icon: "link",
+            who: None,
+            text: "Reconnected to Test".into(),
+        };
+        let reconnect = |chat: &Entity<Chat>, cx: &mut VisualTestContext, source: Option<u64>| {
+            chat.update(cx, |c, cx| {
+                c.session.update(cx, |s, cx| {
+                    let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+                    view.voice.connection += 1;
+                    let log = &mut view.board.log;
+                    let entries = std::sync::Arc::make_mut(&mut log.entries);
+                    match source {
+                        // Carried on: the same numbers go on.
+                        None => {
+                            let next = entries.back().map_or(1, |e| e.seq + 1);
+                            entries.push_back(entry(next));
+                        }
+                        // A new log starts from 1.
+                        Some(source) => {
+                            log.source = source;
+                            entries.clear();
+                            entries.push_back(entry(1));
+                        }
+                    }
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+        };
+        let last = chat.read_with(cx, |c, cx| c.last_log(cx));
+        assert!(last > 0);
+        chat.update(cx, |c, cx| {
+            c.log_seen = last as usize;
+            c.clear_log(cx);
+        });
+        reconnect(&chat, cx, None);
+        let counted = |c: &Chat, cx: &App| {
+            let view = c.session.read(cx).connected_view().unwrap();
+            (view.board.log.entries.iter())
+                .filter(|e| e.seq as usize > c.log_seen && c.log_shows(e))
+                .count()
+        };
+        chat.read_with(cx, |c, cx| {
+            assert_eq!((c.log_seen, c.log_cleared), (last as usize, last));
+            // Only the reconnect's own line is new and listed.
+            assert_eq!(counted(c, cx), 1);
+        });
+        reconnect(&chat, cx, Some(999));
+        chat.read_with(cx, |c, cx| {
+            assert_eq!((c.log_seen, c.log_cleared), (0, 0));
+            assert_eq!(counted(c, cx), 1);
+        });
+    }
+
+    #[gpui::test]
     fn pin_panel_only_offers_unpin_to_managers_and_keeps_draft(cx: &mut TestAppContext) {
         let (chat, cx) = open(cx);
         cx.simulate_input("unfinished message");
@@ -5087,25 +5251,226 @@ mod tests {
         }
     }
 
+    /// The new messages asked to be sent so far, as the core got them.
+    fn posts(chat: &Entity<Chat>, cx: &mut VisualTestContext) -> Vec<invid_core::text::Post> {
+        chat.read_with(cx, |c, cx| c.session.read(cx).posts.borrow().clone())
+    }
+
+    /// Where the channel's pending messages are, oldest first.
+    fn stages(chat: &Entity<Chat>, cx: &mut VisualTestContext) -> Vec<crate::outbox::Stage> {
+        chat.read_with(cx, |c, _| {
+            c.pending_here()
+                .map(|out| out.items().iter().map(|p| p.stage.clone()).collect())
+                .unwrap_or_default()
+        })
+    }
+
+    /// The core says what became of the message sent as `nonce`.
+    fn heard(
+        chat: &Entity<Chat>,
+        nonce: u64,
+        now: invid_core::text::Sending,
+        cx: &mut VisualTestContext,
+    ) {
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, cx| {
+                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                Arc::make_mut(&mut text.sends).insert(nonce, now);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+    }
+
+    /// One's own message `id` arrives in the channel.
+    fn arrives(chat: &Entity<Chat>, id: u64, body: &str, cx: &mut VisualTestContext) {
+        use super::super::fixtures::{BEN, message};
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, cx| {
+                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                Arc::make_mut(&mut text.messages).push(message(id, (BEN, "ben"), body, 0, false));
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+    }
+
+    /// The list's rows: the start row, the messages, then pending rows.
+    fn rows_match(chat: &Entity<Chat>, cx: &mut VisualTestContext) {
+        chat.read_with(cx, |c, _| {
+            assert_eq!(
+                c.list.item_count(),
+                1 + c.messages.len() + c.pending_count(),
+                "one row for each message and each pending one"
+            );
+        });
+    }
+
+    /// A small picture on disk to attach.
+    fn picture_file() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.png");
+        image::RgbaImage::from_pixel(40, 30, image::Rgba([200, 30, 60, 255]))
+            .save(&path)
+            .unwrap();
+        (dir, path)
+    }
+
     #[gpui::test]
-    fn enter_sends_and_the_text_stays_until_it_went(cx: &mut TestAppContext) {
+    fn enter_empties_the_box_and_shows_the_message_pending(cx: &mut TestAppContext) {
+        use crate::outbox::Stage;
+        use invid_core::text::Sending;
         let (chat, cx) = open(cx);
-        cx.simulate_input("hello there");
+        let (_dir, path) = picture_file();
+        chat.update(cx, |c, cx| {
+            c.files.push(path.clone());
+            cx.notify();
+        });
+        cx.simulate_input("look at this");
         cx.simulate_keystrokes("enter");
-        assert_eq!(sent(&chat, cx), [("hello there".into(), Write::New)]);
-        assert_eq!(text(&chat, cx), "hello there");
-        finish(&chat, false, cx);
-        assert_eq!(text(&chat, cx), "hello there");
-        cx.simulate_keystrokes("enter");
-        assert_eq!(sent(&chat, cx).len(), 2);
-        finish(&chat, true, cx);
+        // The box is empty at once: the text and the file's chip.
         assert_eq!(text(&chat, cx), "");
-        // Shift+Enter starts a line instead, and an empty box sends nothing.
+        assert!(chat.read_with(cx, |c, _| c.files.is_empty()));
+        let sent = posts(&chat, cx);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].body, "look at this");
+        assert_eq!(sent[0].paths, [path]);
+        // Enter again has nothing to send.
         cx.simulate_keystrokes("enter");
-        cx.simulate_input("a");
-        cx.simulate_keystrokes("shift-enter");
-        assert_eq!(text(&chat, cx), "a\n");
-        assert_eq!(sent(&chat, cx).len(), 2);
+        assert_eq!(posts(&chat, cx).len(), 1);
+        // The pending row, with the picture read from the file.
+        frame(cx);
+        assert_eq!(stages(&chat, cx), [Stage::Uploading(0)]);
+        rows_match(&chat, cx);
+        let decoded = chat.read_with(cx, |c, _| {
+            c.pending_here().unwrap().items()[0].draft.files[0]
+                .image
+                .clone()
+        });
+        let decoded = decoded.expect("the picture decoded for the pending row");
+        assert!(cx.debug_bounds("pending-picture").is_some());
+        // How far it has got.
+        let nonce = sent[0].nonce;
+        heard(&chat, nonce, Sending::Uploading(42), cx);
+        assert_eq!(stages(&chat, cx), [Stage::Uploading(42)]);
+        heard(&chat, nonce, Sending::Confirming, cx);
+        assert_eq!(stages(&chat, cx), [Stage::Confirming]);
+        // Taken, but not listed yet: still pending, so nothing blinks.
+        heard(&chat, nonce, Sending::Sent(900), cx);
+        assert_eq!(stages(&chat, cx), [Stage::Sent]);
+        rows_match(&chat, cx);
+        // The message arrives in its place: one row, and its picture is the
+        // one already decoded.
+        let before = chat.read_with(cx, |c, _| c.messages.len());
+        arrives(&chat, 900, "look at this", cx);
+        frame(cx);
+        assert!(stages(&chat, cx).is_empty());
+        chat.read_with(cx, |c, _| {
+            assert_eq!(c.messages.len(), before + 1);
+            assert_eq!(c.messages.iter().filter(|m| m.id == 900).count(), 1);
+            assert!(matches!(
+                c.pictures.get(&(900, 0)),
+                Some(Picture::Ready(i)) if Arc::ptr_eq(i, &decoded)
+            ));
+        });
+        rows_match(&chat, cx);
+        assert!(cx.debug_bounds("pending-picture").is_none());
+    }
+
+    #[gpui::test]
+    fn a_message_that_could_not_be_sent_offers_retry_and_remove(cx: &mut TestAppContext) {
+        use crate::outbox::Stage;
+        use invid_core::text::Sending;
+        let (chat, cx) = open(cx);
+        cx.simulate_input("first");
+        cx.simulate_keystrokes("enter");
+        let why = "Too many requests, try again in 5 s.";
+        heard(
+            &chat,
+            posts(&chat, cx)[0].nonce,
+            Sending::Failed(why.into()),
+            cx,
+        );
+        assert_eq!(stages(&chat, cx), [Stage::Failed(Some(why.into()))]);
+        // Nothing goes back in the box.
+        assert_eq!(text(&chat, cx), "");
+        frame(cx);
+        let retry = cx.debug_bounds("pending-retry").expect("Retry");
+        assert!(cx.debug_bounds("pending-remove").is_some());
+        cx.simulate_click(retry.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        // Sent again without the box, as another attempt.
+        let sent = posts(&chat, cx);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].body, "first");
+        assert_ne!(sent[1].nonce, sent[0].nonce);
+        assert_eq!(stages(&chat, cx), [Stage::Confirming]);
+        heard(&chat, sent[1].nonce, Sending::Sent(901), cx);
+        arrives(&chat, 901, "first", cx);
+        assert!(stages(&chat, cx).is_empty());
+        rows_match(&chat, cx);
+        // Remove takes a failed one away.
+        cx.update(|window, cx| {
+            let focus = chat.read(cx).composer.focus_handle(cx);
+            window.focus(&focus, cx);
+        });
+        cx.simulate_input("second");
+        cx.simulate_keystrokes("enter");
+        heard(
+            &chat,
+            posts(&chat, cx)[2].nonce,
+            Sending::Failed(why.into()),
+            cx,
+        );
+        frame(cx);
+        let remove = cx.debug_bounds("pending-remove").expect("Remove");
+        cx.simulate_click(remove.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(stages(&chat, cx).is_empty());
+        assert_eq!(posts(&chat, cx).len(), 3);
+        assert_eq!(text(&chat, cx), "");
+        rows_match(&chat, cx);
+    }
+
+    #[gpui::test]
+    fn messages_sent_quickly_go_one_at_a_time_in_order(cx: &mut TestAppContext) {
+        use crate::outbox::Stage;
+        use invid_core::text::Sending;
+        let (chat, cx) = open(cx);
+        cx.simulate_input("one");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("two");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(text(&chat, cx), "");
+        // The second waits for the first.
+        assert_eq!(posts(&chat, cx).len(), 1);
+        assert_eq!(stages(&chat, cx), [Stage::Confirming, Stage::Queued]);
+        rows_match(&chat, cx);
+        heard(&chat, posts(&chat, cx)[0].nonce, Sending::Sent(901), cx);
+        let sent = posts(&chat, cx);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].body, "two");
+        arrives(&chat, 901, "one", cx);
+        assert_eq!(stages(&chat, cx), [Stage::Confirming]);
+        rows_match(&chat, cx);
+        // A connection that drops takes the message with it: it can be
+        // tried again, never sent twice unasked.
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, cx| {
+                s.live
+                    .as_mut()
+                    .unwrap()
+                    .view
+                    .as_mut()
+                    .unwrap()
+                    .voice
+                    .connection += 1;
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        assert!(matches!(&stages(&chat, cx)[..], [Stage::Failed(Some(_))]));
+        assert_eq!(posts(&chat, cx).len(), 2);
     }
 
     #[gpui::test]
@@ -5261,6 +5626,39 @@ mod tests {
         chat.read_with(cx, |c, _| {
             assert_eq!(c.unseen, 0);
             assert_eq!(c.marked, Some(("lobby".into(), 68)));
+        });
+    }
+
+    #[gpui::test]
+    fn the_jump_pill_shows_only_when_far_from_the_newest_message(cx: &mut TestAppContext) {
+        use crate::ui::jump_pill::{distance_from_end, wanted};
+        let (chat, cx) = open_unread(cx);
+        cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(160.)));
+        switch_to(&chat, "gaming", cx);
+        switch_to(&chat, "lobby", cx);
+        frame(cx);
+        for _ in 0..40 {
+            wheel(&chat, -200., cx);
+        }
+        chat.read_with(cx, |c, _| {
+            assert!(c.list.is_following_tail());
+            assert!(distance_from_end(&c.list) < 1.);
+            assert!(!wanted(&c.list, 0));
+        });
+        // Two notches back: still close, no pill.
+        wheel(&chat, 200., cx);
+        chat.read_with(cx, |c, _| {
+            let away = distance_from_end(&c.list);
+            assert!((150. ..=250.).contains(&away), "{away}");
+            assert!(!wanted(&c.list, 0));
+            // Messages that arrived meanwhile show it at any distance.
+            assert!(wanted(&c.list, 1));
+        });
+        // Past 400px it shows.
+        wheel(&chat, 250., cx);
+        chat.read_with(cx, |c, _| {
+            assert!(distance_from_end(&c.list) > 400.);
+            assert!(wanted(&c.list, 0));
         });
     }
 
@@ -5648,5 +6046,236 @@ mod tests {
         cx.run_until_parked();
         // Seen while open, so closing the log leaves nothing counted.
         assert_eq!(chat.read_with(cx, |c, _| c.log_seen), 1_000);
+    }
+
+    // ---- Link previews -------------------------------------------------------
+
+    fn card(url: &str) -> invid_core::link_preview::Card {
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(64, 36, image::Rgb([20, 120, 200]))
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        invid_core::link_preview::Card {
+            url: url.into(),
+            title: "Example page".into(),
+            description: Some("What it is about.".into()),
+            site: Some("Example".into()),
+            image: Some(invid_core::link_preview::Thumbnail {
+                jpeg: Arc::new(jpeg.into_inner()),
+                width: 64,
+                height: 36,
+            }),
+        }
+    }
+
+    /// A server with link previews, and links that make cards after
+    /// `delay`. Returns the links asked for.
+    fn with_previews(
+        chat: &Entity<Chat>,
+        delay: Duration,
+        cx: &mut VisualTestContext,
+    ) -> std::rc::Rc<std::cell::RefCell<Vec<String>>> {
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let cards =
+            ["https://example.com/a", "https://example.com/b"].map(|u| (u.to_owned(), card(u)));
+        cx.update(|_, cx| {
+            cx.set_global(preview::CardsForTest {
+                cards: cards.into_iter().collect(),
+                delay,
+                asked: asked.clone(),
+            })
+        });
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, _| {
+                let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+                view.community.server.features.push("link.preview".into());
+                view.text.can_attach = true;
+            })
+        });
+        asked
+    }
+
+    fn pause(ms: u64, cx: &mut VisualTestContext) {
+        cx.executor().advance_clock(Duration::from_millis(ms));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_link_gets_a_card_once_typing_pauses_and_it_goes_with_the_message(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        let asked = with_previews(&chat, Duration::ZERO, cx);
+        cx.simulate_input("look https://example.com/a");
+        pause(300, cx);
+        // Still typing: nothing fetched yet.
+        cx.simulate_input(" now");
+        pause(300, cx);
+        assert!(asked.borrow().is_empty());
+        pause(400, cx);
+        assert_eq!(*asked.borrow(), ["https://example.com/a"]);
+        frame(cx);
+        assert!(cx.debug_bounds("vcompose-card").is_some());
+        // A second link doesn't take the first one's place.
+        cx.simulate_input(" and https://example.com/b");
+        pause(700, cx);
+        assert_eq!(asked.borrow().len(), 1);
+        cx.simulate_keystrokes("enter");
+        let sent = posts(&chat, cx);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].preview, Some(card("https://example.com/a")));
+        // The pending row shows it; the box has none now.
+        frame(cx);
+        assert!(cx.debug_bounds("vpending-card").is_some());
+        assert!(cx.debug_bounds("vcompose-card").is_none());
+    }
+
+    #[gpui::test]
+    fn the_cross_sends_a_link_without_its_card_until_the_box_is_emptied(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        let asked = with_previews(&chat, Duration::ZERO, cx);
+        cx.simulate_input("https://example.com/a");
+        pause(700, cx);
+        frame(cx);
+        let cross = cx.debug_bounds("vcompose-preview-remove").expect("the ×");
+        cx.simulate_click(cross.center(), gpui::Modifiers::none());
+        frame(cx);
+        assert!(cx.debug_bounds("vcompose-card").is_none());
+        // Typing on: the link stays without one.
+        cx.update(|window, cx| {
+            let focus = chat.read(cx).composer.focus_handle(cx);
+            window.focus(&focus, cx);
+        });
+        cx.simulate_input(" ok");
+        pause(700, cx);
+        frame(cx);
+        assert!(cx.debug_bounds("vcompose-card").is_none());
+        assert_eq!(asked.borrow().len(), 1);
+        cx.simulate_keystrokes("enter");
+        assert_eq!(posts(&chat, cx)[0].preview, None);
+        // The box emptied: the same link gets its card again.
+        cx.simulate_input("https://example.com/a again");
+        pause(700, cx);
+        frame(cx);
+        assert!(cx.debug_bounds("vcompose-card").is_some());
+    }
+
+    #[gpui::test]
+    fn a_message_sent_before_its_card_waits_two_seconds_at_most(cx: &mut TestAppContext) {
+        use crate::outbox::Stage;
+        let (chat, cx) = open(cx);
+        with_previews(&chat, Duration::from_millis(1500), cx);
+        // Sent straight away: the card is asked for and waited for.
+        cx.simulate_input("https://example.com/a");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(text(&chat, cx), "");
+        assert!(posts(&chat, cx).is_empty());
+        assert_eq!(stages(&chat, cx), [Stage::Queued]);
+        rows_match(&chat, cx);
+        pause(1500, cx);
+        let sent = posts(&chat, cx);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].preview, Some(card("https://example.com/a")));
+        heard(
+            &chat,
+            sent[0].nonce,
+            invid_core::text::Sending::Sent(900),
+            cx,
+        );
+        arrives(&chat, 900, "https://example.com/a", cx);
+        // A card slower than two seconds: the message goes without it.
+        with_previews(&chat, Duration::from_secs(5), cx);
+        cx.simulate_input("https://example.com/b");
+        cx.simulate_keystrokes("enter");
+        pause(1900, cx);
+        assert_eq!(posts(&chat, cx).len(), 1);
+        pause(200, cx);
+        let sent = posts(&chat, cx);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].preview, None);
+    }
+
+    fn with_card(chat: &Entity<Chat>, id: u64, mine: bool, cx: &mut VisualTestContext) {
+        use super::super::fixtures::{ANA, BEN, message};
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, cx| {
+                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                let author = if mine { (BEN, "ben") } else { (ANA, "ana") };
+                let mut m = message(id, author, "see https://example.com/a", 0, false);
+                m.preview = Some(invid_core::text::LinkPreview {
+                    url: "https://example.com/a".into(),
+                    title: "Example page".into(),
+                    description: Some("What it is about.".into()),
+                    site: Some("Example".into()),
+                    image: Some((1200, 630)),
+                });
+                Arc::make_mut(&mut text.messages).push(m);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_received_card_shows_and_the_setting_off_hides_everything(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        let asked = with_previews(&chat, Duration::ZERO, cx);
+        with_card(&chat, 950, false, cx);
+        frame(cx);
+        assert!(cx.debug_bounds("vcard").is_some());
+        cx.update(|_, cx| crate::link_previews::set(false, cx));
+        frame(cx);
+        assert!(cx.debug_bounds("vcard").is_none());
+        cx.update(|window, cx| {
+            let focus = chat.read(cx).composer.focus_handle(cx);
+            window.focus(&focus, cx);
+        });
+        cx.simulate_input("https://example.com/a");
+        pause(700, cx);
+        frame(cx);
+        assert!(asked.borrow().is_empty());
+        assert!(cx.debug_bounds("vcompose-card").is_none());
+        cx.simulate_keystrokes("enter");
+        assert_eq!(posts(&chat, cx)[0].preview, None);
+        cx.update(|_, cx| crate::link_previews::set(true, cx));
+        frame(cx);
+        assert!(cx.debug_bounds("vcard").is_some());
+    }
+
+    #[gpui::test]
+    fn an_edit_shows_the_card_and_its_cross_or_the_menu_removes_it(cx: &mut TestAppContext) {
+        let (chat, cx) = open(cx);
+        with_previews(&chat, Duration::ZERO, cx);
+        with_card(&chat, 951, true, cx);
+        let m = chat.read_with(cx, |c, _| c.messages.last().cloned().unwrap());
+        cx.update(|window, cx| chat.update(cx, |c, cx| c.edit(&m, window, cx)));
+        frame(cx);
+        assert!(cx.debug_bounds("vcompose-card").is_some());
+        let cross = cx.debug_bounds("vcompose-preview-remove").expect("the ×");
+        cx.simulate_click(cross.center(), gpui::Modifiers::none());
+        frame(cx);
+        assert!(cx.debug_bounds("vcompose-card").is_none());
+        cx.update(|window, cx| {
+            let focus = chat.read(cx).composer.focus_handle(cx);
+            window.focus(&focus, cx);
+        });
+        cx.simulate_keystrokes("enter");
+        let removed = |cx: &mut VisualTestContext| {
+            chat.read_with(cx, |c, cx| {
+                c.session.read(cx).previews_removed.borrow().clone()
+            })
+        };
+        assert_eq!(removed(cx), [951]);
+        assert_eq!(
+            sent(&chat, cx).last().cloned(),
+            Some(("see https://example.com/a".into(), Write::Edit(951)))
+        );
+        // An edit left alone keeps it: a plain edit.
+        finish(&chat, true, cx);
+        cx.update(|window, cx| chat.update(cx, |c, cx| c.edit(&m, window, cx)));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(removed(cx), [951]);
+        finish(&chat, true, cx);
+        // Right-click's Remove preview.
+        chat.update(cx, |c, cx| c.remove_preview(&m, cx));
+        assert_eq!(removed(cx), [951, 951]);
     }
 }

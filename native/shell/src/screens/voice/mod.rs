@@ -57,6 +57,7 @@ pub fn session(
     state: &Entity<AppState>,
     cx: &mut App,
 ) -> Entity<VoiceSession> {
+    crate::link_previews::install(profile.clone(), cx);
     let session = cx.new(|cx| VoiceSession::new(profile, discovery, cx));
     let signal_state = state.clone();
     cx.observe(&session, move |session, cx| {

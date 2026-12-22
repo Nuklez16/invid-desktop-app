@@ -334,7 +334,8 @@ impl MessagesScreen {
         self.signed = None;
         self.settings = None;
         self.leave = None;
-        settings::unregister("messages", cx);
+        // The tab stays for the Link previews switch.
+        crate::link_previews::register_tab(cx);
         self.state.update(cx, |s, cx| {
             s.signed_in = false;
             s.messages_unread = 0;
@@ -492,6 +493,7 @@ fn register_messages_tab(messenger: Entity<Messenger>, cx: &mut App) {
                         .into_any_element(),
                 ],
             ),
+            crate::link_previews::group(cx),
         ];
         if let Some(auto) = cx.try_global::<Autostart>().cloned() {
             let on = (auto.get)().unwrap_or(false);

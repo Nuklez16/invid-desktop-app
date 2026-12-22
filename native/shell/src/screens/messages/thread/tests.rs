@@ -1,0 +1,387 @@
+//! Sending from a conversation: the box empties at once, the message waits
+//! as a pending row with its photos, and the website's message takes its
+//! place (`messages::outbox`).
+use super::*;
+use crate::outbox::Stage;
+use crate::state::AppState;
+use futures_channel::oneshot;
+use gpui::{TestAppContext, VisualTestContext};
+use invid_core::{
+    account::User,
+    inbox::{Kind, People},
+};
+use std::cell::RefCell;
+
+const ME: u64 = 7;
+const ID: &str = "c1";
+
+/// A send the test answers: its client id, what it sends, and the answer.
+struct Job {
+    client: String,
+    draft: DmDraft,
+    answer: Option<oneshot::Sender<Result<Message, Error>>>,
+}
+
+type Jobs = Rc<RefCell<Vec<Job>>>;
+
+fn person(id: u64, name: &str) -> Person {
+    Person {
+        id,
+        username: name.into(),
+        avatar: None,
+        presence: None,
+        last_seen: None,
+        is_me: id == ME,
+        owner: false,
+    }
+}
+
+fn message(id: u64, from: &Person, text: &str) -> Message {
+    Message {
+        id,
+        text: text.into(),
+        deleted: false,
+        edited_at: None,
+        media: Vec::new(),
+        sender_id: Some(from.id),
+        sender: Some(from.username.clone()),
+        sender_avatar: None,
+        created_at: chrono_now() - 600,
+        system: false,
+        client_msg_id: None,
+        reactions: Vec::new(),
+        reply_to: None,
+        pending_attachments: 0,
+    }
+}
+
+fn thread(messages: Vec<Message>) -> Thread {
+    Thread {
+        id: ID.into(),
+        name: "ana".into(),
+        kind: Kind::Direct,
+        participants: vec![person(ME, "sam"), person(1, "ana")],
+        messages,
+        has_more: false,
+        read_cursors: Vec::new(),
+        archived: false,
+        pinned: false,
+        muted: false,
+        owner: false,
+        blocked_either: false,
+        blocked_by_me: false,
+        account_deleted: false,
+        previous_read: None,
+        reactions: Vec::new(),
+    }
+}
+
+/// A photo as one pasted or chosen.
+fn photo() -> Photo {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(40, 30, image::Rgba([200, 30, 60, 255]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    Photo::from_bytes(png.into_inner()).unwrap()
+}
+
+/// The conversation open with one message from ana, the keyboard in its
+/// box, and sends answered by the test.
+fn open(
+    cx: &mut TestAppContext,
+) -> (
+    Entity<ThreadView>,
+    Entity<Messenger>,
+    Jobs,
+    &mut VisualTestContext,
+) {
+    cx.update(crate::ui::init);
+    let state = cx.new(|_| AppState::default());
+    let me = User {
+        id: ME,
+        username: "sam".into(),
+    };
+    let messenger = cx.new(|cx| Messenger::fixture(me, state, Vec::new(), People::default(), cx));
+    let jobs: Jobs = Rc::default();
+    let queued = jobs.clone();
+    messenger.update(cx, |m, _| {
+        m.active = Some(ID.into());
+        m.send_hook = Some(Rc::new(move |_, client, draft| {
+            let (tx, rx) = oneshot::channel();
+            queued.borrow_mut().push(Job {
+                client: client.to_owned(),
+                draft: draft.clone(),
+                answer: Some(tx),
+            });
+            Box::pin(async move { rx.await.unwrap_or(Err(Error::Cancelled)) })
+        }));
+    });
+    let m = messenger.clone();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut view = ThreadView::new(ID.into(), m, Speller::new(None), window, cx);
+        view.show_fixture(thread(vec![message(1, &person(1, "ana"), "hi")]), None, cx);
+        view
+    });
+    focus_box(&view, cx);
+    cx.run_until_parked();
+    (view, messenger, jobs, cx)
+}
+
+fn focus_box(view: &Entity<ThreadView>, cx: &mut VisualTestContext) {
+    cx.update(|window, cx| {
+        let focus = view.read(cx).composer.focus_handle(cx);
+        window.focus(&focus, cx);
+    });
+}
+
+fn frame(cx: &mut VisualTestContext) {
+    for _ in 0..3 {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+}
+
+/// The website answers the send numbered `n`.
+fn answer(jobs: &Jobs, n: usize, result: Result<Message, Error>, cx: &mut VisualTestContext) {
+    let tx = jobs.borrow_mut()[n].answer.take().expect("answered once");
+    let _ = tx.send(result);
+    cx.run_until_parked();
+}
+
+/// What the website makes of a send: its message, with a photo when sent
+/// with one.
+fn saved(id: u64, text: &str, photos: usize) -> Message {
+    let mut m = message(id, &person(ME, "sam"), text);
+    m.media = (0..photos)
+        .map(|n| Media {
+            path: Some(format!("/mobile/messages/media/p{id}-{n}.png")),
+            attachment_id: Some(id * 10 + n as u64),
+            kind: MediaKind::Image,
+            url: None,
+            duration_ms: None,
+            waveform: Vec::new(),
+        })
+        .collect();
+    m
+}
+
+fn stages(messenger: &Entity<Messenger>, cx: &mut VisualTestContext) -> Vec<Stage> {
+    messenger.read_with(cx, |m, _| {
+        m.pending(ID).iter().map(|p| p.stage.clone()).collect()
+    })
+}
+
+/// The conversation's rows by text, and whether each is pending.
+fn rows(view: &Entity<ThreadView>, cx: &mut VisualTestContext) -> Vec<(String, bool)> {
+    view.read_with(cx, |t, _| {
+        t.entries
+            .iter()
+            .map(|e| (e.message.text.clone(), e.sending))
+            .collect()
+    })
+}
+
+fn composer(view: &Entity<ThreadView>, cx: &mut VisualTestContext) -> String {
+    view.read_with(cx, |t, cx| t.composer.read(cx).value().to_owned())
+}
+
+#[gpui::test]
+fn enter_empties_the_box_and_shows_the_photo_pending(cx: &mut TestAppContext) {
+    let (view, messenger, jobs, cx) = open(cx);
+    view.update(cx, |t, cx| {
+        t.fixture_attach(vec![("photo.png".into(), photo())], "look", cx)
+    });
+    let decoded = view.read_with(cx, |t, _| t.pending[0].image.clone().unwrap());
+    cx.simulate_keystrokes("enter");
+    // The box is empty at once: the text and the photo's tile.
+    assert_eq!(composer(&view, cx), "");
+    assert!(view.read_with(cx, |t, _| t.pending.is_empty()));
+    assert_eq!(jobs.borrow().len(), 1);
+    assert_eq!(jobs.borrow()[0].draft.text, "look");
+    assert_eq!(jobs.borrow()[0].draft.photos.len(), 1);
+    // Enter again has nothing to send.
+    cx.simulate_keystrokes("enter");
+    assert_eq!(jobs.borrow().len(), 1);
+    // The pending row, with the photo as decoded here.
+    frame(cx);
+    assert_eq!(
+        rows(&view, cx),
+        [("hi".into(), false), ("look".into(), true)]
+    );
+    assert_eq!(stages(&messenger, cx), [Stage::Uploading(0)]);
+    assert!(cx.debug_bounds("pending-picture").is_some());
+    // How far it has got, then the website asked to send it.
+    let client = jobs.borrow()[0].client.clone();
+    messenger.update(cx, |m, cx| m.send_progress(ID, &client, 42, cx));
+    assert_eq!(stages(&messenger, cx), [Stage::Uploading(42)]);
+    messenger.update(cx, |m, cx| m.send_progress(ID, &client, 100, cx));
+    assert_eq!(stages(&messenger, cx), [Stage::Confirming]);
+    // The website's message takes its place: one row, its photo the one
+    // already decoded.
+    answer(&jobs, 0, Ok(saved(50, "look", 1)), cx);
+    frame(cx);
+    assert_eq!(
+        rows(&view, cx),
+        [("hi".into(), false), ("look".into(), false)]
+    );
+    assert!(stages(&messenger, cx).is_empty());
+    view.read_with(cx, |t, _| {
+        let sent = t.entries.last().unwrap();
+        assert_eq!(sent.message.id, 50);
+        assert_eq!(sent.message.client_msg_id.as_deref(), Some(client.as_str()));
+        let key = media_key(&sent.message.media[0]).unwrap();
+        assert!(matches!(
+            t.pictures.get(&key),
+            Some(Picture::Ready(image, _)) if Arc::ptr_eq(image, &decoded)
+        ));
+    });
+    assert!(cx.debug_bounds("pending-picture").is_none());
+    // The next fetch brings the same message: still one row.
+    view.update(cx, |t, cx| {
+        let mut again = saved(50, "look", 1);
+        again.client_msg_id = Some(client.clone());
+        t.loaded(thread(vec![message(1, &person(1, "ana"), "hi"), again]), cx)
+    });
+    assert_eq!(
+        rows(&view, cx),
+        [("hi".into(), false), ("look".into(), false)]
+    );
+}
+
+#[gpui::test]
+fn a_message_that_could_not_be_sent_offers_retry_and_remove(cx: &mut TestAppContext) {
+    let (view, messenger, jobs, cx) = open(cx);
+    view.update(cx, |t, cx| {
+        t.fixture_attach(vec![("photo.png".into(), photo())], "", cx)
+    });
+    cx.simulate_keystrokes("enter");
+    answer(&jobs, 0, Err(Error::TooMany(5)), cx);
+    let reason = "Too many requests. Try again in 5 seconds.";
+    assert_eq!(stages(&messenger, cx), [Stage::Failed(Some(reason.into()))]);
+    // Nothing goes back in the box.
+    assert_eq!(composer(&view, cx), "");
+    assert!(view.read_with(cx, |t, _| t.pending.is_empty()));
+    frame(cx);
+    let retry = cx.debug_bounds("pending-retry").expect("Retry");
+    assert!(cx.debug_bounds("pending-remove").is_some());
+    cx.simulate_click(retry.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    // Sent again, without the box, under the same client id.
+    assert_eq!(jobs.borrow().len(), 2);
+    assert_eq!(jobs.borrow()[1].client, jobs.borrow()[0].client);
+    assert_eq!(jobs.borrow()[1].draft.photos.len(), 1);
+    assert_eq!(stages(&messenger, cx), [Stage::Uploading(0)]);
+    answer(&jobs, 1, Ok(saved(51, "", 1)), cx);
+    assert!(stages(&messenger, cx).is_empty());
+    assert_eq!(rows(&view, cx), [("hi".into(), false), ("".into(), false)]);
+    // Remove takes a failed one away.
+    focus_box(&view, cx);
+    cx.simulate_input("second");
+    cx.simulate_keystrokes("enter");
+    answer(&jobs, 2, Err(Error::Network), cx);
+    frame(cx);
+    let remove = cx.debug_bounds("pending-remove").expect("Remove");
+    cx.simulate_click(remove.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(stages(&messenger, cx).is_empty());
+    assert_eq!(rows(&view, cx).len(), 2);
+    assert_eq!(jobs.borrow().len(), 3);
+    assert_eq!(composer(&view, cx), "");
+}
+
+#[gpui::test]
+fn messages_sent_quickly_go_one_at_a_time_in_order(cx: &mut TestAppContext) {
+    let (view, messenger, jobs, cx) = open(cx);
+    cx.simulate_input("one");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("two");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(composer(&view, cx), "");
+    // The second waits for the first.
+    assert_eq!(jobs.borrow().len(), 1);
+    assert_eq!(stages(&messenger, cx), [Stage::Confirming, Stage::Queued]);
+    assert_eq!(
+        rows(&view, cx),
+        [
+            ("hi".into(), false),
+            ("one".into(), true),
+            ("two".into(), true)
+        ]
+    );
+    answer(&jobs, 0, Ok(saved(60, "one", 0)), cx);
+    assert_eq!(jobs.borrow().len(), 2);
+    assert_eq!(jobs.borrow()[1].draft.text, "two");
+    assert_eq!(
+        rows(&view, cx),
+        [
+            ("hi".into(), false),
+            ("one".into(), false),
+            ("two".into(), true)
+        ]
+    );
+}
+
+#[gpui::test]
+fn leaving_the_conversation_keeps_what_is_on_its_way(cx: &mut TestAppContext) {
+    let (view, messenger, jobs, cx) = open(cx);
+    cx.simulate_input("on its way");
+    cx.simulate_keystrokes("enter");
+    let client = jobs.borrow()[0].client.clone();
+    drop(view);
+    // Opened again: the message is still pending at the end.
+    let m = messenger.clone();
+    let again = cx.new_window_entity(|window, cx| {
+        let mut view = ThreadView::new(ID.into(), m, Speller::new(None), window, cx);
+        view.show_fixture(thread(vec![message(1, &person(1, "ana"), "hi")]), None, cx);
+        view
+    });
+    assert_eq!(
+        rows(&again, cx),
+        [("hi".into(), false), ("on its way".into(), true)]
+    );
+    // The website lists it before answering: one row, never two.
+    let mut listed = saved(70, "on its way", 0);
+    listed.client_msg_id = Some(client);
+    again.update(cx, |t, cx| {
+        t.loaded(
+            thread(vec![message(1, &person(1, "ana"), "hi"), listed]),
+            cx,
+        )
+    });
+    assert_eq!(
+        rows(&again, cx),
+        [("hi".into(), false), ("on its way".into(), false)]
+    );
+    answer(&jobs, 0, Ok(saved(70, "on its way", 0)), cx);
+    assert_eq!(
+        rows(&again, cx),
+        [("hi".into(), false), ("on its way".into(), false)]
+    );
+    assert!(stages(&messenger, cx).is_empty());
+}
+
+#[gpui::test]
+fn one_given_up_on_but_listed_by_the_website_is_dropped(cx: &mut TestAppContext) {
+    let (view, messenger, jobs, cx) = open(cx);
+    cx.simulate_input("lost answer");
+    cx.simulate_keystrokes("enter");
+    let client = jobs.borrow()[0].client.clone();
+    // The answer was lost, but the website kept it.
+    answer(&jobs, 0, Err(Error::Network), cx);
+    assert!(matches!(stages(&messenger, cx)[..], [Stage::Failed(_)]));
+    let mut listed = saved(80, "lost answer", 0);
+    listed.client_msg_id = Some(client);
+    view.update(cx, |t, cx| {
+        t.loaded(
+            thread(vec![message(1, &person(1, "ana"), "hi"), listed]),
+            cx,
+        )
+    });
+    assert_eq!(
+        rows(&view, cx),
+        [("hi".into(), false), ("lost answer".into(), false)]
+    );
+    // Nothing left to retry: later listings without it can't bring it back.
+    assert!(stages(&messenger, cx).is_empty());
+    assert_eq!(jobs.borrow().len(), 1);
+}

@@ -231,6 +231,9 @@ pub struct Hotkey {
     pub keys: String,
 }
 
+/// The lock keys, as stored.
+pub const LOCK_KEYS: [&str; 3] = ["CapsLock", "NumLock", "ScrollLock"];
+
 /// Whether a stored key combination has the expected form.
 pub fn keys_ok(keys: &str) -> bool {
     !keys.is_empty() && keys_form(keys)
@@ -259,6 +262,11 @@ pub struct VoiceSettings {
     pub hotkeys: Vec<Hotkey>,
     /// Hotkeys work while another app has the focus.
     pub global_hotkeys: bool,
+    /// Lock keys ("CapsLock", "NumLock", "ScrollLock") that still switch
+    /// their lock while bound as a system-wide hotkey on Windows. The
+    /// others are kept from Windows, so push to talk on Caps Lock doesn't
+    /// switch capitals; Shift and the key still switch them.
+    pub keep_locks: Vec<String>,
     /// Mute and deafen are kept for the next connection.
     pub remember_mute: bool,
     pub muted: bool,
@@ -285,6 +293,7 @@ impl Default for VoiceSettings {
         Self {
             hotkeys: Vec::new(),
             global_hotkeys: true,
+            keep_locks: Vec::new(),
             remember_mute: true,
             muted: false,
             deafened: false,
@@ -325,6 +334,15 @@ impl VoiceSettings {
         Self {
             hotkeys,
             global_hotkeys: flag("globalHotkeys", d.global_hotkeys),
+            keep_locks: LOCK_KEYS
+                .into_iter()
+                .filter(|k| {
+                    value["keepLocks"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|v| v == *k))
+                })
+                .map(str::to_owned)
+                .collect(),
             remember_mute: flag("rememberMute", d.remember_mute),
             muted: flag("muted", false),
             deafened: flag("deafened", false),
@@ -354,7 +372,7 @@ impl VoiceSettings {
             .map(|h| json!({"action": h.action.id(), "keys": h.keys}))
             .collect();
         let clean = Self::from_json(&json!({
-            "hotkeys": hotkeys, "globalHotkeys": self.global_hotkeys,
+            "hotkeys": hotkeys, "globalHotkeys": self.global_hotkeys, "keepLocks": self.keep_locks,
             "rememberMute": self.remember_mute, "muted": self.muted, "deafened": self.deafened,
             "shareHeight": self.share_height, "shareFps": self.share_fps, "shareAudio": self.share_audio,
             "showLog": self.show_log, "showUsers": self.show_users,
@@ -367,13 +385,28 @@ impl VoiceSettings {
             .map(|h| json!({"action": h.action.id(), "keys": h.keys}))
             .collect();
         json!({
-            "hotkeys": hotkeys, "globalHotkeys": clean.global_hotkeys,
+            "hotkeys": hotkeys, "globalHotkeys": clean.global_hotkeys, "keepLocks": clean.keep_locks,
             "rememberMute": clean.remember_mute, "muted": clean.muted, "deafened": clean.deafened,
             "shareHeight": clean.share_height, "shareFps": clean.share_fps, "shareAudio": clean.share_audio,
             "showLog": clean.show_log, "showUsers": clean.show_users,
             "membersGroup": if clean.group_by_role { "role" } else { "status" },
             "awayMessage": clean.away_message, "developerStats": clean.developer_stats,
         })
+    }
+
+    /// Whether a lock key ("CapsLock") still switches its lock while bound.
+    pub fn keeps_lock(&self, key: &str) -> bool {
+        self.keep_locks.iter().any(|k| k == key)
+    }
+
+    /// Choose whether a lock key still switches its lock while bound.
+    pub fn set_keep_lock(&mut self, key: &str, keep: bool) {
+        let kept = |k: &str| if k == key { keep } else { self.keeps_lock(k) };
+        self.keep_locks = LOCK_KEYS
+            .into_iter()
+            .filter(|k| kept(k))
+            .map(str::to_owned)
+            .collect();
     }
 
     /// The keys bound to an action, if any.
@@ -508,6 +541,26 @@ mod tests {
             let read = VoiceSettings::from_json(&settings.to_json());
             assert_eq!(read.keys_for(HotkeyAction::ToggleMute), Some(key));
         }
+    }
+
+    #[test]
+    fn kept_lock_keys_round_trip_and_older_settings_keep_none() {
+        let old =
+            VoiceSettings::from_json(&json!({"hotkeys": [{"action": "ptt", "keys": "CapsLock"}]}));
+        assert!(old.keep_locks.is_empty() && !old.keeps_lock("CapsLock"));
+        let mut s = old.clone();
+        s.set_keep_lock("ScrollLock", true);
+        s.set_keep_lock("CapsLock", true);
+        s.set_keep_lock("ScrollLock", false);
+        s.set_keep_lock("KeyV", true);
+        s.set_keep_lock("NumLock", true);
+        s.set_keep_lock("NumLock", false);
+        assert_eq!(s.keep_locks, ["CapsLock"]);
+        let read = VoiceSettings::from_json(&s.to_json());
+        assert!(read.keeps_lock("CapsLock") && !read.keeps_lock("NumLock"));
+        assert_eq!(read, s);
+        let junk = VoiceSettings::from_json(&json!({"keepLocks": ["KeyV", 3, "ScrollLock"]}));
+        assert_eq!(junk.keep_locks, ["ScrollLock"]);
     }
 
     #[test]

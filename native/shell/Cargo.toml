@@ -1,6 +1,6 @@
 [package]
 name = "invid-shell"
-version = "1.7.0"
+version = "1.8.0"
 edition.workspace = true
 publish.workspace = true
 
@@ -22,11 +22,13 @@ zeroize = "1"
 unicode-segmentation = "=1.14.0"
 gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
 tempfile = "3"
+# Windows' taskbar and hotkey hooks; its hotkey rules are plain code, which
+# the Hotkeys tab reads on every system.
+invid-taskbar = { path = "../taskbar" }
 
 # The window's handle, for the engine's share window (src/screens/voice/stage.rs).
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
-invid-taskbar = { path = "../taskbar" }
 tray-icon = { version = "=0.27.0", default-features = false }
 windows-registry = "=0.6.1"
 
@@ -34,6 +36,9 @@ windows-registry = "=0.6.1"
 ashpd = { version = "=0.14.3", default-features = false, features = ["async-io", "global_shortcuts"] }
 ksni = { version = "=0.3.6", default-features = false, features = ["async-io"] }
 rustix = { version = "1", features = ["process"] }
+# The X11 screensaver idle time, for OS-wide idle (src/idle.rs). Pure Rust:
+# no libxcb or libXss is linked.
+x11rb = { version = "=0.13.2", default-features = false, features = ["screensaver"] }
 
 [features]
 # The voice screens' fixture states (src/screens/voice/fixtures.rs and
