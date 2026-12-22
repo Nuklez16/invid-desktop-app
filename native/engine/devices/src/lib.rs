@@ -191,3 +191,5 @@ pub mod video;
 #[cfg(target_os = "linux")]
 #[path = "video_linux.rs"]
 pub mod video;
+/// The share encoder's controls and pacing, shared by both platforms' video.
+pub mod encoding;

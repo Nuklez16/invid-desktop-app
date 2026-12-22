@@ -109,6 +109,100 @@ pub struct ShareView {
     /// sharer to distinct user ids, sorted (`share.viewers`). Empty lists
     /// are not kept.
     pub viewers: std::collections::BTreeMap<u64, Vec<u64>>,
+    /// This device's share as the engine's quality ladder sends it now;
+    /// `None` when not sharing.
+    pub sending: Option<Sending>,
+    /// How each share shown here arrived over the last second, by sharer.
+    pub arriving: std::collections::BTreeMap<u64, Arriving>,
+}
+
+/// What this device's share is sent at, and whether the quality ladder
+/// lowered it below the person's setting (for "Reduced for connection").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sending {
+    /// The encoder's target now, and the most for the chosen setting.
+    pub kbps: u32,
+    pub cap_kbps: u32,
+    /// Frames a second now, and as chosen.
+    pub fps: u32,
+    pub chosen_fps: u32,
+    /// Picture height now, and the source's (0 until the first frame).
+    pub height: u32,
+    pub source_height: u32,
+    /// The ladder's rung: 0 is the chosen setting.
+    pub level: u32,
+    /// Why it is lower, when it is.
+    pub reason: Option<Reduced>,
+}
+
+impl Sending {
+    /// Whether the share is below the chosen setting.
+    pub fn reduced(&self) -> bool {
+        self.level > 0
+    }
+}
+
+/// What lowered a share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reduced {
+    /// This device's upload: loss, a send backlog or a growing round trip.
+    Upload,
+    /// Viewers' reports of loss and delay (servers with `share.feedback`).
+    Viewers,
+}
+
+/// How a watched share arrived over the last second.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Arriving {
+    /// Pictures shown.
+    pub fps: u32,
+    /// Frames lost, in tenths of a percent.
+    pub loss_tenths: u32,
+    /// How late frames arrived against the sharer's clock (95th percentile).
+    pub delay_ms: u32,
+}
+
+/// The engine's share figures in `native.stats` (`counters.share`): this
+/// device's share, and the shares watched here by sharer.
+pub(crate) fn figures(
+    share: &serde_json::Value,
+) -> (Option<Sending>, std::collections::BTreeMap<u64, Arriving>) {
+    let n = |v: &serde_json::Value, key: &str| {
+        v[key]
+            .as_u64()
+            .map_or(0, |n| n.min(u64::from(u32::MAX)) as u32)
+    };
+    let sending = &share["sending"];
+    let sending = sending.is_object().then(|| Sending {
+        kbps: n(sending, "kbps"),
+        cap_kbps: n(sending, "capKbps"),
+        fps: n(sending, "fps"),
+        chosen_fps: n(sending, "chosenFps"),
+        height: n(sending, "height"),
+        source_height: n(sending, "sourceHeight"),
+        level: n(sending, "level"),
+        reason: match sending["reason"].as_str() {
+            Some("upload") => Some(Reduced::Upload),
+            Some("viewers") => Some(Reduced::Viewers),
+            _ => None,
+        },
+    });
+    let arriving = (share["watching"].as_array().into_iter().flatten())
+        .take(MAX_TILES + 1)
+        .filter_map(|w| {
+            let user = w["userId"].as_u64().filter(|id| *id > 0)?;
+            let loss = w["lossPercent"].as_f64().filter(|l| l.is_finite())?;
+            Some((
+                user,
+                Arriving {
+                    fps: n(w, "fps"),
+                    loss_tenths: (loss.clamp(0., 100.) * 10.).round() as u32,
+                    delay_ms: n(w, "delayMs"),
+                },
+            ))
+        })
+        .collect();
+    (sending, arriving)
 }
 
 impl ShareView {
@@ -370,6 +464,7 @@ impl Sharing {
     pub(crate) fn stop(&mut self, view: &mut ShareView) {
         self.current = None;
         view.local = Local::Idle;
+        view.sending = None;
     }
 
     pub(crate) fn sharing(&self) -> bool {
@@ -445,6 +540,38 @@ mod tests {
             grant: Some(true),
             channel: Some(true),
         }
+    }
+
+    #[test]
+    fn the_engines_share_figures_reach_the_view() {
+        let counters = serde_json::json!({"sending":{"kbps":2000,"capKbps":4000,"fps":30,
+            "chosenFps":30,"height":1080,"sourceHeight":1080,"level":3,"reason":"viewers"},
+            "watching":[{"userId":7,"fps":28,"lossPercent":1.26,"delayMs":45},
+                {"userId":0,"fps":1,"lossPercent":0.0,"delayMs":0},{"userId":8,"fps":1}]});
+        let (sending, arriving) = figures(&counters);
+        let sending = sending.unwrap();
+        assert!(sending.reduced());
+        assert_eq!(sending.reason, Some(Reduced::Viewers));
+        assert_eq!(
+            (sending.kbps, sending.cap_kbps, sending.height),
+            (2000, 4000, 1080)
+        );
+        assert_eq!(arriving.len(), 1);
+        assert_eq!(
+            arriving[&7],
+            Arriving {
+                fps: 28,
+                loss_tenths: 13,
+                delay_ms: 45
+            }
+        );
+        // Not sharing, nothing watched, or an engine without figures.
+        let (sending, arriving) = figures(&serde_json::json!({"sending":null,"watching":[]}));
+        assert!(sending.is_none() && arriving.is_empty());
+        let (sending, arriving) = figures(&serde_json::Value::Null);
+        assert!(sending.is_none() && arriving.is_empty());
+        let level0 = figures(&serde_json::json!({"sending":{"level":0,"reason":null}})).0;
+        assert!(!level0.unwrap().reduced());
     }
 
     #[test]

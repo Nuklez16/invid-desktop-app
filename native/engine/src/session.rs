@@ -57,6 +57,9 @@ struct Config {
     /// Each sharer's screen sound, apart from their voice. Older apps send none.
     #[serde(default)]
     share_volume: HashMap<String, f32>,
+    /// The server relays share keyframe requests and reports (`share.feedback`).
+    #[serde(default)]
+    share_feedback: bool,
     input_id: String,
     output_id: String,
     /// Developer statistics: timing figures in native.stats in release builds too.
@@ -242,6 +245,17 @@ impl State {
             "transport.stats" if !local => {
                 if let (Some(sent), Some(lost)) = (frame["sent"].as_u64(), frame["lost"].as_u64()) {
                     self.downlink = (sent.saturating_sub(lost), lost);
+                }
+            }
+            // A viewer of this device's share lost part of it, and how it arrives.
+            "share.keyframe" if !local => {
+                if let Some((audio, _)) = self.sending() {
+                    audio.shares.keyframe_requested();
+                }
+            }
+            "share.reports" if !local => {
+                if let Some((audio, _)) = self.sending() {
+                    audio.shares.reports(&frame);
                 }
             }
             "local.leave" if local => {
@@ -894,6 +908,7 @@ pub async fn run(
                         }
                         _ = stats.tick(), if state.secured() => {
                             state.stats(&connection, &emit);
+                            state.flush(&control);
                             state.processing_us=0;
                             state.late_ticks=0;
                             state.most_blocks=0;
@@ -911,6 +926,7 @@ pub async fn run(
                             for _ in 0..due {
                                 state.tick(&connection,&emit)?;
                             }
+                            state.flush(&control);
                             state.processing_us=state.processing_us.max(start.elapsed().as_micros());
                         },
                         Some(frame) = capture.recv() => {
@@ -960,7 +976,10 @@ impl State {
                 Err(_) => return Ok(()),
             },
             Input::Server(record) => {
-                let stats = record["event"] == "transport.stats";
+                let stats = matches!(
+                    record["event"].as_str(),
+                    Some("transport.stats" | "share.keyframe" | "share.reports")
+                );
                 self.apply(record, false, control, emit);
                 if stats {
                     return Ok(());
@@ -1116,7 +1135,30 @@ impl State {
                 }
             }
         }
+        // The share's quality ladder, and how watched shares arrive.
+        counters["share"] = audio.shares.second(
+            totals.path.rtt,
+            crate::share::queued(connection.datagram_send_buffer_space()),
+        );
         emit(json!({"event":"native.stats","channelId":self.channel,"counters":counters}));
+    }
+
+    /// Sends what the shares have for the server: keyframe requests for
+    /// stalled viewers, and once a second receiver reports. Only on a
+    /// server with `share.feedback`.
+    fn flush(&mut self, control: &mpsc::Sender<String>) {
+        let feedback = self.config.as_ref().is_some_and(|c| c.share_feedback);
+        let requests = match self.sending() {
+            Some((audio, _)) => {
+                audio.shares.feedback = feedback;
+                audio.shares.poll(Instant::now());
+                audio.shares.take_requests()
+            }
+            None => return,
+        };
+        for request in requests {
+            let _ = self.request(control, request);
+        }
     }
 
     fn receive(&mut self, packet: &[u8], emit: &impl Fn(Value)) {
@@ -1219,6 +1261,14 @@ pub async fn attach(
         // A refused group request fails only that generation; the server
         // retries with a fresh roster.
         if value["re"] == "native" {
+            return Ok(());
+        }
+        // Feedback on this device's share is the worker's alone.
+        if matches!(event, "share.keyframe" | "share.reports") {
+            if let Err(mpsc::error::TrySendError::Closed(_)) = local.try_send(Input::Server(value))
+            {
+                return Err("voice worker stopped".into());
+            }
             return Ok(());
         }
         if matches!(

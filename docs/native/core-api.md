@@ -92,3 +92,6 @@ for `examples/community_probe.rs` only.
 | --- | --- |
 | Source thumbnails | `ShareView::sources` → `Sources::thumbnails` (Windows); `share::thumbnail(jpeg)` |
 | Watching several shares | `Command::Watch` for the main one; `Command::Tile { user, area }` for more (`ShareView::tiles`) |
+| Share quality on a bad connection (new) | `ShareView::sending` (`Sending`: kbps, fps, height now and as chosen, ladder `level`, `reason` `Reduced::{Upload, Viewers}`; `reduced()` for "Reduced for connection"); the engine's ladder in `engine/src/share/ladder.rs` |
+| How watched shares arrive (new) | `ShareView::arriving`: sharer → `Arriving { fps, loss_tenths, delay_ms }`, each second |
+| Keyframe requests and receiver reports (new) | Engine only, on servers with `share.feedback` (`local.config` `shareFeedback`); `engine/src/share/feedback.rs` |
