@@ -28,12 +28,15 @@ fn main() {
         let _ = out.flush();
     };
     let mut title = "Watch together".to_string();
+    // The app's xdg-activation token, for the window to open in front of
+    // the app on Wayland rather than behind it.
+    let mut token = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
-        if arg == "--title"
-            && let Some(t) = args.next()
-        {
-            title = t;
+        match (arg.as_str(), args.next()) {
+            ("--title", Some(t)) => title = t,
+            ("--activation-token", Some(t)) => token = Some(t),
+            _ => {}
         }
     }
     let page = match invid_watch::serve() {
@@ -88,20 +91,49 @@ fn main() {
         }
         let _ = input.send_event(Input::Gone);
     });
+    // The window can be raised once the desktop has it, after its first
+    // picture: shortly after start, and again when the page is up in case
+    // that was too soon (a token spent already does nothing more).
+    let mut raise_at = token
+        .is_some()
+        .then(|| std::time::Instant::now() + std::time::Duration::from_millis(300));
     event_loop.run(move |event, _, flow| {
-        *flow = ControlFlow::Wait;
+        *flow = match raise_at {
+            Some(at) => ControlFlow::WaitUntil(at),
+            None => ControlFlow::Wait,
+        };
+        let raise = |token: &Option<String>| {
+            if let Some(token) = token {
+                invid_watch::linux::activation::activate(&window, token);
+            }
+        };
         match event {
+            WindowEvent::NewEvents(tao::event::StartCause::ResumeTimeReached { .. }) => {
+                raise_at = None;
+                *flow = ControlFlow::Wait;
+                raise(&token);
+            }
             WindowEvent::UserEvent(Input::Page(message)) => {
                 if let Some(event) = Event::parse(&message) {
+                    if matches!(event, Event::Loaded) {
+                        raise(&token.take());
+                    }
                     say(&event);
                 }
             }
             WindowEvent::UserEvent(Input::Command(command)) => match command {
                 Command::Title(t) => window.set_title(&t),
-                Command::Show(_) => {
+                Command::Show(token) => {
                     window.set_visible(true);
                     window.set_minimized(false);
-                    window.set_focus();
+                    // On Wayland only the app's token raises it (KWin
+                    // leaves it behind the app otherwise).
+                    let raised = token.is_some_and(|token| {
+                        invid_watch::linux::activation::activate(&window, &token)
+                    });
+                    if !raised {
+                        window.set_focus();
+                    }
                 }
                 Command::Quit(_) => *flow = ControlFlow::Exit,
                 command => {

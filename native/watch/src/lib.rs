@@ -44,8 +44,9 @@ pub enum Command {
     Stop(bool),
     /// Linux: the window's title.
     Title(String),
-    /// Linux: bring the window forward.
-    Show(bool),
+    /// Linux: bring the window forward, with the app's xdg-activation
+    /// token on Wayland (see `linux::activation`).
+    Show(Option<String>),
     /// Linux: close the window and end the program.
     Quit(bool),
 }
@@ -282,6 +283,8 @@ pub mod linux {
     //! The invid-watch program: its own window, driven over stdin/stdout,
     //! one JSON message a line.
 
+    pub mod activation;
+
     use super::{Command, Event};
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Child, ChildStdin, Stdio};
@@ -378,9 +381,12 @@ pub mod linux {
     /// What the player's environment changes: WebKitGTK's DMA-BUF renderer
     /// is turned off in Wayland sessions, where with many GPU drivers
     /// (NVIDIA's above all) it shows a black or empty page or the window
-    /// closes with a Wayland protocol error. Whatever the person set stays.
+    /// closes with a Wayland protocol error. The player run through
+    /// XWayland there (GDK_BACKEND=x11) needs it off too: under KWin its
+    /// video stays black, buffering forever. Whatever the person set stays.
     fn environment(get: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, &'static str)> {
-        let wayland = get("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty());
+        let wayland = get("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty())
+            || get("XDG_SESSION_TYPE").is_some_and(|t| t == "wayland");
         let mut env = Vec::new();
         if wayland && get("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
             env.push(("WEBKIT_DISABLE_DMABUF_RENDERER", "1"));
@@ -389,19 +395,31 @@ pub mod linux {
     }
 
     impl Helper {
-        /// Starts the player window titled `title`. `sink` gets its events
+        /// Starts the player window titled `title`, brought forward with
+        /// `token` on Wayland (see [`activation`]). `sink` gets its events
         /// on a reader thread, ending with `Closed`.
-        pub fn start(title: &str, sink: impl Fn(Event) + Send + 'static) -> Result<Self, String> {
-            let started = Self::spawn(title, sink);
+        pub fn start(
+            title: &str,
+            token: Option<&str>,
+            sink: impl Fn(Event) + Send + 'static,
+        ) -> Result<Self, String> {
+            let started = Self::spawn(title, token, sink);
             if let Err(why) = &started {
                 remember(why);
             }
             started
         }
 
-        fn spawn(title: &str, sink: impl Fn(Event) + Send + 'static) -> Result<Self, String> {
+        fn spawn(
+            title: &str,
+            token: Option<&str>,
+            sink: impl Fn(Event) + Send + 'static,
+        ) -> Result<Self, String> {
             let program = program().ok_or("The Watch together player isn't installed.")?;
             let mut command = std::process::Command::new(program);
+            if let Some(token) = token {
+                command.arg("--activation-token").arg(token);
+            }
             command
                 .arg("--title")
                 .arg(title)
@@ -545,8 +563,15 @@ pub mod linux {
                 environment(env(&[("WAYLAND_DISPLAY", "wayland-0")])),
                 [("WEBKIT_DISABLE_DMABUF_RENDERER", "1")]
             );
+            // A Wayland session whose WAYLAND_DISPLAY didn't reach the app
+            // (the player then uses XWayland).
+            assert_eq!(
+                environment(env(&[("XDG_SESSION_TYPE", "wayland"), ("DISPLAY", ":0")])),
+                [("WEBKIT_DISABLE_DMABUF_RENDERER", "1")]
+            );
             // X11 sessions are left as they were.
             assert!(environment(env(&[("DISPLAY", ":0")])).is_empty());
+            assert!(environment(env(&[("XDG_SESSION_TYPE", "x11"), ("DISPLAY", ":0")])).is_empty());
             assert!(environment(env(&[("WAYLAND_DISPLAY", "")])).is_empty());
             // The person's own choice stays.
             assert!(
@@ -592,6 +617,17 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Command>(&line).unwrap(),
             Command::Title("A".into())
+        );
+        // Show carries the app's activation token to the player, or none.
+        let show = Command::Show(Some("kwin-7".into()));
+        assert_eq!(show.script(), None);
+        assert_eq!(
+            serde_json::to_string(&show).unwrap(),
+            r#"{"show":"kwin-7"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Command>(r#"{"show":null}"#).unwrap(),
+            Command::Show(None)
         );
     }
 
