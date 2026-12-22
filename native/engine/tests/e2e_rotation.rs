@@ -62,6 +62,8 @@ struct Server {
     id: String,
     cert: CertificateDer<'static>,
     initial_key: String,
+    /// The default voice channel, for a control plane whose hello lists none.
+    lobby: String,
 }
 
 impl Server {
@@ -92,6 +94,7 @@ impl Server {
                 .unwrap()
                 .into_owned(),
             initial_key: ready["initialKey"].as_str().unwrap().into(),
+            lobby: ready["lobby"].as_str().unwrap_or_default().into(),
         })
     }
 
@@ -114,7 +117,18 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        drop(self.io.lock().map(|mut io| io.0.flush()));
+        // Asked to stop, the script stops what it started (with
+        // INVID_VOICE_NATIVE, an invid-control process) before exiting.
+        drop(self.io.lock().map(|mut io| {
+            let _ = writeln!(io.0, "{}", json!({"op":"stop"}));
+            io.0.flush()
+        }));
+        for _ in 0..50 {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -288,7 +302,11 @@ impl Client {
             features: Vec::new(),
         };
         let hello = client.next(|f| f["event"] == "hello").await;
-        client.lobby = hello["channels"][0]["id"].as_str().expect("a channel").to_owned();
+        client.lobby = hello["channels"][0]["id"]
+            .as_str()
+            .unwrap_or(&server.lobby)
+            .to_owned();
+        assert!(!client.lobby.is_empty(), "no channel: {hello}");
         client.features = hello["features"]
             .as_array()
             .into_iter()
