@@ -118,7 +118,90 @@ pub const SCENES: &[&str] = &[
     // After desktop 1.7.0: a picture on its way, and one that couldn't be sent.
     "voice-image-sending",
     "voice-image-failed",
+    // After desktop 1.7.0: link previews under messages, and the one made
+    // while a link is typed.
+    "voice-link-preview",
+    "voice-link-preview-composer",
 ];
+
+/// The messages with a wide and a small link preview picture in
+/// voice-link-preview.
+const LINK_WIDE: u64 = 71;
+const LINK_SMALL: u64 = 72;
+
+/// Lobby's chat with three link previews: a wide picture, a small square
+/// one and none, on a server with `link.preview`.
+fn link_preview_view(state: &str) -> View {
+    use invid_core::text::LinkPreview;
+    let mut view = server_view();
+    view.community.server.features.push("link.preview".into());
+    view.members = Arc::new(vec![
+        member(ANA, "ana", Some("lobby")),
+        member(BEN, "ben", Some("lobby")),
+        member(CARA, "cara", Some("lobby")),
+    ]);
+    if state == "voice-link-preview-composer" {
+        view.text.messages = Arc::new(vec![message(
+            70,
+            (ANA, "ana"),
+            "did the update land yet?",
+            6,
+            false,
+        )]);
+        as_me(&mut view, BEN);
+        return view;
+    }
+    let mut wide = message(
+        LINK_WIDE,
+        (ANA, "ana"),
+        "patch notes are up https://store.example.com/news/patch-12",
+        9,
+        false,
+    );
+    wide.preview = Some(LinkPreview {
+        url: "https://store.example.com/news/patch-12".into(),
+        title: "Patch 12: new maps, ranked changes and a fix for the long-standing audio bug"
+            .into(),
+        description: Some(
+            "Two new maps join the pool, ranked placements are shorter, and voice chat no longer cuts out after a round restart.".into(),
+        ),
+        site: Some("Example Games".into()),
+        image: Some((480, 252)),
+    });
+    let mut small = message(
+        LINK_SMALL,
+        (CARA, "cara"),
+        "this overlay is handy https://github.com/example/overlay",
+        6,
+        false,
+    );
+    small.preview = Some(LinkPreview {
+        url: "https://github.com/example/overlay".into(),
+        title: "example/overlay: a tiny in-game overlay for timers and notes".into(),
+        description: Some(
+            "Contribute to example/overlay development by creating an account on GitHub.".into(),
+        ),
+        site: Some("GitHub".into()),
+        image: Some((160, 160)),
+    });
+    let mut text_only = message(
+        73,
+        (BEN, "ben"),
+        "and the setup guide: https://docs.example.org/guide/setup",
+        2,
+        false,
+    );
+    text_only.preview = Some(LinkPreview {
+        url: "https://docs.example.org/guide/setup".into(),
+        title: "Setting up · Example docs".into(),
+        description: Some("Install, sign in and connect your first server in five minutes.".into()),
+        site: Some("docs.example.org".into()),
+        image: None,
+    });
+    view.text.messages = Arc::new(vec![wide, small, text_only]);
+    as_me(&mut view, BEN);
+    view
+}
 
 /// The id of the message whose second spoiler is open in
 /// voice-chat-formatting.
@@ -1323,6 +1406,9 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
             (fns(), Some(live(poll_view(state), None)), None)
         }
         "voice-chat-formatting" => (fns(), Some(live(formatting_view(), None)), None),
+        "voice-link-preview" | "voice-link-preview-composer" => {
+            (fns(), Some(live(link_preview_view(state), None)), None)
+        }
         "voice-jump" => (fns(), Some(live(jump_view(), None)), None),
         "voice-image-sending" | "voice-image-failed" => (
             fns(),
@@ -1634,6 +1720,44 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
                 "lineup for tonight, **check the bracket**",
                 picture,
                 stage,
+                cx,
+            )
+        });
+    }
+    if state == "voice-link-preview" {
+        // The cards' pictures, as their thumbnails arrive.
+        let chat = screen.read(cx).chat().clone();
+        chat.update(cx, |c, _| {
+            if let Some(wide) = gradient(480, 252) {
+                c.fixture_picture(LINK_WIDE, invid_core::text::PREVIEW, wide);
+            }
+            if let Some(square) = solid(160, 160, [0x3a, 0x7a, 0x2a, 0xff]) {
+                c.fixture_picture(LINK_SMALL, invid_core::text::PREVIEW, square);
+            }
+        });
+    }
+    if state == "voice-link-preview-composer" {
+        // A link typed: its card above the box, ready to go with it.
+        let chat = screen.read(cx).chat().clone();
+        let card = invid_core::link_preview::Card {
+            url: "https://store.example.com/news/patch-12".into(),
+            title: "Patch 12: new maps, ranked changes and a fix for the long-standing audio bug".into(),
+            description: Some(
+                "Two new maps join the pool, ranked placements are shorter, and voice chat no longer cuts out after a round restart.".into(),
+            ),
+            site: Some("Example Games".into()),
+            image: Some(invid_core::link_preview::Thumbnail {
+                jpeg: Arc::new(Vec::new()),
+                width: 480,
+                height: 252,
+            }),
+        };
+        chat.update(cx, |c, cx| {
+            c.fixture_composer_card(
+                "patch notes are up https://store.example.com/news/patch-12",
+                card,
+                gradient(480, 252),
+                window,
                 cx,
             )
         });

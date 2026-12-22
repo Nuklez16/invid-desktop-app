@@ -185,6 +185,16 @@ impl NativeProfile {
     pub fn save_details_open(&self, open: bool) -> io::Result<()> {
         self.save_setting("detailsOpen", Value::Bool(open))
     }
+
+    /// Whether link previews are made, sent and shown in channel chat
+    /// (on unless turned off).
+    pub fn link_previews(&self) -> bool {
+        self.setting("linkPreviews") != Some(Value::Bool(false))
+    }
+
+    pub fn save_link_previews(&self, on: bool) -> io::Result<()> {
+        self.save_setting("linkPreviews", Value::Bool(on))
+    }
 }
 
 #[cfg(test)]

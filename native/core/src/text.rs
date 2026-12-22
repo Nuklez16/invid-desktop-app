@@ -122,6 +122,25 @@ pub struct Message {
     /// A poll posted in place of a message: not encrypted, and who voted
     /// for what is public, as Discord's.
     pub poll: Option<Poll>,
+    /// Its link preview, checked against its signature and its body. The
+    /// picture, if any, is fetched with `voice::Command::media` at index
+    /// [`PREVIEW`].
+    pub preview: Option<LinkPreview>,
+}
+
+/// The `voice::Command::media` index of a message's link preview picture.
+pub const PREVIEW: usize = usize::MAX;
+
+/// A link preview as a message carries it (docs/native/link-previews.md).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkPreview {
+    /// The link in the message's text that it describes.
+    pub url: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub site: Option<String>,
+    /// The picture's size in pixels, when it has one.
+    pub image: Option<(u32, u32)>,
 }
 
 /// A poll as the server reports it.
@@ -386,6 +405,9 @@ pub struct Post {
     pub paths: Vec<PathBuf>,
     /// A recorded voice message, sent in place of `paths`.
     pub voice: Option<VoiceUpload>,
+    /// A link preview for its first link, made by this app
+    /// (`crate::link_preview`). Left out where the server can't carry one.
+    pub preview: Option<crate::link_preview::Card>,
 }
 
 /// What became of a `Post`.
@@ -502,9 +524,21 @@ pub enum Request {
         paths: Vec<PathBuf>,
         /// A recorded voice message, sent in place of `paths`.
         voice: Option<VoiceUpload>,
+        /// An edit that takes the message's link preview away.
+        drop_preview: bool,
     },
     /// A new message or reply followed by its number (`TextView::sends`).
     Post(Post),
+}
+
+/// What a send carries beyond the message itself.
+struct Extra {
+    /// The `Post` it is, by number.
+    nonce: Option<u64>,
+    /// A new message's link preview.
+    preview: Option<crate::link_preview::Card>,
+    /// An edit takes the preview away.
+    drop_preview: bool,
 }
 
 #[derive(Debug)]
@@ -751,6 +785,8 @@ struct State {
     search: Arc<search::Status>,
     /// Bumped to stop the search running.
     search_run: u64,
+    /// The server carries link previews' pictures (feature `link.preview`).
+    link_previews: bool,
 }
 
 impl State {
@@ -942,6 +978,8 @@ impl Text {
         state.access.roles(&hello["roles"]);
         state.access.overrides(&hello["overrides"], None);
         state.access.members(&hello["members"]);
+        state.link_previews =
+            (hello["features"].as_array()).is_some_and(|f| f.iter().any(|f| f == "link.preview"));
         drop(state);
         self.history(&hello["history"]);
     }
@@ -1513,6 +1551,7 @@ impl Text {
                 mode,
                 paths,
                 voice,
+                drop_preview,
             } => {
                 let body = body.trim().to_owned();
                 // An edit may take a caption away (its files stay); `send`
@@ -1542,7 +1581,14 @@ impl Text {
                     let result = if body.chars().count() > MAX_BODY {
                         fail("The message is too long.")
                     } else {
-                        shared.send(&channel, &body, mode, paths, voice, None).await
+                        let extra = Extra {
+                            nonce: None,
+                            preview: None,
+                            drop_preview,
+                        };
+                        shared
+                            .send(&channel, &body, mode, paths, voice, extra)
+                            .await
                     };
                     let mut state = shared.lock();
                     if let Some(open) = state
@@ -1570,6 +1616,7 @@ impl Text {
                     reply,
                     paths,
                     voice,
+                    preview,
                 } = post;
                 let body = body.trim().to_owned();
                 let files = !paths.is_empty() || voice.is_some();
@@ -1594,8 +1641,13 @@ impl Text {
                 }
                 let mode = reply.map_or(Write::New, Write::Reply);
                 self.spawn(async move {
+                    let extra = Extra {
+                        nonce: Some(nonce),
+                        preview,
+                        drop_preview: false,
+                    };
                     let now = match shared
-                        .send(&channel, &body, mode, paths, voice, Some(nonce))
+                        .send(&channel, &body, mode, paths, voice, extra)
                         .await
                     {
                         Ok(id) => Sending::Sent(id),
@@ -1873,6 +1925,7 @@ impl Shared {
             attachments: Vec::new(),
             content: Content::Unreadable,
             poll: None,
+            preview: None,
         };
         for r in message["reactions"].as_array().into_iter().flatten() {
             let (Some(ids), Some(emoji)) = (r["userIds"].as_array(), r["emoji"].as_str()) else {
@@ -1968,6 +2021,18 @@ impl Shared {
                 })
                 .collect();
         }
+        if !quote
+            && let Some(card) = opened.preview.as_ref()
+            && previewed(card, message)
+        {
+            line.preview = Some(LinkPreview {
+                url: card.url.clone(),
+                title: card.title.clone(),
+                description: card.description.clone(),
+                site: card.site.clone(),
+                image: card.image.as_ref().map(|i| (i.w, i.h)),
+            });
+        }
         line.content = Content::Text {
             body: opened.body,
             verified: opened.signed,
@@ -1975,6 +2040,25 @@ impl Shared {
         };
         (line, false)
     }
+}
+
+/// The largest link preview picture the server keeps, as ciphertext.
+const PREVIEW_BYTES: u64 = 512 * 1024;
+
+/// Whether a sealed preview's picture is the one the message carries in
+/// `previews` (a card without one needs nothing of the server).
+fn previewed(card: &e2ee::SealedPreview, message: &Value) -> bool {
+    let Some(image) = &card.image else {
+        return true;
+    };
+    message["previews"].as_array().is_some_and(|rows| {
+        rows.len() == 1
+            && rows[0]["id"] == image.id.as_str()
+            && rows[0]["kind"] == "image"
+            && rows[0]["size"]
+                .as_u64()
+                .is_some_and(|n| (17..=PREVIEW_BYTES).contains(&n))
+    })
 }
 
 /// Run a device-key operation off the async workers: the protected key
@@ -2311,6 +2395,14 @@ impl Shared {
             .and_then(|o| o.raw.get(&id))
             .ok_or_else(|| Fail("The message is unavailable.".into()))?;
         let opened = Self::verified(&state, channel, id, m)?;
+        if index == PREVIEW {
+            let image = (opened.preview.as_ref())
+                .filter(|p| previewed(p, m))
+                .and_then(|p| p.image.as_ref())
+                .ok_or_else(|| Fail("Attachment unavailable.".into()))?;
+            let size = m["previews"][0]["size"].as_u64().unwrap_or(0) as usize;
+            return Ok(files::File::preview(image, size.saturating_sub(16)));
+        }
         files::verified(&opened, m)?
             .into_iter()
             .nth(index)
@@ -2381,8 +2473,13 @@ impl Shared {
         mode: Write,
         paths: Vec<PathBuf>,
         voice: Option<VoiceUpload>,
-        nonce: Option<u64>,
+        extra: Extra,
     ) -> Result<u64> {
+        let Extra {
+            nonce,
+            preview,
+            drop_preview,
+        } = extra;
         let original = self.original(channel, mode)?;
         if original.is_some() && (!paths.is_empty() || voice.is_some()) {
             return fail("Cannot add attachments to an edit.");
@@ -2415,6 +2512,46 @@ impl Shared {
                 self.media.upload(channel, paths, progress).await?
             }
         };
+        // A new card's picture goes up as the files did; an edit keeps the
+        // card it had while its link is still there, or takes it away.
+        let (supported, had_preview) = {
+            let state = self.lock();
+            let had = match mode {
+                Write::Edit(id) => (state.open.as_ref())
+                    .and_then(|o| o.raw.get(&id))
+                    .and_then(|m| m["previews"].as_array())
+                    .is_some_and(|rows| !rows.is_empty()),
+                _ => false,
+            };
+            (state.link_previews, had)
+        };
+        let links = crate::link_preview::body_links(body);
+        let card = match (&original, preview) {
+            (Some(old), _) => old
+                .preview
+                .clone()
+                .filter(|p| !drop_preview && links.contains(&p.url)),
+            (None, Some(card)) if supported && links.contains(&card.url) => {
+                let image = match &card.image {
+                    Some(t) => self
+                        .media
+                        .upload_preview(channel, t.jpeg.clone())
+                        .await
+                        .ok()
+                        .map(|file| file.sealed_image(t.width, t.height)),
+                    None => None,
+                };
+                Some(e2ee::SealedPreview {
+                    url: card.url,
+                    title: card.title,
+                    description: card.description,
+                    site: card.site,
+                    image,
+                })
+            }
+            (None, _) => None,
+        };
+        let removed = original.as_ref().is_some_and(|o| o.preview.is_some()) || had_preview;
         if let Some(nonce) = nonce {
             self.lock().sending(nonce, Sending::Confirming);
             self.publish();
@@ -2437,26 +2574,21 @@ impl Shared {
             body.to_owned(),
             self.me,
         );
-        let draft = blocking(move || match original {
-            Some(old) => e2ee::write_draft(
+        let draft = blocking(move || {
+            let source = match &original {
+                Some(old) => e2ee::Source::Edit(old),
+                None => e2ee::Source::Fresh(&descriptors),
+            };
+            e2ee::write_draft(
                 &*keys,
                 &owned,
                 epoch,
                 me,
                 &text,
                 now_ms(),
-                e2ee::Source::Edit(&old),
-            ),
-            None if !files.is_empty() => e2ee::write_draft(
-                &*keys,
-                &owned,
-                epoch,
-                me,
-                &text,
-                now_ms(),
-                e2ee::Source::Fresh(&descriptors),
-            ),
-            None => e2ee::draft(&*keys, &owned, epoch, me, &text, now_ms()),
+                source,
+                card.as_ref(),
+            )
         })
         .await??;
         let digest = e2ee::sha384(&draft.plaintext);
@@ -2509,6 +2641,14 @@ impl Shared {
         }
         if !ids.is_empty() {
             request["attachmentIds"] = json!(ids);
+        }
+        match (mode, draft.preview.as_ref().and_then(|p| p.image.as_ref())) {
+            (Write::Edit(_), _) if removed && draft.preview.is_none() && supported => {
+                request["previewIds"] = json!([]);
+            }
+            (Write::Edit(_), _) => {}
+            (_, Some(image)) => request["previewIds"] = json!([image.id]),
+            (_, None) => {}
         }
         if let Some(tags) = draft.mentions {
             request["mentions"] = json!(tags);
@@ -2807,6 +2947,36 @@ mod tests {
             state.sends.values().filter(|s| s.finished()).count(),
             SENDS_KEPT
         );
+    }
+
+    #[test]
+    fn a_preview_picture_must_be_the_one_the_message_carries() {
+        let image = e2ee::SealedImage {
+            id: "att_1".into(),
+            key: B64.encode([7; 32]),
+            iv: B64.encode([1; 12]),
+            w: 10,
+            h: 10,
+        };
+        let mut card = e2ee::SealedPreview {
+            url: "https://example.com".into(),
+            title: "t".into(),
+            description: None,
+            site: None,
+            image: None,
+        };
+        // A card without a picture needs nothing of the server.
+        assert!(previewed(&card, &json!({})));
+        card.image = Some(image);
+        let row = |id: &str, size: u64| json!({"previews":[{"id":id,"kind":"image","size":size}]});
+        assert!(previewed(&card, &row("att_1", 1000)));
+        assert!(!previewed(&card, &row("att_2", 1000)));
+        assert!(!previewed(&card, &row("att_1", PREVIEW_BYTES + 1)));
+        assert!(!previewed(&card, &json!({})));
+        assert!(!previewed(
+            &card,
+            &json!({"previews":[{"id":"att_1","kind":"video","size":10}]})
+        ));
     }
 
     #[test]

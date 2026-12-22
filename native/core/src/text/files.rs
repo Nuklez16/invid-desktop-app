@@ -46,7 +46,7 @@ impl Drop for File {
     }
 }
 
-pub(super) fn valid_id(s: &str) -> bool {
+pub(crate) fn valid_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && s.bytes()
@@ -143,6 +143,32 @@ fn matches(mime: &str, data: &[u8]) -> bool {
 }
 
 impl File {
+    /// A link preview's picture as its sealed card names it: always a
+    /// JPEG, `size` plain bytes by the server's account of it.
+    pub(super) fn preview(image: &e2ee::SealedImage, size: usize) -> Self {
+        Self {
+            id: image.id.clone(),
+            key: image.key.clone(),
+            iv: image.iv.clone(),
+            name: "preview.jpg".into(),
+            mime: "image/jpeg".into(),
+            kind: "image".into(),
+            size,
+            voice: None,
+        }
+    }
+
+    /// How a link preview's card names this upload as its picture.
+    pub(super) fn sealed_image(&self, w: u32, h: u32) -> e2ee::SealedImage {
+        e2ee::SealedImage {
+            id: self.id.clone(),
+            key: self.key.clone(),
+            iv: self.iv.clone(),
+            w,
+            h,
+        }
+    }
+
     /// `image`, `audio` or `video`, as checked by `verified`.
     pub(super) fn kind(&self) -> &str {
         &self.kind
@@ -304,6 +330,21 @@ impl Endpoint {
         let (mut file, ct) =
             blocking(move || seal_file("voice-message.ogg", "audio/ogg", &ogg)).await??;
         file.voice = Some(info);
+        self.upload_one(channel, file, ct, None).await
+    }
+
+    /// A link preview's picture (a JPEG made by `crate::link_preview`),
+    /// encrypted like an attachment, within the server's 512 KiB.
+    pub(super) async fn upload_preview(
+        &self,
+        channel: &str,
+        jpeg: std::sync::Arc<Vec<u8>>,
+    ) -> Result<File> {
+        if !valid_id(channel) || !jpeg.starts_with(b"\xff\xd8\xff") || jpeg.len() + 16 > 512 * 1024
+        {
+            return fail("The link preview's picture couldn't be prepared.");
+        }
+        let (file, ct) = blocking(move || seal_file("preview.jpg", "image/jpeg", &jpeg)).await??;
         self.upload_one(channel, file, ct, None).await
     }
 

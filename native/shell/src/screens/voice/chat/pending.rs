@@ -40,6 +40,8 @@ pub(super) struct ChannelDraft {
     attempt: Option<(u64, u64)>,
     /// The message the server made of it, once Sent.
     sent_as: Option<u64>,
+    /// Its link preview, ready or awaited.
+    pub(super) preview: super::preview::DraftPreview,
 }
 
 /// Pending messages by server address and channel.
@@ -94,12 +96,16 @@ impl Chat {
                 .files
                 .iter()
                 .for_each(|f| f.image.is_some().hash(&mut h));
+            let made = p.draft.preview.made();
+            made.is_some().hash(&mut h);
+            made.is_some_and(|m| m.image.is_some()).hash(&mut h);
         }
         h.finish()
     }
 
     /// Enter on a new message or reply: the box empties and the message
     /// waits its turn as a pending row.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn post(
         &mut self,
         channel: String,
@@ -107,6 +113,7 @@ impl Chat {
         reply: Option<u64>,
         paths: Vec<PathBuf>,
         voice: Option<VoiceUpload>,
+        preview: super::preview::DraftPreview,
         cx: &mut Context<Self>,
     ) {
         let Some(server) = self.server.clone() else {
@@ -170,6 +177,7 @@ impl Chat {
                 created_at: super::super::session::now_ms(),
                 attempt: None,
                 sent_as: None,
+                preview,
             },
         );
         self.list.set_follow_mode(gpui::FollowMode::Tail);
@@ -217,7 +225,9 @@ impl Chat {
         let connection = view.voice.connection;
         let sends = view.text.sends.clone();
         let shown = self.place();
-        let mut replaced: Vec<(u64, Vec<Option<Arc<RenderImage>>>)> = Vec::new();
+        // A sent message's pictures, and its card's, kept for its row.
+        type Shown = Option<Arc<RenderImage>>;
+        let mut replaced: Vec<(u64, Vec<Shown>, Shown)> = Vec::new();
         for (place, out) in self.outbox.iter_mut() {
             let here = server.as_ref() == Some(&place.0);
             let keys: Vec<u64> = out.items().iter().map(|p| p.key).collect();
@@ -232,8 +242,9 @@ impl Chat {
                         if shown.as_ref() == Some(place)
                             && let Some(gone) = gone
                         {
+                            let card = gone.draft.preview.made().and_then(|m| m.image.clone());
                             let images = gone.draft.files.into_iter().map(|f| f.image);
-                            replaced.push((id, images.collect()));
+                            replaced.push((id, images.collect(), card));
                         }
                     }
                     continue;
@@ -280,13 +291,18 @@ impl Chat {
         self.outbox.retain(|_, out| !out.is_empty());
         // The pictures decoded here stand for the sent ones, so they don't
         // load again.
-        for (id, images) in replaced {
+        for (id, images, card) in replaced {
             for (index, image) in images.into_iter().enumerate() {
                 if let Some(image) = image {
                     self.pictures
                         .entry((id, index))
                         .or_insert(Picture::Ready(image));
                 }
+            }
+            if let Some(image) = card {
+                self.pictures
+                    .entry((id, invid_core::text::PREVIEW))
+                    .or_insert(Picture::Ready(image));
             }
         }
         // The next of each channel on this server goes.
@@ -295,6 +311,12 @@ impl Chat {
         };
         for (place, out) in self.outbox.iter_mut() {
             if place.0 != server {
+                continue;
+            }
+            // One sent before its link preview was ready waits for it, and
+            // those after it wait their turn.
+            let first = out.items().iter().find(|p| p.stage == Stage::Queued);
+            if first.is_some_and(|p| p.draft.preview.waiting()) {
                 continue;
             }
             let Some(next) = out.start() else {
@@ -310,6 +332,7 @@ impl Chat {
                 reply: draft.reply,
                 paths: draft.files.iter().map(|f| f.path.clone()).collect(),
                 voice: draft.voice.clone(),
+                preview: draft.preview.card(),
             }));
             // Nothing to count up: a spinner until the server has it.
             if draft.files.is_empty() {
@@ -385,6 +408,7 @@ impl Chat {
                 attachments: draft.files.len(),
             },
             poll: None,
+            preview: None,
         };
         let custom: Vec<String> = view
             .community
@@ -406,6 +430,7 @@ impl Chat {
             );
             div().opacity(0.6).child(rich)
         });
+        let card = self.pending_card(id, &draft.preview);
         // The pictures at the size the sent message gives them.
         let images = draft
             .files
@@ -571,6 +596,7 @@ impl Chat {
                                 )
                             })
                             .children(text)
+                            .children(card)
                             .when(!gallery.is_empty(), |d| {
                                 d.child(
                                     div()
@@ -644,6 +670,7 @@ impl Chat {
                     .map_or_else(super::super::session::now_ms, |m| m.created_at + 60_000),
                 attempt: None,
                 sent_as: None,
+                preview: Default::default(),
             },
         );
         if let Some(p) = out.get_mut(&key) {

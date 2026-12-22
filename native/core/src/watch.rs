@@ -179,6 +179,14 @@ pub async fn title(media: &Media) -> Option<String> {
     clean_title(answer["title"].as_str()?)
 }
 
+/// The provider's whole oEmbed answer for `media` (a link preview's title,
+/// author and picture), or `None` if it couldn't be read.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) async fn oembed(media: &Media) -> Option<Value> {
+    let (host, path) = media.provider.oembed(media);
+    crate::account::oembed(host, &path).await.ok()
+}
+
 /// A title as the server keeps it: no control characters, trimmed, at most
 /// [`TITLE_MAX`] characters; `None` if nothing is left.
 pub fn clean_title(title: &str) -> Option<String> {

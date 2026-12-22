@@ -222,6 +222,9 @@ pub struct VoiceSession {
     /// The new messages a fixture's chat asked the core to send.
     #[cfg(test)]
     pub posts: std::cell::RefCell<Vec<invid_core::text::Post>>,
+    /// The messages whose link preview a fixture's chat took away.
+    #[cfg(test)]
+    pub previews_removed: std::cell::RefCell<Vec<u64>>,
     #[cfg(test)]
     pub thread_lists: std::cell::RefCell<Vec<(String, bool)>>,
     #[cfg(test)]
@@ -299,6 +302,8 @@ impl VoiceSession {
             asked: Default::default(),
             #[cfg(test)]
             posts: Default::default(),
+            #[cfg(test)]
+            previews_removed: Default::default(),
             #[cfg(test)]
             thread_lists: Default::default(),
             #[cfg(test)]
@@ -646,6 +651,13 @@ impl VoiceSession {
         #[cfg(test)]
         if let Command::WriteText(_, body, mode) = &command {
             self.asked.borrow_mut().push((body.clone(), *mode));
+        }
+        #[cfg(test)]
+        if let Command::RemovePreview { body, id, .. } = &command {
+            self.asked
+                .borrow_mut()
+                .push((body.clone(), invid_core::text::Write::Edit(*id)));
+            self.previews_removed.borrow_mut().push(*id);
         }
         #[cfg(test)]
         if let Command::Post(post) = &command {
@@ -1347,6 +1359,18 @@ impl VoiceSession {
             }
         })
         .detach();
+    }
+
+    /// A link preview's card for `url`, made by the core on its runtime
+    /// (`invid_core::link_preview`). Nothing without a backend.
+    pub fn link_preview(
+        &self,
+        url: String,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Option<invid_core::link_preview::Card>>>> {
+        match self.backend.as_ref() {
+            Some(backend) => Box::pin(backend.discovery.link_preview(url)),
+            None => Box::pin(std::future::ready(None)),
+        }
     }
 
     /// Adds a Watch together link in this device's voice channel: reads

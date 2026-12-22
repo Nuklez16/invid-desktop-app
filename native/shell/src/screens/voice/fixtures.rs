@@ -88,6 +88,7 @@ pub fn message(
             attachments: 0,
         },
         poll: None,
+        preview: None,
     }
 }
 

@@ -423,6 +423,10 @@ struct Plain<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     mentions: Option<&'a RawValue>,
     sig: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview: Option<&'a RawValue>,
+    #[serde(rename = "previewSig", skip_serializing_if = "Option::is_none")]
+    preview_sig: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -435,15 +439,137 @@ struct Received {
     attachments: Option<Box<RawValue>>,
     mentions: Option<Box<RawValue>>,
     sig: Option<String>,
+    preview: Option<Box<RawValue>>,
+    #[serde(rename = "previewSig")]
+    preview_sig: Option<String>,
+}
+
+/// The most plaintext a sealed record holds: the archive's 12288 bytes of
+/// ciphertext, less the 16-byte tag.
+pub(crate) const PLAIN_MAX: usize = 12_288 - 16;
+
+/// A link preview's card as it travels in a message's plaintext
+/// (docs/native/link-previews.md). Readers check it against the body and
+/// its own signature, `previewSig`, which binds it to the message's `sig`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SealedPreview {
+    pub(crate) url: String,
+    pub(crate) title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) site: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) image: Option<SealedImage>,
+}
+
+/// The thumbnail of a preview: an upload named in the message's
+/// `previews`, encrypted under its own key, and its size in pixels.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SealedImage {
+    pub(crate) id: String,
+    pub(crate) key: String,
+    pub(crate) iv: String,
+    pub(crate) w: u32,
+    pub(crate) h: u32,
+}
+
+impl std::fmt::Debug for SealedImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SealedImage")
+            .field("id", &self.id)
+            .field("w", &self.w)
+            .field("h", &self.h)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for SealedImage {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.key.zeroize();
+    }
+}
+
+/// The largest thumbnail side a reader accepts.
+const PREVIEW_SIDE: u32 = 2048;
+
+/// Characters a card's text never holds: controls and the marks that
+/// reorder text.
+pub(crate) fn hidden_char(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+impl SealedPreview {
+    /// Whether a received card is one this app would make: its link is in
+    /// the body, its text within the lengths and clean, its picture whole.
+    fn valid(&self, body: &str) -> bool {
+        let text = |s: &str, max: usize| {
+            !s.trim().is_empty() && s.chars().count() <= max && !s.chars().any(hidden_char)
+        };
+        let image = self.image.as_ref().is_none_or(|i| {
+            crate::text::files::valid_id(&i.id)
+                && unb64(&i.key, Some(32)).is_ok()
+                && unb64(&i.iv, Some(IV_BYTES)).is_ok()
+                && (1..=PREVIEW_SIDE).contains(&i.w)
+                && (1..=PREVIEW_SIDE).contains(&i.h)
+        });
+        crate::link_preview::body_links(body).contains(&self.url)
+            && text(&self.title, crate::link_preview::TITLE_MAX)
+            && (self.description.as_deref())
+                .is_none_or(|d| text(d, crate::link_preview::DESCRIPTION_MAX))
+            && (self.site.as_deref()).is_none_or(|s| text(s, crate::link_preview::SITE_MAX))
+            && image
+    }
+
+    /// Makes the card smaller by at least `over` bytes of JSON where it
+    /// can: the description first, then the site name. False when nothing
+    /// is left to take.
+    fn shrink(&mut self, over: usize) -> bool {
+        if let Some(d) = self.description.take() {
+            let mut chars: Vec<char> = d.chars().collect();
+            let mut gone = 0;
+            while gone < over + 3 && !chars.is_empty() {
+                let c = chars.pop().unwrap_or(' ');
+                gone += serde_json::to_string(&c).map_or(6, |s| s.len() - 2);
+            }
+            let kept: String = chars.into_iter().collect();
+            let kept = kept.trim_end();
+            if !kept.is_empty() {
+                self.description = Some(format!("{kept}…"));
+            }
+            return true;
+        }
+        self.site.take().is_some()
+    }
+}
+
+/// The signed input of a preview: the message's own signature and the
+/// card exactly as serialised in the plaintext.
+fn preview_input(
+    (channel, epoch, author): (&str, u64, u64),
+    uid: &str,
+    sig: &str,
+    preview: &RawValue,
+) -> Vec<u8> {
+    let mut input =
+        format!("invid-e2ee-preview-sig-v1\0{channel}\0{epoch}\0{author}\0{uid}\0").into_bytes();
+    input.extend(sha256(&json(&(sig, preview))));
+    input
 }
 
 /// A message's signed plaintext, ready to seal for the live group and archive.
 pub(crate) struct Draft {
     pub(crate) mentions: Option<crate::mentions::Mentions>,
     pub(crate) plaintext: Zeroizing<Vec<u8>>,
+    /// The preview as it went in: trimmed to fit, or left out when even
+    /// its title would not fit.
+    pub(crate) preview: Option<SealedPreview>,
 }
 
 /// Use v2 only for messages with mentions.
+#[cfg(test)]
 pub(crate) fn draft(
     keys: &dyn DeviceKeys,
     channel: &str,
@@ -460,6 +586,7 @@ pub(crate) fn draft(
         body,
         sent_at,
         Source::Fresh("[]"),
+        None,
     )
 }
 
@@ -469,6 +596,8 @@ pub(crate) enum Source<'a> {
 }
 
 /// An edit keeps the original UID and the sealed attachment descriptors.
+/// A preview goes in signed, trimmed to fit the archive's limit.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_draft(
     keys: &dyn DeviceKeys,
     channel: &str,
@@ -477,6 +606,7 @@ pub(crate) fn write_draft(
     body: &str,
     sent_at: u64,
     source: Source<'_>,
+    preview: Option<&SealedPreview>,
 ) -> Result<Draft> {
     if !(1..=SAFE).contains(&epoch) || sent_at > SAFE {
         return Err(Invalid);
@@ -504,18 +634,47 @@ pub(crate) fn write_draft(
         sent_at,
         tags.as_deref(),
     ))?;
-    let plaintext = Zeroizing::new(json(&Plain {
-        v: if tags.is_some() { 2 } else { 1 },
-        mentions: tags.as_deref(),
-        uid: &uid,
-        body,
-        sent_at,
-        attachments: files,
-        sig: &sig,
-    }));
+    let plain = |preview: Option<&RawValue>, preview_sig: Option<&str>| {
+        Zeroizing::new(json(&Plain {
+            v: if tags.is_some() { 2 } else { 1 },
+            mentions: tags.as_deref(),
+            uid: &uid,
+            body,
+            sent_at,
+            attachments: files,
+            sig: &sig,
+            preview,
+            preview_sig,
+        }))
+    };
+    // Trimmed until the whole plaintext fits, measured with a stand-in
+    // for its signature (always 86 characters).
+    let mut card = preview.cloned();
+    let raw = loop {
+        let Some(c) = card.as_mut() else {
+            break None;
+        };
+        let raw = serde_json::value::to_raw_value(c).map_err(|_| Invalid)?;
+        let size = plain(Some(&raw), Some(&"A".repeat(86))).len();
+        if size <= PLAIN_MAX {
+            break Some(raw);
+        }
+        if !c.shrink(size - PLAIN_MAX) {
+            card = None;
+        }
+    };
+    let plaintext = match &raw {
+        Some(raw) => {
+            let preview_sig =
+                keys.sign(&preview_input((channel, epoch, author), &uid, &sig, raw))?;
+            plain(Some(raw), Some(&preview_sig))
+        }
+        None => plain(None, None),
+    };
     Ok(Draft {
         plaintext,
         mentions,
+        preview: card,
     })
 }
 
@@ -561,6 +720,9 @@ pub(crate) struct Opened {
     pub(crate) signed: bool,
     /// SHA-384 of the plaintext, for comparing with the live record.
     pub(crate) digest: [u8; 48],
+    /// A link preview signed with the message whose link is in its body;
+    /// anything else is left out and the message reads without it.
+    pub(crate) preview: Option<SealedPreview>,
 }
 
 /// Decrypt and check a sealed message. `sender` is the pinned bundle of
@@ -620,6 +782,16 @@ pub(crate) fn open(
         .map(|m| serde_json::from_str(m.get()))
         .transpose()
         .map_err(|_| Invalid)?;
+    let preview = match (sender, &m.sig, &m.preview, &m.preview_sig) {
+        (Some(bundle), Some(sig), Some(raw), Some(preview_sig)) if signed => {
+            let input = preview_input((channel, sealed.epoch, author), &m.uid, sig, raw);
+            verify(bundle, &input, preview_sig)
+                .then(|| serde_json::from_str::<SealedPreview>(raw.get()).ok())
+                .flatten()
+                .filter(|p| p.valid(&m.body))
+        }
+        _ => None,
+    };
     Ok(Opened {
         mentions,
         body: m.body,
@@ -629,6 +801,7 @@ pub(crate) fn open(
         descriptors: Zeroizing::new(attachments.get().to_owned()),
         signed,
         digest,
+        preview,
     })
 }
 
@@ -1007,6 +1180,171 @@ pub(crate) mod tests {
                 .signed
         );
     }
+    fn card(url: &str) -> SealedPreview {
+        SealedPreview {
+            url: url.into(),
+            title: "A page".into(),
+            description: Some("About it".into()),
+            site: Some("Example".into()),
+            image: Some(SealedImage {
+                id: "att_1".into(),
+                key: B64.encode([7; 32]),
+                iv: B64.encode([1; 12]),
+                w: 480,
+                h: 252,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_link_preview_is_signed_with_its_message_and_checked_on_opening() {
+        let (alice, alice_bundle) = Raw::generate(1, 1);
+        let (bob, _) = Raw::generate(2, 2);
+        let key = derive_key(&random::<32>().unwrap(), "text", "ch_1", 1);
+        let write = |who: &Raw, body: &str, preview: Option<&SealedPreview>| {
+            write_draft(who, "ch_1", 1, 1, body, 5, Source::Fresh("[]"), preview).unwrap()
+        };
+        let open_plain = |plain: &[u8]| {
+            let sealed = seal(&key, "ch_1", 1, 1, &alice.device, None, plain).unwrap();
+            open(&key, "ch_1", 1, &sealed, Some(&alice_bundle)).unwrap()
+        };
+        let body = "look at https://example.com/a";
+        let made = card("https://example.com/a");
+        let d = write(&alice, body, Some(&made));
+        assert_eq!(d.preview.as_ref(), Some(&made));
+        let opened = open_plain(&d.plaintext);
+        assert!(opened.signed);
+        assert_eq!(opened.preview.as_ref(), Some(&made));
+        // Still a v1 message to older apps, which ignore the two new fields.
+        let plain: Value = serde_json::from_slice(&d.plaintext).unwrap();
+        assert_eq!(plain["v"], 1);
+        assert!(plain["previewSig"].as_str().is_some_and(|s| s.len() == 86));
+        // A message without one reads as before.
+        let none = open_plain(&write(&alice, body, None).plaintext);
+        assert!(none.signed && none.preview.is_none());
+        let edited = |change: &dyn Fn(&mut Value)| {
+            let mut v = plain.clone();
+            change(&mut v);
+            open_plain(&serde_json::to_vec(&v).unwrap())
+        };
+        // Someone else holding the key changes the card: dropped, the
+        // message still reads.
+        let changed = edited(&|v| v["preview"]["title"] = "Changed".into());
+        assert!(changed.signed && changed.preview.is_none() && changed.body == body);
+        let unsigned = edited(&|v| {
+            v.as_object_mut().unwrap().remove("previewSig");
+        });
+        assert!(unsigned.signed && unsigned.preview.is_none());
+        // Moved onto another of the sender's messages with the same link.
+        let other = write(&alice, "again https://example.com/a", None);
+        let mut moved: Value = serde_json::from_slice(&other.plaintext).unwrap();
+        moved["preview"] = plain["preview"].clone();
+        moved["previewSig"] = plain["previewSig"].clone();
+        let moved = open_plain(&serde_json::to_vec(&moved).unwrap());
+        assert!(moved.signed && moved.preview.is_none());
+        // Signed by another member for this message.
+        let mut forged = plain.clone();
+        let raw = serde_json::value::to_raw_value(&forged["preview"]).unwrap();
+        let input = preview_input(
+            ("ch_1", 1, 1),
+            forged["uid"].as_str().unwrap(),
+            forged["sig"].as_str().unwrap(),
+            &raw,
+        );
+        forged["previewSig"] = bob.sign(&input).unwrap().into();
+        let forged = open_plain(&serde_json::to_vec(&forged).unwrap());
+        assert!(forged.signed && forged.preview.is_none());
+        // A card for a link the text doesn't have, or one in code.
+        let elsewhere = write(&alice, body, Some(&card("https://other.example/")));
+        assert!(open_plain(&elsewhere.plaintext).preview.is_none());
+        let coded = write(&alice, "`https://example.com/a`", Some(&made));
+        assert!(open_plain(&coded.plaintext).preview.is_none());
+        // Text a reader would not show: too long, or hidden characters.
+        let mut long = made.clone();
+        long.title = "x".repeat(crate::link_preview::TITLE_MAX + 1);
+        assert!(
+            open_plain(&write(&alice, body, Some(&long)).plaintext)
+                .preview
+                .is_none()
+        );
+        let mut hidden = made.clone();
+        hidden.site = Some("Exa\u{202e}mple".into());
+        assert!(
+            open_plain(&write(&alice, body, Some(&hidden)).plaintext)
+                .preview
+                .is_none()
+        );
+        // An edit signs it again with the new text.
+        let first = open_plain(&d.plaintext);
+        let again = write_draft(
+            &alice,
+            "ch_1",
+            1,
+            1,
+            "now https://example.com/a",
+            6,
+            Source::Edit(&first),
+            first.preview.as_ref(),
+        )
+        .unwrap();
+        let again = open_plain(&again.plaintext);
+        assert_eq!(
+            (again.uid.as_str(), again.preview.as_ref()),
+            (first.uid.as_str(), Some(&made))
+        );
+    }
+
+    #[test]
+    fn a_link_preview_is_trimmed_to_fit_the_archive() {
+        let (alice, alice_bundle) = Raw::generate(1, 1);
+        let key = derive_key(&random::<32>().unwrap(), "text", "ch_1", 1);
+        let url = "https://example.com/a";
+        let mut wide = card(url);
+        wide.description = Some("€".repeat(crate::link_preview::DESCRIPTION_MAX));
+        wide.title = "€".repeat(crate::link_preview::TITLE_MAX);
+        // 3700 three-byte characters: about 11.1 KB of a 12.27 KB plaintext.
+        let body = format!("{url} {}", "€".repeat(3700));
+        let d = write_draft(
+            &alice,
+            "ch_1",
+            1,
+            1,
+            &body,
+            5,
+            Source::Fresh("[]"),
+            Some(&wide),
+        )
+        .unwrap();
+        assert!(d.plaintext.len() <= PLAIN_MAX, "{}", d.plaintext.len());
+        let kept = d.preview.clone().expect("the card, trimmed");
+        assert_eq!(kept.title, wide.title);
+        assert!(kept.description.as_ref().is_none_or(|d| d.ends_with('…')));
+        assert!(kept.description != wide.description);
+        let sealed = seal(&key, "ch_1", 1, 1, &alice.device, None, &d.plaintext).unwrap();
+        assert!(unb64(&sealed.ct, None).unwrap().len() <= 12_288);
+        let opened = open(&key, "ch_1", 1, &sealed, Some(&alice_bundle)).unwrap();
+        assert_eq!(opened.preview, Some(kept));
+        // A text that fills the record alone leaves no room for a card.
+        let full = format!("{url} {}", "€".repeat(4060));
+        let d = write_draft(
+            &alice,
+            "ch_1",
+            1,
+            1,
+            &full,
+            5,
+            Source::Fresh("[]"),
+            Some(&wide),
+        )
+        .unwrap();
+        assert!(d.preview.is_none());
+        assert!(
+            !std::str::from_utf8(&d.plaintext)
+                .unwrap()
+                .contains("previewSig")
+        );
+    }
+
     #[test]
     fn a_poke_note_is_readable_only_by_its_recipient_and_its_sender_is_checked() {
         let (alice, alice_bundle) = Raw::generate(1, 1);

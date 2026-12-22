@@ -76,6 +76,10 @@ _Avoid_: Markdown (only these marks are read), rich text
 Words in a channel message between `||` marks, drawn as a solid block until the person clicks them, and as "[spoiler]" wherever a message's text is shown plainly: replies, pins, search results and notifications.
 _Avoid_: Hidden text, blur
 
+**Link preview**:
+A card under a channel message that has a link: the linked page's site, title, a few lines of its description and its picture. The sender's app makes it as they type, fetching the page itself, and it goes sealed with the message, so the people who read the message never contact the linked site. The sender can send without it, or remove it later; anyone can turn **Link previews** off in Settings, which also hides other people's. Needs the `link.preview` **Feature** to send one.
+_Avoid_: Embed, unfurl, link card
+
 **Unread line**:
 The accent line labelled New above the first message in a **Channel**'s chat that the person hadn't read when they opened it, never above their own. It stays where it was drawn as they read on, and goes when they leave the channel, send a message there, mark it read or press Escape; a reconnect never brings it back.
 _Avoid_: New line, new messages bar, read marker (that is the server's record of how far each person has read)

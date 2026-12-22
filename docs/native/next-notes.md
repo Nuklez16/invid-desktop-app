@@ -14,3 +14,11 @@ Validation (this change):
 - Unit tests: the notice's 5-second hysteresis, the share strings from ladder states, the viewer figures, the clock with jittery delays, which `watch.sync` events are followed, drift to nothing, a change of speed or a jump, buffering, and no jump loop without `watch.sync`.
 - `native/core/tests/watch.mjs` against a server with `watch.sync` (every 600 ms) and against one without.
 - `native/watch/tests/player.mjs` drives the player page with fake YouTube APIs. The real YouTube and SoundCloud players were not exercised, nor was anything on Windows.
+
+## Link previews in channel chat
+
+- A message with a link shows a card under its text in channel chat: the site, the page's title, a few lines of description and its picture. Click the title or picture to open the link.
+- The sender's app makes the card while they type, and it goes encrypted with the message: people reading it never contact the linked site.
+- The card shows above the message box before you send; × sends the link without it. Right-click your message and choose Remove preview to take it away later.
+- Settings → Messages → Link previews turns them off: nothing is fetched or sent, and other people's cards are hidden.
+- Needs a voice server with link previews (`link.preview`); on older servers links go without cards.
