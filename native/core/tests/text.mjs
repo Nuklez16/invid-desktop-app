@@ -135,6 +135,11 @@ try {
   text.stdin.write("removed\n");
   // The keeper's connection drops without a goodbye, as a crash or a lost
   // network does: the others' server logs say they disconnected.
+  const card = await word();
+  assert(["Sent and removed a link preview", "Sent without a link preview"].includes(card), card);
+  console.log(card === "Sent without a link preview"
+    ? "On a server without link.preview, a link went without its card"
+    : "A link preview went sealed with its message, its picture decrypted, history brought it back, and an edit removed it");
   assert.equal(await word(), "Drop");
   kept.drop();
   text.stdin.write("dropped\n");

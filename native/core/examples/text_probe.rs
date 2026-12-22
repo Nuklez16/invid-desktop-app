@@ -629,6 +629,7 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
         reply: None,
         paths: vec![posted],
         voice: None,
+        preview: None,
     }));
     a.until("post taken", 30, |v| {
         matches!(v.text.sends.get(&77), Some(Sending::Sent(_)))
@@ -653,6 +654,7 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
         reply: None,
         paths: Vec::new(),
         voice: None,
+        preview: None,
     }));
     a.until("empty post refused", 20, |v| {
         matches!(v.text.sends.get(&78), Some(Sending::Failed(_)))
@@ -791,6 +793,11 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
     b.feed.voice(Command::ClearSearch);
     b.until("a cleared search", 20, |v| v.text.search.query.is_empty())
         .await?;
+    // Link previews: a's card goes sealed with the message and its picture
+    // as an encrypted upload, on a server that carries them; b reads it
+    // verified, the picture decrypts, history brings it back, and an edit
+    // takes it away. Elsewhere the message goes without it.
+    link_previews(&mut a, &mut b, &channel, archive).await?;
     // Someone whose connection drops (a crash, a lost network) shows in the
     // server log: as having lost connection on a server that says how
     // people went (`member.gone`), else as disconnected.
@@ -823,6 +830,143 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
     for peer in [a, b] {
         peer.feed.disconnect().await?;
     }
+    Ok(())
+}
+
+async fn link_previews(a: &mut Peer, b: &mut Peer, child: &str, away: &str) -> Result<(), Error> {
+    use invid_core::link_preview::{Card, Thumbnail};
+    use invid_core::text::{LinkPreview, PREVIEW};
+    let carried = a.view.community.server.has("link.preview");
+    eprintln!("The server lists link.preview: {carried}");
+    let mut jpeg = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(64, 36, image::Rgb([20, 120, 200]))
+        .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+        .unwrap();
+    let jpeg = jpeg.into_inner();
+    let url = "https://example.com/a";
+    let body = format!("a card for {url}");
+    a.feed.voice(Command::Post(Post {
+        nonce: 90,
+        channel: child.to_owned(),
+        body: body.clone(),
+        reply: None,
+        paths: Vec::new(),
+        voice: None,
+        preview: Some(Card {
+            url: url.into(),
+            title: "Example page".into(),
+            description: Some("What it is about.".into()),
+            site: Some("Example".into()),
+            image: Some(Thumbnail {
+                jpeg: Arc::new(jpeg.clone()),
+                width: 64,
+                height: 36,
+            }),
+        }),
+    }));
+    a.until("the post with a card taken", 30, |v| {
+        matches!(v.text.sends.get(&90), Some(Sending::Sent(_)))
+    })
+    .await?;
+    let Some(Sending::Sent(id)) = a.view.text.sends.get(&90).cloned() else {
+        unreachable!()
+    };
+    let expected = LinkPreview {
+        url: url.into(),
+        title: "Example page".into(),
+        description: Some("What it is about.".into()),
+        site: Some("Example".into()),
+        image: Some((64, 36)),
+    };
+    let card_of = |v: &View| {
+        v.text
+            .messages
+            .iter()
+            .find(|m| m.id == id)
+            .map(|m| (m.preview.clone(), m.content.clone(), m.edited))
+    };
+    b.feed.voice(Command::OpenText(child.to_owned()));
+    b.until("the message with a card", 30, |v| {
+        opened(v, child) && card_of(v).is_some()
+    })
+    .await?;
+    let (preview, content, _) = card_of(&b.view).unwrap();
+    assert_eq!(
+        content,
+        Content::Text {
+            body: body.clone(),
+            verified: true,
+            attachments: 0
+        }
+    );
+    if !carried {
+        // An older server: the message went without its card.
+        assert_eq!(preview, None);
+        println!("Sent without a link preview");
+        return Ok(());
+    }
+    assert_eq!(preview.as_ref(), Some(&expected));
+    let picture = |peer: &mut Peer| {
+        let (command, answer) = Command::media(child.to_owned(), id, PREVIEW);
+        peer.feed.voice(command);
+        answer
+    };
+    let answer = picture(b);
+    let media = tokio::time::timeout(Duration::from_secs(30), answer)
+        .await
+        .map_err(|_| Error::Timeout)?
+        .map_err(|_| Error::Transport)?
+        .expect("the card's picture decrypts");
+    assert_eq!(media.kind, MediaKind::Image);
+    assert_eq!(media.bytes.as_slice(), jpeg.as_slice());
+    let decoded = media.picture.as_ref().expect("a decoded picture");
+    assert_eq!((decoded.width, decoded.height), (64, 36));
+    // The card is not one of its attachments.
+    let message = b.view.text.messages.iter().find(|m| m.id == id).unwrap();
+    assert!(message.attachments.is_empty() && message.filenames.is_empty());
+    // Read again from the history.
+    b.feed.voice(Command::OpenText(away.to_owned()));
+    b.until("away to another channel", 20, |v| opened(v, away))
+        .await?;
+    b.feed.voice(Command::OpenText(child.to_owned()));
+    b.until("the card from history", 30, |v| {
+        opened(v, child) && card_of(v).is_some_and(|c| c.0.as_ref() == Some(&expected))
+    })
+    .await?;
+    // An edit that keeps the link keeps the card, signed again; a edits
+    // from the open channel, as the app does.
+    a.feed.voice(Command::OpenText(child.to_owned()));
+    a.until("a's card", 30, |v| {
+        opened(v, child) && card_of(v).is_some_and(|c| c.0.as_ref() == Some(&expected))
+    })
+    .await?;
+    let kept = format!("still a card for {url}");
+    a.feed.voice(Command::WriteText(
+        child.to_owned(),
+        kept.clone(),
+        Write::Edit(id),
+    ));
+    b.until("an edit keeping the card", 30, |v| {
+        card_of(v).is_some_and(|(p, c, edited)| {
+            edited
+                && p.as_ref() == Some(&expected)
+                && matches!(c, Content::Text { body, verified: true, .. } if body == kept)
+        })
+    })
+    .await?;
+    // Remove preview: the same text without its card.
+    a.feed.voice(Command::RemovePreview {
+        channel: child.to_owned(),
+        id,
+        body: kept.clone(),
+    });
+    b.until("the card removed", 30, |v| {
+        card_of(v).is_some_and(|(p, c, _)| {
+            p.is_none() && matches!(c, Content::Text { body, verified: true, .. } if body == kept)
+        })
+    })
+    .await?;
+    println!("Sent and removed a link preview");
     Ok(())
 }
 
