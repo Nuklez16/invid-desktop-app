@@ -3,12 +3,24 @@
 //! Opus stays constant bitrate throughout: packet sizes follow the network,
 //! never the speech. See docs/native/voice-redundancy.md.
 
+use std::time::{Duration, Instant};
+
 /// The lowest bitrate voice is ever encoded at, as the relay's grants.
 pub const FLOOR: u32 = 16_000;
 /// Smoothed loss at or above this is trouble: step down, and use RED.
 pub const BAD_LOSS: f64 = 8.;
 /// Below this the link is clean: step back up, and stop RED.
 pub const CLEAN_LOSS: f64 = 3.;
+/// 5 ms packets are CELT and carry no in-band FEC, so RED starts sooner.
+pub const BAD_LOSS_5MS: f64 = 4.;
+pub const CLEAN_LOSS_5MS: f64 = 2.;
+/// Listeners' loss not heard again for this long counts as none.
+pub const LISTENERS_STALE: Duration = Duration::from_secs(15);
+/// A listener reporting this much loss or more is on a dying link that no
+/// redundancy will save: the figure is ignored, not followed.
+pub const LISTENER_IGNORED: f64 = 50.;
+/// The most listeners' loss counts for, as own loss is smoothed to.
+const LISTENER_CAP: f64 = 30.;
 /// Percent of the grant at each step.
 const STEPS: [u32; 3] = [100, 75, 50];
 /// Seconds of trouble in a row before stepping down a level.
@@ -138,6 +150,37 @@ pub fn red_unpack(payload: &[u8]) -> Payload<'_> {
     Payload::Red(previous, current)
 }
 
+/// The worst loss among the others in the channel, from the server's
+/// `quality` broadcast (every 5 s), as core reports it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Listeners {
+    loss: f64,
+    at: Option<Instant>,
+}
+impl Listeners {
+    pub fn report(&mut self, loss: f64, now: Instant) {
+        self.loss = if loss.is_finite() && loss < LISTENER_IGNORED {
+            loss.clamp(0., LISTENER_CAP)
+        } else {
+            0.
+        };
+        self.at = Some(now);
+    }
+    /// The figure now: none once it is `LISTENERS_STALE` old.
+    pub fn loss(&self, now: Instant) -> f64 {
+        match self.at {
+            Some(at) if now.saturating_duration_since(at) < LISTENERS_STALE => self.loss,
+            _ => 0.,
+        }
+    }
+}
+
+/// The loss Opus is told of for its in-band FEC: the talker's own uplink
+/// or the worst listener's, whichever is worse.
+pub fn fec_loss(own: f64, listeners: f64) -> f64 {
+    own.max(listeners)
+}
+
 /// The sender's protection for one connection: the bitrate ladder, and
 /// whether RED is wanted. Kept across voice generations, so a roster change
 /// does not throw away what the link has shown.
@@ -170,12 +213,21 @@ impl Protection {
     pub fn allow_red(&mut self, allowed: bool) {
         self.red_allowed = allowed;
     }
-    /// One measured second: smoothed loss in percent, and send-buffer backlog.
-    pub fn second(&mut self, loss: f64, backlog: bool) {
-        self.ladder.second(loss, backlog);
-        if loss >= BAD_LOSS {
+    /// One measured second: own smoothed uplink loss, the listeners' loss
+    /// (percent), and send-buffer backlog. Only own loss and backlog move
+    /// the bitrate: a listener's bad downlink is no reason to encode less,
+    /// and RED already halves the frame. RED follows the worse of the two.
+    pub fn second(&mut self, own: f64, listeners: f64, backlog: bool) {
+        self.ladder.second(own, backlog);
+        let loss = fec_loss(own, listeners);
+        let (on, off) = if self.frame_ms <= 5 {
+            (BAD_LOSS_5MS, CLEAN_LOSS_5MS)
+        } else {
+            (BAD_LOSS, CLEAN_LOSS)
+        };
+        if loss >= on {
             self.red_wanted = true;
-        } else if loss < CLEAN_LOSS {
+        } else if loss < off {
             self.red_wanted = false;
         }
     }
@@ -355,7 +407,7 @@ mod tests {
     fn protection_turns_red_on_at_eight_percent_and_off_when_clean() {
         let mut p = Protection::default();
         p.set_grant(64_000, 10);
-        p.second(9., false);
+        p.second(9., 0., false);
         // Not allowed: no RED, the ladder alone.
         assert!(!p.red());
         assert_eq!(p.bitrate(), 64_000);
@@ -364,14 +416,78 @@ mod tests {
         assert_eq!(p.bitrate(), 29_600);
         assert_eq!(p.red_budget(), Some(80));
         // Between the thresholds it stays on.
-        p.second(5., false);
+        p.second(5., 0., false);
         assert!(p.red());
-        p.second(2., false);
+        p.second(2., 0., false);
         assert!(!p.red());
         assert_eq!(p.red_budget(), None);
         // A grant too small for RED never uses it.
         p.set_grant(32_000, 10);
-        p.second(20., false);
+        p.second(20., 0., false);
         assert!(!p.red());
+    }
+
+    #[test]
+    fn listeners_loss_drives_red_but_never_the_bitrate_step() {
+        let mut p = Protection::default();
+        p.set_grant(64_000, 10);
+        p.allow_red(true);
+        for _ in 0..30 {
+            p.second(0., 20., false);
+        }
+        assert!(p.red());
+        assert_eq!(p.step(), 0);
+        // RED's own frame size, not a step.
+        assert_eq!(p.bitrate(), 29_600);
+        // Own loss does step down.
+        for _ in 0..3 {
+            p.second(20., 0., false);
+        }
+        assert_eq!(p.step(), 1);
+        // The worse of the two counts for RED and FEC.
+        assert_eq!(fec_loss(2., 9.), 9.);
+        assert_eq!(fec_loss(12., 9.), 12.);
+        p.second(0., 1., false);
+        assert!(!p.red());
+    }
+
+    #[test]
+    fn five_ms_channels_use_red_from_four_percent() {
+        let mut p = Protection::default();
+        p.set_grant(64_000, 5);
+        p.allow_red(true);
+        p.second(3.9, 0., false);
+        assert!(!p.red());
+        p.second(0., 4., false);
+        assert!(p.red());
+        // Held down to 2 %, off below it.
+        p.second(2., 0., false);
+        assert!(p.red());
+        p.second(1.9, 0., false);
+        assert!(!p.red());
+        // 10 ms keeps 8 %: FEC already helps there.
+        let mut p = Protection::default();
+        p.set_grant(64_000, 10);
+        p.allow_red(true);
+        p.second(5., 0., false);
+        assert!(!p.red());
+    }
+
+    #[test]
+    fn listeners_loss_is_capped_ignored_when_absurd_and_forgotten_when_stale() {
+        let now = Instant::now();
+        let mut l = Listeners::default();
+        assert_eq!(l.loss(now), 0.);
+        l.report(12., now);
+        assert_eq!(l.loss(now + Duration::from_secs(14)), 12.);
+        assert_eq!(l.loss(now + Duration::from_secs(15)), 0.);
+        l.report(45., now);
+        assert_eq!(l.loss(now), 30.);
+        for absurd in [50., 100., f64::NAN, f64::INFINITY] {
+            l.report(absurd, now);
+            assert_eq!(l.loss(now), 0.);
+        }
+        l.report(-3., now);
+        assert_eq!(l.loss(now), 0.);
     }
 }

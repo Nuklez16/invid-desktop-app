@@ -373,6 +373,23 @@ fn red_peers(members: &[Member], me: u64, channel: &str) -> bool {
         .all(|m| m.caps.iter().any(|c| c == RED))
 }
 
+/// The worst loss (percent) the server reports among the others in
+/// `channel`: what the people hearing this device may be losing. The
+/// server's figure is per connection and the worse of both directions.
+fn listener_loss(
+    quality: &std::collections::HashMap<u64, crate::community::Quality>,
+    members: &[Member],
+    me: u64,
+    channel: &str,
+) -> f64 {
+    members
+        .iter()
+        .filter(|m| m.id != me && m.channel_id.as_deref() == Some(channel))
+        .filter_map(|m| quality.get(&m.id)?.loss)
+        .map(f64::from)
+        .fold(0., f64::max)
+}
+
 struct Session<'a> {
     reorder: Option<u64>,
     change: Option<(u64, u64, &'static str, crate::sidebar::Change)>,
@@ -1870,6 +1887,19 @@ impl Session<'_> {
                     self.configure(&channel)?;
                 }
             }
+            // Every 5 s: the worst loss among the others in this channel,
+            // for the engine's FEC and RED (it forgets it after 15 s).
+            "quality" => {
+                if let Some(channel) = self.view.voice.channel.as_deref() {
+                    let loss = listener_loss(
+                        &self.view.community.quality,
+                        &self.view.members,
+                        self.me,
+                        channel,
+                    );
+                    self.engine(json!({"op":"local.listeners","loss":loss}))?;
+                }
+            }
             "share.viewers" => {
                 let Some((sharer, viewers)) = crate::share::viewers(&event) else {
                     return Ok(());
@@ -2618,5 +2648,51 @@ mod tests {
         .unwrap();
         assert_eq!(list[0].caps, ["voice.red"]);
         assert!(list[1].caps.is_empty() && list[2].caps.is_empty());
+    }
+
+    #[test]
+    fn listener_loss_is_the_worst_among_the_others_in_the_channel() {
+        use crate::community::Quality;
+        let members = vec![
+            in_channel(1, Some("a"), &[]),
+            in_channel(2, Some("a"), &[]),
+            in_channel(3, Some("a"), &[]),
+            in_channel(4, Some("b"), &[]),
+            in_channel(5, Some("a"), &[]),
+        ];
+        let q = |loss: Option<f32>| Quality {
+            ping: Some(40),
+            loss,
+        };
+        let quality = std::collections::HashMap::from([
+            // Mine and another channel's do not count.
+            (1, q(Some(40.))),
+            (4, q(Some(30.))),
+            (2, q(Some(3.5))),
+            (3, q(Some(12.))),
+            (5, q(None)),
+        ]);
+        assert_eq!(listener_loss(&quality, &members, 1, "a"), 12.);
+        assert_eq!(listener_loss(&quality, &members, 1, "c"), 0.);
+        assert_eq!(listener_loss(&Default::default(), &members, 1, "a"), 0.);
+    }
+
+    #[test]
+    fn a_quality_event_reaches_the_community_view_listener_loss_reads() {
+        // The event as the server sends it, through the parser core uses.
+        let mut view = crate::community::Community::default();
+        let mut tracker = crate::community::Tracker::default();
+        let mut relist = false;
+        tracker.event(
+            &mut view,
+            &json!({"event":"quality","members":[{"id":2,"ping":40,"loss":7.5},{"id":3,"ping":90,"loss":null}]}),
+            &mut relist,
+        );
+        let members = vec![
+            in_channel(1, Some("a"), &[]),
+            in_channel(2, Some("a"), &[]),
+            in_channel(3, Some("a"), &[]),
+        ];
+        assert_eq!(listener_loss(&view.quality, &members, 1, "a"), 7.5);
     }
 }

@@ -136,6 +136,8 @@ struct State {
     /// Lower bitrate and redundancy for voice on a bad uplink. Kept across
     /// generations, as the link is the same.
     protection: crate::protection::Protection,
+    /// The worst loss among the others in the channel (`local.listeners`).
+    listeners: crate::protection::Listeners,
     /// Ticks this second that ran more than one block (the timer was late),
     /// and the most blocks one tick ran.
     late_ticks: u32,
@@ -231,6 +233,12 @@ impl State {
             .unwrap_or("")
             .to_owned();
         match op.as_str() {
+            // Core's worst loss among the others in the channel, from the
+            // server's `quality` broadcast.
+            "local.listeners" if local => {
+                let loss = frame["loss"].as_f64().unwrap_or(0.);
+                self.listeners.report(loss, Instant::now());
+            }
             "transport.stats" if !local => {
                 if let (Some(sent), Some(lost)) = (frame["sent"].as_u64(), frame["lost"].as_u64()) {
                     self.downlink = (sent.saturating_sub(lost), lost);
@@ -1041,11 +1049,15 @@ impl State {
             .ok()
             .and_then(|v| v.parse::<f64>().ok())
             .or(measured);
+        let listeners = self.listeners.loss(Instant::now());
         if let Some(measured) = measured {
             self.loss = smoothed_loss(self.loss, measured);
-            audio.mic.loss(self.loss.round() as i32);
-            audio.shares.loss(self.loss.round() as i32);
-            self.protection.second(self.loss, backlog);
+            // FEC and RED cover what listeners lose too; only own loss
+            // and backlog lower the bitrate (Protection::second).
+            let fec = crate::protection::fec_loss(self.loss, listeners);
+            audio.mic.loss(fec.round() as i32);
+            audio.shares.loss(fec.round() as i32);
+            self.protection.second(self.loss, listeners, backlog);
             let _ = audio
                 .mic
                 .protect(self.protection.bitrate(), self.protection.red_budget());
@@ -1086,7 +1098,8 @@ impl State {
                 // previous frame, and lost frames heard again from FEC or RED.
                 "encodeBitrate":audio.mic.bitrate(),"bitrateStep":self.protection.step(),
                 "red":audio.mic.red(),"fecRecoveries":mixed.fec_recovered,
-                "redRecoveries":mixed.red_recovered});
+                "redRecoveries":mixed.red_recovered,
+                "listenerLossPercent":(listeners * 10.).round() / 10.});
             #[cfg(devices)]
             for (name, stream) in [
                 ("output", audio.output.as_ref()),

@@ -8,6 +8,25 @@ Once a second the engine reads QUIC's path counters: packets sent and packets de
 
 This is the loss on the whole path, not on voice alone. QUIC detects loss per packet, and quinn 0.11 does not record what a lost packet carried, so it cannot be split by kind. Every packet on one path meets the same loss rate, so the figure stands for voice too. The server's `transport.stats` (its downlink to this client) is also per connection and says nothing about what others receive, so it does not drive the encoder.
 
+### Listeners' loss
+
+A talker never sees what its listeners lose on their downlinks. So core also reports the worst loss among the other members in this voice channel, taken from the server's `quality` broadcast (every 5 s), to the engine with `{"op":"local.listeners","loss":<percent>}`.
+
+- The engine forgets this figure 15 s after the last report, so with no `quality` it counts as 0.
+- A figure of 50 % or more is ignored: that link is dying, and redundancy won't save it. Anything below is capped at 30 %.
+- `quality` loss is per connection, covering every media kind, and is the worse of the member's two directions. So a member with a bad uplink raises it too, even though what they lose sending is not what they lose hearing us. That is accepted: it can only turn protection on early.
+- `quality` comes from each client's `stats.report`, which is QUIC path loss. The relay's test loss rig drops datagrams before they reach a receiver's QUIC connection, so rig drops never show up in `quality`.
+
+### What drives what
+
+| Consumer | Driven by |
+|---|---|
+| Opus in-band FEC percentage (voice and share sound) | the worse of own smoothed uplink loss and listeners' loss |
+| RED on/off | the worse of own smoothed uplink loss and listeners' loss |
+| Bitrate ladder (75 %, 50 %) | own smoothed uplink loss and send-buffer backlog only |
+
+A listener's bad downlink is no reason to encode less. RED already halves each frame.
+
 ## In-band FEC
 
 FEC is enabled at both packet lengths, and the encoder is told the smoothed loss (5 to 30 %). Opus carries FEC (LBRR) only in SILK and hybrid packets:
@@ -28,7 +47,7 @@ The encoder stays at constant bitrate. Under trouble it encodes below the grant:
 | 1 | 75 % of the grant |
 | 2 | 50 % of the grant, never below 16 kbps |
 
-Trouble is either smoothed loss of 8 % or more, or more than 128 KiB waiting in the datagram send buffer. Three troubled seconds in a row step down one level. Ten seconds below 3 % loss with no backlog step up one level. Seconds in between count toward neither direction, so the level never moves back and forth. Only seconds with at least 20 packets sent count. The state is kept across voice generations.
+Trouble is either own smoothed uplink loss of 8 % or more (never the listeners'), or more than 128 KiB waiting in the datagram send buffer. Three troubled seconds in a row step down one level. Ten seconds below 3 % loss with no backlog step up one level. Seconds in between count toward neither direction, so the level never moves back and forth. Only seconds with at least 20 packets sent count. The state is kept across voice generations.
 
 ## Redundancy (RED)
 
@@ -38,7 +57,7 @@ RED is sent only when all of these hold:
 
 1. The server lists `voice.red` in hello `features`. Only then does the app send `{"op":"client.caps","caps":["voice.red"]}` right after hello.
 2. Every other member in this voice channel has `"voice.red"` in their presence `caps`.
-3. Smoothed loss is 8 % or more. RED stays on until smoothed loss falls below 3 %.
+3. The worse of own smoothed loss and listeners' loss is 8 % or more for 10 ms packets, or 4 % or more for 5 ms packets. RED stays on until that figure falls below 3 % (10 ms) or 2 % (5 ms). 5 ms packets are CELT, carry no FEC, and would otherwise be unprotected between 3 and 8 %.
 4. The grant leaves room for it: two frames plus the 6-byte header must fit in one frame of the grant, at 16 kbps or more each. That needs a grant of at least 37 kbps for 10 ms packets, or 42 kbps for 5 ms packets.
 
 While RED is on, the encoder runs at `floor((grant × ms / 8000 − 6) / 2)` bytes per frame. For example, a 64 kbps grant with 10 ms packets gives 37 bytes, about 29.6 kbps. Each datagram then fits the relay's existing per-datagram size bound and its rate limit for the grant. RED needs no change to the relay's limits, and its packets stay constant size.
@@ -86,5 +105,6 @@ In the trace tests (30–80 ms jitter, 200 ms stalls every 2 s), the worst offse
 - `red`: whether datagrams carry the previous frame now
 - `fecRecoveries`: lost frames rebuilt from in-band FEC, counted only when the next packet actually carried it
 - `redRecoveries`: lost frames played from a RED copy
+- `listenerLossPercent`: the listeners' loss in use now (0 once stale)
 
 `voiceBitrate` (sent in `stats.report`) is now the encode bitrate, not the grant. These figures appear in the Advanced tab's copied diagnostics under Transport, and in the voice settings' engine figures.

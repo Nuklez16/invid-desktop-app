@@ -409,7 +409,7 @@ fn protected(size: FrameSize, ms: u64, lost: &[bool], policy: Policy) -> Vec<Sen
             loss = crate::session::smoothed_loss(loss, measured);
             encoder.loss(loss.round() as i32);
             if policy == Policy::After {
-                protection.second(loss, false);
+                protection.second(loss, 0., false);
                 encoder.bitrate(protection.bitrate()).unwrap();
             }
         }
@@ -540,20 +540,13 @@ fn random_loss_conceals_less_with_protection() {
             let lost = random_loss(seed, frames(size), percent);
             let name = format!("{percent}% random, {} ms", size.samples() / 48);
             let (before, after) = compare(&name, size, &lost);
-            if before.concealed > 0 && after.red > 0 {
-                assert!(
-                    after.concealed * 10 < before.concealed * 6,
-                    "{before:?} {after:?}"
-                );
-            } else {
-                // Steady 5 % on 5 ms packets: smoothed loss stays below 8 %,
-                // so no RED, and CELT packets carry no FEC. As before.
-                assert!(
-                    (size.samples(), percent) == (240, 5.),
-                    "{before:?} {after:?}"
-                );
-                assert_eq!(after.concealed, before.concealed);
-            }
+            // RED from 8 % smoothed loss at 10 ms, and from 4 % at 5 ms,
+            // where packets carry no FEC.
+            assert!(after.red > 0, "{after:?}");
+            assert!(
+                after.concealed * 10 < before.concealed * 6,
+                "{before:?} {after:?}"
+            );
         }
     }
 }
