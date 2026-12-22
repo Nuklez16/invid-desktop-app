@@ -38,3 +38,14 @@ pub fn make_default(session: &VoiceSession, id: String) {
         },
     );
 }
+
+/// Makes a voice channel the server's AFK channel, or stops using it as that.
+pub fn set_afk(session: &VoiceSession, id: String, on: bool) {
+    manage(
+        session,
+        Change::EditChannel {
+            id,
+            edit: ChannelEdit::Afk(on),
+        },
+    );
+}

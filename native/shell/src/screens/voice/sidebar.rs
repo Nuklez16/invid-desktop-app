@@ -1058,6 +1058,11 @@ impl VoiceScreen {
         // A password doesn't stop a double-click: joining asks for it.
         let keyed =
             c.voice && c.details.has_password && view.community.server.has("channel.password");
+        // The AFK channel: idle people are moved here (`channel.afk`).
+        let afk = c
+            .details
+            .afk
+            .filter(|_| c.voice && view.community.server.has("channel.afk"));
         let limit = if c.voice && view.community.server.has("channel.limit") {
             c.details.user_limit
         } else {
@@ -1176,6 +1181,25 @@ impl VoiceScreen {
                         .aria_label("Password required")
                         .tooltip(crate::ui::tooltip("Password required"))
                         .child(Icon::new("key").size(theme::sp(14.)).color(theme::TEXT_3)),
+                )
+            })
+            .when_some(afk, |d, minutes| {
+                let says = format!(
+                    "AFK channel: idle people are moved here {}",
+                    model::afk_after(minutes)
+                );
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("vchannel-afk-{id}")))
+                        .flex_none()
+                        .role(gpui::Role::Image)
+                        .aria_label(SharedString::from(says.clone()))
+                        .tooltip(crate::ui::tooltip(says))
+                        .child(
+                            Icon::new("bedtime")
+                                .size(theme::sp(14.))
+                                .color(theme::TEXT_3),
+                        ),
                 )
             })
             .when(c.details.is_default && c.voice, |d| {

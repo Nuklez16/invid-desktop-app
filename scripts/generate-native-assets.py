@@ -47,6 +47,8 @@ GLYPHS = {
     "check_box": '<rect x="4" y="4" width="16" height="16" rx="2"/><path d="m8 12.2 2.8 2.8L16 9.5"/>',
     "check_box_outline_blank": '<rect x="4" y="4" width="16" height="16" rx="2"/>',
     "coffee": '<path d="M4 5h13v7a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5z"/><path d="M17 7h1.5a2.5 2.5 0 0 1 0 5H17M4 20h14"/>',
+    # The AFK channel's moon (the Material font here has no bedtime).
+    "bedtime": '<path d="M20 14.6A8.5 8.5 0 1 1 9.4 4a7 7 0 0 0 10.6 10.6z"/>',
 }
 WINDOW_STYLE = 'fill="none" stroke="#000" stroke-width="1"'
 WINDOW = {

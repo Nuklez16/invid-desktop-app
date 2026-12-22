@@ -156,6 +156,16 @@ pub enum SessionEvent {
     },
 }
 
+/// How often the activity rules are checked.
+const ACTIVITY_TICK: Duration = Duration::from_secs(5);
+
+/// The activity reports on one connection (`Voice::connection`).
+struct Reports {
+    connection: u64,
+    opened: Instant,
+    last: Option<Instant>,
+}
+
 pub struct VoiceSession {
     backend: Option<Backend>,
     pub saved: Vec<Saved>,
@@ -178,6 +188,9 @@ pub struct VoiceSession {
     pub hotkeys: super::hotkeys::Hotkeys,
     generation: u64,
     task: Option<Task<()>>,
+    /// Tells a server with an AFK channel the person is active.
+    activity: Option<Task<()>>,
+    reports: Option<Reports>,
     /// The window has the focus, and the channel shown on screen.
     pub focused: bool,
     pub visible: Option<String>,
@@ -263,6 +276,8 @@ impl VoiceSession {
             sounds: None,
             generation: 0,
             task: None,
+            activity: None,
+            reports: None,
             focused: true,
             visible: None,
             quiet: false,
@@ -556,6 +571,45 @@ impl VoiceSession {
         self.live.is_some()
     }
 
+    /// Tells a server with an AFK channel (`channel.afk`) that the person
+    /// is active, by `crate::idle::activity_due`'s rules; nothing on others.
+    fn tell_activity(&mut self, cx: &App) {
+        let Some(view) = self.connected_view() else {
+            return;
+        };
+        if !view.community.server.has("channel.afk") {
+            return;
+        }
+        let voice = &view.voice;
+        let talking = voice.talking && !voice.muted && !voice.deafened && voice.channel.is_some();
+        let sharing = matches!(voice.share.local, invid_core::share::Local::Sharing { .. });
+        let connection = voice.connection;
+        let now = Instant::now();
+        let reports = match self.reports.take() {
+            Some(r) if r.connection == connection => r,
+            _ => Reports {
+                connection,
+                opened: now,
+                last: None,
+            },
+        };
+        let (idle, _) = crate::idle::since_input(cx);
+        let due = crate::idle::activity_due(
+            reports.last.map(|at| now - at),
+            now - reports.opened,
+            idle,
+            talking,
+            sharing,
+        );
+        self.reports = Some(Reports {
+            last: if due { Some(now) } else { reports.last },
+            ..reports
+        });
+        if due {
+            self.send(Command::Activity);
+        }
+    }
+
     /// Sends a command over the live session; nothing happens without one.
     pub fn send(&self, command: Command) {
         #[cfg(test)]
@@ -661,6 +715,23 @@ impl VoiceSession {
             launch: false,
         });
         self.viewed = Some(index);
+        let timer = cx.background_executor().clone();
+        self.activity = Some(cx.spawn(async move |this, cx| {
+            loop {
+                timer.timer(ACTIVITY_TICK).await;
+                let more = this
+                    .update(cx, |session, cx| {
+                        session.generation == generation && {
+                            session.tell_activity(cx);
+                            true
+                        }
+                    })
+                    .unwrap_or(false);
+                if !more {
+                    break;
+                }
+            }
+        }));
         self.task = Some(cx.spawn(async move |this, cx| {
             loop {
                 let update = feed.next().await;
@@ -1079,6 +1150,7 @@ impl VoiceSession {
     pub fn disconnect(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
         self.task = None;
+        self.activity = None;
         if self.live.take().is_some()
             && let Some(s) = &mut self.sounds
         {

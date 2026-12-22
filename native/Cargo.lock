@@ -4131,6 +4131,7 @@ dependencies = [
  "tray-icon",
  "unicode-segmentation",
  "windows-registry",
+ "x11rb",
  "zeroize",
 ]
 
