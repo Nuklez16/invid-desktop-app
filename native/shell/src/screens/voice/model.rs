@@ -965,6 +965,15 @@ pub fn tidy<A>(entries: Vec<MenuEntry<A>>) -> Vec<MenuEntry<A>> {
     out
 }
 
+/// "after 15 min": how long idle before the AFK channel, in Channel info.
+pub fn afk_after(minutes: u32) -> String {
+    match minutes {
+        60 => "after 1 hour".into(),
+        m if m > 60 && m % 60 == 0 => format!("after {} hours", m / 60),
+        m => format!("after {m} min"),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChannelAction {
     MarkRead,
@@ -976,6 +985,8 @@ pub enum ChannelAction {
     Edit,
     Permissions,
     MakeDefault,
+    MakeAfk,
+    StopAfk,
     Delete,
 }
 
@@ -986,6 +997,11 @@ pub struct ChannelMenu {
     pub service_running: bool,
     pub manage: bool,
     pub is_default: bool,
+    /// The server has an AFK channel to offer (`channel.afk`).
+    pub afk_feature: bool,
+    /// This is the server's AFK channel.
+    pub is_afk: bool,
+    pub has_password: bool,
     /// It has unread messages or mentions.
     pub unread: bool,
     /// Muted on this computer: no notifications and no unread count.
@@ -1039,11 +1055,41 @@ pub fn channel_menu(c: &ChannelMenu) -> Vec<MenuEntry<ChannelAction>> {
         out.push(item(ChannelAction::Edit, "edit", "Edit channel"));
         out.push(item(ChannelAction::Permissions, "lock", "Permissions"));
         if c.voice && !c.is_default {
-            out.push(item(
-                ChannelAction::MakeDefault,
-                "star",
-                "Make default channel",
-            ));
+            out.push(MenuEntry::Item {
+                action: ChannelAction::MakeDefault,
+                icon: "star",
+                label: "Make default channel".into(),
+                danger: false,
+                disabled: c.is_afk,
+                hint: c.is_afk.then(|| "AFK channel".into()),
+            });
+        }
+        if c.voice && c.afk_feature {
+            if c.is_afk {
+                out.push(item(
+                    ChannelAction::StopAfk,
+                    "bedtime",
+                    "Stop using as AFK channel",
+                ));
+            } else {
+                // The server refuses the default channel and a channel with
+                // a password; say which instead of hiding it.
+                let why = if c.is_default {
+                    Some("Default channel")
+                } else if c.has_password {
+                    Some("Has a password")
+                } else {
+                    None
+                };
+                out.push(MenuEntry::Item {
+                    action: ChannelAction::MakeAfk,
+                    icon: "bedtime",
+                    label: "Make AFK channel".into(),
+                    danger: false,
+                    disabled: why.is_some(),
+                    hint: why.map(Into::into),
+                });
+            }
         }
         if !c.is_default {
             out.push(danger(ChannelAction::Delete, "delete", "Delete channel"));
@@ -2193,6 +2239,9 @@ mod tests {
             service_running: true,
             manage: false,
             is_default: false,
+            afk_feature: false,
+            is_afk: false,
+            has_password: false,
             unread: false,
             muted: false,
         };
@@ -2292,6 +2341,83 @@ mod tests {
         };
         assert!(greyed(&channel_menu(&c)));
         assert!(!greyed(&channel_menu(&ChannelMenu { unread: true, ..c })));
+        // The AFK channel, on servers that have one, for managers only.
+        let afk = ChannelMenu {
+            manage: true,
+            afk_feature: true,
+            ..c
+        };
+        assert!(actions(&channel_menu(&afk)).contains(&MakeAfk));
+        assert!(
+            !actions(&channel_menu(&ChannelMenu {
+                manage: false,
+                ..afk
+            }))
+            .contains(&MakeAfk)
+        );
+        assert!(
+            !actions(&channel_menu(&ChannelMenu {
+                voice: false,
+                ..afk
+            }))
+            .contains(&MakeAfk)
+        );
+        assert!(
+            !actions(&channel_menu(&ChannelMenu {
+                afk_feature: false,
+                ..afk
+            }))
+            .contains(&MakeAfk)
+        );
+        let entry = |m: Vec<MenuEntry<ChannelAction>>, wanted: ChannelAction| {
+            m.into_iter().find_map(|e| match e {
+                MenuEntry::Item {
+                    action,
+                    disabled,
+                    hint,
+                    ..
+                } if action == wanted => Some((disabled, hint)),
+                _ => None,
+            })
+        };
+        assert_eq!(entry(channel_menu(&afk), MakeAfk), Some((false, None)));
+        assert_eq!(
+            entry(
+                channel_menu(&ChannelMenu {
+                    is_default: true,
+                    ..afk
+                }),
+                MakeAfk
+            ),
+            Some((true, Some("Default channel".into())))
+        );
+        assert_eq!(
+            entry(
+                channel_menu(&ChannelMenu {
+                    has_password: true,
+                    ..afk
+                }),
+                MakeAfk
+            ),
+            Some((true, Some("Has a password".into())))
+        );
+        let on = channel_menu(&ChannelMenu {
+            is_afk: true,
+            ..afk
+        });
+        assert!(actions(&on).contains(&StopAfk) && !actions(&on).contains(&MakeAfk));
+        assert_eq!(
+            entry(on, MakeDefault),
+            Some((true, Some("AFK channel".into())))
+        );
+    }
+
+    #[test]
+    fn afk_timeouts_read_naturally() {
+        assert_eq!(afk_after(15), "after 15 min");
+        assert_eq!(afk_after(90), "after 90 min");
+        assert_eq!(afk_after(60), "after 1 hour");
+        assert_eq!(afk_after(240), "after 4 hours");
     }
 
     #[test]

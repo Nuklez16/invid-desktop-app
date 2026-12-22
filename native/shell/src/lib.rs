@@ -4,6 +4,7 @@
 pub mod assets;
 pub mod debug;
 pub mod diagnostics;
+pub mod idle;
 pub mod lock_keys;
 pub mod prompt;
 pub mod root;

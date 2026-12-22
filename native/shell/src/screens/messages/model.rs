@@ -64,9 +64,15 @@ pub fn input(cx: &mut App) {
     }
 }
 
+/// How long since input in the app's window, or None before any.
+pub fn since_window_input(cx: &App) -> Option<Duration> {
+    cx.try_global::<LastInput>().map(|l| l.0.get().elapsed())
+}
+
+/// How long since input anywhere on the computer where the system says
+/// (`crate::idle`), else in the window; none seen yet counts as active.
 fn idle(cx: &App) -> Duration {
-    cx.try_global::<LastInput>()
-        .map_or(Duration::ZERO, |l| l.0.get().elapsed())
+    crate::idle::since_input(cx).0.unwrap_or(Duration::ZERO)
 }
 
 /// Whether a heartbeat is due, and whether it says active (the 1.0 rules:

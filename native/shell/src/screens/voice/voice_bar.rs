@@ -131,6 +131,15 @@ impl VoiceBar {
             model::find_channel(&v.channels, id).map(|c| c.name.to_owned())
         });
         let in_voice = channel.is_some();
+        // Nobody can talk in the AFK channel (`channel.afk`).
+        let in_afk = view.is_some_and(|v| {
+            v.community.server.has("channel.afk")
+                && v.voice
+                    .channel
+                    .as_deref()
+                    .and_then(|id| model::find_channel(&v.channels, id))
+                    .is_some_and(|c| c.details.afk.is_some())
+        });
         let voice_off = view.is_some_and(|v| v.community.service != Service::Running);
         let elsewhere = view.and_then(|v| {
             if v.voice.channel.is_some() {
@@ -196,7 +205,9 @@ impl VoiceBar {
         } else {
             theme::TEXT_3
         };
-        let mic_label = if server_muted {
+        let mic_label = if in_afk {
+            "Nobody can talk in the AFK channel"
+        } else if server_muted {
             "Muted by an admin"
         } else if muted {
             "Unmute microphone"
@@ -301,9 +312,9 @@ impl VoiceBar {
         };
         let mic = off(
             IconButton::new("voicebar-mic", "mic", mic_label),
-            muted || server_muted,
+            muted || server_muted || in_afk,
         )
-        .disabled(server_muted || lost)
+        .disabled(server_muted || lost || in_afk)
         .on_click(cx.listener(|this, _, _, cx| {
             this.session.read(cx).toggle(Toggle::Mute);
         }));

@@ -64,6 +64,9 @@ pub fn channel_items(screen: &VoiceScreen, id: &str, cx: &mut Context<VoiceScree
         service_running: view.community.service == invid_core::community::Service::Running,
         manage: model::has(&view.board.standing, "channel.manage"),
         is_default: c.details.is_default,
+        afk_feature: view.community.server.has("channel.afk"),
+        is_afk: c.details.afk.is_some(),
+        has_password: c.details.has_password,
         unread: view.text.badges.contains_key(id),
         muted: session
             .profile()
@@ -96,6 +99,12 @@ pub fn channel_items(screen: &VoiceScreen, id: &str, cx: &mut Context<VoiceScree
                 ChannelAction::Permissions => screen.open_ask(Ask::Permissions(id), window, cx),
                 ChannelAction::MakeDefault => {
                     super::channels::make_default(screen.session.read(cx), id)
+                }
+                ChannelAction::MakeAfk => {
+                    super::channels::set_afk(screen.session.read(cx), id, true)
+                }
+                ChannelAction::StopAfk => {
+                    super::channels::set_afk(screen.session.read(cx), id, false)
                 }
                 ChannelAction::Delete => screen.open_confirm(
                     Confirm {

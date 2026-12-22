@@ -20,8 +20,8 @@ use gpui::{
 use invid_core::{
     community::ServerInfo,
     sidebar::{
-        CATEGORY_ICONS, Change, ChannelAudio, ChannelEdit, Details, Kind, NumberField, Row, Setup,
-        TextField as Field,
+        AFK_MINUTES_MAX, CATEGORY_ICONS, Change, ChannelAudio, ChannelEdit, Details, Kind,
+        NumberField, Row, Setup, TextField as Field,
     },
 };
 
@@ -63,6 +63,8 @@ pub struct ChannelForm {
     pub password_set: bool,
     /// "Remove password" was chosen: saving removes it.
     pub remove_password: bool,
+    /// The AFK channel's timeout in minutes (`channel.afk`).
+    pub afk: Entity<TextField>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -114,6 +116,23 @@ pub struct Values<'a> {
     /// None leaves the password alone; `Some(None)` removes it and
     /// `Some(Some(..))` sets a new one.
     pub password: Option<Option<&'a str>>,
+    /// The AFK channel's timeout, where the form offers it.
+    pub afk_minutes: Option<u32>,
+}
+
+/// The AFK timeout typed: a whole number of minutes from 1 to 240.
+pub fn typed_afk_minutes(text: &str) -> Result<u32, &'static str> {
+    text.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|m| (1..=AFK_MINUTES_MAX).contains(m))
+        .ok_or("Enter a whole number of minutes from 1 to 240.")
+}
+
+/// Whether the form offers the AFK timeout: on the AFK channel, on a
+/// server with `channel.afk`.
+pub fn offers_afk(server: &ServerInfo, was: &Details) -> bool {
+    server.has("channel.afk") && was.afk.is_some()
 }
 
 /// The password change the form asks for: what was typed replaces the
@@ -168,6 +187,11 @@ pub fn edits(name: &str, was: &Details, now: &Values) -> Vec<ChannelEdit> {
         }
         if let Some(password) = now.password {
             out.push(ChannelEdit::Password(password.map(str::to_owned)));
+        }
+        if let (Some(old), Some(new)) = (was.afk, now.afk_minutes)
+            && old != new
+        {
+            out.push(ChannelEdit::AfkMinutes(new));
         }
     }
     out
@@ -239,6 +263,11 @@ impl ChannelForm {
                 .label("Password")
                 .secret()
         });
+        let afk = cx.new(|cx| {
+            TextField::new(cx)
+                .chrome(FieldChrome::Large)
+                .label("Move here after (minutes)")
+        });
         let password_set = match &target {
             Target::Channel(id) => find_channel(rows, id).is_some_and(|(_, _, d)| d.has_password),
             _ => false,
@@ -267,6 +296,7 @@ impl ChannelForm {
             password,
             password_set,
             remove_password: false,
+            afk,
             _subscriptions: Vec::new(),
         };
         match &target {
@@ -293,6 +323,10 @@ impl ChannelForm {
                     form.description
                         .update(cx, |f, cx| f.set_value(&description, cx));
                     form.limit.update(cx, |f, cx| f.set_value(&limit, cx));
+                    if let Some(minutes) = d.afk {
+                        let minutes = minutes.to_string();
+                        form.afk.update(cx, |f, cx| f.set_value(&minutes, cx));
+                    }
                 }
             }
             Target::Category(id) => {
@@ -323,6 +357,7 @@ impl ChannelForm {
             cx.subscribe_in(&form.name, window, renders),
             cx.subscribe_in(&form.limit, window, renders),
             cx.subscribe_in(&form.password, window, renders),
+            cx.subscribe_in(&form.afk, window, renders),
         ];
         form
     }
@@ -407,6 +442,11 @@ impl ChannelForm {
                 if invid_core::sidebar::channel_password(&typed).is_err() {
                     return Err("Use 128 characters or fewer for the password.");
                 }
+                let afk_minutes = if offers_afk(server, was) {
+                    Some(typed_afk_minutes(self.afk.read(cx).value())?)
+                } else {
+                    None
+                };
                 let values = Values {
                     voice,
                     name: &name,
@@ -419,9 +459,10 @@ impl ChannelForm {
                     limit: (supports(server, "channel.limit") && !was.is_default).then_some(limit),
                     screenshare: self.screenshare,
                     audio_mode: self.audio_mode,
-                    password: offers_password(server, voice, was.is_default)
+                    password: offers_password(server, voice, was.is_default || was.afk.is_some())
                         .then(|| password_change(&typed, was.has_password, self.remove_password))
                         .flatten(),
+                    afk_minutes,
                 };
                 // One request, so the changes succeed or fail together.
                 let edits = edits(was_name, was, &values);
@@ -636,6 +677,13 @@ pub fn render(
         }),
     );
 
+    // What makes the AFK channel what it is, first.
+    if let Target::Channel(id) = &form.target
+        && find_channel(rows, id).is_some_and(|(_, _, d)| offers_afk(server, d))
+    {
+        body = body.child(afk_field(form, cx));
+    }
+
     if is_category {
         let mut grid = div()
             .id("vform-icons")
@@ -821,11 +869,14 @@ pub fn render(
                     })),
                 );
             }
-            let default = match &form.target {
-                Target::Channel(id) => find_channel(rows, id).is_some_and(|(_, _, d)| d.is_default),
-                _ => false,
+            let editing_details = match &form.target {
+                Target::Channel(id) => find_channel(rows, id).map(|(_, _, d)| d),
+                _ => None,
             };
-            if offers_password(server, true, default) {
+            let default = editing_details.is_some_and(|d| d.is_default);
+            let afk = editing_details.filter(|d| offers_afk(server, d)).is_some();
+            // The AFK channel can't have a password.
+            if offers_password(server, true, default || afk) {
                 body = body.child(password_field(form, editing, cx));
             }
             let entity = cx.entity().downgrade();
@@ -846,7 +897,13 @@ pub fn render(
 
     let title = form.title();
     let focus = form.name.focus_handle(cx);
-    let blocked = name_value.trim().is_empty() || error.is_some();
+    let afk_wrong = match &form.target {
+        Target::Channel(id) => find_channel(rows, id).is_some_and(|(_, _, d)| {
+            offers_afk(server, d) && typed_afk_minutes(form.afk.read(cx).value()).is_err()
+        }),
+        _ => false,
+    };
+    let blocked = name_value.trim().is_empty() || error.is_some() || afk_wrong;
     Dialog::new("vform", title, dismiss)
         .ruled()
         .autofocus(&focus)
@@ -863,6 +920,27 @@ pub fn render(
                 .on_click(cx.listener(|this, _, _, cx| this.save_channel_form(cx))),
         )
         .into_any_element()
+}
+
+/// The AFK channel's timeout, with what it means.
+fn afk_field(form: &ChannelForm, cx: &mut Context<VoiceScreen>) -> gpui::Div {
+    let typed = form.afk.read(cx).value().to_owned();
+    let error = typed_afk_minutes(&typed).err();
+    labelled(
+        "Move here after (minutes)",
+        div().w(theme::sp(120.)).child(form.afk.clone()),
+    )
+    .when_some(error, |d, e| {
+        d.child(
+            div()
+                .text_size(theme::TEXT_META)
+                .text_color(theme::DANGER_TEXT)
+                .child(e),
+        )
+    })
+    .child(hint(
+        "This is the AFK channel. People idle this long, from 1 to 240 minutes, are moved here. Nobody can talk or share in it. Talking, sharing or using the computer counts as active; older apps are never moved.",
+    ))
 }
 
 /// A voice channel's password: optional on create; when editing, says one
@@ -978,6 +1056,7 @@ mod tests {
             screenshare: false,
             audio_mode: Some(ChannelAudio::Music),
             password: None,
+            afk_minutes: None,
         };
         assert_eq!(
             edits("Lobby", &was, &now),
@@ -1008,6 +1087,7 @@ mod tests {
             screenshare: true,
             audio_mode: None,
             password: None,
+            afk_minutes: None,
         };
         assert!(edits("Lobby", &was, &same).is_empty());
         let changed = Values {
@@ -1063,6 +1143,7 @@ mod tests {
             screenshare: true,
             audio_mode: None,
             password: Some(None),
+            afk_minutes: None,
         };
         assert_eq!(
             edits("Den", &was, &values),
@@ -1081,6 +1162,69 @@ mod tests {
         assert!(offers_password(&server, true, false));
         assert!(!offers_password(&server, true, true));
         assert!(!offers_password(&server, false, false));
+    }
+
+    #[test]
+    fn the_afk_timeout_is_offered_checked_and_sent_when_changed() {
+        let was = Details {
+            bitrate: 64_000,
+            screenshare: true,
+            afk: Some(15),
+            ..Default::default()
+        };
+        let values = Values {
+            voice: true,
+            name: "Away",
+            topic: "",
+            description: None,
+            category: None,
+            slowmode: 0,
+            kbps: 64,
+            limit: None,
+            screenshare: true,
+            audio_mode: None,
+            password: None,
+            afk_minutes: Some(15),
+        };
+        assert!(edits("Away", &was, &values).is_empty());
+        assert_eq!(
+            edits(
+                "Away",
+                &was,
+                &Values {
+                    afk_minutes: Some(45),
+                    ..values
+                }
+            ),
+            vec![ChannelEdit::AfkMinutes(45)]
+        );
+        // Never on a channel that isn't the AFK channel.
+        let plain = Details {
+            bitrate: 64_000,
+            screenshare: true,
+            ..Default::default()
+        };
+        assert!(
+            edits(
+                "Away",
+                &plain,
+                &Values {
+                    afk_minutes: Some(45),
+                    ..values
+                }
+            )
+            .is_empty()
+        );
+        assert_eq!(typed_afk_minutes(" 30 "), Ok(30));
+        assert_eq!(typed_afk_minutes("240"), Ok(240));
+        for wrong in ["", "0", "241", "1.5", "-3", "soon"] {
+            assert!(typed_afk_minutes(wrong).is_err(), "{wrong}");
+        }
+        let mut server = ServerInfo::default();
+        assert!(!offers_afk(&server, &was));
+        server.features = vec!["channel.afk".into()];
+        assert!(offers_afk(&server, &was));
+        assert!(!offers_afk(&server, &plain));
     }
 
     #[test]

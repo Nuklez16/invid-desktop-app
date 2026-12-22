@@ -4,6 +4,8 @@
 //   INVID_TEST_PROTECTED=1 dbus-run-session -- sh -c '
 //     eval $(printf pw | gnome-keyring-daemon --daemonize --login --components=secrets)
 //     node native/core/tests/moderation.mjs <invid-control> <moderation_probe>'
+// INVID_TEST_AFK_UNIT_MS=300 (a debug server's test "minute") also checks the
+// AFK move on a server with channel.afk.
 // INVID_VOICE_SERVER_DIR names the server checkout (default ../invid-voice-server
 // beside this repository's checkout, else /srv/invid-voice-server).
 import assert from "node:assert/strict";
@@ -63,6 +65,7 @@ try {
   run.stdin.write(JSON.stringify(fixture) + "\n");
   for (const [step, note] of [
     ["Reordered", "Away and mute restored, the Admin reordered channels, and stale and unauthorized moves were refused"],
+    ["Afk", "The AFK channel was set and cleared (and with INVID_TEST_AFK_UNIT_MS, a quiet member was moved while an active one stayed), where the server has it"],
     ["Managed", "The Admin created and edited a category and text channel, a second member saw the updates, and unauthorized and stale writes were refused"],
     ["Administered", "Channel overrides, limits, defaults, encrypted file transfer and deletion, and channel and category deletion took effect"],
     ["Allowed", "The Admin may kick, ban and poke; a plain member only pokes"],

@@ -23,7 +23,7 @@ The **Presence** of a person with no running, signed-in app: they quit, signed o
 _Avoid_: Invisible, disconnected
 
 **Active**:
-A person is active when they are using the computer at all: keyboard or mouse input anywhere, in any program.
+A person is active when they are using the computer at all: keyboard or mouse input anywhere, in any program. The app reads it from the system on Windows and in an X11 session on Linux; where it can't (a Wayland session), only input in the app's window counts.
 _Avoid_: At the keyboard, focused, in the app
 
 **Idle period**:
@@ -61,7 +61,7 @@ The most people a voice **Channel** holds at once. A full channel refuses newcom
 _Avoid_: Capacity, slots, max users (that is the whole server's size)
 
 **Channel password**:
-A password a voice **Channel** asks for before letting someone in. People who may manage channels, people already inside and people moved in by someone who may move people don't need it. The app keeps it in memory only, to go back in after a lost **Connection**, and never shows what it is. Never on a **Text channel** or the **Default channel**. Needs the `channel.password` **Feature**.
+A password a voice **Channel** asks for before letting someone in. People who may manage channels, people already inside and people moved in by someone who may move people don't need it. The app keeps it in memory only, to go back in after a lost **Connection**, and never shows what it is. Never on a **Text channel**, the **Default channel** or the **AFK channel**. Needs the `channel.password` **Feature**.
 _Avoid_: Channel key, PIN, lock (a locked channel is one you may not join at all)
 
 **Channel info**:
@@ -95,6 +95,10 @@ _Avoid_: Capability, flag, extension
 **Default channel**:
 The **Channel** a person lands in when their **Connection** opens.
 _Avoid_: Lobby, home channel
+
+**AFK channel**:
+The one voice **Channel** of a **Voice server** where members are moved once every one of their apps has gone without being **Active**, talking or sharing for its timeout (1 to 240 minutes, 15 to start with). Nobody can talk, share a screen or start **Watch together** in it. Never the **Default channel** and never with a **Channel password**; nobody is moved back. Only apps that tell the server about activity are ever moved, so older apps never are. Needs the `channel.afk` **Feature**.
+_Avoid_: Idle channel, away channel (Away is a member's own state)
 
 **Source**:
 The screen or window a person shares. Picked in the app on Windows, or by the system's picker where the app can't list them.

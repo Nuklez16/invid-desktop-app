@@ -34,6 +34,9 @@ windows-registry = "=0.6.1"
 ashpd = { version = "=0.14.3", default-features = false, features = ["async-io", "global_shortcuts"] }
 ksni = { version = "=0.3.6", default-features = false, features = ["async-io"] }
 rustix = { version = "1", features = ["process"] }
+# The X11 screensaver idle time, for OS-wide idle (src/idle.rs). Pure Rust:
+# no libxcb or libXss is linked.
+x11rb = { version = "=0.13.2", default-features = false, features = ["screensaver"] }
 
 [features]
 # The voice screens' fixture states (src/screens/voice/fixtures.rs and

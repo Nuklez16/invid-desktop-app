@@ -92,6 +92,11 @@ pub const SCENES: &[&str] = &[
     "share-sharing-viewers",
     "channel-password",
     "channel-password-form",
+    // No 1.0.0 pictures: the AFK channel (channel.afk), its menu and form.
+    "voice-afk",
+    "voice-afk-menu",
+    "voice-afk-menu-on",
+    "voice-afk-form",
     // No 1.0.0 pictures: the + menu, polls, voice messages and the picture
     // viewer (desktop 1.5).
     "voice-plus-menu",
@@ -339,6 +344,48 @@ fn share_view() -> View {
     view.voice.share.viewers.insert(BEN, vec![ANA, CARA]);
     view.voice.speaking = Vec::new();
     view
+}
+
+/// An AFK channel, Away, 30 minutes: cara was moved there. With `inside`,
+/// ana is in it too, and its Channel info is open.
+fn afk_view(view: &mut View, inside: bool) {
+    let mut away = voice_row("away", "Away", false);
+    if let Row::Voice {
+        details, can_speak, ..
+    } = &mut away
+    {
+        details.afk = Some(30);
+        details.screenshare = false;
+        *can_speak = false;
+    }
+    let mut den = voice_row("den", "Den", false);
+    if let Row::Voice { details, .. } = &mut den {
+        details.has_password = true;
+    }
+    view.channels = Arc::new(vec![
+        voice_row("lobby", "Lobby", true),
+        voice_row("gaming", "Gaming", false),
+        den,
+        away,
+    ]);
+    view.community.server.features.push("channel.afk".into());
+    *view.voice.share = Default::default();
+    let (ana, cara) = if inside {
+        (Some("away"), Some("away"))
+    } else {
+        (Some("lobby"), Some("away"))
+    };
+    view.members = Arc::new(vec![
+        member(ANA, "ana", ana),
+        member(BEN, "ben", Some("lobby")),
+        member(CARA, "cara", cara),
+    ]);
+    view.voice.speaking = Vec::new();
+    if inside {
+        view.voice.channel = Some("away".into());
+        view.text.channel = Some("away".into());
+        view.text.messages = Arc::new(Vec::new());
+    }
 }
 
 fn text_row(id: &str, category: Option<&str>) -> Row {
@@ -654,9 +701,19 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         | "share-pip"
         | "share-sharing-viewers"
         | "channel-password"
-        | "channel-password-form" => {
+        | "channel-password-form"
+        | "voice-afk"
+        | "voice-afk-menu"
+        | "voice-afk-menu-on"
+        | "voice-afk-form" => {
             let mut view = share_view();
             as_me(&mut view, ANA);
+            if state.starts_with("voice-afk") {
+                afk_view(&mut view, state == "voice-afk");
+                if state != "voice-afk" {
+                    make_admin(&mut view, ANA);
+                }
+            }
             match state {
                 "share-volume" => {
                     let mut audio = (*view.voice.audio).clone();
@@ -1428,6 +1485,24 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
         screen.update(cx, |s, cx| {
             s.open_ask(Ask::Channel("den".into()), window, cx)
         });
+    }
+    match state {
+        "voice-afk" => screen.update(cx, |s, cx| {
+            s.chat().update(cx, |c, cx| c.open_panel(Panel::Info, cx))
+        }),
+        "voice-afk-menu" | "voice-afk-menu-on" => screen.update(cx, |s, cx| {
+            let on = if state == "voice-afk-menu" {
+                "gaming"
+            } else {
+                "away"
+            };
+            let items = super::menus::channel_items(s, on, cx);
+            crate::ui::context_menu::open(point(px(120.), px(200.)), items, window, cx);
+        }),
+        "voice-afk-form" => screen.update(cx, |s, cx| {
+            s.open_ask(Ask::Channel("away".into()), window, cx)
+        }),
+        _ => {}
     }
     if matches!(state, "voice-stress" | "voice-stress-scroll") {
         let chat = screen.read(cx).chat().clone();
