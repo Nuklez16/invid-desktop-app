@@ -206,6 +206,11 @@ const STATES: &[(&str, &str, Build)] = &[
         "Photos of every shape in the message box",
         screens::dm_photo_tray,
     ),
+    (
+        "dm-jump",
+        "The conversation scrolled back, with the Jump to present pill",
+        screens::dm_jump,
+    ),
     ("drop", "14-drop.png", screens::drop),
     (
         "photo-thread",

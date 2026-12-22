@@ -355,6 +355,15 @@ impl ThreadView {
         }
     }
 
+    /// Scrolls the list back from its newest message (the preview's dm-jump).
+    pub fn fixture_scroll_back(&mut self, cx: &mut Context<Self>) {
+        self.list.scroll_to(ListOffset {
+            item_ix: 5,
+            offset_in_item: gpui::px(0.),
+        });
+        cx.notify();
+    }
+
     /// The right-click menu of a message, at `at` (the preview's 11-menu-message).
     pub fn show_message_menu(
         &mut self,
@@ -3411,6 +3420,17 @@ impl Render for ThreadView {
                 .into_any_element()
         };
         let composer = self.composer_view(window, cx);
+        let jump = (self.thread.is_some()
+            && self.error.is_none()
+            && !self.keys.is_empty()
+            && crate::ui::jump_pill::wanted(&self.list, 0))
+        .then(|| {
+            crate::ui::JumpPill::new("thread-jump", 0).on_click(cx.listener(|t, _, _, cx| {
+                t.list.set_follow_mode(gpui::FollowMode::Tail);
+                t.list.scroll_to_end();
+                cx.notify();
+            }))
+        });
         let dragging = self.dragging;
         let column = div()
             .id("thread-column")
@@ -3426,7 +3446,8 @@ impl Render for ThreadView {
                     .min_h_0()
                     .pt(sp(16.))
                     .pb(sp(12.))
-                    .child(scroll),
+                    .child(scroll)
+                    .children(jump),
             )
             .child(composer)
             .on_drag_move(

@@ -812,3 +812,23 @@ pub fn upgrade_paused(state: &Entity<AppState>, _: &mut Window, cx: &mut App) ->
         cx,
     )
 }
+
+/// A long conversation, scrolled back from its newest message.
+pub fn dm_jump(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    let mut thread = messages::group_thread();
+    let people = [messages::lockjaw(), messages::snowman(), messages::me()];
+    for i in 0..40u64 {
+        let from = &people[(i % 3) as usize];
+        thread.messages.push(messages::message(
+            100 + i,
+            from,
+            1_700_000_000 + (i as i64) * 60,
+            "a message that fills the conversation so it can be scrolled back",
+        ));
+    }
+    let (screen, _) = messages::screen(state, Some((GROUP, thread, None)), window, cx);
+    if let Some(t) = screen.read(cx).thread().cloned() {
+        t.update(cx, |t, cx| t.fixture_scroll_back(cx));
+    }
+    Built::view(view(&screen))
+}

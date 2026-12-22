@@ -3711,6 +3711,16 @@ impl Chat {
         cx.notify();
     }
 
+    /// Scrolls the list back from its newest message (previews: voice-jump).
+    #[cfg(any(test, feature = "preview"))]
+    pub(super) fn scroll_back_for_test(&mut self, cx: &mut Context<Self>) {
+        self.list.scroll_to(gpui::ListOffset {
+            item_ix: 20,
+            offset_in_item: gpui::px(0.),
+        });
+        cx.notify();
+    }
+
     /// Puts `text` in the message box as if typed, opening any picker
     /// (previews).
     #[cfg(any(test, feature = "preview"))]
@@ -4281,44 +4291,15 @@ impl Render for Chat {
         })
         .size_full();
         let unseen = self.unseen;
-        let jump = (!self.list.is_following_tail() && !self.messages.is_empty()).then(|| {
-            div()
-                .id("vjump")
-                .keyboard()
-                .absolute()
-                .bottom(theme::sp(8.))
-                .left(theme::sp(16.))
-                .right(theme::sp(16.))
-                .flex()
-                .items_center()
-                .justify_between()
-                .h(theme::sp(28.))
-                .px(theme::sp(12.))
-                .rounded(theme::RADIUS_PANEL)
-                .bg(if unseen > 0 {
-                    theme::ACCENT
-                } else {
-                    theme::RAISED
-                })
-                .text_size(theme::TEXT_META)
-                .font_weight(FontWeight::SEMIBOLD)
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
+        let jump = (!self.messages.is_empty() && crate::ui::jump_pill::wanted(&self.list, unseen))
+            .then(|| {
+                crate::ui::JumpPill::new("vjump", unseen).on_click(cx.listener(|this, _, _, cx| {
                     this.list.set_follow_mode(gpui::FollowMode::Tail);
                     this.list.scroll_to_end();
                     this.unseen = 0;
                     cx.notify();
                 }))
-                .child(if unseen > 0 {
-                    format!(
-                        "{unseen} new {}",
-                        if unseen == 1 { "message" } else { "messages" }
-                    )
-                } else {
-                    "You're viewing older messages".into()
-                })
-                .child("Jump to present")
-        });
+            });
         let composer = self.composer_box(&view, window, cx);
         let notices = self.watch_notices(&view, &shown, cx);
         let composer = div().flex().flex_col().children(notices).child(composer);
@@ -5261,6 +5242,39 @@ mod tests {
         chat.read_with(cx, |c, _| {
             assert_eq!(c.unseen, 0);
             assert_eq!(c.marked, Some(("lobby".into(), 68)));
+        });
+    }
+
+    #[gpui::test]
+    fn the_jump_pill_shows_only_when_far_from_the_newest_message(cx: &mut TestAppContext) {
+        use crate::ui::jump_pill::{distance_from_end, wanted};
+        let (chat, cx) = open_unread(cx);
+        cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(160.)));
+        switch_to(&chat, "gaming", cx);
+        switch_to(&chat, "lobby", cx);
+        frame(cx);
+        for _ in 0..40 {
+            wheel(&chat, -200., cx);
+        }
+        chat.read_with(cx, |c, _| {
+            assert!(c.list.is_following_tail());
+            assert!(distance_from_end(&c.list) < 1.);
+            assert!(!wanted(&c.list, 0));
+        });
+        // Two notches back: still close, no pill.
+        wheel(&chat, 200., cx);
+        chat.read_with(cx, |c, _| {
+            let away = distance_from_end(&c.list);
+            assert!((150. ..=250.).contains(&away), "{away}");
+            assert!(!wanted(&c.list, 0));
+            // Messages that arrived meanwhile show it at any distance.
+            assert!(wanted(&c.list, 1));
+        });
+        // Past 400px it shows.
+        wheel(&chat, 250., cx);
+        chat.read_with(cx, |c, _| {
+            assert!(distance_from_end(&c.list) > 400.);
+            assert!(wanted(&c.list, 0));
         });
     }
 

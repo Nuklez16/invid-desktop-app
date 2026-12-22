@@ -100,6 +100,8 @@ pub const SCENES: &[&str] = &[
     "viewer-paging",
     // No 1.0.0 pictures: text formatting and the unread line (after desktop 1.6.1).
     "voice-chat-formatting",
+    // After desktop 1.7.0: the "Jump to present" pill over a list scrolled back.
+    "voice-jump",
 ];
 
 /// The id of the message whose second spoiler is open in
@@ -164,6 +166,39 @@ fn formatting_view() -> View {
             ..Default::default()
         },
     )]));
+    as_me(&mut view, BEN);
+    view
+}
+
+/// Ben in Lobby with a long, fully read conversation (voice-jump); the
+/// preview scrolls it back, see `Chat::scroll_back_for_test`.
+fn jump_view() -> View {
+    let mut view = server_view();
+    view.members = Arc::new(vec![
+        member(ANA, "ana", Some("lobby")),
+        member(BEN, "ben", Some("lobby")),
+        member(CARA, "cara", Some("lobby")),
+    ]);
+    let bodies = [
+        "anyone up for scrims tonight?",
+        "yes, after 8 works for me",
+        "a longer message that wraps across the line because it keeps going with more words than fit in one row at this width",
+        "gg",
+    ];
+    let people = [(ANA, "ana"), (BEN, "ben"), (CARA, "cara")];
+    let messages: Vec<_> = (0..60u64)
+        .map(|i| {
+            message(
+                100 + i,
+                people[(i % 3) as usize],
+                bodies[(i % 4) as usize],
+                200 - i,
+                false,
+            )
+        })
+        .collect();
+    view.text.last_read = 159;
+    view.text.messages = Arc::new(messages);
     as_me(&mut view, BEN);
     view
 }
@@ -1162,6 +1197,7 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
             (fns(), Some(live(poll_view(state), None)), None)
         }
         "voice-chat-formatting" => (fns(), Some(live(formatting_view(), None)), None),
+        "voice-jump" => (fns(), Some(live(jump_view(), None)), None),
         "voice-custom-emoji" | "voice-emoji-suggestions" => {
             // No 1.0.0 reference: the server's own emoji in text, alone
             // (large), in a reaction and in the picker.
@@ -1406,6 +1442,10 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             });
         }
         chat.update(cx, |c, cx| c.arrange_for_test(state, window, cx));
+    }
+    if state == "voice-jump" {
+        let chat = screen.read(cx).chat().clone();
+        chat.update(cx, |c, cx| c.scroll_back_for_test(cx));
     }
     if state == "voice-chat-formatting" {
         // One spoiler shown, the other still hidden.
