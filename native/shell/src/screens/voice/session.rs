@@ -238,6 +238,9 @@ pub struct VoiceSession {
     pub joins: std::cell::RefCell<Vec<String>>,
     #[cfg(test)]
     pub marked: std::cell::RefCell<Vec<String>>,
+    /// The share previews opened (true) and closed, for tests.
+    #[cfg(test)]
+    pub previews: std::cell::RefCell<Vec<bool>>,
 }
 
 impl EventEmitter<SessionEvent> for VoiceSession {}
@@ -316,6 +319,8 @@ impl VoiceSession {
             joins: Default::default(),
             #[cfg(test)]
             marked: Default::default(),
+            #[cfg(test)]
+            previews: Default::default(),
         }
     }
 
@@ -639,6 +644,10 @@ impl VoiceSession {
         #[cfg(test)]
         if let Command::Together(op) = &command {
             self.together.borrow_mut().push(op.clone());
+        }
+        #[cfg(test)]
+        if let Command::Preview(on) = &command {
+            self.previews.borrow_mut().push(*on);
         }
         #[cfg(test)]
         if let Command::MarkChannelRead(channel) = &command {

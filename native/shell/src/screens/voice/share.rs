@@ -15,7 +15,7 @@ use gpui::{
 };
 use invid_core::{
     session::View,
-    share::{Arriving, Choice, Kind, Local, Reduced, Sending, Sources},
+    share::{Arriving, Choice, Kind, Local, Reduced, Sending, Sources, Trouble},
     voice::Command,
 };
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -105,6 +105,19 @@ pub fn reduced_text(sending: &Sending, chosen_height: u32) -> Option<String> {
     ))
 }
 
+/// Why viewers can't see your share, when for 5 s they couldn't: the
+/// tooltip of "Viewers can't see your screen".
+pub fn trouble_text(sending: &Sending) -> Option<&'static str> {
+    Some(match sending.trouble? {
+        Trouble::Keyframes => {
+            "Your upload hasn't been able to send a full picture. Try a lower resolution or frame rate."
+        }
+        Trouble::Viewers => {
+            "A viewer is getting your share but no full picture reaches them. Their connection or yours may be too slow for this setting."
+        }
+    })
+}
+
 /// How a watched share arrives: "30 fps · 2% loss · 80 ms delay".
 pub fn arriving_text(arriving: &Arriving) -> String {
     let tenths = arriving.loss_tenths;
@@ -153,8 +166,12 @@ pub struct SharePanel {
     busy: bool,
     thumbnails: HashMap<String, Thumbnail>,
     close: Close,
+    /// While the live pane shows: the engine's preview of this device's
+    /// share is open, and this redraws for its new pictures.
+    previewing: Option<Task<()>>,
     _refresh: Task<()>,
     _observe: Subscription,
+    _release: Subscription,
 }
 
 impl SharePanel {
@@ -200,9 +217,16 @@ impl SharePanel {
             if !sharing && this.pane == Pane::Live {
                 this.pane = Pane::Pick;
             }
+            this.follow_preview(cx);
             cx.notify();
         });
-        Self {
+        // The popover closed: the preview's decoding stops with it.
+        let release = cx.on_release(|this: &mut Self, cx| {
+            if this.previewing.take().is_some() {
+                this.session.read(cx).send(Command::Preview(false));
+            }
+        });
+        let mut panel = Self {
             session,
             pane: if sharing { Pane::Live } else { Pane::Pick },
             height: prefs.share_height,
@@ -214,9 +238,51 @@ impl SharePanel {
             busy: false,
             thumbnails: HashMap::new(),
             close: Box::new(close),
+            previewing: None,
             _refresh: refresh,
             _observe: observe,
+            _release: release,
+        };
+        panel.follow_preview(cx);
+        panel
+    }
+
+    /// Whether the live pane shows a running share, so the preview is due.
+    fn wants_preview(&self, cx: &App) -> bool {
+        self.pane == Pane::Live
+            && self
+                .session
+                .read(cx)
+                .connected_view()
+                .is_some_and(|v| matches!(v.voice.share.local, Local::Sharing { .. }))
+    }
+
+    /// Opens the engine's preview of this device's share while the live
+    /// pane shows it, redrawing for each new picture, and closes it
+    /// otherwise: nothing is decoded for it while it isn't seen.
+    fn follow_preview(&mut self, cx: &mut Context<Self>) {
+        let want = self.wants_preview(cx);
+        if want == self.previewing.is_some() {
+            return;
         }
+        self.session.read(cx).send(Command::Preview(want));
+        self.previewing = want.then(|| {
+            cx.spawn(async move |this, cx| {
+                let timer = cx.background_executor().clone();
+                let mut seen = super::stage::generation();
+                loop {
+                    timer.timer(Duration::from_millis(33)).await;
+                    let now = super::stage::generation();
+                    if now == seen {
+                        continue;
+                    }
+                    seen = now;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            })
+        });
     }
 
     /// Previews: windows rather than screens, `picked` chosen, and the
@@ -373,6 +439,7 @@ impl Render for SharePanel {
                 None => summary(self.height, self.fps, *audio),
             };
             let reduced = sending.and_then(|s| reduced_text(&s, self.height));
+            let trouble = sending.as_ref().and_then(trouble_text);
             return crate::ui::popover_surface()
                 .child(
                     panel
@@ -421,6 +488,29 @@ impl Render for SharePanel {
                                                 .child("Reduced for connection"),
                                         )
                                     })
+                                    .when_some(trouble, |d, why| {
+                                        d.child(
+                                            div()
+                                                .id("vshare-trouble")
+                                                .flex()
+                                                .items_center()
+                                                .gap(theme::sp(4.))
+                                                .text_size(theme::TEXT_META)
+                                                .line_height(theme::sp(18.))
+                                                .text_color(theme::WARN)
+                                                .role(gpui::Role::Status)
+                                                .aria_label(SharedString::from(format!(
+                                                    "Viewers can't see your screen. {why}"
+                                                )))
+                                                .tooltip(crate::ui::tooltip(why))
+                                                .child(
+                                                    Icon::new("warning")
+                                                        .size(theme::sp(13.))
+                                                        .color(theme::WARN),
+                                                )
+                                                .child("Viewers can't see your screen"),
+                                        )
+                                    })
                                     .when_some(watchers, |d, names| {
                                         d.child(
                                             div().pt(theme::sp(2.)).child(
@@ -442,6 +532,7 @@ impl Render for SharePanel {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.pane = Pane::Pick;
                                         this.session.read(cx).send(Command::ShareSources);
+                                        this.follow_preview(cx);
                                         cx.notify();
                                     })),
                             )
@@ -758,6 +849,7 @@ impl Render for SharePanel {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if sharing {
                             this.pane = Pane::Live;
+                            this.follow_preview(cx);
                             cx.notify();
                         } else {
                             (this.close)(window, cx);
@@ -858,6 +950,8 @@ mod tests {
             source_height: 1440,
             level,
             reason,
+            largest_keyframe: 0,
+            trouble: None,
         }
     }
 
@@ -893,12 +987,95 @@ mod tests {
         assert_eq!(bitrate(12_345), "12.3 Mbps");
     }
 
+    /// The live pane opens the engine's preview of your own share, draws
+    /// each new picture of it, and closes it with the popover.
+    #[gpui::test]
+    fn your_own_share_shows_live_while_the_popover_is_open(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::ui::init);
+        let (panel, cx) = cx.add_window_view(|window, cx| {
+            let session = super::super::scenes::session("share-sharing-viewers", cx).unwrap();
+            SharePanel::new(session, |_, _| {}, window, cx)
+        });
+        cx.run_until_parked();
+        let previews = |cx: &mut gpui::VisualTestContext| {
+            panel.read_with(cx, |p, cx| p.session.read(cx).previews.borrow().clone())
+        };
+        assert_eq!(previews(cx), [true]);
+        let me = panel.read_with(cx, |p, cx| {
+            p.session
+                .read(cx)
+                .connected_view()
+                .unwrap()
+                .board
+                .standing
+                .me
+        });
+        // Each new picture of it redraws the popover.
+        let drawn = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = drawn.clone();
+        let _observe =
+            cx.update(|_, cx| cx.observe(&panel, move |_, _| count.set(count.get() + 1)));
+        let picture = crate::video_frame(16, 9, vec![200; 16 * 9 * 4]).unwrap();
+        super::super::stage::put(me, picture.clone());
+        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+        assert!(drawn.get() >= 1, "not redrawn for a new picture");
+        assert!(super::super::stage::latest(me).is_some_and(|p| Arc::ptr_eq(&p, &picture)));
+        // Nothing new: no redraws.
+        let before = drawn.get();
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(drawn.get(), before);
+        // Change source: the preview isn't on screen, so it closes; back,
+        // and it opens again.
+        panel.update(cx, |p, cx| {
+            p.pane = Pane::Pick;
+            p.follow_preview(cx);
+        });
+        assert_eq!(previews(cx), [true, false]);
+        panel.update(cx, |p, cx| {
+            p.pane = Pane::Live;
+            p.follow_preview(cx);
+        });
+        assert_eq!(previews(cx), [true, false, true]);
+        // The popover closes: so does the preview.
+        let session = panel.read_with(cx, |p, _| p.session.clone());
+        drop((panel, _observe));
+        cx.update(|window, _| window.remove_window());
+        cx.run_until_parked();
+        assert_eq!(
+            session.read_with(cx, |s, _| s.previews.borrow().clone()),
+            [true, false, true, false]
+        );
+    }
+
+    #[test]
+    fn the_sharer_hears_when_viewers_cant_see_the_share() {
+        let fine = sending(0, None);
+        assert_eq!(trouble_text(&fine), None);
+        let held = Sending {
+            trouble: Some(Trouble::Keyframes),
+            ..fine
+        };
+        assert!(trouble_text(&held).unwrap().starts_with("Your upload"));
+        let blind = Sending {
+            trouble: Some(Trouble::Viewers),
+            ..fine
+        };
+        assert!(
+            trouble_text(&blind)
+                .unwrap()
+                .contains("no full picture reaches them")
+        );
+    }
+
     #[test]
     fn viewers_see_how_the_share_arrives() {
         let a = |fps, loss_tenths, delay_ms| Arriving {
             fps,
             loss_tenths,
             delay_ms,
+            keyframes_expired: 0,
         };
         assert_eq!(
             arriving_text(&a(30, 20, 80)),

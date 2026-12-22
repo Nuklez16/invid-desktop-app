@@ -138,6 +138,19 @@ pub struct Sending {
     pub level: u32,
     /// Why it is lower, when it is.
     pub reason: Option<Reduced>,
+    /// The largest keyframe sent, in bytes.
+    pub largest_keyframe: u32,
+    /// Why viewers can't see the share, when for 5 s they couldn't.
+    pub trouble: Option<Trouble>,
+}
+
+/// Why viewers can't see this device's share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// No keyframe has fit the upload: delta frames are held back.
+    Keyframes,
+    /// A viewer gets frames but no picture: no keyframe reaches them whole.
+    Viewers,
 }
 
 impl Sending {
@@ -165,6 +178,8 @@ pub struct Arriving {
     pub loss_tenths: u32,
     /// How late frames arrived against the sharer's clock (95th percentile).
     pub delay_ms: u32,
+    /// Keyframes given up on, their datagrams not all in time.
+    pub keyframes_expired: u32,
 }
 
 /// The engine's share figures in `native.stats` (`counters.share`): this
@@ -191,6 +206,12 @@ pub(crate) fn figures(
             Some("viewers") => Some(Reduced::Viewers),
             _ => None,
         },
+        largest_keyframe: n(sending, "largestKeyframe"),
+        trouble: match sending["trouble"].as_str() {
+            Some("keyframes") => Some(Trouble::Keyframes),
+            Some("viewers") => Some(Trouble::Viewers),
+            _ => None,
+        },
     });
     let arriving = (share["watching"].as_array().into_iter().flatten())
         .take(MAX_TILES + 1)
@@ -203,11 +224,19 @@ pub(crate) fn figures(
                     fps: n(w, "fps"),
                     loss_tenths: (loss.clamp(0., 100.) * 10.).round() as u32,
                     delay_ms: n(w, "delayMs"),
+                    keyframes_expired: n(w, "keyframesExpired"),
                 },
             ))
         })
         .collect();
     (sending, arriving)
+}
+
+/// The diagnostics lines for share keyframes: those sent from here (their
+/// largest, how many were made again smaller) and those that arrived too
+/// slowly to show. Counts and sizes only.
+pub fn keyframe_diagnostics() -> Vec<(&'static str, String)> {
+    invid_engine::encoding::KEYFRAMES.lines()
 }
 
 impl ShareView {
@@ -550,13 +579,16 @@ mod tests {
     #[test]
     fn the_engines_share_figures_reach_the_view() {
         let counters = serde_json::json!({"sending":{"kbps":2000,"capKbps":4000,"fps":30,
-            "chosenFps":30,"height":1080,"sourceHeight":1080,"level":3,"reason":"viewers"},
-            "watching":[{"userId":7,"fps":28,"lossPercent":1.26,"delayMs":45},
+            "chosenFps":30,"height":1080,"sourceHeight":1080,"level":3,"reason":"viewers",
+            "largestKeyframe":109_083,"trouble":"viewers"},
+            "watching":[{"userId":7,"fps":28,"lossPercent":1.26,"delayMs":45,"keyframesExpired":2},
                 {"userId":0,"fps":1,"lossPercent":0.0,"delayMs":0},{"userId":8,"fps":1}]});
         let (sending, arriving) = figures(&counters);
         let sending = sending.unwrap();
         assert!(sending.reduced());
         assert_eq!(sending.reason, Some(Reduced::Viewers));
+        assert_eq!(sending.trouble, Some(Trouble::Viewers));
+        assert_eq!(sending.largest_keyframe, 109_083);
         assert_eq!(
             (sending.kbps, sending.cap_kbps, sending.height),
             (2000, 4000, 1080)
@@ -567,7 +599,8 @@ mod tests {
             Arriving {
                 fps: 28,
                 loss_tenths: 13,
-                delay_ms: 45
+                delay_ms: 45,
+                keyframes_expired: 2,
             }
         );
         // Not sharing, nothing watched, or an engine without figures.
@@ -577,6 +610,8 @@ mod tests {
         assert!(sending.is_none() && arriving.is_empty());
         let level0 = figures(&serde_json::json!({"sending":{"level":0,"reason":null}})).0;
         assert!(!level0.unwrap().reduced());
+        // An engine before keyframe figures: no trouble said.
+        assert_eq!(level0.unwrap().trouble, None);
     }
 
     #[test]

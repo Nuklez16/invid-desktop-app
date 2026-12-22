@@ -832,6 +832,7 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                             fps: 24,
                             loss_tenths: 72,
                             delay_ms: 310,
+                            keyframes_expired: 0,
                         },
                     );
                 }
@@ -856,6 +857,8 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                             source_height: 1080,
                             level: 3,
                             reason: Some(invid_core::share::Reduced::Upload),
+                            largest_keyframe: 120_000,
+                            trouble: None,
                         });
                     }
                 }

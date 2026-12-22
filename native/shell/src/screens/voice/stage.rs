@@ -103,10 +103,18 @@ pub fn waiting_text(user: u64, name: &str) -> String {
     failed.unwrap_or_else(|| format!("Waiting for {name}'s screen…"))
 }
 
-/// A decoded BGRA picture from a viewer thread, made drawable there.
+/// A decoded BGRA picture from a viewer thread, made drawable there. One
+/// too large to draw says so, rather than leave the tile black.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn arrived(user: u64, width: u32, height: u32, bgra: Vec<u8>) {
-    if let Some(frame) = crate::video_frame(width, height, bgra) {
-        put(user, frame);
+    match crate::video_frame(width, height, bgra) {
+        Some(frame) => put(user, frame),
+        None => set_failure(
+            user,
+            Some(&format!(
+                "Its pictures are {width} × {height}, larger than this app shows."
+            )),
+        ),
     }
 }
 
@@ -1055,6 +1063,18 @@ mod tests {
         assert_eq!(fitted(wide, room), (px(1280.), px(720.)));
         let tall = gpui::size(gpui::DevicePixels(1000), gpui::DevicePixels(1000));
         assert_eq!(fitted(tall, room), (px(800.), px(800.)));
+    }
+
+    #[test]
+    fn a_picture_too_large_to_draw_says_so() {
+        let user = 9_000_003;
+        arrived(user, 3840, 2160, vec![0; 3840 * 2160 * 4]);
+        assert_eq!(
+            waiting_text(user, "Sam"),
+            "This screen share can't be shown. Its pictures are 3840 × 2160, larger than this app shows."
+        );
+        assert!(latest(user).is_none());
+        set_failure(user, None);
     }
 
     #[test]

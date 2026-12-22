@@ -50,6 +50,7 @@ pub fn report(
     ]
     .into_iter()
     .chain(website_requests())
+    .chain(invid_core::share::keyframe_diagnostics())
     .chain(desktop_lines())
     .collect()
 }
