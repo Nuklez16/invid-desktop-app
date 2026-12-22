@@ -44,6 +44,8 @@ pub enum Command {
         crate::sidebar::Destination,
     ),
     Away(crate::away::Status, bool),
+    /// The person is at the computer, talking or sharing: sent to a server
+    /// with `channel.afk`, so it doesn't move them to the AFK channel.
     Activity,
     Meter(std::sync::Weak<std::sync::atomic::AtomicU32>),
     /// Join a voice channel, with its password when it has one. The password
@@ -864,8 +866,10 @@ impl Session<'_> {
                         Some("Move within the same channel type and category.".into());
                 }
             }
+            // The shell decides when (`idle::activity_due`); only a server
+            // with an AFK channel to move people to is told.
             Command::Activity => {
-                if self.view.voice.talking {
+                if self.view.community.server.has("channel.afk") {
                     self.request(json!({"op":"activity"}))?;
                 }
                 return Ok(());

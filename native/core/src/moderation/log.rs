@@ -445,11 +445,13 @@ impl Moderation {
                 } else {
                     "You were removed from the channel".into()
                 };
-                (
-                    LogKind::Moves,
-                    "swap_horiz",
-                    format!("{change}{}", detail(&event["reason"])),
-                )
+                // The AFK channel's move (`channel.afk`) says why in its own words.
+                let why = if event["cause"] == "afk" {
+                    " for being away".to_owned()
+                } else {
+                    detail(&event["reason"])
+                };
+                (LogKind::Moves, "swap_horiz", format!("{change}{why}"))
             }
             Some("voice.elsewhere") => (
                 LogKind::Moves,
@@ -535,6 +537,9 @@ impl Moderation {
         let to = event["channelId"].as_str();
         let text = match to {
             Some(channel) => match channel_name(&view.channels, channel) {
+                Some(name) if event["cause"] == "afk" => {
+                    format!("was moved to {}: away too long", clean(name))
+                }
                 Some(name) => format!("was moved to {}{}", clean(name), by(event)),
                 None => return false,
             },
@@ -996,6 +1001,30 @@ mod tests {
         assert_eq!(
             view.board.log.entries[1].parts(2),
             (Some("You".into()), "were moved to Lobby by Mod".into())
+        );
+    }
+
+    #[test]
+    fn afk_moves_say_why() {
+        let here = json!([person(1, "Me", None), person(2, "Ana", None)]);
+        let (mut log, mut view) = started(&here);
+        let afk = json!({"event":"member.moved","userId":2,"channelId":"lobby",
+            "by":"AFK timeout","cause":"afk"});
+        assert!(log.log_event(&mut view, &afk, true));
+        let own = |cause: Value| {
+            json!({"event":"moved","channelId":"lobby",
+                "reason":"AFK timeout moved you to Lobby.","cause":cause})
+        };
+        assert!(log.log_event(&mut view, &own(json!("afk")), true));
+        // Without a cause, as before.
+        assert!(log.log_event(&mut view, &own(Value::Null), true));
+        assert_eq!(
+            lines(&view, 1)[1..],
+            [
+                "Ana was moved to Lobby: away too long",
+                "You were moved to Lobby for being away",
+                "You were moved to Lobby: AFK timeout moved you to Lobby.",
+            ]
         );
     }
 
