@@ -15,7 +15,7 @@ use gpui::{
 };
 use invid_core::{
     session::View,
-    share::{Choice, Kind, Local, Sources},
+    share::{Arriving, Choice, Kind, Local, Reduced, Sending, Sources},
     voice::Command,
 };
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -55,6 +55,74 @@ pub fn summary(height: u32, fps: u32, audio: bool) -> String {
         "{height}p · {fps} fps · {}",
         if audio { "audio on" } else { "no audio" }
     )
+}
+
+/// A share's bit rate: "3.2 Mbps", or "80 kbps" under a tenth of one.
+pub fn bitrate(kbps: u32) -> String {
+    if kbps < 100 {
+        format!("{kbps} kbps")
+    } else {
+        format!("{:.1} Mbps", f64::from(kbps) / 1000.)
+    }
+}
+
+/// What your share is sent at now, by the engine's quality ladder:
+/// "1080p · 30 fps · 3.2 Mbps". `chosen_height` stands in until the first
+/// picture says its height.
+pub fn sending_text(sending: &Sending, chosen_height: u32) -> String {
+    let height = if sending.height > 0 {
+        sending.height
+    } else {
+        chosen_height
+    };
+    format!(
+        "{height}p · {} fps · {}",
+        sending.fps,
+        bitrate(sending.kbps)
+    )
+}
+
+/// The tooltip of "Reduced for connection" while the ladder sends less
+/// than the setting chosen (`chosen_height`, at most the source's), or
+/// `None` while it sends that.
+pub fn reduced_text(sending: &Sending, chosen_height: u32) -> Option<String> {
+    if !sending.reduced() {
+        return None;
+    }
+    let chosen = if sending.source_height > 0 {
+        chosen_height.min(sending.source_height)
+    } else {
+        chosen_height
+    };
+    let why = match sending.reason {
+        Some(Reduced::Viewers) => "Viewers are losing data.",
+        Some(Reduced::Upload) | None => "Your upload can't keep up.",
+    };
+    Some(format!(
+        "{why} Sending {} instead of {chosen}p · {} fps.",
+        sending_text(sending, chosen_height),
+        sending.chosen_fps
+    ))
+}
+
+/// How a watched share arrives: "30 fps · 2% loss · 80 ms delay".
+pub fn arriving_text(arriving: &Arriving) -> String {
+    let tenths = arriving.loss_tenths;
+    let loss = if tenths >= 100 || tenths.is_multiple_of(10) {
+        format!("{}%", (tenths + 5) / 10)
+    } else {
+        format!("{}.{}%", tenths / 10, tenths % 10)
+    };
+    format!(
+        "{} fps · {loss} loss · {} ms delay",
+        arriving.fps, arriving.delay_ms
+    )
+}
+
+/// Whether a watched share arrives badly enough to show in amber: 5% loss
+/// or a quarter second late, the voice bars' "poor".
+pub fn arriving_poor(arriving: &Arriving) -> bool {
+    arriving.loss_tenths >= 50 || arriving.delay_ms >= 250
 }
 
 /// Which listed sources the picker shows for a kind.
@@ -294,7 +362,17 @@ impl Render for SharePanel {
         if self.pane == Pane::Live
             && let Local::Sharing { name, audio } = &share.local
         {
-            let summary = summary(self.height, self.fps, *audio);
+            // What is sent now, once the engine says; the setting until then.
+            let sending = share.sending;
+            let summary = match &sending {
+                Some(s) => format!(
+                    "{} · {}",
+                    sending_text(s, self.height),
+                    if *audio { "audio on" } else { "no audio" }
+                ),
+                None => summary(self.height, self.fps, *audio),
+            };
+            let reduced = sending.and_then(|s| reduced_text(&s, self.height));
             return crate::ui::popover_surface()
                 .child(
                     panel
@@ -320,6 +398,29 @@ impl Render for SharePanel {
                                             .truncate()
                                             .child(summary),
                                     )
+                                    .when_some(reduced, |d, why| {
+                                        d.child(
+                                            div()
+                                                .id("vshare-reduced")
+                                                .flex()
+                                                .items_center()
+                                                .gap(theme::sp(4.))
+                                                .text_size(theme::TEXT_META)
+                                                .line_height(theme::sp(18.))
+                                                .text_color(theme::WARN)
+                                                .role(gpui::Role::Status)
+                                                .aria_label(SharedString::from(format!(
+                                                    "Reduced for connection. {why}"
+                                                )))
+                                                .tooltip(crate::ui::tooltip(why))
+                                                .child(
+                                                    Icon::new("warning")
+                                                        .size(theme::sp(13.))
+                                                        .color(theme::WARN),
+                                                )
+                                                .child("Reduced for connection"),
+                                        )
+                                    })
                                     .when_some(watchers, |d, names| {
                                         d.child(
                                             div().pt(theme::sp(2.)).child(
@@ -745,5 +846,74 @@ mod tests {
     fn summary_reads_like_1_0_0() {
         assert_eq!(summary(1080, 30, true), "1080p · 30 fps · audio on");
         assert_eq!(summary(720, 60, false), "720p · 60 fps · no audio");
+    }
+
+    fn sending(level: u32, reason: Option<Reduced>) -> Sending {
+        Sending {
+            kbps: if level == 0 { 3_200 } else { 900 },
+            cap_kbps: 6_000,
+            fps: if level == 0 { 60 } else { 15 },
+            chosen_fps: 60,
+            height: if level == 0 { 1080 } else { 720 },
+            source_height: 1440,
+            level,
+            reason,
+        }
+    }
+
+    #[test]
+    fn the_sharer_sees_what_is_sent_and_why_it_is_less() {
+        let full = sending(0, None);
+        assert_eq!(sending_text(&full, 1080), "1080p · 60 fps · 3.2 Mbps");
+        assert_eq!(reduced_text(&full, 1080), None);
+        let upload = sending(2, Some(Reduced::Upload));
+        assert_eq!(sending_text(&upload, 1080), "720p · 15 fps · 0.9 Mbps");
+        assert_eq!(
+            reduced_text(&upload, 1080).unwrap(),
+            "Your upload can't keep up. Sending 720p · 15 fps · 0.9 Mbps instead of 1080p · 60 fps."
+        );
+        assert_eq!(
+            reduced_text(&sending(1, Some(Reduced::Viewers)), 1080).unwrap(),
+            "Viewers are losing data. Sending 720p · 15 fps · 0.9 Mbps instead of 1080p · 60 fps."
+        );
+        // A 900-line source shared at "1080p" is sent at most at 900.
+        let small = Sending {
+            source_height: 900,
+            ..upload
+        };
+        assert!(
+            reduced_text(&small, 1080)
+                .unwrap()
+                .ends_with("instead of 900p · 60 fps.")
+        );
+        // Before the first picture, the chosen height.
+        let early = Sending { height: 0, ..full };
+        assert_eq!(sending_text(&early, 720), "720p · 60 fps · 3.2 Mbps");
+        assert_eq!(bitrate(80), "80 kbps");
+        assert_eq!(bitrate(12_345), "12.3 Mbps");
+    }
+
+    #[test]
+    fn viewers_see_how_the_share_arrives() {
+        let a = |fps, loss_tenths, delay_ms| Arriving {
+            fps,
+            loss_tenths,
+            delay_ms,
+        };
+        assert_eq!(
+            arriving_text(&a(30, 20, 80)),
+            "30 fps · 2% loss · 80 ms delay"
+        );
+        assert_eq!(
+            arriving_text(&a(24, 7, 40)),
+            "24 fps · 0.7% loss · 40 ms delay"
+        );
+        assert_eq!(
+            arriving_text(&a(12, 126, 300)),
+            "12 fps · 13% loss · 300 ms delay"
+        );
+        assert!(!arriving_poor(&a(30, 49, 249)));
+        assert!(arriving_poor(&a(30, 50, 0)));
+        assert!(arriving_poor(&a(30, 0, 250)));
     }
 }
