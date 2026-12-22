@@ -237,7 +237,7 @@ impl Render for PipView {
                 None => div()
                     .text_size(theme::TEXT_META)
                     .text_color(theme::TEXT_3)
-                    .child(format!("Waiting for {name}'s screen…"))
+                    .child(super::stage::waiting_text(user, &name))
                     .into_any_element(),
             });
         // Dragging the video moves the window: Windows through its caption

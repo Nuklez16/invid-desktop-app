@@ -48,6 +48,30 @@ pub trait Presenter: Send + Sync {
     fn show(&self, id: u64, width: u32, height: u32, bgra: Vec<u8>);
     /// Tile `id` is gone.
     fn close(&self, id: u64);
+    /// Tile `id` can't show pictures, for this reason (the codec wouldn't
+    /// load, or its pictures don't decode), instead of staying black
+    /// without a word. `None` once a picture shows again.
+    fn failed(&self, _id: u64, _why: Option<&str>) {}
+}
+
+/// The last reason a share couldn't be shown, for the app's diagnostics.
+static LAST_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The last reason a watched share couldn't be decoded, if one couldn't.
+pub fn last_error() -> Option<String> {
+    LAST_ERROR.lock().ok()?.clone()
+}
+
+/// Says why tile `id` shows nothing, once per reason, and keeps it.
+fn report(presenter: &dyn Presenter, id: u64, said: &mut Option<String>, why: Option<String>) {
+    if *said == why {
+        return;
+    }
+    if let (Some(why), Ok(mut last)) = (&why, LAST_ERROR.lock()) {
+        *last = Some(why.clone());
+    }
+    presenter.failed(id, why.as_deref());
+    *said = why;
 }
 
 static PRESENTER: OnceLock<Arc<dyn Presenter>> = OnceLock::new();
@@ -138,6 +162,10 @@ impl Viewer {
         std::thread::Builder::new().name("invid-display".into()).spawn(move || {
             let mut decoder: Option<((u32, u32, u32), Decode)> = None;
             let mut next = None;
+            // What the tile was last told of failures; decode errors only
+            // count once a few have come in a row (a lost frame is normal).
+            let mut said: Option<String> = None;
+            let mut errors = 0u32;
             for work in rx {
                 match work {
                     Work::Place(rect) => presenter.place(id, rect),
@@ -156,7 +184,10 @@ impl Viewer {
                         }
                         next = sequence.checked_add(1);
                         if decoder.is_none() && keyframe {
-                            decoder = Decode::new().ok().map(|codec| ((w, h, fps), codec));
+                            match Decode::new() {
+                                Ok(codec) => decoder = Some(((w, h, fps), codec)),
+                                Err(error) => report(&*presenter, id, &mut said, Some(format!("The video codec couldn't start: {error}"))),
+                            }
                         }
                         let Some((_, codec)) = &mut decoder else {
                             seen.stalled();
@@ -166,11 +197,17 @@ impl Viewer {
                             Ok(Some((width, height))) => {
                                 presenter.show(id, width, height, codec.pixels.clone());
                                 seen.shown();
+                                errors = 0;
+                                report(&*presenter, id, &mut said, None);
                             }
                             Ok(None) => {}
-                            Err(_) => {
+                            Err(error) => {
                                 decoder = None;
                                 seen.stalled();
+                                errors += 1;
+                                if errors >= 3 {
+                                    report(&*presenter, id, &mut said, Some(format!("The share's video couldn't be decoded: {error}")));
+                                }
                             }
                         }
                     }
@@ -375,5 +412,54 @@ impl Encoder {
     }
     pub fn push(&self, frame: Arc<Vec<u8>>, time: u32) {
         let _ = self.0.try_send((frame, time));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Told(Mutex<Vec<Option<String>>>);
+    impl Presenter for Told {
+        fn place(&self, _: u64, _: Surface) {}
+        fn show(&self, _: u64, _: u32, _: u32, _: Vec<u8>) {}
+        fn close(&self, _: u64) {}
+        fn failed(&self, _: u64, why: Option<&str>) {
+            self.0.lock().unwrap().push(why.map(str::to_owned));
+        }
+    }
+
+    #[test]
+    fn a_tile_hears_each_failure_once_and_when_it_recovers() {
+        let told = Told::default();
+        let mut said = None;
+        // Nothing wrong yet: nothing said.
+        report(&told, 1, &mut said, None);
+        let codec = || Some("The video codec couldn't start: no library".to_string());
+        report(&told, 1, &mut said, codec());
+        report(&told, 1, &mut said, codec());
+        report(&told, 1, &mut said, None);
+        assert_eq!(*told.0.lock().unwrap(), [codec(), None]);
+        // Shared with the other test, which fails the same way.
+        assert!(last_error().unwrap().starts_with("The video codec couldn't start"));
+    }
+
+    #[test]
+    fn a_viewer_without_a_codec_says_so() {
+        // No library named: the first keyframe can't make a decoder, and
+        // the tile hears why instead of staying black.
+        let told = Arc::new(Told::default());
+        set_presenter(told.clone());
+        let viewer = Viewer::open(Surface { parent: 7, x: 0, y: 0, width: 1, height: 1 }).unwrap();
+        viewer.frame(1, 0, true, vec![0, 16, 0, 16, 30, 0, 0, 0, 1, 0x65]);
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while told.0.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let heard = told.0.lock().unwrap().clone();
+        assert_eq!(heard.len(), 1);
+        assert!(heard[0].as_deref().unwrap().starts_with("The video codec couldn't start"), "{heard:?}");
     }
 }
