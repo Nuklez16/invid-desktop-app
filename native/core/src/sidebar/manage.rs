@@ -168,6 +168,10 @@ pub struct ChannelFile {
     /// When it went up, in milliseconds; 0 when the server did not say.
     #[serde(default)]
     pub created_at: u64,
+    /// The name to show: the opened record's for an encrypted file (see
+    /// `file_list::display_name`). Empty until core has put it there.
+    #[serde(skip)]
+    pub display: String,
 }
 
 /// Where an upload says how much has gone: `(sent, total)` bytes.

@@ -144,6 +144,8 @@ pub struct VoiceScreen {
     /// The uploads going: dropping one's task cancels it in the core.
     pub(super) upload_tasks: std::collections::HashMap<u64, gpui::Task<()>>,
     pub(super) next_upload: u64,
+    /// The channel and connection the Files dialog last asked core to list.
+    pub(super) files_asked: Option<(String, u64)>,
     pub(super) confirm: Option<(Confirm, ConfirmRun)>,
     /// The end the connection pane last showed, to focus its password once.
     pane_ended: Option<Ended>,
@@ -331,6 +333,7 @@ impl VoiceScreen {
             uploads: Vec::new(),
             upload_tasks: Default::default(),
             next_upload: 0,
+            files_asked: None,
             confirm: None,
             pane_ended: None,
             fields,
@@ -491,7 +494,7 @@ impl VoiceScreen {
 
     pub(super) fn open_ask(&mut self, ask: Ask, window: &mut Window, cx: &mut Context<Self>) {
         if self.ask.as_ref() != Some(&ask) {
-            self.end_uploads();
+            self.end_uploads(cx);
         }
         if matches!(ask, Ask::Password { .. }) {
             // Each prompt starts empty; a wrong password is typed again.
@@ -545,15 +548,19 @@ impl VoiceScreen {
 
     /// Uploads still going when the Files dialog closes are cancelled, and
     /// failed ones go with it (`FilesDialog.tsx`).
-    fn end_uploads(&mut self) {
+    fn end_uploads(&mut self, cx: &mut Context<Self>) {
         if matches!(self.ask, Some(Ask::Files(_))) {
             self.upload_tasks.clear();
             self.uploads.clear();
+            self.files_asked = None;
+            self.session
+                .read(cx)
+                .send(invid_core::voice::Command::WatchFiles(None));
         }
     }
 
     pub(super) fn close_ask(&mut self, cx: &mut Context<Self>) {
-        self.end_uploads();
+        self.end_uploads(cx);
         self.ask = None;
         self.roles = None;
         self.channel_form = None;

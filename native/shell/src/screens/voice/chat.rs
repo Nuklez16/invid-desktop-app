@@ -3978,6 +3978,12 @@ impl Chat {
                 cx.listener(|this, _, window, cx| this.finish_recording(window, cx)),
             )
         });
+        let sending_upload = self
+            .session
+            .read(cx)
+            .connected_view()
+            .filter(|v| v.text.sending)
+            .map(|v| v.text.upload);
         let tray = (!self.files.is_empty()).then(|| {
             let mut tray = div()
                 .flex()
@@ -4010,21 +4016,29 @@ impl Chat {
                                 .color(theme::TEXT_3),
                         )
                         .child(div().max_w(theme::sp(180.)).truncate().child(name.clone()))
-                        .child(
-                            div()
-                                .text_color(theme::TEXT_3)
-                                .child(model::format_bytes(size)),
-                        )
-                        .child(
-                            IconButton::new(("vtray-remove", i), "close", format!("Remove {name}"))
+                        .child(div().text_color(theme::TEXT_3).child(match sending_upload {
+                            Some(upload) => chip_progress(i, upload, size),
+                            None => model::format_bytes(size),
+                        }))
+                        .when(sending_upload.is_none(), |d| {
+                            d.child(
+                                IconButton::new(
+                                    ("vtray-remove", i),
+                                    "close",
+                                    format!("Remove {name}"),
+                                )
                                 .icon_size(theme::sp(14.))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if i < this.files.len() {
-                                        this.files.remove(i);
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        if i < this.files.len() {
+                                            this.files.remove(i);
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                        })
+                        .when(sending_upload.is_some(), |d| d.pr(theme::sp(8.))),
                 );
             }
             tray
@@ -4677,6 +4691,18 @@ fn reaction_glyph(
             .text_size(theme::sp(12.))
             .child(emoji.to_owned())
             .into_any_element(),
+    }
+}
+
+/// What a pending attachment's chip says while the message is sent: its
+/// percent while it goes up, "Uploaded" for those before it, "Waiting…" for
+/// those after, and the size before the first one starts.
+fn chip_progress(index: usize, upload: Option<(usize, u8)>, size: u64) -> String {
+    match upload {
+        None => model::format_bytes(size),
+        Some((going, percent)) if index == going => format!("{percent}%"),
+        Some((going, _)) if index < going => "Uploaded".into(),
+        Some(_) => "Waiting…".into(),
     }
 }
 
@@ -5468,6 +5494,14 @@ mod tests {
         chat.update(cx, |c, cx| c.delete(id, true, cx));
         assert_eq!(asks.borrow().len(), 1);
         assert_eq!(deleted(&chat, cx), [(channel, id)]);
+    }
+
+    #[test]
+    fn a_pending_attachment_chip_says_how_far_it_has_gone() {
+        assert_eq!(chip_progress(0, None, 1_300), "1.3 KB");
+        assert_eq!(chip_progress(0, Some((0, 42)), 1_300), "42%");
+        assert_eq!(chip_progress(0, Some((1, 5)), 1_300), "Uploaded");
+        assert_eq!(chip_progress(2, Some((1, 5)), 1_300), "Waiting…");
     }
 
     #[gpui::test]

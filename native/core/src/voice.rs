@@ -25,6 +25,10 @@ pub enum Command {
         ticket: u64,
         change: crate::sidebar::Change,
     },
+    /// The Files dialog opened on a channel (or asked again), or closed
+    /// (None): core lists the channel, keeps the list current as the server
+    /// reports changes and decrypts the names. See `Voice::files`.
+    WatchFiles(Option<String>),
     ChannelFileNames {
         channel: String,
         files: Vec<crate::sidebar::ChannelFile>,
@@ -244,6 +248,8 @@ pub struct Return {
 pub struct Voice {
     /// The latest channel-management answer and its local form ticket.
     pub channel_change: Option<Box<crate::sidebar::ChangeResult>>,
+    /// The open Files dialog's channel and list (`Command::WatchFiles`).
+    pub files: Option<Box<crate::file_list::FilesView>>,
     pub away: crate::away::Status,
     /// The channel this device is in, once the server has admitted it.
     pub channel: Option<String>,
@@ -338,9 +344,21 @@ fn back(view: &View, me: u64, channel: &str, settled: bool) -> Back {
     }
 }
 
+/// A channel's file list with its names, from the task that opened them.
+struct Named {
+    channel: String,
+    seq: u64,
+    list: crate::sidebar::ChannelFiles,
+    names: std::collections::HashMap<String, String>,
+}
+
 struct Session<'a> {
     reorder: Option<u64>,
     change: Option<(u64, u64, &'static str, crate::sidebar::Change)>,
+    /// The channel whose Files dialog is open.
+    files: Option<crate::file_list::Watch>,
+    /// Where decrypted file names come back from.
+    named: mpsc::Sender<Named>,
     away: &'a mut crate::away::Away,
     hold: Option<bool>,
     /// The push-to-mute key is held.
@@ -761,6 +779,7 @@ impl Session<'_> {
                     }
                 }
             }
+            Command::WatchFiles(channel) => self.watch_files(channel)?,
             Command::ChannelFileNames {
                 channel,
                 files,
@@ -1379,7 +1398,130 @@ impl Session<'_> {
         self.view.board.standing = crate::moderation::Standing::read(self.hello, self.me);
     }
 
+    /// Starts or ends watching a channel's files.
+    fn watch_files(&mut self, channel: Option<String>) -> Result<(), Error> {
+        let Some(channel) = channel else {
+            self.files = None;
+            self.view.voice.files = None;
+            return self.publish();
+        };
+        let visible = self.view.channels.iter().any(
+            |row| matches!(row, Row::Voice { id, .. } | Row::Text { id, .. } if id == &channel),
+        );
+        if !visible {
+            self.files = None;
+            self.view.voice.files = Some(Box::new(crate::file_list::FilesView {
+                channel,
+                files: None,
+                error: Some("The channel is no longer available."),
+            }));
+            return self.publish();
+        }
+        if self
+            .view
+            .voice
+            .files
+            .as_ref()
+            .is_none_or(|f| f.channel != channel)
+        {
+            self.view.voice.files = Some(Box::new(crate::file_list::FilesView {
+                channel: channel.clone(),
+                files: None,
+                error: None,
+            }));
+        } else if let Some(view) = self.view.voice.files.as_mut() {
+            view.error = None;
+        }
+        if self.files.as_ref().is_none_or(|w| w.channel != channel) {
+            self.files = Some(crate::file_list::Watch::new(channel));
+        }
+        self.list_files()?;
+        self.publish()
+    }
+
+    /// Asks the server for the watched channel's files.
+    fn list_files(&mut self) -> Result<(), Error> {
+        let Some(channel) = self.files.as_ref().map(|w| w.channel.clone()) else {
+            return Ok(());
+        };
+        let id = self.request(json!({"op":"files.list","channelId":channel}))?;
+        if let Some(watch) = &mut self.files {
+            watch.sent(id, Instant::now());
+        }
+        Ok(())
+    }
+
+    /// The answer to `list_files`: the names are opened before the list is shown.
+    fn files_answered(&mut self, reply: &Value) -> Result<(), Error> {
+        let Some(watch) = &mut self.files else {
+            return Ok(());
+        };
+        watch.answered(Instant::now());
+        let (channel, seq) = (watch.channel.clone(), watch.seq);
+        let listed = (reply["ok"] == true)
+            .then(|| serde_json::from_value::<crate::sidebar::ChannelFiles>(reply.clone()).ok())
+            .flatten()
+            .filter(|l| l.files.iter().all(|f| f.channel_id == channel));
+        let Some(list) = listed else {
+            let error = if reply["ok"] == true {
+                "The server returned an invalid file list."
+            } else {
+                crate::sidebar::refusal(reply)
+            };
+            self.view.voice.files = Some(Box::new(crate::file_list::FilesView {
+                channel,
+                files: self.view.voice.files.take().and_then(|f| f.files),
+                error: Some(error),
+            }));
+            return self.publish();
+        };
+        let (done, names) = tokio::sync::oneshot::channel();
+        match self.text.as_mut() {
+            Some(text) if list.files.iter().any(|f| !f.meta.is_null()) => {
+                text.file_names(channel.clone(), list.files.clone(), done);
+            }
+            _ => drop(done),
+        }
+        let back = self.named.clone();
+        tokio::spawn(async move {
+            let names = names.await.unwrap_or_default();
+            let _ = back
+                .send(Named {
+                    channel,
+                    seq,
+                    list,
+                    names,
+                })
+                .await;
+        });
+        Ok(())
+    }
+
+    /// Names are open: the list is shown, unless the dialog moved on.
+    fn files_named(&mut self, named: Named) -> Result<(), Error> {
+        if self
+            .files
+            .as_ref()
+            .is_none_or(|w| w.channel != named.channel || w.seq != named.seq)
+        {
+            return Ok(());
+        }
+        self.view.voice.files = Some(Box::new(crate::file_list::FilesView {
+            channel: named.channel,
+            files: Some(crate::file_list::named(named.list, &named.names)),
+            error: None,
+        }));
+        self.publish()
+    }
+
     fn answered(&mut self, reply: &Value) -> Result<(), Error> {
+        if self
+            .files
+            .as_ref()
+            .is_some_and(|w| w.inflight.is_some() && w.inflight == reply["re"].as_u64())
+        {
+            return self.files_answered(reply);
+        }
         if let Some((_, ticket, success, change)) =
             self.change.take_if(|(id, _, _, _)| reply["re"] == *id)
         {
@@ -1807,7 +1949,15 @@ impl Session<'_> {
                     300,
                 )));
             }
-            "files" | "voice" if logged => {}
+            "files" => {
+                if let Some(watch) = &mut self.files
+                    && event["channelId"].as_str() == Some(watch.channel.as_str())
+                    && watch.changed(Instant::now())
+                {
+                    self.list_files()?;
+                }
+            }
+            "voice" if logged => {}
             "native.secured" => {
                 if !here(&self.view.voice) {
                     return Ok(());
@@ -1925,6 +2075,7 @@ impl Session<'_> {
             self.settling,
             self.roster.as_ref().map(|(_, until)| *until),
             self.rejoin.as_ref().map(|r| r.until),
+            self.files.as_ref().and_then(|w| w.deadline()),
         ]
         .into_iter()
         .flatten()
@@ -1932,6 +2083,9 @@ impl Session<'_> {
     }
 
     fn overdue(&mut self) -> Result<(), Error> {
+        if self.files.as_ref().is_some_and(|w| w.ready(Instant::now())) {
+            self.list_files()?;
+        }
         if self.settling.is_some_and(|at| at <= Instant::now()) {
             return Err(Error::Invalid);
         }
@@ -2033,6 +2187,7 @@ impl Connected {
         let audio = (self.profile.as_deref()).map_or_else(AudioPrefs::default, |p| p.audio_prefs());
         let (control, control_rx) = mpsc::channel(256);
         let (text_tx, text_rx) = mpsc::channel(256);
+        let (named, mut named_rx) = mpsc::channel::<Named>(8);
         let (local, local_rx) = mpsc::channel(1024);
         let (capture, capture_rx) = mpsc::channel(8);
         let (share_events, mut shares) = mpsc::channel(16);
@@ -2087,6 +2242,8 @@ impl Connected {
             me,
             server,
             next: 1,
+            files: None,
+            named,
             asked: None,
             asked_password: None,
             password: self
@@ -2226,6 +2383,7 @@ impl Connected {
                         session.publish()?;
                     }
                     Some(event) = shares.recv() => session.share_event(event)?,
+                    Some(named) = named_rx.recv() => session.files_named(named)?,
                     command = commands.recv() => match command {
                         Some(command) => session.command(command)?,
                         None => break Ok(()),

@@ -12,6 +12,9 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+/// Says how far an attachment upload is: `(index, bytes sent, bytes in all)`.
+pub(super) type Progress = std::sync::Arc<dyn Fn(usize, u64, u64) + Send + Sync>;
+
 pub(super) const LIMIT: usize = 64 * 1024 * 1024;
 #[derive(Clone)]
 pub(crate) struct Endpoint {
@@ -254,7 +257,14 @@ impl Endpoint {
             _ => fail("The file transfer failed."),
         }
     }
-    pub(super) async fn upload(&self, channel: &str, paths: Vec<PathBuf>) -> Result<Vec<File>> {
+    /// Uploads the files in turn; `progress` hears of each as
+    /// `(index, bytes sent, bytes in all)`.
+    pub(super) async fn upload(
+        &self,
+        channel: &str,
+        paths: Vec<PathBuf>,
+        progress: Option<Progress>,
+    ) -> Result<Vec<File>> {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
@@ -262,9 +272,10 @@ impl Endpoint {
             return fail("Choose up to four attachments.");
         }
         let mut files = Vec::new();
-        for path in paths {
+        for (index, path) in paths.into_iter().enumerate() {
             let (file, ct) = blocking(move || prepare(path)).await??;
-            files.push(self.upload_one(channel, file, ct).await?);
+            let heard = progress.clone().map(|p| (index, p));
+            files.push(self.upload_one(channel, file, ct, heard).await?);
         }
         Ok(files)
     }
@@ -287,10 +298,16 @@ impl Endpoint {
         let (mut file, ct) =
             blocking(move || seal_file("voice-message.ogg", "audio/ogg", &ogg)).await??;
         file.voice = Some(info);
-        self.upload_one(channel, file, ct).await
+        self.upload_one(channel, file, ct, None).await
     }
 
-    async fn upload_one(&self, channel: &str, mut file: File, ct: Vec<u8>) -> Result<File> {
+    async fn upload_one(
+        &self,
+        channel: &str,
+        mut file: File,
+        ct: Vec<u8>,
+        progress: Option<(usize, Progress)>,
+    ) -> Result<File> {
         {
             let size = ct.len();
             let req = Request::post(format!(
@@ -298,7 +315,21 @@ impl Endpoint {
                 file.kind
             ))
             .header("Content-Type", "application/octet-stream");
-            let response = self.request(req, ct.into(), 65536).await?;
+            let response = match progress {
+                None => self.request(req, ct.into(), 65536).await?,
+                Some((index, hear)) => {
+                    let (tx, mut rx) = tokio::sync::watch::channel((0, 0));
+                    let watcher = tokio::spawn(async move {
+                        while rx.changed().await.is_ok() {
+                            let (sent, total) = *rx.borrow_and_update();
+                            hear(index, sent, total);
+                        }
+                    });
+                    let response = self.request_counted(req, ct.into(), 65536, tx).await;
+                    watcher.abort();
+                    response?
+                }
+            };
             let v: Value = serde_json::from_slice(&response)
                 .map_err(|_| Fail("Invalid upload response.".into()))?;
             let meta = &v["attachment"];
