@@ -140,6 +140,16 @@ fn public_v6(ip: Ipv6Addr) -> bool {
     if s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0; 4] {
         return public_v4(embedded());
     }
+    // IPv4-translated (::ffff:0:0:0/96, SIIT) too.
+    if s[0..4] == [0; 4] && s[4] == 0xffff && s[5] == 0 {
+        return public_v4(embedded());
+    }
+    // Local-use NAT64 (64:ff9b:1::/48) is a network's own translator,
+    // whose prefix length (and so where the IPv4 address sits) only it
+    // knows: never.
+    if s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1 {
+        return false;
+    }
     // 6to4 (2002::/16) too, from the 32 bits after its prefix.
     if s[0] == 0x2002 {
         let [_, _, a, b, c, d, ..] = ip.octets();
