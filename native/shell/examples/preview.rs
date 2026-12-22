@@ -125,6 +125,11 @@ const STATES: &[(&str, &str, Build)] = &[
         screens::voice_settings_hotkeys,
     ),
     (
+        "voice-settings-lock-keys",
+        "no 1.0.0 picture: lock keys bound, as on Windows",
+        screens::voice_settings_lock_keys,
+    ),
+    (
         "voice-settings-sounds",
         "30-voice-settings-sounds.png",
         screens::voice_settings_sounds,

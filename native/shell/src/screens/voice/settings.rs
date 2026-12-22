@@ -34,6 +34,38 @@ use invid_core::{
 };
 use std::{path::PathBuf, rc::Rc, sync::Arc};
 
+/// Lock keys as the Hotkeys tab would show them on Windows, for previews
+/// and tests on other systems: the locks named here are on.
+#[cfg(any(test, feature = "preview"))]
+#[derive(Default)]
+pub struct LocksForTest {
+    pub on: Vec<&'static str>,
+}
+
+#[cfg(any(test, feature = "preview"))]
+impl gpui::Global for LocksForTest {}
+
+/// Whether bound lock keys are kept from their lock system-wide (Windows'
+/// hooks), so the Hotkeys tab offers to keep it and says how to switch it.
+fn locks_kept_from_system(cx: &App) -> bool {
+    #[cfg(any(test, feature = "preview"))]
+    if cx.has_global::<LocksForTest>() {
+        return true;
+    }
+    let _ = cx;
+    cfg!(windows)
+}
+
+/// Whether a lock key's lock ("CapsLock": capitals) is on now.
+fn lock_is_on(key: &str, cx: &App) -> bool {
+    #[cfg(any(test, feature = "preview"))]
+    if let Some(test) = cx.try_global::<LocksForTest>() {
+        return test.on.contains(&key);
+    }
+    let _ = cx;
+    hotkeys::lock_virtual_key(key).is_some_and(invid_taskbar::hotkeys::lock_on)
+}
+
 /// Draws a tab's panel.
 pub type Panel = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
 
@@ -375,6 +407,8 @@ impl VoicePrefs {
                     return crate::lock_keys::Handled::Gone;
                 };
                 if view.read(cx).capturing.is_none() {
+                    // A lock switched: the Hotkeys tab says whether it's on.
+                    view.update(cx, |_, cx| cx.notify());
                     return crate::lock_keys::Handled::Passed;
                 }
                 if down {
@@ -1353,6 +1387,12 @@ impl VoicePrefs {
             .map(|(i, h)| (i, h.keys.as_str()))
             .collect();
         let clashes = model::hotkey_conflicts(&refs);
+        let all_keys: Vec<&str> = rows
+            .iter()
+            .map(|h| h.keys.as_str())
+            .filter(|k| !k.is_empty())
+            .collect();
+        let locks_kept = locks_kept_from_system(cx);
         let session = self.session.read(cx);
         let connected = session.connected_view().is_some();
         let bound = &session.hotkeys;
@@ -1414,12 +1454,33 @@ impl VoicePrefs {
                     "A single key is taken from other apps while you are connected. Pick a key you don't type with, or add Ctrl, Alt or Shift.".into()
                 });
             }
-            if cfg!(windows) && global && hotkeys::lock_key(&row.keys) {
+            // A lock key kept from its lock: a switch to keep the lock
+            // working, and while it's off, how to switch the lock anyway.
+            let lock = (locks_kept && global && hotkeys::lock_key(&row.keys))
+                .then(|| row.keys.rsplit('+').next().unwrap_or_default().to_owned());
+            let keep = lock.as_deref().is_some_and(|k| settings.keeps_lock(k));
+            if let Some(key) = lock.as_deref()
+                && !keep
+                && let Some(note) = hotkeys::lock_note(&row.keys, &all_keys, lock_is_on(key, cx))
+            {
                 notes.push(format!(
-                    "While you are connected, {} doesn't switch its lock when it sets this off.",
-                    model::hotkey_label(row.keys.rsplit('+').next().unwrap_or_default())
+                    "While you are connected, {} sets this off without switching its lock. {note}",
+                    model::hotkey_label(key)
                 ));
             }
+            let keep_switch = lock.map(|key| {
+                let (name, job) = hotkeys::lock_job(&key);
+                Switch::new(
+                    ("vs-hotkey-keep-lock", index),
+                    keep,
+                    format!("{name} also {job}"),
+                )
+                .on_change(style::owned(cx.listener(
+                    move |this, on: &bool, _, cx| {
+                        this.change_voice(|s| s.set_keep_lock(&key, *on), cx);
+                    },
+                )))
+            });
             let edit = rows.clone();
             let remove = rows.clone();
             list = list.child(
@@ -1519,6 +1580,7 @@ impl VoicePrefs {
                                 )),
                             ),
                     )
+                    .children(keep_switch)
                     .children(notes.into_iter().map(|n| {
                         div()
                             .text_size(theme::sp(12.))

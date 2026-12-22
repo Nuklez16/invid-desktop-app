@@ -318,6 +318,27 @@ pub fn voice_settings_hotkeys(
     settings_over_voice("voice-settings-hotkeys", "hotkeys", state, window, cx)
 }
 
+/// Push to talk on Caps Lock (on now) and mute on Num Lock, which keeps
+/// its lock, as Windows shows them.
+pub fn voice_settings_lock_keys(
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    cx.set_global(invid_shell::screens::voice::settings::LocksForTest {
+        on: vec!["CapsLock"],
+    });
+    settings_over_voice_with(
+        "voice-settings-hotkeys",
+        "hotkeys",
+        |s| s.lock_keys(),
+        None,
+        state,
+        window,
+        cx,
+    )
+}
+
 pub fn settings_audio(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
     settings_voice("audio", state, window, cx)
 }
