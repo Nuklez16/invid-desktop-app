@@ -105,6 +105,9 @@ pub const SCENES: &[&str] = &[
     "voice-chat-formatting",
     // After desktop 1.7.0: the "Jump to present" pill over a list scrolled back.
     "voice-jump",
+    // After desktop 1.7.0: a picture on its way, and one that couldn't be sent.
+    "voice-image-sending",
+    "voice-image-failed",
 ];
 
 /// The id of the message whose second spoiler is open in
@@ -1222,6 +1225,11 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         }
         "voice-chat-formatting" => (fns(), Some(live(formatting_view(), None)), None),
         "voice-jump" => (fns(), Some(live(jump_view(), None)), None),
+        "voice-image-sending" | "voice-image-failed" => (
+            fns(),
+            Some(live(super::fixtures::server_view(), None)),
+            None,
+        ),
         "voice-custom-emoji" | "voice-emoji-suggestions" => {
             // No 1.0.0 reference: the server's own emoji in text, alone
             // (large), in a reaction and in the picker.
@@ -1470,6 +1478,24 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
     if state == "voice-jump" {
         let chat = screen.read(cx).chat().clone();
         chat.update(cx, |c, cx| c.scroll_back_for_test(cx));
+    }
+    if matches!(state, "voice-image-sending" | "voice-image-failed") {
+        // Ben's picture, read from his computer, going up or refused.
+        let stage = if state == "voice-image-sending" {
+            crate::outbox::Stage::Uploading(42)
+        } else {
+            crate::outbox::Stage::Failed(Some("Too many requests, try again in 12 s.".into()))
+        };
+        let picture = gradient(1200, 800).map(|i| (std::path::PathBuf::from("lineup.png"), i));
+        let chat = screen.read(cx).chat().clone();
+        chat.update(cx, |c, cx| {
+            c.fixture_pending(
+                "lineup for tonight, **check the bracket**",
+                picture,
+                stage,
+                cx,
+            )
+        });
     }
     if state == "voice-chat-formatting" {
         // One spoiler shown, the other still hidden.
@@ -1782,6 +1808,22 @@ fn stress_scroll(screen: Entity<VoiceScreen>, window: &mut Window) {
 }
 
 /// A picture of one colour (BGRA), for fixtures.
+/// A picture with a gradient, as a photo might be.
+fn gradient(width: u32, height: u32) -> Option<Arc<gpui::RenderImage>> {
+    let picture = image::RgbaImage::from_fn(width, height, |x, y| {
+        // BGRA, as the window draws it.
+        image::Rgba([
+            90,
+            (30 + y * 120 / height) as u8,
+            (40 + x * 180 / width) as u8,
+            255,
+        ])
+    });
+    Some(Arc::new(gpui::RenderImage::new([image::Frame::new(
+        picture,
+    )])))
+}
+
 fn solid(width: u32, height: u32, bgra: [u8; 4]) -> Option<Arc<gpui::RenderImage>> {
     let bytes = bgra
         .iter()

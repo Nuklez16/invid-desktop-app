@@ -206,6 +206,9 @@ pub struct VoiceSession {
     /// The messages a fixture's screens asked the core to send.
     #[cfg(test)]
     pub asked: std::cell::RefCell<Vec<(String, invid_core::text::Write)>>,
+    /// The new messages a fixture's chat asked the core to send.
+    #[cfg(test)]
+    pub posts: std::cell::RefCell<Vec<invid_core::text::Post>>,
     #[cfg(test)]
     pub thread_lists: std::cell::RefCell<Vec<(String, bool)>>,
     #[cfg(test)]
@@ -279,6 +282,8 @@ impl VoiceSession {
             hotkeys: Default::default(),
             #[cfg(test)]
             asked: Default::default(),
+            #[cfg(test)]
+            posts: Default::default(),
             #[cfg(test)]
             thread_lists: Default::default(),
             #[cfg(test)]
@@ -587,6 +592,14 @@ impl VoiceSession {
         #[cfg(test)]
         if let Command::WriteText(_, body, mode) = &command {
             self.asked.borrow_mut().push((body.clone(), *mode));
+        }
+        #[cfg(test)]
+        if let Command::Post(post) = &command {
+            let mode = post
+                .reply
+                .map_or(invid_core::text::Write::New, invid_core::text::Write::Reply);
+            self.asked.borrow_mut().push((post.body.clone(), mode));
+            self.posts.borrow_mut().push(post.clone());
         }
         if let Some(remote) = self.live.as_ref().and_then(|l| l.remote.as_ref()) {
             remote.voice(command);

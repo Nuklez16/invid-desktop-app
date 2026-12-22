@@ -695,6 +695,49 @@ pub fn dm_photo_tray(state: &Entity<AppState>, window: &mut Window, cx: &mut App
     Built::view(view(&screen))
 }
 
+/// A photo and a line sent from the box, shown pending at `stage`.
+fn dm_photo_at(
+    stage: invid_shell::outbox::Stage,
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Built {
+    let (screen, _) = messages::screen(
+        state,
+        Some((GROUP, messages::group_thread(), Some(14))),
+        window,
+        cx,
+    );
+    if let Some(t) = screen.read(cx).thread().cloned() {
+        t.update(cx, |t, cx| {
+            t.fixture_attach(
+                vec![shaped_photo("lineup.png", 1200, 800)],
+                "lineup for tonight, check the bracket",
+                cx,
+            );
+            t.fixture_send(stage, cx);
+        });
+        let focus = t.read(cx).composer_focus(cx);
+        window.focus(&focus, cx);
+    }
+    Built::view(view(&screen))
+}
+
+pub fn dm_photo_sending(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    dm_photo_at(invid_shell::outbox::Stage::Uploading(42), state, window, cx)
+}
+
+pub fn dm_photo_failed(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
+    dm_photo_at(
+        invid_shell::outbox::Stage::Failed(Some(
+            "Upload limit reached. Try again in 30 seconds.".into(),
+        )),
+        state,
+        window,
+        cx,
+    )
+}
+
 /// Files dragged over the conversation, after a photo over the limit.
 pub fn drop(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Built {
     let (screen, _) = messages::screen(

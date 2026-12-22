@@ -211,6 +211,16 @@ const STATES: &[(&str, &str, Build)] = &[
         "The conversation scrolled back, with the Jump to present pill",
         screens::dm_jump,
     ),
+    (
+        "dm-photo-sending",
+        "A photo just sent, going up (42%), the box already empty",
+        screens::dm_photo_sending,
+    ),
+    (
+        "dm-photo-failed",
+        "A photo that couldn't be sent, with Retry and Remove",
+        screens::dm_photo_failed,
+    ),
     ("drop", "14-drop.png", screens::drop),
     (
         "photo-thread",

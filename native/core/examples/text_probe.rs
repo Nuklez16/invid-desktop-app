@@ -11,7 +11,9 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use invid_core::{
     migration::NativeProfile,
     session::{Error, Feed, Update, View},
-    text::{Action, Content, MediaKind, NewPoll, Threads, VoiceInfo, VoiceUpload, Write},
+    text::{
+        Action, Content, MediaKind, NewPoll, Post, Sending, Threads, VoiceInfo, VoiceUpload, Write,
+    },
     voice::Command,
 };
 use invid_engine::{handoff, identity};
@@ -609,12 +611,53 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
     assert_eq!(media.bytes.as_slice(), sample.as_slice());
     let picture = media.picture.as_ref().expect("a decoded picture");
     assert_eq!((picture.width, picture.height), (1, 1));
+    let attached_id = message.id;
     let (command, answer) = Command::media(child.clone(), message.id, 1);
     b.feed.voice(command);
     assert!(answer.await.unwrap().is_err());
     b.feed.voice(Command::OpenText(channel.clone()));
     b.until("back to parent", 20, |v| opened(v, &channel))
         .await?;
+    // A numbered post: followed by its number through its upload to the
+    // message it became.
+    let posted = files.path().join("posted.png");
+    std::fs::write(&posted, &sample).unwrap();
+    a.feed.voice(Command::Post(Post {
+        nonce: 77,
+        channel: child.clone(),
+        body: "numbered".into(),
+        reply: None,
+        paths: vec![posted],
+        voice: None,
+    }));
+    a.until("post taken", 30, |v| {
+        matches!(v.text.sends.get(&77), Some(Sending::Sent(_)))
+    })
+    .await?;
+    let Some(Sending::Sent(post_id)) = a.view.text.sends.get(&77).cloned() else {
+        unreachable!()
+    };
+    assert!(post_id > attached_id);
+    a.until("post listed", 20, |v| {
+        v.text
+            .messages
+            .iter()
+            .any(|m| m.id == post_id && m.mine && m.attachments.len() == 1)
+    })
+    .await?;
+    // Nothing to send is refused at once, by number.
+    a.feed.voice(Command::Post(Post {
+        nonce: 78,
+        channel: child.clone(),
+        body: "  ".into(),
+        reply: None,
+        paths: Vec::new(),
+        voice: None,
+    }));
+    a.until("empty post refused", 20, |v| {
+        matches!(v.text.sends.get(&78), Some(Sending::Failed(_)))
+    })
+    .await?;
     // Starting a thread counts towards the server's eight messages in ten
     // seconds too: let a's window clear again before the notification checks.
     tokio::time::sleep(Duration::from_secs(11)).await;
@@ -728,8 +771,10 @@ async fn run(fixture: Fixture, mut go: impl FnMut() -> String) -> Result<(), Err
     })
     .await?;
     let found = &b.view.text.search;
-    assert_eq!(found.results.len(), 1, "{:?}", found.results);
-    let hit = &found.results[0];
+    // The caption's picture and the numbered post's, newest first.
+    assert_eq!(found.results.len(), 2, "{:?}", found.results);
+    assert_eq!(found.results[0].snippet, "numbered");
+    let hit = &found.results[1];
     assert_eq!(
         (hit.channel_id.as_str(), hit.attachments),
         (child.as_str(), 1)

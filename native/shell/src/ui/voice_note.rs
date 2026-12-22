@@ -122,8 +122,6 @@ pub struct Note {
     pub total: f64,
     /// Its length as sent, shown before it plays.
     pub duration: Option<f64>,
-    /// Sending (false) or not sent (true); None once sent.
-    pub sending: Option<bool>,
 }
 
 /// A press, drag or release on the bars.
@@ -156,7 +154,6 @@ pub fn note(n: Note, on: Handlers) -> AnyElement {
         at,
         total,
         duration,
-        sending,
     } = n;
     let playing = playing || loading;
     let duration = duration.filter(|_| total <= 0.).unwrap_or(total);
@@ -165,21 +162,19 @@ pub fn note(n: Note, on: Handlers) -> AnyElement {
     } else {
         0
     };
-    let failed = sending == Some(true);
-    let time = match sending {
-        Some(true) => "Not sent · Retry".to_owned(),
-        Some(false) => "Sending…".to_owned(),
-        None if active => clock(at),
-        None if duration > 0. => clock(duration),
-        None => "--:--".to_owned(),
+    let time = if active {
+        clock(at)
+    } else if duration > 0. {
+        clock(duration)
+    } else {
+        "--:--".to_owned()
     };
-    let (glyph, label) = match (sending, playing) {
-        (Some(false), _) => ("arrow_upward", "Sending voice message"),
-        (Some(true), _) => ("refresh", "Retry sending voice message"),
-        (None, true) => ("pause", "Pause voice message"),
-        (None, false) => ("play_arrow", "Play voice message"),
+    let (glyph, label) = if playing {
+        ("pause", "Pause voice message")
+    } else {
+        ("play_arrow", "Play voice message")
     };
-    let dim = loading || sending.is_some();
+    let dim = loading;
     let toggle = div()
         .id(("voice-toggle", element))
         .keyboard()
@@ -192,14 +187,12 @@ pub fn note(n: Note, on: Handlers) -> AnyElement {
         .size(sp(32.))
         .rounded_full()
         .bg(theme::MUTED_FILL)
-        .when(sending != Some(false), |d| {
-            d.cursor_pointer()
-                .hover(|s| s.border_1().border_color(theme::CONTROL_HOVER))
-        })
+        .cursor_pointer()
+        .hover(|s| s.border_1().border_color(theme::CONTROL_HOVER))
         .child(Icon::new(glyph).size(sp(20.)).color(theme::TEXT));
     let toggle = match on.toggle {
-        Some(f) if sending != Some(false) => toggle.on_click(f),
-        _ => toggle,
+        Some(f) => toggle.on_click(f),
+        None => toggle,
     };
     let place: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::default();
     let measured = place.clone();
@@ -214,7 +207,7 @@ pub fn note(n: Note, on: Handlers) -> AnyElement {
         .gap(sp(2.))
         .w(sp(198.))
         .h(sp(24.))
-        .when(sending.is_none(), |d| d.cursor_pointer())
+        .cursor_pointer()
         .children(bars.into_iter().enumerate().map(|(n, h)| {
             let on = n < played;
             div()
@@ -239,7 +232,7 @@ pub fn note(n: Note, on: Handlers) -> AnyElement {
             (f32::from(x - b.origin.x) / width).clamp(0., 1.)
         })
     };
-    let wave = match on.seek.filter(|_| sending.is_none()) {
+    let wave = match on.seek {
         Some(seek) => {
             let (down, moved, up) = (seek.clone(), seek.clone(), seek);
             let (at_down, at_move) = (fraction.clone(), fraction);
@@ -300,11 +293,7 @@ pub fn note(n: Note, on: Handlers) -> AnyElement {
                 .min_w(sp(28.))
                 .whitespace_nowrap()
                 .text_size(theme::TEXT_META)
-                .text_color(if failed {
-                    theme::DANGER_TEXT
-                } else {
-                    theme::TEXT_3
-                })
+                .text_color(theme::TEXT_3)
                 .child(time),
         )
         .children(speed_button)

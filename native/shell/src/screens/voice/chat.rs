@@ -152,6 +152,7 @@ impl Pick {
     }
 }
 
+mod pending;
 mod poll;
 
 /// The unread line: where reading had got to when the channel's text was
@@ -207,9 +208,15 @@ pub struct Chat {
     /// A draft just put back in the box: not typing, so not told.
     restored: Option<String>,
     files: Vec<PathBuf>,
-    /// The message being sent: the box as it was, and the core's count of
+    /// An edit being saved: the box as it was, and the core's count of
     /// finished sends then. The box keeps its text until the server has it.
     outgoing: Option<(String, u64)>,
+    /// New messages on their way, per server and channel.
+    outbox: pending::Outboxes,
+    /// How many pending rows the list holds after the messages, and their
+    /// shape when last measured (`pending_shape`).
+    pending_rows: usize,
+    pending_seen: u64,
     hovered: crate::ui::context_menu::MessageHover<u64>,
     pub panel: Option<Panel>,
     menu: bool,
@@ -368,6 +375,9 @@ impl Chat {
             write: Write::New,
             files: Vec::new(),
             outgoing: None,
+            outbox: Default::default(),
+            pending_rows: 0,
+            pending_seen: 0,
             hovered: Default::default(),
             panel: None,
             menu: false,
@@ -456,7 +466,11 @@ impl Chat {
         } else {
             Arc::new(Vec::new())
         };
-        if open != self.shown || server != self.server {
+        let switched = open != self.shown || server != self.server;
+        if !switched {
+            self.track_sends(session, &messages);
+        }
+        if switched {
             let key = |server: &Option<String>, channel: Option<String>| {
                 Some((server.clone()?, channel?))
             };
@@ -485,6 +499,7 @@ impl Chat {
             self.audio = None;
             self.unseen = 0;
             self.list.reset(messages.len() + 1);
+            self.pending_rows = 0;
             self.list.set_follow_mode(gpui::FollowMode::Tail);
         } else if !Arc::ptr_eq(&messages, &self.messages) {
             let old = &self.messages;
@@ -505,8 +520,9 @@ impl Chat {
                 }
                 let below = messages.len() - old.len() - added_above;
                 if below > 0 {
-                    self.list
-                        .splice(self.list.item_count()..self.list.item_count(), below);
+                    // After the messages, before any pending rows.
+                    let end = 1 + added_above + old.len();
+                    self.list.splice(end..end, below);
                 }
             } else if messages.len() >= old.len()
                 && old.iter().zip(messages.iter()).all(|(a, b)| a.id == b.id)
@@ -516,15 +532,32 @@ impl Chat {
                 self.list.splice(1..n + 1, n);
                 if below > 0 {
                     self.list.splice(n + 1..n + 1, below);
+                    // One's own messages, sent from here, are not news.
+                    let theirs = messages[n..].iter().filter(|m| !m.mine).count();
                     if !self.list.is_following_tail() {
-                        self.unseen += below;
+                        self.unseen += theirs;
                     }
                 }
             } else {
                 self.list.reset(messages.len() + 1);
+                self.pending_rows = 0;
             }
         }
         self.messages = messages;
+        if switched {
+            let session = self.session.clone();
+            let messages = self.messages.clone();
+            self.track_sends(session.read(cx), &messages);
+        }
+        // Pending rows sit after the messages: measured again whenever one
+        // comes, goes or changes stage.
+        let (rows, shape) = (self.pending_count(), self.pending_shape());
+        if rows != self.pending_rows || shape != self.pending_seen {
+            let at = 1 + self.messages.len();
+            self.list.splice(at..at + self.pending_rows, rows);
+            self.pending_rows = rows;
+            self.pending_seen = shape;
+        }
         self.place_unread_line(cx);
         self.sent(cx);
         self.mark_seen(cx);
@@ -987,9 +1020,6 @@ impl Chat {
         let Some(view) = session.connected_view() else {
             return;
         };
-        if view.text.sending {
-            return;
-        }
         if !self.files.is_empty() && !view.text.can_attach {
             toast::show(
                 Toast::danger("Couldn't send", "You can't attach files in this channel."),
@@ -997,15 +1027,36 @@ impl Chat {
             );
             return;
         }
-        let command = if self.files.is_empty() {
-            Command::WriteText(channel, body, self.write)
-        } else {
-            Command::Attach(channel, body, self.write, self.files.clone())
+        let reply = match self.write {
+            // An edit keeps the box until the server has it.
+            Write::Edit(_) => {
+                if view.text.sending {
+                    return;
+                }
+                let command = if self.files.is_empty() {
+                    Command::WriteText(channel, body, self.write)
+                } else {
+                    Command::Attach(channel, body, self.write, self.files.clone())
+                };
+                self.outgoing = Some((typed, view.text.completed));
+                session.send(command);
+                cx.notify();
+                return;
+            }
+            Write::Reply(id) => Some(id),
+            Write::New => None,
         };
-        self.outgoing = Some((typed, view.text.completed));
-        session.send(command);
-        self.list.set_follow_mode(gpui::FollowMode::Tail);
+        if self.server.is_none() {
+            return;
+        }
+        // A new message or reply: the box empties at once and the message
+        // shows as pending at the end of the chat, so it can't go twice.
+        let files = std::mem::take(&mut self.files);
+        self.write = Write::New;
+        self.typing_sent = None;
+        self.composer.update(cx, |f, cx| f.clear(cx));
         self.forget_unread_line(cx);
+        self.post(channel, body, reply, files, None, cx);
         cx.notify();
     }
 
@@ -1250,10 +1301,11 @@ impl Chat {
                     if matches!(c.write, Write::Reply(_)) {
                         c.write = Write::New;
                     }
-                    c.session
-                        .read(cx)
-                        .send(Command::SendVoice(channel, mode, voice));
-                    c.list.set_follow_mode(gpui::FollowMode::Tail);
+                    let reply = match mode {
+                        Write::Reply(id) => Some(id),
+                        _ => None,
+                    };
+                    c.post(channel, String::new(), reply, Vec::new(), Some(voice), cx);
                     cx.notify();
                 }
                 Some(_) => toast::show(
@@ -2158,6 +2210,9 @@ impl Chat {
     fn line(&mut self, item: usize, cx: &mut Context<Self>) -> AnyElement {
         if item == 0 {
             return self.start(cx);
+        }
+        if item > self.messages.len() {
+            return self.pending_line(item - 1 - self.messages.len(), cx);
         }
         let line = self.message_line(item, cx);
         match self.messages.get(item - 1) {
@@ -3277,7 +3332,6 @@ impl Chat {
             at,
             total,
             duration: Some(info.duration_ms as f64 / 1000.).filter(|d| *d > 0.),
-            sending: None,
         };
         let this = cx.entity().downgrade();
         shared::note(
@@ -3997,12 +4051,6 @@ impl Chat {
                 cx.listener(|this, _, window, cx| this.finish_recording(window, cx)),
             )
         });
-        let sending_upload = self
-            .session
-            .read(cx)
-            .connected_view()
-            .filter(|v| v.text.sending)
-            .map(|v| v.text.upload);
         let tray = (!self.files.is_empty()).then(|| {
             let mut tray = div()
                 .flex()
@@ -4035,29 +4083,21 @@ impl Chat {
                                 .color(theme::TEXT_3),
                         )
                         .child(div().max_w(theme::sp(180.)).truncate().child(name.clone()))
-                        .child(div().text_color(theme::TEXT_3).child(match sending_upload {
-                            Some(upload) => chip_progress(i, upload, size),
-                            None => model::format_bytes(size),
-                        }))
-                        .when(sending_upload.is_none(), |d| {
-                            d.child(
-                                IconButton::new(
-                                    ("vtray-remove", i),
-                                    "close",
-                                    format!("Remove {name}"),
-                                )
+                        .child(
+                            div()
+                                .text_color(theme::TEXT_3)
+                                .child(model::format_bytes(size)),
+                        )
+                        .child(
+                            IconButton::new(("vtray-remove", i), "close", format!("Remove {name}"))
                                 .icon_size(theme::sp(14.))
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        if i < this.files.len() {
-                                            this.files.remove(i);
-                                        }
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                        })
-                        .when(sending_upload.is_some(), |d| d.pr(theme::sp(8.))),
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if i < this.files.len() {
+                                        this.files.remove(i);
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
                 );
             }
             tray
@@ -4684,18 +4724,6 @@ fn reaction_glyph(
     }
 }
 
-/// What a pending attachment's chip says while the message is sent: its
-/// percent while it goes up, "Uploaded" for those before it, "Waiting…" for
-/// those after, and the size before the first one starts.
-fn chip_progress(index: usize, upload: Option<(usize, u8)>, size: u64) -> String {
-    match upload {
-        None => model::format_bytes(size),
-        Some((going, percent)) if index == going => format!("{percent}%"),
-        Some((going, _)) if index < going => "Uploaded".into(),
-        Some(_) => "Waiting…".into(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5164,25 +5192,226 @@ mod tests {
         }
     }
 
+    /// The new messages asked to be sent so far, as the core got them.
+    fn posts(chat: &Entity<Chat>, cx: &mut VisualTestContext) -> Vec<invid_core::text::Post> {
+        chat.read_with(cx, |c, cx| c.session.read(cx).posts.borrow().clone())
+    }
+
+    /// Where the channel's pending messages are, oldest first.
+    fn stages(chat: &Entity<Chat>, cx: &mut VisualTestContext) -> Vec<crate::outbox::Stage> {
+        chat.read_with(cx, |c, _| {
+            c.pending_here()
+                .map(|out| out.items().iter().map(|p| p.stage.clone()).collect())
+                .unwrap_or_default()
+        })
+    }
+
+    /// The core says what became of the message sent as `nonce`.
+    fn heard(
+        chat: &Entity<Chat>,
+        nonce: u64,
+        now: invid_core::text::Sending,
+        cx: &mut VisualTestContext,
+    ) {
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, cx| {
+                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                Arc::make_mut(&mut text.sends).insert(nonce, now);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+    }
+
+    /// One's own message `id` arrives in the channel.
+    fn arrives(chat: &Entity<Chat>, id: u64, body: &str, cx: &mut VisualTestContext) {
+        use super::super::fixtures::{BEN, message};
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, cx| {
+                let text = &mut s.live.as_mut().unwrap().view.as_mut().unwrap().text;
+                Arc::make_mut(&mut text.messages).push(message(id, (BEN, "ben"), body, 0, false));
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+    }
+
+    /// The list's rows: the start row, the messages, then pending rows.
+    fn rows_match(chat: &Entity<Chat>, cx: &mut VisualTestContext) {
+        chat.read_with(cx, |c, _| {
+            assert_eq!(
+                c.list.item_count(),
+                1 + c.messages.len() + c.pending_count(),
+                "one row for each message and each pending one"
+            );
+        });
+    }
+
+    /// A small picture on disk to attach.
+    fn picture_file() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.png");
+        image::RgbaImage::from_pixel(40, 30, image::Rgba([200, 30, 60, 255]))
+            .save(&path)
+            .unwrap();
+        (dir, path)
+    }
+
     #[gpui::test]
-    fn enter_sends_and_the_text_stays_until_it_went(cx: &mut TestAppContext) {
+    fn enter_empties_the_box_and_shows_the_message_pending(cx: &mut TestAppContext) {
+        use crate::outbox::Stage;
+        use invid_core::text::Sending;
         let (chat, cx) = open(cx);
-        cx.simulate_input("hello there");
+        let (_dir, path) = picture_file();
+        chat.update(cx, |c, cx| {
+            c.files.push(path.clone());
+            cx.notify();
+        });
+        cx.simulate_input("look at this");
         cx.simulate_keystrokes("enter");
-        assert_eq!(sent(&chat, cx), [("hello there".into(), Write::New)]);
-        assert_eq!(text(&chat, cx), "hello there");
-        finish(&chat, false, cx);
-        assert_eq!(text(&chat, cx), "hello there");
-        cx.simulate_keystrokes("enter");
-        assert_eq!(sent(&chat, cx).len(), 2);
-        finish(&chat, true, cx);
+        // The box is empty at once: the text and the file's chip.
         assert_eq!(text(&chat, cx), "");
-        // Shift+Enter starts a line instead, and an empty box sends nothing.
+        assert!(chat.read_with(cx, |c, _| c.files.is_empty()));
+        let sent = posts(&chat, cx);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].body, "look at this");
+        assert_eq!(sent[0].paths, [path]);
+        // Enter again has nothing to send.
         cx.simulate_keystrokes("enter");
-        cx.simulate_input("a");
-        cx.simulate_keystrokes("shift-enter");
-        assert_eq!(text(&chat, cx), "a\n");
-        assert_eq!(sent(&chat, cx).len(), 2);
+        assert_eq!(posts(&chat, cx).len(), 1);
+        // The pending row, with the picture read from the file.
+        frame(cx);
+        assert_eq!(stages(&chat, cx), [Stage::Uploading(0)]);
+        rows_match(&chat, cx);
+        let decoded = chat.read_with(cx, |c, _| {
+            c.pending_here().unwrap().items()[0].draft.files[0]
+                .image
+                .clone()
+        });
+        let decoded = decoded.expect("the picture decoded for the pending row");
+        assert!(cx.debug_bounds("pending-picture").is_some());
+        // How far it has got.
+        let nonce = sent[0].nonce;
+        heard(&chat, nonce, Sending::Uploading(42), cx);
+        assert_eq!(stages(&chat, cx), [Stage::Uploading(42)]);
+        heard(&chat, nonce, Sending::Confirming, cx);
+        assert_eq!(stages(&chat, cx), [Stage::Confirming]);
+        // Taken, but not listed yet: still pending, so nothing blinks.
+        heard(&chat, nonce, Sending::Sent(900), cx);
+        assert_eq!(stages(&chat, cx), [Stage::Sent]);
+        rows_match(&chat, cx);
+        // The message arrives in its place: one row, and its picture is the
+        // one already decoded.
+        let before = chat.read_with(cx, |c, _| c.messages.len());
+        arrives(&chat, 900, "look at this", cx);
+        frame(cx);
+        assert!(stages(&chat, cx).is_empty());
+        chat.read_with(cx, |c, _| {
+            assert_eq!(c.messages.len(), before + 1);
+            assert_eq!(c.messages.iter().filter(|m| m.id == 900).count(), 1);
+            assert!(matches!(
+                c.pictures.get(&(900, 0)),
+                Some(Picture::Ready(i)) if Arc::ptr_eq(i, &decoded)
+            ));
+        });
+        rows_match(&chat, cx);
+        assert!(cx.debug_bounds("pending-picture").is_none());
+    }
+
+    #[gpui::test]
+    fn a_message_that_could_not_be_sent_offers_retry_and_remove(cx: &mut TestAppContext) {
+        use crate::outbox::Stage;
+        use invid_core::text::Sending;
+        let (chat, cx) = open(cx);
+        cx.simulate_input("first");
+        cx.simulate_keystrokes("enter");
+        let why = "Too many requests, try again in 5 s.";
+        heard(
+            &chat,
+            posts(&chat, cx)[0].nonce,
+            Sending::Failed(why.into()),
+            cx,
+        );
+        assert_eq!(stages(&chat, cx), [Stage::Failed(Some(why.into()))]);
+        // Nothing goes back in the box.
+        assert_eq!(text(&chat, cx), "");
+        frame(cx);
+        let retry = cx.debug_bounds("pending-retry").expect("Retry");
+        assert!(cx.debug_bounds("pending-remove").is_some());
+        cx.simulate_click(retry.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        // Sent again without the box, as another attempt.
+        let sent = posts(&chat, cx);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].body, "first");
+        assert_ne!(sent[1].nonce, sent[0].nonce);
+        assert_eq!(stages(&chat, cx), [Stage::Confirming]);
+        heard(&chat, sent[1].nonce, Sending::Sent(901), cx);
+        arrives(&chat, 901, "first", cx);
+        assert!(stages(&chat, cx).is_empty());
+        rows_match(&chat, cx);
+        // Remove takes a failed one away.
+        cx.update(|window, cx| {
+            let focus = chat.read(cx).composer.focus_handle(cx);
+            window.focus(&focus, cx);
+        });
+        cx.simulate_input("second");
+        cx.simulate_keystrokes("enter");
+        heard(
+            &chat,
+            posts(&chat, cx)[2].nonce,
+            Sending::Failed(why.into()),
+            cx,
+        );
+        frame(cx);
+        let remove = cx.debug_bounds("pending-remove").expect("Remove");
+        cx.simulate_click(remove.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(stages(&chat, cx).is_empty());
+        assert_eq!(posts(&chat, cx).len(), 3);
+        assert_eq!(text(&chat, cx), "");
+        rows_match(&chat, cx);
+    }
+
+    #[gpui::test]
+    fn messages_sent_quickly_go_one_at_a_time_in_order(cx: &mut TestAppContext) {
+        use crate::outbox::Stage;
+        use invid_core::text::Sending;
+        let (chat, cx) = open(cx);
+        cx.simulate_input("one");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("two");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(text(&chat, cx), "");
+        // The second waits for the first.
+        assert_eq!(posts(&chat, cx).len(), 1);
+        assert_eq!(stages(&chat, cx), [Stage::Confirming, Stage::Queued]);
+        rows_match(&chat, cx);
+        heard(&chat, posts(&chat, cx)[0].nonce, Sending::Sent(901), cx);
+        let sent = posts(&chat, cx);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].body, "two");
+        arrives(&chat, 901, "one", cx);
+        assert_eq!(stages(&chat, cx), [Stage::Confirming]);
+        rows_match(&chat, cx);
+        // A connection that drops takes the message with it: it can be
+        // tried again, never sent twice unasked.
+        chat.update(cx, |c, cx| {
+            c.session.update(cx, |s, cx| {
+                s.live
+                    .as_mut()
+                    .unwrap()
+                    .view
+                    .as_mut()
+                    .unwrap()
+                    .voice
+                    .connection += 1;
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        assert!(matches!(&stages(&chat, cx)[..], [Stage::Failed(Some(_))]));
+        assert_eq!(posts(&chat, cx).len(), 2);
     }
 
     #[gpui::test]
@@ -5578,14 +5807,6 @@ mod tests {
         chat.update(cx, |c, cx| c.delete(id, true, cx));
         assert_eq!(asks.borrow().len(), 1);
         assert_eq!(deleted(&chat, cx), [(channel, id)]);
-    }
-
-    #[test]
-    fn a_pending_attachment_chip_says_how_far_it_has_gone() {
-        assert_eq!(chip_progress(0, None, 1_300), "1.3 KB");
-        assert_eq!(chip_progress(0, Some((0, 42)), 1_300), "42%");
-        assert_eq!(chip_progress(0, Some((1, 5)), 1_300), "Uploaded");
-        assert_eq!(chip_progress(2, Some((1, 5)), 1_300), "Waiting…");
     }
 
     #[gpui::test]
