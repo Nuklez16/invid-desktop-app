@@ -20,10 +20,14 @@ pub struct Control {
     height: AtomicU32,
     /// Bumped for each keyframe asked for (a viewer's request, a new group).
     keyframes: AtomicU32,
-    /// The server relays keyframe requests (`share.feedback`): rebuild only
-    /// for a size change, with an IDR every 10 s as a safety net. Otherwise
-    /// a new encoder every 2 s, as before.
+    /// The server relays keyframe requests (`share.feedback`).
     feedback: AtomicBool,
+    /// Everyone else in the channel runs an app that asks for keyframes
+    /// (cap `share.keyframe`). With `feedback` too: rebuild only for a size
+    /// change, with an IDR every 10 s as a safety net. Otherwise a new
+    /// encoder every 2 s, as before, so a viewer on an older app never
+    /// waits long for a picture.
+    viewers_ask: AtomicBool,
     /// The ladder's level, so a new voice group carries on from it.
     level: AtomicU32,
     /// What the encoder was started with, and the source's picture height.
@@ -40,6 +44,7 @@ impl Default for Control {
             height: AtomicU32::new(0),
             keyframes: AtomicU32::new(0),
             feedback: AtomicBool::new(false),
+            viewers_ask: AtomicBool::new(false),
             level: AtomicU32::new(0),
             cap_bps: AtomicU32::new(0),
             chosen_fps: AtomicU32::new(0),
@@ -85,6 +90,14 @@ impl Control {
     pub fn feedback(&self) -> bool {
         self.feedback.load(Ordering::Relaxed)
     }
+    pub fn set_viewers_ask(&self, on: bool) {
+        self.viewers_ask.store(on, Ordering::Relaxed);
+    }
+    /// Keyframes come when asked for, by everyone who may watch: one
+    /// encoder for as long as the size holds, not a new one every 2 s.
+    pub fn on_request(&self) -> bool {
+        self.feedback() && self.viewers_ask.load(Ordering::Relaxed)
+    }
     pub fn set_level(&self, level: u32) {
         self.level.store(level, Ordering::Relaxed);
     }
@@ -110,9 +123,10 @@ impl Control {
     }
 }
 
-/// Without `share.feedback`: a new encoder this often, as always.
+/// Unless every viewer asks for keyframes (`Control::on_request`): a new
+/// encoder this often, as always.
 pub const REBUILD: Duration = Duration::from_secs(2);
-/// With it: an IDR this often at the least, for anyone who missed one.
+/// When they do: an IDR this often at the least, for anyone who missed one.
 pub const SAFETY_IDR: Duration = Duration::from_secs(10);
 /// The most IDRs forced within a second.
 pub const FORCED_PER_SECOND: usize = 2;
@@ -190,7 +204,7 @@ impl Pacing {
         let rebuild = match self.born {
             None => true,
             Some((_, built)) if built != size => true,
-            Some((born, _)) => !control.feedback() && now.duration_since(born) >= REBUILD,
+            Some((born, _)) => !control.on_request() && now.duration_since(born) >= REBUILD,
         };
         if rebuild {
             plan.rebuild = true;
@@ -213,7 +227,7 @@ impl Pacing {
             self.rate = cap_fps;
         }
         let requested = control.keyframe_requests() != self.served;
-        let safety = control.feedback()
+        let safety = control.on_request()
             && self
                 .last_idr
                 .is_none_or(|at| now.duration_since(at) >= SAFETY_IDR);
@@ -367,6 +381,7 @@ mod tests {
     fn with_feedback_one_encoder_and_an_idr_every_ten_seconds() {
         let control = Control::default();
         control.set_feedback(true);
+        control.set_viewers_ask(true);
         let mut pacing = Pacing::default();
         let start = Instant::now();
         let (mut rebuilds, mut forced) = (0, Vec::new());
@@ -393,9 +408,51 @@ mod tests {
     }
 
     #[test]
+    fn a_viewer_who_never_asks_keeps_the_two_second_cadence() {
+        let control = Control::default();
+        // The server relays requests, but someone in the channel runs an
+        // app that never sends them.
+        control.set_feedback(true);
+        let mut pacing = Pacing::default();
+        let start = Instant::now();
+        let mut rebuilds = Vec::new();
+        let mut plan = |ms: u64| {
+            let plan = pacing.plan(
+                at(start, ms),
+                SIZE,
+                (ms * 90) as u32,
+                30,
+                4_000_000,
+                &control,
+            );
+            if plan.rebuild || plan.force {
+                pacing.keyframe(at(start, ms));
+            }
+            (plan.rebuild, plan.force)
+        };
+        for frame in 0..=130u64 {
+            if plan(frame * 33).0 {
+                rebuilds.push(frame * 33);
+            }
+        }
+        assert_eq!(rebuilds, [0, 2013, 4026]);
+        // They left: everyone asks, one encoder from here on.
+        control.set_viewers_ask(true);
+        for frame in 131..=300u64 {
+            assert_eq!(plan(frame * 33), (false, false), "at {}", frame * 33);
+        }
+        // Someone who doesn't ask came in: a new encoder at once, the
+        // last having run past 2 s.
+        control.set_viewers_ask(false);
+        assert_eq!(plan(301 * 33), (true, false));
+        assert!(!control.on_request());
+    }
+
+    #[test]
     fn a_size_change_rebuilds_and_serves_waiting_requests() {
         let control = Control::default();
         control.set_feedback(true);
+        control.set_viewers_ask(true);
         let mut pacing = Pacing::default();
         let start = Instant::now();
         assert!(pacing.plan(start, SIZE, 0, 30, 4_000_000, &control).rebuild);
@@ -414,6 +471,7 @@ mod tests {
     fn requested_idrs_are_forced_at_most_twice_a_second() {
         let control = Control::default();
         control.set_feedback(true);
+        control.set_viewers_ask(true);
         let mut pacing = Pacing::default();
         let start = Instant::now();
         pacing.plan(start, SIZE, 0, 30, 4_000_000, &control);
@@ -480,6 +538,7 @@ mod tests {
     fn bitrate_changes_go_to_the_running_encoder() {
         let control = Control::default();
         control.set_feedback(true);
+        control.set_viewers_ask(true);
         let mut pacing = Pacing::default();
         let start = Instant::now();
         assert!(pacing.plan(start, SIZE, 0, 30, 4_000_000, &control).rebuild);

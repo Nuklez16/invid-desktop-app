@@ -110,9 +110,12 @@ impl<K: PartialEq + Clone, T> Outbox<K, T> {
     }
 
     /// The server took it: it stays, as Sent, until the screen replaces
-    /// it with the real message (`remove`).
+    /// it with the real message (`remove`). Word that comes after this side
+    /// gave up on it (no answer in time) still counts: a Failed one, or one
+    /// queued again by Retry and not yet gone, is the message it became, so
+    /// Retry can't post it twice.
     pub fn sent(&mut self, key: &K) -> bool {
-        self.moved(key, Stage::going, Stage::Sent)
+        self.moved(key, |s| *s != Stage::Sent, Stage::Sent)
     }
 
     pub fn failed(&mut self, key: &K, reason: Option<String>) -> bool {
@@ -176,7 +179,6 @@ mod tests {
         out.push(2, ());
         out.start();
         assert!(out.failed(&1, Some("Too many requests, try again in 5 s.".into())));
-        assert!(!out.sent(&1), "a failed one is not taken later");
         assert_eq!(
             out.get(&1).map(|p| p.stage.clone()),
             Some(Stage::Failed(Some(
@@ -196,6 +198,25 @@ mod tests {
         out.sent(&1);
         out.remove(&1);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn one_given_up_on_is_still_taken_when_word_comes() {
+        let mut out: Outbox<u32, ()> = Outbox::default();
+        out.push(1, ());
+        out.push(2, ());
+        out.start();
+        assert!(out.failed(&1, Some("No answer.".into())));
+        assert!(out.sent(&1), "the server took it after all");
+        assert_eq!(out.get(&1).map(|p| &p.stage), Some(&Stage::Sent));
+        assert!(!out.retry(&1), "nothing to retry");
+        assert!(!out.sent(&1), "taken once");
+        // Queued again by Retry, then the word: no second send.
+        out.start();
+        out.failed(&2, None);
+        out.retry(&2);
+        assert!(out.sent(&2));
+        assert!(out.start().is_none());
     }
 
     #[test]

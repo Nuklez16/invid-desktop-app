@@ -390,6 +390,13 @@ fn only_public_addresses_are_reached() {
         "::127.0.0.1",
         "64:ff9b::a00:1",
         "2002:c0a8:101::1",
+        "64:ff9b:1::a00:1",
+        "64:ff9b:1::808:808",
+        "64:ff9b:1:ffff:ffff:ffff:ffff:ffff",
+        "::ffff:0:127.0.0.1",
+        "::ffff:0:10.0.0.1",
+        "::ffff:0:169.254.169.254",
+        "::ffff:0:192.168.1.1",
         "fc00::1",
         "fd12:3456::1",
         "fe80::1",
@@ -416,6 +423,7 @@ fn only_public_addresses_are_reached() {
         "::ffff:8.8.8.8",
         "64:ff9b::808:808",
         "2002:808:808::1",
+        "::ffff:0:8.8.8.8",
     ];
     for ip in accepted {
         assert!(public(ip.parse().unwrap()), "{ip} should be accepted");

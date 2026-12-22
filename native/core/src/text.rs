@@ -798,6 +798,22 @@ impl State {
             return;
         }
         sends.insert(nonce, now);
+        self.trim_sends();
+    }
+
+    /// A `Post` to `channel` became message `id`, said by the reply or the
+    /// live record, whichever came first. The first time, the open channel
+    /// counts it for the Message sent sound: a `Post` is never an edit.
+    fn taken(&mut self, nonce: u64, channel: &str, id: u64) {
+        let known = matches!(self.sends.get(&nonce), Some(Sending::Sent(_)));
+        self.sending(nonce, Sending::Sent(id));
+        if !known && let Some(open) = self.open.as_mut().filter(|o| o.channel == channel) {
+            open.sent += 1;
+        }
+    }
+
+    fn trim_sends(&mut self) {
+        let sends = Arc::make_mut(&mut self.sends);
         let finished = sends.values().filter(|s| s.finished()).count();
         if finished > SENDS_KEPT {
             let old: Vec<u64> = (sends.iter())
@@ -1646,14 +1662,13 @@ impl Text {
                         preview,
                         drop_preview: false,
                     };
-                    let now = match shared
+                    let result = shared
                         .send(&channel, &body, mode, paths, voice, extra)
-                        .await
-                    {
-                        Ok(id) => Sending::Sent(id),
-                        Err(Fail(why)) => Sending::Failed(why),
-                    };
-                    shared.lock().sending(nonce, now);
+                        .await;
+                    match result {
+                        Ok(id) => shared.lock().taken(nonce, &channel, id),
+                        Err(Fail(why)) => shared.lock().sending(nonce, Sending::Failed(why)),
+                    }
                     shared.publish();
                 });
             }
@@ -2815,7 +2830,7 @@ impl Shared {
                         digest = Some(d);
                         // The message a `Post` became: shown with it.
                         if let Some(nonce) = state.posted.remove(mls) {
-                            state.sending(nonce, Sending::Sent(id));
+                            state.taken(nonce, channel, id);
                         }
                     }
                     _ => forged = true,
@@ -2947,6 +2962,57 @@ mod tests {
             state.sends.values().filter(|s| s.finished()).count(),
             SENDS_KEPT
         );
+    }
+
+    fn open_on(channel: &str) -> Open {
+        Open {
+            saving: false,
+            thread: None,
+            parent: None,
+            threads: None,
+            archived: false,
+            listing: None,
+            pins: None,
+            pin_request: None,
+            owner: Arc::new(()),
+            before: None,
+            channel: channel.into(),
+            raw: BTreeMap::new(),
+            live: HashMap::new(),
+            notice: None,
+            loading: false,
+            sending: false,
+            completed: 0,
+            write_ok: false,
+            sent: 0,
+        }
+    }
+
+    #[test]
+    fn a_taken_post_counts_once_for_the_sent_sound_in_its_open_channel() {
+        let mut state = State {
+            open: Some(open_on("c1")),
+            ..State::default()
+        };
+        let sent = |state: &State| state.open.as_ref().unwrap().sent;
+        state.sending(1, Sending::Confirming);
+        assert_eq!(sent(&state), 0);
+        // The reply, then the live record: one message, one sound.
+        state.taken(1, "c1", 50);
+        state.taken(1, "c1", 50);
+        assert_eq!(sent(&state), 1);
+        // The live record after the reply wait gave up still counts.
+        state.sending(2, Sending::Failed("No answer.".into()));
+        state.taken(2, "c1", 51);
+        assert_eq!(sent(&state), 2);
+        assert_eq!(state.sends.get(&2), Some(&Sending::Sent(51)));
+        // A post to another channel is not this one's.
+        state.taken(3, "c2", 52);
+        assert_eq!(sent(&state), 2);
+        // Nothing is open: nothing to count.
+        state.open = None;
+        state.taken(4, "c1", 53);
+        assert_eq!(state.sends.get(&4), Some(&Sending::Sent(53)));
     }
 
     #[test]

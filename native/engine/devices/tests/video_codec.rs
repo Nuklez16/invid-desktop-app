@@ -196,8 +196,10 @@ fn bitrate_and_keyframes_change_on_the_running_encoder() {
     let library = std::env::var("INVID_OPENH264").expect("INVID_OPENH264");
     set_codec_library(library.into());
     let control = Arc::new(Control::default());
-    // A server with keyframe requests: no encoder rebuild every 2 s.
+    // A server with keyframe requests, and viewers who all ask: no encoder
+    // rebuild every 2 s.
     control.set_feedback(true);
+    control.set_viewers_ask(true);
     let frames = Arc::new(Mutex::new(Vec::<(Instant, bool, usize)>::new()));
     let seen = frames.clone();
     let encoder = Encoder::start(30, 2_000_000, control.clone(), move |result| {

@@ -380,18 +380,39 @@ fn local_ms() -> i64 {
 }
 
 fn caps_record(server: &crate::community::ServerInfo) -> Option<Value> {
-    server
-        .has(RED)
-        .then(|| json!({"op":"client.caps","caps":[RED]}))
+    let caps: Vec<&str> = [(RED, RED), (FEEDBACK, KEYFRAMES)]
+        .into_iter()
+        .filter(|(feature, _)| server.has(feature))
+        .map(|(_, cap)| cap)
+        .collect();
+    (!caps.is_empty()).then(|| json!({"op":"client.caps","caps":caps}))
+}
+
+/// The server feature for share keyframe requests and reports.
+const FEEDBACK: &str = "share.feedback";
+/// The capability this app declares on such a server: as a viewer it asks
+/// for keyframes (`share.keyframe`), so a sharer whose viewers all declared
+/// it may drop the 2 s encoder rebuild. Older apps never ask.
+const KEYFRAMES: &str = "share.keyframe";
+
+/// Whether everyone else in `channel` declared `cap`.
+fn peers_declared(members: &[Member], me: u64, channel: &str, cap: &str) -> bool {
+    members
+        .iter()
+        .filter(|m| m.id != me && m.channel_id.as_deref() == Some(channel))
+        .all(|m| m.caps.iter().any(|c| c == cap))
 }
 
 /// Whether everyone else in `channel` declared `voice.red`, so RED sent
 /// there can be read by all who hear it.
 fn red_peers(members: &[Member], me: u64, channel: &str) -> bool {
-    members
-        .iter()
-        .filter(|m| m.id != me && m.channel_id.as_deref() == Some(channel))
-        .all(|m| m.caps.iter().any(|c| c == RED))
+    peers_declared(members, me, channel, RED)
+}
+
+/// Whether everyone else in `channel` declared `share.keyframe`, so all who
+/// may watch this device's share ask for the keyframes they miss.
+fn keyframe_peers(members: &[Member], me: u64, channel: &str) -> bool {
+    peers_declared(members, me, channel, KEYFRAMES)
 }
 
 /// The worst loss (percent) the server reports among the others in
@@ -562,6 +583,7 @@ impl Session<'_> {
             && !voice.server_muted;
         let red_caps = self.view.community.server.has(RED);
         let red_peers = red_caps && red_peers(&self.view.members, self.me, channel);
+        let feedback = self.view.community.server.has(FEEDBACK);
         let mut config = json!({"op":"local.config","channelId":channel,
             "muted":voice.muted,"deafened":voice.deafened,"mayTalk":may_talk,
             // Voice redundancy: read it (this device declared it), and send
@@ -571,7 +593,9 @@ impl Session<'_> {
             // The figures stay on this computer, for Copy diagnostics.
             "debug":true,
             // Viewers ask for keyframes and report how shares arrive.
-            "shareFeedback":self.view.community.server.has("share.feedback")});
+            "shareFeedback":feedback,
+            // And every one who may watch here does: no 2 s rebuild.
+            "shareKeyframePeers":feedback && keyframe_peers(&self.view.members, self.me, channel)});
         if let (Some(base), Some(audio)) = (
             config.as_object_mut(),
             voice
@@ -1892,12 +1916,12 @@ impl Session<'_> {
         match event["event"].as_str().unwrap_or("") {
             "presence" => {
                 let next = members(&event["members"])?;
-                let red_before = self
-                    .view
-                    .voice
-                    .channel
-                    .as_deref()
-                    .map(|channel| red_peers(&self.view.members, self.me, channel));
+                let peers_before = self.view.voice.channel.as_deref().map(|channel| {
+                    (
+                        red_peers(&self.view.members, self.me, channel),
+                        keyframe_peers(&self.view.members, self.me, channel),
+                    )
+                });
                 if let Some(channel) = &self.view.voice.channel {
                     let ended: Vec<_> =
                         self.view
@@ -1951,22 +1975,23 @@ impl Session<'_> {
                 self.rejoin(true)?;
                 let me = self.view.members.iter().find(|m| m.id == self.me);
                 let muted = me.is_some_and(|m| m.server_muted);
-                let red_after = self
-                    .view
-                    .voice
-                    .channel
-                    .as_deref()
-                    .map(|channel| red_peers(&self.view.members, self.me, channel));
+                let peers_after = self.view.voice.channel.as_deref().map(|channel| {
+                    (
+                        red_peers(&self.view.members, self.me, channel),
+                        keyframe_peers(&self.view.members, self.me, channel),
+                    )
+                });
                 if muted != self.view.voice.server_muted {
                     self.hold = None;
                     self.view.voice.server_muted = muted;
                     if let Some(channel) = self.view.voice.channel.clone() {
                         self.configure(&channel)?;
                     }
-                } else if red_after != red_before
+                } else if peers_after != peers_before
                     && let Some(channel) = self.view.voice.channel.clone()
                 {
-                    // Someone who can't read RED came in, or the last left.
+                    // Someone who can't read RED (or doesn't ask for share
+                    // keyframes) came in, or the last left.
                     self.configure(&channel)?;
                 }
             }
@@ -2699,7 +2724,7 @@ mod tests {
     }
 
     #[test]
-    fn caps_are_declared_only_to_a_server_that_lists_voice_red() {
+    fn caps_are_declared_only_to_a_server_that_lists_their_features() {
         let mut server = crate::community::ServerInfo::default();
         assert_eq!(caps_record(&server), None);
         server.features = vec!["members.list".into(), "share.viewers".into()];
@@ -2709,6 +2734,38 @@ mod tests {
             caps_record(&server),
             Some(json!({"op":"client.caps","caps":["voice.red"]}))
         );
+        server.features.push("share.feedback".into());
+        assert_eq!(
+            caps_record(&server),
+            Some(json!({"op":"client.caps","caps":["voice.red","share.keyframe"]}))
+        );
+        server.features = vec!["share.feedback".into()];
+        assert_eq!(
+            caps_record(&server),
+            Some(json!({"op":"client.caps","caps":["share.keyframe"]}))
+        );
+    }
+
+    #[test]
+    fn share_keyframes_wait_for_requests_only_when_everyone_else_asks() {
+        let asks = ["share.keyframe"];
+        let mut members = vec![
+            in_channel(1, Some("a"), &[]),
+            in_channel(2, Some("a"), &asks),
+            in_channel(3, Some("a"), &["voice.red", "share.keyframe"]),
+            in_channel(4, Some("b"), &["voice.red"]),
+            in_channel(5, None, &[]),
+        ];
+        assert!(keyframe_peers(&members, 1, "a"));
+        // Someone on an older app (voice.red alone) joins: back to 2 s.
+        members.push(in_channel(6, Some("a"), &["voice.red"]));
+        assert!(!keyframe_peers(&members, 1, "a"));
+        assert!(red_peers(&members, 1, "b"));
+        // They left: requests again.
+        members.pop();
+        assert!(keyframe_peers(&members, 1, "a"));
+        members.push(in_channel(7, Some("a"), &[]));
+        assert!(!keyframe_peers(&members, 1, "a"));
     }
 
     #[test]

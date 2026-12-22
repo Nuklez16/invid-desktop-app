@@ -366,7 +366,9 @@ impl Client {
             "mayTalk":true,"held":false,"pushMuted":false,"transmit":"continuous","sensitivity":-50,
             "voiceReleaseMs":300,"pttReleaseMs":100,"noiseSuppression":false,"echoCancellation":false,
             "autoGainControl":false,"outputVolume":1.0,"userVolume":{},"mutedUsers":[],"quietShares":[],
-            "quietAll":false,"inputId":"","outputId":"","shareFeedback":feedback});
+            "quietAll":false,"inputId":"","outputId":"","shareFeedback":feedback,
+            // Both are this app, which asks for keyframes (`share.keyframe`).
+            "shareKeyframePeers":feedback});
         self.local
             .send(Input::Local(config.to_string()))
             .await

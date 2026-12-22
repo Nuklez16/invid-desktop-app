@@ -155,7 +155,8 @@ fn main() {
         String::new(),
     );
 
-    for (name, modifier) in [("Alt", ALT), ("Ctrl", CONTROL)] {
+    // Shift too: a player holding it to sprint still talks.
+    for (name, modifier) in [("Alt", ALT), ("Ctrl", CONTROL), ("Shift", SHIFT)] {
         key(modifier, true);
         key(CAPS, true);
         let down = heard();
@@ -174,28 +175,33 @@ fn main() {
         String::new(),
     );
 
-    // Shift + Caps Lock is Windows': capitals switch, nothing talks.
+    // Ctrl + Shift + Caps Lock is Windows': capitals switch, nothing talks.
+    key(CONTROL, true);
     key(SHIFT, true);
     key(CAPS, true);
     let reached = seen_down(CAPS);
     key(CAPS, false);
     key(SHIFT, false);
+    key(CONTROL, false);
     let e = heard();
     check(
-        "Shift + Caps Lock switches capitals and doesn't talk",
+        "Ctrl + Shift + Caps Lock switches capitals and doesn't talk",
         reached && caps_on() != caps_before && e.is_empty(),
         format!(" {e:?}"),
     );
-    // Shift let go first, with repeats: still one switch, back as before.
+    // Ctrl and Shift let go first, with repeats: still one switch, back
+    // as before.
+    key(CONTROL, true);
     key(SHIFT, true);
     key(CAPS, true);
     key(SHIFT, false);
+    key(CONTROL, false);
     key(CAPS, true);
     key(CAPS, true);
     key(CAPS, false);
     let e = heard();
     check(
-        "Shift let go before Caps Lock: one switch, back, no talking",
+        "Ctrl + Shift let go before Caps Lock: one switch, back, no talking",
         caps_on() == caps_before && e.is_empty(),
         format!(" {e:?}"),
     );
@@ -261,10 +267,27 @@ fn main() {
         key(CAPS, false);
     }
 
-    // Shift + Caps Lock bound itself: Ctrl + Shift + Caps Lock switches.
-    let shifted = vec![combo("Shift+CapsLock", true), combo("CapsLock", true)];
-    if let Some((hook, events)) = start(Tracker::new(shifted)) {
+    // Ctrl + Shift + Caps Lock bound itself: no gesture passes, so it
+    // talks without switching (the keep-the-lock switch is the way).
+    let bound = vec![
+        combo("Control+Shift+CapsLock", true),
+        combo("CapsLock", true),
+    ];
+    if let Some((hook, events)) = start(Tracker::new(bound)) {
         let heard = || -> Vec<(usize, bool)> { events.try_iter().collect() };
+        key(CONTROL, true);
+        key(SHIFT, true);
+        key(CAPS, true);
+        let down = heard();
+        key(CAPS, false);
+        let up = heard();
+        key(SHIFT, false);
+        key(CONTROL, false);
+        check(
+            "bound Ctrl + Shift + Caps Lock talks without switching",
+            down.contains(&(0, true)) && up.contains(&(0, false)) && caps_on() == caps_before,
+            format!(" {down:?} {up:?}"),
+        );
         key(SHIFT, true);
         key(CAPS, true);
         let down = heard();
@@ -272,38 +295,13 @@ fn main() {
         let up = heard();
         key(SHIFT, false);
         check(
-            "bound Shift + Caps Lock talks without switching",
-            down.contains(&(0, true)) && up.contains(&(0, false)) && caps_on() == caps_before,
+            "and Shift + Caps Lock talks too, without switching",
+            down == [(1, true)] && up == [(1, false)] && caps_on() == caps_before,
             format!(" {down:?} {up:?}"),
-        );
-        for _ in 0..2 {
-            key(CONTROL, true);
-            key(SHIFT, true);
-            key(CAPS, true);
-            key(CAPS, false);
-            key(SHIFT, false);
-            key(CONTROL, false);
-        }
-        let e = heard();
-        check(
-            "then Ctrl + Shift + Caps Lock switches (twice: back again)",
-            caps_on() == caps_before && e.is_empty(),
-            format!(" {e:?}"),
-        );
-        key(CONTROL, true);
-        key(SHIFT, true);
-        key(CAPS, true);
-        key(CAPS, false);
-        key(SHIFT, false);
-        key(CONTROL, false);
-        check(
-            "and once: switched",
-            caps_on() != caps_before,
-            String::new(),
         );
         drop(hook);
     } else {
-        check("hooks for Shift + Caps Lock", false, String::new());
+        check("hooks for Ctrl + Shift + Caps Lock", false, String::new());
     }
     if caps_on() != caps_before {
         key(CAPS, true);

@@ -126,6 +126,9 @@ pub struct Shares {
     reported: u32,
     /// The server relays keyframe requests and reports (`share.feedback`).
     pub feedback: bool,
+    /// Everyone else in the channel declared `share.keyframe`: they ask
+    /// for keyframes, so the encoder needn't make one every 2 s.
+    pub viewers_ask: bool,
     /// Requests for the server: keyframes and reports.
     outbox: Vec<Value>,
 }
@@ -174,6 +177,7 @@ impl Shares {
             reports: Vec::new(),
             reported: u32::MAX,
             feedback: false,
+            viewers_ask: false,
             outbox: Vec::new(),
         })
     }
@@ -349,6 +353,7 @@ impl Shares {
                 self.ladder = None;
             }
             frame.control.set_feedback(self.feedback);
+            frame.control.set_viewers_ask(self.viewers_ask);
             if self.need_keyframe && !frame.keyframe {
                 // A new group, a new source or a frame left out: viewers
                 // need an IDR before the next delta means anything.
