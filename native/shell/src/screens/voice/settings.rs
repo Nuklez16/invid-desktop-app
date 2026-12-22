@@ -447,6 +447,7 @@ impl VoicePrefs {
         self.session.update(cx, |s, _| {
             if let Some(sounds) = s.sounds.as_mut() {
                 sounds.prefs = p;
+                sounds.warm();
             }
         });
         cx.notify();

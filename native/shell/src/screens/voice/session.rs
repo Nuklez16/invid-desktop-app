@@ -695,6 +695,10 @@ impl VoiceSession {
     /// Shows and follows a connection the core is opening.
     fn follow(&mut self, index: usize, mut feed: Feed, land: bool, cx: &mut Context<Self>) {
         self.task = None;
+        // The Connected sound is moments away: decode it and open the output.
+        if let Some(s) = &self.sounds {
+            s.warm();
+        }
         self.generation += 1;
         let generation = self.generation;
         if self.ended.as_ref().is_some_and(|e| e.index == index) {
@@ -771,8 +775,12 @@ impl VoiceSession {
                         self.flow = None;
                     }
                     self.refresh_saved();
-                    if land {
-                        self.land();
+                    if land
+                        && self.land()
+                        && let Some(s) = &mut self.sounds
+                    {
+                        // Part of connecting: the Connected sound covers it.
+                        s.expect_join();
                     }
                     if let Some(old) = self.pending_removal.take() {
                         self.request(Request::RemoveDevice(old));
@@ -828,15 +836,17 @@ impl VoiceSession {
     /// Lands in the default channel after a fresh connect, unless this
     /// account is already in voice on another device (joining would take
     /// voice from it) or voice is offline.
-    fn land(&self) {
-        let Some(view) = self.view() else { return };
+    fn land(&self) -> bool {
+        let Some(view) = self.view() else {
+            return false;
+        };
         let me = view.board.standing.me;
         let elsewhere = view
             .members
             .iter()
             .any(|m| m.id == me && m.channel_id.is_some());
         if elsewhere || view.community.service != Service::Running {
-            return;
+            return false;
         }
         // The bookmark's own default channel first, if it is still there
         // and can be joined without a password.
@@ -851,7 +861,7 @@ impl VoiceSession {
             })
         {
             self.send(Command::Join(chosen.id.clone(), None));
-            return;
+            return true;
         }
         if let Some(c) = view
             .channels
@@ -861,7 +871,9 @@ impl VoiceSession {
         {
             // The default channel never has a password.
             self.send(Command::Join(c.id.to_owned(), None));
+            return true;
         }
+        false
     }
 
     /// What follows a new view: sounds, results, pokes, notifications and
