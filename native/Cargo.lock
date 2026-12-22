@@ -4030,6 +4030,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
+ "url",
  "webpki-roots",
  "windows 0.62.2",
  "x25519-dalek",

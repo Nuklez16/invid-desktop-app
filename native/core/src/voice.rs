@@ -108,6 +108,12 @@ pub enum Command {
     MarkRead(String, u64),
     /// Mark a channel read up to its newest message, open or not.
     MarkChannelRead(String),
+    /// Edit a message to `body` and take its link preview away.
+    RemovePreview {
+        channel: String,
+        id: u64,
+        body: String,
+    },
     /// Encrypt and send a message to the open text channel.
     SendText {
         channel: String,
@@ -973,6 +979,7 @@ impl Session<'_> {
                         mode,
                         paths,
                         voice: None,
+                        drop_preview: false,
                     });
                 }
                 return Ok(());
@@ -1054,6 +1061,19 @@ impl Session<'_> {
                 }
                 return Ok(());
             }
+            Command::RemovePreview { channel, id, body } => {
+                if let Some(text) = self.text.as_mut() {
+                    text.request(crate::text::Request::Send {
+                        paths: Vec::new(),
+                        channel,
+                        body,
+                        mode: crate::text::Write::Edit(id),
+                        voice: None,
+                        drop_preview: true,
+                    });
+                }
+                return Ok(());
+            }
             Command::WriteText(channel, body, mode) => {
                 if let Some(text) = self.text.as_mut() {
                     text.request(crate::text::Request::Send {
@@ -1062,6 +1082,7 @@ impl Session<'_> {
                         body,
                         mode,
                         voice: None,
+                        drop_preview: false,
                     });
                 }
                 return Ok(());
@@ -1083,6 +1104,7 @@ impl Session<'_> {
                         mode,
                         paths: Vec::new(),
                         voice: Some(voice),
+                        drop_preview: false,
                     });
                 }
                 return Ok(());
@@ -1155,6 +1177,7 @@ impl Session<'_> {
                         body,
                         mode: crate::text::Write::New,
                         voice: None,
+                        drop_preview: false,
                     });
                 }
                 return Ok(());

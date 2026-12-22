@@ -659,6 +659,18 @@ impl Discovery {
         async move { job.await.ok().flatten() }
     }
 
+    /// A link preview's card for `url` (see [`crate::link_preview`]), if
+    /// the link can be read.
+    pub fn link_preview(
+        &self,
+        url: String,
+    ) -> impl Future<Output = Option<crate::link_preview::Card>> + use<> {
+        let job = self
+            .runtime
+            .spawn(async move { crate::link_preview::fetch(&url).await });
+        async move { job.await.ok().flatten() }
+    }
+
     /// Start reading a card the pointer rests on, so it opens at once.
     pub fn preload_profile(&self, id: u64, name: String) {
         let cache = self.previews.clone();

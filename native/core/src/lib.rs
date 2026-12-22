@@ -12,6 +12,7 @@ pub mod discovery;
 mod e2ee;
 pub mod file_list;
 pub mod inbox;
+pub mod link_preview;
 pub mod local_time;
 mod mentions;
 pub mod migration;
