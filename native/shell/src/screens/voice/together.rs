@@ -310,10 +310,19 @@ impl Together {
         &mut self,
         item: &WatchItem,
         send: futures_channel::mpsc::UnboundedSender<Event>,
-        _: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Result<Player, String> {
         let title = format!("{} · Watch together", item.title);
-        invid_watch::linux::Helper::start(&title, move |event| {
+        // Opened beside the app the person is using, KWin would put it
+        // behind the app without a token.
+        let token = self
+            .window
+            .and_then(|window| {
+                cx.update_window(window, |_, window, _| raise_token(window))
+                    .ok()
+            })
+            .flatten();
+        invid_watch::linux::Helper::start(&title, token.as_deref(), move |event| {
             let _ = send.unbounded_send(event);
         })
         .map(Player::Helper)
@@ -565,12 +574,13 @@ impl Together {
         cx.notify();
     }
 
-    /// Show player, or Try again after the player couldn't start.
-    fn show_player(&mut self, cx: &mut Context<Self>) {
+    /// Show player, or Try again after the player couldn't start. `token`
+    /// lets the player's window come forward on Wayland ([`raise_token`]).
+    fn show_player(&mut self, token: Option<String>, cx: &mut Context<Self>) {
         self.dismissed = false;
         self.unavailable = None;
         if self.player.borrow().is_some() {
-            self.run(Play::Show(true));
+            self.run(Play::Show(token));
         } else {
             self.follow(cx);
         }
@@ -625,6 +635,23 @@ fn rect(area: Bounds<Pixels>) -> (f32, f32, f32, f32) {
         f32::from(area.size.width),
         f32::from(area.size.height),
     )
+}
+
+/// An xdg-activation token from the app's window while the person is using
+/// it, for the player's window to come forward on Wayland: KWin keeps a
+/// window that raises itself without one behind the app. None while they
+/// are elsewhere, so the player doesn't take them away from it.
+fn raise_token(window: &Window) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    return window
+        .is_window_active()
+        .then(|| invid_watch::linux::activation::activation_token(window))
+        .flatten();
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = window;
+        None
+    }
 }
 
 /// The player's error, in words.
@@ -862,13 +889,13 @@ impl Together {
         if let Some(why) = self.unavailable.clone() {
             *self.area.borrow_mut() = None;
             return frame
-                .child(
-                    note("warning", why).child(
-                        Button::new("watch-retry", "Try again")
-                            .small()
-                            .on_click(cx.listener(|this, _, _, cx| this.show_player(cx))),
+                .child(note("warning", why).child(
+                    Button::new("watch-retry", "Try again").small().on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.show_player(raise_token(window), cx)
+                        }),
                     ),
-                )
+                ))
                 .into_any_element();
         }
         if let Some(why) = self.error.clone() {
@@ -897,13 +924,11 @@ impl Together {
         };
         frame
             .h(theme::sp(96.))
-            .child(
-                note("open_in_new", text).child(
-                    Button::new("watch-show", "Show player")
-                        .small()
-                        .on_click(cx.listener(|this, _, _, cx| this.show_player(cx))),
+            .child(note("open_in_new", text).child(
+                Button::new("watch-show", "Show player").small().on_click(
+                    cx.listener(|this, _, window, cx| this.show_player(raise_token(window), cx)),
                 ),
-            )
+            ))
             .into_any_element()
     }
 
@@ -1187,7 +1212,7 @@ mod tests {
                 Some("The Watch together player couldn't start: no window")
             );
             assert!(!t.dismissed);
-            t.show_player(cx);
+            t.show_player(None, cx);
             assert!(t.unavailable.is_none());
             // Closed with no reason: the person closed the window.
             t.heard(Event::Closed(None), cx);
