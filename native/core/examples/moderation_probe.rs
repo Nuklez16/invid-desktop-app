@@ -588,6 +588,17 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
             .is_empty()
     );
 
+    // b has the channel's Files dialog open before a uploads: its list must
+    // change on its own, without another listing.
+    b.feed
+        .voice(Command::WatchFiles(Some(fixture.file_channel.clone())));
+    b.until("the open files dialog's empty list", 12, |v| {
+        v.voice.files.as_ref().is_some_and(|f| {
+            f.channel == fixture.file_channel
+                && f.files.as_ref().is_some_and(|l| l.files.is_empty())
+        })
+    })
+    .await?;
     let content = b"shared channel file from the native desktop";
     let source = a._root.path().join("fixture-source.txt");
     std::fs::write(&source, content).unwrap();
@@ -598,29 +609,19 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
         progress: None,
     })
     .await?;
-    assert_eq!(
-        b.change(
-            b.view.channels.clone(),
-            20,
-            Change::ListFiles {
-                channel: fixture.file_channel.clone(),
-            }
-        )
-        .await?,
-        None
-    );
-    let listed = b
-        .view
-        .voice
-        .channel_change
-        .as_ref()
-        .unwrap()
-        .files
-        .as_ref()
-        .unwrap();
+    b.until("the upload to show in the open list", 12, |v| {
+        v.voice.files.as_ref().is_some_and(|f| {
+            f.channel == fixture.file_channel
+                && f.files.as_ref().is_some_and(|l| l.files.len() == 1)
+        })
+    })
+    .await?;
+    let listed = b.view.voice.files.as_ref().unwrap().files.as_ref().unwrap();
     assert_eq!(listed.files.len(), 1);
     let encrypted = listed.files[0].clone();
+    // The server stores the literal name `file`; people see the real one.
     assert_eq!(encrypted.name, "file");
+    assert_eq!(encrypted.display, "fixture-source.txt");
     assert!(!encrypted.meta.is_null());
     assert_eq!(encrypted.size, content.len() as u64 + 16);
     let mut wrong_uploader = encrypted.clone();

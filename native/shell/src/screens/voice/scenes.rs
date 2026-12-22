@@ -12,7 +12,7 @@ use gpui::{App, AppContext, Entity, Window, point, px};
 use invid_core::{
     community::{MediaStats, MemberInfo, Role, Service},
     session::View,
-    sidebar::{ChangeResult, ChannelFile, ChannelFiles, Details, FileLimit, FileUploader, Row},
+    sidebar::{ChannelFile, ChannelFiles, Details, FileLimit, FileUploader, Row},
     text::Content,
 };
 use std::{cell::RefCell, rc::Rc, sync::Arc};
@@ -36,6 +36,8 @@ pub const SCENES: &[&str] = &[
     "voice-channel-full",
     "voice-log",
     "voice-files-uploading",
+    "voice-files-finishing",
+    "voice-files-queued",
     "voice-files-failed",
     "vstate-no-internet",
     "vstate-elsewhere",
@@ -593,6 +595,7 @@ fn file(name: &str, size: u64, by: (u64, &str)) -> ChannelFile {
             username: by.1.into(),
         },
         meta: serde_json::Value::Null,
+        display: name.into(),
         // 7:48 AM today, as the references show.
         created_at: {
             let now = super::session::now_ms();
@@ -601,9 +604,9 @@ fn file(name: &str, size: u64, by: (u64, &str)) -> ChannelFile {
     }
 }
 
-fn files(view: &mut View, list: Vec<ChannelFile>) {
-    view.voice.channel_change = Some(Box::new(ChangeResult {
-        ticket: 0,
+fn files(view: &mut View, channel: &str, list: Vec<ChannelFile>) {
+    view.voice.files = Some(Box::new(invid_core::file_list::FilesView {
+        channel: channel.into(),
         error: None,
         files: Some(ChannelFiles {
             files: list,
@@ -742,6 +745,7 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                     log_badge(&mut view, 5);
                     files(
                         &mut view,
+                        "lobby",
                         vec![file("tuesday demo.txt", 8_500, (BEN, "ben"))],
                     );
                 }
@@ -826,6 +830,8 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         | "voice-channel-full"
         | "voice-log"
         | "voice-files-uploading"
+        | "voice-files-finishing"
+        | "voice-files-queued"
         | "voice-files-failed"
         | "voice-saved-servers"
         | "voice-bar-menu"
@@ -844,7 +850,11 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                 "voice-channel-description" => (BEN, 94),
                 "voice-channel-full" => (CARA, 96),
                 "voice-log" => (ANA, 96),
-                "voice-files-uploading" | "voice-files-failed" | "voice-bar-menu" => (BEN, 98),
+                "voice-files-uploading"
+                | "voice-files-finishing"
+                | "voice-files-queued"
+                | "voice-files-failed"
+                | "voice-bar-menu" => (BEN, 98),
                 "voice-share-popover" | "voice-sharing" | "voice-share-from-picker" => (BEN, 98),
                 "voice-saved-servers" => (CARA, 98),
                 _ => (ANA, 98),
@@ -932,14 +942,17 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                         .collect();
                     view.board.log.entries = Arc::new(entries);
                 }
-                "voice-files-uploading" | "voice-files-failed" => {
+                "voice-files-uploading"
+                | "voice-files-finishing"
+                | "voice-files-queued"
+                | "voice-files-failed" => {
                     people(&mut view, &[(BEN, "ben", lobby)], &[BEN]);
                     let list = if state == "voice-files-failed" {
                         vec![file("notes.txt", 1_300, (BEN, "ben"))]
                     } else {
                         Vec::new()
                     };
-                    files(&mut view, list);
+                    files(&mut view, "files-room", list);
                     log_badge(&mut view, if state == "voice-files-failed" { 3 } else { 2 });
                 }
                 "voice-saved-servers" => {
@@ -1529,39 +1542,51 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             c.log_prefs.hidden = vec![LogKind::People, LogKind::Status];
             c.log_menu = true;
         }),
-        "voice-files-uploading" | "voice-files-failed" => {
+        "voice-files-uploading"
+        | "voice-files-finishing"
+        | "voice-files-queued"
+        | "voice-files-failed" => {
             s.open_ask(Ask::Files("files-room".into()), window, cx);
-            let upload = |key, name: &str, size, failure: Option<super::files::Failure>| {
-                super::files::Upload {
-                    key,
-                    channel: "files-room".into(),
-                    path: std::path::PathBuf::from(name),
-                    name: name.into(),
-                    size,
-                    done: 0.,
-                    failure,
-                }
+            let upload = |key, name: &str, size, done, started, finished| super::files::Upload {
+                key,
+                channel: "files-room".into(),
+                path: std::path::PathBuf::from(name),
+                name: name.into(),
+                size,
+                done,
+                failure: None,
+                started,
+                finished,
             };
-            if state == "voice-files-uploading" {
-                s.uploads = vec![upload(1, "notes.txt", 1_300, None)];
-            } else {
-                let limit = FileLimit {
-                    max_bytes: Some(1_048_576.),
-                    enabled: true,
-                };
-                s.uploads = vec![
-                    upload(
-                        1,
-                        "replay.bin",
-                        2_097_152,
-                        super::files::refusal(2_097_152, &limit),
-                    ),
-                    upload(2, "blank.txt", 0, super::files::refusal(0, &limit)),
-                ];
-                toast::show(
-                    Toast::done("Uploaded notes.txt", "It's in this channel's files."),
-                    cx,
-                );
+            match state {
+                "voice-files-uploading" => {
+                    s.uploads = vec![upload(1, "notes.txt", 1_300, 0.42, true, false)];
+                }
+                "voice-files-finishing" => {
+                    s.uploads = vec![upload(1, "notes.txt", 1_300, 1., true, false)];
+                }
+                "voice-files-queued" => {
+                    s.uploads = vec![
+                        upload(1, "notes.txt", 1_300, 1., true, true),
+                        upload(2, "replay.mp4", 5_242_880, 0.63, true, false),
+                        upload(3, "screenshot.png", 482_000, 0., false, false),
+                    ];
+                }
+                _ => {
+                    let limit = FileLimit {
+                        max_bytes: Some(1_048_576.),
+                        enabled: true,
+                    };
+                    let mut big = upload(1, "replay.bin", 2_097_152, 0., false, false);
+                    big.failure = super::files::refusal(2_097_152, &limit);
+                    let mut empty = upload(2, "blank.txt", 0, 0., false, false);
+                    empty.failure = super::files::refusal(0, &limit);
+                    s.uploads = vec![big, empty];
+                    toast::show(
+                        Toast::done("Uploaded notes.txt", "It's in this channel's files."),
+                        cx,
+                    );
+                }
             }
         }
         // Drags held still: the row being moved dimmed, where it would land,

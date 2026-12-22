@@ -10,6 +10,7 @@ pub mod community;
 mod device;
 pub mod discovery;
 mod e2ee;
+pub mod file_list;
 pub mod inbox;
 pub mod local_time;
 mod mentions;

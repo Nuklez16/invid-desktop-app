@@ -71,6 +71,9 @@ pub struct TextView {
     pub last_read: u64,
     /// A message is on its way.
     pub sending: bool,
+    /// The attachment going up and how much of it has gone, in percent:
+    /// `(index in the message's files, percent)`.
+    pub upload: Option<(usize, u8)>,
     pub completed: u64,
     /// Success of the last completed write, independent of unrelated notices.
     pub write_ok: bool,
@@ -613,6 +616,7 @@ struct Open {
     notice: Option<String>,
     loading: bool,
     sending: bool,
+    upload: Option<(usize, u8)>,
     completed: u64,
     write_ok: bool,
 }
@@ -1236,6 +1240,7 @@ impl Text {
                         notice: None,
                         loading: true,
                         sending: false,
+                        upload: None,
                         completed: 0,
                         write_ok: false,
                     });
@@ -1457,6 +1462,7 @@ impl Text {
                     {
                         open.write_ok = result.is_ok();
                         open.sending = false;
+                        open.upload = None;
                         open.completed = open.completed.wrapping_add(1);
                         open.notice = result.err().map(|Fail(text)| text);
                     }
@@ -1677,6 +1683,7 @@ impl Shared {
             has_before: open.before.is_some(),
             last_read: state.reads.get(&channel).copied().unwrap_or_default(),
             sending: open.sending,
+            upload: open.upload,
             completed: open.completed,
             write_ok: open.write_ok,
             can_manage: false,
@@ -2250,7 +2257,26 @@ impl Shared {
         }
         let files = match voice {
             Some(v) => vec![self.media.upload_voice(channel, v.ogg, v.info).await?],
-            None => self.media.upload(channel, paths).await?,
+            None => {
+                let (shared, owned) = (self.clone(), channel.to_owned());
+                let progress: files::Progress = Arc::new(move |index, sent, total| {
+                    let percent = (sent * 100)
+                        .checked_div(total)
+                        .map_or(0, |p| p.min(100) as u8);
+                    {
+                        let mut state = shared.lock();
+                        let Some(open) = state.open.as_mut().filter(|o| o.channel == owned) else {
+                            return;
+                        };
+                        if open.upload == Some((index, percent)) {
+                            return;
+                        }
+                        open.upload = Some((index, percent));
+                    }
+                    shared.publish();
+                });
+                self.media.upload(channel, paths, Some(progress)).await?
+            }
         };
         let ids: Vec<_> = files.iter().map(|f| f.id.clone()).collect();
         let descriptors = Zeroizing::new(
@@ -2630,6 +2656,7 @@ mod tests {
             notice: None,
             loading: false,
             sending: false,
+            upload: None,
             completed: 0,
             write_ok: false,
         };
@@ -2697,6 +2724,7 @@ mod tests {
             notice: None,
             loading: false,
             sending: false,
+            upload: None,
             completed: 0,
             write_ok: false,
         };
