@@ -1368,6 +1368,7 @@ dependencies = [
  "libpulse-binding",
  "libpulse-simple-binding",
  "openh264",
+ "openh264-sys2",
  "secret-service",
  "sha2 0.11.3",
  "wasapi",

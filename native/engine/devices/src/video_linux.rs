@@ -10,12 +10,12 @@
 //! the app's main thread, so it stays out of this crate.
 use crate::{
     Result,
-    encoding::{Control, Pacing, ViewerStatus, fit_height, scale_i420},
+    encoding::{Control, KEYFRAMES, VIEWER_QUEUE, Pacing, QP_COARSEST, QP_FINEST, Quantiser, ViewerStatus, fit_height, scale_i420},
 };
 use openh264::{
     OpenH264API,
     decoder::{Decoder, DecoderConfig},
-    encoder::{BitRate, EncoderConfig, FrameRate, FrameType, Profile, RateControlMode, UsageType},
+    encoder::{BitRate, EncoderConfig, FrameRate, FrameType, Profile, QpRange, RateControlMode, UsageType},
     formats::{YUVSlices, YUVSource},
 };
 use std::{
@@ -139,6 +139,11 @@ impl Decode {
     }
 }
 
+/// How long frames may come without a keyframe arriving whole before the
+/// tile says so, and what it says.
+const STARVED: std::time::Duration = std::time::Duration::from_secs(5);
+const STARVED_TEXT: &str = "No full picture has arrived for 5 seconds. The connection may be too slow for it.";
+
 enum Work {
     Place(Surface),
     Frame(u64, u32, bool, Vec<u8>),
@@ -155,7 +160,7 @@ impl Viewer {
         let presenter = PRESENTER.get().cloned().ok_or("no presenter")?;
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = sync_channel(3);
+        let (tx, rx) = sync_channel(VIEWER_QUEUE);
         let status = Arc::new(ViewerStatus::default());
         let seen = status.clone();
         presenter.place(id, rect);
@@ -166,6 +171,9 @@ impl Viewer {
             // count once a few have come in a row (a lost frame is normal).
             let mut said: Option<String> = None;
             let mut errors = 0u32;
+            // Since when frames have come with none to start from: no
+            // keyframe has arrived whole.
+            let mut starved: Option<Instant> = None;
             for work in rx {
                 match work {
                     Work::Place(rect) => presenter.place(id, rect),
@@ -191,6 +199,9 @@ impl Viewer {
                         }
                         let Some((_, codec)) = &mut decoder else {
                             seen.stalled();
+                            if starved.get_or_insert_with(Instant::now).elapsed() >= STARVED {
+                                report(&*presenter, id, &mut said, Some(STARVED_TEXT.into()));
+                            }
                             continue;
                         };
                         match codec.push(&bytes[5..]) {
@@ -198,6 +209,7 @@ impl Viewer {
                                 presenter.show(id, width, height, codec.pixels.clone());
                                 seen.shown();
                                 errors = 0;
+                                starved = None;
                                 report(&*presenter, id, &mut said, None);
                             }
                             Ok(None) => {}
@@ -236,71 +248,65 @@ pub struct Frame {
     pub keyframe: bool,
 }
 
-/// OpenH264's `SBitrateInfo`, for `SetOption`.
-#[repr(C)]
-struct BitrateInfo {
-    layer: std::os::raw::c_int,
-    bitrate: std::os::raw::c_int,
-}
-/// `ENCODER_OPTION_FRAME_RATE`, `_BITRATE`, `_MAX_BITRATE` and
-/// `SPATIAL_LAYER_ALL` in OpenH264's codec_app_def.h.
-const OPTION_FRAME_RATE: std::os::raw::c_int = 4;
-const OPTION_BITRATE: std::os::raw::c_int = 5;
-const OPTION_MAX_BITRATE: std::os::raw::c_int = 6;
-const ALL_LAYERS: std::os::raw::c_int = 4;
-
-/// One H.264 encoder for frames of one size.
+/// One H.264 encoder for frames of one size, its rate control off: each
+/// frame's QP comes from the [`Quantiser`].
 struct Encode {
     encoder: openh264::encoder::Encoder,
     width: u32,
     height: u32,
+    /// The QP set for the next picture.
+    qp: u8,
 }
 impl Encode {
-    /// Changes the bitrate of a running encoder (one that has encoded a
-    /// picture), without a new IDR. OpenH264 applies it from the next frame.
-    fn set_bitrate(&mut self, bitrate: u32) -> Result<()> {
-        let bitrate = bitrate.clamp(250_000, 6_000_000) as std::os::raw::c_int;
-        for option in [OPTION_MAX_BITRATE, OPTION_BITRATE] {
-            let mut info = BitrateInfo { layer: ALL_LAYERS, bitrate };
-            // SAFETY: the encoder is initialised (it encoded a picture) and
-            // reads an SBitrateInfo for these options, during the call only.
-            let code = unsafe { self.encoder.raw_api().set_option(option, (&raw mut info).cast()) };
-            if code != 0 {
-                return Err("bitrate not changed".into());
-            }
-        }
-        Ok(())
-    }
-    /// The frame rate the rate control budgets for, when pictures are left out.
-    fn set_rate(&mut self, fps: u32) -> Result<()> {
-        let mut rate = fps as f32;
-        // SAFETY: as above; this option reads a float.
-        let code = unsafe { self.encoder.raw_api().set_option(OPTION_FRAME_RATE, (&raw mut rate).cast()) };
-        if code != 0 {
-            return Err("frame rate not changed".into());
-        }
-        Ok(())
-    }
-    /// The next picture an IDR, from the running encoder.
-    fn force_keyframe(&mut self) {
-        self.encoder.force_intra_frame();
-    }
     fn new(width: u32, height: u32, fps: u32, bitrate: u32) -> Result<Self> {
-        if width % 2 != 0 || height % 2 != 0 || !(16..=3840).contains(&width) || !(16..=2160).contains(&height) || !(1..=60).contains(&fps) {
+        if !width.is_multiple_of(2) || !height.is_multiple_of(2) || !(16..=3840).contains(&width) || !(16..=2160).contains(&height) || !(1..=60).contains(&fps) {
             return Err("unsupported video format".into());
         }
         // Constrained baseline, as Windows sends: every receiver's decoder
-        // takes it. Screen content mode keeps text sharp.
+        // takes it. Screen content mode keeps text sharp. OpenH264's rate
+        // control can't keep a keyframe small enough to arrive, so it is
+        // off: the encoder thread sets each frame's QP.
         let config = EncoderConfig::new()
             .profile(Profile::Baseline)
             .usage_type(UsageType::ScreenContentRealTime)
-            .rate_control_mode(RateControlMode::Bitrate)
+            .rate_control_mode(RateControlMode::Off)
             .bitrate(BitRate::from_bps(bitrate.clamp(250_000, 6_000_000)))
             .max_frame_rate(FrameRate::from_hz(fps as f32))
-            // OpenH264 has no adaptive quantisation for screen content.
+            .qp(QpRange::new(QP_FINEST, QP_COARSEST))
+            // OpenH264 has neither for screen content, and says so each time
+            // the QP is set otherwise.
             .adaptive_quantization(false)
+            .background_detection(false)
             .skip_frames(false);
-        Ok(Self { encoder: openh264::encoder::Encoder::with_api_config(api()?, config)?, width, height })
+        let mut encoder = openh264::encoder::Encoder::with_api_config(api()?, config)?;
+        // OpenH264 sets itself up on its first picture: a flat one, never
+        // sent, so that the first picture sent has the QP chosen for it.
+        let (w, h) = (width as usize, height as usize);
+        let flat = vec![128u8; w * h * 3 / 2];
+        encoder.encode(&YUVSlices::new((&flat[..w * h], &flat[w * h..w * h * 5 / 4], &flat[w * h * 5 / 4..]), (w, h), (w, w / 2, w / 2)))?;
+        Ok(Self { encoder, width, height, qp: 0 })
+    }
+    /// The QP for the next picture, on the running encoder (OpenH264 takes
+    /// a layer's QP without starting again).
+    fn set_qp(&mut self, qp: u8) -> Result<()> {
+        if qp == self.qp {
+            return Ok(());
+        }
+        // SAFETY: the encoder is initialised (it encoded a picture). It
+        // copies its parameters out into, and in from, an SEncParamExt,
+        // during the calls only.
+        unsafe {
+            let mut params: openh264_sys2::SEncParamExt = std::mem::zeroed();
+            if self.encoder.raw_api().get_option(openh264_sys2::ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, (&raw mut params).cast()) != 0 {
+                return Err("encoder settings unavailable".into());
+            }
+            params.sSpatialLayers[0].iDLayerQp = std::os::raw::c_int::from(qp);
+            if self.encoder.raw_api().set_option(openh264_sys2::ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, (&raw mut params).cast()) != 0 {
+                return Err("QP not changed".into());
+            }
+        }
+        self.qp = qp;
+        Ok(())
     }
     /// One I420 picture (no padding) in, one access unit (Annex B) out.
     fn push(&mut self, planes: &[u8], timestamp: u32) -> Result<Option<Frame>> {
@@ -319,15 +325,55 @@ impl Encode {
         let bytes = encoded.to_vec();
         Ok((!bytes.is_empty()).then_some(Frame { bytes, timestamp, keyframe }))
     }
+    /// The picture as an IDR within the budget: at the QP the last keyframe
+    /// suggests, then coarser (at most four tries, the last at QP 51).
+    /// `Some((frame, qp, fits))`; `fits` is false only at QP 51.
+    fn keyframe(&mut self, planes: &[u8], timestamp: u32, quantiser: &mut Quantiser) -> Result<Option<(Frame, u8, bool)>> {
+        let pixels = u64::from(self.width) * u64::from(self.height);
+        let mut qp = quantiser.keyframe_qp(pixels);
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            self.set_qp(qp)?;
+            self.encoder.force_intra_frame();
+            let Some(frame) = self.push(planes, timestamp)? else { return Ok(None) };
+            match quantiser.keyframe_tried(qp, frame.bytes.len(), pixels) {
+                Ok(()) => return Ok(Some((frame, qp, true))),
+                Err(None) => return Ok(Some((frame, qp, false))),
+                Err(Some(next)) => {
+                    KEYFRAMES.remade.fetch_add(1, Ordering::Relaxed);
+                    qp = if attempt >= 3 { QP_COARSEST } else { next };
+                }
+            }
+        }
+    }
 }
+
+/// What the encoder made of a picture.
+enum Made {
+    Nothing,
+    Delta(Frame),
+    Keyframe(Frame, u8),
+    /// A keyframe over the budget even at QP 51.
+    TooLarge(Frame, u8),
+}
+
+/// The smallest picture height a keyframe that doesn't fit steps down to,
+/// and how long a smaller picture is kept before the full size is tried
+/// again.
+const SHRINK_FLOOR: u32 = 360;
+const SHRINK_FOR: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The share's encoder thread, as on Windows: samples are `[1, width (LE),
 /// height (LE), I420…]`; frames come out with a 5-byte header (width and
 /// height big-endian, fps as chosen). `control` carries the quality ladder's
 /// bitrate, frame rate and height and keyframe requests; [`Pacing`] decides
 /// when a new encoder is made (a size change, and every 2 s on a server
-/// without keyframe requests) and when an IDR is forced instead. Bitrate
-/// and frame rate change on the running encoder.
+/// without keyframe requests) and when an IDR is forced instead. The
+/// [`Quantiser`] keeps every frame within the keyframe budget: a delta
+/// frame over it is made again as a keyframe, and a keyframe over it even
+/// at QP 51 makes the picture smaller (3/4 of its height, down to 360p)
+/// for 30 s.
 pub struct Encoder(SyncSender<(Arc<Vec<u8>>, u32)>);
 impl Encoder {
     pub fn start(
@@ -342,6 +388,9 @@ impl Encoder {
         std::thread::Builder::new().name("invid-encode".into()).spawn(move || {
             let mut encoder: Option<Encode> = None;
             let mut pacing = Pacing::default();
+            let mut quantiser = Quantiser::new(cap, fps);
+            let (mut rate_bps, mut rate_fps) = (cap, fps);
+            let mut shrink: Option<(u32, Instant)> = None;
             for (sample, time) in rx {
                 if sample.len() <= 9 || sample[0] != 1 {
                     continue;
@@ -349,8 +398,17 @@ impl Encoder {
                 let w = u32::from_le_bytes(sample[1..5].try_into().unwrap());
                 let h = u32::from_le_bytes(sample[5..9].try_into().unwrap());
                 control.set_source_height(h);
-                let (tw, th) = fit_height((w, h), control.targets().height);
                 let now = Instant::now();
+                let mut tallest = control.targets().height;
+                match shrink {
+                    Some((_, until)) if now >= until => {
+                        shrink = None;
+                        KEYFRAMES.shrunk_to.store(0, Ordering::Relaxed);
+                    }
+                    Some((height, _)) => tallest = if tallest == 0 { height } else { tallest.min(height) },
+                    None => {}
+                }
+                let (tw, th) = fit_height((w, h), tallest);
                 let plan = pacing.plan(now, (tw, th), time, fps, cap, &control);
                 if plan.skip {
                     continue;
@@ -363,48 +421,85 @@ impl Encoder {
                     scaled = smaller;
                     &scaled[..]
                 };
-                if plan.rebuild || encoder.is_none() {
-                    match Encode::new(tw, th, plan.fps.unwrap_or(fps), plan.bitrate.unwrap_or(cap)) {
+                rate_bps = plan.bitrate.unwrap_or(rate_bps);
+                rate_fps = plan.fps.unwrap_or(rate_fps);
+                quantiser.set_rate(rate_bps, rate_fps);
+                let fresh = plan.rebuild || encoder.is_none();
+                if fresh {
+                    match Encode::new(tw, th, rate_fps, rate_bps) {
                         Ok(codec) => encoder = Some(codec),
                         Err(error) => {
                             output(Err(error));
                             break;
                         }
                     }
-                } else if let Some(codec) = encoder.as_mut() {
-                    if let Some(bitrate) = plan.bitrate
-                        && codec.set_bitrate(bitrate).is_err()
-                    {
-                        pacing.rebuild_next();
-                    }
-                    if let Some(rate) = plan.fps {
-                        let _ = codec.set_rate(rate);
-                    }
-                    if plan.force {
-                        codec.force_keyframe();
-                    }
                 }
-                match encoder.as_mut().unwrap().push(planes, time) {
-                    Ok(Some(mut frame)) => {
-                        if frame.keyframe {
-                            pacing.keyframe(now);
+                let codec = encoder.as_mut().unwrap();
+                let made = if fresh || plan.force {
+                    codec.keyframe(planes, time, &mut quantiser)
+                } else {
+                    let delta_qp = quantiser.delta_qp();
+                    codec.set_qp(delta_qp).and_then(|()| codec.push(planes, time)).and_then(|frame| match frame {
+                        None => Ok(None),
+                        Some(frame) if !frame.keyframe && quantiser.delta_made(frame.bytes.len()) => Ok(Some((frame, delta_qp, true))),
+                        // The encoder's own keyframe (a new scene) that fits.
+                        Some(frame) if frame.keyframe && frame.bytes.len() <= quantiser.budget() => {
+                            let pixels = u64::from(tw) * u64::from(th);
+                            let _ = quantiser.keyframe_tried(delta_qp, frame.bytes.len(), pixels);
+                            Ok(Some((frame, delta_qp, true)))
                         }
-                        let (w, h) = (tw, th);
-                        let mut payload = Vec::with_capacity(5 + frame.bytes.len());
-                        payload.extend_from_slice(&(w as u16).to_be_bytes());
-                        payload.extend_from_slice(&(h as u16).to_be_bytes());
-                        payload.push(fps as u8);
-                        payload.append(&mut frame.bytes);
-                        frame.bytes = payload;
-                        if !output(Ok(frame)) {
-                            break;
+                        // Too large to arrive: the same picture as a keyframe
+                        // that fits.
+                        Some(_) => {
+                            KEYFRAMES.remade.fetch_add(1, Ordering::Relaxed);
+                            codec.keyframe(planes, time, &mut quantiser)
                         }
+                    })
+                }
+                .map(|made| match made {
+                    None => Made::Nothing,
+                    Some((frame, qp, true)) if frame.keyframe => Made::Keyframe(frame, qp),
+                    Some((frame, _, true)) => Made::Delta(frame),
+                    Some((frame, qp, false)) => Made::TooLarge(frame, qp),
+                });
+                let mut frame = match made {
+                    Ok(Made::Nothing) => continue,
+                    Ok(Made::Delta(frame)) => frame,
+                    Ok(Made::TooLarge(frame, qp)) if th * 3 / 4 < SHRINK_FLOOR => {
+                        // As small as it goes: send it all the same.
+                        quantiser.keyframe_sent(qp, frame.bytes.len());
+                        KEYFRAMES.sent(frame.bytes.len(), qp);
+                        pacing.keyframe(now);
+                        frame
                     }
-                    Ok(None) => {}
+                    Ok(Made::TooLarge(..)) => {
+                        // A smaller picture from the next one; this one is
+                        // left out (nothing after it can follow it).
+                        let height = (th * 3 / 4) & !1;
+                        shrink = Some((height, now + SHRINK_FOR));
+                        KEYFRAMES.shrunk_to.store(height, Ordering::Relaxed);
+                        pacing.rebuild_next();
+                        continue;
+                    }
+                    Ok(Made::Keyframe(frame, qp)) => {
+                        quantiser.keyframe_sent(qp, frame.bytes.len());
+                        KEYFRAMES.sent(frame.bytes.len(), qp);
+                        pacing.keyframe(now);
+                        frame
+                    }
                     Err(error) => {
                         output(Err(error));
                         break;
                     }
+                };
+                let mut payload = Vec::with_capacity(5 + frame.bytes.len());
+                payload.extend_from_slice(&(tw as u16).to_be_bytes());
+                payload.extend_from_slice(&(th as u16).to_be_bytes());
+                payload.push(fps as u8);
+                payload.append(&mut frame.bytes);
+                frame.bytes = payload;
+                if !output(Ok(frame)) {
+                    break;
                 }
             }
         })?;
@@ -428,6 +523,121 @@ mod tests {
         fn close(&self, _: u64) {}
         fn failed(&self, _: u64, why: Option<&str>) {
             self.0.lock().unwrap().push(why.map(str::to_owned));
+        }
+    }
+
+    /// The luma PSNR of a decoded picture against the source, in dB.
+    fn psnr(decoded: &openh264::decoder::DecodedYUV<'_>, source: &[u8], w: usize, h: usize) -> f64 {
+        let (stride, _, _) = decoded.strides();
+        let y = decoded.y();
+        let mut sum = 0f64;
+        for row in 0..h {
+            for col in 0..w {
+                let d = f64::from(y[row * stride + col]) - f64::from(source[row * w + col]);
+                sum += d * d;
+            }
+        }
+        10. * (255f64 * 255. / (sum / (w * h) as f64).max(1e-9)).log10()
+    }
+
+    /// The first keyframe OpenH264's own rate control makes of `picture`,
+    /// as the encoder was set before: how large keyframes were.
+    fn keyframe_as_before(picture: &[u8], (w, h): (usize, usize), fps: u32, bitrate: u32) -> usize {
+        let config = EncoderConfig::new()
+            .profile(Profile::Baseline)
+            .usage_type(UsageType::ScreenContentRealTime)
+            .rate_control_mode(RateControlMode::Bitrate)
+            .bitrate(BitRate::from_bps(bitrate))
+            .max_frame_rate(FrameRate::from_hz(fps as f32))
+            .adaptive_quantization(false)
+            .skip_frames(false);
+        let mut encoder = openh264::encoder::Encoder::with_api_config(api().unwrap(), config).unwrap();
+        let source = YUVSlices::new((&picture[..w * h], &picture[w * h..w * h * 5 / 4], &picture[w * h * 5 / 4..]), (w, h), (w, w / 2, w / 2));
+        encoder.encode(&source).unwrap().to_vec().len()
+    }
+
+    /// Each share setting's keyframes on a detailed screen, through the
+    /// encoder thread: every frame within the budget, the first a keyframe
+    /// that decodes, and the picture's detail back within about a second.
+    /// Needs INVID_OPENH264 (Cisco's OpenH264 2.7.0); skips without it.
+    #[test]
+    fn keyframes_of_a_detailed_screen_fit_every_setting() {
+        let Some(library) = std::env::var_os("INVID_OPENH264") else {
+            eprintln!("skipped: INVID_OPENH264 names Cisco's OpenH264 2.7.0");
+            return;
+        };
+        set_codec_library(library.into());
+        // As core's Choice::bitrate: 720p and 1080p at 15, 30 and 60 fps.
+        let settings = [
+            (720u32, 15u32, 1_500_000u32),
+            (720, 30, 2_500_000),
+            (720, 60, 3_500_000),
+            (1080, 15, 2_500_000),
+            (1080, 30, 4_000_000),
+            (1080, 60, 6_000_000),
+        ];
+        // A 1440p screen as the 1080p settings send it: scaled down, its
+        // text denser.
+        let big = crate::encoding::detailed_screen(2560, 1440, 0);
+        let scaled = scale_i420(&big, (2560, 1440), (1920, 1080)).unwrap();
+        for (source, (height, fps, bitrate)) in settings.iter().map(|s| ("screen", *s)).chain([("1440p screen", (1080, 30, 4_000_000))]) {
+            let (w, h) = ((height * 16).div_ceil(9), height);
+            let pictures: Vec<Vec<u8>> = (0..4u32)
+                .map(|i| if source == "screen" { crate::encoding::detailed_screen(w, h, i * 15) } else { scaled.clone() })
+                .collect();
+            let before = keyframe_as_before(&pictures[0], (w as usize, h as usize), fps, bitrate);
+            let control = Arc::new(Control::default());
+            let (tx, rx) = std::sync::mpsc::channel();
+            let encoder = Encoder::start(fps, bitrate, control.clone(), move |frame| tx.send(frame.unwrap()).is_ok()).unwrap();
+            let mut decoder = Decoder::with_api_config(api().unwrap(), DecoderConfig::new()).unwrap();
+            let budget = crate::encoding::keyframe_budget(bitrate);
+            let (mut keyframes, mut largest_delta, mut first_psnr, mut last_psnr, mut total) = (Vec::new(), 0, 0., 0., 0usize);
+            let started = Instant::now();
+            for i in 0..90u32 {
+                if i == 60 {
+                    control.request_keyframe();
+                }
+                let picture = &pictures[(i / 30) as usize % 4];
+                let mut sample = vec![1u8];
+                sample.extend(w.to_le_bytes());
+                sample.extend(h.to_le_bytes());
+                sample.extend_from_slice(picture);
+                encoder.push(Arc::new(sample), i * 90_000 / fps);
+                let frame = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("a frame");
+                let bytes = frame.bytes.len() - 5;
+                total += bytes;
+                assert!(bytes <= budget, "{source} {height}p{fps}: frame {i} is {bytes} bytes, over {budget}");
+                if i == 0 {
+                    assert!(frame.keyframe, "the first frame is a keyframe");
+                }
+                if frame.keyframe {
+                    keyframes.push(bytes);
+                } else {
+                    largest_delta = largest_delta.max(bytes);
+                }
+                let decoded = decoder.decode(&frame.bytes[5..]).unwrap().expect("a picture");
+                let quality = psnr(&decoded, picture, w as usize, h as usize);
+                if i == 0 {
+                    first_psnr = quality;
+                }
+                if i == 29 {
+                    last_psnr = quality;
+                }
+            }
+            let took = started.elapsed() / 90;
+            println!(
+                "KEYFRAMES | {source} {height}p{fps} {} kbps | before: {} kB | now: {:?} kB (budget {} kB), largest delta {} kB, {} kbps | luma PSNR {first_psnr:.1} dB at the keyframe, {last_psnr:.1} dB a second on | {} ms a frame",
+                bitrate / 1000,
+                before.div_ceil(1000),
+                keyframes.iter().map(|b| b.div_ceil(1000)).collect::<Vec<_>>(),
+                budget / 1000,
+                largest_delta.div_ceil(1000),
+                total as u64 * 8 * u64::from(fps) / 90 / 1000,
+                took.as_millis()
+            );
+            assert!(keyframes.len() >= 2, "the requested keyframe came: {keyframes:?}");
+            // Delta frames bring the detail back.
+            assert!(last_psnr > first_psnr + 3., "{first_psnr:.1} dB, then {last_psnr:.1} dB");
         }
     }
 

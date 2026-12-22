@@ -392,7 +392,7 @@ pub fn has_frame_sink() -> bool {
 
 impl Viewer {
     pub fn open(rect: Surface) -> Result<Self> {
-        let (tx, rx) = sync_channel(3);
+        let (tx, rx) = sync_channel(crate::encoding::VIEWER_QUEUE);
         let status = Arc::new(ViewerStatus::default());
         let seen = status.clone();
         let trace = cfg!(debug_assertions) && std::env::var_os("INVID_TRACE_VIEWER").is_some();
