@@ -278,6 +278,9 @@ pub struct Voice {
     pub server_muted: bool,
     /// This device's microphone is sending speech.
     pub talking: bool,
+    /// Push to talk is on: the key is held, or latched on by a press when
+    /// it works as a switch (`AudioPrefs::ptt_toggle`).
+    pub ptt_open: bool,
     /// Other people heard speaking now.
     pub speaking: Vec<u64>,
     /// The last thing that went wrong, in words for the person.
@@ -408,6 +411,35 @@ fn peers_declared(members: &[Member], me: u64, channel: &str, cap: &str) -> bool
 
 /// Whether everyone else in `channel` declared `voice.red`, so RED sent
 /// there can be read by all who hear it.
+/// What a push-to-talk key event leaves the microphone at. Held (`toggle`
+/// off) it follows the key; as a switch each press flips it and the release
+/// changes nothing. None (the shortcut was revoked) always closes it.
+fn latch(toggle: bool, now: Option<bool>, key: Option<bool>) -> Option<bool> {
+    match key {
+        Some(true) if toggle => Some(now != Some(true)),
+        Some(false) if toggle => now,
+        other => other,
+    }
+}
+
+#[test]
+fn a_push_to_talk_switch_flips_on_each_press_and_ignores_the_release() {
+    // Held: the key's own state.
+    assert_eq!(latch(false, None, Some(true)), Some(true));
+    assert_eq!(latch(false, Some(true), Some(false)), Some(false));
+    // A switch: on, stays on over the release, off on the next press.
+    let on = latch(true, None, Some(true));
+    assert_eq!(on, Some(true));
+    assert_eq!(latch(true, on, Some(false)), on);
+    let off = latch(true, on, Some(true));
+    assert_eq!(off, Some(false));
+    assert_eq!(latch(true, off, Some(false)), off);
+    assert_eq!(latch(true, off, Some(true)), Some(true));
+    // Muting and the like drop it (None); the release after that opens nothing.
+    assert_eq!(latch(true, None, Some(false)), None);
+    assert_eq!(latch(true, on, None), None);
+}
+
 fn red_peers(members: &[Member], me: u64, channel: &str) -> bool {
     peers_declared(members, me, channel, RED)
 }
@@ -527,6 +559,7 @@ impl Session<'_> {
         self.refresh_share();
         self.tell_watching()?;
         self.view.voice.back.pending = self.rejoin.is_some() || self.rejoining.is_some();
+        self.view.voice.ptt_open = self.hold == Some(true);
         let update = if self.settling.is_some() {
             Update::Synchronising
         } else {
@@ -1339,6 +1372,7 @@ impl Session<'_> {
                 }
                 if self.view.voice.audio.activation != audio.activation
                     || self.view.voice.audio.ptt_key != audio.ptt_key
+                    || self.view.voice.audio.ptt_toggle != audio.ptt_toggle
                 {
                     self.hold = None;
                 }
@@ -2574,8 +2608,12 @@ impl Connected {
                         let next = *held.borrow_and_update();
                         let v = &session.view.voice;
                         if v.audio.activation == crate::audio_profile::Activation::Ptt && v.secured && !v.joining && !v.muted && !v.deafened && !v.server_muted && session.settling.is_none() && v.channel.as_deref().and_then(|id| session.row(id)).is_some_and(|(_,talk)|talk) {
-                            session.hold = next;
-                            session.reconfigure()?;
+                            let hold = latch(v.audio.ptt_toggle, session.hold, next);
+                            if session.hold != hold {
+                                session.hold = hold;
+                                session.reconfigure()?;
+                                session.publish()?;
+                            }
                         }
                     }
                     record = records.recv() => match record {

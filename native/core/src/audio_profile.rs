@@ -108,6 +108,9 @@ pub struct AudioPrefs {
     pub auto_gain_control: bool,
     pub activation: Activation,
     pub ptt_key: String,
+    /// The push-to-talk key switches the microphone on with one press and
+    /// off with the next, instead of being held. Older saves have none.
+    pub ptt_toggle: bool,
     pub ptt_release_ms: u16,
     pub voice_release_ms: u16,
     /// dB, the voice activation threshold.
@@ -144,6 +147,7 @@ impl Default for AudioPrefs {
             auto_gain_control: true,
             activation: Activation::Voice,
             ptt_key: String::new(),
+            ptt_toggle: false,
             ptt_release_ms: 200,
             voice_release_ms: 500,
             sensitivity: -45,

@@ -654,12 +654,20 @@ impl VoiceSession {
             HotkeyAction::PushToTalk => {
                 if voice.audio.activation == Activation::Ptt {
                     self.push_to_talk(Some(pressed));
+                    // As a switch each press flips it and the release does
+                    // nothing; the core keeps the state (`ptt_open`).
+                    let on = match (voice.audio.ptt_toggle, pressed) {
+                        (false, _) => Some(pressed),
+                        (true, true) => Some(!voice.ptt_open),
+                        (true, false) => None,
+                    };
                     // No click while muted, as 1.0.0.
                     if let Some(s) = &self.sounds
+                        && let Some(on) = on
                         && !self.quiet
                         && !voice.muted
                     {
-                        s.play(if pressed { "ptt_on" } else { "ptt_off" });
+                        s.play(if on { "ptt_on" } else { "ptt_off" });
                     }
                 }
             }
