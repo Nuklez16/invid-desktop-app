@@ -2313,7 +2313,7 @@ impl Connected {
         }
         session
             .moderation
-            .log_start(&mut session.view, session.hello);
+            .log_start(&mut session.view, session.hello, self.log.take());
         session.view.voice.server_muted =
             (session.view.members.iter()).any(|m| m.id == me && m.server_muted);
         session.away.restore(&mut session.view.voice);
@@ -2397,6 +2397,14 @@ impl Connected {
         .await;
         // How to come back if this session is reopened.
         self.kept = Some((session.view.voice.muted, session.view.voice.deafened));
+        if let Err(error) = &result {
+            session.moderation.log_end(&mut session.view, error);
+        }
+        self.log = Some(crate::moderation::Carried::from_view(
+            &session.view,
+            &session.server,
+            result.as_ref().err(),
+        ));
         let asked_password = session.asked_password.take();
         self.rejoin_password = match (&session.view.voice.channel, &session.asked) {
             (Some(_), _) => session.password.take().map(|(_, p)| p),

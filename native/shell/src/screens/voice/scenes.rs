@@ -35,6 +35,7 @@ pub const SCENES: &[&str] = &[
     "voice-channel-description",
     "voice-channel-full",
     "voice-log",
+    "voice-log-server",
     "voice-files-uploading",
     "voice-files-finishing",
     "voice-files-queued",
@@ -829,6 +830,7 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
         | "voice-channel-description"
         | "voice-channel-full"
         | "voice-log"
+        | "voice-log-server"
         | "voice-files-uploading"
         | "voice-files-finishing"
         | "voice-files-queued"
@@ -849,7 +851,7 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                 "voice-channel-info" => (ANA, 94),
                 "voice-channel-description" => (BEN, 94),
                 "voice-channel-full" => (CARA, 96),
-                "voice-log" => (ANA, 96),
+                "voice-log" | "voice-log-server" => (ANA, 96),
                 "voice-files-uploading"
                 | "voice-files-finishing"
                 | "voice-files-queued"
@@ -900,6 +902,14 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                     view.text.channel = Some("duo".into());
                     view.voice.channel = Some("lobby".into());
                     log_badge(&mut view, 3);
+                }
+                "voice-log-server" => {
+                    people(
+                        &mut view,
+                        &[(ANA, "ana", lobby), (BEN, "ben", None)],
+                        &[ANA],
+                    );
+                    view.board.log.entries = Arc::new(super::fixtures::server_log());
                 }
                 "voice-log" => {
                     people(
@@ -1056,6 +1066,7 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
                     | "voice-category-folded"
                     | "voice-channel-info"
                     | "voice-log"
+                    | "voice-log-server"
                     | "voice-share-ended"
                     | "voice-old-server"
                     | "voice-channel-drag"
@@ -1536,6 +1547,11 @@ pub fn arrange(state: &str, screen: &Entity<VoiceScreen>, window: &mut Window, c
             Toast::danger("Couldn't join the channel", "This channel is full."),
             cx,
         ),
+        // Every kind shown, the server's own lines and how people went.
+        "voice-log-server" => s.chat().update(cx, |c, cx| {
+            c.log_prefs.hidden.clear();
+            c.open_panel(Panel::Log, cx);
+        }),
         "voice-log" => s.chat().update(cx, |c, cx| {
             use invid_core::moderation::LogKind;
             c.open_panel(Panel::Log, cx);

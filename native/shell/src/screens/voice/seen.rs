@@ -1,8 +1,9 @@
 //! What the screens have already told from the view. The core numbers the
-//! things it tells once (alerts, results, pokes, Server log entries, Watch
-//! together's notices and refusals) from 1 again on every connection, a
-//! reconnect included, so the last number seen only means something with
-//! the connection it came from (`Voice::connection`).
+//! things it tells once (alerts, results, pokes, Watch together's notices
+//! and refusals) from 1 again on every connection, a reconnect included, so
+//! the last number seen only means something with the connection it came
+//! from (`Voice::connection`). The Server log is the exception: a reconnect
+//! to the same server carries it on, numbers and all (`ServerLog::source`).
 
 /// The last number taken, and the connection it is from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

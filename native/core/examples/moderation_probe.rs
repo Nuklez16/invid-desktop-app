@@ -770,6 +770,17 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
         other => panic!("expected a kick, got {other:?}"),
     }
     println!("Kicked");
+    // A server that says how people went (`member.gone`) names who kicked
+    // them and why; others only show that they disconnected.
+    let gone = a.view.community.server.has("member.gone");
+    eprintln!("The server lists member.gone: {gone}");
+    let kicked = |line: &str| {
+        if gone {
+            line.starts_with("probe12 was kicked by ") && line.ends_with(": bye")
+        } else {
+            line == "probe12 disconnected"
+        }
+    };
     a.until("presence and server log entries", 20, |view| {
         view.board.log.entries.iter().any(|entry| {
             entry.kind == LogKind::Status && entry.line(0) == "probe13 was muted by an admin"
@@ -778,9 +789,26 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
             .log
             .entries
             .iter()
-            .any(|entry| entry.kind == LogKind::People && entry.line(0) == "probe12 disconnected")
+            .any(|entry| entry.kind == LogKind::People && kicked(&entry.line(0)))
     })
     .await?;
+    if gone {
+        a.until("the kicked member's presence", 20, |v| {
+            !v.members.iter().any(|m| m.id == victim)
+        })
+        .await?;
+        let lines: Vec<_> = a.view.board.log.entries.iter().map(|e| e.line(0)).collect();
+        assert!(
+            !lines.iter().any(|l| l == "probe12 disconnected"),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "probe12 was kicked by probe11: bye"),
+            "{lines:?}"
+        );
+    }
     println!("Logged");
     // Someone who simply leaves (closes the app) is logged too.
     c.feed.disconnect().await?;
@@ -792,6 +820,17 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
             .any(|entry| entry.kind == LogKind::People && entry.line(0) == "probe13 disconnected")
     })
     .await?;
+    if gone {
+        // The presence after `member.gone` adds no second line.
+        a.until("the leaver's presence", 20, |v| {
+            !v.members.iter().any(|m| m.id == third)
+        })
+        .await?;
+        let count = (a.view.board.log.entries.iter())
+            .filter(|e| e.line(0) == "probe13 disconnected")
+            .count();
+        assert_eq!(count, 1);
+    }
     println!("Left");
     a.feed.disconnect().await?;
     Ok(())

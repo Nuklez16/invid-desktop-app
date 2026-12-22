@@ -642,7 +642,7 @@ fn threads(view: &View, cx: &mut Context<Chat>) -> AnyElement {
     }
 }
 
-/// The Server log's muted mark and options button with its menu: the four
+/// The Server log's muted mark and options button with its menu: the five
 /// filters, Mute the feed and Clear the log.
 fn log_options(chat: &Chat, cx: &mut Context<Chat>) -> Vec<AnyElement> {
     use crate::ui::{MenuRow, Popover, menu_rule, popover::Placement, popover_surface};
@@ -792,6 +792,7 @@ fn log(chat: &Chat, view: &View) -> AnyElement {
                 LogKind::Moves => gpui::rgb(0x5b8def),
                 LogKind::Status => gpui::rgb(0xf0a73a),
                 LogKind::Files => gpui::rgb(0xa77bf3),
+                LogKind::Server => theme::ACCENT_TEXT,
             };
             // `.vlogline__text`: the name bold in the text colour, then
             // the rest ("You are away" for oneself).
