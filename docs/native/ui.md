@@ -80,7 +80,8 @@ Call `ui::init(cx)` once, after `Application::with_assets(Assets)`.
 | `ConfirmDialog::new(id, Confirm, on_close, on_confirm)` | delete confirmations; `.busy(b)` |
 | `toast::show(Toast::info/danger/done(..).action(..), cx)` | one at a time, 5s (8s with a button) |
 | `Lightbox::new(id, picture, on_close)` | the photo viewer's frame |
-| `profile_card::show(opener, id, name, status, avatar, click, w, cx)` | a person's card from their name, toggled by its opener; `hover` reads it ahead. Lookups go through the `profile_card::Directory` global that `main.rs` sets |
+| `profile_card::show(opener, Person, click, w, cx)` | a person's card from their name, toggled by its opener; `hover` reads it ahead. Lookups go through the `profile_card::Directory` global that `main.rs` sets |
+| `StatusLine` | a custom status: `.element()` in one line, `.wrapped()` whole, `.emoji()` alone; made by `voice::status::line` |
 | `Scrollbar::new(id, &scroll_handle)` / `Scrollbar::list(id, &list_state)` | overlay scrollbar; place in a relative parent beside the scroller |
 | `Spinner`, `Busy::new(label)`, `Alert`, `EmptyState` | status pieces |
 | `Spaced`, `overline(text)`, `display_title(text)` | letter-spaced text (GPUI has no letter-spacing) |
