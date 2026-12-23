@@ -4132,6 +4132,7 @@ dependencies = [
  "tempfile",
  "tray-icon",
  "unicode-segmentation",
+ "wayland-client",
  "windows-registry",
  "x11rb",
  "zeroize",

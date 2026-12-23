@@ -155,11 +155,13 @@ pub enum HotkeyAction {
     ToggleShare,
     ToggleAway,
     Disconnect,
+    /// Turns the overlay's setting on or off (`Overlay::on`).
+    ToggleOverlay,
 }
 
 impl HotkeyAction {
-    /// Every action, in 1.0.0's order.
-    pub const ALL: [Self; 13] = [
+    /// Every action, in 1.0.0's order, then those added since.
+    pub const ALL: [Self; 14] = [
         Self::PushToTalk,
         Self::PushToMute,
         Self::ToggleMute,
@@ -173,6 +175,7 @@ impl HotkeyAction {
         Self::ToggleShare,
         Self::ToggleAway,
         Self::Disconnect,
+        Self::ToggleOverlay,
     ];
 
     /// The id 1.0.0 stored it under.
@@ -191,6 +194,7 @@ impl HotkeyAction {
             Self::ToggleShare => "toggle_share",
             Self::ToggleAway => "toggle_away",
             Self::Disconnect => "disconnect",
+            Self::ToggleOverlay => "toggle_overlay",
         }
     }
 
@@ -210,6 +214,7 @@ impl HotkeyAction {
             Self::ToggleShare => "Open screen share, or stop sharing",
             Self::ToggleAway => "Go away or come back",
             Self::Disconnect => "Disconnect from the server",
+            Self::ToggleOverlay => "Show or hide overlay",
         }
     }
 
@@ -251,6 +256,126 @@ fn keys_form(keys: &str) -> bool {
             .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
+/// The corner of the screen the overlay sits in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OverlayCorner {
+    #[default]
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl OverlayCorner {
+    pub const ALL: [Self; 4] = [
+        Self::TopLeft,
+        Self::TopRight,
+        Self::BottomLeft,
+        Self::BottomRight,
+    ];
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::TopLeft => "top_left",
+            Self::TopRight => "top_right",
+            Self::BottomLeft => "bottom_left",
+            Self::BottomRight => "bottom_right",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TopLeft => "Top left",
+            Self::TopRight => "Top right",
+            Self::BottomLeft => "Bottom left",
+            Self::BottomRight => "Bottom right",
+        }
+    }
+}
+
+/// How large the overlay is drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OverlaySize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl OverlaySize {
+    pub const ALL: [Self; 3] = [Self::Small, Self::Medium, Self::Large];
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Medium => "medium",
+            Self::Large => "large",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Small => "Small",
+            Self::Medium => "Medium",
+            Self::Large => "Large",
+        }
+    }
+}
+
+/// The overlay: who is talking in this person's voice channel, over other
+/// windows. Versions before 1.10.0 don't know it, and drop it when they save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Overlay {
+    pub on: bool,
+    pub corner: OverlayCorner,
+    pub size: OverlaySize,
+    /// In percent, from [`Overlay::FAINTEST`] to 100.
+    pub opacity: u8,
+    /// Leaves out people who aren't talking.
+    pub only_talking: bool,
+}
+
+impl Default for Overlay {
+    fn default() -> Self {
+        Self {
+            on: false,
+            corner: OverlayCorner::default(),
+            size: OverlaySize::default(),
+            opacity: 90,
+            only_talking: false,
+        }
+    }
+}
+
+impl Overlay {
+    /// The lowest opacity, so it can't be made invisible by accident.
+    pub const FAINTEST: u8 = 20;
+
+    fn from_json(value: &Value) -> Self {
+        let d = Self::default();
+        Self {
+            on: value["on"].as_bool().unwrap_or(d.on),
+            corner: OverlayCorner::ALL
+                .into_iter()
+                .find(|c| value["corner"] == c.id())
+                .unwrap_or(d.corner),
+            size: OverlaySize::ALL
+                .into_iter()
+                .find(|s| value["size"] == s.id())
+                .unwrap_or(d.size),
+            opacity: value["opacity"]
+                .as_u64()
+                .map_or(d.opacity, |o| o.clamp(u64::from(Self::FAINTEST), 100) as u8),
+            only_talking: value["onlyTalking"].as_bool().unwrap_or(d.only_talking),
+        }
+    }
+
+    fn to_json(self) -> Value {
+        json!({"on": self.on, "corner": self.corner.id(), "size": self.size.id(),
+            "opacity": self.opacity.clamp(Self::FAINTEST, 100), "onlyTalking": self.only_talking})
+    }
+}
+
 /// The voice settings 1.0.0 kept in `invid.voice.prefs` that the native
 /// audio settings (`audio_profile`) do not already hold.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -286,6 +411,7 @@ pub struct VoiceSettings {
     /// The voice engine's timing figures are shown in Voice audio and
     /// added to Copy diagnostics (1.0.0's `developerStats`).
     pub developer_stats: bool,
+    pub overlay: Overlay,
 }
 
 impl Default for VoiceSettings {
@@ -305,6 +431,7 @@ impl Default for VoiceSettings {
             group_by_role: false,
             away_message: String::new(),
             developer_stats: false,
+            overlay: Overlay::default(),
         }
     }
 }
@@ -361,6 +488,7 @@ impl VoiceSettings {
                 .map(|t| crate::inbox::display_text(t.trim(), crate::community::AWAY_MAX))
                 .unwrap_or_default(),
             developer_stats: flag("developerStats", false),
+            overlay: Overlay::from_json(&value["overlay"]),
         }
     }
 
@@ -378,6 +506,7 @@ impl VoiceSettings {
             "showLog": self.show_log, "showUsers": self.show_users,
             "membersGroup": if self.group_by_role { "role" } else { "status" },
             "awayMessage": self.away_message, "developerStats": self.developer_stats,
+            "overlay": self.overlay.to_json(),
         }));
         let hotkeys: Vec<Value> = clean
             .hotkeys
@@ -391,6 +520,7 @@ impl VoiceSettings {
             "showLog": clean.show_log, "showUsers": clean.show_users,
             "membersGroup": if clean.group_by_role { "role" } else { "status" },
             "awayMessage": clean.away_message, "developerStats": clean.developer_stats,
+            "overlay": clean.overlay.to_json(),
         })
     }
 
@@ -564,6 +694,42 @@ mod tests {
     }
 
     #[test]
+    fn the_overlay_starts_off_and_its_choices_round_trip() {
+        // Settings saved before the overlay existed.
+        let old = VoiceSettings::from_json(&json!({"rememberMute": false}));
+        assert_eq!(old.overlay, Overlay::default());
+        assert!(!old.overlay.on && !old.overlay.only_talking);
+        assert_eq!(old.overlay.corner, OverlayCorner::TopLeft);
+        assert_eq!(old.overlay.size, OverlaySize::Medium);
+        for corner in OverlayCorner::ALL {
+            for size in OverlaySize::ALL {
+                let mut s = old.clone();
+                s.overlay = Overlay {
+                    on: true,
+                    corner,
+                    size,
+                    opacity: 45,
+                    only_talking: true,
+                };
+                assert_eq!(VoiceSettings::from_json(&s.to_json()), s);
+            }
+        }
+        // Each odd field is its default; the others are kept.
+        let odd = VoiceSettings::from_json(&json!({"overlay": {"on": true, "corner": "middle",
+            "size": 3, "opacity": 0, "onlyTalking": "yes"}}));
+        assert_eq!(
+            odd.overlay,
+            Overlay {
+                on: true,
+                opacity: Overlay::FAINTEST,
+                ..Default::default()
+            }
+        );
+        let junk = VoiceSettings::from_json(&json!({"overlay": 7}));
+        assert_eq!(junk.overlay, Overlay::default());
+    }
+
+    #[test]
     fn notification_settings_read_as_1_0_0_cleaned_them() {
         let read = ServerNotify::from_json(&json!({"level":"all","suppressEveryone":true,
             "suppressRoles":"yes","muted":false,"channels":{
@@ -615,7 +781,7 @@ mod tests {
         assert_eq!(edit.keys_for(HotkeyAction::Disconnect), None);
         assert_eq!(edit.keys_for(HotkeyAction::VolumeUp), Some("Alt+ArrowUp"));
         assert_eq!(edit.keys_for(HotkeyAction::VolumeDown), None);
-        assert_eq!(HotkeyAction::ALL.len(), 13);
+        assert_eq!(HotkeyAction::ALL.len(), 14);
         for action in HotkeyAction::ALL {
             assert_eq!(HotkeyAction::from_id(action.id()), Some(action));
         }

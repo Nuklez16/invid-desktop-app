@@ -29,10 +29,11 @@ use invid_core::{
 use std::collections::HashMap;
 use std::time::Duration;
 
+/// The ring round a 24px picture while its person speaks.
 #[derive(IntoElement)]
-struct SpeakingRing {
-    in_channel: bool,
-    speaking: bool,
+pub(super) struct SpeakingRing {
+    pub in_channel: bool,
+    pub speaking: bool,
 }
 
 impl RenderOnce for SpeakingRing {
