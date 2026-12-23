@@ -1,6 +1,6 @@
 //! The voice tabs of Settings (`VoiceSettings.tsx`, `DeveloperStats.tsx`):
 //! Voice audio (with Troubleshooting and the developer figures), Voice
-//! sounds, Hotkeys, Away, Notifications and Security. The Settings dialog's
+//! sounds, Hotkeys, Overlay, Away, Notifications and Security. The Settings dialog's
 //! frame draws the tab list; each tab here is an id, a label, an icon and a
 //! function that draws its panel ([`tabs`]).
 //!
@@ -13,7 +13,7 @@ use crate::ui::Keyboard as _;
 use crate::{
     theme,
     ui::{
-        Button, IconButton, Select, Slider, Switch, TextField, Toast,
+        Button, IconButton, Segmented, Select, Slider, Switch, TextField, Toast,
         confirm::{Confirm, ConfirmDialog},
         text_field::{FieldChrome, FieldEvent},
         toast,
@@ -30,7 +30,10 @@ use invid_core::{
     migration::NativeProfile,
     sounds,
     voice::Command,
-    voice_settings::{Hotkey, HotkeyAction, NotifyLevel, ServerNotify, VoiceSettings},
+    voice_settings::{
+        Hotkey, HotkeyAction, NotifyLevel, Overlay, OverlayCorner, OverlaySize, ServerNotify,
+        VoiceSettings,
+    },
 };
 use std::{path::Path, rc::Rc, sync::Arc};
 
@@ -77,10 +80,11 @@ pub struct Tab {
     pub panel: Panel,
 }
 
-pub const TABS: [(&str, &str, &str); 6] = [
+pub const TABS: [(&str, &str, &str); 7] = [
     ("audio", "Voice audio", "mic"),
     ("sounds", "Voice sounds", "music_note"),
     ("hotkeys", "Hotkeys", "keyboard"),
+    ("overlay", "Overlay", "sports_esports"),
     ("away", "Away", "schedule"),
     ("notifications", "Notifications", "notifications"),
     ("security", "Security", "lock"),
@@ -531,7 +535,11 @@ impl VoicePrefs {
         let mut s = store.voice();
         f(&mut s);
         store.save_voice(&s);
-        self.session.update(cx, |s, cx| s.bind_hotkeys(cx));
+        let overlay = s.overlay;
+        self.session.update(cx, |s, cx| {
+            s.set_overlay(overlay, cx);
+            s.bind_hotkeys(cx);
+        });
         cx.notify();
     }
 
@@ -1918,6 +1926,110 @@ impl VoicePrefs {
 
     /// `Away`: mute carried over, going away when idle, the away message
     /// and muting while away.
+    fn overlay_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(store) = self.store(cx) else {
+            return small("Sign in to change the overlay.");
+        };
+        let settings = store.voice();
+        let overlay = settings.overlay;
+        let mut rows = Vec::new();
+        if let Some(why) = super::overlay::problem(cx) {
+            rows.push(
+                crate::ui::Alert::new("info", why)
+                    .kind(crate::ui::alert::AlertKind::Info)
+                    .into_any_element(),
+            );
+        }
+        rows.push(
+            Switch::new("vs-overlay", overlay.on, "Show the overlay")
+                .on_change(style::owned(cx.listener(|this, on: &bool, _, cx| {
+                    this.change_voice(|s| s.overlay.on = *on, cx);
+                })))
+                .into_any_element(),
+        );
+        rows.push(small(
+            "Shows who is in your voice channel and who is talking, over other windows on your main screen, while you are in a voice channel. Clicks go through it.",
+        ));
+        rows.push(small(
+            "It shows over games in a window or in borderless full screen, not in exclusive full screen.",
+        ));
+        rows.push(small(
+            match settings.keys_for(HotkeyAction::ToggleOverlay) {
+                Some(keys) => format!("{} shows or hides it.", model::hotkey_label(keys)),
+                None => {
+                    "To show or hide it from the keyboard, add \"Show or hide overlay\" in Hotkeys."
+                        .to_string()
+                }
+            },
+        ));
+        let looks = [
+            select_field(
+                "Corner",
+                Select::new(
+                    "vs-overlay-corner",
+                    OverlayCorner::ALL.map(OverlayCorner::label),
+                    OverlayCorner::ALL
+                        .iter()
+                        .position(|c| *c == overlay.corner)
+                        .unwrap_or(0),
+                )
+                .large()
+                .label("Corner")
+                .on_change(style::owned(cx.listener(|this, i: &usize, _, cx| {
+                    if let Some(corner) = OverlayCorner::ALL.get(*i) {
+                        this.change_voice(|s| s.overlay.corner = *corner, cx);
+                    }
+                }))),
+            ),
+            field(
+                "Size",
+                Segmented::new(
+                    "vs-overlay-size",
+                    OverlaySize::ALL.map(OverlaySize::label),
+                    OverlaySize::ALL
+                        .iter()
+                        .position(|s| *s == overlay.size)
+                        .unwrap_or(0),
+                )
+                .on_change(style::owned(cx.listener(|this, i: &usize, _, cx| {
+                    if let Some(size) = OverlaySize::ALL.get(*i) {
+                        this.change_voice(|s| s.overlay.size = *size, cx);
+                    }
+                }))),
+            ),
+            field(
+                format!("Opacity: {}%", overlay.opacity),
+                Slider::new(
+                    "vs-overlay-opacity",
+                    f32::from(overlay.opacity),
+                    f32::from(Overlay::FAINTEST),
+                    100.,
+                )
+                .step(5.)
+                .label("Opacity")
+                .on_change(style::owned(cx.listener(|this, v: &f32, _, cx| {
+                    this.change_voice(|s| s.overlay.opacity = v.round() as u8, cx);
+                }))),
+            ),
+            Switch::new(
+                "vs-overlay-talking",
+                overlay.only_talking,
+                "Only show people who are talking",
+            )
+            .on_change(style::owned(cx.listener(|this, on: &bool, _, cx| {
+                this.change_voice(|s| s.overlay.only_talking = *on, cx);
+            })))
+            .into_any_element(),
+        ];
+        div()
+            .flex()
+            .flex_col()
+            .gap(theme::sp(24.))
+            .child(group("Overlay", rows))
+            .child(group("How it looks", looks))
+            .into_any_element()
+    }
+
     fn away_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(store) = self.store(cx) else {
             return small("Sign in to change away settings.");
@@ -2301,6 +2413,7 @@ impl Render for VoicePrefs {
         let body = match self.tab {
             "sounds" => self.sounds_tab(cx),
             "hotkeys" => self.hotkeys_tab(window, cx),
+            "overlay" => self.overlay_tab(cx),
             "away" => self.away_tab(window, cx),
             "notifications" => self.notifications_tab(cx),
             "security" => self.security_tab(cx),
