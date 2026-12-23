@@ -55,10 +55,17 @@ openh264 = { version = "0.9", default-features = false, features = ["libloading"
 # A test pattern among the share sources (examples/share_probe.rs). Never
 # enabled by the app.
 test-source = ["invid-capture/test-source"]
+# Tones instead of a microphone, and the engine's queue for a probe
+# (examples/whisper_probe.rs). Never enabled by the app.
+test-audio = ["invid-engine/testing"]
 
 [[example]]
 name = "share_probe"
 required-features = ["test-source"]
+
+[[example]]
+name = "whisper_probe"
+required-features = ["test-audio"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

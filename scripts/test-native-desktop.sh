@@ -33,6 +33,8 @@ cargo build --locked -p invid-core --examples
 node ../scripts/test-direct-discovery.mjs
 node watch/tests/player.mjs
 cargo build --locked -p invid-core --example share_probe --features test-source
+# With tones for a microphone; the other probes keep the engine the app has.
+cargo build --locked -p invid-core --example whisper_probe --features test-audio
 
 # Keep secrets and test identities out of the running desktop session.
 umask 077
@@ -105,5 +107,12 @@ if grep -q '"voice.record"' "$server/native/control/src/permissions.rs"; then
   check_keyring
 else
   echo 'Skipping recording and priority speakers: the server checkout predates them.'
+fi
+# And whispers, judged by the sound each engine plays.
+if grep -q '"voice.whisper"' "$server/native/control/src/permissions.rs"; then
+  node native/core/tests/whisper.mjs "$control" "$probes/whisper_probe"
+  check_keyring
+else
+  echo 'Skipping whispers: the server checkout predates them.'
 fi
 TEST
