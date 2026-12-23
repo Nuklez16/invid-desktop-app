@@ -857,7 +857,7 @@ mod tests {
         p.toggle("message");
         assert!(p.enabled("message"));
         assert_eq!(p.sound_volume, 0.3);
-        assert_eq!(EVENTS.len(), 41);
+        assert_eq!(EVENTS.len(), 43);
     }
 
     #[test]

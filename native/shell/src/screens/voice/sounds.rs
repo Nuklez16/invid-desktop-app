@@ -26,6 +26,26 @@ const SETTLE_TAIL: Duration = Duration::from_millis(1500);
 /// it is in counts as its own, not someone else's.
 const OWN_CHANGE: Duration = Duration::from_secs(3);
 
+/// A recording starting or stopping in this device's channel, its own too.
+/// Whoever leaves while recording stops it, which is the more important news.
+fn recordings(view: &View, old: &View) -> Option<&'static str> {
+    let room = view.voice.channel.as_ref()?;
+    let on = |list: &[Member]| -> Vec<u64> {
+        list.iter()
+            .filter(|m| m.recording && m.channel_id.as_ref() == Some(room))
+            .map(|m| m.id)
+            .collect()
+    };
+    let (now, before) = (on(&view.members), on(&old.members));
+    if now.iter().any(|id| !before.contains(id)) {
+        Some("recording_started")
+    } else if before.iter().any(|id| !now.contains(id)) {
+        Some("recording_stopped")
+    } else {
+        None
+    }
+}
+
 /// How far back the Server log is searched for how someone came or went.
 const LOG_LOOKBACK: usize = 64;
 
@@ -423,6 +443,8 @@ pub fn feedback(
                 "channel_switched"
             },
         )
+    } else if let Some(sound) = recordings(view, old) {
+        Some(sound)
     } else if v
         .share
         .sharers
@@ -819,6 +841,40 @@ mod tests {
                 "user_left",
             ]
         );
+    }
+
+    #[test]
+    fn a_recording_in_this_channel_is_heard_starting_and_stopping() {
+        let mut run = settled();
+        fn record(v: &mut View, id: u64, on: bool) {
+            for m in Arc::make_mut(&mut v.members) {
+                if m.id == id {
+                    m.recording = on;
+                }
+            }
+        }
+        // Someone else, then this device too, then both stop.
+        for (id, on) in [(2, true), (ME, true), (2, false), (ME, false)] {
+            run.change(100, |v| record(v, id, on));
+            run.change(100, |_| {});
+        }
+        assert_eq!(
+            run.take(),
+            [
+                "recording_started",
+                "recording_started",
+                "recording_stopped",
+                "recording_stopped"
+            ]
+        );
+        // Whoever records leaves: that it stopped is what is heard.
+        run.change(100, |v| record(v, 3, true));
+        run.change(100, |v| place(v, 3, Some("games"), false));
+        assert_eq!(run.take(), ["recording_started", "recording_stopped"]);
+        // Another channel's recording is not heard here.
+        run.change(100, |v| record(v, 3, true));
+        run.change(100, |v| record(v, 3, false));
+        assert!(run.take().is_empty());
     }
 
     fn channel(id: &str, name: &str, topic: &str) -> Row {
