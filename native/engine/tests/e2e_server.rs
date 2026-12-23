@@ -292,6 +292,10 @@ impl Client {
 
     /// A tone into the microphone for a while, in 5 ms blocks.
     fn speak(&self, millis: u64) -> JoinHandle<()> {
+        self.sound(millis, 440.)
+    }
+
+    fn sound(&self, millis: u64, hz: f32) -> JoinHandle<()> {
         let local = self.local.clone();
         tokio::spawn(async move {
             let mut clock = 0f32;
@@ -300,7 +304,7 @@ impl Client {
                 tick.tick().await;
                 let block: [f32; 240] = std::array::from_fn(|_| {
                     clock += 1.;
-                    (clock * 440. * std::f32::consts::TAU / 48000.).sin() * 0.3
+                    (clock * hz * std::f32::consts::TAU / 48000.).sin() * 0.3
                 });
                 if local.send(Input::TestCapture(block)).await.is_err() {
                     return;
@@ -622,4 +626,126 @@ async fn a_connection_that_cannot_open_says_why() {
     let silent_port = silent.local_addr().unwrap().port();
     assert_eq!(open_failure(silent_port, pinned, &"cd".repeat(32)).await, OpenFailure::Unreachable);
     drop(silent);
+}
+
+/// How loud `hz` is in `sound`: the amplitude of that tone.
+fn level(sound: &[f32], hz: f64) -> f64 {
+    let (mut re, mut im) = (0f64, 0f64);
+    for (i, s) in sound.iter().enumerate() {
+        let angle = i as f64 * hz * std::f64::consts::TAU / 48_000.;
+        re += f64::from(*s) * angle.cos();
+        im += f64::from(*s) * angle.sin();
+    }
+    2. * (re * re + im * im).sqrt() / sound.len() as f64
+}
+
+/// The sound of an Ogg Opus file, as stereo.
+fn played(data: &[u8]) -> Vec<f32> {
+    let mut decoder = opus::Decoder::new(48_000, opus::Channels::Stereo).unwrap();
+    let (mut at, mut page, mut end, mut skip, mut pcm) = (0, 0, 0, 0, Vec::new());
+    while at < data.len() {
+        assert_eq!(&data[at..at + 4], b"OggS");
+        end = u64::from_le_bytes(data[at + 6..at + 14].try_into().unwrap()) as usize;
+        let laces = &data[at + 27..at + 27 + data[at + 26] as usize];
+        let mut from = at + 27 + laces.len();
+        if page == 0 {
+            assert_eq!(data[from + 9], 2);
+            skip = u16::from_le_bytes(data[from + 10..from + 12].try_into().unwrap()) as usize;
+        }
+        let mut packet = Vec::new();
+        for lace in laces {
+            packet.extend_from_slice(&data[from..from + *lace as usize]);
+            from += *lace as usize;
+            if *lace < 255 {
+                if page > 1 {
+                    let mut frame = [0.; 2 * 5760];
+                    let n = decoder.decode_float(&packet, &mut frame, false).unwrap();
+                    pcm.extend_from_slice(&frame[..2 * n]);
+                }
+                packet.clear();
+            }
+        }
+        (at, page) = (from, page + 1);
+    }
+    pcm.truncate(2 * end);
+    pcm.drain(..2 * skip);
+    pcm
+}
+
+/// Ana records ben and carl with her own voice in it, and ben, a priority
+/// speaker, turns carl down while he speaks. INVID_RECORDING names a file to
+/// keep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recording_has_both_sides_and_a_priority_speaker_over_the_rest() {
+    let Some(server) = Server::start() else { return };
+    let (mut ana, lobby) = connected(&server, 1, "ana", Voice::Honest).await;
+    let (mut ben, _) = connected(&server, 2, "ben", Voice::Honest).await;
+    let (mut carl, _) = connected(&server, 3, "carl", Voice::Honest).await;
+    for client in [&mut ana, &mut ben, &mut carl] {
+        client.join(&lobby).await;
+    }
+    // The group everyone is in: each hears both others.
+    let hello = [ana.sound(20_000, 440.), ben.sound(20_000, 1200.), carl.sound(20_000, 800.)];
+    for (client, others) in [(&mut ana, [2, 3]), (&mut ben, [1, 3]), (&mut carl, [1, 2])] {
+        for other in others {
+            client.hears(other).await;
+        }
+    }
+    for task in hello {
+        task.abort();
+    }
+    let config = json!({"op":"local.config","channelId":lobby,"muted":false,"deafened":false,
+        "mayTalk":true,"held":false,"pushMuted":false,"transmit":"continuous","sensitivity":-50,
+        "voiceReleaseMs":300,"pttReleaseMs":100,"noiseSuppression":false,"echoCancellation":false,
+        "autoGainControl":false,"outputVolume":0.5,"userVolume":{},"mutedUsers":[],"quietShares":[],
+        "quietAll":false,"inputId":"","outputId":"","priority":[2]});
+    ana.local.send(Input::Local(config.to_string())).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let keep = std::env::var_os("INVID_RECORDING").map(PathBuf::from);
+    let path = keep.clone().unwrap_or_else(|| {
+        std::env::temp_dir().join(format!("invid-e2e-recording-{}.ogg", std::process::id()))
+    });
+    let (tell, told) = tokio::sync::oneshot::channel();
+    let tap = invid_engine::recording::start(
+        std::fs::File::create(&path).unwrap(),
+        lobby.clone(),
+        move |finished| {
+            let _ = tell.send(finished);
+        },
+    )
+    .unwrap();
+    ana.local.send(Input::Record(Some(tap))).await.unwrap();
+    // Carl speaks for six seconds, ben from two to four, ana from the start
+    // to three.
+    let carls = carl.sound(6_000, 800.);
+    let anas = ana.sound(3_000, 440.);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let bens = ben.sound(2_000, 1200.);
+    for task in [carls, anas, bens] {
+        task.await.unwrap();
+    }
+    ana.local.send(Input::Record(None)).await.unwrap();
+    let finished = timeout(WAIT, told).await.unwrap().unwrap();
+    assert!(finished.error.is_none(), "{:?}", finished.error);
+    assert!((5.8..7.).contains(&finished.seconds), "{finished:?}");
+    assert!(finished.lost < Duration::from_millis(500), "{finished:?}");
+
+    let pcm = played(&std::fs::read(&path).unwrap());
+    let sound: Vec<f32> = pcm.iter().step_by(2).copied().collect();
+    let part = |ms: usize, hz| level(&sound[ms * 48..(ms + 800) * 48], hz);
+    let table = [800., 1200., 440.].map(|hz| [900, 2_900, 4_900].map(|ms| part(ms, hz)));
+    eprintln!("carl, ben and ana before, during and after ben: {table:.3?}");
+    eprintln!("{finished:?}, {} bytes", std::fs::metadata(&path).unwrap().len());
+    let [carl, ben, _] = table;
+    // Recorded at its own strength, not at the output volume of a half.
+    assert!(carl[0] > 0.2);
+    let ratio = carl[1] / carl[0];
+    assert!((0.15..0.25).contains(&ratio), "{ratio}");
+    assert!((carl[2] / carl[0] - 1.).abs() < 0.1);
+    assert!(ben[0] < 0.01 && ben[1] > 0.2 && ben[2] < 0.01);
+    assert!(part(900, 440.) > 0.2 && part(4_900, 440.) < 0.01);
+    if keep.is_none() {
+        std::fs::remove_file(path).unwrap();
+    }
 }

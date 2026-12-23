@@ -64,6 +64,8 @@ pub struct Microphone {
     red_budget: Option<usize>,
     /// The last frame sent and its timestamp, for the next one to carry.
     last: Option<(u32, Vec<u8>)>,
+    /// While recording: what went through the gate, 48 kHz stereo.
+    heard: Option<Vec<f32>>,
 }
 
 impl Microphone {
@@ -92,6 +94,7 @@ impl Microphone {
             bitrate,
             red_budget: None,
             last: None,
+            heard: None,
         })
     }
 
@@ -144,6 +147,13 @@ impl Microphone {
     /// Whether datagrams carry the previous frame now.
     pub fn red(&self) -> bool {
         self.red_budget.is_some()
+    }
+
+    /// Keep what goes through the gate from now on, or no longer, and give
+    /// what was kept.
+    pub(crate) fn heard(&mut self, keep: bool) -> Vec<f32> {
+        let next = keep.then(Vec::new);
+        std::mem::replace(&mut self.heard, next).unwrap_or_default()
     }
 
     fn close(&mut self) -> Result<()> {
@@ -284,6 +294,10 @@ impl Microphone {
             let timestamp = self.clock;
             self.clock = self.clock.wrapping_add(self.size.samples() as u32);
             self.gate.process_channels(frame, channels);
+            if let Some(heard) = &mut self.heard {
+                let copies = 3 - channels;
+                heard.extend(frame.iter().flat_map(|s| std::iter::repeat_n(*s, copies)));
+            }
             if frame.iter().any(|s| *s != 0.) || self.gate.activity.open {
                 let mut encoded = [0; 512];
                 let n = self.encoder.encode(frame, &mut encoded)?;
@@ -328,6 +342,31 @@ fn resume_clock(clock: u32, paused: Duration, size: FrameSize) -> u32 {
     clock.wrapping_add((frames * samples) as u32)
 }
 
+/// What others are turned down to while a priority speaker is heard.
+const DUCKED: f32 = 0.2;
+
+/// Someone's voice, turned down smoothly under a priority speaker and back
+/// up after.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Duck(f32);
+
+impl Duck {
+    /// How long the way down and the way back take, in samples.
+    const DOWN: f32 = 4_800.;
+    const UP: f32 = 14_400.;
+
+    /// The gain of the next sample.
+    fn next(&mut self, down: bool) -> f32 {
+        let way = 1. - DUCKED;
+        self.0 = if down {
+            (self.0 - way / Self::DOWN).max(DUCKED)
+        } else {
+            (self.0 + way / Self::UP).min(1.)
+        };
+        self.0
+    }
+}
+
 struct Incoming {
     receiver: Receiver,
     audio: Playout,
@@ -335,6 +374,9 @@ struct Incoming {
     meter: Option<Gate>,
     second: Option<StereoBlock>,
     speaking: bool,
+    /// A priority speaker: others give way while they are heard.
+    priority: bool,
+    duck: Duck,
 }
 
 pub struct Mixer {
@@ -344,6 +386,8 @@ pub struct Mixer {
     mono_voice: bool,
     /// This device declared `voice.red`: voice payloads may be RED.
     red: bool,
+    /// The last block mixed, before the output volume.
+    mixed: StereoBlock,
 }
 
 /// What the mixer's playouts did, across every stream that has played.
@@ -393,6 +437,8 @@ impl Mixer {
                         meter,
                         second: None,
                         speaking: false,
+                        priority: false,
+                        duck: Duck(1.),
                     },
                 );
             }
@@ -403,6 +449,7 @@ impl Mixer {
             size,
             mono_voice: false,
             red: false,
+            mixed: [0.; 480],
         })
     }
     /// Whether this device declared `voice.red`, so voice payloads that
@@ -423,6 +470,26 @@ impl Mixer {
                 0.
             };
         }
+    }
+    /// Whether others in the channel give way to `peer`'s voice.
+    pub fn priority(&mut self, peer: u64, on: bool) {
+        if let Some(stream) = self.streams.get_mut(&(peer, 1)) {
+            stream.priority = on;
+        }
+    }
+    /// Take over from the mixer of the last generation: who was turned down
+    /// stays so, rather than jumping up and going down again.
+    pub(crate) fn follow(&mut self, last: &Self) {
+        for (key, stream) in &mut self.streams {
+            if let Some(last) = last.streams.get(key) {
+                stream.duck = last.duck;
+            }
+        }
+    }
+    /// The last block rendered as it was before the output volume, which is
+    /// the person's own and not part of a recording.
+    pub(crate) fn mixed(&self) -> &StereoBlock {
+        &self.mixed
     }
     /// The playout delay voice streams start from: the voice profile's
     /// jitter target. Shared screen audio keeps its own, as it follows video.
@@ -472,6 +539,8 @@ impl Mixer {
     ) -> StereoBlock {
         let mut out = [0.; 480];
         let active = self.active.strong_count() > 0;
+        // By what was heard up to the last block.
+        let ducking = active && (self.streams.values()).any(|s| s.priority && s.speaking);
         for (&(peer, kind), stream) in &mut self.streams {
             if !active {
                 if stream.speaking {
@@ -498,8 +567,12 @@ impl Mixer {
                     frame[1] = sample;
                 }
             }
-            for (out, sample) in out.iter_mut().zip(block) {
-                *out += sample * stream.volume
+            // Voices only: a share's sound stays as it is.
+            let down = ducking && kind == 1 && !stream.priority;
+            for (out, frame) in out.chunks_exact_mut(2).zip(block.chunks_exact(2)) {
+                let volume = stream.volume * stream.duck.next(down);
+                out[0] += frame[0] * volume;
+                out[1] += frame[1] * volume;
             }
             if let Some(meter) = &mut stream.meter {
                 meter.process_channels(&mut block, 2);
@@ -509,6 +582,7 @@ impl Mixer {
                 }
             }
         }
+        self.mixed = out;
         out.map(|sample| {
             if sample.is_finite() && gain.is_finite() {
                 (sample * gain.clamp(0., 1.)).clamp(-1., 1.)
@@ -534,5 +608,26 @@ mod tests {
         assert_eq!(resume_clock(0, ten * 3 + ten / 2, FrameSize::Five), 7 * 240);
         // It wraps as the timestamp does.
         assert_eq!(resume_clock(u32::MAX - 239, ten, FrameSize::Ten), 240);
+    }
+
+    #[test]
+    fn a_ducked_voice_goes_to_a_fifth_in_100_ms_and_back_in_300() {
+        let mut duck = Duck(1.);
+        let gains: Vec<f32> = (0..4_800).map(|_| duck.next(true)).collect();
+        assert!((gains[2_399] - 0.6).abs() < 0.001, "{}", gains[2_399]);
+        assert!((gains[4_799] - DUCKED).abs() < 0.001, "{}", gains[4_799]);
+        // No step large enough to click.
+        assert!(gains.windows(2).all(|w| w[0] - w[1] < 0.000_2));
+        assert_eq!((0..10).map(|_| duck.next(true)).last(), Some(DUCKED));
+        let up: Vec<f32> = (0..14_400).map(|_| duck.next(false)).collect();
+        assert!((up[7_199] - 0.6).abs() < 0.001, "{}", up[7_199]);
+        assert!(up[14_399] > 0.999, "{}", up[14_399]);
+        assert_eq!((0..10).map(|_| duck.next(false)).last(), Some(1.));
+        // Turned round halfway, it goes on from where it was.
+        for _ in 0..2_400 {
+            duck.next(true);
+        }
+        let half = duck.0;
+        assert!(duck.next(false) - half < 0.000_1);
     }
 }
