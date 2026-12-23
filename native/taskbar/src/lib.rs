@@ -55,10 +55,9 @@ pub fn border_color(window: WindowHandle<'_>, rgb: u32) -> bool {
 #[cfg(windows)]
 pub fn click_through(window: WindowHandle<'_>) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, HWND_TOPMOST, LWA_ALPHA, SWP_ASYNCWINDOWPOS,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetLayeredWindowAttributes,
-        SetWindowLongPtrW, SetWindowPos, WS_BORDER, WS_DLGFRAME, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+        GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, LWA_ALPHA, SetLayeredWindowAttributes,
+        SetWindowLongPtrW, WS_BORDER, WS_DLGFRAME, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     };
     let RawWindowHandle::Win32(raw) = window.as_raw() else {
         return false;
@@ -82,9 +81,34 @@ pub fn click_through(window: WindowHandle<'_>) -> bool {
         SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA).is_ok()
             && GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & through == through
     };
-    // The new frame and place in the order apply with this. It sends the
-    // window messages GPUI can't take while it is updating the window, as
-    // it is now; asked from another thread, Windows queues them instead.
+    to_front(address, true);
+    passes
+}
+
+/// Put a window above every other again, without giving it the focus. One
+/// that always stays on top is still covered by another such window, as
+/// some full-screen games are, once that one is opened or used after it.
+#[cfg(windows)]
+pub fn raise(window: WindowHandle<'_>) {
+    if let RawWindowHandle::Win32(raw) = window.as_raw() {
+        to_front(raw.hwnd.get(), false);
+    }
+}
+
+/// Puts the window at `address` first among those that stay on top, and
+/// applies a frame changed since with `new_frame`. This sends the window messages GPUI can't take while it is updating the
+/// window, as it is when this is called; asked from another thread,
+/// Windows queues them instead.
+#[cfg(windows)]
+fn to_front(address: isize, new_frame: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_TOPMOST, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SetWindowPos,
+    };
+    let mut flags = SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
+    if new_frame {
+        flags |= SWP_FRAMECHANGED;
+    }
     std::thread::spawn(move || {
         // SAFETY: a handle no longer live makes the call fail, nothing more.
         let _ = unsafe {
@@ -95,11 +119,10 @@ pub fn click_through(window: WindowHandle<'_>) -> bool {
                 0,
                 0,
                 0,
-                SWP_ASYNCWINDOWPOS | SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                flags,
             )
         };
     });
-    passes
 }
 
 /// The Windows build number (19045 on Windows 10 22H2), or 0 if unknown.
@@ -536,6 +559,69 @@ mod tests {
         assert_eq!(input_age(5_000, 2_000), 3_000);
         assert_eq!(input_age(1_000, u32::MAX - 999), 2_000);
         assert_eq!(input_age(7, 7), 0);
+    }
+
+    /// Two windows that both stay on top, the second opened over the first.
+    #[cfg(windows)]
+    #[test]
+    fn a_raised_window_goes_above_others_that_stay_on_top() {
+        use std::time::{Duration, Instant};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, DispatchMessageW, GW_HWNDNEXT, GetForegroundWindow,
+            GetWindow, MSG, PM_REMOVE, PeekMessageW, SW_SHOWNOACTIVATE, ShowWindow,
+            WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_POPUP,
+        };
+        use windows::core::w;
+        // SAFETY: plain system windows, made, used and destroyed here.
+        let open = || unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("invid raise test"),
+                WS_POPUP,
+                0,
+                0,
+                8,
+                8,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            hwnd
+        };
+        let above = |a: HWND, b: HWND| {
+            let mut next = unsafe { GetWindow(a, GW_HWNDNEXT) };
+            while let Ok(hwnd) = next {
+                if hwnd == b {
+                    return true;
+                }
+                next = unsafe { GetWindow(hwnd, GW_HWNDNEXT) };
+            }
+            false
+        };
+        let (first, second) = (open(), open());
+        assert!(above(second, first));
+
+        to_front(first.0 as isize, false);
+        let end = Instant::now() + Duration::from_secs(5);
+        while !above(first, second) && Instant::now() < end {
+            let mut message = MSG::default();
+            while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+                unsafe { DispatchMessageW(&message) };
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let raised = above(first, second);
+        let focused = unsafe { GetForegroundWindow() } == first;
+        unsafe {
+            let _ = DestroyWindow(first);
+            let _ = DestroyWindow(second);
+        }
+        assert!(raised);
+        assert!(!focused);
     }
 
     #[test]

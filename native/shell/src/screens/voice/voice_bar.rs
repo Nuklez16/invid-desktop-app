@@ -33,6 +33,8 @@ impl gpui::EventEmitter<BarEvent> for VoiceBar {}
 pub struct VoiceBar {
     session: Entity<VoiceSession>,
     menu: bool,
+    /// In a voice channel, when the session last changed.
+    in_channel: bool,
     share: Option<Entity<SharePanel>>,
     /// "Unstable connection" under the channel's name.
     unstable: model::Unstable,
@@ -50,9 +52,13 @@ impl VoiceBar {
             if !can {
                 this.share = None;
             }
-            if live_view(s).is_none_or(|v| v.voice.channel.is_none()) {
+            // The bar also shows outside a channel, where the session changes
+            // as others talk: that leaves an open menu alone.
+            let in_channel = live_view(s).is_some_and(|v| v.voice.channel.is_some());
+            if live_view(s).is_none() || (this.in_channel && !in_channel) {
                 this.menu = false;
             }
+            this.in_channel = in_channel;
             // The engine's figures come every second while in voice.
             let own = live_view(s).and_then(model::own_quality);
             this.unstable.observe(own, std::time::Instant::now());
@@ -72,9 +78,11 @@ impl VoiceBar {
             }
             cx.notify();
         });
+        let in_channel = live_view(session.read(cx)).is_some_and(|v| v.voice.channel.is_some());
         Self {
             session,
             menu: false,
+            in_channel,
             share: None,
             unstable: Default::default(),
             clock: None,
@@ -670,5 +678,41 @@ trait IntoDismiss {
 impl<F: Fn(&(), &mut Window, &mut App) + 'static> IntoDismiss for F {
     fn into_dismiss(self) -> impl Fn(&mut Window, &mut App) + 'static {
         move |w, cx| self(&(), w, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::fixtures;
+    use super::*;
+
+    #[gpui::test]
+    fn the_menu_stays_open_outside_a_channel_and_closes_on_leaving(cx: &mut gpui::TestAppContext) {
+        let session = cx.update(|cx| fixtures::session("voice-server", cx));
+        let bar = cx.update(|cx| cx.new(|cx| VoiceBar::new(session.clone(), cx)));
+        let set = |channel: Option<&str>, cx: &mut gpui::TestAppContext| {
+            session.update(cx, |s, cx| {
+                let view = s.live.as_mut().unwrap().view.as_mut().unwrap();
+                view.voice.channel = channel.map(Into::into);
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        set(Some("lobby"), cx);
+        bar.update(cx, |b, cx| b.open_menu(cx));
+        set(Some("lobby"), cx);
+        assert!(bar.read_with(cx, |b, _| b.menu));
+        // Its items change on leaving.
+        set(None, cx);
+        assert!(!bar.read_with(cx, |b, _| b.menu));
+
+        // Others talking changes the session too.
+        bar.update(cx, |b, cx| b.open_menu(cx));
+        set(None, cx);
+        assert!(bar.read_with(cx, |b, _| b.menu));
+
+        session.update(cx, |s, cx| s.disconnect(cx));
+        cx.run_until_parked();
+        assert!(!bar.read_with(cx, |b, _| b.menu));
     }
 }
