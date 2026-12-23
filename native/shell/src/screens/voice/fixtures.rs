@@ -181,6 +181,45 @@ pub fn server_view() -> View {
     }
 }
 
+/// The overlay's channel: ben (this person) and ana talking, cara muted,
+/// dana deafened, gus muted by an admin; eli elsewhere and fay in none.
+pub fn overlay_view() -> View {
+    let mut view = server_view();
+    let mut members = vec![
+        member(ANA, "ana", Some("lobby")),
+        member(5, "eli", Some("gaming")),
+        member(BEN, "ben", Some("lobby")),
+        member(3, "cara", Some("lobby")),
+        member(4, "dana", Some("lobby")),
+        member(6, "fay", None),
+        member(7, "gus", Some("lobby")),
+    ];
+    members[3].muted = true;
+    members[4].muted = true;
+    members[4].deafened = true;
+    members[6].server_muted = true;
+    view.members = Arc::new(members);
+    view.board.standing.me = BEN;
+    view.voice.channel = Some("lobby".into());
+    view.voice.speaking = vec![ANA];
+    view.voice.talking = true;
+    view
+}
+
+/// A session in [`overlay_view`] with the overlay set to `overlay`.
+pub fn overlay_session(
+    overlay: invid_core::voice_settings::Overlay,
+    cx: &mut App,
+) -> Entity<VoiceSession> {
+    let live = live(Some(overlay_view()), None);
+    let saved = vec![saved("Friday Night Squad", "127.0.0.1:44531")];
+    cx.new(|cx| {
+        let mut session = VoiceSession::fixture(saved, Some(live), None, cx);
+        session.overlay = overlay;
+        session
+    })
+}
+
 /// polish-members.png: ana (admin) with eve in Lobby, dana not in a
 /// channel, ben and fay offline; a sound file and two replies to ana.
 pub fn members_view() -> View {

@@ -751,6 +751,7 @@ impl VoiceSession {
                 ));
             }
             HotkeyAction::Disconnect => self.disconnect(cx),
+            HotkeyAction::ToggleOverlay => self.toggle_overlay(cx),
         }
     }
 

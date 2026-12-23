@@ -47,6 +47,61 @@ pub fn border_color(window: WindowHandle<'_>, rgb: u32) -> bool {
     }
 }
 
+/// Make a window something to look at only: the mouse goes through it to
+/// what is below, in any app, it never takes the focus and it stays above
+/// other windows. Its frame goes too, as the system would draw a border and
+/// shadow round a transparent window. False if Windows refused, when the
+/// window would be in the way of the mouse.
+#[cfg(windows)]
+pub fn click_through(window: WindowHandle<'_>) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, HWND_TOPMOST, LWA_ALPHA, SWP_ASYNCWINDOWPOS,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetLayeredWindowAttributes,
+        SetWindowLongPtrW, SetWindowPos, WS_BORDER, WS_DLGFRAME, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    };
+    let RawWindowHandle::Win32(raw) = window.as_raw() else {
+        return false;
+    };
+    let address = raw.hwnd.get();
+    let hwnd = HWND(address as *mut _);
+    let through = (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE).0 as isize;
+    let frame = (WS_BORDER | WS_DLGFRAME | WS_SYSMENU | WS_THICKFRAME).0 as isize;
+    // SAFETY: the borrowed handle is live, on its own thread; only its
+    // styles are read and written.
+    let passes = unsafe {
+        let extended = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(
+            hwnd,
+            GWL_EXSTYLE,
+            extended | through | WS_EX_TOPMOST.0 as isize,
+        );
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, (style & !frame) | WS_POPUP.0 as isize);
+        // A layered window shows nothing until it is told its opacity.
+        SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA).is_ok()
+            && GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & through == through
+    };
+    // The new frame and place in the order apply with this. It sends the
+    // window messages GPUI can't take while it is updating the window, as
+    // it is now; asked from another thread, Windows queues them instead.
+    std::thread::spawn(move || {
+        // SAFETY: a handle no longer live makes the call fail, nothing more.
+        let _ = unsafe {
+            SetWindowPos(
+                HWND(address as *mut _),
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_ASYNCWINDOWPOS | SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            )
+        };
+    });
+    passes
+}
+
 /// The Windows build number (19045 on Windows 10 22H2), or 0 if unknown.
 #[cfg(windows)]
 pub fn windows_build() -> u32 {

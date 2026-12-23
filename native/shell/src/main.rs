@@ -129,8 +129,12 @@ fn main() -> ExitCode {
             // after a launch into the tray. The rule below decides instead.
             cx.set_quit_mode(gpui::QuitMode::Explicit);
             cx.on_window_closed(|cx, _| {
-                // With the tray icon showing, the app goes on without a window.
-                if cx.windows().is_empty() && !invid_shell::state::close_to_tray(cx) {
+                // With the tray icon showing, the app goes on without a
+                // window. The overlay goes with the app's own window, and
+                // never keeps the app running.
+                let main = cx.try_global::<integration::MainWindow>().map(|m| m.0);
+                let alone = invid_shell::screens::voice::overlay::window_closed(main, cx);
+                if alone && !invid_shell::state::close_to_tray(cx) {
                     cx.quit();
                 }
             })

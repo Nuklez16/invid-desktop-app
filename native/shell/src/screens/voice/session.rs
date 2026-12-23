@@ -203,6 +203,8 @@ pub struct VoiceSession {
     pokes: Seen,
     /// The person's own user id once known.
     pub me: Option<u64>,
+    /// The overlay's settings, as saved.
+    pub overlay: invid_core::voice_settings::Overlay,
     /// A fixed "now" for previews, so captures don't change.
     pub frozen: Option<Instant>,
     /// A fixture's next reconnect attempt, after `frozen`.
@@ -267,6 +269,7 @@ impl VoiceSession {
         })
         .detach();
         this.sounds = sounds;
+        this.overlay = profile.voice_settings().overlay;
         // No window yet (a launch into the tray): the screen says when it has the focus.
         this.focused = false;
         this.backend = Some(Backend { profile, discovery });
@@ -300,6 +303,7 @@ impl VoiceSession {
             password_asks: 0,
             pokes: Seen::default(),
             me: None,
+            overlay: Default::default(),
             frozen: None,
             fixture_retry: None,
             pending_removal: None,

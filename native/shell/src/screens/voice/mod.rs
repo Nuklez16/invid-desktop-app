@@ -16,6 +16,9 @@ pub mod media;
 pub mod menus;
 pub mod model;
 pub mod mute;
+pub mod overlay;
+#[cfg(target_os = "linux")]
+mod overlay_linux;
 pub mod pane;
 pub mod panels;
 pub mod panes;
@@ -76,6 +79,7 @@ pub fn session(
         s.voice = Some(crate::state::VoiceSignal::Idle);
         cx.notify();
     });
+    overlay::start(&session, cx);
     // The tabs voice owns in the shared Settings dialog.
     for tab in settings::tabs(session.clone(), cx) {
         crate::screens::settings::register(tab.id, tab.panel, cx);

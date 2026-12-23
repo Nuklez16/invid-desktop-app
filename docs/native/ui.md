@@ -181,6 +181,15 @@ the lavapipe Vulkan driver into `native/target/preview/<state>-<W>x<H>.png`
 size; the JSON next to each reference gives element boxes to check against.
 `INVID_PREVIEW_PLAYER=1` lets Watch together's player start, `INVID_PREVIEW_SCALE=150` sets the interface size, and `INVID_PREVIEW_EMBEDDED=1` lays Watch together out as on Windows (the video box and full screen button, with no player) so E1 and E3 to E6 can be captured on Linux.
 
+The overlay (`src/screens/voice/overlay.rs`) has a window of its own, which a
+capture of the preview's window can't include. `overlay` draws its list inside
+the preview instead, over a stand-in for a game, and `settings-overlay` and
+`settings-overlay-unavailable` show its settings. `INVID_PREVIEW_OVERLAY` takes
+any of `top-right`, `bottom-left`, `bottom-right`, `small`, `large` and
+`talking`. To try the real window, run `overlay-window` by hand on a desktop
+that can show it: the game under it counts the clicks that reach it, those on
+the overlay included.
+
 ## Known differences from 1.0.0
 
 - The window's own buttons are hidden on X11 without a compositor, where the
