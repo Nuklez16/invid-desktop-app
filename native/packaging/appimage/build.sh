@@ -45,11 +45,12 @@ cat >"AppDir/usr/share/applications/$id.desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application
 Name=Invid Desktop
-Exec=invid-desktop-app
+Exec=invid-desktop-app %u
 Icon=$id
 StartupWMClass=$id
 Terminal=false
 Categories=Network;Chat;
+MimeType=x-scheme-handler/invid;
 DESKTOP
 ln -s "usr/share/applications/$id.desktop" "AppDir/$id.desktop"
 ARCH=x86_64 ./squashfs-root/usr/bin/appimagetool --runtime-file "$scratch/runtime" \

@@ -373,6 +373,17 @@ impl VoiceScreen {
             if address.is_empty() {
                 return;
             }
+            // A pasted invite link asks to join its server instead.
+            let link = self.session.update(cx, |s, cx| s.paste_link(&address, cx));
+            if let Some(taken) = link {
+                self.manager.address_error = taken.err();
+                if self.manager.address_error.is_none() {
+                    self.manager.draft = false;
+                    self.manager.loaded = None;
+                }
+                cx.notify();
+                return;
+            }
             self.manager.saving = true;
             let job = self
                 .session
@@ -624,6 +635,10 @@ impl VoiceScreen {
             return;
         };
         let live = session.live.as_ref().is_some_and(|l| l.index == index);
+        let invite = (session.live.as_ref())
+            .filter(|l| l.connected())
+            .and_then(|l| l.view.as_ref())
+            .is_some_and(super::invites::may_invite);
         let folders = session.bookmarks.layout.folders.clone();
         let current = session
             .tree()
@@ -646,6 +661,17 @@ impl VoiceScreen {
             )
             .icon("link")
         }];
+        if live && invite {
+            items.push(
+                Item::action(
+                    "Invite people…",
+                    act(cx, |this, window, cx| {
+                        this.open_ask(super::screen::Ask::Invite(None), window, cx)
+                    }),
+                )
+                .icon("person_add"),
+            );
+        }
         items.push(Item::Separator);
         for folder in folders {
             let (address, id) = (saved.address.clone(), folder.id.clone());

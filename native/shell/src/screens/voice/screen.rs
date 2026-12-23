@@ -93,6 +93,8 @@ pub enum Ask {
     MemberRoles(u64),
     Permissions(String),
     Bans,
+    /// Making invite links, to a channel or none, and the ones made.
+    Invite(Option<String>),
     /// A voice channel's password, before joining it; `error` after the
     /// server refused the one given, in its words.
     Password {
@@ -126,6 +128,8 @@ pub enum ConfirmRun {
     DeleteFolder(String),
     /// A bookmark's certificate and identity.
     ForgetIdentity(usize),
+    /// An invite, by its token.
+    RevokeInvite(String),
 }
 
 pub struct VoiceScreen {
@@ -145,6 +149,8 @@ pub struct VoiceScreen {
     pub(super) channel_form: Option<super::channel_form::ChannelForm>,
     /// The custom status dialog's editor while it is open.
     pub(super) status: Option<Entity<super::status::StatusEditor>>,
+    /// The invite dialog's form while it is open.
+    pub(super) invite: Option<Entity<super::invites::InviteEditor>>,
     /// The Files dialog's uploads, going or failed.
     pub(super) uploads: Vec<super::files::Upload>,
     /// The uploads going: dropping one's task cancels it in the core.
@@ -349,6 +355,7 @@ impl VoiceScreen {
             roles: None,
             channel_form: None,
             status: None,
+            invite: None,
             uploads: Vec::new(),
             upload_tasks: Default::default(),
             next_upload: 0,
@@ -484,6 +491,8 @@ impl VoiceScreen {
                 };
                 self.open_ask(ask, window, cx);
             }
+            // The dialog shows what the session holds.
+            SessionEvent::LinkOpened => {}
         }
     }
 
@@ -553,6 +562,11 @@ impl VoiceScreen {
             .detach();
             self.status = Some(editor);
         }
+        if let Ask::Invite(channel) = &ask {
+            let (session, channel) = (self.session.clone(), channel.clone());
+            self.invite =
+                Some(cx.new(|cx| super::invites::InviteEditor::new(session, channel, cx)));
+        }
         let form = match &ask {
             Ask::NewChannel(kind, category) => {
                 Some((super::channel_form::Target::New, *kind, category.clone()))
@@ -609,6 +623,7 @@ impl VoiceScreen {
         self.roles = None;
         self.channel_form = None;
         self.status = None;
+        self.invite = None;
         cx.notify();
     }
 
@@ -731,6 +746,9 @@ impl VoiceScreen {
                 session.update(cx, |s, _| s.request(Request::DeleteRole(id)))
             }
             ConfirmRun::Unban(id) => session.update(cx, |s, _| s.request(Request::Unban(id))),
+            ConfirmRun::RevokeInvite(token) => {
+                session.update(cx, |s, _| s.request(Request::RevokeInvite(token.into())))
+            }
             ConfirmRun::DeleteFile(channel, file) => {
                 let change = invid_core::sidebar::Change::DeleteFile { channel, file };
                 let _ = super::channels::manage(session.read(cx), change);
@@ -1365,6 +1383,8 @@ impl VoiceScreen {
                 .into_any_element(),
             );
         }
+        // Over the rest: it came from outside.
+        out.extend(super::invites::join_dialog(self, cx));
         out
     }
 
@@ -1570,7 +1590,7 @@ pub fn fingerprint_box(text: String) -> impl IntoElement {
 }
 
 /// A paragraph that starts with a bold name.
-fn strong_lead(name: &str, rest: &str) -> impl IntoElement {
+pub(super) fn strong_lead(name: &str, rest: &str) -> impl IntoElement {
     let text = format!("{name}{rest}");
     let bold = gpui::HighlightStyle {
         font_weight: Some(FontWeight::BOLD),

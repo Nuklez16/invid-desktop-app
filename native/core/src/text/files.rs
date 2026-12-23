@@ -229,6 +229,14 @@ pub(super) fn save_new(plain: &[u8], path: PathBuf) -> Result<()> {
 }
 
 impl Endpoint {
+    /// Where the server was reached, without the session's token.
+    pub(crate) fn reached(&self) -> crate::invite::Reached {
+        crate::invite::Reached {
+            host: self.host.clone(),
+            port: self.port,
+            fingerprint: self.pin,
+        }
+    }
     pub(crate) fn new(host: String, port: u16, pin: [u8; 32], token: Zeroizing<String>) -> Self {
         Self {
             host,

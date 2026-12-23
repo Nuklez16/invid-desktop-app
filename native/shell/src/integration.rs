@@ -2,6 +2,7 @@
 //! show its window by creating an empty file beside the lock.
 use crate::tray::{Action, Tray};
 use gpui::{App, Render, Task, WindowHandle};
+use invid_core::invite::{self, Link};
 use std::{
     fs::{self, File, Metadata},
     io::{self, ErrorKind},
@@ -48,6 +49,16 @@ pub fn set_autostart(enabled: bool) -> io::Result<()> {
     }
 }
 
+/// Makes `invid:` links open this app on Windows, where an install updated
+/// from 1.9.0 has no such entry: setup registers only new installs. On Linux
+/// the package's desktop entry does it.
+#[cfg(windows)]
+pub fn register_links() {
+    if let Err(error) = startup::register_links() {
+        eprintln!("Could not register invid: links: {error}");
+    }
+}
+
 #[cfg(any(target_os = "linux", windows))]
 fn startup_exe() -> io::Result<PathBuf> {
     // An AppImage mounts its inner executable at a temporary location.
@@ -65,7 +76,8 @@ fn activation_path(root: &Path) -> PathBuf {
     root.join("native-activate-v1.request")
 }
 
-fn is_request(meta: &Metadata) -> bool {
+/// A file itself, not a link or another reparse point.
+fn is_plain(meta: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -73,7 +85,11 @@ fn is_request(meta: &Metadata) -> bool {
             return false;
         }
     }
-    meta.is_file() && meta.len() == 0
+    meta.is_file()
+}
+
+fn is_request(meta: &Metadata) -> bool {
+    is_plain(meta) && meta.len() == 0
 }
 
 /// Call only after the core has verified the profile directory and returned
@@ -105,6 +121,66 @@ pub fn activate_running(root: &Path) -> io::Result<()> {
     }
 }
 
+/// An invite link waiting to be opened, beside the activation request: left
+/// by a second launch, or by this one until the app is ready for it.
+fn link_path(root: &Path) -> PathBuf {
+    root.join("native-open-v1.request")
+}
+
+/// A link left longer ago than this is no longer wanted.
+const LINK_AGE: Duration = Duration::from_secs(3600);
+
+/// The link a launch was given as its only argument, as text: None for any
+/// other argument. What can't be a link is passed on as one that is broken,
+/// so that the app says so.
+pub fn link_argument(arg: &std::ffi::OsStr) -> Option<String> {
+    if !invite::is_link(&arg.to_string_lossy()) {
+        return None;
+    }
+    let text = arg.to_str().filter(|t| t.len() <= invite::LINK_MAX);
+    Some(text.unwrap_or("invid:").to_owned())
+}
+
+/// Leaves a link for the app that has the profile open. A newer one takes
+/// the place of an older one. Written whole under another name first, so a
+/// part of one is never read.
+pub fn leave_link(root: &Path, link: &str) -> io::Result<()> {
+    use std::io::Write;
+    let mut file = tempfile::NamedTempFile::new_in(root)?;
+    file.write_all(link.as_bytes())?;
+    file.persist(link_path(root)).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Takes the link left, if there is one: `Err` for something that isn't one.
+/// Any program of this person's can write the file, so it is read as text
+/// from a stranger: a plain file, short, and strictly a link.
+fn take_link(root: &Path) -> Option<Result<Link, ()>> {
+    use std::io::Read;
+    let path = link_path(root);
+    let meta = path.symlink_metadata().ok()?;
+    let mut text = Vec::new();
+    let read = is_plain(&meta)
+        && meta.len() <= invite::LINK_MAX as u64
+        && File::open(&path).is_ok_and(|file| {
+            (file.take(invite::LINK_MAX as u64 + 1))
+                .read_to_end(&mut text)
+                .is_ok()
+        });
+    // A file that stays would be opened again and again.
+    fs::remove_file(&path).ok()?;
+    let old = (meta.modified().ok())
+        .and_then(|at| at.elapsed().ok())
+        .is_some_and(|age| age > LINK_AGE);
+    if old {
+        return None;
+    }
+    let link = (read.then_some(text))
+        .and_then(|t| String::from_utf8(t).ok())
+        .and_then(|t| Link::parse(&t));
+    Some(link.ok_or(()))
+}
+
 /// The app's main window, once it has opened.
 #[derive(Clone, Copy)]
 pub struct MainWindow(pub gpui::AnyWindowHandle);
@@ -125,6 +201,7 @@ fn take_activation(root: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|meta| is_request(&meta)) && fs::remove_file(path).is_ok()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn open_on_launch<V: Render>(
     cx: &mut App,
     root: PathBuf,
@@ -133,6 +210,7 @@ pub fn open_on_launch<V: Render>(
     open: impl FnOnce(&mut App) -> Task<gpui::Result<WindowHandle<V>>> + 'static,
     mut toggle_notifications: impl FnMut(Option<WindowHandle<V>>, &mut App) + 'static,
     mut check_updates: Option<impl FnMut(&mut App) + 'static>,
+    mut open_link: impl FnMut(Result<Link, ()>, &mut App) + 'static,
 ) {
     let executor = cx.background_executor().clone();
     let installed = installed_root().is_some_and(|installed| installed == root);
@@ -188,10 +266,18 @@ pub fn open_on_launch<V: Render>(
                     }
                 }
             }
-            let mut requested = {
+            let (activated, link) = {
                 let root = root.clone();
-                executor.spawn(async move { take_activation(&root) }).await
-            } | asked.take();
+                executor
+                    .spawn(async move { (take_activation(&root), take_link(&root)) })
+                    .await
+            };
+            // A link shows the window by itself: the launch that left it may
+            // be this one.
+            let mut requested = activated | asked.take() | link.is_some();
+            if let Some(link) = link {
+                cx.update(|app| open_link(link, app));
+            }
             tray.refresh(&executor);
             // Windows can stop painting minimized windows. Update on our existing
             // timer and reapply an active overlay if Explorer has restarted.
@@ -362,6 +448,98 @@ mod tests {
         assert!(activate_running(dir.path()).is_err());
         assert!(!take_activation(dir.path()));
         assert_eq!(fs::read(path).unwrap(), b"keep");
+    }
+
+    const LINK: &str = concat!(
+        "invid://join?a=voice.example.com",
+        "&fp=abababababababababababababababababababababababababababababababab",
+        "&t=AbCdEfGhIjKlMnOpQrSt_-"
+    );
+
+    #[test]
+    fn a_link_is_handed_over_once_and_the_newest_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(take_link(dir.path()), None);
+        leave_link(dir.path(), "invid://join?older").unwrap();
+        leave_link(dir.path(), LINK).unwrap();
+        assert_eq!(take_link(dir.path()), Some(Ok(Link::parse(LINK).unwrap())));
+        // Nothing is left behind, the file it was written to included.
+        assert_eq!(take_link(dir.path()), None);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        // It is no activation request, and an activation request is no link.
+        leave_link(dir.path(), LINK).unwrap();
+        assert!(!take_activation(dir.path()));
+        File::create(activation_path(dir.path())).unwrap();
+        assert!(take_link(dir.path()).unwrap().is_ok());
+        assert!(take_activation(dir.path()));
+    }
+
+    #[test]
+    fn a_left_link_is_read_as_text_from_a_stranger() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = link_path(dir.path());
+        let padded = format!("{LINK}{}", " ".repeat(invite::LINK_MAX));
+        for junk in [
+            &b""[..],
+            b"\0\xff\xfe",
+            b"/etc/passwd",
+            b"--first-install",
+            b"https://invid.au",
+            &format!("{LINK}\n").into_bytes(),
+            padded.as_bytes(),
+            &vec![b'a'; 1 << 20],
+        ] {
+            fs::write(&path, junk).unwrap();
+            assert_eq!(take_link(dir.path()), Some(Err(())));
+            assert!(!path.exists());
+        }
+        // One nobody came for is forgotten without a word.
+        leave_link(dir.path(), LINK).unwrap();
+        let then = std::time::SystemTime::now() - LINK_AGE - Duration::from_secs(60);
+        File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|f| f.set_modified(then))
+            .unwrap();
+        assert_eq!(take_link(dir.path()), None);
+        assert!(!path.exists());
+        // A folder in its place is left alone.
+        fs::create_dir(&path).unwrap();
+        assert_eq!(take_link(dir.path()), None);
+        assert!(path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_link_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::write(&target, LINK).unwrap();
+        std::os::unix::fs::symlink(&target, link_path(dir.path())).unwrap();
+        assert_eq!(take_link(dir.path()), Some(Err(())));
+        assert!(target.exists() && !link_path(dir.path()).exists());
+        // Leaving one replaces it rather than writing through it.
+        std::os::unix::fs::symlink(&target, link_path(dir.path())).unwrap();
+        leave_link(dir.path(), "invid:").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), LINK);
+    }
+
+    #[test]
+    fn only_a_link_is_a_link_argument() {
+        use std::ffi::OsStr;
+        assert_eq!(link_argument(OsStr::new(LINK)).as_deref(), Some(LINK));
+        for other in [
+            "--hidden",
+            "--first-install",
+            "/home/ana/profile",
+            "invid",
+            "",
+        ] {
+            assert_eq!(link_argument(OsStr::new(other)), None, "{other}");
+        }
+        // One too long to be real is still answered.
+        let long = format!("{LINK}{}", "a".repeat(5000));
+        assert_eq!(link_argument(OsStr::new(&long)).as_deref(), Some("invid:"));
     }
 
     /// Run by scripts/test-native-profile.sh in a private home: this changes

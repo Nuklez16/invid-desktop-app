@@ -38,7 +38,7 @@ pub struct StartupTarget {
     pub channel_name: Option<String>,
 }
 
-fn write_sealed(root: &Path, name: &str, sealed: &[u8]) -> io::Result<()> {
+pub(crate) fn write_sealed(root: &Path, name: &str, sealed: &[u8]) -> io::Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(root)?;
     temp.write_all(sealed)?;
     temp.as_file().sync_all()?;
@@ -80,6 +80,8 @@ pub struct NativeProfile {
     /// Held while a device is looked up and, if there is none, made and saved.
     pub(crate) devices: std::sync::Mutex<()>,
     epochs: std::sync::Mutex<()>,
+    /// Held while the invites kept for servers are read or changed.
+    pub(crate) invites: std::sync::Mutex<()>,
     mute: std::sync::Mutex<Option<(bool, bool)>>,
     pub(crate) settings: std::sync::Mutex<crate::settings::Cached>,
     _lock: File,
@@ -103,6 +105,7 @@ impl NativeProfile {
                 pins: Default::default(),
                 devices: Default::default(),
                 epochs: Default::default(),
+                invites: Default::default(),
                 mute: Default::default(),
                 settings: Default::default(),
                 _lock: lock,
@@ -119,6 +122,7 @@ impl NativeProfile {
             pins: Default::default(),
             devices: Default::default(),
             epochs: Default::default(),
+            invites: Default::default(),
             mute: Default::default(),
             settings: Default::default(),
             _lock: lock,

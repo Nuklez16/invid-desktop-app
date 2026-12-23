@@ -1161,18 +1161,40 @@ impl NativeProfile {
         password: Option<&str>,
     ) -> Result<Connected, crate::session::Error> {
         let mut peer = self
-            .connect_imported(index, user, password, |server| {
-                let profile = self.clone();
-                async move {
-                    tokio::spawn(async move { profile.voice_pass(&Site, user, &server).await })
-                        .await
-                        .map_err(|_| crate::session::Error::Credential)?
-                        .map_err(crate::session::Error::Account)
-                }
+            .connect_saved(index, user, password, |server| {
+                self.website_pass(user, server)
             })
             .await?;
         peer.profile = Some(self.clone());
         Ok(peer)
+    }
+
+    /// As `connect_account`, joining the server an invite link leads to.
+    pub(crate) async fn connect_account_link(
+        self: &Arc<Self>,
+        preview: &crate::invite::Preview,
+        user: u64,
+    ) -> Result<Connected, crate::session::Error> {
+        let mut peer = self
+            .connect_link(preview, user, |server| self.website_pass(user, server))
+            .await?;
+        peer.profile = Some(self.clone());
+        Ok(peer)
+    }
+
+    fn website_pass(
+        self: &Arc<Self>,
+        user: u64,
+        server: String,
+    ) -> impl Future<Output = Result<zeroize::Zeroizing<String>, crate::session::Error>> + use<>
+    {
+        let profile = self.clone();
+        async move {
+            tokio::spawn(async move { profile.voice_pass(&Site, user, &server).await })
+                .await
+                .map_err(|_| crate::session::Error::Credential)?
+                .map_err(crate::session::Error::Account)
+        }
     }
 
     /// Best effort on app exit. Never restore a session or rotate credentials

@@ -1,6 +1,9 @@
 //! Direct Protocol 2 discovery. No website credentials, cookies, proxy,
 //! redirects or loopback tunnel are involved.
-use crate::{IdentityError, Servers, voice_tls::Target};
+use crate::{
+    IdentityError, Servers,
+    voice_tls::{Seen, Target},
+};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, StatusCode, body::Bytes, client::conn::http1};
 use hyper_util::rt::TokioIo;
@@ -110,22 +113,9 @@ impl Servers {
         trusted: Option<[u8; 32]>,
     ) -> Result<Verified<'_>, Failure> {
         let bookmark = self.saved.get(index).ok_or(Failure::InvalidBookmark)?;
-        let (status, body, fingerprint, _) =
-            exchange(bookmark, trusted.or(bookmark.pin), None).await?;
-        if status != StatusCode::OK {
-            return Err(Failure::InvalidResponse);
-        }
-        let info: Info = serde_json::from_slice(&body).map_err(|_| Failure::InvalidResponse)?;
-        if info.protocol != 2 {
-            return Err(Failure::Protocol);
-        }
-        if info.max_users == 0
-            || info.name.trim().is_empty()
-            || info.version.is_empty()
-            || info.features.len() > 256
-        {
-            return Err(Failure::InvalidResponse);
-        }
+        let (status, body, seen, _) = exchange(bookmark, trusted.or(bookmark.pin), None).await?;
+        let fingerprint = seen.fingerprint;
+        let info = read_info(status, &body)?;
         self.verify_identity(bookmark, &fingerprint, &info.server_id, trusted.as_ref())
             .map_err(Failure::Identity)?;
         Ok(Verified {
@@ -138,6 +128,63 @@ impl Servers {
                 online: info.online,
                 max_users: info.max_users,
             },
+        })
+    }
+}
+
+fn read_info(status: StatusCode, body: &[u8]) -> Result<Info, Failure> {
+    if status != StatusCode::OK {
+        return Err(Failure::InvalidResponse);
+    }
+    let info: Info = serde_json::from_slice(body).map_err(|_| Failure::InvalidResponse)?;
+    if info.protocol != 2 {
+        return Err(Failure::Protocol);
+    }
+    if info.max_users == 0
+        || info.name.trim().is_empty()
+        || info.version.is_empty()
+        || info.features.len() > 256
+    {
+        return Err(Failure::InvalidResponse);
+    }
+    Ok(info)
+}
+
+impl crate::migration::NativeProfile {
+    /// Asks the server a link leads to for its name, accepting only the
+    /// link's certificate, and checks that it fits the saved servers.
+    /// Nothing is saved and the invite is not sent.
+    pub async fn preview(
+        &self,
+        link: crate::invite::Link,
+    ) -> Result<crate::invite::Preview, crate::invite::JoinError> {
+        let ask = http(
+            &link.host,
+            link.port,
+            Some(link.fingerprint),
+            Request::get("/api/info").header("Accept", "application/json"),
+            Bytes::new(),
+            MAX_RESPONSE,
+        );
+        let (status, body, seen, _) = timeout(Duration::from_secs(10), ask)
+            .await
+            .map_err(|_| Failure::Timeout)??;
+        let info = read_info(status, &body)?;
+        let name = crate::inbox::display_text(info.name.trim(), 100);
+        let name = match name.trim() {
+            "" => link.host.clone(),
+            name => name.to_owned(),
+        };
+        let servers = self.servers();
+        let invited = servers.invited(&link, &info.server_id, &name, seen.trusted)?;
+        Ok(crate::invite::Preview {
+            name,
+            online: info.online,
+            saved: (servers.bookmarks().get(invited.index))
+                .map(|b| format!("{}:{}", b.host, b.port)),
+            id: info.server_id,
+            public: seen.trusted,
+            link,
         })
     }
 }
@@ -260,12 +307,53 @@ impl Discovery {
         )
     }
 
+    /// Asks the server an invite link leads to who it is. See
+    /// `NativeProfile::preview`.
+    pub fn preview(
+        &self,
+        link: crate::invite::Link,
+    ) -> impl Future<Output = Result<crate::invite::Preview, crate::invite::JoinError>> + use<>
+    {
+        let profile = self.profile.clone();
+        let job = self
+            .runtime
+            .spawn(async move { profile.preview(link).await });
+        let cancel = Cancel(job.abort_handle());
+        async move {
+            let _cancel = cancel;
+            job.await.map_err(|_| Failure::Transport)?
+        }
+    }
+
+    /// Joins the server a link leads to, once the person agreed. The invite
+    /// is sent once; a session lost later is reopened as any other is.
+    pub fn join(&self, preview: crate::invite::Preview) -> crate::session::Feed {
+        self.open_feed_with(
+            Some(preview.address()),
+            None,
+            None,
+            crate::session::Retry::Lost,
+            Some(preview),
+        )
+    }
+
     fn open_feed(
         &self,
         address: Option<String>,
         password: Option<zeroize::Zeroizing<String>>,
         channel: Option<String>,
         retry: crate::session::Retry,
+    ) -> crate::session::Feed {
+        self.open_feed_with(address, password, channel, retry, None)
+    }
+
+    fn open_feed_with(
+        &self,
+        address: Option<String>,
+        password: Option<zeroize::Zeroizing<String>>,
+        channel: Option<String>,
+        retry: crate::session::Retry,
+        mut link: Option<crate::invite::Preview>,
     ) -> crate::session::Feed {
         use crate::session::Error;
         let profile = self.profile.clone();
@@ -286,6 +374,9 @@ impl Discovery {
                 let (profile, password) = (profile.clone(), password.clone());
                 let address = address.clone();
                 let edits = edits.clone();
+                // Only for the first connection: a failure of that one ends
+                // the feed.
+                let link = link.take();
                 async move {
                     let user = profile
                         .remembered()
@@ -294,6 +385,9 @@ impl Discovery {
                         .ok_or(Error::Account(crate::account::Error::Expired))?;
                     // Keep the bookmark stable through the connection attempt.
                     let _edit = edits.lock_owned().await;
+                    if let Some(link) = link {
+                        return profile.connect_account_link(&link, user.id).await;
+                    }
                     let index = address
                         .as_deref()
                         .and_then(|a| profile.servers().at(a))
@@ -397,12 +491,17 @@ impl Discovery {
             };
             let _edit = edits.lock_owned().await;
             let servers = profile.servers();
+            let index = servers.at(&address).ok_or(Failure::InvalidBookmark)?;
             let next = servers
-                .at(&address)
-                .ok_or(Failure::InvalidBookmark)
-                .map(|index| servers.without(index))?
+                .without(index)
                 .map_err(|_| Failure::InvalidBookmark)?;
-            profile.replace_servers(next).map_err(|_| Failure::Storage)
+            profile
+                .replace_servers(next)
+                .map_err(|_| Failure::Storage)?;
+            if let Some(id) = &servers.bookmarks()[index].server_id {
+                let _ = profile.forget_invites(id);
+            }
+            Ok(())
         });
         async move { job.await.map_err(|_| Failure::Transport)? }
     }
@@ -686,7 +785,7 @@ pub(crate) async fn exchange(
     bookmark: &crate::Bookmark,
     pin: Option<[u8; 32]>,
     payload: Option<Bytes>,
-) -> Result<(StatusCode, Bytes, [u8; 32], std::net::SocketAddr), Failure> {
+) -> Result<(StatusCode, Bytes, Seen, std::net::SocketAddr), Failure> {
     let (builder, data) = match payload {
         Some(data) => (
             Request::post("/api/session").header("Content-Type", "application/json"),
@@ -712,7 +811,7 @@ pub(crate) async fn http(
     builder: hyper::http::request::Builder,
     data: Bytes,
     limit: usize,
-) -> Result<(StatusCode, Bytes, [u8; 32], std::net::SocketAddr), Failure> {
+) -> Result<(StatusCode, Bytes, Seen, std::net::SocketAddr), Failure> {
     http_body(host, port, pin, builder, Full::new(data), limit).await
 }
 
@@ -769,7 +868,7 @@ pub(crate) async fn http_body<B>(
     builder: hyper::http::request::Builder,
     body: B,
     limit: usize,
-) -> Result<(StatusCode, Bytes, [u8; 32], std::net::SocketAddr), Failure>
+) -> Result<(StatusCode, Bytes, Seen, std::net::SocketAddr), Failure>
 where
     B: hyper::body::Body<Data = Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
@@ -822,7 +921,7 @@ where
         .await
         .map_err(|_| Failure::InvalidResponse)?
         .to_bytes();
-    Ok((status, body, seen.fingerprint, addr))
+    Ok((status, body, seen, addr))
 }
 
 /// Only the fixed website client accepts these account operations.

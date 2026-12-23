@@ -1070,6 +1070,7 @@ pub enum ChannelAction {
     Leave,
     Join,
     Files,
+    Invite,
     Notifications,
     Edit,
     Permissions,
@@ -1091,6 +1092,8 @@ pub struct ChannelMenu {
     /// This is the server's AFK channel.
     pub is_afk: bool,
     pub has_password: bool,
+    /// This person may make invites to it (`invite.create`).
+    pub invite: bool,
     /// It has unread messages or mentions.
     pub unread: bool,
     /// Muted on this computer: no notifications and no unread count.
@@ -1132,6 +1135,9 @@ pub fn channel_menu(c: &ChannelMenu) -> Vec<MenuEntry<ChannelAction>> {
                 hint: None,
             });
         }
+    }
+    if c.invite {
+        out.push(item(ChannelAction::Invite, "person_add", "Invite people…"));
     }
     out.push(item(ChannelAction::Files, "folder", "Files"));
     out.push(item(
@@ -2506,6 +2512,7 @@ mod tests {
             afk_feature: false,
             is_afk: false,
             has_password: false,
+            invite: false,
             unread: false,
             muted: false,
         };
@@ -2513,6 +2520,15 @@ mod tests {
             actions(&channel_menu(&c)),
             [MarkRead, Mute, Join, Files, Notifications]
         );
+        // For those who may invite, in text and voice channels.
+        for voice in [true, false] {
+            let m = channel_menu(&ChannelMenu {
+                invite: true,
+                voice,
+                ..c
+            });
+            assert!(actions(&m).contains(&Invite));
+        }
         let m = channel_menu(&ChannelMenu { manage: true, ..c });
         assert_eq!(
             actions(&m),

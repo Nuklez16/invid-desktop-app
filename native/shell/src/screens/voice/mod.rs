@@ -11,6 +11,7 @@ pub mod files;
 #[cfg(any(test, feature = "preview"))]
 pub mod fixtures;
 pub mod hotkeys;
+pub mod invites;
 pub mod lines;
 pub mod media;
 pub mod menus;
@@ -80,6 +81,14 @@ pub fn session(
         s.voice = Some(crate::state::VoiceSignal::Idle);
         cx.notify();
     });
+    // An invite link's dialog is in Voice mode, wherever the person was.
+    let mode_state = state.clone();
+    cx.subscribe(&session, move |_, event: &session::SessionEvent, cx| {
+        if *event == session::SessionEvent::LinkOpened {
+            mode_state.update(cx, |s, cx| s.set_mode(Mode::Voice, cx));
+        }
+    })
+    .detach();
     overlay::start(&session, cx);
     // The tabs voice owns in the shared Settings dialog.
     for tab in settings::tabs(session.clone(), cx) {

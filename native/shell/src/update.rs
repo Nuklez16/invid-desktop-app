@@ -29,11 +29,14 @@ pub(super) struct Gate {
     installation: Option<Installation>,
     restart: Rc<RefCell<Option<Restart>>>,
     recovering: bool,
+    /// The invite link the app was opened with.
+    link: Option<String>,
 }
 
 impl Gate {
-    pub(super) fn new(installed: bool, recovering: bool) -> Self {
+    pub(super) fn new(installed: bool, recovering: bool, link: Option<String>) -> Self {
         Self {
+            link,
             installation: installed.then(Installation::detect).flatten(),
             recovering,
             ..Default::default()
@@ -48,6 +51,13 @@ impl Gate {
         worker: startup::Worker,
         cx: &mut App,
     ) {
+        // Left beside the profile, so that it is still opened by the app that
+        // starts after an update.
+        if let Some(link) = &self.link
+            && let Err(error) = integration::leave_link(profile.folder(), link)
+        {
+            eprintln!("Could not keep the invite link: {error}");
+        }
         let Some(installation) = self.installation.clone() else {
             launch(profile, hidden, previous, worker, None, cx);
             return;
@@ -88,6 +98,12 @@ impl Gate {
                 cx,
             );
         }
+    }
+
+    /// This is the installed app, as its installer registered it.
+    #[cfg(windows)]
+    pub(super) fn installed(&self) -> bool {
+        self.installation.is_some()
     }
 
     /// An update is installed and waits for the app to close to restart it.

@@ -163,9 +163,13 @@ impl Device {
 }
 
 impl NativeProfile {
+    #[cfg(test)]
     pub(crate) fn device(&self, index: usize, user: u64) -> Result<Device, Error> {
         let servers = self.servers();
-        let bookmark = servers.bookmarks().get(index).ok_or(Error::Invalid)?;
+        self.device_for(servers.bookmarks().get(index).ok_or(Error::Invalid)?, user)
+    }
+
+    fn device_for(&self, bookmark: &crate::Bookmark, user: u64) -> Result<Device, Error> {
         let address = format!("{}:{}", bookmark.host.to_ascii_lowercase(), bookmark.port);
         let slot = format!("{address}\0{user}");
         let _guard = self.devices.lock().unwrap_or_else(|p| p.into_inner());
@@ -224,19 +228,117 @@ impl NativeProfile {
         F: FnOnce(String) -> Fut,
         Fut: Future<Output = Result<zeroize::Zeroizing<String>, Error>>,
     {
-        let device = self.device(index, user)?;
+        self.connect_with(&self.servers(), index, user, password, None, issue)
+            .await
+    }
+
+    /// As `connect_imported`, with the invite kept from joining by a link
+    /// when no password is given. One the server refuses is forgotten, and
+    /// the connection tried once more without it.
+    pub async fn connect_saved<F, Fut>(
+        &self,
+        index: usize,
+        user: u64,
+        password: Option<&str>,
+        issue: F,
+    ) -> Result<Connected, Error>
+    where
+        F: Fn(String) -> Fut,
+        Fut: Future<Output = Result<zeroize::Zeroizing<String>, Error>>,
+    {
+        let servers = self.servers();
+        // Discovery refuses a server that is not this one, before the invite
+        // is sent.
+        let id = servers
+            .bookmarks()
+            .get(index)
+            .and_then(|b| b.server_id.clone());
+        let kept = (id.as_deref())
+            .filter(|_| password.is_none())
+            .and_then(|id| self.invite(id, user));
+        let (servers, issue, token) = (&servers, &issue, kept.as_ref().map(|t| t.as_str()));
+        let result = crate::invite::with_kept(token.is_some(), |kept| {
+            if !kept
+                && token.is_some()
+                && let Some(id) = &id
+            {
+                // Failing only means it is asked about again next time.
+                let _ = self.forget_invite(id, user);
+            }
+            let invite = token.filter(|_| kept);
+            self.connect_with(servers, index, user, password, invite, issue)
+        });
+        let mut peer = result.await?;
+        // It led there once, when the link was opened.
+        peer.invite_channel = None;
+        Ok(peer)
+    }
+
+    /// Joins the server a link leads to. The server is saved, trusted by the
+    /// link's certificate, and the invite kept, only once it let `user` in.
+    pub async fn connect_link<F, Fut>(
+        &self,
+        preview: &crate::invite::Preview,
+        user: u64,
+        issue: F,
+    ) -> Result<Connected, Error>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: Future<Output = Result<zeroize::Zeroizing<String>, Error>>,
+    {
+        use crate::discovery::Failure;
+        let link = &preview.link;
+        let invited = self
+            .servers()
+            .invited(link, &preview.id, &preview.name, preview.public)
+            .map_err(|e| {
+                Error::Discovery(match e {
+                    crate::invite::JoinError::Changed | crate::invite::JoinError::Distrusted => {
+                        Failure::Changed(link.fingerprint)
+                    }
+                    crate::invite::JoinError::Full => Failure::InvalidBookmark,
+                    crate::invite::JoinError::Failed(failure) => failure,
+                })
+            })?;
+        let peer = self
+            .connect_with(
+                &invited.servers,
+                invited.index,
+                user,
+                None,
+                Some(link.token()),
+                issue,
+            )
+            .await?;
+        self.replace_servers(invited.keep)
+            .map_err(|_| Error::Discovery(Failure::Storage))?;
+        // Without it the server asks for its password another time.
+        let _ = self.keep_invite(&preview.id, user, link.token());
+        Ok(peer)
+    }
+
+    async fn connect_with<F, Fut>(
+        &self,
+        servers: &crate::Servers,
+        index: usize,
+        user: u64,
+        password: Option<&str>,
+        invite: Option<&str>,
+        issue: F,
+    ) -> Result<Connected, Error>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: Future<Output = Result<zeroize::Zeroizing<String>, Error>>,
+    {
+        let bookmark = servers.bookmarks().get(index).ok_or(Error::Invalid)?;
+        let device = self.device_for(bookmark, user)?;
         let (device, id) = tokio::task::spawn_blocking(move || {
             let id = device.verify()?;
             Ok::<_, Error>((device, id))
         })
         .await
         .map_err(|_| Error::Credential)??;
-        let servers = self.servers();
-        let address = servers
-            .bookmarks()
-            .get(index)
-            .map(|b| format!("{}:{}", b.host.to_ascii_lowercase(), b.port))
-            .ok_or(Error::Invalid)?;
+        let address = format!("{}:{}", bookmark.host.to_ascii_lowercase(), bookmark.port);
         let destination = servers.verify(index).await.map_err(Error::Discovery)?;
         let pass = tokio::time::timeout(
             Duration::from_secs(65),
@@ -244,7 +346,7 @@ impl NativeProfile {
         )
         .await
         .map_err(|_| Error::Timeout)??;
-        let grant = destination.login(user, id, &pass, password).await?;
+        let grant = destination.login(user, id, &pass, password, invite).await?;
         drop(pass);
         let mut peer = grant.open().await?;
         let mut input = b"invid-device-proof-v2\n".to_vec();

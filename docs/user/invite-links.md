@@ -1,0 +1,51 @@
+# Invite links
+
+An invite link lets someone join your voice server by clicking it. They don't need to type the address, compare the fingerprint or know the server's password. The voice server needs a version that has invites; on an older one the app doesn't offer them.
+
+## Making a link
+
+You need the **Create invites** permission, which only Admins have to start with. Choose **Invite people…** in one of these places:
+
+- the server menu, at the top of the channel list
+- the right-click menu of a voice or text channel, which picks that channel for you
+- the menu of the server's bookmark, while you're connected to it
+
+Then set:
+
+- **Channel to open**: where people land when they join. With **None** they land where everyone does.
+- **Expires after**: from 1 hour to 30 days, or **Never**.
+- **Maximum uses**: how many different people can join with it, from 1 to 100, or **No limit**.
+
+Press **Create link**, then **Copy**, and send it to the people you want to invite.
+
+The link uses the address you're connected with. If that is an address on your own network, such as 192.168.1.20, the app warns you: people elsewhere can't use it. Connect with the server's public address first.
+
+## Joining with a link
+
+Click the link, or paste it where you would type a server's address. The app shows the server's name, its address and how many people are online, and joins only when you press **Join**. If you're connected to another server, joining leaves it.
+
+If you're signed out, the link waits until you sign in. Only the last link you opened is kept.
+
+The server is added to your bookmarks. If it has a password, the app keeps the invite and uses it whenever you connect again. Once the invite has expired or been revoked, the app asks for the password.
+
+If the server doesn't have the certificate named in the link, the app refuses to join and doesn't offer to trust it. Ask for a new link, from someone you know.
+
+## Managing invites
+
+The same dialog lists the invites with who made them, how often they were used and when they expire. You see your own; people with the **Manage the server** permission see everyone's.
+
+**Revoke** stops a link at once. People who joined with it stay on the server, but if it has a password they need it to connect again.
+
+## What a link contains
+
+- the server's address
+- the fingerprint of its certificate, so the app knows it has reached the right server
+- a random token, which is the invite itself
+
+Anyone who has the link can join until it expires, runs out of uses or is revoked, so share it only with the people you want there. A ban still applies: a link doesn't let a banned person back in.
+
+## Good to know
+
+- On Windows, and on Linux with the .deb or .rpm package, links open in Invid by themselves.
+- An AppImage only opens links once it is integrated into your desktop, for example with AppImageLauncher. Until then, copy the link and paste it as the server's address.
+- Some apps don't make `invid://` links clickable. Copy and paste works there too.

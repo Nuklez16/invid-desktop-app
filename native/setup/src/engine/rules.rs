@@ -16,6 +16,9 @@ pub const OLD_KEY: &str = r"Software\invid\Invid Desktop";
 pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 pub const APPROVED: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+/// Opens `invid:` links, such as invites, with the app. The app writes the
+/// same for an install that was there before (`integration/windows.rs`).
+pub const SCHEME_KEY: &str = r"Software\Classes\invid";
 pub const STAGE: &str = ".invid-install-stage";
 pub const RECOVERY: &str = ".invid-bridge-recovery";
 pub const PROFILE: &str = "au.invid.desktop";
@@ -75,6 +78,12 @@ pub fn running(checked: bool) -> Stop {
     } else {
         stop(UNCHECKED, "Setup could not check whether Invid is running.")
     }
+}
+
+/// The command Windows runs for an `invid:` link. None for a path that can't
+/// be quoted safely.
+pub fn link_command(dir: &str) -> Option<String> {
+    (!dir.is_empty() && !dir.contains('"')).then(|| format!("\"{dir}\\{APP}\" \"%1\""))
 }
 
 /// What is at a path, without following a link or junction.
@@ -432,6 +441,16 @@ mod tests {
     use std::fs;
 
     const OURS: &str = "1.2.1";
+
+    #[test]
+    fn links_open_the_app_with_the_link_as_one_argument() {
+        assert_eq!(
+            link_command(r"C:\Users\Ana B\AppData\Local\Invid Desktop").unwrap(),
+            r#""C:\Users\Ana B\AppData\Local\Invid Desktop\invid-desktop-app.exe" "%1""#
+        );
+        assert_eq!(link_command(r#"C:\a" --x ""#), None);
+        assert_eq!(link_command(""), None);
+    }
 
     struct Home {
         _temp: tempfile::TempDir,

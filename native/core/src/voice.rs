@@ -2613,6 +2613,8 @@ impl Connected {
         session
             .community
             .hello(&mut session.view.community, session.hello);
+        session.view.community.reached = Some(self.media.reached());
+        session.view.community.invite_channel = self.invite_channel.take();
         if let Some(record) = caps_record(&session.view.community.server) {
             // The answer says nothing worth showing.
             let id = session.request(record)?;
