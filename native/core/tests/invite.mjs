@@ -50,7 +50,9 @@ try {
     clients: [11, 12, 13].map(id => ({ account: id,
       // One for each sign-in, with some to spare for refused ones.
       passes: Array.from({ length: 8 }).map(() => issuer.pass(serverId, { id, name: `probe${id}` })) })) };
-  const run = spawn(probe, [], { stdio: ["pipe", "pipe", "inherit"] });
+  // Folders of its own, where the probe installs the application afresh.
+  const own = Object.fromEntries(["DATA", "CONFIG", "CACHE"].map(kind => [`XDG_${kind}_HOME`, join(dir, kind)]));
+  const run = spawn(probe, [], { stdio: ["pipe", "pipe", "inherit"], env: { ...process.env, ...own } });
   children.push(run);
   const said = createInterface({ input: run.stdout })[Symbol.asyncIterator]();
   const word = async () => {

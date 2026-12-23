@@ -101,24 +101,56 @@ struct App {
     server: String,
     profile: Arc<NativeProfile>,
     passes: Passes,
-    _root: tempfile::TempDir,
+    _root: Option<tempfile::TempDir>,
 }
 
 impl App {
-    /// As first installed: no servers and no devices.
-    fn empty(fixture: &Fixture, index: usize) -> Result<Self, Error> {
-        Self::open(fixture, index, tempfile::tempdir().unwrap())
+    /// As first installed, with no servers and no devices. There can be one:
+    /// invite.mjs gives this process data folders of its own.
+    fn installed(fixture: &Fixture, index: usize) -> Result<Self, Error> {
+        let profile = NativeProfile::first_install().map_err(|_| Error::Credential)?;
+        assert!(profile.is_unconfigured());
+        Ok(Self::with(fixture, index, profile, None))
     }
 
-    fn open(fixture: &Fixture, index: usize, root: tempfile::TempDir) -> Result<Self, Error> {
+    /// Updated from an older version, with no servers saved and no devices.
+    fn empty(fixture: &Fixture, index: usize) -> Result<Self, Error> {
+        Self::open(fixture, index, json!([]), json!([]))
+    }
+
+    fn open(
+        fixture: &Fixture,
+        index: usize,
+        servers: serde_json::Value,
+        records: serde_json::Value,
+    ) -> Result<Self, Error> {
+        let root = tempfile::tempdir().unwrap();
+        let mut bytes = Zeroizing::new(
+            serde_json::to_vec(&json!({"schema":1,"source":"1.0.0",
+                "preferences":{"invid.voice.servers":servers.to_string()},
+                "records":records,"packs":[]}))
+            .unwrap(),
+        );
+        let sealed = handoff::seal(&mut bytes).map_err(|_| Error::Credential)?;
+        std::fs::write(root.path().join(handoff::FILE), sealed.as_slice()).unwrap();
+        let profile = NativeProfile::open(root.path()).map_err(|_| Error::Credential)?;
+        Ok(Self::with(fixture, index, profile, Some(root)))
+    }
+
+    fn with(
+        fixture: &Fixture,
+        index: usize,
+        profile: NativeProfile,
+        root: Option<tempfile::TempDir>,
+    ) -> Self {
         let client = &fixture.clients[index];
-        Ok(Self {
+        Self {
             account: client.account,
             server: fixture.server.clone(),
-            profile: Arc::new(NativeProfile::open(root.path()).map_err(|_| Error::Credential)?),
+            profile: Arc::new(profile),
             passes: Arc::new(Mutex::new(client.passes.clone().into_iter())),
             _root: root,
-        })
+        }
     }
 
     async fn connect(&self, by: By) -> Result<Peer, Error> {
@@ -158,9 +190,7 @@ impl App {
 fn seeded(fixture: &Fixture, index: usize) -> Result<App, Error> {
     let client = &fixture.clients[index];
     let saved = json!([{"host":"127.0.0.1","name":"Test","port":fixture.port,
-        "serverId":fixture.server,"pin":fixture.pin}])
-    .to_string();
-    let root = tempfile::tempdir().unwrap();
+        "serverId":fixture.server,"pin":fixture.pin}]);
     // One device for each account: a device ID belongs to whoever registered it.
     let id = B64.encode([client.account as u8; 16]);
     let keys =
@@ -184,16 +214,9 @@ fn seeded(fixture: &Fixture, index: usize) -> Result<App, Error> {
     let device = json!({"credential":keys["credential"],"bundle":{"v":1,"userId":client.account,
         "deviceId":id,"x25519":keys["x25519"],"mlkem":keys["mlkem"],"ed25519":keys["ed25519"],
         "createdAt":1000,"sig":sig}});
-    let mut bytes = Zeroizing::new(
-        serde_json::to_vec(&json!({"schema":1,"source":"1.0.0",
-            "preferences":{"invid.voice.servers":saved},
-            "records":[{"store":"devices","slot":format!("127.0.0.1:{}\0{}",fixture.port,client.account),
-                "data":B64.encode(device.to_string())}],"packs":[]}))
-        .unwrap(),
-    );
-    let sealed = handoff::seal(&mut bytes).map_err(|_| Error::Credential)?;
-    std::fs::write(root.path().join(handoff::FILE), sealed.as_slice()).unwrap();
-    App::open(fixture, index, root)
+    let records = json!([{"store":"devices","slot":format!("127.0.0.1:{}\0{}",fixture.port,client.account),
+        "data":B64.encode(device.to_string())}]);
+    App::open(fixture, index, saved, records)
 }
 
 async fn run(fixture: Fixture) -> Result<(), Error> {
@@ -234,7 +257,7 @@ async fn run(fixture: Fixture) -> Result<(), Error> {
     println!("Made");
 
     // Another certificate: refused, and never offered to be trusted.
-    let member = App::empty(&fixture, 1)?;
+    let member = App::installed(&fixture, 1)?;
     let mut other = link.fingerprint;
     other[0] ^= 1;
     let wrong = Link::new(&link.host, link.port, other, &token).unwrap();
