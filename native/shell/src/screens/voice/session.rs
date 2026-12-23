@@ -234,6 +234,9 @@ pub struct VoiceSession {
     pub priorities: std::cell::RefCell<Vec<bool>>,
     #[cfg(test)]
     pub push_mutes: std::cell::RefCell<Vec<bool>>,
+    /// The servers asked who they are for an invite link.
+    #[cfg(test)]
+    pub lookups: std::cell::RefCell<Vec<String>>,
     /// The whisper lists whose keys are held, each time that changed.
     #[cfg(test)]
     pub whispers: std::cell::RefCell<Vec<Vec<String>>>,
@@ -337,6 +340,8 @@ impl VoiceSession {
             priorities: Default::default(),
             #[cfg(test)]
             push_mutes: Default::default(),
+            #[cfg(test)]
+            lookups: Default::default(),
             #[cfg(test)]
             whispers: Default::default(),
             #[cfg(test)]

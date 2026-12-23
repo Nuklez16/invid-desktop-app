@@ -166,6 +166,8 @@ pub const SCENES: &[&str] = &[
     "status-emoji",
     // Desktop 1.10: joining with an invite link, and making and managing
     // them.
+    "invite-offered",
+    "invite-offered-local",
     "invite-checking",
     "invite-join",
     "invite-join-first",
@@ -275,6 +277,7 @@ fn invite_step(state: &str) -> Option<super::session::links::Step> {
     let link = invite_link(RAID);
     let preview = invid_core::invite::Preview::made_up(link, "Thursday Raiders", 14);
     Some(match state {
+        "invite-offered" | "invite-offered-local" => Step::Offered,
         "invite-checking" => Step::Checking,
         "invite-join" | "invite-join-first" => Step::Ready(preview),
         "invite-over" => Step::Refused(
@@ -2052,7 +2055,11 @@ pub fn session(state: &str, cx: &mut App) -> Option<Entity<VoiceSession>> {
     }
     let entity = cx.new(|cx| VoiceSession::fixture(saved, live_now, ended, cx));
     if let Some(step) = invite_step(state) {
-        entity.update(cx, |s, _| s.fixture_link(invite_link(RAID), step));
+        let host = match state {
+            "invite-offered-local" => "192.168.1.20",
+            _ => RAID,
+        };
+        entity.update(cx, |s, _| s.fixture_link(invite_link(host), step));
     }
     Some(entity)
 }
